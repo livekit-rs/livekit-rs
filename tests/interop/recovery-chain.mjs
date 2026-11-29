@@ -285,7 +285,7 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
   if (!pathGrants.length) missing.push('allocation-records-unbound-to-this-path');
   if (!ticks.length) missing.push('client-observations');
   if (missing.length) return { client, status: 'INSUFFICIENT', breakPoint: null, reason: missing.join('+'),
-    stages: {}, sources, unavailable: [] };
+    lastObservedAtMs: ticks.at(-1)?.atMs ?? null, stages: {}, sources, unavailable: [] };
   const rankPre = Math.max(-1, ...pathGrants.filter(row => row.atMs < wallAtMs && row.rank !== null).map(row => row.rank));
   const costPre = Math.max(0, ...pathGrants.filter(row => row.atMs < wallAtMs && row.rank === rankPre)
     .map(row => row.costBps ?? 0));
@@ -439,6 +439,7 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
   // counted as an event.
   const nonProbative = STAGES.filter(stage => !unavailable.includes(stage) && !reached.includes(stage));
   return { client, status, breakPoint, reason, unavailable, nonProbative, ordered, samplingMs,
+  lastObservedAtMs: lastAt,
   aligned: status === 'PASS' && reached.length === STAGES.length, overdue: typeof breakPoint === 'string'
     && stageDeadline(deadlines, breakPoint) !== null && lastAt - restoreAtMs >= stageDeadline(deadlines, breakPoint),
   rankPre, costPreBps: costPre, floorBps: floor, sources, stages,
@@ -590,7 +591,7 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
   restoreRankAfterMs = null, rankAfterRestore = 1, deliveredWidth = 960, presented = 'grows',
   completions = true, bindableCapacity = true, widthBeforeGrant = null, capacitySeries = null,
   pinnedSeed = false, sameSeries = false, deliverAfterMs = null, frozenTail = false, neverLostWidth = null,
-  seedPath = null, silentAfterRestore = false } = {}) {
+  seedPath = null, silentAfterRestore = false, lastTickMs = 70000 } = {}) {
   const wallAtMs = now;
   const restoreAtMs = now + 18000;
   const ssrcToClient = new Map();
@@ -656,7 +657,7 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
       }
     }
   }
-  for (let t = -20; t <= 70; t++) {
+  for (let t = -20; t * 1000 <= lastTickMs; t++) {
     // Samples start before the wall: a stage that was not depressed when the wire restored carries no
     // recovery evidence, so the fixture has to be able to show both shapes.
     const atMs = restoreAtMs + t * 1000;

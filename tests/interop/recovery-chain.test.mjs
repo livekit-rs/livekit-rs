@@ -195,6 +195,26 @@ test('the chain wait stops only on a closed, unavailable or overdue path', () =>
   assert.equal(overdue.paths.every(path => path.overdue), true);
   assert.equal(chainSettled(overdue), true);
 });
+test('an overdue verdict is the watch window against the stage deadline, and the row files that window', () => {
+  // The same withheld chain watched for two lengths: the break is identical, only the deadline comparison
+  // differs. `lastAt` is the last client tick the settle loop saw, so a filed row that does not carry it
+  // leaves `overdue` as a bare boolean a reader cannot re-apply the rule to.
+  const long = recoveryScenario({});
+  const short = recoveryScenario({ lastTickMs: 40000 });
+  const longChain = runScenario(long);
+  const shortChain = runScenario(short);
+  for (const chain of [longChain, shortChain]) {
+    assert.deepEqual(chain.paths.map(path => path.breakPoint), [STAGES[1], STAGES[1]],
+      'shortening the window must not move the break, or the arms would differ in more than the deadline');
+    assert.equal(chain.paths.every(path => path.status === 'FAIL'), true);
+  }
+  assert.equal(longChain.paths[0].lastObservedAtMs, long.restoreAtMs + 70000);
+  assert.equal(shortChain.paths[0].lastObservedAtMs, short.restoreAtMs + 40000);
+  assert.equal(longChain.paths.every(path => path.overdue), true);
+  assert.equal(shortChain.paths.every(path => path.overdue), false);
+  assert.equal(chainSettled(longChain), true);
+  assert.equal(chainSettled(shortChain), false, 'a stage still inside its deadline could still move');
+});
 test('every counter-arm moves the chain, and the demanded refusals are among them', () => {
   // The leg claim is only as good as the fixtures that could have broken it, so the whole table is scored
   // here and not only behind the CLI flag. A reader that ignored its stimulus would name the arm in the
