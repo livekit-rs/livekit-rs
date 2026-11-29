@@ -143,6 +143,9 @@ const ALLOCATOR_CUT_RATIO = 0.7;
 // assertion and the gauge gate cannot drift apart.
 const CONGESTED_BOTTLENECK_BPS = 120000;
 const OPEN_BOTTLENECK_BPS = 4000000;
+// Off unless asked for: the shipped profile throttles only server-to-browser datagrams, so the reverse
+// rate has to be requested to pair an arm whose subscriber feedback is itself starved.
+const UPLINK_BOTTLENECK_BPS = Number(process.env.UPLINK_BOTTLENECK_BPS) || 0;
 
 async function metricsSeries(durationMs, intervalMs) {
   const samples = [];
@@ -366,8 +369,8 @@ try {
           const main = mainName ? report.videoTracks.find(track => track.name === mainName) : undefined;
           return { videoFrames: report.videoFrames,
             lastDimensions: (main ? main.dimensions : report.videoDimensions).at(-1),
-            tracks: report.videoTracks.map(track => ({ name: track.name, frames: track.frames,
-              lastWidth: track.dimensions.at(-1)?.width ?? null })),
+            tracks: report.videoTracks.map(track => ({ name: track.name, sid: track.sid, trackId: track.trackId,
+              frames: track.frames, lastWidth: track.dimensions.at(-1)?.width ?? null })),
             audibleSamples: report.audibleSamples, connection: report.connection,
             streamState: report.events.filter(event => event[0] === 'stream-state').at(-1), peers };
         }, competitor ? MAIN_TRACK : undefined).catch(error => ({ error: String(error) }))));
@@ -623,6 +626,10 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const constraintRequestedUs = bandwidthAccuracy ? Math.floor(performance.now() * 1000) : undefined;
       const constraintWallMs = Date.now();
       networkProxy.setBandwidth(CONGESTED_BOTTLENECK_BPS);
+      // Paired arm: the same datagram path in reverse. The shipped profile only meters server-to-browser
+      // traffic, so without this the leg cannot say that the subscriber's own feedback reaching the server
+      // is what moved the allocation - it can only say the downlink was capped.
+      if (UPLINK_BOTTLENECK_BPS) networkProxy.setBandwidth(UPLINK_BOTTLENECK_BPS, { direction: 'up' });
       if (bandwidthAccuracy) {
         const settledByUs = Math.ceil(performance.now() * 1000);
         // Conservative rate history: lower capacity takes effect no later than
@@ -641,7 +648,8 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const constrainedMetrics = await metricsSnapshot();
       // File the congested window before asserting: a failing leg has to show
       // which arm (pause event vs layer reduction) each client actually saw.
-      const congestedRow = { phase: 'congested', metrics: constrainedMetrics, initialMetrics, proxy: congestedStats, reports: constrained, status: 'PRE-ASSERT' };
+      const congestedRow = { phase: 'congested', metrics: constrainedMetrics, initialMetrics, proxy: congestedStats,
+        uplinkBottleneckBps: UPLINK_BOTTLENECK_BPS || null, reports: constrained, status: 'PRE-ASSERT' };
       networkResults.push(congestedRow);
       congestedRow.signals = constrained.map((report, i) => ({
         client: i,
@@ -742,20 +750,40 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         allocatorLogError: allocatorLog?.error ?? null, allocatorWindow, constraintWallMs, congestedAt,
         gaugeWindow: gaugeWindow ?? { note: `fewer than four in-window allocator gauge samples (${windowSamples.length})` },
         gauges: { baseline: initialMetrics, constrained: constrainedMetrics } };
-      assert.ok(audioGaps.length === 0, `audio was not continuous through the congestion window for client(s) ${audioGaps.join(',')}: ${JSON.stringify(congestedRow.signals)}`);
+      // Collection mode: on this fixture the Go leg dies before the chain is ever judged, so the filed row
+      // cannot say whether the gate would have agreed. Collecting keeps the leg's own failure - it is
+      // re-raised at the end, unchanged - but lets the gate run first and record its outcome in a separate
+      // exit file, so "the gate was not reached" is a measured fact rather than an assumption, and a future
+      // Go green can be compared against the same gate on the same row.
+      // The mode has to be installed here, at the first verdict that can abort the run, and not next to the
+      // gate: the measured Go abort is the congestion-response assert below, which fires 240 lines before
+      // the recovery phase, so a collector defined there never gets a chance to catch anything. Only the
+      // verdicts about the congested window are wrapped - the drop counter above is the stimulus itself, and
+      // a leg whose bottleneck did not drop has no recovery chain to collect.
+      const collect = process.env.CONGESTION_CHAIN_COLLECT === 'true';
+      let preservedFailure = null;
+      const recover = (stage, body) => {
+        if (!collect) return body();
+        try { body(); } catch (error) {
+          preservedFailure ??= { stage, message: String(error?.message ?? error), at: new Date().toISOString() };
+        }
+        return null;
+      };
+      recover('audio-continuity', () => assert.ok(audioGaps.length === 0, `audio was not continuous through the congestion window for client(s) ${audioGaps.join(',')}: ${JSON.stringify(congestedRow.signals)}`));
       // INTEROP_RECORD_ONLY keeps the response gate as data instead of an assertion so the run can
       // reach the recovery phase; the CI leg still asserts.
       if (!process.env.INTEROP_RECORD_ONLY) {
-        assert.ok(clientArm || gaugeArm || allocatorLogArm,
+        recover('congestion-response', () => assert.ok(clientArm || gaugeArm || allocatorLogArm,
           `SFU showed no congestion response under the ${CONGESTED_BOTTLENECK_BPS}bps bottleneck: no client pause/layer reduction (clients ${armFailures.join(',')}), `
           + `no allocator gauge cut across the window (${JSON.stringify(congestedRow.response.gaugeWindow)}), `
-          + `no deficient in-window allocator record withholding bandwidth or layers (${JSON.stringify(allocatorWindow)})`);
+          + `no deficient in-window allocator record withholding bandwidth or layers (${JSON.stringify(allocatorWindow)})`));
       }
       congestedRow.status = clientArm ? 'PASS' : (gaugeArm || allocatorLogArm ? 'PASS-SERVER-SIGNAL-ONLY' : `NO-SERVER-RESPONSE:${armFailures.join(',')}`);
       networkPhase = 'recovering';
       const restoreRequestedUs = bandwidthAccuracy ? Math.floor(performance.now() * 1000) : undefined;
       const restoreAtMs = Date.now();
       networkProxy.setBandwidth(OPEN_BOTTLENECK_BPS);
+      if (UPLINK_BOTTLENECK_BPS) networkProxy.setBandwidth(OPEN_BOTTLENECK_BPS, { direction: 'up' });
       if (bandwidthAccuracy) bandwidthRateTrace.push({ run, requestedAtUs: restoreRequestedUs, atUs: restoreRequestedUs,
         settledByUs: Math.ceil(performance.now() * 1000), bpsPerClient: OPEN_BOTTLENECK_BPS });
       // The recovery arm measures the estimate staircase, so its window has to be as long as the
@@ -795,10 +823,14 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
           .flatMap(peer => peer.stats ?? []));
         let seenSamples = 0, seenLines = 0, polls = 0, chain = null, clock = null;
         const ssrcToClient = new Map();
+        // The page knows which MediaStreamTrack it is being judged on: `sid` is what the allocator's slot list
+        // names, and `trackId` is what inbound-rtp reports as `trackIdentifier`. Without both, a grant or a
+        // delivery belonging to another video in the same peer is credited to this one.
+        const measuredTracks = new Map();
         const preWallWidths = new Map(chainClients.map(client => [client, new Set()]));
         const prevStats = new Map();
         const tracker = new RecoveryChainTracker({ clients: chainClients, engine: engineFromLabel(label),
-          wallAtMs: constraintWallMs, restoreAtMs, deadlines: DEADLINES, ssrcToClient,
+          wallAtMs: constraintWallMs, restoreAtMs, deadlines: DEADLINES, ssrcToClient, measuredTracks,
           // The Go allocator names the subscriber by participant identity in its own records, and this leg
           // issues that identity in the join token above, so the map is a known input rather than an
           // inference. Left empty it silently un-binds every Go grant and the paths read INSUFFICIENT for
@@ -828,7 +860,14 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
               if (atMs !== null && atMs < constraintWallMs && Number.isFinite(client.lastDimensions?.width)) {
                 preWallWidths.get(index)?.add(client.lastDimensions.width);
               }
-              const delivery = activeVideoDelivery(prevStats.get(index), stats);
+              const picked = (client.tracks ?? []).find(track => track?.name === MAIN_TRACK)
+                ?? (client.tracks ?? [])[0];
+              if (picked?.sid || picked?.trackId) {
+                measuredTracks.set(index, { sid: picked.sid ?? null, trackId: picked.trackId ?? null });
+              }
+              const measured = measuredTracks.get(index);
+              const delivery = activeVideoDelivery(prevStats.get(index), stats,
+                { trackIds: measured?.trackId ? [measured.trackId] : null });
               prevStats.set(index, stats);
               tracker.tick(atMs ?? sample.atMonotonicMs, new Map([[index, { ...delivery,
                 presentedFrames: client.videoFrames ?? 0, presentedWidth: client.lastDimensions?.width ?? 0 }]]));
@@ -854,6 +893,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         // on the same clock the server log stamps, so a reader can re-derive the per-path verdict from the
         // filed log without this checkout.
         return { ...chain, source: chainLog, clock, polls, ingestedLines: seenLines, deadlines: DEADLINES,
+          capture: { ...tracker.capture(), clock, wallAtMs: constraintWallMs, restoreAtMs },
           wallAtMs: constraintWallMs, restoreAtMs, gate: chainGateFailures(chain, { allowPartial: engine === 'go' }) };
       })().catch(error => ({ status: 'ERROR', error: String(error?.stack ?? error).split('\n').slice(0, 4).join(' | '),
         paths: [], gate: ['tracker-error'] }));
@@ -939,27 +979,52 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const selectionRow = { phase: 'probe-selection', status: 'RECORDED', serverLog: process.env.INTEROP_SERVER_LOG ?? null,
         gate: serverMarks, failures: serverMarks ? probeGateFailures(selection) : [], ...selection };
       networkResults.push(selectionRow);
-      const { status: chainStatus, ...recoveryChain } = await chainPromise;
+      const { status: chainStatus, capture: chainCapture, ...recoveryChain } = await chainPromise;
       const chainRow = { phase: 'recovery-chain', status: chainGate ? 'PRE-ASSERT' : 'RECORDED', chainStatus,
         ...recoveryChain };
       networkResults.push(chainRow);
-      for (const arm of recoveryArms) {
+      recover('client-layer-restore', () => { for (const arm of recoveryArms) {
         assert.ok(arm.recovered, `recovery did not restore the pre-congestion layer for client ${arm.client}: ${JSON.stringify(arm)}`);
-      }
+      } });
       // The window is long, so the leg has to prove the estimate actually moved inside it: a server
       // whose committed capacity is pinned fails here rather than after 75s of waiting for pixels.
-      assert.ok(recoveryProgress.status === 'PASS' || gaugeStaircase,
+      recover('estimate-progress', () => assert.ok(recoveryProgress.status === 'PASS' || gaugeStaircase,
         `recovery did not progress on any nominated path: ${JSON.stringify(recoveryProgress)}, `
         + `aggregate gauge ${JSON.stringify({ capacitySamples: recoveryCapacity.length, upSteps: recoverySteps,
-          first: recoveryCapacity[0] ?? null, last: recoveryCapacity.at(-1) ?? null })}`);
+          first: recoveryCapacity[0] ?? null, last: recoveryCapacity.at(-1) ?? null })}`));
       // The chain is recorded on every congested leg and gated on demand: a red that comes from a source
       // the engine does not export would be a claim about the reader, not about the server, so the
       // opt-in is what turns the per-path breakdown into a pass criterion.
-      if (chainGate && chainRow.gate.length) {
+      if ((chainGate || collect) && chainRow.gate.length) {
         // The leg assembles its JSON at the very end, so a gate that aborts here would destroy the rows
         // that justify it. The judged row goes out on its own first.
         await writeFile(join(output, `${label}-recovery-chain-red-run${run}.json`),
           JSON.stringify({ label, run, gated: true, ...chainRow }, null, 2));
+      }
+      // A control over the reader has to re-score the bytes the leg scored, so the judged input set - the
+      // parsed records, the per-client ticks, the transport joins and the clock - goes out beside the row in
+      // the shape `replayCapture` takes. It is filed on every gated leg, green or red: a control run only
+      // against a red window cannot show the reader was not simply red everywhere.
+      if (chainGate || collect) {
+        if (chainCapture) {
+          await writeFile(join(output, `${label}-recovery-chain-capture-run${run}.json`),
+            JSON.stringify({ label, run, source: chainRow.source, gate: chainRow.gate, ...chainCapture }));
+        } else {
+          console.warn(`chain capture unavailable for ${label} run ${run}: ${chainRow.error ?? 'no-tracker-state'}`);
+        }
+      }
+      if (collect) {
+        const gateExit = chainRow.gate.length ? 1 : 0;
+        await writeFile(join(output, `${label}-recovery-chain-collect-run${run}.exit.json`),
+          JSON.stringify({ label, run, engine: engineFromLabel(label), chainStatus: chainRow.chainStatus,
+            CHAIN_GATE_EXIT: gateExit, gateExecuted: true, gate: chainRow.gate,
+            gateOpts: { allowPartial: engineFromLabel(label) === 'go' },
+            paths: (chainRow.paths ?? []).map(path => ({ client: path.client, status: path.status,
+              breakPoint: path.breakPoint, reason: path.reason, unavailable: path.unavailable,
+              ordered: path.ordered, probative: path.probative })),
+            preservedFailure, congestedStatus: congestedRow.status, wallAtMs: constraintWallMs,
+            restoreAtMs, polls: chainRow.polls, ingestedLines: chainRow.ingestedLines }, null, 2));
+        chainRow.status = `COLLECT-${gateExit ? 'RED' : 'GREEN'}`;
       }
       if (chainGate) {
         assert.deepEqual(chainRow.gate, [], `recovery chain did not align per path: `
@@ -969,6 +1034,9 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
               ordered: path.ordered, latencyMs: path.latencyMs })) }));
         chainRow.status = 'PASS';
       }
+      if (preservedFailure) assert.fail(`${preservedFailure.message} (chain gate collected first at stage `
+        + `${preservedFailure.stage}: CHAIN_GATE_EXIT=${chainRow.gate.length ? 1 : 0}, `
+        + `row ${label}-recovery-chain-collect-run${run}.exit.json)`);
       networkPhase = 'recovered-observation';
       const stableBefore = await Promise.all(pages.map(page => page.evaluate(() => interop.report())));
       await sleep(5000);

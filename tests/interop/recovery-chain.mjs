@@ -106,8 +106,16 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
     }
     if (message.includes('alloc cost sample')) {
       const caps = (String(record.caps ?? '').match(/-?\d+/g) ?? []).map(Number);
-      grants.push({ atMs, engine, transport: record.transport, participant: null, track: null,
-        rank: caps.length ? Math.max(...caps) : null, capacityBps: int(record.capacity_bps),
+      // `slots` is the (mid, track sid) pair list in `caps` order, so a cap belongs to a track instead of
+      // to the transport. Rows from a binary that predates it keep the single-slot reading (one managed
+      // track means the cap cannot belong to anything else) and refuse the multi-slot one.
+      const slots = [...String(record.slots ?? '').matchAll(/\("([^"]*)", "([^"]*)"\)/g)]
+        .map(match => ({ mid: match[1], sid: match[2] }));
+      grants.push({ atMs, engine, transport: record.transport, participant: null,
+        slots: slots.length ? slots : null, track: slots.length === 1 ? slots[0].sid : null,
+        rank: caps.length === 1 ? caps[0] : null, capSlots: caps.length,
+        transportMaxRank: caps.length ? Math.max(...caps) : null, caps,
+        capacityBps: int(record.capacity_bps),
         costBps: ladderCost(record.costs), nextProbeBps: int(record.next_probe_wire_bps),
         deficient: record.deficient === true, congested: record.congested === true });
       continue;
@@ -220,33 +228,52 @@ export function attributeCompletions({ completions, commits, toleranceMs = 6000 
  * wall (measured in run 510: a path still reading 960 while its active stream delivered 635), which would
  * report a delivery that is not happening. The active stream is therefore the one whose frame count grew,
  * and a tick where none grew reports a stalled path (`receivedWidth: null`) rather than a stale width.
+ *
+ * The fastest-growing stream is not necessarily the track under test: a peer carrying a second video (a
+ * screen share, or the same track arriving over another subscriber transport) grows faster and takes the
+ * verdict. So the winner is reported twice - overall and restricted to `trackIds` - and the displaced
+ * stream stays in `offTrackWinner`, so a red can name what would otherwise have been credited instead of
+ * only saying nothing arrived. When no candidate carries a `trackIdentifier` the two views coincide and
+ * `trackAttribution` reads 'absent', which is an unattributable rather than an attributed negative.
  */
-export function activeVideoDelivery(previousStats, currentStats) {
+export function activeVideoDelivery(previousStats, currentStats, { trackIds = null } = {}) {
   const before = new Map();
   for (const stat of previousStats ?? []) {
     if (stat?.type === 'inbound-rtp' && Number.isFinite(stat.ssrc)) before.set(stat.ssrc, stat);
   }
+  const known = trackIds instanceof Set ? trackIds : new Set(trackIds ?? []);
+  const hasTrackIds = known.size > 0;
+  let tracked = false;
   let best = null;
+  let measured = null;
   let maxObservedWidth = 0;
   for (const stat of currentStats ?? []) {
     if (stat?.type !== 'inbound-rtp' || !Number.isFinite(stat.ssrc) || !Number.isFinite(stat.frameWidth)) continue;
     maxObservedWidth = Math.max(maxObservedWidth, stat.frameWidth);
+    if (stat.trackIdentifier !== undefined) tracked = true;
     const frames = Number.isFinite(stat.framesReceived) ? stat.framesReceived : stat.framesDecoded;
     const prior = before.get(stat.ssrc);
     const priorFrames = prior ? (Number.isFinite(prior.framesReceived) ? prior.framesReceived : prior.framesDecoded) : undefined;
     const delta = Number.isFinite(frames) && Number.isFinite(priorFrames) ? frames - priorFrames : 0;
-    if (!best || delta > best.framesDelta) {
-      best = { ssrc: stat.ssrc, framesDelta: delta, receivedFrames: Number.isFinite(frames) ? frames : null,
-        receivedWidth: stat.frameWidth };
-    }
+    const decoded = Number.isFinite(stat.framesDecoded) && Number.isFinite(prior?.framesDecoded)
+      ? stat.framesDecoded - prior.framesDecoded : undefined;
+    const candidate = { ssrc: stat.ssrc, trackIdentifier: stat.trackIdentifier, framesDelta: delta,
+      receivedFrames: Number.isFinite(frames) ? frames : null, receivedWidth: stat.frameWidth, decodedDelta: decoded };
+    if (!best || candidate.framesDelta > best.framesDelta) best = candidate;
+    if ((!hasTrackIds || known.has(stat.trackIdentifier))
+      && (!measured || candidate.framesDelta > measured.framesDelta)) measured = candidate;
   }
   // Nothing advanced, so nothing is being delivered: the widths still sitting in the stats objects are what
   // each stream last showed, and reading one as the current delivery is how a paused path looks healthy.
-  if (!best || !(best.framesDelta > 0)) {
-    return { ssrc: null, framesDelta: 0, receivedFrames: best?.receivedFrames ?? null, receivedWidth: null,
-      maxObservedWidth, stalled: true };
+  const stalled = !best || !(best.framesDelta > 0);
+  const winner = stalled ? null : (hasTrackIds && measured ? measured : best);
+  if (!winner) {
+    return { ssrc: null, trackIdentifier: undefined, framesDelta: 0, receivedFrames: best?.receivedFrames ?? null,
+      receivedWidth: null, maxObservedWidth, stalled: true, trackAttribution: 'absent', offTrackWinner: null };
   }
-  return { ...best, maxObservedWidth, stalled: false };
+  return { ...winner, maxObservedWidth, stalled: false,
+    trackAttribution: tracked && hasTrackIds ? 'sid' : 'absent',
+    offTrackWinner: best.ssrc !== winner.ssrc && best.framesDelta > winner.framesDelta ? best : null };
 }
 
 /**
@@ -273,21 +300,61 @@ const stageDeadline = (deadlines, stage) => deadlines?.[stage] ?? null;
  *
  * `baseline` is measured, never assumed: rankPre/costPre come from the grants this path held before the
  * wall, layerWidths from the publisher's own coded frame sizes, widthPre from what the page presented.
+ *
+ * `measured` names the track the page actually measured (`{sid, trackId}`), because two of the four stages
+ * are otherwise credited by whatever the transport or the peer happened to be doing: an allocator `caps`
+ * array is positional over every managed video track on the subscriber transport, and a browser peer holds
+ * an inbound-rtp object per stream. Where the identity is unavailable the stage is reported unavailable
+ * rather than passed on a borrowed record.
  */
-export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records, observed, deadlines,
-  availability = {}, widthTolerance = 0.95 }) {
+export function evaluatePath({ client, baseline, measured = null, wallAtMs, restoreAtMs, records, observed,
+  deadlines, availability = {}, widthTolerance = 0.95 }) {
   const pathCommits = records.commits.filter(row => row.client === client).sort((a, b) => a.atMs - b.atMs);
   const pathGrants = records.grants.filter(row => row.client === client).sort((a, b) => a.atMs - b.atMs);
-  const pathDone = records.completions.filter(row => row.client === client).sort((a, b) => a.atMs - b.atMs);
+  // Probe ids are numbered per controller, so two subscribers can both run "probe 6". An id is only
+  // path-proof when this path bound it *and* no other path bound the same id in the same window - the
+  // clock is what separates them, so the check is per pairing rather than a global id census.
+  const bindingRows = (records.bindings ?? [])
+    .filter(row => row.client === client && row.probeId !== undefined).sort((a, b) => a.atMs - b.atMs);
+  const inWindow = (from, to) => to >= from - 1000 && to - from <= 6000;
+  const bindingOf = done => bindingRows.find(row => row.probeId === done.probeId
+    && inWindow(row.atMs, done.atMs)) ?? null;
+  const uniqueBindingOf = done => {
+    const hit = bindingOf(done);
+    if (!hit) return null;
+    const rival = (records.bindings ?? []).some(row => row.probeId === done.probeId && row.client !== client
+      && row.client !== null && row.client !== undefined && inWindow(row.atMs, done.atMs));
+    return rival ? null : hit;
+  };
+  const pathDone = records.completions
+    .filter(row => row.client === client || ((row.client === null || row.client === undefined)
+      && uniqueBindingOf(row) !== null))
+    .sort((a, b) => a.atMs - b.atMs);
+  const pathSsrcs = new Set(pathCommits.flatMap(row => row.ssrcs ?? []));
   const ticks = [...observed].sort((a, b) => a.atMs - b.atMs);
-  const sources = { commits: pathCommits.length, grants: pathGrants.length, completions: pathDone.length, ticks: ticks.length };
+  const sources = { commits: pathCommits.length, grants: pathGrants.length, completions: pathDone.length,
+    ticks: ticks.length, bindings: bindingRows.length };
   const missing = [];
   if (!pathGrants.length) missing.push('allocation-records-unbound-to-this-path');
   if (!ticks.length) missing.push('client-observations');
   if (missing.length) return { client, status: 'INSUFFICIENT', breakPoint: null, reason: missing.join('+'),
     lastObservedAtMs: ticks.at(-1)?.atMs ?? null, stages: {}, sources, unavailable: [] };
-  const rankPre = Math.max(-1, ...pathGrants.filter(row => row.atMs < wallAtMs && row.rank !== null).map(row => row.rank));
-  const costPre = Math.max(0, ...pathGrants.filter(row => row.atMs < wallAtMs && row.rank === rankPre)
+  // A grant belongs to this path's measured track only if the record says so: Go names the track on every
+  // allocation row, Rust names the slot list, and one managed video track leaves no room for doubt.
+  const slotOf = row => {
+    if (row.engine === 'go') return { rank: row.rank ?? null, basis: row.track ? 'per-track-record' : 'single-track' };
+    if (!row.slots?.length) {
+      if ((row.capSlots ?? 0) > 1) return { rank: null, basis: 'slots-unattributed' };
+      return { rank: row.rank ?? null, basis: 'single-slot' };
+    }
+    if (!measured?.sid) return { rank: null, basis: 'slots-unattributed' };
+    const index = row.slots.findIndex(slot => slot.sid === measured.sid);
+    return index >= 0 ? { rank: row.caps?.[index] ?? null, basis: 'named-slot' }
+      : { rank: null, basis: 'track-not-managed' };
+  };
+  const rankOf = row => slotOf(row).rank;
+  const rankPre = Math.max(-1, ...pathGrants.filter(row => row.atMs < wallAtMs && rankOf(row) !== null).map(rankOf));
+  const costPre = Math.max(0, ...pathGrants.filter(row => row.atMs < wallAtMs && rankOf(row) === rankPre)
     .map(row => row.costBps ?? 0));
   const under = pathCommits.filter(row => row.atMs >= wallAtMs && row.atMs <= restoreAtMs).map(row => row.committedBps);
   const floor = under.length ? Math.min(...under) : null;
@@ -310,17 +377,39 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
   // P1: this path's committed capacity climbed off the congestion floor, with a probe completion event
   // for that capacity just before it. A climb with no completion is an unexplained gauge move; a
   // completion with no climb committed nothing to this path.
+  // The pairing is deliberately narrow: the padding-binding record names the probe and the owner SSRC of
+  // the controller that ran it, so an id bound to exactly one path proves *this* path ran it. Failing
+  // that, the settled capacity has to be the value this path committed next. What is not evidence is
+  // "some completion for this path happened within 6s of some climb", which is what let a run-510-style
+  // gauge wobble read as a probe result; that reading survives only where no binding records exist at all.
   let p1 = null;
+  let p1Unpaired = null;
   for (let i = 1; i < pathCommits.length && !p1; i++) {
     const row = pathCommits[i];
     const prev = pathCommits[i - 1];
     if (row.atMs <= restoreAtMs || !(row.committedBps > prev.committedBps * 1.05)) continue;
     if (floor !== null && !(row.committedBps > floor)) continue;
-    const done = pathDone.find(each => each.capacityBps === row.committedBps && each.atMs <= row.atMs
-      && row.atMs - each.atMs <= 6000)
-      ?? pathDone.find(each => each.atMs <= row.atMs && row.atMs - each.atMs <= 6000 && each.capacityBps >= prev.committedBps);
-    if (done) p1 = { atMs: row.atMs, fromBps: prev.committedBps, toBps: row.committedBps, probeId: done.probeId,
-      completionAtMs: done.atMs, attribution: done.attribution ?? 'participant' };
+    const near = each => each.atMs <= row.atMs && row.atMs - each.atMs <= 6000;
+    const bound = pathDone.find(each => near(each) && uniqueBindingOf(each) !== null);
+    const exact = pathDone.find(each => near(each) && each.capacityBps === row.committedBps);
+    // The last tier is the one run 510's client-1 verdict was built on, so it stays narrow and labelled:
+    // only when the binary emits no binding records at all may an engine-level completion (capacity at or
+    // above the previous commit, within the pairing window) stand in for a probe result on this path.
+    const loose = (records.bindings?.length ?? 0) === 0 ? records.completions.find(each => near(each)
+      && each.capacityBps >= prev.committedBps
+      && (each.client === client || each.client === null || each.client === undefined)) : null;
+    const done = bound ?? exact ?? loose;
+    if (done) {
+      const hit = bound ? uniqueBindingOf(done) : null;
+      p1 = { atMs: row.atMs, fromBps: prev.committedBps, toBps: row.committedBps, probeId: done.probeId,
+        completionAtMs: done.atMs,
+        ...(hit ? { bindingAtMs: hit.atMs, bindingOwnerSsrc: hit.ssrc, probeLeadMs: done.atMs - hit.atMs } : {}),
+        // `done.attribution` is the continuity classifier's own label ('capacity-continuity' / 'unbound'),
+        // which says nothing about how this pairing was made - so the tier is named here instead.
+        attribution: bound ? 'probe-binding' : exact ? 'capacity-equality' : 'loose-fallback' };
+    } else if (!p1Unpaired) p1Unpaired = { atMs: row.atMs, fromBps: prev.committedBps, toBps: row.committedBps,
+      completionsNearby: pathDone.filter(near).length, bindingsNearby: bindingRows.filter(each =>
+        row.atMs >= each.atMs - 1000 && row.atMs - each.atMs <= 6000).length };
   }
   const postRises = pathCommits.filter((row, i) => i > 0 && row.atMs > restoreAtMs
     && row.committedBps > pathCommits[i - 1].committedBps * 1.05);
@@ -344,25 +433,37 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
       capacityPreBps: capacityPre, capacityAtRestoreBps: atRestore };
     unavailable.push(STAGES[0]);
   } else stages[STAGES[0]] = { ok: false, probative: true, floorBps: floor, postRestoreRises: postRises.length,
-    completionsAfterRestore: pathDone.filter(done => done.atMs > restoreAtMs).length,
+    pathCompletions: pathDone.length, unboundCompletions: records.completions.length - pathDone.length,
+    completionsAfterRestore: pathDone.filter(done => done.atMs > restoreAtMs).length, unpairedClimb: p1Unpaired,
     maxCommittedAfterRestore: Math.max(0, ...pathCommits.filter(row => row.atMs > restoreAtMs).map(row => row.committedBps)) };
-  // P2: the allocator re-granted the pre-wall rank on this path and stopped calling it deficient. Where it
-  // never did, the same records separate the causes: capacity that stayed below what the layer costs (a
-  // probe-rate limit) versus capacity at or above it while the grant stays low (withheld).
+  // P2: the allocator re-granted the pre-wall rank on this path's *measured track* and stopped calling it
+  // deficient. Where it never did, the same records separate the causes: capacity that stayed below what
+  // the layer costs (a probe-rate limit) versus capacity at or above it while the grant stays low
+  // (withheld) versus a grant that belongs to a different track on the same transport.
   const afterRestore = pathGrants.filter(row => row.atMs > restoreAtMs);
-  const p2 = afterRestore.find(row => row.rank !== null && row.rank >= rankPre && row.deficient === false) ?? null;
+  const states = afterRestore.map(row => ({ row, ...slotOf(row) }));
+  const attributable = states.filter(state => state.rank !== null);
+  const p2Basis = states.length ? [...new Set(states.map(state => state.basis))].join('+') : null;
+  // Several caps with no slot list, or a slot list the measured track is not in, say the transport granted
+  // *something*. Which track that was for is precisely what the record cannot support, so the stage is
+  // reported unattributable instead of being scored off the transport maximum.
+  const p2 = attributable.find(state => state.rank >= rankPre && state.row.deficient === false) ?? null;
   const ceiling = Math.max(0, ...afterRestore.map(row => row.capacityBps ?? row.requestedBps ?? 0));
   const grantAtRestore = pathGrants.filter(row => row.atMs <= restoreAtMs).at(-1) ?? null;
   const p2Probative = grantAtRestore !== null
-    && ((grantAtRestore.rank ?? -1) < rankPre || grantAtRestore.deficient === true);
-  stages[STAGES[1]] = p2 ? { ok: true, probative: p2Probative, atMs: p2.atMs, rank: p2.rank, capacityBps: p2.capacityBps,
-    engine: p2.engine }
+    && ((rankOf(grantAtRestore) ?? -1) < rankPre || grantAtRestore.deficient === true);
+  stages[STAGES[1]] = p2 ? { ok: true, probative: p2Probative, atMs: p2.row.atMs, rank: p2.rank,
+    capacityBps: p2.row.capacityBps, engine: p2.row.engine, attribution: p2.basis,
+    capSlots: p2.row.capSlots ?? null }
     : { ok: false, probative: p2Probative, rankPre, costPreBps: costPre, capacityCeilingBps: ceiling,
-      recordsAfterRestore: afterRestore.length,
-      bestRankAfterRestore: afterRestore.length ? Math.max(...afterRestore.map(row => row.rank ?? -1)) : null,
+      recordsAfterRestore: afterRestore.length, slotBasis: p2Basis, capSlots: Math.max(0, ...afterRestore.map(row => row.capSlots ?? 1)),
+      bestRankAfterRestore: attributable.length ? Math.max(...attributable.map(state => state.rank)) : null,
+      transportMaxRankAfterRestore: afterRestore.length
+        ? Math.max(...afterRestore.map(row => row.transportMaxRank ?? row.rank ?? -1)) : null,
       nextProbeBps: Math.max(0, ...afterRestore.map(row => row.nextProbeBps ?? 0)),
       neededBps: Math.max(0, ...afterRestore.map(row => row.neededBps ?? row.costBps ?? 0)),
       deficientRows: afterRestore.filter(row => row.deficient).length };
+  if (p2Basis === 'slots-unattributed' || p2Basis === 'track-not-managed') unavailable.push(STAGES[1]);
   // P3: the peer actually receives the granted layer. `rid` is absent on these legs (the SFU forwards one
   // spatial layer per SSRC without the header extension), so the coded frame size in inbound-rtp is the
   // layer identity, translated through the publisher's own layer geometry. A width that only appears in a
@@ -373,22 +474,70 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
   const wantWidth = baseline?.layerWidths?.[rankPre] ?? (baseline?.widthPre ? baseline.widthPre : undefined);
   const atTarget = row => wantWidth !== undefined && (row?.receivedWidth ?? 0) >= wantWidth * widthTolerance;
   const active = row => (row?.framesDelta ?? 0) >= 2;
+  // Two ways a target-width delivery can be real but not *this* path's: the growing stream is another
+  // track in the same peer, or it arrives over a subscriber transport this path never used. The first is
+  // what inverted run 510's client-1 chain, so the refusal has to be named rather than left as "no
+  // delivery", and the reader keeps the stream it displaced so the record shows what would have counted.
+  // An identity the page could not name is *unknown*, not a mismatch. The first real legs projected the
+  // measured track as `''` (livekit-client 2.23.0 has no public `Track.id`), and comparing that empty
+  // string against Chrome's per-stream `trackIdentifier` refused every delivery on the peer's own path.
+  const measuredTrackId = typeof measured?.trackId === 'string' && measured.trackId ? measured.trackId : null;
+  const onMeasuredTrack = row => row?.trackIdentifier === undefined || measuredTrackId === null
+    || row.trackIdentifier === measuredTrackId;
+  const onPathSsrc = row => !pathSsrcs.size || row?.ssrc === undefined || pathSsrcs.has(row.ssrc);
   const dipWindow = activity.filter(row => row.atMs >= wallAtMs && row.atMs <= restoreAtMs);
   const deliveredDip = wantWidth !== undefined && dipWindow.some(row => !atTarget(row) || !active(row));
   // A single frame at the target width is not a delivery: run 510's first client got one retransmitted
   // 960-coded frame 24s after the restore while the live stream was still at 318, and the sustained
   // delivery only began at 60s. The claim therefore needs the target width over consecutive samples.
   const p3Index = activity.findIndex((row, index) => row.atMs > restoreAtMs && atTarget(row) && active(row)
+    && onMeasuredTrack(row) && onPathSsrc(row)
     && atTarget(activity[index + 1]) && (activity[index + 1]?.framesDelta ?? 0) >= 1);
+  // The displaced stream needs the same sustained-delivery test the measured one does, run over *its* own
+  // series - the next tick's row is the measured track, so reusing it here would ask the wrong stream.
+  const displacedAt = row => row?.offTrackWinner && atTarget(row.offTrackWinner)
+    && (row.offTrackWinner.framesDelta ?? 0) >= 2;
+  const displaced = activity.find((row, index) => row.atMs > restoreAtMs && displacedAt(row)
+    && displacedAt(activity[index + 1]) && (activity[index + 1]?.offTrackWinner?.framesDelta ?? 0) >= 1)?.offTrackWinner ?? null;
+  const offTrack = activity.find(row => row.atMs > restoreAtMs && atTarget(row) && active(row)
+    && !onMeasuredTrack(row));
+  const offSsrc = activity.find(row => row.atMs > restoreAtMs && atTarget(row) && active(row)
+    && !onPathSsrc(row));
+  const offPath = offTrack ?? offSsrc ?? null;
+  // The refusal has to name the predicate that actually rejected the stream. Reporting a track-identity
+  // miss as an off-path SSRC produced a row whose own `pathSsrcs` listed the delivered SSRC, which is a
+  // claim about the server that its evidence contradicts.
+  const p3Refused = p3Index !== -1 ? null : displaced || offTrack
+    ? 'DELIVERY-NOT-ON-MEASURED-TRACK' : offSsrc ? 'DELIVERY-NOT-ON-PATH-SSRC' : null;
   const p3 = p3Index === -1 ? null : activity[p3Index];
+  // Join the delivery back to the allocator's own record: the last pass at or before the delivery instant is
+  // what this transport said it had granted *this track* when those frames arrived. A measured
+  // uplink-constrained leg filed a 3s burst of 960-coded frames while that record still read `caps=[0]`
+  // deficient, 27s before the rank-2 pass - so the media cannot stand as evidence of the commit it is meant
+  // to follow, and the row has to say which side of the grant it landed on rather than only that the order
+  // is wrong.
+  const grantAtDelivery = p3 ? pathGrants.filter(row => row.atMs <= p3.atMs).at(-1) ?? null : null;
+  const rankAtDelivery = grantAtDelivery ? slotOf(grantAtDelivery).rank : null;
   const tickAtRestore = activity.filter(row => row.atMs <= restoreAtMs).at(-1) ?? null;
   // Depression has to be seen, not assumed: a read that begins at the restore instant has no before-state,
   // so the climb it shows cannot be attributed to the wall lifting.
   const p3Probative = tickAtRestore !== null && (!atTarget(tickAtRestore)
     || (Number.isFinite(tickAtRestore.framesDelta) && tickAtRestore.framesDelta < 2));
   stages[STAGES[2]] = p3 ? { ok: true, atMs: p3.atMs, receivedWidth: p3.receivedWidth, framesDelta: p3.framesDelta,
+    ssrc: p3.ssrc ?? null, trackIdentifier: p3.trackIdentifier ?? null, decodedDelta: p3.decodedDelta ?? null,
+    rankAtDelivery, deficientAtDelivery: grantAtDelivery?.deficient ?? null,
+    deliveryFromRecordedGrant: rankAtDelivery !== null && rankAtDelivery >= rankPre
+      && grantAtDelivery.deficient === false,
+    // `absent` means the page could not name the measured track, so this delivery is credited at peer level
+    // rather than per track - the degradation has to be visible in the row, not assumed away.
+    trackAttribution: p3.trackAttribution ?? 'absent', measuredTrackKnown: measuredTrackId !== null,
     wantWidth, probative: p3Probative, state: deliveredDip ? 'regained' : 'never-lost' }
-    : { ok: false, wantWidth: wantWidth ?? null, rankPre, dipped: deliveredDip,
+    : { ok: false, wantWidth: wantWidth ?? null, rankPre, dipped: deliveredDip, refused: p3Refused,
+      displacedDelivery: displaced, offPathDelivery: offPath && offPath !== displaced ? { ssrc: offPath.ssrc,
+        trackIdentifier: offPath.trackIdentifier ?? null, receivedWidth: offPath.receivedWidth,
+        framesDelta: offPath.framesDelta, onPathSsrc: onPathSsrc(offPath), onMeasuredTrack: onMeasuredTrack(offPath) }
+        : null,
+      pathSsrcs: [...pathSsrcs].slice(0, 8),
       probative: p3Probative,
       staleTail: wantWidth !== undefined && activity.some(row => row.atMs > restoreAtMs
         && !active(row) && (row.maxObservedWidth ?? row.receivedWidth ?? 0) >= wantWidth * widthTolerance),
@@ -404,10 +553,13 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
   const presAtRestore = activity.filter(row => row.atMs <= restoreAtMs).at(-1) ?? null;
   const p4Probative = presAtRestore !== null && ((presAtRestore.presentedWidth ?? 0) < widthPre * widthTolerance
     || (Number.isFinite(presAtRestore.presentedDelta) && presAtRestore.presentedDelta <= 0));
+  const receivedNotDecoded = activity.some(row => row.atMs > restoreAtMs && atTarget(row)
+    && (row.framesDelta ?? 0) >= 2 && row.decodedDelta === 0);
   stages[STAGES[3]] = p4 ? { ok: true, atMs: p4.atMs, presentedFrames: p4.presentedFrames,
     presentedWidth: p4.presentedWidth, probative: p4Probative,
     state: presentedLost ? 'regained' : 'never-lost' }
     : { ok: false, probative: p4Probative, needPresentedFramesAbove: baseFrames, widthPre,
+      encodedReceivedNotDecoded: receivedNotDecoded,
       lastPresentedFrames: ticks.at(-1)?.presentedFrames ?? 0, lastPresentedWidth: ticks.at(-1)?.presentedWidth ?? null };
   // A stage the path was not depressed on at the restore instant carries no recovery evidence, and the
   // client-side stages are only resolved to the sampling interval, so the sequence claim is checked over
@@ -420,16 +572,26 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
   const lastAt = ticks.at(-1)?.atMs ?? restoreAtMs;
   let breakPoint = firstMissing;
   let reason = 'chain-closed';
-  if (firstMissing === STAGES[0]) reason = stages[firstMissing].completionsAfterRestore === 0 ? 'NO-PROBE-COMPLETION'
+  if (firstMissing === STAGES[0]) reason = !stages[firstMissing].pathCompletions
+    ? (records.completions.length ? 'NO-COMPLETION-ATTRIBUTED-TO-PATH' : 'NO-PROBE-COMPLETION')
     : stages[firstMissing].postRestoreRises === 0 ? 'COMMITTED-CAPACITY-FLAT' : 'COMPLETION-NOT-PAIRED-TO-RISE';
   else if (firstMissing === STAGES[1]) reason = !afterRestore.length ? 'NO-ALLOCATION-RECORD-AFTER-RESTORE'
+    : p2Basis === 'slots-unattributed' ? 'GRANT-SLOTS-UNATTRIBUTABLE'
+    : p2Basis === 'track-not-managed' ? 'MEASURED-TRACK-NOT-MANAGED'
     : costPre > 0 && ceiling < costPre ? 'COMMIT-RATE-LIMITED' : 'ALLOCATOR-WITHHELD';
   else if (firstMissing === STAGES[2]) reason = !wantWidth ? 'LAYER-GEOMETRY-UNKNOWN'
-    : stages[STAGES[2]].staleTail ? 'STALE-TAIL-NOT-ACTIVE' : 'GRANTED-LAYER-NOT-DELIVERED';
-  else if (firstMissing === STAGES[3]) reason = stages[STAGES[2]].ok ? 'DECODE-STALL' : 'PRESENTATION-WIDTH-NEVER-RESTORED';
-  else if (!ordered) {
-    breakPoint = reached.find((stage, index) => index > 0 && stages[reached[index - 1]].atMs > stages[stage].atMs + samplingMs)
-      ?? STAGES.at(-1);
+    : stages[STAGES[2]].refused ?? (stages[STAGES[2]].staleTail ? 'STALE-TAIL-NOT-ACTIVE'
+      : 'GRANTED-LAYER-NOT-DELIVERED');
+  else if (firstMissing === STAGES[3]) reason = !stages[STAGES[2]].ok ? 'PRESENTATION-WIDTH-NEVER-RESTORED'
+    : stages[STAGES[3]].encodedReceivedNotDecoded ? 'ENCODED-RECEIVED-NOT-DECODED' : 'DECODE-STALL';
+  const inversionIndex = reached.findIndex((stage, index) => index > 0
+    && stages[reached[index - 1]].atMs > stages[stage].atMs + samplingMs);
+  // Which pair actually conflicts, named in the row: a P2>P3 inversion crosses the allocator's own log clock
+  // and the page's tick clock (both unix-ms, so it is a real event order), while an inversion between two
+  // client-side stages is bounded by the sampling interval and reads differently.
+  const invertedPair = inversionIndex > 0 ? `${reached[inversionIndex - 1]}>${reached[inversionIndex]}` : null;
+  if (firstMissing === null && !ordered) {
+    breakPoint = inversionIndex > 0 ? reached[inversionIndex] : STAGES.at(-1);
     reason = 'STAGE-ORDER-INVERTED';
   }
   const status = !ordered ? 'FAIL' : firstMissing === null ? (unavailable.length ? 'PARTIAL' : 'PASS') : 'FAIL';
@@ -438,7 +600,8 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
   // subscriber probe record, a seed-pinned path has no detector-owned capacity), so the stage is not
   // counted as an event.
   const nonProbative = STAGES.filter(stage => !unavailable.includes(stage) && !reached.includes(stage));
-  return { client, status, breakPoint, reason, unavailable, nonProbative, ordered, samplingMs,
+  return { client, status, breakPoint, reason, invertedPair, unavailable, nonProbative, ordered, samplingMs,
+    measuredTrackSid: measured?.sid ?? null, measuredTrackId: measured?.trackId ?? null,
   lastObservedAtMs: lastAt,
   aligned: status === 'PASS' && reached.length === STAGES.length, overdue: typeof breakPoint === 'string'
     && stageDeadline(deadlines, breakPoint) !== null && lastAt - restoreAtMs >= stageDeadline(deadlines, breakPoint),
@@ -456,9 +619,11 @@ export function stageAvailability(records, engine) {
 }
 
 export function evaluateRecoveryChain({ clients, engine = 'rust', wallAtMs, restoreAtMs, records, ticksByClient,
-  baselines, deadlines, binding = null }) {
+  baselines, measuredTracks = null, deadlines, binding = null }) {
   const availability = stageAvailability(records, engine);
-  const paths = clients.map(client => evaluatePath({ client, baseline: baselines?.[client], wallAtMs, restoreAtMs,
+  const paths = clients.map(client => evaluatePath({ client, baseline: baselines?.[client],
+    measured: measuredTracks?.get ? measuredTracks.get(client) : measuredTracks?.[client] ?? null,
+    wallAtMs, restoreAtMs,
     records, observed: ticksByClient.get(client) ?? [], deadlines, availability }));
   const statuses = paths.map(path => path.status);
   const status = statuses.includes('FAIL') ? 'FAIL'
@@ -466,6 +631,7 @@ export function evaluateRecoveryChain({ clients, engine = 'rust', wallAtMs, rest
     : statuses.includes('PARTIAL') && !statuses.includes('INSUFFICIENT') ? 'PARTIAL' : 'INSUFFICIENT';
   return { status, paths, stages: STAGES, engine, availability, census: records.census ?? {},
     completions: records.completions.length, commits: records.commits.length, grants: records.grants.length,
+    bindings: records.bindings?.length ?? 0,
     binding: binding?.table ?? null, attribution: records.attribution ?? null };
 }
 
@@ -512,6 +678,34 @@ export class RecoveryChainTracker {
     return evaluateRecoveryChain({ ...this.options, records: this.records, ticksByClient: this.ticksByClient,
       binding: { table: this.bindingTable } });
   }
+
+  // The exact input set the last `build()` scored, in JSON-safe form. A control that claims the reader
+  // discriminates has to re-score the bytes the leg scored, not a re-derivation from a checkout, so this
+  // is filed next to the row. Maps become objects with string keys and `replayCapture` inverts that; the
+  // per-row `client` joins are already resolved by `ingest`, so a replay never needs the log again.
+  capture() {
+    return { schema: 1, engine: this.options.engine, clients: this.options.clients,
+      wallAtMs: this.options.wallAtMs, restoreAtMs: this.options.restoreAtMs, deadlines: this.options.deadlines,
+      baselines: this.options.baselines ?? null, binding: this.bindingTable,
+      measuredTracks: Object.fromEntries(this.options.measuredTracks ?? []),
+      ssrcToClient: Object.fromEntries([...(this.options.ssrcToClient ?? [])].map(([ssrc, client]) => [String(ssrc), client])),
+      participantToClient: Object.fromEntries(this.options.participantToClient ?? []),
+      records: this.records, ticks: Object.fromEntries(this.ticksByClient) };
+  }
+}
+
+/** Re-score a `capture()` from the other side, with no server log and no browser in the loop. */
+export function replayCapture(capture) {
+  const records = { commits: capture.records.commits ?? [], completions: capture.records.completions ?? [],
+    grants: capture.records.grants ?? [], bindings: capture.records.bindings ?? [],
+    census: capture.records.census ?? {}, attribution: capture.records.attribution ?? null };
+  const chain = evaluateRecoveryChain({ clients: capture.clients, engine: capture.engine,
+    wallAtMs: capture.wallAtMs, restoreAtMs: capture.restoreAtMs, deadlines: capture.deadlines,
+    baselines: capture.baselines ?? null,
+    measuredTracks: new Map(Object.entries(capture.measuredTracks ?? {}).map(([client, row]) => [Number(client), row])),
+    records, ticksByClient: new Map(Object.entries(capture.ticks ?? {}).map(([client, rows]) => [Number(client), rows])),
+    binding: { table: capture.binding ?? null } });
+  return { ...chain, clock: capture.clock ?? null, wallAtMs: capture.wallAtMs, restoreAtMs: capture.restoreAtMs };
 }
 
 // Gate clauses kept apart from the evaluation so the leg files its row before throwing, and so the
@@ -550,12 +744,19 @@ export const rustFeedback = (atMs, committedBps, audioSsrc, videoSsrc, rtxSsrc) 
   line(atMs, 'livekit.rtc_media::feedback', 'remote feedback sample', { mode: 'ReceiverEstimate',
     receiver_estimate_bps: 900000, committed_capacity_bps: committedBps, remb_owner: '"3"', remb_ssrc: `Some(${videoSsrc})`,
     streams: `[("0", ${audioSsrc}, 0, 0, 0, 0, 100, false, true), ("3", ${videoSsrc}, ${rtxSsrc}, 0, 0, 0, 200, true, true)]` });
-export const rustAlloc = (atMs, transport, capacityBps, caps, { deficient = false, congested = false, costBps = 1800000, nextProbeBps } = {}) =>
+export const rustAlloc = (atMs, transport, capacityBps, caps, { deficient = false, congested = false, costBps = 1800000, nextProbeBps, slots = null } = {}) =>
   line(atMs, 'livekit.rtc_media::forward', 'alloc cost sample', { transport: String(transport),
     capacity_bps: capacityBps === undefined ? 'None' : `Some(${capacityBps})`, constrained_bps: 'None', allocated_bps: 1000,
     video_budget_bps: 'None', caps: `[${caps.join(', ')}]`, deficient, congested,
+    ...(slots ? { slots: `[${slots.map(slot => `("${slot.mid}", "${slot.sid}")`).join(', ')}]` } : {}),
     next_probe_wire_bps: nextProbeBps === undefined ? 'None' : `Some(${nextProbeBps})`,
     costs: `[([160000, 450000, ${costBps}], [160000, 450000, ${costBps}], [160000, 450000, ${costBps}])]` });
+// The controller that runs a probe names it and the SSRC it padded, so this is the only record that ties a
+// probe id to a subscriber path instead of to a capacity value.
+export const rustBinding = (atMs, probeId, videoSsrc, audioSsrc, rtxSsrc) =>
+  line(atMs, 'livekit.rtc_media::feedback', 'remote probe padding binding', { probe_id: probeId,
+    bound: '"3"', owner_ssrc: `Some(${videoSsrc})`, burst_bytes: 8192, video_mids: '["3"]',
+    inventory: `[("0", ${audioSsrc}, 0, 0, 0, 0, 100, false, true), ("3", ${videoSsrc}, ${rtxSsrc}, 0, 0, 0, 200, true, true)]` });
 export const goProbeResult = (atMs, participant, channelCapacity, probeId = 1, transport = 'PUBLISHER') =>
   line(atMs, 'livekit.transport.cc', 'stream allocator: probe result', { participant, transport,
     activeProbeClusterId: probeId, probeSignal: 'NOT_CONGESTING', channelCapacity });
@@ -569,9 +770,13 @@ export const goAllocation = (atMs, participant, track, spatial, { costBps = 1800
       DistanceToDesired: deficient ? 1 : 0 } });
 
 // SSRC spaces are deliberately far apart: a primary SSRC of one path must not collide with the RTX SSRC
-// of another, which is exactly the mis-join this mapping has to survive.
-export const SCENARIO_PATHS = [{ client: 0, audioSsrc: 7001, videoSsrc: 7101, rtxSsrc: 9101, transport: '1' },
-  { client: 1, audioSsrc: 7002, videoSsrc: 7201, rtxSsrc: 9201, transport: '2' }];
+// of another, which is exactly the mis-join this mapping has to survive. `otherSsrc`/`otherSid` name the
+// second video the same subscriber peer can carry, which is what a foreign-track delivery is made of.
+export const SCENARIO_PATHS = [{ client: 0, audioSsrc: 7001, videoSsrc: 7101, rtxSsrc: 9101, transport: '1',
+  otherSsrc: 7301, otherSid: 'TR_0s', otherTrackId: 'track-share-0' },
+  { client: 1, audioSsrc: 7002, videoSsrc: 7201, rtxSsrc: 9201, transport: '2',
+    otherSsrc: 7401, otherSid: 'TR_1s', otherTrackId: 'track-share-1' }];
+export const measuredTrack = path => ({ sid: `TR_${path.client}`, trackId: `track-main-${path.client}` });
 const LAYER_WIDTHS = [318, 635, 960];
 // Re-derived from the measured green distribution of run 510 (filed CI artefacts, un_510): the probe
 // completion landed 3.1-10.6s after the restore and the layer commit 43.5-58.7s after it, while the leg
@@ -591,21 +796,40 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
   restoreRankAfterMs = null, rankAfterRestore = 1, deliveredWidth = 960, presented = 'grows',
   completions = true, bindableCapacity = true, widthBeforeGrant = null, capacitySeries = null,
   pinnedSeed = false, sameSeries = false, deliverAfterMs = null, frozenTail = false, neverLostWidth = null,
-  seedPath = null, silentAfterRestore = false, lastTickMs = 70000 } = {}) {
+  seedPath = null, silentAfterRestore = false, lastTickMs = 70000,
+  emitBindings = engine === 'rust', bindingIds = 'shared', completionShift = 0, siblingSlots = 0,
+  slotsNamed = siblingSlots > 0, grantSibling = false, measuredSlotAbsent = false, foreignTrack = false,
+  offPathSsrc = false, receivedNotDecoded = false, unknownTrackId = false,
+  foreignIdOnPathSsrc = false } = {}) {
   const wallAtMs = now;
   const restoreAtMs = now + 18000;
   const ssrcToClient = new Map();
   const participantToClient = new Map();
   const baselines = {};
+  const measuredTracks = new Map();
   const lines = [];
   const ticks = [];
+  // A stats object is what the client-side stages are actually built from, so the arms that turn on *which
+  // stream* grew emit these and let `activeVideoDelivery` pick the winner, exactly as the leg does.
+  const stat = (ssrc, trackIdentifier, frameWidth, frames, decoded = frames) =>
+    ({ type: 'inbound-rtp', ssrc, trackIdentifier, frameWidth, framesReceived: frames, framesDecoded: decoded });
   for (const path of SCENARIO_PATHS) {
     ssrcToClient.set(path.audioSsrc, path.client);
     ssrcToClient.set(path.videoSsrc, path.client);
+    if (path.otherSsrc) ssrcToClient.set(path.otherSsrc, path.client);
     participantToClient.set(`client-${path.client}`, path.client);
     baselines[path.client] = { layerWidths: LAYER_WIDTHS, widthPre: 960 };
     const identity = `client-${path.client}`;
-    const track = `TR_${path.client}`;
+    const measured = measuredTrack(path);
+    measuredTracks.set(path.client, unknownTrackId ? { sid: measured.sid, trackId: '' } : measured);
+    const track = measured.sid;
+    // The allocator's `caps` is positional over every managed video track on the subscriber transport, so
+    // the fixture has to be able to put a sibling on the same transport that took a different grant.
+    const slotSids = slotsNamed && !measuredSlotAbsent
+      ? [track, ...Array.from({ length: siblingSlots }, (_, i) => `${path.otherSid}${i}`)]
+      : slotsNamed && measuredSlotAbsent ? Array.from({ length: Math.max(1, siblingSlots) }, (_, i) => `${path.otherSid}${i}`)
+        : null;
+    const siblingCount = slotSids ? slotSids.length - (slotSids.includes(track) ? 1 : 0) : 0;
     // Run 510 gave each path its own capacity ladder; identical series would make the transport join
     // ambiguous, which is exercised by its own arm rather than being the default fixture.
     // Unbinding means the alloc record shares no capacity value with the feedback series, which is the
@@ -616,6 +840,11 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
     const seeded = seedPath === 'all' || seedPath === path.client;
     const capacityAt = step => (capacitySeries ? Math.round(capacitySeries[step] * (sameSeries ? 1 : 1 + 0.05 * path.client))
       : Math.round(25000 * 2.2 ** step * (sameSeries ? 1 : 1 + 0.05 * path.client))) + shift;
+    const rustSlots = slotSids ? slotSids.map((sid, i) => ({ mid: i === 0 ? '3' : `5${i}`, sid })) : null;
+    // Unnamed siblings still widen the positional `caps` list - that is the shape the reader must refuse,
+    // so the count of slots and the presence of names are separate knobs.
+    const capsOf = (own, sibling) => rustSlots ? slotSids.map(sid => sid === track ? own : sibling)
+      : [own, ...Array.from({ length: siblingSlots }, () => sibling)];
     if (engine === 'go') {
       lines.push(goAllocation(wallAtMs - 8000, identity, track, 2, { deficient: false }));
       lines.push(goAllocation(wallAtMs + 2000, identity, track, seeded ? 2 : 0, seeded ? { deficient: false }
@@ -623,10 +852,12 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
       if (completions && !seeded) lines.push(goProbeResult(wallAtMs + 2000, identity, 25000));
     } else {
       lines.push(rustFeedback(wallAtMs - 8000, 100000000, path.audioSsrc, path.videoSsrc, path.rtxSsrc));
-      lines.push(rustAlloc(wallAtMs - 8000, path.transport, 100000000 + shift, [2], { deficient: false }));
+      lines.push(rustAlloc(wallAtMs - 8000, path.transport, 100000000 + shift, capsOf(2, 2),
+        { deficient: false, slots: rustSlots }));
       lines.push(rustFeedback(wallAtMs + 2000, seeded ? 100000000 : 25000, path.audioSsrc, path.videoSsrc, path.rtxSsrc));
-      lines.push(rustAlloc(wallAtMs + 2000, path.transport, (seeded ? 100000000 : 25000) + shift, seeded ? [2] : [0],
-        seeded ? {} : { deficient: true, congested: true }));
+      lines.push(rustAlloc(wallAtMs + 2000, path.transport, (seeded ? 100000000 : 25000) + shift,
+        seeded ? capsOf(2, 2) : capsOf(0, grantSibling ? 2 : 0),
+        seeded ? { slots: rustSlots } : { deficient: !grantSibling, congested: !grantSibling, slots: rustSlots }));
     }
     for (let step = 1; step <= 7; step++) {
       // The pinned-seed path keeps its pre-wall estimate for its first samples, which is the shape that
@@ -635,7 +866,11 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
       const capacity = pinned ? 100000000 : capacityAt(step);
       if (!pinned && capacity > probeCeilingBps) break;
       const rank = pinned ? 2 : restoreRankAfterMs !== null && step * 5000 >= restoreRankAfterMs ? 2 : rankAfterRestore;
-      const deficient = rank !== 2;
+      // `own` is what this path's measured track was granted and `rank` what the transport granted overall;
+      // they only differ once a sibling track is on the same transport.
+      const own = pinned || !grantSibling ? rank : rankAfterRestore;
+      const deficient = own !== 2 && !grantSibling;
+      const probeId = bindingIds === 'distinct' ? step + 100 * path.client : step;
       for (let sample = 0; sample < SAMPLES_PER_STEP; sample++) {
         const atMs = restoreAtMs + step * 5000 + sample * 200;
         if (engine === 'go') {
@@ -649,10 +884,17 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
           lines.push(goAllocation(atMs, identity, track, rank, { deficient, neededBps: deficient ? 1800000 : 0,
             requestedBps: Math.min(capacity, 1800000) }));
         } else {
-          if (completions && !seeded) lines.push(rustSettled(atMs, step, capacity));
+          if (completions && !seeded) {
+            lines.push(rustSettled(atMs, probeId, capacity + completionShift));
+            // The padding is sent before the outcome is judged, so the binding lands earlier than the
+            // completion it names - which is what the pairing window has to survive.
+            if (emitBindings) {
+              lines.push(rustBinding(atMs - 900, probeId, path.videoSsrc, path.audioSsrc, path.rtxSsrc));
+            }
+          }
           lines.push(rustFeedback(atMs, capacity, path.audioSsrc, path.videoSsrc, path.rtxSsrc));
-          lines.push(rustAlloc(atMs, path.transport, capacity + shift, [rank],
-            { deficient, congested: rank !== 2, nextProbeBps: deficient ? 2168148 : undefined }));
+          lines.push(rustAlloc(atMs, path.transport, capacity + shift, capsOf(own, rank),
+            { deficient, congested: own !== 2, nextProbeBps: deficient ? 2168148 : undefined, slots: rustSlots }));
         }
       }
     }
@@ -671,22 +913,78 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
       const width = untouched || frozenTail || preWall ? deliveredWidth : inWindow ? neverLostWidth ?? 318
         : grantedBack ? deliveredWidth : widthBeforeGrant ?? 635;
       const flowing = untouched || !frozenTail || preWall;
-      return { client: path.client, receivedWidth: width, receivedFrames: flowing ? 100 + (t + 20) * 8 : 100,
+      const row = { client: path.client, receivedWidth: width, receivedFrames: flowing ? 100 + (t + 20) * 8 : 100,
         presentedFrames: presented === 'grows' && flowing ? 400 + (t + 20) * 15 : 400,
         presentedWidth: presented === 'grows' ? width : 635 };
+      // The three delivery arms differ only in *which* inbound-rtp object grew, so they have to be built
+      // from stats rather than from the resolved row - otherwise the arm asserts the fixture's own answer.
+      if (foreignTrack || offPathSsrc || receivedNotDecoded || unknownTrackId || foreignIdOnPathSsrc) {
+        const ownWidth = untouched || preWall ? deliveredWidth : inWindow ? 318 : 635;
+        const frames = 100 + (t + 20) * 8;
+        if (foreignTrack) {
+          // A second video in the same peer (a screen share) takes the top layer while the track under
+          // test stays one rung down; the fastest-growing stream is not the measured one.
+          row.streams = [stat(path.videoSsrc, measuredTrack(path).trackId, ownWidth, frames),
+            stat(path.otherSsrc, path.otherTrackId, deliveredWidth, 100 + (t + 20) * 40)];
+        } else if (offPathSsrc) {
+          // Same track identity, an SSRC this subscriber path never committed - the delivery is real but
+          // belongs to another transport, so crediting it would reuse the run-510 mistake in the other
+          // direction.
+          row.streams = [stat(path.otherSsrc + 900, measuredTrack(path).trackId,
+            untouched || preWall || grantedBack ? deliveredWidth : ownWidth, 100 + (t + 20) * 40)];
+        } else if (unknownTrackId || foreignIdOnPathSsrc) {
+          // Same stimulus, different reader knowledge: the growing stream is this path's own SSRC carrying
+          // a MediaStreamTrack-style id. When the measured track was projected as empty (`unknownTrackId`,
+          // the shape the first real legs recorded) the id is *unknown* and the delivery counts; when the
+          // measured id is known and different (`foreignIdOnPathSsrc`) only the identity predicate rejects,
+          // so the refusal must not claim an off-path transport.
+          row.streams = [stat(path.videoSsrc, `mst-${path.client}`,
+            untouched || preWall || grantedBack ? deliveredWidth : ownWidth, frames)];
+        } else {
+          // framesReceived climbs at the granted width while framesDecoded stops moving: the encoder's
+          // output arrived and nothing was decoded or painted.
+          row.streams = [stat(path.videoSsrc, measuredTrack(path).trackId,
+            untouched || preWall || grantedBack ? deliveredWidth : ownWidth, frames, preWall ? frames : 4_000)];
+        }
+      }
+      return row;
     }) });
   }
   return { engine, wallAtMs, restoreAtMs, deadlines: DEADLINES, ssrcToClient, participantToClient, baselines,
-    lines, ticks, clients: SCENARIO_PATHS.map(path => path.client) };
+    measuredTracks, lines, ticks, clients: SCENARIO_PATHS.map(path => path.client) };
+}
+
+export function buildTracker(scenario) {
+  const tracker = new RecoveryChainTracker({ clients: scenario.clients, engine: scenario.engine,
+    wallAtMs: scenario.wallAtMs, restoreAtMs: scenario.restoreAtMs, deadlines: scenario.deadlines,
+    ssrcToClient: scenario.ssrcToClient, participantToClient: scenario.participantToClient,
+    baselines: scenario.baselines, measuredTracks: scenario.measuredTracks });
+  tracker.ingest(scenario.lines);
+  const previous = new Map();
+  for (const tick of scenario.ticks) {
+    tracker.tick(tick.atMs, new Map(tick.rows.map(row => {
+      if (!row.streams) return [row.client, row];
+      const measured = scenario.measuredTracks?.get(row.client);
+      const { streams, ...rest } = row;
+      const delivery = activeVideoDelivery(previous.get(row.client) ?? [], streams,
+        { trackIds: measured?.trackId ? [measured.trackId] : null });
+      previous.set(row.client, streams);
+      return [row.client, { ...rest, ...delivery }];
+    })));
+  }
+  return tracker;
 }
 
 export function runScenario(scenario) {
-  const tracker = new RecoveryChainTracker({ clients: scenario.clients, engine: scenario.engine,
-    wallAtMs: scenario.wallAtMs, restoreAtMs: scenario.restoreAtMs, deadlines: scenario.deadlines,
-    ssrcToClient: scenario.ssrcToClient, participantToClient: scenario.participantToClient, baselines: scenario.baselines });
-  tracker.ingest(scenario.lines);
-  for (const tick of scenario.ticks) tracker.tick(tick.atMs, new Map(tick.rows.map(row => [row.client, row])));
-  return tracker.build();
+  return buildTracker(scenario).build();
+}
+
+// A scenario replayed through the same capture/replay pair a filed leg row uses. The controls need an input
+// set that CI can rebuild without a browser, and a capture whose replay drifted from its own build would
+// make every control a claim about the reader's serialisation instead of about its predicates.
+export function scenarioCapture(scenario) {
+  const tracker = buildTracker(scenario);
+  return { chain: tracker.build(), capture: { ...tracker.capture(), clock: scenario.clock ?? null } };
 }
 
 // Each row is a fixture that must move the chain to the declared verdict, breakpoint and reason, and must
@@ -694,7 +992,12 @@ export function runScenario(scenario) {
 // vacuous-pass this table exists to catch, so it is exported for `node --test` rather than kept behind
 // the CLI flag.
 export const CHAIN_ARMS = {
-green: [recoveryScenario({ restoreRankAfterMs: 30000 }), 'PASS', null, null, null, 0],
+green: [recoveryScenario({ restoreRankAfterMs: 30000 }), 'PASS', null, null,
+  // Probe ids are numbered per controller, so two subscribers running "probe 6" at the same instant make
+  // the padding binding ambiguous by construction. Naming the route that closed P1 keeps the green arm
+  // honest: it is capacity continuity here, not the binding, and `p1ProbeBinding` is the arm for that.
+  chain => chain.paths.every(path => path.stages[STAGES[0]].attribution === 'capacity-equality'
+    && path.stages[STAGES[2]].deliveryFromRecordedGrant === true && path.invertedPair === null), 0],
   rateLimited: [recoveryScenario({ probeCeilingBps: 1621392 }), 'FAIL', STAGES[1], 'COMMIT-RATE-LIMITED', null, 3],
   withheld: [recoveryScenario({}), 'FAIL', STAGES[1], 'ALLOCATOR-WITHHELD', null, 3],
   noCompletion: [recoveryScenario({ completions: false, restoreRankAfterMs: 40000 }), 'FAIL', STAGES[0], 'NO-PROBE-COMPLETION', null, 3],
@@ -708,7 +1011,14 @@ green: [recoveryScenario({ restoreRankAfterMs: 30000 }), 'PASS', null, null, nul
     chain => chain.paths.every(path => path.ordered && path.stages[STAGES[2]].state === 'never-lost'
       && path.stages[STAGES[2]].probative === false), 1],
   decodeStall: [recoveryScenario({ presented: 'frozen', restoreRankAfterMs: 25000 }), 'FAIL', STAGES[3], 'DECODE-STALL', null, 3],
-  orderInverted: [recoveryScenario({ restoreRankAfterMs: 25000, deliverAfterMs: 10000 }), 'FAIL', STAGES[2], 'STAGE-ORDER-INVERTED', null, 3],
+  orderInverted: [recoveryScenario({ restoreRankAfterMs: 25000, deliverAfterMs: 10000 }), 'FAIL', STAGES[2], 'STAGE-ORDER-INVERTED',
+    // The inversion has to name the pair it broke on, and the delivered burst has to be recorded as riding
+    // a grant the allocator never made at that instant - otherwise the row says only "out of order" and the
+    // two different causes (media ahead of the record vs a client-clock wobble) collapse into one.
+    chain => chain.paths.every(path => path.invertedPair === `${STAGES[1]}>${STAGES[2]}`
+      && path.stages[STAGES[2]].deliveryFromRecordedGrant === false
+      && Number.isFinite(path.stages[STAGES[2]].rankAtDelivery)
+      && path.stages[STAGES[2]].rankAtDelivery < path.rankPre), 3],
   unboundPath: [recoveryScenario({ bindableCapacity: false }), 'INSUFFICIENT', null, null, null, 3],
   pinnedSeed: [recoveryScenario({ pinnedSeed: true, restoreRankAfterMs: 30000 }), 'PASS', null, null,
     chain => chain.binding.length === 2 && chain.binding.every(row => row.verdict === 'bound')
@@ -739,6 +1049,82 @@ green: [recoveryScenario({ restoreRankAfterMs: 30000 }), 'PASS', null, null, nul
     'NO-ALLOCATION-RECORD-AFTER-RESTORE',
     chain => chain.paths.every(path => path.stages[STAGES[1]].recordsAfterRestore === 0
       && path.stages[STAGES[0]].reason === 'SOURCE-ABSENT'), 3],
+  // --- C114-b attribution arms: each one isolates a single join, so a reader that fell back to the
+  // transport- or peer-level maximum would report these as a pass.
+  // A grant on the same transport for a *different* track. Before the slot list existed this passed P2 on
+  // `max(caps)`, which is how a sibling's layer got credited to the measured track.
+  grantForSiblingTrack: [recoveryScenario({ restoreRankAfterMs: 30000, siblingSlots: 1, grantSibling: true }),
+    'FAIL', STAGES[1], 'ALLOCATOR-WITHHELD',
+    chain => chain.paths.every(path => path.stages[STAGES[1]].slotBasis === 'named-slot'
+      && path.stages[STAGES[1]].transportMaxRankAfterRestore === 2
+      && path.stages[STAGES[1]].bestRankAfterRestore < 2), 3],
+  // Several caps with no slot list is not a grant this track can be credited with, and it is not a
+  // behaviour failure either - the record cannot say. Reported unavailable, so the gate still needs a path
+  // that can be attributed rather than letting the count of unreadable paths carry the leg.
+  grantSlotsUnattributed: [recoveryScenario({ restoreRankAfterMs: 30000, siblingSlots: 1, slotsNamed: false }),
+    'PARTIAL', null, null,
+    chain => chain.paths.every(path => path.unavailable.includes(STAGES[1])
+      && path.stages[STAGES[1]].slotBasis === 'slots-unattributed'), 1],
+  // The measured track is absent from the slot list entirely: the transport manages other video and this
+  // leg's delivery belongs to no allocation record.
+  measuredTrackNotManaged: [recoveryScenario({ restoreRankAfterMs: 30000, siblingSlots: 1, measuredSlotAbsent: true }),
+    'PARTIAL', null, null,
+    chain => chain.paths.every(path => path.unavailable.includes(STAGES[1])
+      && path.stages[STAGES[1]].slotBasis === 'track-not-managed'), 1],
+  // The target width arrives, sustained and active - on the other video in the same peer. This is the
+  // exact shape that inverted run 510's client-1 chain, so the refusal names the stream it displaced.
+  foreignTrackDelivery: [recoveryScenario({ restoreRankAfterMs: 30000, foreignTrack: true }),
+    'FAIL', STAGES[2], 'DELIVERY-NOT-ON-MEASURED-TRACK',
+    chain => chain.paths.every(path => path.stages[STAGES[2]].displacedDelivery?.receivedWidth === 960
+      && path.stages[STAGES[2]].displacedDelivery?.trackIdentifier
+        === SCENARIO_PATHS[path.client].otherTrackId), 3],
+  // Same track identity, an SSRC this subscriber path never committed: the peer got the layer over a
+  // transport the leg was not measuring.
+  offPathSsrcDelivery: [recoveryScenario({ restoreRankAfterMs: 30000, offPathSsrc: true }),
+    'FAIL', STAGES[2], 'DELIVERY-NOT-ON-PATH-SSRC',
+    chain => chain.paths.every(path => path.stages[STAGES[2]].offPathDelivery
+      && !path.stages[STAGES[2]].pathSsrcs.includes(path.stages[STAGES[2]].offPathDelivery.ssrc)), 3],
+  // The measured id is empty, so the reader has nothing to compare Chrome's per-stream id against. This is
+  // what the first real legs recorded (`measuredTrackId: ""`), and refusing it read a delivery on the
+  // path's own SSRC as off-path. Unknown must cost the *per-track* claim - visible as `absent` attribution
+  // and `measuredTrackKnown: false` - not the delivery itself.
+  measuredTrackIdUnknown: [recoveryScenario({ restoreRankAfterMs: 30000, unknownTrackId: true }),
+    'PASS', null, null,
+    chain => chain.paths.every(path => path.measuredTrackId === '' && path.stages[STAGES[2]].ok === true
+      && path.stages[STAGES[2]].measuredTrackKnown === false
+      && path.stages[STAGES[2]].trackAttribution === 'absent'
+      && path.stages[STAGES[2]].trackIdentifier === `mst-${path.client}`), 0],
+  // Same growing stream, but this time the reader knows the measured id and it differs. The rejection comes
+  // from the identity predicate while the SSRC is listed on-path, so a label that named the transport
+  // instead would contradict the row it ships with.
+  foreignTrackIdOnPathSsrc: [recoveryScenario({ restoreRankAfterMs: 30000, foreignIdOnPathSsrc: true }),
+    'FAIL', STAGES[2], 'DELIVERY-NOT-ON-MEASURED-TRACK',
+    chain => chain.paths.every(path => path.stages[STAGES[2]].offPathDelivery?.onPathSsrc === true
+      && path.stages[STAGES[2]].pathSsrcs.includes(path.stages[STAGES[2]].offPathDelivery.ssrc)
+      && path.stages[STAGES[2]].offPathDelivery.onMeasuredTrack === false), 3],
+  // Encoded data at the granted width is received and counted, decoding is not: a freeze, not a stall of
+  // the wire. Distinct from `decodeStall`, which has no receipt to point at.
+  encodedReceivedNotDecoded: [recoveryScenario({ restoreRankAfterMs: 25000, presented: 'frozen',
+    receivedNotDecoded: true }), 'FAIL', STAGES[3], 'ENCODED-RECEIVED-NOT-DECODED',
+    chain => chain.paths.every(path => path.stages[STAGES[2]].ok && path.stages[STAGES[2]].decodedDelta === 0
+      && path.stages[STAGES[3]].encodedReceivedNotDecoded === true), 3],
+  // P1 pairing: an id only this path bound, with no capacity value to fall back on, still closes P1.
+  p1ProbeBinding: [recoveryScenario({ restoreRankAfterMs: 30000, completionShift: 977, bindingIds: 'distinct' }),
+    'PASS', null, null,
+    chain => chain.paths.every(path => path.stages[STAGES[0]].attribution === 'probe-binding'
+      && path.stages[STAGES[0]].bindingAtMs < path.stages[STAGES[0]].completionAtMs), 0],
+  // Both paths bound the same id in the same window and the capacity no longer discriminates, so nothing
+  // separates them. The completion records exist; what is missing is the path attribution, and saying so
+  // is the point - a value-set fallback would have read this as a probe result.
+  p1BindingAmbiguous: [recoveryScenario({ restoreRankAfterMs: 30000, completionShift: 977 }),
+    'FAIL', STAGES[0], 'NO-COMPLETION-ATTRIBUTED-TO-PATH',
+    chain => chain.paths.every(path => path.stages[STAGES[0]].pathCompletions === 0
+      && path.stages[STAGES[0]].unboundCompletions > 0), 3],
+  // With no binding surface at all the loose pairing is allowed, and it is labelled as such.
+  p1LooseFallback: [recoveryScenario({ restoreRankAfterMs: 30000, completionShift: 977, emitBindings: false }),
+    'PASS', null, null,
+    chain => chain.paths.every(path => path.stages[STAGES[0]].attribution === 'loose-fallback'
+      && path.sources.bindings === 0), 0],
   };
 // An arm is accepted only when the chain status, the breaking stage, the reason, the arm-specific check and
 // the gate-failure count all agree with what is declared, so a reader that ignores its stimulus shows up

@@ -6,7 +6,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CHAIN_ARMS, SEED_CAPACITY_BPS, STAGES, RecoveryChainTracker, activeVideoDelivery, alignSampleClock,
   bindTransportsToClients, chainArmFailures, chainGateFailures, chainSettled, engineFromLabel, evaluatePath,
-  goAllocation, recoveryScenario, runScenario } from './recovery-chain.mjs';
+  goAllocation, recoveryScenario, replayCapture, runScenario, scenarioCapture, SCENARIO_PATHS } from './recovery-chain.mjs';
+import { CONTROLS, runControls, selftestCaptures } from './chain-record-controls.mjs';
 
 const rtp = (ssrc, frames, width) => ({ type: 'inbound-rtp', ssrc, framesReceived: frames, frameWidth: width });
 
@@ -273,4 +274,203 @@ test('a Go allocation record reaches a path only through the identity the leg is
     participantToClient: new Map() });
   assert.equal(unbound.status, 'INSUFFICIENT');
   assert.equal(unbound.paths.every(path => path.reason === 'allocation-records-unbound-to-this-path'), true);
+});
+
+test('a rank-2 cap belonging to a sibling slot is not credited to the measured track', () => {
+  // `caps` is positional over every managed video track on the transport, so `max(caps)` was how run 510
+  // read a sibling's L2 as the grant for the track it had measured. The arm keeps the sibling at rank 2
+  // after the wire lifts, so a maximum-based reader still closes P2 here and this run must not.
+  const chain = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, siblingSlots: 1, grantSibling: true }));
+  const stages = chain.paths.map(path => path.stages[STAGES[1]]);
+  assert.equal(stages.every(stage => stage.slotBasis === 'named-slot'), true,
+    'the grant has to be read through the slot list, not the positional maximum');
+  assert.equal(stages.every(stage => stage.transportMaxRankAfterRestore === 2), true,
+    'if the transport stopped showing a rank-2 cap the arm no longer discriminates the maximum');
+  assert.equal(stages.every(stage => (stage.bestRankAfterRestore ?? -1) < 2), true);
+  assert.equal(chain.paths.every(path => path.status === 'FAIL' && path.breakPoint === STAGES[1]
+    && path.reason === 'ALLOCATOR-WITHHELD'), true);
+});
+
+test('a grant that cannot be tied to a track is reported unreadable, never as a pass or a behaviour fail', () => {
+  // Two record shapes say something about the log and nothing about the server: several caps with no slot
+  // list, and a slot list this track is not in. Crediting either borrows a sibling's layer; failing either
+  // blames the binary for a field it never promised. Both must land on `unavailable`.
+  const shapes = [['grantSlotsUnattributed', { siblingSlots: 1, slotsNamed: false }, 'slots-unattributed'],
+    ['measuredTrackNotManaged', { siblingSlots: 1, measuredSlotAbsent: true }, 'track-not-managed']];
+  for (const [name, knobs, basis] of shapes) {
+    const chain = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, ...knobs }));
+    const stage = chain.paths[0].stages[STAGES[1]];
+    assert.equal(stage.slotBasis, basis, name);
+    assert.equal(stage.ok, false, name);
+    assert.equal(stage.bestRankAfterRestore, null, `${name}: an unattributable rank must not leak a number`);
+    assert.equal(stage.transportMaxRankAfterRestore, 2, `${name}: the transport did grant something`);
+    assert.equal(chain.paths.every(path => path.unavailable.includes(STAGES[1])), true, name);
+    assert.equal(chain.paths.every(path => path.reason === 'chain-closed'), true,
+      `${name}: an unreadable record must not be dressed up as a behaviour verdict`);
+    assert.equal(chain.status, 'PARTIAL', name);
+    assert.equal(chainGateFailures(chain).length, 1, `${name}: an unattributable path cannot carry the leg`);
+  }
+});
+
+test('a delivery is credited by track id, so a faster-growing sibling is displaced rather than counted', () => {
+  const main = 'track-main-0';
+  const sibling = 'track-share-0';
+  const before = [{ type: 'inbound-rtp', ssrc: 7101, trackIdentifier: main, framesReceived: 500,
+    framesDecoded: 500, frameWidth: 318 },
+  { type: 'inbound-rtp', ssrc: 7301, trackIdentifier: sibling, framesReceived: 500, framesDecoded: 500,
+    frameWidth: 960 }];
+  const after = [{ ...before[0], framesReceived: 512, framesDecoded: 512 },
+    { ...before[1], framesReceived: 590, framesDecoded: 590 }];
+  const unfiltered = activeVideoDelivery(before, after);
+  assert.equal(unfiltered.ssrc, 7301, 'the peer maximum is the sibling - the exact shape that inverted run 510');
+  assert.equal(unfiltered.receivedWidth, 960);
+  const filtered = activeVideoDelivery(before, after, { trackIds: [main] });
+  assert.equal(filtered.ssrc, 7101);
+  assert.equal(filtered.receivedWidth, 318);
+  assert.equal(filtered.trackAttribution, 'sid');
+  // The refusal has to name what stole the credit, or the record cannot be checked against the client dump.
+  assert.equal(filtered.offTrackWinner?.ssrc, 7301);
+  assert.equal(filtered.offTrackWinner?.trackIdentifier, sibling);
+  // A page that publishes no `trackIdentifier` is not "filtered to nothing": the reader falls back to the
+  // peer maximum and labels the attribution absent, so the leg can tell an unbound read from a bound one.
+  const strip = rows => rows.map(({ trackIdentifier, ...rest }) => rest);
+  const blind = activeVideoDelivery(strip(before), strip(after), { trackIds: [main] });
+  assert.equal(blind.trackAttribution, 'absent');
+  assert.equal(blind.ssrc, 7301);
+});
+
+test('a granted width on another track or another SSRC is refused by name at P3', () => {
+  // The two shapes are opposite mistakes: right transport, wrong track; right track, wrong transport. A
+  // reader that only asked "did 960 appear in this peer" passes both, which is what run 510 did.
+  const foreign = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, foreignTrack: true }));
+  const foreignStages = foreign.paths.map(path => path.stages[STAGES[2]]);
+  assert.equal(foreign.paths.every(path => path.breakPoint === STAGES[2]
+    && path.reason === 'DELIVERY-NOT-ON-MEASURED-TRACK'), true);
+  assert.equal(foreignStages.every(stage => stage.ok === false && stage.refused === 'DELIVERY-NOT-ON-MEASURED-TRACK'), true);
+  assert.equal(foreign.paths.every((path, index) => {
+    const stage = path.stages[STAGES[2]];
+    return stage.displacedDelivery?.receivedWidth === 960
+      && stage.displacedDelivery.trackIdentifier === SCENARIO_PATHS[index].otherTrackId;
+  }), true, 'the displaced stream must be the sibling track, not just any second object');
+  assert.equal(foreignStages.every(stage => (stage.maxReceivedWidth ?? 0) >= 960), true,
+    'the width really did arrive in the peer - the refusal is about attribution, not absence');
+
+  const offPath = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, offPathSsrc: true }));
+  assert.equal(offPath.paths.every(path => path.breakPoint === STAGES[2]
+    && path.reason === 'DELIVERY-NOT-ON-PATH-SSRC'), true);
+  assert.equal(offPath.paths.every((path, index) => {
+    const stage = path.stages[STAGES[2]];
+    return stage.ok === false && stage.offPathDelivery
+      && !stage.pathSsrcs.includes(stage.offPathDelivery.ssrc)
+      && stage.offPathDelivery.trackIdentifier === `track-main-${index}`
+      && stage.offPathDelivery.ssrc !== SCENARIO_PATHS[index].videoSsrc;
+  }), true, 'the delivery carries the measured track id, so only the SSRC can refuse it');
+});
+
+test('an unknown measured track id costs the per-track claim only, and a known mismatch names the predicate', () => {
+  // The first real legs projected the measured track as `''` (livekit-client 2.23.0 has no public
+  // `Track.id`), and the reader compared that empty string against Chrome's per-stream `trackIdentifier`,
+  // so every delivery on the path's own SSRC was refused - with a reason that named the transport. An
+  // unusable identity must degrade to peer-level credit, and a usable one must refuse for the right reason.
+  const unknown = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, unknownTrackId: true }));
+  assert.equal(unknown.paths.every(path => path.status === 'PASS'), true,
+    'a delivery on the path SSRC cannot be refused because the projection could not name the track');
+  assert.equal(unknown.paths.every((path, index) => {
+    const stage = path.stages[STAGES[2]];
+    return path.measuredTrackId === '' && stage.ok === true && stage.measuredTrackKnown === false
+      && stage.trackAttribution === 'absent' && stage.trackIdentifier === `mst-${index}`;
+  }), true, 'the degradation to peer-level credit has to be visible in the row');
+
+  const known = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, foreignIdOnPathSsrc: true }));
+  assert.equal(known.paths.every(path => path.breakPoint === STAGES[2]
+    && path.reason === 'DELIVERY-NOT-ON-MEASURED-TRACK'), true);
+  assert.equal(known.paths.every(path => {
+    const stage = path.stages[STAGES[2]];
+    return stage.ok === false && stage.offPathDelivery?.onPathSsrc === true
+      && stage.offPathDelivery?.onMeasuredTrack === false
+      && stage.pathSsrcs.includes(stage.offPathDelivery.ssrc);
+  }), true, 'an on-path SSRC must never be reported as an off-path transport');
+});
+
+test('encoded data received at the granted width without decoding is a different failure than a stalled decoder', () => {
+  // Both arms freeze `framesDecoded`, so a reader that only looked at the presentation counter calls them the
+  // same thing. The receipt separates them: encoded frames at the target width keep arriving in one case.
+  const received = runScenario(recoveryScenario({ restoreRankAfterMs: 25000, presented: 'frozen',
+    receivedNotDecoded: true }));
+  const stalled = runScenario(recoveryScenario({ restoreRankAfterMs: 25000, presented: 'frozen' }));
+  assert.equal(received.paths.every(path => path.stages[STAGES[2]].ok
+    && path.stages[STAGES[2]].decodedDelta === 0
+    && path.stages[STAGES[3]].encodedReceivedNotDecoded === true), true);
+  assert.equal(received.paths.every(path => path.breakPoint === STAGES[3]
+    && path.reason === 'ENCODED-RECEIVED-NOT-DECODED'), true);
+  assert.equal(stalled.paths.every(path => path.stages[STAGES[3]].encodedReceivedNotDecoded === false), true);
+  assert.equal(stalled.paths.every(path => path.breakPoint === STAGES[3] && path.reason === 'DECODE-STALL'), true);
+});
+
+test('a probe completion joins its path only through an id this path uniquely bound in the window', () => {
+  // Probe ids are numbered per controller, so both subscribers run "probe 1". ids distinct vs shared is the
+  // whole difference between these two runs, and the capacity value is shifted out of agreement in both - so
+  // a reader that census'd ids globally, or fell back to capacity equality, reports them identically.
+  const shared = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, completionShift: 977 }));
+  const distinct = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, completionShift: 977,
+    bindingIds: 'distinct' }));
+  const sharedStages = shared.paths.map(path => path.stages[STAGES[0]]);
+  assert.equal(shared.status, 'FAIL');
+  assert.equal(shared.paths.every(path => path.breakPoint === STAGES[0]
+    && path.reason === 'NO-COMPLETION-ATTRIBUTED-TO-PATH'), true);
+  assert.equal(sharedStages.every(stage => stage.pathCompletions === 0 && stage.unboundCompletions > 0), true,
+    'the records exist - only the path attribution is missing, and the row has to say so');
+  const distinctStages = distinct.paths.map(path => path.stages[STAGES[0]]);
+  assert.equal(distinct.status, 'PASS');
+  assert.equal(distinctStages.every(stage => stage.attribution === 'probe-binding'), true);
+  assert.equal(distinctStages.every((stage, index) => stage.bindingAtMs < stage.completionAtMs
+    && stage.probeLeadMs > 0 && stage.bindingOwnerSsrc === SCENARIO_PATHS[index].videoSsrc), true,
+  'the padding is sent before the outcome is judged, and names this path\'s video SSRC');
+});
+
+test('the loose P1 pairing survives only where the binary emits no binding records at all', () => {
+  // Run 510's client-1 verdict was built on the value-set fallback, so the tier stays available for binaries
+  // with no binding surface - but it must be labelled, and it must disappear once bindings exist.
+  const unbound = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, completionShift: 977,
+    emitBindings: false }));
+  assert.equal(unbound.status, 'PASS');
+  assert.equal(unbound.paths.every(path => path.stages[STAGES[0]].attribution === 'loose-fallback'
+    && path.sources.bindings === 0), true);
+  const bound = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, completionShift: 977,
+    bindingIds: 'distinct' }));
+  assert.equal(bound.paths.every(path => path.stages[STAGES[0]].attribution !== 'loose-fallback'
+    && path.sources.bindings > 0), true, 'a binding surface present means the fallback may not stand in');
+});
+
+test('a capture replays to the row that was judged, so the controls act on the judged input', () => {
+  // The controls rewrite the reader's input; if serialising that input lost a join (the transport table,
+  // the measured-track projection, the per-client ticks) every control would be a claim about the
+  // serialisation rather than about the predicate.
+  const scenario = recoveryScenario({ restoreRankAfterMs: 30000, siblingSlots: 1 });
+  const built = runScenario(scenario);
+  const { chain, capture } = scenarioCapture(scenario);
+  const replayed = replayCapture(JSON.parse(JSON.stringify(capture)));
+  const row = chain.paths.map(path => [path.client, path.status, path.breakPoint, path.reason].join('/'));
+  const replay = replayed.paths.map(path => [path.client, path.status, path.breakPoint, path.reason].join('/'));
+  assert.deepEqual(replay, row);
+  assert.deepEqual(replayed.paths.map(path => path.stages), chain.paths.map(path => path.stages),
+    'the per-stage attribution has to survive the round trip, not just the top-level verdict');
+  assert.equal(replayed.paths.every(path => path.status !== 'INSUFFICIENT'), true);
+});
+
+test('every record control discriminates on a real window shape and none misreads its own stage', () => {
+  // Module-tier fixtures prove a predicate moves; these prove it moves *and* stays inside the stage it was
+  // aimed at. The green window is where a P3/P4 control can be seen, the rate-limited one is where an
+  // earlier break must be shown to mask it - a control that only ever passes on one shape is unfalsifiable
+  // on the other, so it has to be proven somewhere and harmless everywhere.
+  const captures = selftestCaptures();
+  assert.equal(captures.length, 2);
+  const results = runControls(captures);
+  assert.equal(results.length, CONTROLS.length);
+  assert.deepEqual(results.filter(r => !r.ok).map(r => `${r.name}:${r.runs
+    .filter(run => !run.ok).map(run => `${run.input}=${run.detail}`).join(' ')}`), []);
+  assert.deepEqual(results.filter(r => !r.proven).map(r => r.name), [],
+    'a control that moved no path verdict on either window asserts nothing');
+  assert.deepEqual(results.filter(r => r.skipped).map(r => r.name), [],
+    'a skipped control means the fixture lost the record shape it is supposed to refuse');
 });

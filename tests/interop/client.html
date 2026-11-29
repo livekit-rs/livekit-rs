@@ -42,7 +42,13 @@ window.interop = {
         state.samplingTimers.add(timer);
         track.mediaStreamTrack.addEventListener('ended', () => { clearInterval(timer);state.samplingTimers.delete(timer); });
       } else if (track.kind === Track.Kind.Video) {
-        const published = { sid: publication.trackSid, name: publication.trackName || '', frames: 0, dimensions: [] };
+        // `trackId` is what inbound-rtp reports as `trackIdentifier`, so a delivery can be credited to
+        // this track rather than to whichever stream in the peer happened to advance fastest. The SDK's
+        // public Track object has no `id` in 2.23.0 (measured: `track.id` is undefined on this page, which
+        // left every delivery looking off-track), so the join goes through the MediaStreamTrack the
+        // receiver actually owns - the same object `attach()` plays and `createMediaStreamSource` consumes.
+        const published = { sid: publication.trackSid, name: publication.trackName || '',
+          trackId: track.mediaStreamTrack?.id || '', frames: 0, dimensions: [] };
         state.videoTracks[publication.trackSid] = published;
         const element = track.attach(); element.autoplay = true; element.muted = true;
         document.body.append(element);
@@ -115,7 +121,7 @@ window.interop = {
       toneMeasurements: state.toneMeasurements, activeSamplingTimers: state.samplingTimers.size,
       audioSamples: state.audioSamples.length, audibleSamples: state.audioSamples.filter(x => x > 0.01).length,
       maxRms: Math.max(0, ...state.audioSamples), videoFrames: state.videoFrames, videoDimensions: state.videoDimensions,
-      videoTracks: Object.values(state.videoTracks).map(t => ({ sid: t.sid, name: t.name, frames: t.frames, dimensions: t.dimensions.slice(-16) })),
+      videoTracks: Object.values(state.videoTracks).map(t => ({ sid: t.sid, name: t.name, trackId: t.trackId, frames: t.frames, dimensions: t.dimensions.slice(-16) })),
       connection: room?.state,
       audioContext: audioContext?.state, audioTime: audioContext?.currentTime };
   },
