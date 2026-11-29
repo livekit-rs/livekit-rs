@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, isAbsolute } from 'node:path';
 import { chromium } from 'playwright';
@@ -83,7 +84,15 @@ const label = process.env.SERVER_LABEL || 'rust';
 const output = process.env.INTEROP_OUTPUT_DIR || join(root, 'output');
 if (process.env.INTEROP_OUTPUT_DIR) assert.ok(isAbsolute(output), 'INTEROP_OUTPUT_DIR must be absolute');
 await mkdir(output, { recursive: !process.env.INTEROP_OUTPUT_DIR });
-const sdk = await readFile(require.resolve('livekit-client'));
+const sdkPath = require.resolve('livekit-client');
+const sdk = await readFile(sdkPath);
+// The served bytes, not a semver typed into this file, are what the page actually ran against.
+const sdkBundle = { entry: sdkPath.slice(root.length + 1), bytes: sdk.length,
+  sha256: createHash('sha256').update(sdk).digest('hex'),
+  version: JSON.parse(readFileSync(join(root, 'node_modules/livekit-client/package.json'), 'utf8')).version,
+  lock: JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'))
+    .packages['node_modules/livekit-client']?.integrity ?? null };
+const serverSdk = JSON.parse(readFileSync(join(root, 'node_modules/livekit-server-sdk/package.json'), 'utf8')).version;
 const html = await readFile(join(root, 'client.html'));
 const host = createServer((req, res) => {
   res.writeHead(200, { 'content-type': req.url === '/sdk.js' ? 'text/javascript' : 'text/html' });
@@ -97,7 +106,7 @@ let networkRun = 0;
 const networkTimeline = [];
 const bandwidthRateTrace = [];
 const api = new RoomServiceClient(url.replace(/^ws/, 'http'), apiKey, apiSecret);
-const evidence = { label, secureSignaling, sdk: '2.23.0', serverSdk: '2.19.2', browser: 'NOT_LAUNCHED', single, video, videoCodec, scalabilityMode, svcSwitch, svcTemporal, complexVideo, turnTls, networkProfile, relay, extended, competitor,
+const evidence = { label, secureSignaling, sdk: sdkBundle.version, sdkBundle, serverSdk, browser: 'NOT_LAUNCHED', single, video, videoCodec, scalabilityMode, svcSwitch, svcTemporal, complexVideo, turnTls, networkProfile, relay, extended, competitor,
   competitorTracks: competitor ? { main: MAIN_TRACK, competitor: COMPETITOR_TRACK, source: COMPETITOR_SOURCE, admissionFrames: COMPETITOR_FRAMES } : null,
   peerEntries: peerUrls.map(value => { const endpoint = new URL(value); return { origin: endpoint.origin, path: endpoint.pathname }; }), clusterMediaProbe, duration, startedAt: new Date().toISOString(), runs: [], status: 'RUNNING' };
 if (bandwidthAccuracy) evidence.bandwidthAccuracy = { status: 'RUNNING', settleUs: 5000000, allocationHorizonUs: 1000000, interpretation: 'Hypothetical allocation horizon, not observed ACK throughput', runs: [], rateTrace: bandwidthRateTrace };
