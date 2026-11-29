@@ -223,7 +223,7 @@ jobs:
       - name: Network impairment proxy regression tests
         continue-on-error: true
         working-directory: tests/interop
-        run: node ci-leg.mjs netproxy -- node --test network-proxy.test.mjs bandwidth-accounting.test.mjs bandwidth-timeline-gate.test.mjs congestion-records.test.mjs
+        run: node ci-leg.mjs netproxy -- node --test network-proxy.test.mjs bandwidth-accounting.test.mjs bandwidth-timeline-gate.test.mjs congestion-records.test.mjs recovery-chain.test.mjs
       - name: Single-PC audio and reliable data, two independent runs
         continue-on-error: true
         working-directory: tests/interop

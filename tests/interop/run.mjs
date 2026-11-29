@@ -13,6 +13,8 @@ import { normalizer } from './normalize.mjs';
 import { TurnUdpProxy } from './network-proxy.mjs';
 import { ACCURACY_SETTLE_US, accuracyVerdict, evaluateRecoveryProgress, evaluateSeedResponse } from './bandwidth-timeline-gate.mjs';
 import { preWallInventory, probeSelection, probeGateFailures, competitorGateFailures } from './congestion-records.mjs';
+import { DEADLINES, RecoveryChainTracker, alignSampleClock, activeVideoDelivery, chainGateFailures,
+  chainSettled, engineFromLabel } from './recovery-chain.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -55,6 +57,9 @@ const COMPETITOR_SOURCE = process.env.CONGESTION_COMPETITOR_SOURCE || 'Camera';
 // to have marked the owner before the wall. Declared here, before the run, rather than per leg.
 const serverMarks = process.env.CONGESTION_PROBE_GATE === 'true';
 if (serverMarks) assert.ok(competitor, 'the server-marking clauses need the two-sender competitor fixture to be decidable');
+// The recovery chain is recorded on every congested leg and only gated on demand: the four sources have
+// to be present for a path to be judged, and a leg whose engine does not export one is reference data.
+const chainGate = process.env.CONGESTION_CHAIN_GATE === 'true';
 const bandwidthAccuracy = process.env.BANDWIDTH_ACCURACY === 'true';
 if (bandwidthAccuracy) {
   assert.ok(networkProfile, 'bandwidth accuracy requires the unchanged congestion profile');
@@ -743,10 +748,6 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       networkProxy.setBandwidth(OPEN_BOTTLENECK_BPS);
       if (bandwidthAccuracy) bandwidthRateTrace.push({ run, requestedAtUs: restoreRequestedUs, atUs: restoreRequestedUs,
         settledByUs: Math.ceil(performance.now() * 1000), bpsPerClient: OPEN_BOTTLENECK_BPS });
-      const recoveryWant = pages.map((page, i) => ({ videoFrames: framesOf(constrained[i]),
-        audioSamples: constrained[i].audibleSamples,
-        minWidth: Math.min(...dimsOf(before[i]).slice(-8).map(f => f.width)),
-        mainName: competitor ? MAIN_TRACK : null }));
       // The recovery arm measures the estimate staircase, so its window has to be as long as the
       // mechanism the pinned Go implements. After the wall clears, the committed capacity can only
       // grow at a probe finalize, and a finalize commits the highest receiver estimate seen during
@@ -766,6 +767,78 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       // per-path claim is scored over the window plus the observation phase that follows it instead
       // of a hard cut where the client arms stop waiting.
       const RECOVERY_OBSERVE_SLACK_MS = 20000;
+      const recoveryWant = pages.map((page, i) => ({ videoFrames: framesOf(constrained[i]),
+        audioSamples: constrained[i].audibleSamples,
+        minWidth: Math.min(...dimsOf(before[i]).slice(-8).map(f => f.width)),
+        mainName: competitor ? MAIN_TRACK : null }));
+      // The pixel arm below can only report that a deadline expired. The recovery claim needs four separate
+      // events on the same subscriber path - a probe that completed, the capacity that commit produced, the
+      // granted layer reaching the peer, and frames being presented from it - so the chain is tracked
+      // concurrently from the sources the leg already collects: the 1s monitor samples for the client side
+      // and the server log for the allocator and probe side. It stops when every path has closed or gone
+      // overdue instead of defining its own wait, and it is filed before the asserts so a red leg keeps it.
+      const chainLog = process.env.INTEROP_SERVER_LOG;
+      const chainClients = pages.map((_, index) => index);
+      const chainPromise = (async () => {
+        if (!chainLog) return { status: 'SKIPPED', reason: 'server-log-source-unset', paths: [], gate: ['no-paths'] };
+        const statsOf = sample => (sample.clients ?? []).flatMap(client => (client.peers ?? [])
+          .flatMap(peer => peer.stats ?? []));
+        let seenSamples = 0, seenLines = 0, polls = 0, chain = null, clock = null;
+        const ssrcToClient = new Map();
+        const preWallWidths = new Map(chainClients.map(client => [client, new Set()]));
+        const prevStats = new Map();
+        const tracker = new RecoveryChainTracker({ clients: chainClients, engine: engineFromLabel(label),
+          wallAtMs: constraintWallMs, restoreAtMs, deadlines: DEADLINES, ssrcToClient,
+          participantToClient: new Map(), baselines: {}, baselineMs: 90000 });
+        // Nothing here may be assumed about the encoder ladder: the rank the path held pre-wall is paired
+        // with the widths this page actually presented before that instant.
+        const measureBaselines = () => Object.fromEntries(chainClients.map(client => {
+          const layerWidths = [...preWallWidths.get(client)].sort((a, b) => a - b);
+          return [client, { layerWidths, widthPre: layerWidths.at(-1) ?? 0 }];
+        }));
+        const budgetUntil = restoreAtMs + RECOVERY_WINDOW_MS + RECOVERY_OBSERVE_SLACK_MS;
+        for (;;) {
+          const samples = networkTimeline.filter(sample => sample.run === run);
+          clock ??= alignSampleClock(samples, { statsOf });
+          for (; seenSamples < samples.length; seenSamples++) {
+            const sample = samples[seenSamples];
+            const atMs = clock ? clock.epochOf(sample.atMonotonicMs) : null;
+            (sample.clients ?? []).forEach((client, index) => {
+              const stats = (client.peers ?? []).flatMap(peer => peer.stats ?? []);
+              for (const stat of stats) {
+                if (stat.type !== 'inbound-rtp') continue;
+                if (Number.isFinite(stat.ssrc)) ssrcToClient.set(stat.ssrc, index);
+                if (Number.isFinite(stat.rtxSsrc)) ssrcToClient.set(stat.rtxSsrc, index);
+              }
+              if (atMs !== null && atMs < constraintWallMs && Number.isFinite(client.lastDimensions?.width)) {
+                preWallWidths.get(index)?.add(client.lastDimensions.width);
+              }
+              const delivery = activeVideoDelivery(prevStats.get(index), stats);
+              prevStats.set(index, stats);
+              tracker.tick(atMs ?? sample.atMonotonicMs, new Map([[index, { ...delivery,
+                presentedFrames: client.videoFrames ?? 0, presentedWidth: client.lastDimensions?.width ?? 0 }]]));
+            });
+          }
+          const lines = readFileSync(chainLog, 'utf8').split('\n');
+          const complete = lines.slice(0, -1);
+          if (complete.length > seenLines) tracker.ingest(complete.slice(seenLines));
+          seenLines = complete.length;
+          tracker.options.baselines = measureBaselines();
+          // The engine is whatever these lines unanimously are: the record vocabulary decides, and only
+          // when the leg produced none of it does the launched side (the label) break the tie.
+          const engines = new Set([...tracker.records.grants, ...tracker.records.completions].map(row => row.engine)
+            .filter(Boolean));
+          tracker.options.engine = engines.size === 1 ? [...engines][0] : engineFromLabel(label);
+          chain = tracker.build();
+          polls++;
+          if (!clock || chainSettled(chain) || Date.now() >= budgetUntil) break;
+          await sleep(1000);
+        }
+        const engine = tracker.options.engine;
+        return { ...chain, source: chainLog, clock, polls, ingestedLines: seenLines, deadlines: DEADLINES,
+          gate: chainGateFailures(chain, { allowPartial: engine === 'go' }) };
+      })().catch(error => ({ status: 'ERROR', error: String(error?.stack ?? error).split('\n').slice(0, 4).join(' | '),
+        paths: [], gate: ['tracker-error'] }));
       const recoveryStartedAt = Math.floor(performance.now());
       const recoveryArms = await Promise.all(pages.map(async (page, i) => {
         try {
@@ -848,6 +921,10 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const selectionRow = { phase: 'probe-selection', status: 'RECORDED', serverLog: process.env.INTEROP_SERVER_LOG ?? null,
         gate: serverMarks, failures: serverMarks ? probeGateFailures(selection) : [], ...selection };
       networkResults.push(selectionRow);
+      const { status: chainStatus, ...recoveryChain } = await chainPromise;
+      const chainRow = { phase: 'recovery-chain', status: chainGate ? 'PRE-ASSERT' : 'RECORDED', chainStatus,
+        ...recoveryChain };
+      networkResults.push(chainRow);
       for (const arm of recoveryArms) {
         assert.ok(arm.recovered, `recovery did not restore the pre-congestion layer for client ${arm.client}: ${JSON.stringify(arm)}`);
       }
@@ -857,6 +934,17 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         `recovery did not progress on any nominated path: ${JSON.stringify(recoveryProgress)}, `
         + `aggregate gauge ${JSON.stringify({ capacitySamples: recoveryCapacity.length, upSteps: recoverySteps,
           first: recoveryCapacity[0] ?? null, last: recoveryCapacity.at(-1) ?? null })}`);
+      // The chain is recorded on every congested leg and gated on demand: a red that comes from a source
+      // the engine does not export would be a claim about the reader, not about the server, so the
+      // opt-in is what turns the per-path breakdown into a pass criterion.
+      if (chainGate) {
+        assert.deepEqual(chainRow.gate, [], `recovery chain did not align per path: `
+          + JSON.stringify({ chainStatus: chainRow.chainStatus, clock: chainRow.clock, binding: chainRow.binding,
+            paths: (chainRow.paths ?? []).map(path => ({ client: path.client, status: path.status,
+              breakPoint: path.breakPoint, reason: path.reason, unavailable: path.unavailable,
+              ordered: path.ordered, latencyMs: path.latencyMs })) }));
+        chainRow.status = 'PASS';
+      }
       networkPhase = 'recovered-observation';
       const stableBefore = await Promise.all(pages.map(page => page.evaluate(() => interop.report())));
       await sleep(5000);
