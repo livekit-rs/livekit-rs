@@ -1919,6 +1919,11 @@ impl MediaEngine {
         // `costs` in the debug record below is the only per-layer view of what the allocator asked
         // for; tests/interop/run.mjs parses it into the allocation rows the congestion leg scores.
         let mut cost_dbg: Vec<([u64; 3], [u64; 3], [u64; 3])> = Vec::new();
+        // `caps` is positional over the managed video tracks, so a transport carrying two of them
+        // cannot say which track a rank belongs to. The leg needs that to credit a layer grant to
+        // the track it measured, so the slot order is published alongside it (same index, `tracks`
+        // order) rather than left to be inferred from a max.
+        let mut slot_dbg: Vec<(String, String)> = Vec::new();
         let tracks: Vec<AllocTrack> = video
             .iter()
             .filter_map(|&di| {
@@ -1952,6 +1957,10 @@ impl MediaEngine {
                         let obs = u.bitrate_observation_for(d.subscriber_temporal_limit);
                         let resolved = t.layer_bitrates.resolve(&u.sid, obs, declared, now);
                         cost_dbg.push((obs.bitrates, declared, resolved));
+                        slot_dbg.push((
+                            d.mid.map(|mid| mid.to_string()).unwrap_or_default(),
+                            d.spec.track_sid.to_string(),
+                        ));
                         resolved
                     },
                     exempt: u.is_screenshare() && !u.svc && !u.is_simulcast(),
@@ -2105,7 +2114,7 @@ impl MediaEngine {
         });
         tracing::debug!(transport=%tid, capacity_bps=?t.capacity(), constrained_bps=?capacity,
             allocated_bps=plan.allocated_bps, video_budget_bps=?plan.video_budget_bps,
-            caps=?plan.caps, deficient=t.allocator_deficient, congested,
+            caps=?plan.caps, slots=?slot_dbg, deficient=t.allocator_deficient, congested,
             next_probe_wire_bps=?allocator::next_probe_budget(&tracks, &plan),
             costs=?cost_dbg, "alloc cost sample");
         if tracks.len() == video.len() && !tracks.is_empty() {
