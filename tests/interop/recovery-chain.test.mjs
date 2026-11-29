@@ -4,9 +4,9 @@
 // through the same envelope the server emits (`ts\tLEVEL\ttarget\tfile:line\tmessage\t{json}`).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CHAIN_ARMS, SEED_CAPACITY_BPS, STAGES, activeVideoDelivery, alignSampleClock,
+import { CHAIN_ARMS, SEED_CAPACITY_BPS, STAGES, RecoveryChainTracker, activeVideoDelivery, alignSampleClock,
   bindTransportsToClients, chainArmFailures, chainGateFailures, chainSettled, engineFromLabel, evaluatePath,
-  recoveryScenario, runScenario } from './recovery-chain.mjs';
+  goAllocation, recoveryScenario, runScenario } from './recovery-chain.mjs';
 
 const rtp = (ssrc, frames, width) => ({ type: 'inbound-rtp', ssrc, framesReceived: frames, frameWidth: width });
 
@@ -210,6 +210,17 @@ test('every counter-arm moves the chain, and the demanded refusals are among the
     ['FAIL', STAGES[2], 'GRANTED-LAYER-NOT-DELIVERED']);
   assert.deepEqual([CHAIN_ARMS.decodeStall[1], CHAIN_ARMS.decodeStall[2], CHAIN_ARMS.decodeStall[3]],
     ['FAIL', STAGES[3], 'DECODE-STALL']);
+  // A Go allocator that changed nothing after the wire lifts emits nothing (the forwarder logs only on a
+  // TargetLayer/PauseReason/IsDeficient change), and that must not read as "capacity stayed under the
+  // layer cost": the first is the allocator not acting, the second is a rate limit.
+  assert.deepEqual([CHAIN_ARMS.goSilentAfterRestore[1], CHAIN_ARMS.goSilentAfterRestore[2],
+    CHAIN_ARMS.goSilentAfterRestore[3]], ['FAIL', STAGES[1], 'NO-ALLOCATION-RECORD-AFTER-RESTORE']);
+  assert.equal(runScenario(recoveryScenario({ engine: 'go', silentAfterRestore: true }))
+    .paths.every(path => path.stages[STAGES[1]].recordsAfterRestore === 0
+      && path.reason === 'NO-ALLOCATION-RECORD-AFTER-RESTORE'), true);
+  // The same absence, scored by the old rule, was indistinguishable from a rate-limited commit.
+  assert.equal(runScenario(recoveryScenario({ engine: 'go', probeCeilingBps: 1621392 }))
+    .paths.some(path => path.reason === 'COMMIT-RATE-LIMITED'), true);
 });
 test('the engine tie-break reads the launched side out of the leg label', () => {
   // The runner names its legs `go-congestion` and `rust-congestion`, so an equality test against `go`
@@ -219,4 +230,27 @@ test('the engine tie-break reads the launched side out of the leg label', () => 
   assert.equal(engineFromLabel(undefined), 'rust');
   // A substring inside a word is not a side: the reader has to be told, not guessed at.
   assert.equal(engineFromLabel('cargo-congestion'), 'rust');
+});
+
+test('a Go allocation record reaches a path only through the identity the leg issued', () => {
+  // The Go forwarder names the subscriber by participant identity and carries no transport id, so the
+  // participant map is the whole binding. An empty one - what the leg shipped with - un-binds every grant
+  // and the paths read INSUFFICIENT for a reason that belongs to the reader, not the server.
+  const at = 1_800_000_000_000;
+  const lines = [goAllocation(at, 'client-0', 'TR_0', 2),
+    goAllocation(at + 5, 'client-1', 'TR_1', 0, { deficient: true, neededBps: 1800000 })];
+  const clientsOf = participantToClient => {
+    const tracker = new RecoveryChainTracker({ clients: [0, 1], engine: 'go', wallAtMs: at - 1000,
+      restoreAtMs: at + 1000, ssrcToClient: new Map(), participantToClient, baselines: {}, baselineMs: 0 });
+    tracker.ingest(lines);
+    return tracker.records.grants.map(grant => grant.client);
+  };
+  assert.deepEqual(clientsOf(new Map([['client-0', 0], ['client-1', 1]])), [0, 1]);
+  assert.deepEqual(clientsOf(new Map([['client-0', 1], ['client-1', 0]])), [1, 0],
+    'the records must follow the map, not their own order or their track ids');
+  assert.deepEqual(clientsOf(new Map()), [null, null]);
+  const unbound = runScenario({ ...recoveryScenario({ engine: 'go', silentAfterRestore: true }),
+    participantToClient: new Map() });
+  assert.equal(unbound.status, 'INSUFFICIENT');
+  assert.equal(unbound.paths.every(path => path.reason === 'allocation-records-unbound-to-this-path'), true);
 });

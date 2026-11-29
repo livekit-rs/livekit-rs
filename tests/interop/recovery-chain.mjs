@@ -128,6 +128,7 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
       const allocation = record.allocation ?? {};
       grants.push({ atMs, engine, transport: null, participant: record.participant, track: record.trackID,
         subscriber: record.subscriberID, rank: int(allocation.TargetLayer?.Spatial),
+        temporal: int(allocation.TargetLayer?.Temporal),
         capacityBps: undefined, costBps: ladderCost(allocation.Bitrates),
         neededBps: int(allocation.BandwidthNeeded), requestedBps: int(allocation.BandwidthRquested),
         maxRank: int(allocation.MaxLayer?.Spatial), deficient: allocation.IsDeficient === true });
@@ -357,6 +358,7 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
   stages[STAGES[1]] = p2 ? { ok: true, probative: p2Probative, atMs: p2.atMs, rank: p2.rank, capacityBps: p2.capacityBps,
     engine: p2.engine }
     : { ok: false, probative: p2Probative, rankPre, costPreBps: costPre, capacityCeilingBps: ceiling,
+      recordsAfterRestore: afterRestore.length,
       bestRankAfterRestore: afterRestore.length ? Math.max(...afterRestore.map(row => row.rank ?? -1)) : null,
       nextProbeBps: Math.max(0, ...afterRestore.map(row => row.nextProbeBps ?? 0)),
       neededBps: Math.max(0, ...afterRestore.map(row => row.neededBps ?? row.costBps ?? 0)),
@@ -420,7 +422,8 @@ export function evaluatePath({ client, baseline, wallAtMs, restoreAtMs, records,
   let reason = 'chain-closed';
   if (firstMissing === STAGES[0]) reason = stages[firstMissing].completionsAfterRestore === 0 ? 'NO-PROBE-COMPLETION'
     : stages[firstMissing].postRestoreRises === 0 ? 'COMMITTED-CAPACITY-FLAT' : 'COMPLETION-NOT-PAIRED-TO-RISE';
-  else if (firstMissing === STAGES[1]) reason = costPre > 0 && ceiling < costPre ? 'COMMIT-RATE-LIMITED' : 'ALLOCATOR-WITHHELD';
+  else if (firstMissing === STAGES[1]) reason = !afterRestore.length ? 'NO-ALLOCATION-RECORD-AFTER-RESTORE'
+    : costPre > 0 && ceiling < costPre ? 'COMMIT-RATE-LIMITED' : 'ALLOCATOR-WITHHELD';
   else if (firstMissing === STAGES[2]) reason = !wantWidth ? 'LAYER-GEOMETRY-UNKNOWN'
     : stages[STAGES[2]].staleTail ? 'STALE-TAIL-NOT-ACTIVE' : 'GRANTED-LAYER-NOT-DELIVERED';
   else if (firstMissing === STAGES[3]) reason = stages[STAGES[2]].ok ? 'DECODE-STALL' : 'PRESENTATION-WIDTH-NEVER-RESTORED';
@@ -587,7 +590,7 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
   restoreRankAfterMs = null, rankAfterRestore = 1, deliveredWidth = 960, presented = 'grows',
   completions = true, bindableCapacity = true, widthBeforeGrant = null, capacitySeries = null,
   pinnedSeed = false, sameSeries = false, deliverAfterMs = null, frozenTail = false, neverLostWidth = null,
-  seedPath = null } = {}) {
+  seedPath = null, silentAfterRestore = false } = {}) {
   const wallAtMs = now;
   const restoreAtMs = now + 18000;
   const ssrcToClient = new Map();
@@ -635,6 +638,12 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
       for (let sample = 0; sample < SAMPLES_PER_STEP; sample++) {
         const atMs = restoreAtMs + step * 5000 + sample * 200;
         if (engine === 'go') {
+          // The pinned forwarder logs an allocation only when IsDeficient, PauseReason, TargetLayer or
+          // RequestLayerSpatial differs from the last one it stored
+          // (references/livekit-stable pkg/sfu/forwarder.go:1747-1756), so a path the allocator left alone
+          // after the wall lifts contributes no record at all. That shape has to be representable, or the
+          // reader calls a silent allocator a rate-limited one.
+          if (silentAfterRestore) continue;
           if (completions && !seeded) lines.push(goProbeResult(atMs, identity, capacity, step));
           lines.push(goAllocation(atMs, identity, track, rank, { deficient, neededBps: deficient ? 1800000 : 0,
             requestedBps: Math.min(capacity, 1800000) }));
@@ -722,6 +731,13 @@ green: [recoveryScenario({ restoreRankAfterMs: 30000 }), 'PASS', null, null, nul
   goReference: [recoveryScenario({ engine: 'go', restoreRankAfterMs: 30000 }), 'PARTIAL', null, null, null, 0],
   goWithheld: [recoveryScenario({ engine: 'go' }), 'FAIL', STAGES[1], 'ALLOCATOR-WITHHELD', null, 3],
   goRateLimited: [recoveryScenario({ engine: 'go', probeCeilingBps: 1621392 }), 'FAIL', STAGES[1], 'COMMIT-RATE-LIMITED', null, 3],
+  // The measured go1 leg: two paths whose allocation records stop before the wire lifts. Without a
+  // separate reason this reads COMMIT-RATE-LIMITED (an empty ceiling is trivially below the pre-wall
+  // cost), which would credit the reader with a finding about capacity it never observed.
+  goSilentAfterRestore: [recoveryScenario({ engine: 'go', silentAfterRestore: true }), 'FAIL', STAGES[1],
+    'NO-ALLOCATION-RECORD-AFTER-RESTORE',
+    chain => chain.paths.every(path => path.stages[STAGES[1]].recordsAfterRestore === 0
+      && path.stages[STAGES[0]].reason === 'SOURCE-ABSENT'), 3],
   };
 // An arm is accepted only when the chain status, the breaking stage, the reason, the arm-specific check and
 // the gate-failure count all agree with what is declared, so a reader that ignores its stimulus shows up

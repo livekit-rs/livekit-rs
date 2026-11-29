@@ -471,8 +471,9 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       page.on('console', m => { if (m.type() === 'error') console.error(`client ${i}:`, m.text()); });
       await page.goto(pageUrl);
     }
+    const identities = pages.map((_, i) => `client-${i}`);
     const connections = await Promise.all(pages.map(async (page, i) => {
-      const token = new AccessToken(apiKey, apiSecret, { identity: `client-${i}`, ttl: '10m' });
+      const token = new AccessToken(apiKey, apiSecret, { identity: identities[i], ttl: '10m' });
       token.addGrant({ roomJoin: true, room: currentRoom, canPublish: true, canSubscribe: true, canPublishData: true });
       return page.evaluate(opts => interop.connect(opts), { url: peerUrls[i], token: await token.toJwt(), single, frequency: 440 + 440 * i, relay, adaptiveStream: !(svcSwitch || networkProfile) });
     }));
@@ -798,7 +799,12 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         const prevStats = new Map();
         const tracker = new RecoveryChainTracker({ clients: chainClients, engine: engineFromLabel(label),
           wallAtMs: constraintWallMs, restoreAtMs, deadlines: DEADLINES, ssrcToClient,
-          participantToClient: new Map(), baselines: {}, baselineMs: 90000 });
+          // The Go allocator names the subscriber by participant identity in its own records, and this leg
+          // issues that identity in the join token above, so the map is a known input rather than an
+          // inference. Left empty it silently un-binds every Go grant and the paths read INSUFFICIENT for
+          // a reason that belongs to the reader.
+          participantToClient: new Map(identities.map((identity, index) => [identity, index])),
+          baselines: {}, baselineMs: 90000 });
         // Nothing here may be assumed about the encoder ladder: the rank the path held pre-wall is paired
         // with the widths this page actually presented before that instant.
         const measureBaselines = () => Object.fromEntries(chainClients.map(client => {
@@ -844,8 +850,11 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
           await sleep(1000);
         }
         const engine = tracker.options.engine;
+        // The two instants are what the stage latencies are measured from, and they are Date.now() epochs
+        // on the same clock the server log stamps, so a reader can re-derive the per-path verdict from the
+        // filed log without this checkout.
         return { ...chain, source: chainLog, clock, polls, ingestedLines: seenLines, deadlines: DEADLINES,
-          gate: chainGateFailures(chain, { allowPartial: engine === 'go' }) };
+          wallAtMs: constraintWallMs, restoreAtMs, gate: chainGateFailures(chain, { allowPartial: engine === 'go' }) };
       })().catch(error => ({ status: 'ERROR', error: String(error?.stack ?? error).split('\n').slice(0, 4).join(' | '),
         paths: [], gate: ['tracker-error'] }));
       const recoveryStartedAt = Math.floor(performance.now());
