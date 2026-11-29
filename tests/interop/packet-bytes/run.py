@@ -37,28 +37,39 @@ def save(path, data):
     tmp.replace(path)
 
 
+def _window_free(base):
+    """True if all 20 ports starting at base can be held at once; releases them either way."""
+    held = []
+    try:
+        for offset in range(20):
+            s = socket.socket()
+            s.bind(("127.0.0.1", base + offset))
+            held.append(s)
+        return len(held) == 20
+    except OSError:
+        return False
+    finally:
+        for s in held:
+            s.close()
+
+
 def free_port_base():
-    """Reserve 20 consecutive ports so two slots never collide with a neighbour."""
-    for _ in range(200):
+    """Reserve 20 consecutive ports so two slots never collide with a neighbour.
+
+    An OS-allocated probe port is only a candidate source, not the search: on a busy shared
+    host the ephemeral range can sit entirely above 60000, so a probe-only loop discards all
+    of its attempts and raises "no free 20-port window" even though the deterministic scan
+    finds a free window on the first try.
+    """
+    for _ in range(50):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             base = probe.getsockname()[1]
-        if base % 10:
-            base -= base % 10
-        if base < 20000 or base > 60000:
-            continue
-        held = []
-        try:
-            for offset in range(20):
-                s = socket.socket()
-                s.bind(("127.0.0.1", base + offset))
-                held.append(s)
-        except OSError:
-            continue
-        finally:
-            for s in held:
-                s.close()
-        if len(held) == 20:
+        base -= base % 10
+        if 20000 <= base <= 60000 and _window_free(base):
+            return base
+    for base in range(20000, 60000, 100):
+        if _window_free(base):
             return base
     raise RuntimeError("no free 20-port window")
 
@@ -145,8 +156,9 @@ def declarations(text):
 
 
 class Instance:
-    def __init__(self, binary, directory, slot, base, key, secret):
+    def __init__(self, binary, directory, slot, base, key, secret, loopback_candidate=False):
         self.binary, self.slot, self.base = binary, slot, base
+        self.loopback_candidate = loopback_candidate
         self.key, self.secret = key, secret
         self.http = base + slot * 10
         self.tcp = self.http + 1
@@ -158,10 +170,15 @@ class Instance:
         self.log = None
 
     def yaml(self):
-        # Same fields and order as the Agent's instanceYAML; no extra tuning.
+        # Same fields and order as the Agent's instanceYAML; the only deviation is
+        # the opt-in loopback candidate, needed on hosts where the auto-detected
+        # node IP is unreachable from the ICE egress socket.
+        rtc = f"rtc:\n  tcp_port: {self.tcp}\n  udp_port: {self.udp}\n"
+        if self.loopback_candidate:
+            rtc += "  enable_loopback_candidate: true\n"
         return (
             f'port: {self.http}\nbind_addresses: ["127.0.0.1"]\n'
-            f"rtc:\n  tcp_port: {self.tcp}\n  udp_port: {self.udp}\n"
+            f"{rtc}"
             f"prometheus:\n  port: {self.prom}\n"
             f"keys:\n  {self.key}: {self.secret}\n"
             f"webhook:\n  api_key: {self.key}\n  urls:\n"
@@ -215,6 +232,13 @@ def main():
     p.add_argument("--port-base", type=int)
     p.add_argument("--call-timeout", type=int, default=120)
     p.add_argument("--settle", type=int, default=7, help="seconds to wait past one Go stats tick")
+    p.add_argument(
+        "--enable-loopback-candidate",
+        action="store_true",
+        help="add rtc.enable_loopback_candidate to the Agent-shaped YAML; required on hosts "
+        "whose policy routing makes the auto-detected node IP unreachable from the ICE egress "
+        "socket: on such a host the Rust candidate fails official-SDK joins while Go does not",
+    )
     a = p.parse_args()
     if not __debug__:
         p.error("assertions must stay enabled")
@@ -231,6 +255,7 @@ def main():
         "server_binary": identity(a.server_bin),
         "client_binary": identity(a.client_bin),
         "port_base": base,
+        "enable_loopback_candidate": a.enable_loopback_candidate,
         "commands": [],
         "scrapes": [],
         "phases": {},
@@ -244,7 +269,8 @@ def main():
     ]
     work = a.output / "instances"
     instances = [
-        Instance(a.server_bin, work / f"p{i}", i, base, *keys[i]) for i in range(2)
+        Instance(a.server_bin, work / f"p{i}", i, base, *keys[i], a.enable_loopback_candidate)
+        for i in range(2)
     ]
 
     def take(phase, inst):
