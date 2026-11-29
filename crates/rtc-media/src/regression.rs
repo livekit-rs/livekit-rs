@@ -9743,6 +9743,8 @@ mod audio_level_source;
 
 mod ice_fallback_source;
 
+#[path = "regression/pc_started_public_api.rs"]
+mod pc_started_public_api;
 #[path = "regression/publisher_established.rs"]
 mod publisher_established;
 

@@ -150,6 +150,9 @@ pub(crate) struct Transport {
     pub connected: bool,
     /// One notification for native aggregate PC!=New, earlier than DTLS.
     pub established_reported: bool,
+    /// A remote description was applied, so the aggregate PC has left New; the
+    /// event is emitted by the next drained drive of this transport.
+    pub pc_start_pending: bool,
     pub ice_first_connected_at: Option<Instant>,
     pub selected_ice_last_receive: Option<Instant>,
     pub ice_started_at: Option<Instant>,
@@ -360,6 +363,7 @@ impl Transport {
             queued_remote_candidates: Vec::new(),
             connected: false,
             established_reported: false,
+            pc_start_pending: false,
             ice_first_connected_at: None,
             selected_ice_last_receive: None,
             ice_started_at: None,

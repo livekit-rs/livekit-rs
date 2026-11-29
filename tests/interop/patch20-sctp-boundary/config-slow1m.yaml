@@ -1,0 +1,25 @@
+# C112-a launched-tier parity fixture — slow-threshold blocking path enabled.
+# Identical to config-base.yaml except datachannel_slow_threshold: 1048576. This is the
+# other product-layer arm the retirement record says still decides admission: with the
+# threshold above 0 the ordinary writer switches to the blocking raw-write mode
+# (crates/rtc-media/src/ordinary_data_writer.rs `set_deadline`/`lock_raw`/`result`,
+# references/livekit-stable pkg/sfu/datachannel/datachannel_writer.go writeReliable) and
+# the deprecated max-buffered cap is disabled by construction on both sides.
+port: 8961
+bind_addresses:
+  - 127.0.0.1
+keys:
+  devkey: secret
+enable_data_tracks: true
+rtc:
+  tcp_port: 8963
+  udp_port: 8962
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+  data_channel_max_buffered_amount: 0
+  datachannel_slow_threshold: 1048576
+  datachannel_lossy_target_latency: 0s
+  datachannel_data_track_target_latency: 100ms
+logging:
+  level: debug

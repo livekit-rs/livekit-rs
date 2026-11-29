@@ -1,0 +1,26 @@
+# C112-a launched-tier parity fixture — product-layer cap set to the retired budget.
+# Identical to config-base.yaml except data_channel_max_buffered_amount: 131072,
+# i.e. upstream str0m's DEFAULT_MAX_BUFFERED_AMOUNT (vendor/str0m/src/sctp/mod.rs:32)
+# that register row #20 used to impose session-wide. Here it is imposed per channel by
+# the product layer instead, which is what makes the queue-depth bound readable: if a
+# burst that this config refuses is admitted by config-base.yaml, the per-channel queue
+# really passed 128 KiB during the run, so the aggregate could not have fitted inside a
+# 128 KiB session budget either.
+port: 8981
+bind_addresses:
+  - 127.0.0.1
+keys:
+  devkey: secret
+enable_data_tracks: true
+rtc:
+  tcp_port: 8983
+  udp_port: 8982
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+  data_channel_max_buffered_amount: 131072
+  datachannel_slow_threshold: 0
+  datachannel_lossy_target_latency: 0s
+  datachannel_data_track_target_latency: 100ms
+logging:
+  level: debug

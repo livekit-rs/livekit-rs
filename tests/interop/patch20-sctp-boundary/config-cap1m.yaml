@@ -1,0 +1,24 @@
+# C112-a launched-tier parity fixture — product-layer cap set above the burst depth.
+# Identical to config-base.yaml except data_channel_max_buffered_amount: 1048576.
+# Upper bracket of the bound: with the same room schedule and the same burst, a cap this
+# large must let through everything the unbounded config lets through. Paired with
+# config-cap128.yaml it locates the server-side queue depth the burst reaches, which is
+# the quantity the retired vendor patch used to cap at 128 KiB.
+port: 8971
+bind_addresses:
+  - 127.0.0.1
+keys:
+  devkey: secret
+enable_data_tracks: true
+rtc:
+  tcp_port: 8973
+  udp_port: 8972
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+  data_channel_max_buffered_amount: 1048576
+  datachannel_slow_threshold: 0
+  datachannel_lossy_target_latency: 0s
+  datachannel_data_track_target_latency: 100ms
+logging:
+  level: debug

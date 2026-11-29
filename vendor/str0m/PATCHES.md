@@ -831,6 +831,109 @@ Source reconstruction only proves byte identity. Real source-oracle, encrypted
 wire, full Cargo and original SDK mode gates remain separate actual receipts;
 this documentation does not predict their outcome or close all feedback profiles.
 
+## Aggregate PeerConnection-left-New producer retired from the vendor tree (C112-b)
+
+`original-peer-connection-started.patch` (`ed935faf661cf82c55e5d9a9f7eb02f43dcff03f8cff10411b09852b139e6e52`,
+chain position 45 of the seventy-one-patch C111 chain) is no longer applied, so the chain is
+seventy patches over fifty-eight files. It added fifteen lines in five hunks of `src/lib.rs` and
+nothing else: an aggregate `PeerConnection` state observer that emitted
+`Event::ConnectionStarted` the first time the combined PC left `RtcState::New`, gated on being
+Alive at that moment. `rtc-media` consumed it in one arm to report `MediaEvent::TransportEstablished`
+earlier than DTLS, and that arm is now a caller-side decision instead of a vendor event.
+
+Fixed LiveKit v1.13.10 has no such producer. `PCTransport.IsEstablished()` is a live pull of
+`references/livekit-stable/pkg/rtc/transport.go:1466-1468` (`return t.pc.ConnectionState() !=
+webrtc.PeerConnectionStateNew`), and its only production consumer in that checkout is
+`participant.go:885` (`isPublisher := canPublish && p.TransportManager.IsPublisherEstablished()`),
+inside `SetPermission`; `transportmanager.go:247-249` is the single wrapper in between. The
+participant-visible publisher latch is set by actual publishes only - `participant.go:2457`
+(`onMediaTrack`), `participant_data_track.go:137`, and the migration restore at `participant.go:1494` -
+never by a transport lifecycle transition: `onPeerConnectionStateChange` (`transport.go:884-900`)
+handles only `Connected` and `Failed`, and neither `onPublisherInitialConnected`
+(`participant.go:2728-2742`) nor `OnFullyEstablished` (`:2764-2766`) touches `isPublisher`. So Go
+answers the same question the patch existed to raise by pulling state at the decision point, which
+is exactly what the application seam now does.
+
+The replacement is three sites: `Transport::pc_start_pending` (`crates/rtc-media/src/transport.rs:155`,
+initialised at `:366`) is set where a remote description is accepted - `signaling.rs:505` after
+`sdp_api().accept_offer(...)` and `signaling.rs:944` on the answer path - and `engine.rs:946`
+decides at delivery time with `if t.pc_start_pending && !t.established_reported && t.rtc.is_alive()`.
+`is_alive()` is `state != RtcState::Closed` (`vendor/str0m/src/lib.rs:1356-1358`), so the seam is
+strictly a "has this PC been given up yet" test, not a claim that ICE or DTLS succeeded. Two
+directions are worth naming rather than smoothing over: Go's pull is true for `Failed` and `Closed`
+too (anything but `New`), so a permission update racing a transport that left New only into
+`Failed` reads established there; and `resetShortConn` (`transport.go:798-810`) zeroes the
+*last*connected stamp but never `peerConnectionFirstConnectedAt` (`:827-840`), so once the boundary
+is crossed it stays crossed for that `PCTransport` - which is what the one-shot
+`established_reported` latch mirrors.
+
+Removing the patch shortens the chain; it does not change the vendor tree any other way, and that
+is measured. Replaying the surviving 70 patches onto `references/crates/str0m-0.24.1` produces
+`src/lib.rs` = `f2d4870e5e7e320d078e77a421775ec258289c55b5eb163d50de7119d6f47b50`, which is
+byte-identical to the working-tree file, and all 58 declared patched files match the vendor tree
+(`replay_vs_vendor_differs: []`). Twenty-six entries declared the retired patch in their
+`reconstruction.sequential_patches`; filtering it left every file union at 58 files
+(`entries_whose_file_union_shrank: 0`), rewrote seven `src/lib.rs` chain-state digests (all seven
+were first reproduced by replaying the entry's own declared chain - `unreproduced_records: []`),
+and deleted no entry-level file list. `reconstruction_check` moves to 70 patches / 58 files with
+`upstream_input_files: 257` and the input manifest `131b4880f6f3a632601f1473ae5536a03f47d62fff4222824b8ce17cda1c0224`
+unchanged. The ordinals were stale in both directions before this pass: of the seventy-one entries,
+forty-nine carried a claim and every one of them stated the denominator `72`, four of those were also
+off by one against the chain that is actually replayed, and twenty-two carried no claim at all - so
+the majority of the table was not checkable. All seventy entries now state a position derived from
+the applied chain and carry the tag `(C112 re-derivation from the applied chain)`: forty-eight
+renumbered, twenty-two declared for the first time, none carried over unchanged. The consistency
+gate is `derive/ordinal_check.py --self-test` in the livekit-docs evidence slot
+`server/evidence/2026-11-29/spec0077-c112-boundary-and-recovery-arms/`; its run on the finalized
+table is filed there as `logs/ordinal_after_70_selftest.log` and reports
+`chain=70 entries=70 claims=70 drift=0` with six controls each firing on the detector they name,
+including the two uniqueness axes (one entry claiming two positions, two entries claiming one) that
+a per-entry comparison alone cannot see.
+`python3 scripts/check-str0m-reconstruction.py` exits `0` with `status: PASS` on the result, and its
+JSON is filed at that slot's `logs/reconstruction_70.json`. The vendor tier is unchanged by the
+removal: `CARGO_TARGET_DIR=target/vendor-str0m cargo test --locked --manifest-path
+vendor/str0m/Cargo.toml --lib --no-default-features --features rust-crypto` reports
+`884 passed; 1 failed; 5 ignored` on the seventy-patch tree (`logs/vendor_lib_after.log`), the same
+total C111-b recorded on the seventy-one-patch tree (`logs/vendor_lib_before_c111b.log`), because the
+retired blob adds no `#[test]`. `cargo test -p str0m --lib` is not a valid form here: the product
+workspace excludes `vendor/*`, so it exits 101 without compiling a single test.
+Eight conditions the retirement leans on were each shown to redden that same gate and then undone,
+on a mirror of the vendor tree so the repository is never touched (`derive/neg_run3.py`,
+`logs/neg_run3.log`): an undeclared patch file on disk, a byte-drifted patch hash, a declared patch
+removed from disk, a stale `exact_files` union, replaying the pre-retirement `src/lib.rs`, a chain
+that still names the deleted patch, and undeclared vendored drift - plus the baseline itself, which
+passes at `b5acd282…` / 70 patches / 58 files and is byte-identical after restore
+(`CONTROLS_TOTAL=8 FIRED=8`, `NEG3_OK`, `mirror_vs_repo: identical`).
+
+Equivalence is measured per arm, in the four-arm shape the previous rounds established. The
+shipped seam (`crates/rtc-media/src/regression/pc_started_public_api.rs`, seven legs) reports
+`7 passed; 0 failed`; the whole `rtc-media --lib` suite on this tree reports
+`677 passed; 0 failed; 43 ignored` and `rtc-core --lib` `175 passed; 0 failed; 13 ignored`. Two
+arms are kept red on purpose to show the assertions are not vacuous: dropping `is_alive()` from the
+gate turns the fatal-first-drain leg and the closed-before-first-drain leg red, and running the
+HEAD vendor event with the HEAD application consumes the boundary anyway - one leg red - because
+`Transport::drive` defers vendor events into a `VecDeque` sink (`transport.rs:628`) and can
+`disconnect()` inside the same call (`:606`, `:640`, `:657`), so the event reaches the engine after
+the PC was given up and a dead transport gets registered. The room tier cannot defend itself against
+that: `MediaEvent::TransportEstablished` inserts into `established_transports` guarded only by
+`p.has_transport(transport)` (`crates/rtc-core/src/room/media_events.rs:288-299`), a later
+`TransportFailed` (`:306-317` → `transport_failed()` at `:496`) never removes the entry, and
+`api_update_participant` recomputes `is_publisher` only when the permission object changes
+(`crates/rtc-core/src/room/api.rs:192-226`), so a stale registration is revived by the next
+`UpdateParticipant`. `crates/rtc-core/src/room/tests/established_registration.rs` holds those two
+legs green.
+
+The fixed-Go differential that licences the retirement is `logs/verdict.md` in that same livekit-docs
+slot: a real
+browser SDK 2.23.0 session against `livekit-server` v1.13.10 records the answer at the first drain,
+the established boundary after it and the ICE path later, renegotiates the *same* peer connection for
+a second track, and survives a client ICE restart without re-entering `New`; `isPublisher` flips only
+at the first track publish. A second capture joined a raw signaling-only participant whose publisher
+PC never left `New` and then called `UpdateParticipant` with `canPublish=true`: `isPublisher` stayed
+`false` before and after, and the server log for that participant shows only `New` then `Closed`.
+That is the registration outcome the seam reproduces, so the vendor event is retired rather than
+reproduced byte-for-byte.
+
 ## DataTrack writer budget retired from the vendor tree (C111-b)
 
 `data-track-writer-budget.patch` (`c6c3cd9a9bcb1c52d061117655d868efd4787bab0a763f07f39fb224e014488b`,
@@ -1226,27 +1329,35 @@ The audio arm is not discriminated by them, because the harness never builds a
 subscriber session with audio on a bound m-line, and it is listed as open
 verification for SPEC-0077 C108 rather than claimed as tested.
 
-## C108/C109/C111 retention receipts
+## C108/C109/C111/C112 retention receipts
 
-The vendor chain is seventy-one sequential patches over fifty-eight changed files on top of
+The vendor chain is seventy sequential patches over fifty-eight changed files on top of
 `algesten/str0m 0.24.1 @ 8c4c5284cb11b1e3c82962639cda5b3e95af73e8`.
 `python3 scripts/check-str0m-reconstruction.py` on the finalized tree exits `0` with
 `status: PASS`, `original_file_count: 257`, `exact_file_count: 58`, a
-`source_sha256` of `f8137a4932a52db8c2cb77837e351853349beafb63c8f4669b738226730a8395` and
+`source_sha256` of `b5acd282a3e2008ac03df2894956d3804d5f7565d35b4888c4116b4121b0fcd1` and
 `temporary_directory_removed: true`; the published input tree manifest is unchanged at
-`131b4880f6f3a632601f1473ae5536a03f47d62fff4222824b8ce17cda1c0224` across C108, C109 and C111,
+`131b4880f6f3a632601f1473ae5536a03f47d62fff4222824b8ce17cda1c0224` across C108, C109, C111 and C112,
 because it hashes the 257 pinned upstream source files and no retirement changes those - what
 moves is the patched-file count (59 to 58 when C109 retired the RED pass-through, and 58 staying
-58 for C111, because `src/channel.rs` is still
+58 for C111 and C112, because `src/channel.rs` is still
 patched, at positions 23 (`ordinary-data-write-pending.patch`) and 26
-(`association-restart-generation.patch`) of the current chain). C109
-recorded `6e67cc12d28874d56ff12c7137ecd2144dc5bc2a363f262cebbf7d23c6f8ef82` on the 72-patch tree,
+(`association-restart-generation.patch`) of the current chain). C109 recorded
+`6e67cc12d28874d56ff12c7137ecd2144dc5bc2a363f262cebbf7d23c6f8ef82` on the 72-patch tree, C111-b
+`f8137a4932a52db8c2cb77837e351853349beafb63c8f4669b738226730a8395` on the 71-patch tree,
 and C108 measured the same gate on the 73-patch/59-file tree (`SOURCE.json` `d3659d62a8b9cb8417a3621d6d4ae7cfdcdd77c317a475bbd151c4807f0a3fe6`)
 and filed the per-file digests plus the removal and restore logs in livekit-docs
-`server/evidence/2026-11-28/spec0077-c108-vendor-patch-ablation/`.
+`server/evidence/2026-11-28/spec0077-c108-vendor-patch-ablation/`. The C112 gate output is filed in
+that same livekit-docs repository - not here, which tracks no `server/` tree - at
+`server/evidence/2026-11-29/spec0077-c112-boundary-and-recovery-arms/logs/reconstruction_70.json`,
+beside the register supersede pointer (`receipts/register_supersede.txt`), the arm logs
+(`logs/armA_run3.log`, `logs/armA0_nolive_run.log`, `logs/armA0b_run.log`, `logs/armV_run.log`,
+`logs/final_rtcmedia_lib.log`, `logs/final_rtccore_lib.log`) and the Go captures
+(`logs/verdict.md`, `logs/go_run.log`, `logs/go_server_stderr.selected.txt`).
 
-C108 touched three patches and kept all three; C109 retired the RED pass-through and C111 the
-writer budget, which is what the retires rest on numerically. Each retained patch keeps its
+C108 touched three patches and kept all three; C109 retired the RED pass-through, C111 the
+writer budget and C112 the aggregate left-New producer, which is what the retires rest on numerically.
+Each retained patch keeps its
 single-patch ablation in `SOURCE.json` (`verification`, `ablation`, `reconstruction_check`) beside
 its SHA-256.
 
@@ -1256,6 +1367,26 @@ its SHA-256.
 | `probe-padding-binds-the-remb-owner-m-line.patch` | `bcb17b4a93fede7aba8cc7d6b5a2d2b9fff6a46e5b2ad1492d7df0b00eef4020` | `git apply -R` exits 101 at `E0061`, so the behaviour was ablated with the signature preserved: `287 passed; 3 failed`, and the interop congestion-response gate fails outright (capacity frozen at the 200,000,000 seed, allocation rises to 4,170,291, zero pauses, zero probe attempts) | `290 passed; 0 failed; 5 ignored` for `--test receiver_feedback_runtime`, restore verified byte-identical; re-measured on the 72-patch tree with the same result |
 | `pion-rtp-padding-admission-parity.patch` | `774f40fea6ac9cfc5274c2ac1b59d0b183681749418bf975d61795b41afa1837` | reconstruction-only change: it now carries the `src/rtp/header.rs` formatting that the withdrawn `pion-rtp-header-observation-formatting.patch` used to declare, so no behaviour arm applies and the admission verdicts stay gated by `tests/oracles/pion-rtp-padding` | the declared chain replays green instead of exiting 1 |
 | `data-track-writer-budget.patch` (retired in C111) | `c6c3cd9a9bcb1c52d061117655d868efd4787bab0a763f07f39fb224e014488b` | C111, on the 71-patch tree, red arm = drop only `.set_sctp_max_buffered_amount(usize::MAX)` from `build_rtc` (54 bytes, vendor tree intact): `14 passed; 5 failed; 4 ignored` - three `data_fanout.rs:329` `unreachable!("unbounded aggregate admission cannot return false")` panics, `data_track_latency.rs:207` `left: 120000, right: 200000`, `data_track_latency.rs:405` `remote advertises256KiB; local65535 must not become outbound truncation` | C111, 71-patch tree with the cap raised through the upstream public lever: `19 passed; 0 failed; 4 ignored` on the same filter and `670 passed; 0 failed; 43 ignored` for the whole `--lib` suite; `engine.rs` restored byte-identical (`1b883af6…`) |
+| `original-peer-connection-started.patch` (retired in C112) | `ed935faf661cf82c55e5d9a9f7eb02f43dcff03f8cff10411b09852b139e6e52` | C112, chain shortened to seventy: the seven seam legs report `7 passed; 0 failed`, `rtc-media --lib` `677 passed; 0 failed; 43 ignored` and `rtc-core --lib` `175 passed; 0 failed; 13 ignored`; removing only `is_alive()` from the delivery gate turns the fatal-first-drain and closed-before-first-drain legs red, so the retained caller-side gate is discriminated rather than assumed. | Vendor event restored with the application at HEAD (`logs/armV_run.log`): `6 passed; 1 failed`, because `Transport::drive` stages vendor events into a `VecDeque` sink (`transport.rs:628`) and can `disconnect()` inside the same call (`:606`, `:640`, `:657`), so the boundary reaches the engine after the peer connection was given up and a dead transport is registered. |
+| `snap-answer-requires-local-optin.patch` (retained, decided at product tier in C112-b) | `d80b405c37fdb87bd8a93c3cfdd1dd141bca613cbeedb8868dc4bc2c1f1711fb` | `git apply -R` for this patch alone on the seventy-patch tree (`logs/armK0_withdrawn.log`, exit 101): `cargo test -p rtc-media --lib warp::` reports `5 passed; 2 failed; 1 ignored` - `warp.rs:271` `assertion left == right failed: enable_warp=false answer mismatch: left: true, right: false` and `warp.rs:385` `without warp the answer must not opt into SNAP`, each with `a=sctp-init:AQAAGj+zl2cAEAAA/////8r5LMKACAAGgsA=` on the `m=application` section of an answer the application built with `.set_snap_enabled(false)` (`engine.rs:353`). | `git apply` restores both files byte-identically (`src/change/sdp.rs 58efbeca…`, `tests/sdp-negotiation.rs 2f5c192f…`); `warp::` reports `7 passed; 0 failed; 1 ignored` (`logs/armK1_shipped.log`) and the reconstruction gate exits `0` with `SOURCE.json` still `b5acd282…` (`logs/reconstruction_after_25_ablation.log`). |
+
+The retained row above needed the tier move the register asked for, and the vendor tier is
+measurably blind to it: the same sixty-nine-patch tree reports `884 passed; 0 failed; 5 ignored;
+1 filtered out` for the CI vendor form (`CARGO_TARGET_DIR=target/vendor-str0m cargo test --locked
+--manifest-path vendor/str0m/Cargo.toml --lib --no-default-features --features rust-crypto --
+--skip packet::red::test::red_sender_labels_only_wrapped_bytes_with_the_red_payload_type`,
+`logs/armK0_vendor_lib.log`) - the figure the seventy-patch tree also gives - and the file whose
+test this patch renames does not build at all: `--test sdp-negotiation --no-run` exits 101 with 31
+`E0599` errors, the first `no associated function or constant named `_parse` found for struct
+`RtpHeader`` at `tests/sdp-negotiation.rs:42`, so the renamed
+`snap_sdp_offerer_only_enabled_answerer_does_not_reciprocate` (`:930`) never executes on either
+tree (`logs/vendor_test_sdp_negotiation_build.log`). That is the measured reason behind the C110-c
+row's `own_test_fns=0` with `hunks_in_test_region=0`, and why rule R8 sent the decision to the
+product tier. The product tier decides *keep*: the released opt-in is already the call the patch
+conditions on, and the only remaining lever, `RtcSctp::disable_pending_snap()` (`sctp/mod.rs:506`),
+is unreachable because `Rtc::sctp` is a private field (`lib.rs:931`), so an application-side strip
+of the emitted attribute would leave `snap_init` populated (`ensure_local_snap_init`,
+`sctp/mod.rs:490-501`) while the SDP denied SNAP - the divergence the patch exists to prevent.
 
 The `final_tree_reproduction` blocks in `SOURCE.json` were recorded after `cargo fmt -p rtc-media`
 on the 73-patch tree, so their instrument counts describe that source state: `--lib red_` was
@@ -1267,8 +1398,11 @@ receiver-feedback figure still holds on the 72-patch tree (re-measured above), t
 belongs to the 73-patch build and no longer identifies the tree; C109 re-binds candidate
 binary digests in its own evidence slot rather than editing the C108 record.
 
-Every patch the chain applies is a `SOURCE.json` entry, so the checker hash-compares all 72
-files against the recorded digest; `frame-extension-metadata.patch` and `bwe-observations.patch`
+Every patch the chain applies is a `SOURCE.json` entry, so the checker hash-compares every
+declared patch and every patched file against the recorded digest - fifty-eight files on the
+current seventy-patch chain, all reported `identical: true` in
+`logs/reconstruction_after_25_ablation.log`; `frame-extension-metadata.patch` and
+`bwe-observations.patch`
 were applied without an entry of their own and are pinned by the C108 inventory pass. The replay
 only ever read the declared order and skipped the digest of a patch it had no entry for, so
 `scripts/check-str0m-reconstruction.py` now also requires the disk patch set to equal the declared
@@ -1292,9 +1426,18 @@ one counter. The writer budget that C111-b retired was class A with no widening 
 (`config.rs:700`, defaulted at `:896` from `sctp/mod.rs:32` `DEFAULT_MAX_BUFFERED_AMOUNT =
 128 * 1024`, applied at `lib.rs:1263 sctp.set_max_buffered_amount(...)`), and the patch's own
 per-call `available` argument was dead flexibility - both production callers passed `usize::MAX`
-at the pre-retirement commit. The probe
+at the pre-retirement commit. The aggregate left-New producer that C112-b retired was the same
+shape: the liveness question the patch answered internally is asked through released API at the
+call site (`Rtc::is_alive`, `pub fn` in `references/crates/str0m-0.24.1/src/lib.rs:1322`). The probe
 binding, the padding-admission parser gate and the ALR acknowledgement feed stay class B, because
-the decision runs on `pub(crate)` state before any public event can name it.
+the decision runs on `pub(crate)` state before any public event can name it. The SNAP answer gate
+is class B for the opposite reason - its input is public and *already* passed by the application
+(`engine.rs:353 .set_snap_enabled(warp)`, builder setter `config.rs:813`), and what is missing is the
+vendor's own use of it on the answer path: `Rtc::sctp` is a private field (`lib.rs:931` in the
+vendored tree, `:911` in the released one), so the released
+`RtcSctp::disable_pending_snap()` (`sctp/mod.rs:506`) cannot be reached to undo the state the
+answer creates. Removing that patch would move the divergence into the SDP a real peer reads,
+which the ablation arm above measures.
 
 ## Unit tests inside the patch chain now run in CI (C109-f6)
 
@@ -1338,16 +1481,18 @@ exemption. Fixing the assertion means editing vendor source, which moves the
 frozen candidate and re-binds the 72-patch reconstruction digests, so it is
 filed as an open item instead of being folded into this gate.
 
-## Declared patch index (C109-e2, renumbered in C111-b)
+## Declared patch index (C109-e2, renumbered in C111-b and C112-b)
 
 Every patch the chain declares, in reconstruction order, with the `SOURCE.json` key that
 carries it and the status now recorded there. 32 of these filenames appeared nowhere in this
 document before the index: a reader could see a behaviour described in prose without being
 able to tell whether a patch file implemented it. C109-e2 published 72 rows; C111-b removed
-`data-track-writer-budget.patch` from the chain, so rows 21-72 shifted down one and the
-table now declares 71. Five names do appear above and are *not* in the chain:
+`data-track-writer-budget.patch` from the chain and C112-b removed
+`original-peer-connection-started.patch`, so the surviving rows shifted down and the
+table now declares 70. Six names do appear above and are *not* in the chain:
 `go-red-passthrough-on-negotiated-protected-pt.patch` (retired from the vendor
 tree), `data-track-writer-budget.patch` (retired from the vendor tree in C111-b),
+`original-peer-connection-started.patch` (retired from the vendor tree in C112-b),
 `pion-rtp-header-observation-formatting.patch` (folded into
 `pion-rtp-padding-admission-parity.patch`), `normal-pacing-pre-quantized.patch` and
 `zz-c109-gate-probe.patch` (a gate artefact, not a retained input).
@@ -1398,33 +1543,32 @@ tree), `data-track-writer-budget.patch` (retired from the vendor tree in C111-b)
 | 42 | `authenticated-original-packet-rate-observer.patch` | `authenticated_original_packet_rate_observer` | IMPLEMENTED_NOT_RUN |
 | 43 | `actual-transport-fallback-observations.patch` | `actual_transport_fallback_observations` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
 | 44 | `original-video-packet-observer-real-poll-lifecycle.patch` | `original_packet_real_poll_lifecycle` | SOURCE_ONLY_NOT_RUN |
-| 45 | `original-peer-connection-started.patch` | `original_peer_connection_started` | SOURCE_ONLY_OFFLINE_RECONSTRUCTION_PENDING |
-| 46 | `original-packet-observer-duplex-srtp-readiness.patch` | `original_packet_observer_duplex_srtp_readiness` | IMPLEMENTED_NOT_RUN |
-| 47 | `selected-ice-last-received-observation.patch` | `selected_ice_last_received_observation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 48 | `av1-original-packet-send-padding-and-clock.patch` | `av1_original_packet_send_padding_and_clock` | IMPLEMENTED_NOT_RUN |
-| 49 | `selected-ice-receive-lifetime-and-restart-epochs.patch` | `selected_ice_receive_lifetime_and_restart_epochs` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 50 | `original-packet-sender-reserved-counter-fixture.patch` | `original_packet_sender_reserved_counter_fixture` | IMPLEMENTED_NOT_RUN |
-| 51 | `selected-ice-timeout-duration-qualification.patch` | `selected_ice_timeout_duration_qualification` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 52 | `receiver-rate-lifetime-identity.patch` | `receiver_rate_lifetime_identity` | IMPLEMENTED_NOT_RUN |
-| 53 | `primary-padding-receive-order.patch` | `primary_padding_receive_order` | IMPLEMENTED_NOT_RUN |
-| 54 | `dd-logical-rtp-rate-bytes.patch` | `dd_logical_rtp_rate_bytes` | IMPLEMENTED_NOT_RUN |
-| 55 | `keyframe-skip-ahead-after-gap.patch` | `keyframe_skip_ahead_after_gap` | VERIFIED_FUNCTIONAL_SUBSCOPE_VP8_VP9_KEYFRAME_RECOVERY |
-| 56 | `rtcp-feedback-intersection.patch` | `rtcp_feedback_intersection` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPUS_NACK_NEGOTIATION |
-| 57 | `answer-in-offer-order.patch` | `answer_in_offer_order` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_ANSWER_CODEC_ORDER |
-| 58 | `nack-throttle-until-keyframe.patch` | `nack_throttle_until_keyframe` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_NACK_THROTTLE |
-| 59 | `media-packet-arrival-counter.patch` | `media_packet_arrival_counter` | VERIFIED_FUNCTIONAL_SUBSCOPE_READ_ONLY_COUNTER |
-| 60 | `livekit-fir-media-ssrc.patch` | `livekit_fir_media_ssrc` | IMPLEMENTED_AUTHENTICATED_PACKET_REGRESSION |
-| 61 | `frame-tracker-packet-events.patch` | `frame_tracker_packet_events` | IMPLEMENTED |
-| 62 | `livekit-publisher-twcc-feedback.patch` | `livekit_publisher_twcc_feedback` | IMPLEMENTED |
-| 63 | `livekit-publisher-twcc-receipt-history.patch` | `livekit_publisher_twcc_receipt_history` | IMPLEMENTED |
-| 64 | `opus-outage-resume.patch` | `opus_outage_resume` | IMPLEMENTED |
-| 65 | `retained-opus-nack-m-lines.patch` | `retained_opus_nack_m_lines` | IMPLEMENTED |
-| 66 | `frame-vp9-logical-rtp-bytes.patch` | `frame_vp9_logical_rtp_bytes` | IMPLEMENTED |
-| 67 | `ice-local-preference-hook.patch` | `ice_local_preference_hook` | IMPLEMENTED |
-| 68 | `go-red-encoder-parity-and-primary-payload-type.patch` | `go_red_encoder_parity_and_primary_payload_type` | IMPLEMENTED |
-| 69 | `pion-rtp-padding-admission-parity.patch` | `pion_rtp_padding_admission_parity` | IMPLEMENTED |
-| 70 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
-| 71 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
+| 45 | `original-packet-observer-duplex-srtp-readiness.patch` | `original_packet_observer_duplex_srtp_readiness` | IMPLEMENTED_NOT_RUN |
+| 46 | `selected-ice-last-received-observation.patch` | `selected_ice_last_received_observation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 47 | `av1-original-packet-send-padding-and-clock.patch` | `av1_original_packet_send_padding_and_clock` | IMPLEMENTED_NOT_RUN |
+| 48 | `selected-ice-receive-lifetime-and-restart-epochs.patch` | `selected_ice_receive_lifetime_and_restart_epochs` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 49 | `original-packet-sender-reserved-counter-fixture.patch` | `original_packet_sender_reserved_counter_fixture` | IMPLEMENTED_NOT_RUN |
+| 50 | `selected-ice-timeout-duration-qualification.patch` | `selected_ice_timeout_duration_qualification` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 51 | `receiver-rate-lifetime-identity.patch` | `receiver_rate_lifetime_identity` | IMPLEMENTED_NOT_RUN |
+| 52 | `primary-padding-receive-order.patch` | `primary_padding_receive_order` | IMPLEMENTED_NOT_RUN |
+| 53 | `dd-logical-rtp-rate-bytes.patch` | `dd_logical_rtp_rate_bytes` | IMPLEMENTED_NOT_RUN |
+| 54 | `keyframe-skip-ahead-after-gap.patch` | `keyframe_skip_ahead_after_gap` | VERIFIED_FUNCTIONAL_SUBSCOPE_VP8_VP9_KEYFRAME_RECOVERY |
+| 55 | `rtcp-feedback-intersection.patch` | `rtcp_feedback_intersection` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPUS_NACK_NEGOTIATION |
+| 56 | `answer-in-offer-order.patch` | `answer_in_offer_order` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_ANSWER_CODEC_ORDER |
+| 57 | `nack-throttle-until-keyframe.patch` | `nack_throttle_until_keyframe` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_NACK_THROTTLE |
+| 58 | `media-packet-arrival-counter.patch` | `media_packet_arrival_counter` | VERIFIED_FUNCTIONAL_SUBSCOPE_READ_ONLY_COUNTER |
+| 59 | `livekit-fir-media-ssrc.patch` | `livekit_fir_media_ssrc` | IMPLEMENTED_AUTHENTICATED_PACKET_REGRESSION |
+| 60 | `frame-tracker-packet-events.patch` | `frame_tracker_packet_events` | IMPLEMENTED |
+| 61 | `livekit-publisher-twcc-feedback.patch` | `livekit_publisher_twcc_feedback` | IMPLEMENTED |
+| 62 | `livekit-publisher-twcc-receipt-history.patch` | `livekit_publisher_twcc_receipt_history` | IMPLEMENTED |
+| 63 | `opus-outage-resume.patch` | `opus_outage_resume` | IMPLEMENTED |
+| 64 | `retained-opus-nack-m-lines.patch` | `retained_opus_nack_m_lines` | IMPLEMENTED |
+| 65 | `frame-vp9-logical-rtp-bytes.patch` | `frame_vp9_logical_rtp_bytes` | IMPLEMENTED |
+| 66 | `ice-local-preference-hook.patch` | `ice_local_preference_hook` | IMPLEMENTED |
+| 67 | `go-red-encoder-parity-and-primary-payload-type.patch` | `go_red_encoder_parity_and_primary_payload_type` | IMPLEMENTED |
+| 68 | `pion-rtp-padding-admission-parity.patch` | `pion_rtp_padding_admission_parity` | IMPLEMENTED |
+| 69 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
+| 70 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
 
 * 7 entries still carry a not-compiled status while their patch sits in the chain
   above (`ice_nomination_acceptance_waits`, `vp9_temporal_component_packetization`, `vp9_original_reference_translation`, `actual_transport_fallback_observations`, `selected_ice_last_received_observation`, `selected_ice_receive_lifetime_and_restart_epochs`, `selected_ice_timeout_duration_qualification`). Those labels predate the current chain, so each needs a human

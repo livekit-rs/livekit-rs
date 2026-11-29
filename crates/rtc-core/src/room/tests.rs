@@ -6486,6 +6486,7 @@ mod publication_visibility;
 
 mod force_tls_failure_branches;
 
+mod established_registration;
 mod publisher_identity;
 
 mod dynacast_signal_routing;

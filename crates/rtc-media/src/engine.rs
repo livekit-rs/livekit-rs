@@ -932,10 +932,25 @@ impl MediaEngine {
             out,
             io,
             queue,
+            events,
             ..
         } = self;
         let changed = if let Some(t) = transports.get_mut(&tid) {
             t.drive(now, &**out, io, queue);
+            // The boundary needs a peer connection that survives its own drain: a
+            // drive that gave the `Rtc` up, or the shutdown drain of
+            // `close_transport`, leaves a PC that never left New. Liveness is the
+            // only state the vendor gate can be reproduced with here, and it is
+            // enough: the single route into `Closing` is `close_transport`, which
+            // drives once and then drops the transport.
+            if t.pc_start_pending && !t.established_reported && t.rtc.is_alive() {
+                t.pc_start_pending = false;
+                t.established_reported = true;
+                events.push(MediaEvent::TransportEstablished {
+                    participant: t.spec.participant.clone(),
+                    transport: tid,
+                });
+            }
             std::mem::take(&mut t.remote_allocation_dirty)
         } else {
             false
@@ -1046,17 +1061,6 @@ impl MediaEngine {
                     self.observe_publication_rtp(tid, &header, &payload);
                     self.note_wire_red_chain(tid, &header, &payload);
                     self.record_one_shot_rtp(tid, header, &payload);
-                }
-            }
-            Event::ConnectionStarted => {
-                if let Some(t) = self.transports.get_mut(&tid)
-                    && !t.established_reported
-                {
-                    t.established_reported = true;
-                    self.events.push(MediaEvent::TransportEstablished {
-                        participant: t.spec.participant.clone(),
-                        transport: tid,
-                    });
                 }
             }
             Event::Connected => {

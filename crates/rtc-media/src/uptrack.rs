@@ -25,7 +25,8 @@ fn next_cost_generation() -> u64 {
 }
 
 /// `MediaTrackReceiver.GetTemporalLayerForSpatialFps`: the first temporal layer whose
-/// measured rate covers 90% of the request, otherwise the widest layer.
+/// measured rate covers 90% of the request, otherwise `buffer.DefaultMaxLayerTemporal` (3)
+/// — a constant, so it can name a layer one past the track's declared list.
 fn temporal_layer_for_spatial_fps(rates: [f32; 4], fps: u32) -> u8 {
     let request = fps as f32 * 0.9_f32;
     rates

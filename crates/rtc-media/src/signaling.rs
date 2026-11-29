@@ -502,6 +502,7 @@ impl MediaEngine {
             }
             match t.rtc.sdp_api().accept_offer(offer) {
                 Ok(a) => {
+                    t.pc_start_pending = true;
                     if actual_restart {
                         if let Some(pending) = t.recovery_pending.as_mut() {
                             pending.sdp_applied = true;
@@ -940,6 +941,7 @@ impl MediaEngine {
                 t.pending_restart_ufrag = None;
                 (prev, false)
             } else {
+                t.pc_start_pending = true;
                 if let Some(u) = t.pending_restart_ufrag.take() {
                     if let Some(pending) = t.recovery_pending.as_mut() {
                         pending.sdp_applied = true;

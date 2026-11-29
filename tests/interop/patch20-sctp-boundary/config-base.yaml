@@ -1,0 +1,29 @@
+# C112-a launched-tier parity fixture — DEFAULT data-channel policy.
+# Loaded byte-identically by the Rust candidate and the fixed Go oracle: every key
+# below is a top-level or rtc-level key of the official Go configuration schema
+# (pkg/config/config.go), so no side is given a key the other cannot read.
+# The only difference between the four files in this directory is the one knob each
+# variant names, and each variant is used on both binaries.
+# Loopback only: no route, sysctl or firewall change is involved in creating the
+# backpressure these legs measure.
+port: 8991
+bind_addresses:
+  - 127.0.0.1
+keys:
+  devkey: secret
+enable_data_tracks: true
+rtc:
+  tcp_port: 8993
+  udp_port: 8992
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+  # Official defaults, written out so the effective policy is readable from the file:
+  # data_channel_max_buffered_amount 0 = deprecated cap disabled,
+  # datachannel_slow_threshold 0 = nonblocking ordinary-writer mode.
+  data_channel_max_buffered_amount: 0
+  datachannel_slow_threshold: 0
+  datachannel_lossy_target_latency: 0s
+  datachannel_data_track_target_latency: 100ms
+logging:
+  level: debug

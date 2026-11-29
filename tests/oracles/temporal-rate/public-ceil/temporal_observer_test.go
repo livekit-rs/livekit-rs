@@ -20,21 +20,27 @@ type sourceTemporalReceiver struct {
 func (r sourceTemporalReceiver) Mime() mime.MimeType                             { return mime.MimeTypeVP9 }
 func (r sourceTemporalReceiver) GetTemporalLayerFpsForSpatial(_ int32) []float32 { return r.rates }
 func TestOriginalPublicTemporalCeilConsumer(t *testing.T) {
-	for _, rates := range [][]float32{{3.75, 7.5, 15}, {7.5, 15, 30}, {0, 0, 0}, {3.75, 0, 15}} {
+	// Four temporal columns, the shape buffer.NewFrameRateCalculatorVP9(...).GetFrameRate()
+	// actually returns (see the MEASURED_TEMPORAL rows below), so both row families parse
+	// with the same arity on the Rust side.
+	for _, rates := range [][]float32{{3.75, 7.5, 15, 0}, {7.5, 15, 30, 0}, {0, 0, 0, 0}, {3.75, 0, 15, 0}} {
 		receiver := &MediaTrackReceiver{receivers: []*simulcastReceiver{{TrackReceiver: sourceTemporalReceiver{rates: rates}}}}
 		for _, fps := range []uint32{0, 1, 4, 5, 8, 9, 15, 17, 30, 60} {
 			actual := receiver.GetTemporalLayerForSpatialFps(mime.MimeTypeVP9, 0, fps)
-			expected := int32(2)
+			// mediatrackreceiver.go:1220-1234: the first layer whose rate covers
+			// fps*layerSelectionTolerance (:42 = 0.9), else DefaultMaxLayerTemporal
+			// (videolayer.go:24 = 3), which is one past the three declared layers.
+			expected := buffer.DefaultMaxLayerTemporal
 			for i, rate := range rates {
 				if float32(fps)*0.9 <= rate {
 					expected = int32(i)
 					break
 				}
 			}
-			if actual != expected {
-				t.Fatalf("public consumer %v %d got%d want%d", rates, fps, actual, expected)
-			}
 			fmt.Printf("TEMPORAL_CEIL rates=%v requested=%d actual=%d\n", rates, fps, actual)
+			if actual != expected {
+				t.Errorf("public consumer %v %d got%d want%d", rates, fps, actual, expected)
+			}
 		}
 	}
 }
@@ -59,7 +65,7 @@ func TestOriginalVP9CalculatorFeedsPublicTemporalConsumer(t *testing.T) {
 	for _, row := range []struct {
 		request uint32
 		want    int32
-	}{{1, 0}, {5, 1}, {15, 2}} {
+	}{{1, 0}, {5, 1}, {15, 2}, {17, buffer.DefaultMaxLayerTemporal}} {
 		got := receiver.GetTemporalLayerForSpatialFps(mime.MimeTypeVP9, 0, row.request)
 		if got != row.want {
 			t.Fatalf("actual rates %v req%d got%d want%d", rates, row.request, got, row.want)

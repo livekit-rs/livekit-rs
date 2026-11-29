@@ -1,0 +1,129 @@
+//! Room-tier half of register row #46: what the consumer of
+//! `MediaEvent::TransportEstablished` can and cannot defend itself against.
+//!
+//! `is_publisher` is derived from `established_transports`, so a boundary that was
+//! never really crossed has to be rejected where it is produced. These legs show
+//! why: the consumer only filters transports the room never issued, and a failure
+//! does not undo a registration.
+use super::*;
+
+/// `api_update_participant` recomputes `is_publisher` only when the permission
+/// object actually changes (api.rs:192), so flip publish off and back on to read
+/// the flag from `established_transports`.
+fn republish(room: &mut Room, identity: &str, now: Instant) -> bool {
+    let mut flag = |can_publish: bool, now: Instant| -> bool {
+        let sid = room.sid_by_identity(&identity.into()).unwrap();
+        let mut permission = room.participants[&sid].info.permission.clone();
+        permission.can_publish = can_publish;
+        room.api_update_participant(
+            &identity.into(),
+            "",
+            "",
+            &BTreeMap::new(),
+            Some(permission),
+            now,
+        )
+        .unwrap()
+        .is_publisher
+    };
+    flag(false, now);
+    flag(true, now)
+}
+
+#[test]
+fn established_registration_only_filters_transports_the_room_never_issued() {
+    let (mut room, now) = room();
+    let owner = room.join(params("publisher", 17, false), now).unwrap();
+    let effects = room.take_effects();
+    let publisher = transport_of(&effects, &owner.sid, PcRole::Publisher);
+    let foreign = TransportId::next();
+
+    assert!(
+        !republish(&mut room, "publisher", now),
+        "with no registration the derived flag must be false, otherwise every assert below is vacuous"
+    );
+
+    room.handle_media_event(
+        MediaEvent::TransportEstablished {
+            participant: owner.sid.clone(),
+            transport: foreign,
+        },
+        now,
+    );
+    assert!(
+        !room.participants[&owner.sid]
+            .established_transports
+            .contains(&foreign),
+        "a transport the room never issued must be the reject"
+    );
+    assert!(
+        !republish(&mut room, "publisher", now),
+        "a foreign transport id cannot make the participant a publisher"
+    );
+
+    room.handle_media_event(
+        MediaEvent::TransportEstablished {
+            participant: owner.sid.clone(),
+            transport: publisher,
+        },
+        now,
+    );
+    assert!(
+        std::collections::HashSet::from([publisher])
+            == room.participants[&owner.sid].established_transports,
+        "has_transport is the consumer's only filter: {:?}",
+        room.participants[&owner.sid].established_transports
+    );
+    assert!(
+        republish(&mut room, "publisher", now),
+        "the own transport must register and be read back"
+    );
+}
+
+/// A transport that fails after its boundary keeps the registration, and a later
+/// permission write revives `is_publisher` from it. So the "the PC died before it
+/// ever left New" case cannot be repaired downstream of the event, and the seam has
+/// to drop it.
+#[test]
+fn a_later_failure_does_not_undo_the_established_registration() {
+    let (mut room, now) = room();
+    let owner = room.join(params("publisher", 17, false), now).unwrap();
+    let effects = room.take_effects();
+    let publisher = transport_of(&effects, &owner.sid, PcRole::Publisher);
+    let epoch = room.participants[&owner.sid].media_recovery_epoch;
+
+    room.handle_media_event(
+        MediaEvent::TransportEstablished {
+            participant: owner.sid.clone(),
+            transport: publisher,
+        },
+        now,
+    );
+    assert!(
+        republish(&mut room, "publisher", now),
+        "the leg needs the registration to exist before the failure"
+    );
+
+    room.handle_media_event(
+        MediaEvent::TransportFailed {
+            participant: owner.sid.clone(),
+            transport: publisher,
+            recovery_epoch: epoch,
+        },
+        now + Duration::from_millis(1),
+    );
+    let p = &room.participants[&owner.sid];
+    assert!(
+        p.transport_failed_at.is_some(),
+        "the failure must reach the participant for this leg to say anything"
+    );
+    assert!(
+        p.established_transports.contains(&publisher),
+        "the consumer never removes, so a false boundary is permanent: {:?}",
+        p.established_transports
+    );
+    assert!(
+        republish(&mut room, "publisher", now + Duration::from_millis(2)),
+        "is_publisher is revived from the registration that outlived the failure"
+    );
+}
