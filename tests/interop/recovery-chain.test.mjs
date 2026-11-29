@@ -200,8 +200,10 @@ test('every counter-arm moves the chain, and the demanded refusals are among the
   // here and not only behind the CLI flag. A reader that ignored its stimulus would name the arm in the
   // returned list instead of coming back empty.
   assert.deepEqual(chainArmFailures(), []);
-  // SPEC-0077 #503 asks specifically for a probe that never committed, a commit that named the wrong layer,
-  // and a delivery the decoder never presented; each is one arm, so a table that quietly dropped one is red.
+  // Every stage needs an arm that breaks at that stage, otherwise the four-point claim cannot fail there.
+  // These three are the ones a pixel deadline cannot tell apart: a probe that never committed, a commit
+  // that named the wrong layer, and a delivery the decoder never presented. If the table quietly dropped
+  // one, the arm lookup below is red.
   assert.deepEqual([CHAIN_ARMS.noCompletion[1], CHAIN_ARMS.noCompletion[2], CHAIN_ARMS.noCompletion[3]],
     ['FAIL', STAGES[0], 'NO-PROBE-COMPLETION']);
   assert.deepEqual([CHAIN_ARMS.notDelivered[1], CHAIN_ARMS.notDelivered[2], CHAIN_ARMS.notDelivered[3]],
