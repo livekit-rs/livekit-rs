@@ -937,6 +937,12 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       // The chain is recorded on every congested leg and gated on demand: a red that comes from a source
       // the engine does not export would be a claim about the reader, not about the server, so the
       // opt-in is what turns the per-path breakdown into a pass criterion.
+      if (chainGate && chainRow.gate.length) {
+        // The leg assembles its JSON at the very end, so a gate that aborts here would destroy the rows
+        // that justify it. The judged row goes out on its own first.
+        await writeFile(join(output, `${label}-recovery-chain-red-run${run}.json`),
+          JSON.stringify({ label, run, gated: true, ...chainRow }, null, 2));
+      }
       if (chainGate) {
         assert.deepEqual(chainRow.gate, [], `recovery chain did not align per path: `
           + JSON.stringify({ chainStatus: chainRow.chainStatus, clock: chainRow.clock, binding: chainRow.binding,
