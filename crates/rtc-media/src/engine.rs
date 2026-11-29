@@ -354,6 +354,12 @@ impl MediaEngine {
             .set_sped_enabled(warp)
             .set_stats_interval(Some(Duration::from_secs(1)))
             .set_sctp_advertised_max_message_size(65535)
+            // Upstream Pion has no aggregate SCTP queue cap, and both production
+            // writers (`signaling.rs` DataTrack, `data_fanout.rs` ordinary data) own
+            // their admission through the per-channel `buffered_amount()` gates and the
+            // `rtc.data_channel_*` policy knobs. str0m's session-wide 128 KiB budget
+            // would be a second, unconfigurable cap underneath them.
+            .set_sctp_max_buffered_amount(usize::MAX)
             .set_sctp_transport_options(str0m::SctpTransportOptions {
                 min_cwnd: positive_sctp_u32(rtc_cfg.sctp.min_cwnd),
                 fast_rtx_wnd: positive_sctp_u32(rtc_cfg.sctp.fast_rtx_wnd),

@@ -307,9 +307,10 @@ impl MediaEngine {
                 }
             }
         }
-        // Pion nonblocking mode has no aggregate str0m one-megabyte queue cap.
-        // Slow-threshold blocking is supplied above, not approximated by that cap.
-        let result = ch.write_with_buffer_budget(true, &write.value.payload, usize::MAX);
+        // Pion nonblocking mode has no aggregate SCTP queue cap; build_rtc raises
+        // str0m's session budget so the slow-threshold blocking above, not that cap,
+        // decides admission.
+        let result = ch.write(true, &write.value.payload);
         let buffered = ch.buffered_amount();
         let written = usize::from(matches!(result, Ok(true))) * write.value.payload.len();
         policy.release_raw(write.id);

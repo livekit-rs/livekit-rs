@@ -831,9 +831,112 @@ Source reconstruction only proves byte identity. Real source-oracle, encrypted
 wire, full Cargo and original SDK mode gates remain separate actual receipts;
 this documentation does not predict their outcome or close all feedback profiles.
 
-## DataTrack source writer available budget (proposed patch20)
+## DataTrack writer budget retired from the vendor tree (C111-b)
 
-`data-track-writer-budget.patch` adds an explicit opt-in application available-byte budget. Normal Channel::write and its default128KiB aggregate buffer remain unchanged; caller-supplied unbounded admission is used only by the application's source-default nonblocking DataTrack writer, whose actual buffered/rate/latency gate replaces a fixed64KiB heuristic. Stream state/message-size/SCTP encryption semantics are unchanged. Corresponding source policy comes from fixed LiveKit datachannel_writer.go and bitrate.go (Apache-2.0, retained alongside policy). This native API integration is local str0m code under the existing native license. Source-only metadata is not runtime acceptance. Association knob/max-message work remains a separate declared cut.
+`data-track-writer-budget.patch` (`c6c3cd9a9bcb1c52d061117655d868efd4787bab0a763f07f39fb224e014488b`,
+chain position 20 of the seventy-two-patch C109 chain) is no longer applied, so the chain is
+seventy-one patches over fifty-eight files. The patch split `Channel::write` into a wrapper that
+computes `self.rtc.sctp.available()` and a second public entry point
+`Channel::write_with_buffer_budget(binary, buf, available)` that takes the budget from the caller.
+The opt-in had no caller that opted in: at the pre-retirement
+commit the two production writers pass the constant - `data_fanout.rs:312` and
+`signaling.rs:1960` both handed `usize::MAX` - and every other path still went through
+`Channel::write`, which forwarded the computed `available()`. A per-call
+override that only ever receives "no limit" is the same behaviour as removing the session-wide cap
+once at construction, and released str0m already exposes that lever:
+`RtcConfig::set_sctp_max_buffered_amount` (`references/crates/str0m-0.24.1/src/config.rs:700`),
+whose default is `DEFAULT_MAX_BUFFERED_AMOUNT = 128 * 1024`
+(`references/crates/str0m-0.24.1/src/sctp/mod.rs:32`) and reaches the association
+unmodified through `Rtc::builder()` (`references/crates/str0m-0.24.1/src/lib.rs:1263`).
+`build_rtc` now calls it with
+`usize::MAX` (`crates/rtc-media/src/engine.rs:362`) and `vendor/str0m/src/channel.rs` is back to
+the upstream shape (`77b2f088e5aca4b59da8d67da6be5b9833914348fd39bf7e31f473bd4646a884`): the only
+later patches that touch the file, current positions 23 and 26, apply on top of it unchanged, which
+is what the 71-patch replay below measures. No `write_with_buffer_budget` declaration or call survives in
+any `.rs`, `.patch`, `.json` or `.toml` file in the workspace; the only remaining mentions are prose in this
+section naming the API that was removed.
+
+Upstream Pion has no aggregate SCTP queue cap, so deleting str0m's fixed session cap closes a
+divergence instead of opening one, and the admission that actually replaces it was already in
+`rtc-media` and is untouched by this retirement: ordinary writes gate on
+`ordinary_data_writer::Writer::begin(buffered)` against `rtc.data_channel_slow_threshold`,
+DataTrack writes gate on `DataTrackWriter::admit(ch.buffered_amount())`, and
+`rtc.data_channel_max_buffered_amount` (default `0` = unbounded) stays the only configurable
+queue cap. The source policy those gates implement comes from fixed LiveKit
+`datachannel_writer.go` and `bitrate.go` (Apache-2.0, retained alongside policy), which is where
+it belongs: the writer, not the transport, decides whether a payload is worth queueing.
+
+Equivalence is measured, not argued. On the final 71-patch tree
+`cargo test -p rtc-media --lib -- data_track physical_sctp physical_closed_write
+actual_go_ordinary_writer` reports `19 passed; 0 failed; 4 ignored`, and the full
+`--lib` suite reports `670 passed; 0 failed; 43 ignored`. Dropping only the
+`.set_sctp_max_buffered_amount(usize::MAX)` line from `build_rtc` - a 54-byte deletion in
+`engine.rs`, vendor tree unchanged - turns the same filter red on five arms through three
+distinct mechanisms: three `data_fanout.rs:329` panics on
+`unreachable!("unbounded aggregate admission cannot return false")`, because at the 128 KiB
+default the write really is refused and that arm is only sound while the budget is unbounded;
+`data_track_latency.rs:207` `assertion left == right failed, left: 120000, right: 200000`,
+because a 200 kB burst can no longer be admitted in one pass; and `data_track_latency.rs:405`
+`remote advertises256KiB; local65535 must not become outbound truncation`, because a 256 kB
+message exceeds the session budget outright. `engine.rs` was then restored byte-identical
+(`1b883af67386b1d3a72c4955390c5b72c63403fe7e89bbc9cd70b33fcff78ad8`). So the raise is
+load-bearing and the mutation-sensitive pin lives at product tier.
+
+The vendor tier contributes two of the three receipts, not the refusal.
+`python3 scripts/check-str0m-reconstruction.py` exits `0` with `status: PASS`,
+`original_file_count: 257`, `exact_file_count: 58` and `SOURCE.json` `f8137a49…`; the 71-patch
+replay from the pinned 0.24.1 sources differs from the vendored tree in `src/channel.rs` only,
+and after the rewrite that file equals the replayed bytes. `cargo test --manifest-path
+vendor/str0m/Cargo.toml --lib --no-default-features --features rust-crypto` still reports
+`884 passed; 1 failed; 5 ignored`, the one failure being the documented never-green
+`packet::red::test::red_sender_labels_only_wrapped_bytes_with_the_red_payload_type`, so removing
+patch 20 changed no vendor verdict. The reason is countable rather than lucky: the deleted blob has
+one `+++ b/` header and zero `#[test]` functions, so neither the 136-test inventory below nor the
+884 `--lib` total shifts. What the vendor tree cannot supply is a run of the fork's own
+`tests/data-channel.rs`, which does exercise this lever (`set_sctp_max_buffered_amount` at
+`:450` and `:491`) but cannot build here for the reasons already recorded in the CI section: its
+`tests/data/*.pcap` fixtures are not committed (0 `.pcap` files on disk against 6 `.txt`) and
+`RtpHeader::_parse` used at `tests/common.rs:673` exists only under `_internal_test_exports`
+(`src/_internal_test_exports/mod.rs:42`). Both causes are in `tests/common.rs`, which no patch in
+the chain touches, so the failure is pre-existing and not an effect of this retirement; it does
+mean the claim previously written into `regression.rs` - that the vendor suite pins the refusal -
+was wrong, and that comment now names the mutant arm instead.
+
+`SOURCE.json` was rewritten by script (`migrate2.py`, filed with this evidence slot) rather than
+by hand, and the script derives every changed field from replay instead of from an assumption: it
+first confirms the declaration convention (for all 67 checkable entries, `exact_files` is the
+sorted union of the `+++ b/` headers over that entry's own declared chain and `count` is its
+length - zero mismatches), then reproduces each recorded `src/channel.rs` chain-state digest by
+replaying that entry's chain before re-deriving it for the filtered chain. The `data_track_writer_budget`
+entry is gone; 52 other entries lost the patch from their declared chains; three of them
+(`sctp_source_options`, `independent_source_sctp_policy`, `source_sctp_wire_alignment`) drop
+`src/channel.rs` from a 37-file union down to 36, because patch 20 was the only patch in those
+chains that touched it, so their `*_sha256` maps lose the key rather than rewrite it; and
+`association_restart_generation` keeps the file with the replayed `77b2f088…` digest, which is the
+same value the final chain state has, since no patch from 27 onward touches it again.
+`reconstruction_check` moves to 71 patches / 58 files.
+
+The gate itself was re-proved on the 71-patch chain rather than inherited from C109, in a mirror of
+the vendor tree so nothing in the repository was touched (`neg_run.py`, filed with the evidence).
+Seven conditions, each shown to discriminate and then undone, with the mirror byte-identical to the
+repo afterwards: an orphan `zz-c111b-gate-probe.patch` reports
+`undeclared=['zz-c111b-gate-probe.patch'] missing=[]`; one appended byte to
+`probe-padding-binds-the-remb-owner-m-line.patch` reports `patch hash undeclared or differs`;
+removing that patch from disk - the direction a retirement actually moves, which C108 did not
+exercise - reports `missing=['probe-padding-binds-the-remb-owner-m-line.patch']`; dropping
+`src/channel.rs` from the longest chain's `exact_files` while a patch still names it reports
+`declared files differ from patch paths`; replaying the *pre-retirement* `src/channel.rs`
+(`dca2ba8d…`) against the 71-patch chain reports `reconstructed files differ: ['src/channel.rs']`,
+which is the control that makes the rewrite non-vacuous; appending a line to `src/error.rs`, a file
+no patch declares, reports `vendored files differ from upstream without a declared patch`; and the
+retired name is absent from both disk and declaration.
+
+Dated receipts are left as written. This file's C109-f6 and C109-e2 prose (the `--lib` counts,
+"the checker hash-compares all 72 files", "re-binds the 72-patch reconstruction digests") and the
+`spec0077-c108-*` / `spec0077-c109-*` logs in livekit-docs bind to `SOURCE.json` `6e67cc12…` or
+`d3659d62…` on the trees of their own measurement, and renumbering them would falsify the record.
+The one consequence a reader has to carry: from patch 21 onward, any "chain position #N of 72"
+phrased in a dated receipt is one lower in the current chain than it was then.
 
 ## Proposed patch21: SCTP source options and local advertised capability
 
@@ -1123,28 +1226,36 @@ The audio arm is not discriminated by them, because the harness never builds a
 subscriber session with audio on a bound m-line, and it is listed as open
 verification for SPEC-0077 C108 rather than claimed as tested.
 
-## C108/C109 retention receipts
+## C108/C109/C111 retention receipts
 
-The vendor chain is seventy-two sequential patches over fifty-eight changed files on top of
+The vendor chain is seventy-one sequential patches over fifty-eight changed files on top of
 `algesten/str0m 0.24.1 @ 8c4c5284cb11b1e3c82962639cda5b3e95af73e8`.
 `python3 scripts/check-str0m-reconstruction.py` on the finalized tree exits `0` with
 `status: PASS`, `original_file_count: 257`, `exact_file_count: 58`, a
-`source_sha256` of `6e67cc12d28874d56ff12c7137ecd2144dc5bc2a363f262cebbf7d23c6f8ef82` and
+`source_sha256` of `f8137a4932a52db8c2cb77837e351853349beafb63c8f4669b738226730a8395` and
 `temporary_directory_removed: true`; the published input tree manifest is unchanged at
-`131b4880f6f3a632601f1473ae5536a03f47d62fff4222824b8ce17cda1c0224`. C108 measured the same
-gate on the 73-patch/59-file tree (`SOURCE.json` `d3659d62a8b9cb8417a3621d6d4ae7cfdcdd77c317a475bbd151c4807f0a3fe6`)
+`131b4880f6f3a632601f1473ae5536a03f47d62fff4222824b8ce17cda1c0224` across C108, C109 and C111,
+because it hashes the 257 pinned upstream source files and no retirement changes those - what
+moves is the patched-file count (59 to 58 when C109 retired the RED pass-through, and 58 staying
+58 for C111, because `src/channel.rs` is still
+patched, at positions 23 (`ordinary-data-write-pending.patch`) and 26
+(`association-restart-generation.patch`) of the current chain). C109
+recorded `6e67cc12d28874d56ff12c7137ecd2144dc5bc2a363f262cebbf7d23c6f8ef82` on the 72-patch tree,
+and C108 measured the same gate on the 73-patch/59-file tree (`SOURCE.json` `d3659d62a8b9cb8417a3621d6d4ae7cfdcdd77c317a475bbd151c4807f0a3fe6`)
 and filed the per-file digests plus the removal and restore logs in livekit-docs
 `server/evidence/2026-11-28/spec0077-c108-vendor-patch-ablation/`.
 
-C108 touched three patches and kept all three; C109 retired the RED pass-through, which is
-what the retirement rests on numerically. Each retained patch keeps its single-patch ablation
-in `SOURCE.json` (`verification`, `ablation`, `reconstruction_check`) beside its SHA-256.
+C108 touched three patches and kept all three; C109 retired the RED pass-through and C111 the
+writer budget, which is what the retires rest on numerically. Each retained patch keeps its
+single-patch ablation in `SOURCE.json` (`verification`, `ablation`, `reconstruction_check`) beside
+its SHA-256.
 
 | patch | SHA-256 | only this patch removed | restored |
 | --- | --- | --- | --- |
 | `go-red-passthrough-on-negotiated-protected-pt.patch` (retired in C109) | `da1488e8dd0e51e277902a0aa46cf8c6b2f211c4d782753a14809ec7d253d4cc` | C108, on the 73-patch tree: `cargo test -p rtc-media --lib red_` reports `62 passed; 3 failed` - one behavioural (first post-join frame carries 1 redundant block instead of the published 3-block chain, PT stays 63) and two `UnknownPt(Pt(63))` instrument limits | C109, 72-patch tree with the behaviour in `rtc-media`: `70 passed; 0 failed; 1 ignored; 633 filtered out` |
 | `probe-padding-binds-the-remb-owner-m-line.patch` | `bcb17b4a93fede7aba8cc7d6b5a2d2b9fff6a46e5b2ad1492d7df0b00eef4020` | `git apply -R` exits 101 at `E0061`, so the behaviour was ablated with the signature preserved: `287 passed; 3 failed`, and the interop congestion-response gate fails outright (capacity frozen at the 200,000,000 seed, allocation rises to 4,170,291, zero pauses, zero probe attempts) | `290 passed; 0 failed; 5 ignored` for `--test receiver_feedback_runtime`, restore verified byte-identical; re-measured on the 72-patch tree with the same result |
 | `pion-rtp-padding-admission-parity.patch` | `774f40fea6ac9cfc5274c2ac1b59d0b183681749418bf975d61795b41afa1837` | reconstruction-only change: it now carries the `src/rtp/header.rs` formatting that the withdrawn `pion-rtp-header-observation-formatting.patch` used to declare, so no behaviour arm applies and the admission verdicts stay gated by `tests/oracles/pion-rtp-padding` | the declared chain replays green instead of exiting 1 |
+| `data-track-writer-budget.patch` (retired in C111) | `c6c3cd9a9bcb1c52d061117655d868efd4787bab0a763f07f39fb224e014488b` | C111, on the 71-patch tree, red arm = drop only `.set_sctp_max_buffered_amount(usize::MAX)` from `build_rtc` (54 bytes, vendor tree intact): `14 passed; 5 failed; 4 ignored` - three `data_fanout.rs:329` `unreachable!("unbounded aggregate admission cannot return false")` panics, `data_track_latency.rs:207` `left: 120000, right: 200000`, `data_track_latency.rs:405` `remote advertises256KiB; local65535 must not become outbound truncation` | C111, 71-patch tree with the cap raised through the upstream public lever: `19 passed; 0 failed; 4 ignored` on the same filter and `670 passed; 0 failed; 43 ignored` for the whole `--lib` suite; `engine.rs` restored byte-identical (`1b883af6…`) |
 
 The `final_tree_reproduction` blocks in `SOURCE.json` were recorded after `cargo fmt -p rtc-media`
 on the 73-patch tree, so their instrument counts describe that source state: `--lib red_` was
@@ -1176,7 +1287,12 @@ class A minus one widening (seams exist at `enable_raw_packets`/`RtpRx` and `Str
 in released 0.24.1; `StreamTx::next_seq_no()` is only reachable through the AV1 patch) and C109
 closed the one objection that kept it - the sequence counter is shared through
 `StreamTx::next_seq_no()`, so a direct write and a `Writer::write` packet number one stream from
-one counter. The probe
+one counter. The writer budget that C111-b retired was class A with no widening at all:
+`RtcConfig::set_sctp_max_buffered_amount(usize)` already exists in the pinned tree
+(`config.rs:700`, defaulted at `:896` from `sctp/mod.rs:32` `DEFAULT_MAX_BUFFERED_AMOUNT =
+128 * 1024`, applied at `lib.rs:1263 sctp.set_max_buffered_amount(...)`), and the patch's own
+per-call `available` argument was dead flexibility - both production callers passed `usize::MAX`
+at the pre-retirement commit. The probe
 binding, the padding-admission parser gate and the ALR acknowledgement feed stay class B, because
 the decision runs on `pub(crate)` state before any public event can name it.
 
@@ -1222,14 +1338,17 @@ exemption. Fixing the assertion means editing vendor source, which moves the
 frozen candidate and re-binds the 72-patch reconstruction digests, so it is
 filed as an open item instead of being folded into this gate.
 
-## Declared patch index (C109-e2)
+## Declared patch index (C109-e2, renumbered in C111-b)
 
 Every patch the chain declares, in reconstruction order, with the `SOURCE.json` key that
 carries it and the status now recorded there. 32 of these filenames appeared nowhere in this
 document before the index: a reader could see a behaviour described in prose without being
-able to tell whether a patch file implemented it. Four names do appear above and are *not*
-in the chain: `go-red-passthrough-on-negotiated-protected-pt.patch` (retired from the vendor
-tree), `pion-rtp-header-observation-formatting.patch` (folded into
+able to tell whether a patch file implemented it. C109-e2 published 72 rows; C111-b removed
+`data-track-writer-budget.patch` from the chain, so rows 21-72 shifted down one and the
+table now declares 71. Five names do appear above and are *not* in the chain:
+`go-red-passthrough-on-negotiated-protected-pt.patch` (retired from the vendor
+tree), `data-track-writer-budget.patch` (retired from the vendor tree in C111-b),
+`pion-rtp-header-observation-formatting.patch` (folded into
 `pion-rtp-padding-admission-parity.patch`), `normal-pacing-pre-quantized.patch` and
 `zz-c109-gate-probe.patch` (a gate artefact, not a retained input).
 
@@ -1254,59 +1373,58 @@ tree), `pion-rtp-header-observation-formatting.patch` (folded into
 | 17 | `independent-remote-padding.patch` | `independent_remote_padding` | IMPLEMENTED_NOT_RUN |
 | 18 | `receive-srtp-auth-tag.patch` | `receive_srtp_auth_tag` | IMPLEMENTED_NOT_RUN |
 | 19 | `external-feedback-boundaries.patch` | `external_feedback_boundaries` | IMPLEMENTED_NOT_RUN |
-| 20 | `data-track-writer-budget.patch` | `data_track_writer_budget` | IMPLEMENTED_NOT_RUN |
-| 21 | `sctp-source-options-and-advertised-limit.patch` | `sctp_source_options` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
-| 22 | `independent-source-sctp-policy.patch` | `independent_source_sctp_policy` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
-| 23 | `source-sctp-wire-alignment.patch` | `source_sctp_wire_alignment` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
-| 24 | `ordinary-data-write-pending.patch` | `ordinary_data_write_pending` | VERIFIED_FUNCTIONAL_SUBSCOPE_ORDINARY_WRITER_OPEN_DATATRACK_BLOCKING |
-| 25 | `snap-answer-requires-local-optin.patch` | `snap_answer_local_optin` | VERIFIED_FUNCTIONAL_SUBSCOPE_SNAP_ANSWER_OPT_IN |
-| 26 | `opus-nack-primary-retransmit.patch` | `opus_nack_primary_retransmit` | IMPLEMENTED_NOT_RUN |
-| 27 | `association-restart-generation.patch` | `association_restart_generation` | IMPLEMENTED_NOT_RUN |
-| 28 | `warp-sped-dtls-in-stun.patch` | `warp_sped` | IMPLEMENTED_NOT_RUN |
-| 29 | `native-media-debug-observations.patch` | `native_media_debug` | IMPLEMENTED_NOT_RUN |
-| 30 | `logical-rtp-node-telemetry.patch` | `logical_node_traffic` | IMPLEMENTED_NOT_RUN |
-| 31 | `bidirectional-sequence-nack-telemetry.patch` | `bidirectional_sequence_nack_telemetry` | IMPLEMENTED_NOT_RUN |
-| 32 | `receiver-source-delta-windows.patch` | `receiver_source_delta_traffic` | IMPLEMENTED_NOT_RUN |
-| 33 | `actual-receiver-report-rtt-producer.patch` | `actual_receiver_report_rtt` | IMPLEMENTED_NOT_RUN |
-| 34 | `source-timestamp-admission-restart.patch` | `source_timestamp_admission_restart` | IMPLEMENTED_NOT_EXECUTED |
-| 35 | `unmanaged-bwe-sender-media-boundaries.patch` | `unmanaged_bwe_media_boundaries` | IMPLEMENTED_NOT_EXECUTED |
-| 36 | `original-packet-forwarding-timing-cohort.patch` | `original_packet_forwarding_timing` | IMPLEMENTED_NOT_EXECUTED |
-| 37 | `transport-feedback-before-media-dedup.patch` | `transport_feedback_before_media_dedup` | IMPLEMENTED_NOT_EXECUTED |
-| 38 | `per-packet-svc-forwarding-admission-metadata.patch` | `per_packet_svc_forwarding_admission_metadata` | SOURCE_ONLY_NOT_EXECUTED |
-| 39 | `sparse-independent-vp9-and-profile-keyframes.patch` | `sparse_independent_vp9_and_profile_keyframes` | SOURCE_ONLY_NOT_EXECUTED |
-| 40 | `ice-nomination-acceptance-waits.patch` | `ice_nomination_acceptance_waits` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 41 | `vp9-temporal-component-packetization.patch` | `vp9_temporal_component_packetization` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 42 | `vp9-original-reference-translation.patch` | `vp9_original_reference_translation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 43 | `authenticated-original-packet-rate-observer.patch` | `authenticated_original_packet_rate_observer` | IMPLEMENTED_NOT_RUN |
-| 44 | `actual-transport-fallback-observations.patch` | `actual_transport_fallback_observations` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 45 | `original-video-packet-observer-real-poll-lifecycle.patch` | `original_packet_real_poll_lifecycle` | SOURCE_ONLY_NOT_RUN |
-| 46 | `original-peer-connection-started.patch` | `original_peer_connection_started` | SOURCE_ONLY_OFFLINE_RECONSTRUCTION_PENDING |
-| 47 | `original-packet-observer-duplex-srtp-readiness.patch` | `original_packet_observer_duplex_srtp_readiness` | IMPLEMENTED_NOT_RUN |
-| 48 | `selected-ice-last-received-observation.patch` | `selected_ice_last_received_observation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 49 | `av1-original-packet-send-padding-and-clock.patch` | `av1_original_packet_send_padding_and_clock` | IMPLEMENTED_NOT_RUN |
-| 50 | `selected-ice-receive-lifetime-and-restart-epochs.patch` | `selected_ice_receive_lifetime_and_restart_epochs` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 51 | `original-packet-sender-reserved-counter-fixture.patch` | `original_packet_sender_reserved_counter_fixture` | IMPLEMENTED_NOT_RUN |
-| 52 | `selected-ice-timeout-duration-qualification.patch` | `selected_ice_timeout_duration_qualification` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 53 | `receiver-rate-lifetime-identity.patch` | `receiver_rate_lifetime_identity` | IMPLEMENTED_NOT_RUN |
-| 54 | `primary-padding-receive-order.patch` | `primary_padding_receive_order` | IMPLEMENTED_NOT_RUN |
-| 55 | `dd-logical-rtp-rate-bytes.patch` | `dd_logical_rtp_rate_bytes` | IMPLEMENTED_NOT_RUN |
-| 56 | `keyframe-skip-ahead-after-gap.patch` | `keyframe_skip_ahead_after_gap` | VERIFIED_FUNCTIONAL_SUBSCOPE_VP8_VP9_KEYFRAME_RECOVERY |
-| 57 | `rtcp-feedback-intersection.patch` | `rtcp_feedback_intersection` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPUS_NACK_NEGOTIATION |
-| 58 | `answer-in-offer-order.patch` | `answer_in_offer_order` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_ANSWER_CODEC_ORDER |
-| 59 | `nack-throttle-until-keyframe.patch` | `nack_throttle_until_keyframe` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_NACK_THROTTLE |
-| 60 | `media-packet-arrival-counter.patch` | `media_packet_arrival_counter` | VERIFIED_FUNCTIONAL_SUBSCOPE_READ_ONLY_COUNTER |
-| 61 | `livekit-fir-media-ssrc.patch` | `livekit_fir_media_ssrc` | IMPLEMENTED_AUTHENTICATED_PACKET_REGRESSION |
-| 62 | `frame-tracker-packet-events.patch` | `frame_tracker_packet_events` | IMPLEMENTED |
-| 63 | `livekit-publisher-twcc-feedback.patch` | `livekit_publisher_twcc_feedback` | IMPLEMENTED |
-| 64 | `livekit-publisher-twcc-receipt-history.patch` | `livekit_publisher_twcc_receipt_history` | IMPLEMENTED |
-| 65 | `opus-outage-resume.patch` | `opus_outage_resume` | IMPLEMENTED |
-| 66 | `retained-opus-nack-m-lines.patch` | `retained_opus_nack_m_lines` | IMPLEMENTED |
-| 67 | `frame-vp9-logical-rtp-bytes.patch` | `frame_vp9_logical_rtp_bytes` | IMPLEMENTED |
-| 68 | `ice-local-preference-hook.patch` | `ice_local_preference_hook` | IMPLEMENTED |
-| 69 | `go-red-encoder-parity-and-primary-payload-type.patch` | `go_red_encoder_parity_and_primary_payload_type` | IMPLEMENTED |
-| 70 | `pion-rtp-padding-admission-parity.patch` | `pion_rtp_padding_admission_parity` | IMPLEMENTED |
-| 71 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
-| 72 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
+| 20 | `sctp-source-options-and-advertised-limit.patch` | `sctp_source_options` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
+| 21 | `independent-source-sctp-policy.patch` | `independent_source_sctp_policy` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
+| 22 | `source-sctp-wire-alignment.patch` | `source_sctp_wire_alignment` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
+| 23 | `ordinary-data-write-pending.patch` | `ordinary_data_write_pending` | VERIFIED_FUNCTIONAL_SUBSCOPE_ORDINARY_WRITER_OPEN_DATATRACK_BLOCKING |
+| 24 | `snap-answer-requires-local-optin.patch` | `snap_answer_local_optin` | VERIFIED_FUNCTIONAL_SUBSCOPE_SNAP_ANSWER_OPT_IN |
+| 25 | `opus-nack-primary-retransmit.patch` | `opus_nack_primary_retransmit` | IMPLEMENTED_NOT_RUN |
+| 26 | `association-restart-generation.patch` | `association_restart_generation` | IMPLEMENTED_NOT_RUN |
+| 27 | `warp-sped-dtls-in-stun.patch` | `warp_sped` | IMPLEMENTED_NOT_RUN |
+| 28 | `native-media-debug-observations.patch` | `native_media_debug` | IMPLEMENTED_NOT_RUN |
+| 29 | `logical-rtp-node-telemetry.patch` | `logical_node_traffic` | IMPLEMENTED_NOT_RUN |
+| 30 | `bidirectional-sequence-nack-telemetry.patch` | `bidirectional_sequence_nack_telemetry` | IMPLEMENTED_NOT_RUN |
+| 31 | `receiver-source-delta-windows.patch` | `receiver_source_delta_traffic` | IMPLEMENTED_NOT_RUN |
+| 32 | `actual-receiver-report-rtt-producer.patch` | `actual_receiver_report_rtt` | IMPLEMENTED_NOT_RUN |
+| 33 | `source-timestamp-admission-restart.patch` | `source_timestamp_admission_restart` | IMPLEMENTED_NOT_EXECUTED |
+| 34 | `unmanaged-bwe-sender-media-boundaries.patch` | `unmanaged_bwe_media_boundaries` | IMPLEMENTED_NOT_EXECUTED |
+| 35 | `original-packet-forwarding-timing-cohort.patch` | `original_packet_forwarding_timing` | IMPLEMENTED_NOT_EXECUTED |
+| 36 | `transport-feedback-before-media-dedup.patch` | `transport_feedback_before_media_dedup` | IMPLEMENTED_NOT_EXECUTED |
+| 37 | `per-packet-svc-forwarding-admission-metadata.patch` | `per_packet_svc_forwarding_admission_metadata` | SOURCE_ONLY_NOT_EXECUTED |
+| 38 | `sparse-independent-vp9-and-profile-keyframes.patch` | `sparse_independent_vp9_and_profile_keyframes` | SOURCE_ONLY_NOT_EXECUTED |
+| 39 | `ice-nomination-acceptance-waits.patch` | `ice_nomination_acceptance_waits` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 40 | `vp9-temporal-component-packetization.patch` | `vp9_temporal_component_packetization` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 41 | `vp9-original-reference-translation.patch` | `vp9_original_reference_translation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 42 | `authenticated-original-packet-rate-observer.patch` | `authenticated_original_packet_rate_observer` | IMPLEMENTED_NOT_RUN |
+| 43 | `actual-transport-fallback-observations.patch` | `actual_transport_fallback_observations` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 44 | `original-video-packet-observer-real-poll-lifecycle.patch` | `original_packet_real_poll_lifecycle` | SOURCE_ONLY_NOT_RUN |
+| 45 | `original-peer-connection-started.patch` | `original_peer_connection_started` | SOURCE_ONLY_OFFLINE_RECONSTRUCTION_PENDING |
+| 46 | `original-packet-observer-duplex-srtp-readiness.patch` | `original_packet_observer_duplex_srtp_readiness` | IMPLEMENTED_NOT_RUN |
+| 47 | `selected-ice-last-received-observation.patch` | `selected_ice_last_received_observation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 48 | `av1-original-packet-send-padding-and-clock.patch` | `av1_original_packet_send_padding_and_clock` | IMPLEMENTED_NOT_RUN |
+| 49 | `selected-ice-receive-lifetime-and-restart-epochs.patch` | `selected_ice_receive_lifetime_and_restart_epochs` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 50 | `original-packet-sender-reserved-counter-fixture.patch` | `original_packet_sender_reserved_counter_fixture` | IMPLEMENTED_NOT_RUN |
+| 51 | `selected-ice-timeout-duration-qualification.patch` | `selected_ice_timeout_duration_qualification` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 52 | `receiver-rate-lifetime-identity.patch` | `receiver_rate_lifetime_identity` | IMPLEMENTED_NOT_RUN |
+| 53 | `primary-padding-receive-order.patch` | `primary_padding_receive_order` | IMPLEMENTED_NOT_RUN |
+| 54 | `dd-logical-rtp-rate-bytes.patch` | `dd_logical_rtp_rate_bytes` | IMPLEMENTED_NOT_RUN |
+| 55 | `keyframe-skip-ahead-after-gap.patch` | `keyframe_skip_ahead_after_gap` | VERIFIED_FUNCTIONAL_SUBSCOPE_VP8_VP9_KEYFRAME_RECOVERY |
+| 56 | `rtcp-feedback-intersection.patch` | `rtcp_feedback_intersection` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPUS_NACK_NEGOTIATION |
+| 57 | `answer-in-offer-order.patch` | `answer_in_offer_order` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_ANSWER_CODEC_ORDER |
+| 58 | `nack-throttle-until-keyframe.patch` | `nack_throttle_until_keyframe` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_NACK_THROTTLE |
+| 59 | `media-packet-arrival-counter.patch` | `media_packet_arrival_counter` | VERIFIED_FUNCTIONAL_SUBSCOPE_READ_ONLY_COUNTER |
+| 60 | `livekit-fir-media-ssrc.patch` | `livekit_fir_media_ssrc` | IMPLEMENTED_AUTHENTICATED_PACKET_REGRESSION |
+| 61 | `frame-tracker-packet-events.patch` | `frame_tracker_packet_events` | IMPLEMENTED |
+| 62 | `livekit-publisher-twcc-feedback.patch` | `livekit_publisher_twcc_feedback` | IMPLEMENTED |
+| 63 | `livekit-publisher-twcc-receipt-history.patch` | `livekit_publisher_twcc_receipt_history` | IMPLEMENTED |
+| 64 | `opus-outage-resume.patch` | `opus_outage_resume` | IMPLEMENTED |
+| 65 | `retained-opus-nack-m-lines.patch` | `retained_opus_nack_m_lines` | IMPLEMENTED |
+| 66 | `frame-vp9-logical-rtp-bytes.patch` | `frame_vp9_logical_rtp_bytes` | IMPLEMENTED |
+| 67 | `ice-local-preference-hook.patch` | `ice_local_preference_hook` | IMPLEMENTED |
+| 68 | `go-red-encoder-parity-and-primary-payload-type.patch` | `go_red_encoder_parity_and_primary_payload_type` | IMPLEMENTED |
+| 69 | `pion-rtp-padding-admission-parity.patch` | `pion_rtp_padding_admission_parity` | IMPLEMENTED |
+| 70 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
+| 71 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
 
 * 7 entries still carry a not-compiled status while their patch sits in the chain
   above (`ice_nomination_acceptance_waits`, `vp9_temporal_component_packetization`, `vp9_original_reference_translation`, `actual_transport_fallback_observations`, `selected_ice_last_received_observation`, `selected_ice_receive_lifetime_and_restart_epochs`, `selected_ice_timeout_duration_qualification`). Those labels predate the current chain, so each needs a human

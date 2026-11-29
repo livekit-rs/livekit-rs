@@ -89,6 +89,8 @@ pub(crate) struct Feedback {
     /// Probe/congestion ledger for this owner; `probes` stays unused in this mode.
     pub(crate) counters: ProbeCounters,
 }
+/// Row shape of [`Feedback::inventory`], whose doc-comment names each position.
+type InventoryRow = (String, u32, u32, u64, u64, u64, u64, bool, bool);
 impl Feedback {
     pub fn new(config: &CongestionControl, now: Instant) -> Self {
         Self {
@@ -259,10 +261,7 @@ impl Feedback {
     /// accepted REMB, and `output` means local RTP output was observed. The last
     /// three fields decide probe padding eligibility before any burst runs, so a
     /// leg's competing-stream precondition does not depend on what the probe did.
-    fn inventory(
-        &self,
-        stats: &[RemoteFeedbackStats],
-    ) -> Vec<(String, u32, u32, u64, u64, u64, u64, bool, bool)> {
+    fn inventory(&self, stats: &[RemoteFeedbackStats]) -> Vec<InventoryRow> {
         stats
             .iter()
             .map(|s| {

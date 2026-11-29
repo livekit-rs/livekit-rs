@@ -1956,8 +1956,9 @@ impl MediaEngine {
             }
         }
         // Source default SCTP writes are nonblocking and have no native 128KiB
-        // aggregate budget. Keep ordinary Channel::write behavior unchanged.
-        let result = ch.write_with_buffer_budget(true, payload, usize::MAX);
+        // aggregate budget; build_rtc raises the session budget so the DataTrackWriter
+        // admission above is the only queue gate.
+        let result = ch.write(true, payload);
         match result {
             Ok(true) => {
                 writer.record(payload.len(), ch.buffered_amount(), now);

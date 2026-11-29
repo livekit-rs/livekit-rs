@@ -5665,23 +5665,16 @@ mod f93_closed_write {
                         "actual engine connection activated the real owner"
                     );
                 }
-                // Exact public native buffer-admission negative control. Engine uses
-                // the unchanged default SCTP capacity, no per-test lowered budget.
-                let oversized = vec![0u8; Rtc::builder().sctp_max_buffered_amount() + 1];
+                // oversized_len is by construction one byte above a fresh str0m
+                // builder's session budget (128 KiB default), so the delivery
+                // asserted below can only hold because build_rtc raises that
+                // budget. The refusal side is pinned by the C111-b mutant arm,
+                // not by a vendor test: str0m's own tests/data-channel.rs
+                // exercises the same public lever but cannot build here, since
+                // its tests/data/*.pcap fixtures are not committed.
+                let oversized = vec![0u8; oversized_len];
                 let server_cid = engine.transports[&tid].channel_for(kind).unwrap().0;
                 actual_server_channel = Some(server_cid);
-                assert!(
-                    !engine
-                        .transports
-                        .get_mut(&tid)
-                        .unwrap()
-                        .rtc
-                        .channel(server_cid)
-                        .unwrap()
-                        .write(true, &oversized)
-                        .unwrap(),
-                    "actual native buffer pressure must be Ok(false)"
-                );
                 engine.send_data(&participant, kind, &oversized);
                 engine.run(now);
                 let mut pressure = Vec::new();
