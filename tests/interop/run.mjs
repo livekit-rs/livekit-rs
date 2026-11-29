@@ -12,6 +12,7 @@ import { gunzipSync } from 'node:zlib';
 import { normalizer } from './normalize.mjs';
 import { TurnUdpProxy } from './network-proxy.mjs';
 import { ACCURACY_SETTLE_US, accuracyVerdict, evaluateRecoveryProgress, evaluateSeedResponse } from './bandwidth-timeline-gate.mjs';
+import { preWallInventory, probeSelection, probeGateFailures, competitorGateFailures } from './congestion-records.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -38,6 +39,22 @@ const spki = process.env.TLS_SPKI || undefined;
 const networkProfile = process.env.NETWORK_PROFILE || undefined;
 if (networkProfile) assert.equal(networkProfile, 'congest-recover');
 if (networkProfile) assert.ok(process.env.FORCE_RELAY === 'true', 'network bottleneck requires forced TURN relay');
+// #432 needs a second video sender on the measured subscriber transport that exists before the wall
+// lands, otherwise the arms can only be separated by a decoy that shows up as a run outcome.
+const competitor = process.env.CONGESTION_COMPETITOR === 'true';
+const MAIN_TRACK = 'interop-video-main';
+const COMPETITOR_TRACK = 'interop-video-competitor';
+const COMPETITOR_FRAMES = 15;
+// The SDK's track source is the one publish option that could make the server fold the two video
+// senders together, so it is a knob rather than a fixed value: the pilot leg has to show two distinct
+// RTX-negotiated m-lines before the wall regardless of which spelling produces them.
+const COMPETITOR_SOURCE = process.env.CONGESTION_COMPETITOR_SOURCE || 'Camera';
+// The two competitor clauses come from different sources: the named-track traffic is visible in the
+// client reports of either server, the REMB-owner/RTX inventory only exists in the Rust records. So
+// the same competitor stimulus runs on both sides, and only the Rust arms are additionally required
+// to have marked the owner before the wall. Declared here, before the run, rather than per leg.
+const serverMarks = process.env.CONGESTION_PROBE_GATE === 'true';
+if (serverMarks) assert.ok(competitor, 'the server-marking clauses need the two-sender competitor fixture to be decidable');
 const bandwidthAccuracy = process.env.BANDWIDTH_ACCURACY === 'true';
 if (bandwidthAccuracy) {
   assert.ok(networkProfile, 'bandwidth accuracy requires the unchanged congestion profile');
@@ -48,6 +65,15 @@ const proxyClassTraceEnabled = process.env.OPTIN_PROXY_CLASS_TRACE === 'true';
 const ProxyClassTrace = proxyClassTraceEnabled ? (await import('./proxy-class-trace.mjs')).ProxyClassTrace : undefined;
 const relay = process.env.FORCE_RELAY === 'true';
 const extended = process.env.EXTENDED === 'true';
+// These read `extended`, so they sit after every knob they check rather than beside the competitor
+// declarations: the module-level const bindings are still in their temporal dead zone above.
+if (competitor) {
+  assert.ok(networkProfile, 'the congestion competitor is only defined on the congestion profile');
+  assert.ok(video && videoCodec === 'vp8', 'the congestion competitor requires the VP8 main track');
+  assert.ok(!svcSwitch && !svcTemporal, 'the congestion competitor does not combine with manual SVC controls');
+  assert.ok(!extended, 'the congestion competitor is scored before the extended-operations block');
+  assert.ok(['Camera', 'ScreenShare', 'Unknown'].includes(COMPETITOR_SOURCE), `unknown competitor source ${COMPETITOR_SOURCE}`);
+}
 const label = process.env.SERVER_LABEL || 'rust';
 const output = process.env.INTEROP_OUTPUT_DIR || join(root, 'output');
 if (process.env.INTEROP_OUTPUT_DIR) assert.ok(isAbsolute(output), 'INTEROP_OUTPUT_DIR must be absolute');
@@ -66,7 +92,8 @@ let networkRun = 0;
 const networkTimeline = [];
 const bandwidthRateTrace = [];
 const api = new RoomServiceClient(url.replace(/^ws/, 'http'), apiKey, apiSecret);
-const evidence = { label, secureSignaling, sdk: '2.23.0', serverSdk: '2.19.2', browser: 'NOT_LAUNCHED', single, video, videoCodec, scalabilityMode, svcSwitch, svcTemporal, complexVideo, turnTls, networkProfile, relay, extended,
+const evidence = { label, secureSignaling, sdk: '2.23.0', serverSdk: '2.19.2', browser: 'NOT_LAUNCHED', single, video, videoCodec, scalabilityMode, svcSwitch, svcTemporal, complexVideo, turnTls, networkProfile, relay, extended, competitor,
+  competitorTracks: competitor ? { main: MAIN_TRACK, competitor: COMPETITOR_TRACK, source: COMPETITOR_SOURCE, admissionFrames: COMPETITOR_FRAMES } : null,
   peerEntries: peerUrls.map(value => { const endpoint = new URL(value); return { origin: endpoint.origin, path: endpoint.pathname }; }), clusterMediaProbe, duration, startedAt: new Date().toISOString(), runs: [], status: 'RUNNING' };
 if (bandwidthAccuracy) evidence.bandwidthAccuracy = { status: 'RUNNING', settleUs: 5000000, allocationHorizonUs: 1000000, interpretation: 'Hypothetical allocation horizon, not observed ACK throughput', runs: [], rateTrace: bandwidthRateTrace };
 let currentRoom, activePages = [], activeSignals = [], activeProfiles = [];
@@ -244,6 +271,49 @@ function receiverFeedbackRecords(logPath, timelineRows) {
   return { records, ssrcBindings: ssrcToClient.size };
 }
 
+// The delivered-resolution claims are about the track the recovery assertion follows. On a competitor
+// leg the aggregate videoDimensions interleaves both subscribed tracks, so every width claim has to
+// read the main track's own tail. On every other leg this is the aggregate, unchanged.
+function dimsOf(report) {
+  if (!competitor) return report.videoDimensions;
+  const track = (report.videoTracks ?? []).find(entry => entry.name === MAIN_TRACK);
+  if (!track) {
+    throw new Error(`main video track ${MAIN_TRACK} missing, only ${JSON.stringify((report.videoTracks ?? []).map(entry => entry.name))}`);
+  }
+  return track.dimensions;
+}
+
+// Aggregate frame counters hide a paused main track behind a flowing competitor, so every "is video
+// actually arriving" claim on a competitor leg is made against the main track's own counter.
+function framesOf(report) {
+  if (!competitor) return report.videoFrames;
+  const track = (report.videoTracks ?? []).find(entry => entry.name === MAIN_TRACK);
+  if (!track) {
+    throw new Error(`main video track ${MAIN_TRACK} missing, only ${JSON.stringify((report.videoTracks ?? []).map(entry => entry.name))}`);
+  }
+  return track.frames;
+}
+
+function competitorOf(report) {
+  return (report.videoTracks ?? []).find(entry => entry.name === COMPETITOR_TRACK)?.frames ?? null;
+}
+
+function streamStates(report, mainOnly) {
+  return report.events.filter(event => event[0] === 'stream-state' && (!mainOnly || event[3] === MAIN_TRACK));
+}
+
+// A competitor pause must not stand in for the main track's congestion response, so pause attribution
+// stays on the track the recovery claim is made about.
+function pausedSince(report, earlier) {
+  const states = competitor
+    ? report.events.slice(earlier.events.length).filter(event => event[0] === 'stream-state' && event[3] === MAIN_TRACK)
+    : report.events.slice(earlier.events.length);
+  return states.some(event => event[2] === 'paused');
+}
+
+// preWallInventory/probeSelection live in congestion-records.mjs so the same readers can be
+// falsified against synthetic logs (`node tests/interop/congestion-records.mjs --selftest`).
+
 function videoBitrateHints(sdp) {
   const hints = new Map();
   for (const section of sdp.split(/(?=^m=)/m).filter(s => s.startsWith('m=video '))) {
@@ -270,7 +340,7 @@ try {
       if (!activePages.length || networkMonitoring) return;
       networkMonitoring = (async () => {
         const sample = { run: networkRun, atMonotonicMs: performance.now(), phase: networkPhase, proxy: networkProxy.stats() };
-        sample.clients = await Promise.all(activePages.map(page => page.evaluate(async () => {
+        sample.clients = await Promise.all(activePages.map(page => page.evaluate(async (mainName) => {
           const report = interop.report();
           const peers = await Promise.all((window.interopPeerConnections || []).map(async pc => ({
             connection: pc.connectionState,
@@ -279,10 +349,14 @@ try {
             stats: [...(await pc.getStats()).values()].filter(entry =>
               ['inbound-rtp', 'outbound-rtp', 'remote-inbound-rtp', 'candidate-pair', 'transport'].includes(entry.type))
           })));
-          return { videoFrames: report.videoFrames, lastDimensions: report.videoDimensions.at(-1),
+          const main = mainName ? report.videoTracks.find(track => track.name === mainName) : undefined;
+          return { videoFrames: report.videoFrames,
+            lastDimensions: (main ? main.dimensions : report.videoDimensions).at(-1),
+            tracks: report.videoTracks.map(track => ({ name: track.name, frames: track.frames,
+              lastWidth: track.dimensions.at(-1)?.width ?? null })),
             audibleSamples: report.audibleSamples, connection: report.connection,
             streamState: report.events.filter(event => event[0] === 'stream-state').at(-1), peers };
-        }).catch(error => ({ error: String(error) }))));
+        }, competitor ? MAIN_TRACK : undefined).catch(error => ({ error: String(error) }))));
         if (bandwidthAccuracy) sample.metricsReadStartedUs = Math.floor(performance.now() * 1000);
         sample.metrics = await metricsSnapshot().catch(error => ({ error: String(error) }));
         if (bandwidthAccuracy) sample.metricsReadCompletedUs = Math.ceil(performance.now() * 1000);
@@ -390,8 +464,16 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
     }));
     await Promise.all(pages.map(page => page.waitForFunction(() => interop.report().audibleSamples >= 10, null, { timeout: 25000 })));
     await Promise.all(pages.map(page => page.evaluate(() => interop.data())));
-    if (video) await Promise.all(pages.map(page => page.evaluate(options => interop.video(options), { codec: videoCodec, scalabilityMode, width: svcSwitch || complexVideo ? 960 : 640, height: svcSwitch || complexVideo ? 544 : 360, complex: complexVideo })));
-    if (networkProfile) await Promise.all(pages.map(page => page.waitForFunction(() => interop.report().videoFrames >= 30, null, { timeout: 30000 })));
+    if (video) await Promise.all(pages.map(page => page.evaluate(options => interop.video(options), { codec: videoCodec, scalabilityMode, width: svcSwitch || complexVideo ? 960 : 640, height: svcSwitch || complexVideo ? 544 : 360, complex: complexVideo, ...(competitor ? { name: MAIN_TRACK } : {}) })));
+    if (competitor) {
+      await Promise.all(pages.map(page => page.evaluate(options => interop.video(options),
+        { codec: videoCodec, name: COMPETITOR_TRACK, source: COMPETITOR_SOURCE, width: 320, height: 180, maxBitrate: 200000, simulcast: false, fps: 15 })));
+    }
+    if (networkProfile) await Promise.all(pages.map(page => page.waitForFunction(mainName => {
+      const report = interop.report();
+      const track = mainName ? report.videoTracks.find(entry => entry.name === mainName) : undefined;
+      return (track ? track.frames : report.videoFrames) >= 30;
+    }, competitor ? MAIN_TRACK : undefined, { timeout: 30000 })));
     await sleep(duration);
     const reports = await Promise.all(pages.map(page => page.evaluate(async () => {
       const transports = [], outboundVideo = [];
@@ -489,18 +571,39 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         await sleep(3000);
         const next = await Promise.all(pages.map(page => page.evaluate(() => interop.report())));
         const active = next.every((report, i) => report.connection === 'connected'
-          && report.errors.length === 0 && report.videoFrames >= first[i].videoFrames + 20
-          && (!complexVideo || (report.videoDimensions.slice(-8).length === 8
-            && report.videoDimensions.slice(-8).every(frame => frame.width >= 800)))
+          && report.errors.length === 0 && framesOf(report) >= framesOf(first[i]) + 20
+          && (!competitor || (competitorOf(report) ?? 0) >= (competitorOf(first[i]) ?? 0) + 5)
+          && (!complexVideo || (dimsOf(report).slice(-8).length === 8
+            && dimsOf(report).slice(-8).every(frame => frame.width >= 800)))
           && report.audibleSamples >= first[i].audibleSamples + 20
-          && report.events.filter(e => e[0] === 'stream-state').at(-1)?.[2] !== 'paused'
-          && !report.events.slice(first[i].events.length).some(e => e[0] === 'stream-state' && e[2] === 'paused'));
+          && streamStates(report, competitor).at(-1)?.[2] !== 'paused'
+          && !pausedSince(report, first[i]));
         if (active) { before = next; break; }
       }
-      assert.ok(before, 'BWE startup did not establish three seconds of active decoded baseline (high resolution for complex video) before congestion');
+      assert.ok(before, 'BWE startup did not establish three seconds of active decoded baseline (high resolution for complex video'
+        + (competitor ? ', competitor included' : '') + ') before congestion');
       const phaseStartStats = networkProxy.stats();
       const initialMetrics = await metricsSnapshot();
       networkResults.push({ phase: 'baseline', reports: before, metrics: initialMetrics, proxy: phaseStartStats, status: 'PASS' });
+      if (competitor) {
+        // #432 selection-axis admission, declared before the wall lands: both client pages must
+        // already be decoding their own named track, and on a Rust arm the server must additionally
+        // have marked, in a pre-probe sample, an accepted-REMB owner m-line on a transport that
+        // already carried at least two RTX-negotiated, actively-outputting video senders. Scoring
+        // legs on a decoy that appeared as a run outcome is what made the previous round
+        // leg-conditioned, so the requirement is checked here instead of derived afterwards.
+        const inventory = preWallInventory(process.env.INTEROP_SERVER_LOG);
+        const mainFrames = before.map(report => framesOf(report));
+        const competitorFrames = before.map(report => competitorOf(report));
+        const gate = { phase: 'competitor-gate', status: 'PRE-ASSERT', competitor, serverMarks, mainFrames, competitorFrames,
+          limits: { mainFrames: 30, competitorFrames: COMPETITOR_FRAMES },
+          serverLog: process.env.INTEROP_SERVER_LOG ?? null, ...inventory };
+        gate.failures = competitorGateFailures(inventory, mainFrames, competitorFrames, gate.limits, serverMarks);
+        networkResults.push(gate);
+        assert.deepEqual(gate.failures, [], `competitor admission gate failed: ${JSON.stringify({ failures: gate.failures,
+          mainFrames, competitorFrames, markedOwners: gate.markedOwners, groups: gate.groups })}`);
+        gate.status = 'PASS';
+      }
       networkPhase = 'constrained';
       const constraintRequestedUs = bandwidthAccuracy ? Math.floor(performance.now() * 1000) : undefined;
       const constraintWallMs = Date.now();
@@ -527,12 +630,14 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       networkResults.push(congestedRow);
       congestedRow.signals = constrained.map((report, i) => ({
         client: i,
-        paused: report.events.slice(before[i].events.length).some(e => e[0] === 'stream-state' && e[2] === 'paused'),
-        lower: report.videoDimensions.slice(-8).some(f => f.width < (before[i].videoDimensions.at(-1)?.width || 0)),
+        paused: pausedSince(report, before[i]),
+        lower: dimsOf(report).slice(-8).some(f => f.width < (dimsOf(before[i]).at(-1)?.width || 0)),
         streamStateEvents: report.events.slice(before[i].events.length).filter(e => e[0] === 'stream-state'),
-        baselineLastWidth: before[i].videoDimensions.at(-1)?.width ?? null,
-        recentWidths: report.videoDimensions.slice(-8).map(f => f.width),
-        framesGrowth: report.videoFrames - before[i].videoFrames,
+        mainStreamStateEvents: report.events.slice(before[i].events.length).filter(e => e[0] === 'stream-state' && (!competitor || e[3] === MAIN_TRACK)),
+        baselineLastWidth: dimsOf(before[i]).at(-1)?.width ?? null,
+        recentWidths: dimsOf(report).slice(-8).map(f => f.width),
+        framesGrowth: framesOf(report) - framesOf(before[i]),
+        competitorFramesGrowth: competitor ? (competitorOf(report) ?? 0) - (competitorOf(before[i]) ?? 0) : null,
         audioGrowth: report.audibleSamples - before[i].audibleSamples,
       }));
       assert.ok(congestedStats.droppedPackets > phaseStartStats.droppedPackets, 'bottleneck did not actually drop queued datagrams');
@@ -638,9 +743,10 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       networkProxy.setBandwidth(OPEN_BOTTLENECK_BPS);
       if (bandwidthAccuracy) bandwidthRateTrace.push({ run, requestedAtUs: restoreRequestedUs, atUs: restoreRequestedUs,
         settledByUs: Math.ceil(performance.now() * 1000), bpsPerClient: OPEN_BOTTLENECK_BPS });
-      const recoveryWant = pages.map((page, i) => ({ videoFrames: constrained[i].videoFrames,
+      const recoveryWant = pages.map((page, i) => ({ videoFrames: framesOf(constrained[i]),
         audioSamples: constrained[i].audibleSamples,
-        minWidth: Math.min(...before[i].videoDimensions.slice(-8).map(f => f.width)) }));
+        minWidth: Math.min(...dimsOf(before[i]).slice(-8).map(f => f.width)),
+        mainName: competitor ? MAIN_TRACK : null }));
       // The recovery arm measures the estimate staircase, so its window has to be as long as the
       // mechanism the pinned Go implements. After the wall clears, the committed capacity can only
       // grow at a probe finalize, and a finalize commits the highest receiver estimate seen during
@@ -663,21 +769,30 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const recoveryStartedAt = Math.floor(performance.now());
       const recoveryArms = await Promise.all(pages.map(async (page, i) => {
         try {
-          await page.waitForFunction(({ videoFrames, audioSamples, minWidth }) => {
+          await page.waitForFunction(({ videoFrames, audioSamples, minWidth, mainName }) => {
             const report = interop.report();
-            return report.videoFrames >= videoFrames + 20 && report.audibleSamples >= audioSamples + 5
-              && report.videoDimensions.slice(-8).every(f => f.width >= minWidth);
+            const track = mainName ? report.videoTracks.find(entry => entry.name === mainName) : undefined;
+            const dims = mainName ? (track?.dimensions ?? []) : report.videoDimensions;
+            const frames = mainName ? (track?.frames ?? -1) : report.videoFrames;
+            return frames >= videoFrames + 20 && report.audibleSamples >= audioSamples + 5
+              && dims.length >= 8 && dims.slice(-8).every(f => f.width >= minWidth);
           }, recoveryWant[i], { timeout: RECOVERY_WINDOW_MS, polling: 500 });
           return { client: i, recovered: true, waitedMs: Math.floor(performance.now()) - recoveryStartedAt };
         } catch (error) {
           // A bare Playwright timeout does not say which of the three conditions the client missed,
           // and the recovery claim is about frame flow versus delivered resolution. The counters are
           // re-read once so the failure names the arm that did not recover.
-          const report = await page.evaluate(() => interop.report());
+          const report = await page.evaluate(mainName => {
+            const current = interop.report();
+            const track = mainName ? current.videoTracks.find(entry => entry.name === mainName) : undefined;
+            const dims = mainName ? track?.dimensions : current.videoDimensions;
+            return { ...current, mainFrames: mainName ? (track?.frames ?? -1) : current.videoFrames,
+              mainLast8: (dims ?? []).slice(-8).map(frame => frame.width) };
+          }, competitor ? MAIN_TRACK : null);
           return { client: i, recovered: false, connection: report.connection,
-            videoFrames: report.videoFrames, needVideoFrames: recoveryWant[i].videoFrames + 20,
+            videoFrames: report.mainFrames, needVideoFrames: recoveryWant[i].videoFrames + 20,
             audibleSamples: report.audibleSamples, needAudibleSamples: recoveryWant[i].audioSamples + 5,
-            last8Widths: report.videoDimensions.slice(-8).map(frame => frame.width),
+            last8Widths: report.mainLast8,
             needWidthAtLeast: recoveryWant[i].minWidth, error: String(error).split('\n')[0] };
         }
       }));
@@ -723,6 +838,16 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       // evidence.runs/networkResults are only serialised on the success path.
       const recoveredRow = { phase: 'recovered', metrics: null, proxy: null, reports: null, recovery, status: 'PRE-ASSERT' };
       networkResults.push(recoveredRow);
+      // The selection axis is scored from the server's own records: which m-line each burst request
+      // asked str0m to bind to, and which m-line the padding actually rode. The row is built and
+      // pushed before the recovery asserts below, because on this fixture the recovery axis is the one
+      // that is red, and a leg whose failure was recovery still has to archive what the padding rode.
+      // The Go binary emits neither record, so its row is reference data; the polarity question -
+      // asked-bound followed vs ignored - is answered across arms, never inside one leg.
+      const selection = probeSelection(process.env.INTEROP_SERVER_LOG);
+      const selectionRow = { phase: 'probe-selection', status: 'RECORDED', serverLog: process.env.INTEROP_SERVER_LOG ?? null,
+        gate: serverMarks, failures: serverMarks ? probeGateFailures(selection) : [], ...selection };
+      networkResults.push(selectionRow);
       for (const arm of recoveryArms) {
         assert.ok(arm.recovered, `recovery did not restore the pre-congestion layer for client ${arm.client}: ${JSON.stringify(arm)}`);
       }
@@ -738,11 +863,11 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const stableAfter = await Promise.all(pages.map(page => page.evaluate(() => interop.report())));
       for (let i = 0; i < 2; i++) {
         assert.equal(stableAfter[i].connection, 'connected'); assert.equal(stableAfter[i].errors.length, 0);
-        if (stableAfter[i].videoFrames < stableBefore[i].videoFrames + 20
+        if (framesOf(stableAfter[i]) < framesOf(stableBefore[i]) + 20
           || stableAfter[i].audibleSamples < stableBefore[i].audibleSamples + 20) {
-          const widths = stableAfter[i].videoDimensions.slice(-8).map(frame => frame.width);
-          assert.fail(`recovery did not sustain media: client=${i} videoFrames=${stableBefore[i].videoFrames}->`
-            + `${stableAfter[i].videoFrames} need>=${stableBefore[i].videoFrames + 20} `
+          const widths = dimsOf(stableAfter[i]).slice(-8).map(frame => frame.width);
+          assert.fail(`recovery did not sustain media: client=${i} videoFrames=${framesOf(stableBefore[i])}->`
+            + `${framesOf(stableAfter[i])} need>=${framesOf(stableBefore[i]) + 20} `
             + `audibleSamples=${stableBefore[i].audibleSamples}->${stableAfter[i].audibleSamples} `
             + `need>=${stableBefore[i].audibleSamples + 20} last8Widths=${JSON.stringify(widths)}`);
         }
@@ -762,6 +887,13 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       }
       recoveredRow.metrics = recoveredMetrics; recoveredRow.reports = stableAfter;
       recoveredRow.proxy = networkProxy.stats(); recoveredRow.status = 'PASS';
+      if (serverMarks) {
+        assert.deepEqual(selectionRow.failures, [], `probe selection gate failed: ${JSON.stringify({ failures: selectionRow.failures,
+          error: selection.error ?? null, probes: selection.probes.map(probe => ({ probe: probe.probe, bound: probe.bound,
+            videos: probe.videoMids, alternatives: probe.alternatives, emitted: probe.emittedMids,
+            requests: probe.requests, executions: probe.executions })) })}`);
+        selectionRow.status = 'PASS';
+      }
       if (bandwidthAccuracy) {
         await networkMonitoring;
         const runSamples = networkTimeline.filter(sample => sample.run === run);
@@ -902,7 +1034,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const after = await Promise.all(pages.map(page => page.evaluate(() => interop.report())));
       for (let i = 0; i < 2; i++) {
         assert.ok(after[i].audibleSamples >= progress[i].audibleSamples + 5, 'audio stopped after extended operations');
-        if (video) assert.ok(after[i].videoFrames >= progress[i].videoFrames + 2, 'video stopped after extended operations');
+        if (video) assert.ok(framesOf(after[i]) >= framesOf(progress[i]) + 2, 'video stopped after extended operations');
       }
       extendedResults.mediaContinuity = 'PASS';
     }

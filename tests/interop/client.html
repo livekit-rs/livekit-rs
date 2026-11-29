@@ -2,8 +2,9 @@
 <html lang="en"><meta charset="utf-8"><title>LiveKit SDK interoperability</title>
 <body><p id="status">Ready</p><script src="/sdk.js"></script><script>
 const { Room, RoomEvent, Track } = LivekitClient;
-const state = { events: [], received: [], audioSamples: [], errors: [], videoFrames: 0, videoDimensions: [], receivers: [], toneMeasurements: [], samplingTimers: new Set() };
-let room, audioContext, localAudio, localVideo;
+const state = { events: [], received: [], audioSamples: [], errors: [], videoFrames: 0, videoDimensions: [], videoTracks: {}, videoTimers: new Set(), receivers: [], toneMeasurements: [], samplingTimers: new Set() };
+let room, audioContext, localAudio;
+const localVideos = [];
 window.interop = {
   async connect({ url, token, single, frequency, relay, adaptiveStream = true }) {
     audioContext = new AudioContext();
@@ -11,7 +12,7 @@ window.interop = {
     room = new Room({ adaptiveStream, dynacast: true, singlePeerConnection: single });
     room.localParticipant.registerRpcMethod('interop.echo', async ({ payload }) => 'echo:' + payload);
     room.on(RoomEvent.ConnectionStateChanged, s => state.events.push(['state', s]));
-    room.on(RoomEvent.TrackStreamStateChanged, (publication, streamState) => state.events.push(['stream-state', publication.trackSid, streamState]));
+    room.on(RoomEvent.TrackStreamStateChanged, (publication, streamState) => state.events.push(['stream-state', publication.trackSid, streamState, publication.trackName || '']));
     room.on(RoomEvent.DataReceived, (bytes, participant, kind) => {
       try { state.received.push({ ...JSON.parse(new TextDecoder().decode(bytes)), from: participant?.identity, kind }); }
       catch (e) { state.errors.push(String(e)); }
@@ -41,11 +42,15 @@ window.interop = {
         state.samplingTimers.add(timer);
         track.mediaStreamTrack.addEventListener('ended', () => { clearInterval(timer);state.samplingTimers.delete(timer); });
       } else if (track.kind === Track.Kind.Video) {
+        const published = { sid: publication.trackSid, name: publication.trackName || '', frames: 0, dimensions: [] };
+        state.videoTracks[publication.trackSid] = published;
         const element = track.attach(); element.autoplay = true; element.muted = true;
         document.body.append(element);
         const tick = (_, metadata) => {
-          state.videoFrames++;
+          state.videoFrames++; published.frames++;
           state.videoDimensions.push({ width: metadata.width, height: metadata.height });
+          published.dimensions.push({ width: metadata.width, height: metadata.height });
+          if (published.dimensions.length > 200) published.dimensions.shift();
           if (state.videoDimensions.length > 600) state.videoDimensions.shift();
           element.requestVideoFrameCallback(tick);
         };
@@ -69,10 +74,10 @@ window.interop = {
       await room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ seq, topic })), { reliable, topic });
     }
   },
-  async video({ codec = 'vp8', scalabilityMode, width = 640, height = 360, complex = false } = {}) {
+  async video({ codec = 'vp8', scalabilityMode, width = 640, height = 360, complex = false, name, source = 'Camera', maxBitrate = 1800000, fps = 15, simulcast } = {}) {
     const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
     const context = canvas.getContext('2d'); let frame = 0;
-    state.videoTimer = setInterval(() => {
+    const timer = setInterval(() => {
       context.fillStyle = `hsl(${frame++ % 360} 70% 40%)`; context.fillRect(0, 0, width, height);
       if (complex) for (let y = 0; y < height; y += 24) for (let x = 0; x < width; x += 24) {
         context.fillStyle = `hsl(${(x * 7 + y * 13 + frame * 59) % 360} 85% ${(frame + x + y) % 2 ? 70 : 25}%)`;
@@ -80,8 +85,12 @@ window.interop = {
       }
       context.fillStyle = 'white'; context.font = '32px sans-serif'; context.fillText(String(frame), 40, 70);
     }, 66);
-    localVideo = canvas.captureStream(15).getVideoTracks()[0];
-    await room.localParticipant.publishTrack(localVideo, { source: Track.Source.Camera, videoCodec: codec, simulcast: codec === 'vp8', ...(scalabilityMode ? { scalabilityMode } : {}), videoEncoding: { maxBitrate: 1800000, maxFramerate: 15 } });
+    state.videoTimers.add(timer);
+    const track = canvas.captureStream(fps).getVideoTracks()[0];
+    localVideos.push(track);
+    await room.localParticipant.publishTrack(track, { source: Track.Source[source] ?? Track.Source.Camera, ...(name ? { name } : {}), videoCodec: codec,
+      simulcast: simulcast ?? codec === 'vp8', ...(scalabilityMode ? { scalabilityMode } : {}), videoEncoding: { maxBitrate, maxFramerate: fps } });
+    return track;
   },
   videoQuality(quality) {
     for (const participant of room.remoteParticipants.values())
@@ -105,7 +114,9 @@ window.interop = {
     return { events: state.events, received: state.received, errors: state.errors,
       toneMeasurements: state.toneMeasurements, activeSamplingTimers: state.samplingTimers.size,
       audioSamples: state.audioSamples.length, audibleSamples: state.audioSamples.filter(x => x > 0.01).length,
-      maxRms: Math.max(0, ...state.audioSamples), videoFrames: state.videoFrames, videoDimensions: state.videoDimensions, connection: room?.state,
+      maxRms: Math.max(0, ...state.audioSamples), videoFrames: state.videoFrames, videoDimensions: state.videoDimensions,
+      videoTracks: Object.values(state.videoTracks).map(t => ({ sid: t.sid, name: t.name, frames: t.frames, dimensions: t.dimensions.slice(-16) })),
+      connection: room?.state,
       audioContext: audioContext?.state, audioTime: audioContext?.currentTime };
   },
   async stats() {
@@ -117,6 +128,6 @@ window.interop = {
     }
     return stats;
   },
-  async close() { clearInterval(state.videoTimer); for (const timer of state.samplingTimers) clearInterval(timer);state.samplingTimers.clear(); await room?.disconnect();localAudio?.stop();localVideo?.stop(); await audioContext?.close(); }
+  async close() { for (const timer of state.videoTimers) clearInterval(timer); state.videoTimers.clear(); for (const timer of state.samplingTimers) clearInterval(timer);state.samplingTimers.clear(); await room?.disconnect();localAudio?.stop();for (const track of localVideos) track.stop(); await audioContext?.close(); }
 };
 </script></body></html>

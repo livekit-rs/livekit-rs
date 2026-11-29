@@ -42,6 +42,11 @@ struct Active {
     done: bool,
     result: ProbeResult,
     padding_id: Option<u64>,
+    /// Owner m-line this probe's burst requests bind to, recorded so the emitted
+    /// stream can be compared with the binding without post-run inference.
+    bound: Option<Mid>,
+    /// Last emitted m-line written to the execution record (`None` = not yet known).
+    emitted_logged: Option<Option<Mid>>,
     schedule: Uniform,
 }
 /// Source allocator inputs for one currently negotiated managed video track.
@@ -68,6 +73,10 @@ pub(crate) struct Feedback {
     remb_ssrc: Option<u32>,
     /// m-line carrying the last accepted REMB; probe padding binds to it.
     remb_mid: Option<Mid>,
+    /// Local sender SSRCs the remote has reported on (REMB message membership).
+    /// This is the pre-probe proof that the peer knows the stream, independent of
+    /// any retransmission that later rides it.
+    reported_ssrcs: Vec<u32>,
     media_targets: HashMap<Mid, i32>,
     previous: HashMap<(Mid, u32, u64), (u32, u32)>,
     output_previous: HashMap<(Mid, u32, u64), RemoteFeedbackStats>,
@@ -96,6 +105,7 @@ impl Feedback {
             video_mids: vec![],
             remb_ssrc: None,
             remb_mid: None,
+            reported_ssrcs: vec![],
             media_targets: HashMap::new(),
             previous: HashMap::new(),
             output_previous: HashMap::new(),
@@ -222,6 +232,11 @@ impl Feedback {
             .remb_ssrc
             .filter(|ssrc| ssrcs.contains(ssrc) && local(*ssrc))
             .or_else(|| ssrcs.iter().copied().find(|ssrc| local(*ssrc)));
+        for ssrc in ssrcs.iter().copied().filter(|s| local(*s)) {
+            if !self.reported_ssrcs.contains(&ssrc) {
+                self.reported_ssrcs.push(ssrc);
+            }
+        }
         let mid = selected
             .and_then(|ssrc| {
                 stats.iter().find(|s| {
@@ -236,6 +251,42 @@ impl Feedback {
     /// The m-line whose REMB the estimate currently follows; probe padding binds to it.
     pub fn remb_mid(&self) -> Option<Mid> {
         self.remb_mid
+    }
+    /// Pre-marked sender inventory, one tuple per local stream in str0m order:
+    /// `(mid, ssrc, rtx_ssrc, generation, packets_rtx, packets_padding,
+    /// packets_primary, reported, output)`. `rtx_ssrc` is the negotiated
+    /// retransmission SSRC, `reported` means the remote named this stream in an
+    /// accepted REMB, and `output` means local RTP output was observed. The last
+    /// three fields decide probe padding eligibility before any burst runs, so a
+    /// leg's competing-stream precondition does not depend on what the probe did.
+    fn inventory(
+        &self,
+        stats: &[RemoteFeedbackStats],
+    ) -> Vec<(String, u32, u32, u64, u64, u64, u64, bool, bool)> {
+        stats
+            .iter()
+            .map(|s| {
+                (
+                    s.mid.to_string(),
+                    s.ssrc,
+                    s.rtx_ssrc.unwrap_or(0),
+                    s.generation,
+                    s.packets_rtx,
+                    s.packets_padding,
+                    u64::from(s.packets_primary),
+                    self.reported_ssrcs.contains(&s.ssrc)
+                        || s.rtx_ssrc.is_some_and(|r| self.reported_ssrcs.contains(&r)),
+                    s.last_output_at.is_some(),
+                )
+            })
+            .collect()
+    }
+    fn prune_reported(&mut self, stats: &[RemoteFeedbackStats]) {
+        self.reported_ssrcs.retain(|ssrc| {
+            stats
+                .iter()
+                .any(|s| s.ssrc == *ssrc || s.rtx_ssrc == Some(*ssrc))
+        });
     }
     pub fn maybe_reset_paused(&mut self, rtc: &mut Rtc, paused: bool, now: Instant) {
         if !paused || self.policy.state() != CongestionState::Congested {
@@ -283,6 +334,7 @@ impl Feedback {
                     && self.video_mids.contains(mid)
             })
         });
+        self.prune_reported(stats);
         let mut packets = 0u32;
         let mut repeated = 0u32;
         for s in stats.iter().filter(|s| self.video_mids.contains(&s.mid)) {
@@ -306,7 +358,8 @@ impl Feedback {
         tracing::debug!(mode=?self.mode,receiver_estimate_bps=estimate,expected_usage_bps=self.expected,
             packets_delta=packets,repeated_packet_nacks_delta=repeated,policy_state=?self.policy.state(),
             committed_capacity_bps=self.committed,observation=%self.policy.observation(now),
-            streams=?stats.iter().map(|s| (s.mid.to_string(), s.ssrc, s.rtx_ssrc, s.generation, s.packets_rtx, s.packets_padding)).collect::<Vec<_>>(),
+            remb_owner=?self.remb_mid.map(|m| m.to_string()),remb_ssrc=?self.remb_ssrc,
+            streams=?self.inventory(stats),
             "remote feedback sample");
         if let Some(change) = change
             && change.to == CongestionState::Congested
@@ -482,6 +535,7 @@ impl Feedback {
         };
         let stats = rtc.direct_api().remote_feedback_stats();
         let baseline = self.counts(&stats);
+        let bound = self.remb_mid;
         self.active = Some(Active {
             id: self.next_id,
             goal,
@@ -490,6 +544,8 @@ impl Feedback {
             done: false,
             result: ProbeResult::default(),
             padding_id: None,
+            bound,
+            emitted_logged: None,
             schedule,
         });
         tracing::debug!(id=self.next_id,goal=?goal,requested_at=?now,"remote probe starting");
@@ -544,12 +600,31 @@ impl Feedback {
         // feedback drives the estimate; the REMB-reporting m-line is the owner's
         // binding for that choice. Read before the active probe borrow.
         let remb_mid = self.remb_mid();
+        let inventory = self
+            .active
+            .as_ref()
+            .filter(|p| !p.done)
+            .map(|_| self.inventory(&stats));
         let Some(active) = self.active.as_mut().filter(|p| !p.done) else {
             return false;
         };
         if let Some(id) = active.padding_id {
-            match rtc.direct_api().padding_status() {
-                Some(s) if s.id == id && s.status == PaddingStatus::Active => return false,
+            let status = rtc.direct_api().padding_status();
+            match status {
+                Some(s) if s.id == id && s.status == PaddingStatus::Active => {
+                    if active.emitted_logged != Some(s.mid) {
+                        active.emitted_logged = Some(s.mid);
+                        tracing::debug!(probe_id=id,
+                            requested_bound=?active.bound.as_ref().map(|m| m.to_string()),
+                            observed_bound=?s.bound.as_ref().map(|m| m.to_string()),
+                            emitted=?s.mid.as_ref().map(|m| m.to_string()), mode=?s.mode,
+                            sent_packets=s.sent_packets,
+                            sent_protected_bytes=s.sent_protected_bytes,
+                            inventory=?inventory.clone().unwrap_or_default(),
+                            "remote probe padding execution");
+                    }
+                    return false;
+                }
                 _ => active.padding_id = None,
             }
         }
@@ -562,13 +637,22 @@ impl Feedback {
             // Fixed PassThrough writes each requested burst immediately. The
             // explicit executor also enforces a16-packet/1ms owner fairness yield.
             let bytes = (requested as u64).min(16 * 1024 * 1024);
+            tracing::debug!(probe_id=active.id,
+                bound=?remb_mid.as_ref().map(|m| m.to_string()), owner_ssrc=?self.remb_ssrc,
+                burst_bytes=bytes, video_mids=?self.video_mids.iter().map(|m| m.to_string())
+                    .collect::<Vec<_>>(), inventory=?inventory.clone().unwrap_or_default(),
+                "remote probe padding binding");
             match rtc.direct_api().request_padding_burst(
                 bytes,
                 Duration::from_secs(5),
                 now,
                 remb_mid,
             ) {
-                Ok(id) => active.padding_id = Some(id),
+                Ok(id) => {
+                    active.padding_id = Some(id);
+                    active.bound = remb_mid;
+                    active.emitted_logged = None;
+                }
                 Err(error) => {
                     tracing::debug!(?error, "remote probe execution unavailable");
                     self.finish(rtc, &stats, false, now);
