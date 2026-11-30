@@ -1,0 +1,512 @@
+{
+ "identity": {
+  "repo_head": "2fbb835f4f910592840aacb87699b098e5bd1cdc",
+  "crate": "/Users/zoujiaqing/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/str0m-0.24.1.crate",
+  "crate_sha256": "3e80c4a4ef148e4a9fd15b9525c7f376d97e86729f19880b591ad220f1288c0f",
+  "vendor_SOURCE_json_sha256": "b5acd282a3e2008ac03df2894956d3804d5f7565d35b4888c4116b4121b0fcd1",
+  "chain_length_before": 70,
+  "owner_position": 47,
+  "fixture_position": 49
+ },
+ "inputs": {
+  "owner_patch": "/private/tmp/c114d-wt/vendor/str0m/av1-original-packet-send-padding-and-clock.patch",
+  "owner_patch_sha256": "eb666caeba619dbe44ae2c01f099a6c8fee05c9836c44134ca6e7b29a3e41072",
+  "owner_patch_bytes": 4647,
+  "fixture_patch": "/private/tmp/c114d-wt/vendor/str0m/original-packet-sender-reserved-counter-fixture.patch",
+  "fixture_patch_sha256": "b22f232e6a9258d3fe00b3274d98e095229edd786d55c5f66b141f32d1916d87",
+  "fixture_patch_bytes": 1179
+ },
+ "snapshots": {
+  "a": {
+   "path": "/private/tmp/c114d-fold/foldgen/a",
+   "base_chain_applied": 46,
+   "aborted": [],
+   "send_rs_sha256": "ff6fe4b47c4705fcfc9ce6fdef1f13bf9b646bebc6a243018fc3371dbd17a4e3",
+   "files": 272
+  },
+  "b": {
+   "path": "/private/tmp/c114d-fold/foldgen/b",
+   "steps": [
+    {
+     "patch": "av1-original-packet-send-padding-and-clock.patch",
+     "check_exit": 0,
+     "apply_exit": 0,
+     "stderr": ""
+    },
+    {
+     "patch": "original-packet-sender-reserved-counter-fixture.patch",
+     "check_exit": 0,
+     "apply_exit": 0,
+     "stderr": ""
+    }
+   ],
+   "send_rs_sha256": "807a83337c73b39db4623404d68106ef192c69fb3d05aeaafa698c1face1d358",
+   "files": 272
+  },
+  "vendored_send_rs_sha256": "7fff47d651b7e25640fbc5c85681ff80520513cee5537be6bda570d3ebf4d50f",
+  "b_matches_vendored_send_rs": false
+ },
+ "generation": {
+  "command": "cd /private/tmp/c114d-fold/foldgen && diff -ruN a b",
+  "header_normalisation": "for each line beginning '--- ' or '+++ ', keep only the text before the first TAB/space (BSD diff appends a timestamp); verified line-by-line to touch no other line",
+  "diff_exit": 1,
+  "diff_raw_sha256": "3ddb46387ed45c4a8f79596c0e813dfdcd0e8ec911c64729eb4b0c80f1e09203",
+  "diff_normalized_sha256": "213e98d102cf633c912764ee39772e69c92f625d4fbd2e8e341010249882501b",
+  "header_lines": [
+   "--- a/src/streams/send.rs",
+   "+++ b/src/streams/send.rs"
+  ],
+  "argv_log": [
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen",
+    "argv": [
+     "tar",
+     "xzf",
+     "/Users/zoujiaqing/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/str0m-0.24.1.crate",
+     "-C",
+     "/private/tmp/c114d-fold/foldgen/unpack"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/frame-extension-metadata.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/bwe-observations.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/googcc-alr-ack.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/googcc-robust-throughput.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/probe-timing-accuracy.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/bounded-sustained-validation.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/validation-pacing-correction.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/validation-scheduling-credit.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/periodic-alr-demand-policy.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/periodic-alr-reset-cooldown.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/normal-media-low-latency-pacing.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/application-managed-probing.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/incoming-twcc-metadata.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/validation-credit-measurement-segments.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/matched-feedback-propagation-rtt.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/validation-proof-floor-and-pacing.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/independent-remote-padding.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/receive-srtp-auth-tag.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/external-feedback-boundaries.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/sctp-source-options-and-advertised-limit.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/independent-source-sctp-policy.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/source-sctp-wire-alignment.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/ordinary-data-write-pending.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/snap-answer-requires-local-optin.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/opus-nack-primary-retransmit.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/association-restart-generation.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/warp-sped-dtls-in-stun.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/native-media-debug-observations.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/logical-rtp-node-telemetry.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/bidirectional-sequence-nack-telemetry.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/receiver-source-delta-windows.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/actual-receiver-report-rtt-producer.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/source-timestamp-admission-restart.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/unmanaged-bwe-sender-media-boundaries.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/original-packet-forwarding-timing-cohort.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/transport-feedback-before-media-dedup.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/per-packet-svc-forwarding-admission-metadata.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/sparse-independent-vp9-and-profile-keyframes.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/ice-nomination-acceptance-waits.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/vp9-temporal-component-packetization.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/vp9-original-reference-translation.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/authenticated-original-packet-rate-observer.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/actual-transport-fallback-observations.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/original-video-packet-observer-real-poll-lifecycle.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/original-packet-observer-duplex-srtp-readiness.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/a",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/selected-ice-last-received-observation.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/b",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/av1-original-packet-send-padding-and-clock.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/b",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-wt/vendor/str0m/original-packet-sender-reserved-counter-fixture.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen",
+    "argv": [
+     "diff",
+     "-ruN",
+     "a",
+     "b"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/check",
+    "argv": [
+     "git",
+     "apply",
+     "--check",
+     "/private/tmp/c114d-fold/foldgen/candidate.patch"
+    ]
+   },
+   {
+    "cwd": "/private/tmp/c114d-fold/foldgen/check",
+    "argv": [
+     "git",
+     "apply",
+     "/private/tmp/c114d-fold/foldgen/candidate.patch"
+    ]
+   }
+  ],
+  "patch_headers": [
+   "src/streams/send.rs"
+  ],
+  "only_in_lines": []
+ },
+ "selfcheck": {
+  "check_exit": 0,
+  "apply_exit": 0,
+  "stderr": "",
+  "files_in_a": 272,
+  "files_in_b": 272,
+  "files_in_check": 272,
+  "a_vs_b_changed_files": [
+   "src/streams/send.rs"
+  ],
+  "reproduces_b_byte_exact": true,
+  "hunks": 12
+ },
+ "output": {
+  "path": "/private/tmp/c114d-wt/vendor-str0m-rebuild/inputs/folded-av1-original-packet-send-padding-and-clock.patch",
+  "sha256": "213e98d102cf633c912764ee39772e69c92f625d4fbd2e8e341010249882501b",
+  "bytes": 4786,
+  "replaced": {
+   "path": "vendor-str0m-rebuild/inputs/folded-av1-original-packet-send-padding-and-clock.patch",
+   "exists": true,
+   "sha256": "0d786b784276551ad78a37e227f0bf092234a9fbe1605a846fe2cf63e40b038f",
+   "bytes": 4706,
+   "committed_at_head_sha256": "0d786b784276551ad78a37e227f0bf092234a9fbe1605a846fe2cf63e40b038f"
+  }
+ },
+ "verdict": "PASS"
+}

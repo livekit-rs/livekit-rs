@@ -1,0 +1,149 @@
+{
+ "preconditions": {
+  "proof_verdict": "PASS",
+  "arm_A_all_identical": true,
+  "arm_B_expected_red": true
+ },
+ "chain_before": 70,
+ "chain_after": 69,
+ "fixture_position_before": 49,
+ "owner_position": 47,
+ "fixture_still_declared_anywhere": [],
+ "lists_scrubbed": [
+  {
+   "path": "$.original_packet_sender_reserved_counter_fixture.reconstruction.sequential_patches",
+   "before": 49,
+   "after": 48
+  },
+  {
+   "path": "$.selected_ice_timeout_duration_qualification.reconstruction.sequential_patches",
+   "before": 50,
+   "after": 49
+  },
+  {
+   "path": "$.receiver_rate_lifetime_identity.reconstruction.sequential_patches",
+   "before": 51,
+   "after": 50
+  },
+  {
+   "path": "$.primary_padding_receive_order.reconstruction.sequential_patches",
+   "before": 52,
+   "after": 51
+  },
+  {
+   "path": "$.dd_logical_rtp_rate_bytes.reconstruction.sequential_patches",
+   "before": 53,
+   "after": 52
+  },
+  {
+   "path": "$.keyframe_skip_ahead_after_gap.reconstruction.sequential_patches",
+   "before": 54,
+   "after": 53
+  },
+  {
+   "path": "$.rtcp_feedback_intersection.reconstruction.sequential_patches",
+   "before": 55,
+   "after": 54
+  },
+  {
+   "path": "$.answer_in_offer_order.reconstruction.sequential_patches",
+   "before": 56,
+   "after": 55
+  },
+  {
+   "path": "$.nack_throttle_until_keyframe.reconstruction.sequential_patches",
+   "before": 57,
+   "after": 56
+  },
+  {
+   "path": "$.media_packet_arrival_counter.reconstruction.sequential_patches",
+   "before": 58,
+   "after": 57
+  },
+  {
+   "path": "$.livekit_fir_media_ssrc.reconstruction.sequential_patches",
+   "before": 59,
+   "after": 58
+  },
+  {
+   "path": "$.frame_tracker_packet_events.reconstruction.sequential_patches",
+   "before": 60,
+   "after": 59
+  },
+  {
+   "path": "$.livekit_publisher_twcc_feedback.reconstruction.sequential_patches",
+   "before": 61,
+   "after": 60
+  },
+  {
+   "path": "$.livekit_publisher_twcc_receipt_history.reconstruction.sequential_patches",
+   "before": 62,
+   "after": 61
+  },
+  {
+   "path": "$.opus_outage_resume.reconstruction.sequential_patches",
+   "before": 63,
+   "after": 62
+  },
+  {
+   "path": "$.retained_opus_nack_m_lines.reconstruction.sequential_patches",
+   "before": 64,
+   "after": 63
+  },
+  {
+   "path": "$.frame_vp9_logical_rtp_bytes.reconstruction.sequential_patches",
+   "before": 65,
+   "after": 64
+  },
+  {
+   "path": "$.ice_local_preference_hook.reconstruction.sequential_patches",
+   "before": 66,
+   "after": 65
+  },
+  {
+   "path": "$.go_red_encoder_parity_and_primary_payload_type.reconstruction.sequential_patches",
+   "before": 67,
+   "after": 66
+  },
+  {
+   "path": "$.pion_rtp_padding_admission_parity.reconstruction.sequential_patches",
+   "before": 68,
+   "after": 67
+  },
+  {
+   "path": "$.send_metering_and_first_packet_padding_drop.reconstruction.sequential_patches",
+   "before": 69,
+   "after": 68
+  },
+  {
+   "path": "$.probe_padding_binds_the_remb_owner_m_line.reconstruction.sequential_patches",
+   "before": 70,
+   "after": 69
+  }
+ ],
+ "lists_scrubbed_count": 22,
+ "declared_owner_patch_sha256": "213e98d102cf633c912764ee39772e69c92f625d4fbd2e8e341010249882501b",
+ "declared_fixture_status": "RETIRED_FOLDED_INTO_AV1_ORIGINAL_PACKET_SEND_PADDING_AND_CLOCK",
+ "SOURCE_json_sha256_before": "b5acd282a3e2008ac03df2894956d3804d5f7565d35b4888c4116b4121b0fcd1",
+ "SOURCE_json_sha256_after": "6de2130d0717cf456bd1bbf2070e99e80bc640f6d0e738472109acc8ab646031",
+ "applied": true,
+ "archives": {
+  "unfolded_owner": {
+   "path": "vendor-str0m-rebuild/inputs/unfolded-av1-original-packet-send-padding-and-clock.patch",
+   "sha256": "eb666caeba619dbe44ae2c01f099a6c8fee05c9836c44134ca6e7b29a3e41072",
+   "reused_arm_B_input": true
+  },
+  "fixture": {
+   "path": "vendor-str0m-rebuild/inputs/original-packet-sender-reserved-counter-fixture.patch",
+   "sha256": "b22f232e6a9258d3fe00b3274d98e095229edd786d55c5f66b141f32d1916d87"
+  }
+ },
+ "verify": {
+  "on_disk_equals_declared_chain": true,
+  "on_disk_count": 69,
+  "owner_patch_sha256_on_disk": "213e98d102cf633c912764ee39772e69c92f625d4fbd2e8e341010249882501b",
+  "owner_patch_matches_folded": true,
+  "fixture_patch_deleted": true,
+  "declared_owner_digest_matches_disk": true
+ }
+}

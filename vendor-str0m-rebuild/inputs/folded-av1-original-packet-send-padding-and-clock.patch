@@ -1,3 +1,4 @@
+diff -ruN a/src/streams/send.rs b/src/streams/send.rs
 --- a/src/streams/send.rs
 +++ b/src/streams/send.rs
 @@ -124,6 +124,7 @@
@@ -24,21 +25,21 @@
              ext_vals: ExtensionValues::default(),
              nackable: false,
              payload: payload.into(),
-@@ -261,6 +264,14 @@
-             csrc: [0; 15],
-             vp8_patch: None,
+@@ -263,6 +266,14 @@
          }
-+    }
-+
+     }
+ 
 +    /// Create the one-byte RTP padding used to occupy a deliberately dropped
 +    /// out-of-order/gap slot while preserving recoverable earlier sequence holes.
 +    pub fn padding_only(pt: Pt, seq_no: SeqNo, time: u32, wallclock: Instant) -> Self {
 +        let mut write = Self::new(pt, seq_no, time, wallclock, vec![1]);
 +        write.padding_only = true;
 +        write
-     }
- 
++    }
++
      /// Set the RTP marker bit.
+     pub fn marker(mut self, marker: bool) -> Self {
+         self.marker = marker;
 @@ -331,6 +342,7 @@
              rr_rtt: Default::default(),
              last_used: already_happened(),

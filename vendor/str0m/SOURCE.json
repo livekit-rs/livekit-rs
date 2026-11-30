@@ -4548,10 +4548,10 @@
     "status": "IMPLEMENTED_NOT_RUN",
     "verification": "C109-e2 declaration fill (offline; this field records what is already measured, not a new run). Chain position #47 of 70 (C112 re-derivation from the applied chain); on-disk patch hash matches the recorded patch_sha256. Caller axis: app-consumed; strongest callers crates/rtc-media/src/regression.rs(6);crates/rtc-media/src/forward.rs(2);crates/rtc-media/src/dd_fallback.rs(1);crates/rtc-media/src/one_dd_forward.rs(1);crates/rtc-media/src/av1_packet_forward.rs(1) (app); patch-owned #[test] fns: 1. Export axis: next_seq_no=associated-item-only, padding_only=associated-item-only. Replay: 2026-11-28/spec0077-c109-red-passthrough-retirement/logs/str0m_reconstruction.json records PASS over 72 sequential patches / 257 published inputs / 58 patched files at SOURCE.json 6e67cc12d28874d56ff12c7137ecd2144dc5bc2a363f262cebbf7d23c6f8ef82, which equals livekit-rs HEAD before this fill; that receipt states its own scope as byte-exact source reconstruction with no Cargo. Compile: server/evidence/2026-11-28/spec0077-c109-red-passthrough-retirement/README.md line 71 binds that tree to livekit-rs 52aacd88d5df6a92ee31cc2df20f5719e8648505, whose `cargo build --release -p livecloud` produced target/release/livekit-server 84c6d738294f655e366e8b4731a04c7a104b39c4917e133747eb2df9a0b7fc33; derive/ablation_scan.py confirms no Rust or packaging source reads vendor/str0m/SOURCE.json, so a declaration-only edit cannot move compiled code. No ablation arm in the evidence archive names this patch by digest - 379 slot READMEs scanned, 7 carrying an ablation marker (derive/ablation_scan.py) - so a per-patch behaviour ablation stays open in C109-f #470. Post-fill SOURCE.json digest, the fill rule and its controls: server/evidence/2026-11-29/spec0077-c109-e2-declaration-hygiene/. Method: server/evidence/2026-11-28/spec0077-c109-vendor-patch-audit.",
     "patch": "av1-original-packet-send-padding-and-clock.patch",
-    "patch_sha256": "eb666caeba619dbe44ae2c01f099a6c8fee05c9836c44134ca6e7b29a3e41072",
+    "patch_sha256": "213e98d102cf633c912764ee39772e69c92f625d4fbd2e8e341010249882501b",
     "base_source_sha256": "f38657fe8ffb3b11259550eacc787d64d33db792ec8a4db5c7cea58f46479ffc",
     "production_files": {
-      "src/streams/send.rs": "c4abe53cd393bd243a2fc7c3cbf0ec8d35b58443aad4fe98dce61f3f41470b9f"
+      "src/streams/send.rs": "807a83337c73b39db4623404d68106ef192c69fb3d05aeaafa698c1face1d358"
     },
     "reconstruction": {
       "sequential_patches": [
@@ -4660,11 +4660,24 @@
       "count": 52
     },
     "producer_base_source_sha256": "fa26da06d49c047419ab44e7f4a4f8396187e031e67368202f45084a9d94778a",
-    "producer_patch_sha256": "eb666caeba619dbe44ae2c01f099a6c8fee05c9836c44134ca6e7b29a3e41072",
+    "producer_patch_sha256": "213e98d102cf633c912764ee39772e69c92f625d4fbd2e8e341010249882501b",
     "base_files_sha256": {
       "src/streams/send.rs": "ff6fe4b47c4705fcfc9ce6fdef1f13bf9b646bebc6a243018fc3371dbd17a4e3"
     },
-    "integration_scope": "exact38/native48 -> independent AV1 packet-send production delta49; prior48 bytes/source entries unchanged"
+    "integration_scope": "exact38/native48 -> independent AV1 packet-send production delta49; prior48 bytes/source entries unchanged",
+    "fold": {
+      "folded_patch": "original-packet-sender-reserved-counter-fixture.patch",
+      "folded_patch_sha256": "b22f232e6a9258d3fe00b3274d98e095229edd786d55c5f66b141f32d1916d87",
+      "resulting_patch_sha256": "213e98d102cf633c912764ee39772e69c92f625d4fbd2e8e341010249882501b",
+      "built_by": "vendor-str0m-rebuild/derive/make_folded_owner.py",
+      "construction": "diff -ruN of (crate + chain 1..46) against (that tree + owner + fixture); see vendor-str0m-rebuild/receipts/fold_make.json",
+      "chain_length_before": 70,
+      "chain_length_after": 69,
+      "owner_position_before": 47,
+      "post_owner_src_streams_send_sha256": "807a83337c73b39db4623404d68106ef192c69fb3d05aeaafa698c1face1d358",
+      "measured": "vendor-str0m-rebuild/receipts/fold_proof_full.json",
+      "date_utc": "2026-11-30"
+    }
   },
   "selected_ice_receive_lifetime_and_restart_epochs": {
     "verification": "C109-e2 declaration fill (offline; this field records what is already measured, not a new run). Chain position #48 of 70 (C112 re-derivation from the applied chain); on-disk patch hash matches the recorded patch_sha256. Caller axis: app-consumed; strongest callers crates/rtc-media/src/engine.rs(1) (app); patch-owned #[test] fns: 0. Export axis: set_ice_selected_receive_timeout=associated-item-only. Replay: 2026-11-28/spec0077-c109-red-passthrough-retirement/logs/str0m_reconstruction.json records PASS over 72 sequential patches / 257 published inputs / 58 patched files at SOURCE.json 6e67cc12d28874d56ff12c7137ecd2144dc5bc2a363f262cebbf7d23c6f8ef82, which equals livekit-rs HEAD before this fill; that receipt states its own scope as byte-exact source reconstruction with no Cargo. Compile: server/evidence/2026-11-28/spec0077-c109-red-passthrough-retirement/README.md line 71 binds that tree to livekit-rs 52aacd88d5df6a92ee31cc2df20f5719e8648505, whose `cargo build --release -p livecloud` produced target/release/livekit-server 84c6d738294f655e366e8b4731a04c7a104b39c4917e133747eb2df9a0b7fc33; derive/ablation_scan.py confirms no Rust or packaging source reads vendor/str0m/SOURCE.json, so a declaration-only edit cannot move compiled code. No ablation arm in the evidence archive names this patch by digest - 379 slot READMEs scanned, 7 carrying an ablation marker (derive/ablation_scan.py) - so a per-patch behaviour ablation stays open in C109-f #470. Post-fill SOURCE.json digest, the fill rule and its controls: server/evidence/2026-11-29/spec0077-c109-e2-declaration-hygiene/. Method: server/evidence/2026-11-28/spec0077-c109-vendor-patch-audit.",
@@ -4786,7 +4799,7 @@
     "base_source_sha256": "8c5868f4d47155a72046ff599c862fe5c2429f3cf0e42734a573ff5f5fb20123"
   },
   "original_packet_sender_reserved_counter_fixture": {
-    "status": "IMPLEMENTED_NOT_RUN",
+    "status": "RETIRED_FOLDED_INTO_AV1_ORIGINAL_PACKET_SEND_PADDING_AND_CLOCK",
     "verification": "C109-e2 declaration fill (offline; this field records what is already measured, not a new run). Chain position #49 of 70 (C112 re-derivation from the applied chain); on-disk patch hash matches the recorded patch_sha256. Caller axis: vendor-test-only-edit; strongest callers none named (vendor); patch-owned #[test] fns: 0. Export axis: no exported name. Replay: 2026-11-28/spec0077-c109-red-passthrough-retirement/logs/str0m_reconstruction.json records PASS over 72 sequential patches / 257 published inputs / 58 patched files at SOURCE.json 6e67cc12d28874d56ff12c7137ecd2144dc5bc2a363f262cebbf7d23c6f8ef82, which equals livekit-rs HEAD before this fill; that receipt states its own scope as byte-exact source reconstruction with no Cargo. Compile: server/evidence/2026-11-28/spec0077-c109-red-passthrough-retirement/README.md line 71 binds that tree to livekit-rs 52aacd88d5df6a92ee31cc2df20f5719e8648505, whose `cargo build --release -p livecloud` produced target/release/livekit-server 84c6d738294f655e366e8b4731a04c7a104b39c4917e133747eb2df9a0b7fc33; derive/ablation_scan.py confirms no Rust or packaging source reads vendor/str0m/SOURCE.json, so a declaration-only edit cannot move compiled code. No ablation arm in the evidence archive names this patch by digest - 379 slot READMEs scanned, 7 carrying an ablation marker (derive/ablation_scan.py) - so a per-patch behaviour ablation stays open in C109-f #470. Post-fill SOURCE.json digest, the fill rule and its controls: server/evidence/2026-11-29/spec0077-c109-e2-declaration-hygiene/. Method: server/evidence/2026-11-28/spec0077-c109-vendor-patch-audit.",
     "patch": "original-packet-sender-reserved-counter-fixture.patch",
     "patch_sha256": "b22f232e6a9258d3fe00b3274d98e095229edd786d55c5f66b141f32d1916d87",
@@ -4840,8 +4853,7 @@
         "original-packet-observer-duplex-srtp-readiness.patch",
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
-        "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch"
+        "selected-ice-receive-lifetime-and-restart-epochs.patch"
       ],
       "exact_files": [
         "Cargo.toml",
@@ -4899,7 +4911,20 @@
       ],
       "count": 52
     },
-    "producer_patch_sha256": "b22f232e6a9258d3fe00b3274d98e095229edd786d55c5f66b141f32d1916d87"
+    "producer_patch_sha256": "b22f232e6a9258d3fe00b3274d98e095229edd786d55c5f66b141f32d1916d87",
+    "retirement": {
+      "folded_into": "av1-original-packet-send-padding-and-clock.patch",
+      "folded_into_patch_sha256": "213e98d102cf633c912764ee39772e69c92f625d4fbd2e8e341010249882501b",
+      "retired_patch_sha256": "b22f232e6a9258d3fe00b3274d98e095229edd786d55c5f66b141f32d1916d87",
+      "chain_position_before": 49,
+      "chain_length_before": 70,
+      "chain_length_after": 69,
+      "content": "rewrote only the body of the #[test] fn that the owner patch adds, to derive its sequence numbers from next_seq_no() instead of hard-coding them",
+      "byte_proof": "vendor-str0m-rebuild/receipts/fold_proof_full.json arm_A (58/58 patch-touched files identical with the fixture dropped and #47 folded)",
+      "compile_proof": "vendor-str0m-rebuild/receipts/fold_proof_full.json arm_C (streams::send::test::explicit_original_packet_holes_and_late_repair_preserve_sender_clock_anchor)",
+      "archived_patch_copy": "vendor-str0m-rebuild/inputs/original-packet-sender-reserved-counter-fixture.patch",
+      "date_utc": "2026-11-30"
+    }
   },
   "selected_ice_timeout_duration_qualification": {
     "verification": "C109-e2 declaration fill (offline; this field records what is already measured, not a new run). Chain position #50 of 70 (C112 re-derivation from the applied chain); on-disk patch hash matches the recorded patch_sha256. Caller axis: app-consumed; strongest callers crates/rtc-media/src/engine.rs(1) (app); patch-owned #[test] fns: 0. Export axis: set_ice_selected_receive_timeout=associated-item-only. Replay: 2026-11-28/spec0077-c109-red-passthrough-retirement/logs/str0m_reconstruction.json records PASS over 72 sequential patches / 257 published inputs / 58 patched files at SOURCE.json 6e67cc12d28874d56ff12c7137ecd2144dc5bc2a363f262cebbf7d23c6f8ef82, which equals livekit-rs HEAD before this fill; that receipt states its own scope as byte-exact source reconstruction with no Cargo. Compile: server/evidence/2026-11-28/spec0077-c109-red-passthrough-retirement/README.md line 71 binds that tree to livekit-rs 52aacd88d5df6a92ee31cc2df20f5719e8648505, whose `cargo build --release -p livecloud` produced target/release/livekit-server 84c6d738294f655e366e8b4731a04c7a104b39c4917e133747eb2df9a0b7fc33; derive/ablation_scan.py confirms no Rust or packaging source reads vendor/str0m/SOURCE.json, so a declaration-only edit cannot move compiled code. No ablation arm in the evidence archive names this patch by digest - 379 slot READMEs scanned, 7 carrying an ablation marker (derive/ablation_scan.py) - so a per-patch behaviour ablation stays open in C109-f #470. Post-fill SOURCE.json digest, the fill rule and its controls: server/evidence/2026-11-29/spec0077-c109-e2-declaration-hygiene/. Method: server/evidence/2026-11-28/spec0077-c109-vendor-patch-audit.",
@@ -4960,7 +4985,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch"
       ],
       "exact_files": [
@@ -5088,7 +5112,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch"
       ],
@@ -5217,7 +5240,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch"
@@ -5345,7 +5367,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -5472,7 +5493,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -5549,7 +5569,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -5629,7 +5648,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -5706,7 +5724,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -5784,7 +5801,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -5928,7 +5944,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -6066,7 +6081,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -6207,7 +6221,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -6347,7 +6360,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -6492,7 +6504,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -6640,7 +6651,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -6787,7 +6797,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -6930,7 +6939,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -7076,7 +7084,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -7221,7 +7228,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -7385,7 +7391,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
@@ -7541,7 +7546,6 @@
         "selected-ice-last-received-observation.patch",
         "av1-original-packet-send-padding-and-clock.patch",
         "selected-ice-receive-lifetime-and-restart-epochs.patch",
-        "original-packet-sender-reserved-counter-fixture.patch",
         "selected-ice-timeout-duration-qualification.patch",
         "receiver-rate-lifetime-identity.patch",
         "primary-padding-receive-order.patch",
