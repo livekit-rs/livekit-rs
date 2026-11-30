@@ -173,7 +173,7 @@ export const CONTROLS = [
   },
   {
     name: 'delivery-before-recorded-grant',
-    claim: 'target-width media that arrives before any record granted this track that rank is filed as a delivery the allocation did not make, and it breaks the chain order',
+    claim: 'target-width media that arrives before any record granted this track that rank is named on the row as a delivery the allocation did not make, and the chain closes on the delivery a recorded grant backs instead of on the burst',
     requires: capture => replayCapture(capture).paths.length > 0 && replayCapture(capture).paths.every(path => {
       const p2 = stage(path, 1);
       return p2.ok === true && Number.isFinite(p2.atMs)
@@ -199,28 +199,29 @@ export const CONTROLS = [
     },
     check: (chain, base) => {
       const misread = [];
+      const named = [];
       chain.paths.forEach((path, index) => {
         const mutated = stage(path, 2);
         const filed = stage(base.paths[index], 2);
         if (mutated.ok !== true) return misread.push(`${path.client}:p3-not-credited`);
-        if (mutated.deliveryFromRecordedGrant !== false) return misread.push(`${path.client}:still-credits-grant`);
-        if (!(Number.isFinite(mutated.rankAtDelivery) && mutated.rankAtDelivery < path.rankPre)) {
-          misread.push(`${path.client}:rank-at-delivery=${mutated.rankAtDelivery}/rankPre=${path.rankPre}`);
+        // Crediting the pre-grant media as the causal delivery is the run-510 mistake; the chain closes on
+        // the delivery a recorded grant backs. Dropping the burst silently hides what the wire carried.
+        if (mutated.deliveryFromRecordedGrant !== true) return misread.push(`${path.client}:credits-pre-grant-media`);
+        if (filed.ordered === true && path.ordered !== true) misread.push(`${path.client}:order-broken`);
+        const burst = mutated.unbackedDelivery;
+        if (!burst) return misread.push(`${path.client}:burst-dropped`);
+        if (!(burst.atMs < stage(path, 1).atMs)) return misread.push(`${path.client}:burst-not-ahead-of-grant`);
+        if ((burst.receivedWidth ?? 0) < (mutated.wantWidth ?? 0) * 0.95) {
+          return misread.push(`${path.client}:burst-width=${burst.receivedWidth}`);
         }
-        if (base.paths[index].ordered === true && path.ordered !== false) misread.push(`${path.client}:order-unchanged`);
-        if (path.invertedPair && path.invertedPair !== `${STAGES[1]}>${STAGES[2]}`) {
-          misread.push(`${path.client}:inverted-at-${path.invertedPair}`);
-        }
-        if (mutated.ok === true && filed.ok === true && mutated.atMs >= base.paths[index].stages[STAGES[2]].atMs) {
-          misread.push(`${path.client}:delivery-not-moved`);
-        }
+        if (Number.isFinite(burst.rankAtDelivery) && burst.rankAtDelivery >= path.rankPre
+          && burst.deficientAtDelivery === false) misread.push(`${path.client}:burst-was-backed`);
+        if (filed.unbackedDelivery == null) named.push(path.client);
       });
-      const moved = chain.paths.filter((path, index) => stage(base.paths[index], 2).deliveryFromRecordedGrant === true
-        && stage(path, 2).deliveryFromRecordedGrant === false);
-      return { ok: misread.length === 0 && chain.paths.length > 0, proven: moved.length > 0,
+      return { ok: misread.length === 0 && chain.paths.length > 0, proven: named.length > 0,
         detail: misread.length ? misread.join(' ')
-          : `${moved.length} path(s) moved from a grant-backed delivery to delivery-above-the-recorded-grant, `
-            + 'and every path reports the P2>P3 order break instead of crediting the burst' };
+          : `${named.length} path(s) name the pre-grant delivery in unbackedDelivery below the recorded rank `
+            + 'and close the chain on the grant-backed delivery instead' };
     },
   },
   {

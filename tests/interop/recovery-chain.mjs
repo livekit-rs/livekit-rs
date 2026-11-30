@@ -496,9 +496,35 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
   // A single frame at the target width is not a delivery: run 510's first client got one retransmitted
   // 960-coded frame 24s after the restore while the live stream was still at 318, and the sustained
   // delivery only began at 60s. The claim therefore needs the target width over consecutive samples.
-  const p3Index = activity.findIndex((row, index) => row.atMs > restoreAtMs && atTarget(row) && active(row)
-    && onMeasuredTrack(row) && onPathSsrc(row)
-    && atTarget(activity[index + 1]) && (activity[index + 1]?.framesDelta ?? 0) >= 1);
+  const sustained = [];
+  for (let index = 0; index < activity.length; index++) {
+    const row = activity[index];
+    if (!(row.atMs > restoreAtMs) || !atTarget(row) || !active(row)
+      || !onMeasuredTrack(row) || !onPathSsrc(row)) continue;
+    if (atTarget(activity[index + 1]) && (activity[index + 1]?.framesDelta ?? 0) >= 1) sustained.push(index);
+  }
+  // C116-b measured shape (rust-extended-run0 at a 120s window): unpausing the paused subscriber
+  // restarts acquisition and the forwarder sent the top layer for ~2s while every alloc row in range
+  // still read deficient below rankPre, then the allocator's cap pulled it back down and the
+  // record-backed staircase delivery arrived later. The chain's causal claim runs grant -> media ->
+  // paint, so the stage closes on the first sustained delivery a *recorded* grant backs (rank >=
+  // rankPre, deficient false). When only un-backed deliveries exist the first one is scored exactly as
+  // before and the inversion refuses to credit it - and the burst is never dropped from the row.
+  const grantBacks = index => {
+    const grant = pathGrants.findLast(each => each.atMs <= activity[index].atMs) ?? null;
+    if (!grant) return false;
+    const rank = slotOf(grant).rank;
+    return rank !== null && rank >= rankPre && grant.deficient === false;
+  };
+  const p3Index = sustained.find(grantBacks) ?? sustained[0] ?? -1;
+  const unbackedIndex = p3Index !== -1 && grantBacks(p3Index)
+    ? sustained.find(index => !grantBacks(index)) ?? null : null;
+  const unbackedDelivery = unbackedIndex === null ? null : (() => {
+    const row = activity[unbackedIndex];
+    const grant = pathGrants.findLast(each => each.atMs <= row.atMs) ?? null;
+    return { atMs: row.atMs, receivedWidth: row.receivedWidth, framesDelta: row.framesDelta,
+      rankAtDelivery: grant ? slotOf(grant).rank : null, deficientAtDelivery: grant?.deficient ?? null };
+  })();
   // The displaced stream needs the same sustained-delivery test the measured one does, run over *its* own
   // series - the next tick's row is the measured track, so reusing it here would ask the wrong stream.
   const displacedAt = row => row?.offTrackWinner && atTarget(row.offTrackWinner)
@@ -534,6 +560,7 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
     rankAtDelivery, deficientAtDelivery: grantAtDelivery?.deficient ?? null,
     deliveryFromRecordedGrant: rankAtDelivery !== null && rankAtDelivery >= rankPre
       && grantAtDelivery.deficient === false,
+    unbackedDelivery,
     // `absent` means the page could not name the measured track, so this delivery is credited at peer level
     // rather than per track - the degradation has to be visible in the row, not assumed away.
     trackAttribution: p3.trackAttribution ?? 'absent', measuredTrackKnown: measuredTrackId !== null,
@@ -554,7 +581,11 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
   const baseFrames = ticks.find(row => row.atMs >= restoreAtMs)?.presentedFrames ?? 0;
   const presentedLost = dipWindow.some(row => (row.presentedWidth ?? 0) < widthPre * widthTolerance
     || (row.presentedDelta ?? 0) <= 0);
-  const p4 = ticks.find(row => row.atMs > restoreAtMs && row.presentedFrames >= baseFrames + 20
+  // The chain's causal claim runs grant -> media -> paint, so presentation is scored only after the
+  // granted layer actually arrived; anchoring at restore alone let a burst-width paint that predates the
+  // recorded grant close p4 ahead of p3.
+  const p4Anchor = p3 ? Math.max(restoreAtMs, p3.atMs) : restoreAtMs;
+  const p4 = ticks.find(row => row.atMs > p4Anchor && row.presentedFrames >= baseFrames + 20
     && (row.presentedWidth ?? 0) >= widthPre * widthTolerance) ?? null;
   const presAtRestore = activity.filter(row => row.atMs <= restoreAtMs).at(-1) ?? null;
   const p4Probative = presAtRestore !== null && ((presAtRestore.presentedWidth ?? 0) < widthPre * widthTolerance
@@ -846,7 +877,7 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
   emitBindings = engine === 'rust', bindingIds = 'shared', completionShift = 0, siblingSlots = 0,
   slotsNamed = siblingSlots > 0, grantSibling = false, measuredSlotAbsent = false, foreignTrack = false,
   offPathSsrc = false, receivedNotDecoded = false, unknownTrackId = false,
-  foreignIdOnPathSsrc = false } = {}) {
+  foreignIdOnPathSsrc = false, burstAfterRestoreMs = null } = {}) {
   const wallAtMs = now;
   const restoreAtMs = now + 18000;
   const ssrcToClient = new Map();
@@ -952,12 +983,16 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
     const preWall = atMs <= wallAtMs;
     const inWindow = !preWall && atMs <= restoreAtMs;
     const grantedBack = t * 1000 >= (deliverAfterMs ?? restoreRankAfterMs ?? 30000);
+    // The measured unbacked burst: media at the top layer for a short stretch before the allocator's
+    // record grants it - representable so the reader has to name it, not silently credit or drop it.
+    const burst = burstAfterRestoreMs !== null && !preWall && !inWindow && !grantedBack
+      && t * 1000 >= burstAfterRestoreMs && t * 1000 < burstAfterRestoreMs + 3000;
     ticks.push({ atMs, rows: SCENARIO_PATHS.map(path => {
       // The seed-pinned path was never owned by the detector, so the client kept the top layer through
       // the whole constrained window; its server-side and client-side shapes have to agree.
       const untouched = seedPath === 'all' || seedPath === path.client;
       const width = untouched || frozenTail || preWall ? deliveredWidth : inWindow ? neverLostWidth ?? 318
-        : grantedBack ? deliveredWidth : widthBeforeGrant ?? 635;
+        : grantedBack || burst ? deliveredWidth : widthBeforeGrant ?? 635;
       const flowing = untouched || !frozenTail || preWall;
       const row = { client: path.client, receivedWidth: width, receivedFrames: flowing ? 100 + (t + 20) * 8 : 100,
         presentedFrames: presented === 'grows' && flowing ? 400 + (t + 20) * 15 : 400,
@@ -1057,8 +1092,13 @@ green: [recoveryScenario({ restoreRankAfterMs: 30000 }), 'PASS', null, null,
     chain => chain.paths.every(path => path.ordered && path.stages[STAGES[2]].state === 'never-lost'
       && path.stages[STAGES[2]].probative === false), 1],
   decodeStall: [recoveryScenario({ presented: 'frozen', restoreRankAfterMs: 25000 }), 'FAIL', STAGES[3], 'DECODE-STALL', null, 3],
-  orderInverted: [recoveryScenario({ restoreRankAfterMs: 25000, deliverAfterMs: 10000 }), 'FAIL', STAGES[2], 'STAGE-ORDER-INVERTED',
-    // The inversion has to name the pair it broke on, and the delivered burst has to be recorded as riding
+  // The inversion refusal survives only where no grant-backed candidate exists at all: the sole sustained
+  // delivery sits entirely ahead of the recorded grant, so there is nothing the allocation made to close
+  // on. When a backed delivery arrives later (the measured run0 shape) the chain closes on it instead and
+  // the burst is named - `unbackedBurstBeforeGrant` pins that side.
+  orderInverted: [recoveryScenario({ restoreRankAfterMs: 25000, deliverAfterMs: 10000, lastTickMs: 20000 }),
+    'FAIL', STAGES[2], 'STAGE-ORDER-INVERTED',
+    // The refusal has to name the pair it broke on, and the delivered burst has to be recorded as riding
     // a grant the allocator never made at that instant - otherwise the row says only "out of order" and the
     // two different causes (media ahead of the record vs a client-clock wobble) collapse into one.
     chain => chain.paths.every(path => path.invertedPair === `${STAGES[1]}>${STAGES[2]}`
@@ -1171,6 +1211,16 @@ green: [recoveryScenario({ restoreRankAfterMs: 30000 }), 'PASS', null, null,
     'PASS', null, null,
     chain => chain.paths.every(path => path.stages[STAGES[0]].attribution === 'loose-fallback'
       && path.sources.bindings === 0), 0],
+  // C116-b measured shape (rust-extended-run0 at a 120s window): unpausing the paused subscriber restarts
+  // acquisition and the forwarder sent the top layer for ~2s while every alloc row in range still read
+  // deficient below rankPre; the record-backed staircase delivery arrived later. The chain closes on the
+  // backed delivery and names the burst - a reader that credits the burst or drops it silently fails here.
+  unbackedBurstBeforeGrant: [recoveryScenario({ restoreRankAfterMs: 30000, burstAfterRestoreMs: 2000 }),
+    'PASS', null, null,
+    chain => chain.paths.every(path => path.stages[STAGES[2]].deliveryFromRecordedGrant === true
+      && path.stages[STAGES[2]].unbackedDelivery?.receivedWidth === 960
+      && path.stages[STAGES[2]].unbackedDelivery.atMs < path.stages[STAGES[1]].atMs
+      && path.ordered), 0],
   };
 // An arm is accepted only when the chain status, the breaking stage, the reason, the arm-specific check and
 // the gate-failure count all agree with what is declared, so a reader that ignores its stimulus shows up
