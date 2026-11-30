@@ -65,13 +65,6 @@ impl PacerImpl {
         }
     }
 
-    pub fn cancel_periodic_alr_probes(&mut self) -> (bool, Vec<TwccClusterId>) {
-        match self {
-            PacerImpl::Null(_) => (false, Vec::new()),
-            PacerImpl::LeakyBucket(pacer) => pacer.cancel_periodic_alr_probes(),
-        }
-    }
-
     pub fn start_probe(&mut self, config: ProbeClusterConfig) {
         match self {
             PacerImpl::Null(_) => {

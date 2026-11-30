@@ -95,12 +95,6 @@ impl Bwe {
         self.bwe.probe_control.set_automatic_probing(enabled)
     }
 
-    pub fn set_periodic_alr_probing(&mut self, enabled: bool, now: Instant) {
-        self.bwe
-            .probe_control
-            .set_periodic_alr_probing(enabled, now);
-    }
-
     pub fn snapshot(&self) -> BweSnapshot {
         self.bwe.snapshot()
     }
@@ -648,11 +642,9 @@ impl SendSideBandwidthEstimator {
         // TWCC send records outlive a BWE reset. Never reuse a cluster identity
         // within this transport, including packets sent at the same Instant.
         let next_id = self.probe_control.next_cluster_id();
-        let periodic = self.probe_control.periodic_alr_policy();
         let automatic = self.probe_control.automatic_probing_enabled();
         *self = Self::new(init_bitrate);
         self.probe_control.continue_cluster_ids(next_id);
-        self.probe_control.restore_periodic_alr_policy(periodic);
         self.probe_control.set_automatic_probing(automatic);
     }
 }

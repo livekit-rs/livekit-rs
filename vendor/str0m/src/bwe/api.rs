@@ -208,18 +208,6 @@ impl<'a> Bwe<'a> {
         self.0.session.configured_bwe_pacing_rate()
     }
 
-    /// Enable periodic ALR exploration (enabled by default).
-    ///
-    /// Applications may disable this when their current allocation covers all
-    /// demand. This cancels only periodic ALR probes and their pending padding;
-    /// it never increases capacity or suppresses congestion feedback. Other
-    /// probing and sustained validation remain enabled. Re-enabling respects a
-    /// fresh normal periodic interval; repeated identical settings do not renew it.
-    pub fn set_periodic_alr_probing(&mut self, enabled: bool) {
-        let now = self.0.last_now;
-        self.0.session.set_periodic_alr_probing(enabled, now);
-    }
-
     /// Configure the desired bitrate.
     ///
     /// Configure the bandwidth estimation system with the desired bitrate.

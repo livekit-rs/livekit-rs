@@ -80,9 +80,7 @@ pub struct ProbeControl {
 
     scheduled_exponential: Option<Instant>,
     scheduled_periodic_alr: Option<Instant>,
-    periodic_alr_enabled: bool,
     automatic_probing_enabled: bool,
-    periodic_alr_not_before: Option<Instant>,
     scheduled_stagnant: Option<Instant>,
 }
 
@@ -120,9 +118,7 @@ impl Default for ProbeControl {
             pending: VecDeque::new(),
             scheduled_exponential: None,
             scheduled_periodic_alr: None,
-            periodic_alr_enabled: true,
             automatic_probing_enabled: true,
-            periodic_alr_not_before: None,
             scheduled_stagnant: None,
         }
     }
@@ -170,28 +166,6 @@ impl ProbeControl {
         }
         self.request_immediate();
         true
-    }
-
-    pub(crate) fn periodic_alr_policy(&self) -> (bool, Option<Instant>) {
-        (self.periodic_alr_enabled, self.periodic_alr_not_before)
-    }
-
-    pub(crate) fn restore_periodic_alr_policy(&mut self, policy: (bool, Option<Instant>)) {
-        self.periodic_alr_enabled = policy.0;
-        self.periodic_alr_not_before = policy.1;
-        self.request_immediate();
-    }
-
-    pub(crate) fn set_periodic_alr_probing(&mut self, enabled: bool, now: Instant) {
-        if enabled == self.periodic_alr_enabled {
-            return;
-        }
-        self.periodic_alr_enabled = enabled;
-        self.periodic_alr_not_before = enabled.then_some(now + MIN_TIME_BETWEEN_ALR_PROBES);
-        if !enabled {
-            self.pending.retain(|p| p.kind() != ProbeKind::PeriodicAlr);
-        }
-        self.request_immediate();
     }
 
     pub fn enable(&mut self, v: bool) {
@@ -311,8 +285,7 @@ impl ProbeControl {
         }
         let current_max = desired * MAX_PROBE_BITRATE_FACTOR;
         self.pending.retain(|config| {
-            (self.periodic_alr_enabled || config.kind() != ProbeKind::PeriodicAlr)
-                && config.target_bitrate() <= current_max
+            config.target_bitrate() <= current_max
                 && config
                     .requested_at()
                     .is_none_or(|at| now.saturating_duration_since(at) <= Duration::from_secs(5))
@@ -456,9 +429,6 @@ impl ProbeControl {
     }
 
     fn maybe_periodic_alr(&mut self, now: Instant, desired: Bitrate) -> bool {
-        if !self.periodic_alr_enabled || self.periodic_alr_not_before.is_some_and(|at| now < at) {
-            return false;
-        }
         // Don't interfere with initial probing phase.
         if self.is_during_initial(now) {
             return false;
@@ -655,13 +625,10 @@ impl ProbeControl {
             }
         }
 
-        // ALR periodic probing is an independent application policy.
-        if self.in_alr() && self.periodic_alr_enabled {
+        // ALR periodic probing
+        if self.in_alr() {
             if self.scheduled_periodic_alr.is_none() {
-                self.scheduled_periodic_alr = Some(
-                    (now + MIN_TIME_BETWEEN_ALR_PROBES)
-                        .max(self.periodic_alr_not_before.unwrap_or(now)),
-                );
+                self.scheduled_periodic_alr = Some(now + MIN_TIME_BETWEEN_ALR_PROBES);
             }
             return self.scheduled_periodic_alr.unwrap();
         }
@@ -1116,95 +1083,6 @@ mod test {
         assert_eq!(pc.next_cluster_id(), identity);
         assert!(pc.set_automatic_probing(true));
         assert_eq!(pc.handle_timeout(now).unwrap().kind(), ProbeKind::Initial);
-    }
-
-    #[test]
-    fn periodic_policy_removes_only_periodic_pending_and_preserves_validation_initial() {
-        let now = Instant::now();
-        let mut pc = ProbeControl::new();
-        for (id, kind) in [
-            (1, ProbeKind::Initial),
-            (2, ProbeKind::PeriodicAlr),
-            (3, ProbeKind::Validation),
-        ] {
-            pc.pending
-                .push_back(ProbeClusterConfig::new(id.into(), Bitrate::mbps(1), kind));
-        }
-        pc.set_periodic_alr_probing(false, now);
-        assert_eq!(pc.pending.len(), 2);
-        assert_eq!(pc.pending[0].kind(), ProbeKind::Initial);
-        assert_eq!(pc.pending[1].kind(), ProbeKind::Validation);
-        assert!(!pc.periodic_alr_policy().0);
-        // A deferred entry introduced before dispatch is rechecked too.
-        pc.pending.push_front(ProbeClusterConfig::new(
-            4.into(),
-            Bitrate::mbps(1),
-            ProbeKind::PeriodicAlr,
-        ));
-        pc.enable(true);
-        pc.set_desired_bitrate(Bitrate::mbps(2));
-        pc.set_estimated_bitrate(Bitrate::mbps(1), BandwidthLimitedCause::DelayBasedLimited);
-        assert_eq!(pc.handle_timeout(now).unwrap().kind(), ProbeKind::Initial);
-    }
-
-    #[test]
-    fn periodic_policy_disabled_timeout_does_not_spin_and_reenable_has_fresh_interval() {
-        let now = Instant::now();
-        let mut pc = ProbeControl::new();
-        pc.enable(true);
-        pc.set_desired_bitrate(Bitrate::mbps(2));
-        pc.set_estimated_bitrate(Bitrate::mbps(1), BandwidthLimitedCause::DelayBasedLimited);
-        pc.last_probe = Some(LastProbe {
-            when: now,
-            kind: ProbeKind::PeriodicAlr,
-            further: Bitrate::mbps(2),
-            was_estimate: Some(Bitrate::mbps(1)),
-        });
-        pc.set_alr_start_time(now);
-        pc.set_periodic_alr_probing(false, now);
-        let later = now + Duration::from_secs(30);
-        assert!(pc.handle_timeout(later).is_none());
-        assert!(pc.poll_timeout() > later);
-        pc.set_periodic_alr_probing(true, later);
-        assert!(pc.handle_timeout(later).is_none());
-        pc.set_periodic_alr_probing(true, later + Duration::from_secs(4));
-        assert!(pc.handle_timeout(later + Duration::from_secs(4)).is_none());
-        assert_eq!(
-            pc.handle_timeout(later + MIN_TIME_BETWEEN_ALR_PROBES)
-                .unwrap()
-                .kind(),
-            ProbeKind::PeriodicAlr
-        );
-    }
-
-    #[test]
-    fn periodic_reenable_deadline_survives_estimator_reset_without_renewal() {
-        let now = Instant::now();
-        let mut original = ProbeControl::new();
-        original.set_periodic_alr_probing(false, now);
-        original.set_periodic_alr_probing(true, now + Duration::from_secs(1));
-        let deadline = now + Duration::from_secs(6);
-        let policy = original.periodic_alr_policy();
-        assert_eq!(policy, (true, Some(deadline)));
-        let mut restored = ProbeControl::new();
-        restored.restore_periodic_alr_policy(policy);
-        assert_eq!(restored.periodic_alr_policy(), policy);
-        restored.last_probe = Some(LastProbe {
-            when: now,
-            kind: ProbeKind::PeriodicAlr,
-            further: Bitrate::mbps(2),
-            was_estimate: Some(Bitrate::mbps(1)),
-        });
-        restored.set_alr_start_time(now);
-        restored.set_periodic_alr_probing(true, now + Duration::from_secs(2));
-        assert_eq!(restored.periodic_alr_policy(), policy);
-        assert!(!restored.maybe_periodic_alr(deadline - Duration::from_nanos(1), Bitrate::mbps(2)));
-        assert!(restored.maybe_periodic_alr(deadline, Bitrate::mbps(2)));
-        // Disabled policy also remains disabled, without manufacturing a deadline.
-        restored.set_periodic_alr_probing(false, deadline);
-        let mut disabled = ProbeControl::new();
-        disabled.restore_periodic_alr_policy(restored.periodic_alr_policy());
-        assert_eq!(disabled.periodic_alr_policy(), (false, None));
     }
 
     #[test]

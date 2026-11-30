@@ -358,56 +358,6 @@ padding supply without implicit send authorization and interval envelopes across
 50 ms/one-second stalls. Source reconstruction is a distinct gate; the coordinating
 agent records runtime and original official-SDK acceptance separately.
 
-## Explicit periodic ALR demand policy (ninth sequential patch)
-
-`periodic-alr-demand-policy.patch` adds the explicit native API
-`Bwe::set_periodic_alr_probing(bool)`, enabled by default. It lets an application
-suspend periodic exploration when current budget already covers all demand.
-This is allocation policy, not a new bandwidth observation: bootstrap remains
-bootstrap, real congestion is still processed, and no capacity is added.
-Initial/exponential/allocation/large-drop recovery probes and sustained validation
-remain independently available. Original default-periodic tests retain their
-meaning and are not weakened.
-
-The flag gates periodic creation, deferred dispatch and timeout calculation.
-Changing to false removes only `PeriodicAlr` entries from the native pacer and
-probe controller. Cancellation returns those exact IDs for estimator cleanup;
-it does not drain unrelated completion events. Generated padding is cleared only
-when the active periodic train is removed, preserving queued real media and RTX.
-Re-enabling starts a normal five-second interval. Repeated identical settings
-cannot perpetually postpone that interval. Estimator resets retain the policy.
-
-Exact-source regressions cover queued/deferred kind isolation, absence of a
-past-deadline polling loop and re-enable timing. The actual WebRTC regression
-waits for default periodic scheduling, cancels its already-generated padding,
-checks no remaining RTP leak, resets BWE with the policy retained, proves a
-one-megabit sustained train still passes, and checks disabled/resumed periodic
-behavior. The fixture's independent exponential branch was corrected statically
-before execution; that edit is not described as an executed red test.
-
-This patch responds to repeated original-SDK startup failures after successful
-sustained validations. The observed real delay/queue/loss signals remain valid;
-short-probe timing correlation alone does not establish a false-positive GCC
-cause. Nine-patch byte reconstruction and actual source/API tests are separate
-from the unchanged original-SDK browser acceptance gate.
-
-## Reset-safe periodic re-enable cooldown (tenth sequential patch)
-
-`periodic-alr-reset-cooldown.patch` preserves the ninth patch's independent
-identity and actual passing workspace/API run. An independent lifecycle review
-found that preserving only the policy boolean across estimator reset lost a
-future re-enable deadline when enabled matched the new controller's default.
-The complete `(enabled, absolute_not_before)` policy now survives the reset.
-Its deadline is neither recomputed against a sentinel clock nor renewed.
-An exact-source regression checks rejection one nanosecond before the original
-deadline, eligibility at that deadline, repeated true settings, and restoration
-of a disabled policy without a deadline. This correctness fix is not presented
-as a demonstrated cause of the original-SDK startup failure.
-
-All ten patches reconstruct 23 source/manifest files byte-for-byte. The ninth
-patch's 504 passing tests are historical evidence for that input; the final
-tenth-patch tests and browser acceptance require their own recorded executions.
-
 ## Product low-latency normal-media pacing (eleventh sequential patch)
 
 `normal-media-low-latency-pacing.patch` changes the normal-media scheduling
@@ -1387,23 +1337,31 @@ verification for SPEC-0077 C108 rather than claimed as tested.
 
 ## C108/C109/C111/C112/C114 retention receipts
 
-The vendor chain is seventy sequential patches over fifty-eight changed files on top of
+The vendor chain is sixty-eight sequential patches over fifty-eight changed files on top of
 `algesten/str0m 0.24.1 @ 8c4c5284cb11b1e3c82962639cda5b3e95af73e8`.
 `python3 scripts/check-str0m-reconstruction.py` on the finalized tree exits `0` with
 `status: PASS`, `original_file_count: 257`, `exact_file_count: 58`, a
-`source_sha256` of `b5acd282a3e2008ac03df2894956d3804d5f7565d35b4888c4116b4121b0fcd1` and
+`source_sha256` of `77b00e1a87c1258eef84b9a6261558b894a5b97db1cb151daca4701a41d9cb73` and
 `temporary_directory_removed: true`; the published input tree manifest is unchanged at
-`131b4880f6f3a632601f1473ae5536a03f47d62fff4222824b8ce17cda1c0224` across C108, C109, C111 and C112,
-because it hashes the 257 pinned upstream source files and no retirement changes those - what
-moves is the patched-file count (59 to 58 when C109 retired the RED pass-through, and 58 staying
-58 for C111 and C112, because `src/channel.rs` is still
-patched, at positions 23 (`ordinary-data-write-pending.patch`) and 26
+`131b4880f6f3a632601f1473ae5536a03f47d62fff4222824b8ce17cda1c0224` across C108, C109, C111, C112,
+C114 and C115-b, because it hashes the 257 pinned upstream source files and no retirement changes
+those - what moves is the patched-file count (59 to 58 when C109 retired the RED pass-through, and 58 staying
+58 through C111, C112, C114 and C115-b, because `src/channel.rs` is still
+patched, at positions 21 (`ordinary-data-write-pending.patch`) and 24
 (`association-restart-generation.patch`) of the current chain). C109 recorded
 `6e67cc12d28874d56ff12c7137ecd2144dc5bc2a363f262cebbf7d23c6f8ef82` on the 72-patch tree, C111-b
 `f8137a4932a52db8c2cb77837e351853349beafb63c8f4669b738226730a8395` on the 71-patch tree,
 and C108 measured the same gate on the 73-patch/59-file tree (`SOURCE.json` `d3659d62a8b9cb8417a3621d6d4ae7cfdcdd77c317a475bbd151c4807f0a3fe6`)
 and filed the per-file digests plus the removal and restore logs in livekit-docs
-`server/evidence/2026-11-28/spec0077-c108-vendor-patch-ablation/`. The C112 gate output is filed in
+`server/evidence/2026-11-28/spec0077-c108-vendor-patch-ablation/`. C114's vendor rebuild recorded
+`6de2130d0717cf456bd1bbf2070e99e80bc640f6d0e738472109acc8ab646031` on the 69-patch tree after
+retiring the standalone fixture patch and
+`a582187264915145e1858c0e9d2e628a8ce12f54a585a9687526a830b4d2fd63` on the re-declared
+seventy-patch tree after the verifier fold, both filed in livekit-docs
+`server/evidence/2026-11-30/spec0077-c114-vendor-rebuild/` (`fixture_fold/receipts/gate_after_retire.json`,
+`patch58_arms/receipts/reconstruction_after_fold.json`); C114-i5's patch-57 fold re-declared
+`SOURCE.json` to `bcb4e34ba377978ded57afc5dc546525bfb8cfe7c02dc2faf7813496e710245a` at `8a39bd1`,
+the seventy-step tree the C114-i5 independent review replayed byte-exact (58/58). The C112 gate output is filed in
 that same livekit-docs repository - not here, which tracks no `server/` tree - at
 `server/evidence/2026-11-29/spec0077-c112-boundary-and-recovery-arms/logs/reconstruction_70.json`,
 beside the register supersede pointer (`receipts/register_supersede.txt`), the arm logs
@@ -1561,6 +1519,58 @@ vendored tree, `:911` in the released one), so the released
 answer creates. Removing that patch would move the divergence into the SDP a real peer reads,
 which the ablation arm above measures.
 
+## Explicit periodic ALR demand policy and reset cooldown retired from the vendor tree (C115-b)
+
+`periodic-alr-demand-policy.patch` (`a314892716bbef270f8afa9bd624fdea944f8878b4ec19d8d17db0df2a59bd01`,
+chain position 9 of the seventy-patch C114 chain) and `periodic-alr-reset-cooldown.patch`
+(`a6f399e3b350cce4e9343bc8dc9f4bf54d09a703ed74f0a6fa63439418539584`, position 10) are no longer
+applied, so the chain is sixty-eight patches and `SOURCE.json` re-declares from
+`bcb4e34b…` to `77b00e1a87c1258eef84b9a6261558b894a5b97db1cb151daca4701a41d9cb73`. The demand
+policy added the only opt-out the vendor surface had for periodic ALR probing - a public
+`set_periodic_alr_probing(bool)` on `Bwe`, `BweApi` and the `Session` relay, the
+`periodic_alr_enabled` / `periodic_alr_not_before` fields in the probe controller, and the
+`ProbeKind::PeriodicAlr` admission gate - and the reset cooldown existed only to keep that
+toggle's state coherent across estimator resets (`periodic_alr_policy` +
+`restore_periodic_alr_policy`). The patch's own doc comment says the toggle defaults to
+enabled, so removing it does not change what str0m probes by default: upstream's
+`scheduled_periodic_alr` (control.rs:82), `maybe_periodic_alr` (control.rs:431) and
+`ProbeKind::PeriodicAlr` (cluster.rs:67) stay, as do the upstream tests that exercise them
+(control.rs:1089, :1120) and the leaky-bucket upstream test at leaky.rs:595.
+
+Nothing in the product ever turned the knob off. The corrected C114-i4 triage already counted
+`periodic-alr-demand-policy.patch` as the single `test_only` row over seventy - no occurrence of
+any declared name in `crates/*/src` - and `periodic-alr-reset-cooldown.patch` as
+dependency-blocked with no new export at all, so the pair was dead flexibility: a gate that no
+caller closes, plus a reset path for that gate. The six names leave the surface, the Pacer's
+`cancel_periodic_alr_probes` hook goes with them, and the three vendor tests that pinned the
+toggle (`periodic_policy_removes_only_periodic_pending_and_preserves_validation_initial`,
+`periodic_policy_disabled_timeout_does_not_spin_and_reenable_has_fresh_interval`,
+`periodic_reenable_deadline_survives_estimator_reset_without_renewal`) are deleted with it, as is
+the rtc-media discriminator
+`actual_periodic_policy_cancels_queued_padding_preserves_validation_and_reset_policy` in
+`crates/rtc-media/tests/bwe_validation.rs`. `application-managed-probing.patch` is regenerated
+(`1386f698bdc9c9d266b5e81dba68e223d361c473b1225b72ebdd54cf237b73e1`) because its diff base
+changed, nothing else in the chain is touched.
+
+The ablation is measured, not asserted. Removing the demand policy alone leaves a tree whose
+probe controller digests `6b8cc90a…` and still compiles with the reset cooldown's policy restore
+present, so the two patches are separable; removing both lands at `79fde7b4…`, and the final
+tree and its re-apply check are byte-identical to that (`T_final`, `T_final_readd`). The old
+apply of the pair digested `5f6679dd…` (`T11_old` = `T12_old`) and the hunks re-derived from the
+real retired patches digest `d526e150…` (`T11_real`). On the retired tree the vendor suite runs
+`884 passed; 0 failed; 5 ignored; 1 filtered out` (was 887) and bwe_validation runs
+`10 passed; 0 failed` (was 11); the reconstruction gate replays PASS with 58 exact files over
+257 originals, the published input manifest unchanged at `131b4880…`, and a temporary rtc-media
+probe calling `rtc.bwe().set_periodic_alr_probing(false)` fails to compile with
+`error[E0599]: no method named 'set_periodic_alr_probing' found for struct 'Bwe<'a>'` (exit
+101) - the retirement is load-bearing, not cosmetic. Receipts, logs and the tree digests are in
+`livekit-docs/server/evidence/2026-12-01/spec0077-c115-vendor-retire/ablation/`, the
+reconstruction record in that slot's `logs/reconstruction_68.json`. Renumbering moved 60 of the
+67 surviving register rows and left 8 unchanged; the two SOURCE entries
+`periodic_alr_demand_policy` and `periodic_alr_reset_cooldown` are deleted, and the negative
+controls re-ran clean on the updated constants (NC2 expects chain 55, NC7 expects the register-21
+stop-rule miss at 19) with `NEGATIVE_CONTROLS_OK`.
+
 ## Unit tests inside the patch chain now run in CI (C109-f6)
 
 47 patches add 136 `#[test]` functions *inside* the `str0m` package (`src/**`,
@@ -1603,7 +1613,7 @@ exemption. Fixing the assertion means editing vendor source, which moves the
 frozen candidate and re-binds the 72-patch reconstruction digests, so it is
 filed as an open item instead of being folded into this gate.
 
-## Register numbers vs chain positions (C114-i4)
+## Register numbers vs chain positions (C114-i4, re-derived in C115-b)
 
 Two numbering systems coexist in this file. The prose headings above carry the **register** number, the
 order in which the patch was authored and written up. Every machine record - the longest
@@ -1611,14 +1621,16 @@ order in which the patch was authored and written up. Every machine record - the
 index below, and the C108/C109/C111/C112/C114 evidence slots - keys on the **chain position** instead.
 They are not the same integer, and a citation like "patch 25" is therefore ambiguous: the register names
 `keyframe-skip-ahead-after-gap.patch`, while chain step 25 is `opus-nack-primary-retransmit.patch`. The
-chain grew by later insertions and lost three patches to retirement (C109
+chain grew by later insertions and lost five patches to retirement (C109
 `go-red-passthrough-on-negotiated-protected-pt.patch`, C111-b `data-track-writer-budget.patch`, C112-b
-`original-peer-connection-started.patch`). The net effect is two clean offsets: registers 21-23 sit one step
-low, because authored register 20 was the C111-b retirement while the inserted
-`ordinary-data-write-pending.patch` at chain step 23 has no numbered heading of its own; registers 25-34 sit
-29 steps high, the net of the media patches inserted between them and the SCTP block.
+`original-peer-connection-started.patch`, C115-b the authored registers 9 and 10, the periodic ALR demand
+policy and reset cooldown). The net effect is three clean offsets: registers 11-19 sit two steps low,
+because authored registers 9 and 10 are the C115-b retirement; registers 21-23 sit three steps low, because
+authored register 20 was the C111-b retirement while the inserted `ordinary-data-write-pending.patch` has no
+numbered heading of its own; register 24 sits two steps low and registers 25-34 sit 27 steps high, the net
+of the media patches inserted between them and the SCTP block.
 
-<!-- C114-i4 register-to-chain table (generated by derive/numbering_seams.py) -->
+<!-- C115-b register-to-chain table (generated by derive/numbering_seams.py) -->
 | reg | chain | patch | = | heading title |
 |---:|---:|---|:--:|---|
 | 4 | 4 | `googcc-robust-throughput.patch` | yes | Google default robust throughput |
@@ -1626,32 +1638,31 @@ low, because authored register 20 was the C111-b retirement while the inserted
 | 6 | 6 | `bounded-sustained-validation.patch` | yes | Bounded sustained validation |
 | 7 | 7 | `validation-pacing-correction.patch` | yes | Coarse-timer validation correction |
 | 8 | 8 | `validation-scheduling-credit.patch` | yes | Irregular-wake scheduling credit |
-| 9 | 9 | `periodic-alr-demand-policy.patch` | yes | Explicit periodic ALR demand policy |
-| 10 | 10 | `periodic-alr-reset-cooldown.patch` | yes | Reset-safe periodic re-enable cooldown |
-| 11 | 11 | `normal-media-low-latency-pacing.patch` | yes | Product low-latency normal-media pacing |
-| 12 | 12 | `application-managed-probing.patch` | yes | Explicit application-managed discovery |
-| 13 | 13 | `incoming-twcc-metadata.patch` | yes | bounded incoming TWCC metadata |
-| 14 | 14 | `validation-credit-measurement-segments.patch` | yes | Actual discarded-credit measurement boundaries |
-| 15 | 15 | `matched-feedback-propagation-rtt.patch` | yes | Matched-feedback propagation RTT observation |
-| 16 | 16 | `validation-proof-floor-and-pacing.patch` | yes | Explicit validation proof floor and pacing experiment |
-| 17 | 17 | `independent-remote-padding.patch` | yes | Independent RemoteBWE padding and outgoing-only TWCC gate |
-| 18 | 18 | `receive-srtp-auth-tag.patch` | yes | exact installed receive SRTP authentication overhead |
-| 19 | 19 | `external-feedback-boundaries.patch` | yes | external feedback boundaries and authenticated compound admis... |
-| 21 | 20 | `sctp-source-options-and-advertised-limit.patch` | no | SCTP source options and local advertised capability |
-| 22 | 21 | `independent-source-sctp-policy.patch` | no | carry explicit application source-PR policy independently of... |
-| 23 | 22 | `source-sctp-wire-alignment.patch` | no | source SCTP wire alignment |
-| 24 | 24 | `snap-answer-requires-local-optin.patch` | yes | SNAP answer requires local opt-in |
-| 25 | 54 | `keyframe-skip-ahead-after-gap.patch` | no | keyframe skip-ahead after a gap |
-| 26 | 55 | `rtcp-feedback-intersection.patch` | no | RTCP feedback intersection |
-| 27 | 56 | `answer-in-offer-order.patch` | no | opt-in answer codec order follows the offer |
-| 28 | 57 | `nack-throttle-until-keyframe.patch` | no | NACK throttle until keyframe |
-| 29 | 58 | `media-packet-arrival-counter.patch` | no | media packet arrival counter |
-| 30 | 59 | `livekit-fir-media-ssrc.patch` | no | LiveKit FIR media SSRC admission |
-| 31 | 60 | `frame-tracker-packet-events.patch` | no | authenticated RTP packet events for frame tracking |
-| 32 | 61 | `livekit-publisher-twcc-feedback.patch` | no | publisher transport-wide feedback |
-| 33 | 62 | `livekit-publisher-twcc-receipt-history.patch` | no | publisher TWCC receipt history |
-| 34 | 63 | `opus-outage-resume.patch` | no | immediate Opus resume after a qualified outage |
-<!-- end C114-i4 table -->
+| 11 | 9 | `normal-media-low-latency-pacing.patch` | no | Product low-latency normal-media pacing |
+| 12 | 10 | `application-managed-probing.patch` | no | Explicit application-managed discovery |
+| 13 | 11 | `incoming-twcc-metadata.patch` | no | bounded incoming TWCC metadata |
+| 14 | 12 | `validation-credit-measurement-segments.patch` | no | Actual discarded-credit measurement boundaries |
+| 15 | 13 | `matched-feedback-propagation-rtt.patch` | no | Matched-feedback propagation RTT observation |
+| 16 | 14 | `validation-proof-floor-and-pacing.patch` | no | Explicit validation proof floor and pacing experiment |
+| 17 | 15 | `independent-remote-padding.patch` | no | Independent RemoteBWE padding and outgoing-only TWCC gate |
+| 18 | 16 | `receive-srtp-auth-tag.patch` | no | exact installed receive SRTP authentication overhead |
+| 19 | 17 | `external-feedback-boundaries.patch` | no | external feedback boundaries and authenticated compound admis... |
+| 21 | 18 | `sctp-source-options-and-advertised-limit.patch` | no | SCTP source options and local advertised capability |
+| 22 | 19 | `independent-source-sctp-policy.patch` | no | carry explicit application source-PR policy independently of... |
+| 23 | 20 | `source-sctp-wire-alignment.patch` | no | source SCTP wire alignment |
+| 24 | 22 | `snap-answer-requires-local-optin.patch` | no | SNAP answer requires local opt-in |
+| 25 | 52 | `keyframe-skip-ahead-after-gap.patch` | no | keyframe skip-ahead after a gap |
+| 26 | 53 | `rtcp-feedback-intersection.patch` | no | RTCP feedback intersection |
+| 27 | 54 | `answer-in-offer-order.patch` | no | opt-in answer codec order follows the offer |
+| 28 | 55 | `nack-throttle-until-keyframe.patch` | no | NACK throttle until keyframe |
+| 29 | 56 | `media-packet-arrival-counter.patch` | no | media packet arrival counter |
+| 30 | 57 | `livekit-fir-media-ssrc.patch` | no | LiveKit FIR media SSRC admission |
+| 31 | 58 | `frame-tracker-packet-events.patch` | no | authenticated RTP packet events for frame tracking |
+| 32 | 59 | `livekit-publisher-twcc-feedback.patch` | no | publisher transport-wide feedback |
+| 33 | 60 | `livekit-publisher-twcc-receipt-history.patch` | no | publisher TWCC receipt history |
+| 34 | 61 | `opus-outage-resume.patch` | no | immediate Opus resume after a qualified outage |
+<!-- end C115-b table -->
+
 
 The table is generated from repository bytes, not transcribed. Register numbers come from the heading text
 (the four heading styles this file uses: `## Patch N:`, `## N.`, `## <ordinal> patch`,
@@ -1680,6 +1691,12 @@ python3 derive/negative_controls.py                                    # NC1..NC
 python3 derive/address_scan.py                                         # exit 0: no routable IPv4 filed
 python3 derive/file_index.py                                           # raw digests + filing index (run last)
 ```
+
+The C115-b re-derivation of this block - the sixty-eight-position chain, the updated NC2/NC7
+constants and the receipts/tables listing them - is filed at
+`livekit-docs/server/evidence/2026-12-01/spec0077-c115-vendor-retire/numbering_seams/`; the
+older slot keeps the C114-era derivation with the full derive set (`address_scan.py`,
+`file_index.py`).
 
 `--check-numbering` refuses on three conditions: a filed row that the derivation does not produce, a
 derived row that the filed table omits, and any register heading whose first named `.patch` is not in the
@@ -1728,18 +1745,21 @@ in product code `remote_feedback` occurs as a struct field (`crates/rtc-media/sr
 (`crates/rtc-media/src/regression/media_counting_boundary.rs:417`). The gate pins the pair, so a third such
 drift is caught instead of silently re-bucketing a patch.
 
-## Declared patch index (C109-e2, renumbered in C111-b and C112-b)
+## Declared patch index (C109-e2, renumbered in C111-b, C112-b and C115-b)
 
 Every patch the chain declares, in reconstruction order, with the `SOURCE.json` key that
 carries it and the status now recorded there. 32 of these filenames appeared nowhere in this
 document before the index: a reader could see a behaviour described in prose without being
 able to tell whether a patch file implemented it. C109-e2 published 72 rows; C111-b removed
-`data-track-writer-budget.patch` from the chain and C112-b removed
-`original-peer-connection-started.patch`, so the surviving rows shifted down and the
-table now declares 70. Six names do appear above and are *not* in the chain:
-`go-red-passthrough-on-negotiated-protected-pt.patch` (retired from the vendor
-tree), `data-track-writer-budget.patch` (retired from the vendor tree in C111-b),
-`original-peer-connection-started.patch` (retired from the vendor tree in C112-b),
+`data-track-writer-budget.patch` from the chain, C112-b removed
+`original-peer-connection-started.patch` and C115-b removed
+`periodic-alr-demand-policy.patch` and `periodic-alr-reset-cooldown.patch`, so the
+surviving rows shifted down and the table now declares 68. Eight names do appear above and
+are *not* in the chain: `go-red-passthrough-on-negotiated-protected-pt.patch` (retired
+from the vendor tree), `data-track-writer-budget.patch` (retired from the vendor tree in
+C111-b), `original-peer-connection-started.patch` (retired from the vendor tree in
+C112-b), `periodic-alr-demand-policy.patch` and `periodic-alr-reset-cooldown.patch`
+(retired from the vendor tree in C115-b),
 `pion-rtp-header-observation-formatting.patch` (folded into
 `pion-rtp-padding-admission-parity.patch`), `normal-pacing-pre-quantized.patch` and
 `zz-c109-gate-probe.patch` (a gate artefact, not a retained input).
@@ -1754,68 +1774,66 @@ tree), `data-track-writer-budget.patch` (retired from the vendor tree in C111-b)
 | 6 | `bounded-sustained-validation.patch` | `bounded_sustained_validation` | IMPLEMENTED_NOT_RUN |
 | 7 | `validation-pacing-correction.patch` | `validation_pacing_correction` | IMPLEMENTED |
 | 8 | `validation-scheduling-credit.patch` | `validation_scheduling_credit` | IMPLEMENTED |
-| 9 | `periodic-alr-demand-policy.patch` | `periodic_alr_demand_policy` | IMPLEMENTED |
-| 10 | `periodic-alr-reset-cooldown.patch` | `periodic_alr_reset_cooldown` | IMPLEMENTED |
-| 11 | `normal-media-low-latency-pacing.patch` | `normal_media_low_latency_pacing` | IMPLEMENTED |
-| 12 | `application-managed-probing.patch` | `application_managed_probing` | IMPLEMENTED |
-| 13 | `incoming-twcc-metadata.patch` | `incoming_twcc_metadata` | IMPLEMENTED |
-| 14 | `validation-credit-measurement-segments.patch` | `validation_credit_measurement_segments` | IMPLEMENTED_NOT_RUN |
-| 15 | `matched-feedback-propagation-rtt.patch` | `matched_feedback_propagation_rtt` | IMPLEMENTED |
-| 16 | `validation-proof-floor-and-pacing.patch` | `validation_proof_floor_and_pacing` | IMPLEMENTED |
-| 17 | `independent-remote-padding.patch` | `independent_remote_padding` | IMPLEMENTED_NOT_RUN |
-| 18 | `receive-srtp-auth-tag.patch` | `receive_srtp_auth_tag` | IMPLEMENTED_NOT_RUN |
-| 19 | `external-feedback-boundaries.patch` | `external_feedback_boundaries` | IMPLEMENTED_NOT_RUN |
-| 20 | `sctp-source-options-and-advertised-limit.patch` | `sctp_source_options` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
-| 21 | `independent-source-sctp-policy.patch` | `independent_source_sctp_policy` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
-| 22 | `source-sctp-wire-alignment.patch` | `source_sctp_wire_alignment` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
-| 23 | `ordinary-data-write-pending.patch` | `ordinary_data_write_pending` | VERIFIED_FUNCTIONAL_SUBSCOPE_ORDINARY_WRITER_OPEN_DATATRACK_BLOCKING |
-| 24 | `snap-answer-requires-local-optin.patch` | `snap_answer_local_optin` | VERIFIED_FUNCTIONAL_SUBSCOPE_SNAP_ANSWER_OPT_IN |
-| 25 | `opus-nack-primary-retransmit.patch` | `opus_nack_primary_retransmit` | IMPLEMENTED_NOT_RUN |
-| 26 | `association-restart-generation.patch` | `association_restart_generation` | IMPLEMENTED_NOT_RUN |
-| 27 | `warp-sped-dtls-in-stun.patch` | `warp_sped` | IMPLEMENTED_NOT_RUN |
-| 28 | `native-media-debug-observations.patch` | `native_media_debug` | IMPLEMENTED_NOT_RUN |
-| 29 | `logical-rtp-node-telemetry.patch` | `logical_node_traffic` | IMPLEMENTED_NOT_RUN |
-| 30 | `bidirectional-sequence-nack-telemetry.patch` | `bidirectional_sequence_nack_telemetry` | IMPLEMENTED_NOT_RUN |
-| 31 | `receiver-source-delta-windows.patch` | `receiver_source_delta_traffic` | IMPLEMENTED_NOT_RUN |
-| 32 | `actual-receiver-report-rtt-producer.patch` | `actual_receiver_report_rtt` | IMPLEMENTED_NOT_RUN |
-| 33 | `source-timestamp-admission-restart.patch` | `source_timestamp_admission_restart` | IMPLEMENTED_NOT_EXECUTED |
-| 34 | `unmanaged-bwe-sender-media-boundaries.patch` | `unmanaged_bwe_media_boundaries` | IMPLEMENTED_NOT_EXECUTED |
-| 35 | `original-packet-forwarding-timing-cohort.patch` | `original_packet_forwarding_timing` | IMPLEMENTED_NOT_EXECUTED |
-| 36 | `transport-feedback-before-media-dedup.patch` | `transport_feedback_before_media_dedup` | IMPLEMENTED_NOT_EXECUTED |
-| 37 | `per-packet-svc-forwarding-admission-metadata.patch` | `per_packet_svc_forwarding_admission_metadata` | SOURCE_ONLY_NOT_EXECUTED |
-| 38 | `sparse-independent-vp9-and-profile-keyframes.patch` | `sparse_independent_vp9_and_profile_keyframes` | SOURCE_ONLY_NOT_EXECUTED |
-| 39 | `ice-nomination-acceptance-waits.patch` | `ice_nomination_acceptance_waits` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 40 | `vp9-temporal-component-packetization.patch` | `vp9_temporal_component_packetization` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 41 | `vp9-original-reference-translation.patch` | `vp9_original_reference_translation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 42 | `authenticated-original-packet-rate-observer.patch` | `authenticated_original_packet_rate_observer` | IMPLEMENTED_NOT_RUN |
-| 43 | `actual-transport-fallback-observations.patch` | `actual_transport_fallback_observations` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 44 | `original-video-packet-observer-real-poll-lifecycle.patch` | `original_packet_real_poll_lifecycle` | SOURCE_ONLY_NOT_RUN |
-| 45 | `original-packet-observer-duplex-srtp-readiness.patch` | `original_packet_observer_duplex_srtp_readiness` | IMPLEMENTED_NOT_RUN |
-| 46 | `selected-ice-last-received-observation.patch` | `selected_ice_last_received_observation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 47 | `av1-original-packet-send-padding-and-clock.patch` | `av1_original_packet_send_padding_and_clock` | IMPLEMENTED_NOT_RUN |
-| 48 | `selected-ice-receive-lifetime-and-restart-epochs.patch` | `selected_ice_receive_lifetime_and_restart_epochs` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 49 | `original-packet-sender-reserved-counter-fixture.patch` | `original_packet_sender_reserved_counter_fixture` | IMPLEMENTED_NOT_RUN |
-| 50 | `selected-ice-timeout-duration-qualification.patch` | `selected_ice_timeout_duration_qualification` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 51 | `receiver-rate-lifetime-identity.patch` | `receiver_rate_lifetime_identity` | IMPLEMENTED_NOT_RUN |
-| 52 | `primary-padding-receive-order.patch` | `primary_padding_receive_order` | IMPLEMENTED_NOT_RUN |
-| 53 | `dd-logical-rtp-rate-bytes.patch` | `dd_logical_rtp_rate_bytes` | IMPLEMENTED_NOT_RUN |
-| 54 | `keyframe-skip-ahead-after-gap.patch` | `keyframe_skip_ahead_after_gap` | VERIFIED_FUNCTIONAL_SUBSCOPE_VP8_VP9_KEYFRAME_RECOVERY |
-| 55 | `rtcp-feedback-intersection.patch` | `rtcp_feedback_intersection` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPUS_NACK_NEGOTIATION |
-| 56 | `answer-in-offer-order.patch` | `answer_in_offer_order` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_ANSWER_CODEC_ORDER |
-| 57 | `nack-throttle-until-keyframe.patch` | `nack_throttle_until_keyframe` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_NACK_THROTTLE |
-| 58 | `media-packet-arrival-counter.patch` | `media_packet_arrival_counter` | VERIFIED_FUNCTIONAL_SUBSCOPE_READ_ONLY_COUNTER |
-| 59 | `livekit-fir-media-ssrc.patch` | `livekit_fir_media_ssrc` | IMPLEMENTED_AUTHENTICATED_PACKET_REGRESSION |
-| 60 | `frame-tracker-packet-events.patch` | `frame_tracker_packet_events` | IMPLEMENTED |
-| 61 | `livekit-publisher-twcc-feedback.patch` | `livekit_publisher_twcc_feedback` | IMPLEMENTED |
-| 62 | `livekit-publisher-twcc-receipt-history.patch` | `livekit_publisher_twcc_receipt_history` | IMPLEMENTED |
-| 63 | `opus-outage-resume.patch` | `opus_outage_resume` | IMPLEMENTED |
-| 64 | `retained-opus-nack-m-lines.patch` | `retained_opus_nack_m_lines` | IMPLEMENTED |
-| 65 | `frame-vp9-logical-rtp-bytes.patch` | `frame_vp9_logical_rtp_bytes` | IMPLEMENTED |
-| 66 | `ice-local-preference-hook.patch` | `ice_local_preference_hook` | IMPLEMENTED |
-| 67 | `go-red-encoder-parity-and-primary-payload-type.patch` | `go_red_encoder_parity_and_primary_payload_type` | IMPLEMENTED |
-| 68 | `pion-rtp-padding-admission-parity.patch` | `pion_rtp_padding_admission_parity` | IMPLEMENTED |
-| 69 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
-| 70 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
+| 9 | `normal-media-low-latency-pacing.patch` | `normal_media_low_latency_pacing` | IMPLEMENTED |
+| 10 | `application-managed-probing.patch` | `application_managed_probing` | IMPLEMENTED |
+| 11 | `incoming-twcc-metadata.patch` | `incoming_twcc_metadata` | IMPLEMENTED |
+| 12 | `validation-credit-measurement-segments.patch` | `validation_credit_measurement_segments` | IMPLEMENTED_NOT_RUN |
+| 13 | `matched-feedback-propagation-rtt.patch` | `matched_feedback_propagation_rtt` | IMPLEMENTED |
+| 14 | `validation-proof-floor-and-pacing.patch` | `validation_proof_floor_and_pacing` | IMPLEMENTED |
+| 15 | `independent-remote-padding.patch` | `independent_remote_padding` | IMPLEMENTED_NOT_RUN |
+| 16 | `receive-srtp-auth-tag.patch` | `receive_srtp_auth_tag` | IMPLEMENTED_NOT_RUN |
+| 17 | `external-feedback-boundaries.patch` | `external_feedback_boundaries` | IMPLEMENTED_NOT_RUN |
+| 18 | `sctp-source-options-and-advertised-limit.patch` | `sctp_source_options` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
+| 19 | `independent-source-sctp-policy.patch` | `independent_source_sctp_policy` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
+| 20 | `source-sctp-wire-alignment.patch` | `source_sctp_wire_alignment` | VERIFIED_FUNCTIONAL_SUBSCOPE_BROADER_SCTP_OPEN |
+| 21 | `ordinary-data-write-pending.patch` | `ordinary_data_write_pending` | VERIFIED_FUNCTIONAL_SUBSCOPE_ORDINARY_WRITER_OPEN_DATATRACK_BLOCKING |
+| 22 | `snap-answer-requires-local-optin.patch` | `snap_answer_local_optin` | VERIFIED_FUNCTIONAL_SUBSCOPE_SNAP_ANSWER_OPT_IN |
+| 23 | `opus-nack-primary-retransmit.patch` | `opus_nack_primary_retransmit` | IMPLEMENTED_NOT_RUN |
+| 24 | `association-restart-generation.patch` | `association_restart_generation` | IMPLEMENTED_NOT_RUN |
+| 25 | `warp-sped-dtls-in-stun.patch` | `warp_sped` | IMPLEMENTED_NOT_RUN |
+| 26 | `native-media-debug-observations.patch` | `native_media_debug` | IMPLEMENTED_NOT_RUN |
+| 27 | `logical-rtp-node-telemetry.patch` | `logical_node_traffic` | IMPLEMENTED_NOT_RUN |
+| 28 | `bidirectional-sequence-nack-telemetry.patch` | `bidirectional_sequence_nack_telemetry` | IMPLEMENTED_NOT_RUN |
+| 29 | `receiver-source-delta-windows.patch` | `receiver_source_delta_traffic` | IMPLEMENTED_NOT_RUN |
+| 30 | `actual-receiver-report-rtt-producer.patch` | `actual_receiver_report_rtt` | IMPLEMENTED_NOT_RUN |
+| 31 | `source-timestamp-admission-restart.patch` | `source_timestamp_admission_restart` | IMPLEMENTED_NOT_EXECUTED |
+| 32 | `unmanaged-bwe-sender-media-boundaries.patch` | `unmanaged_bwe_media_boundaries` | IMPLEMENTED_NOT_EXECUTED |
+| 33 | `original-packet-forwarding-timing-cohort.patch` | `original_packet_forwarding_timing` | IMPLEMENTED_NOT_EXECUTED |
+| 34 | `transport-feedback-before-media-dedup.patch` | `transport_feedback_before_media_dedup` | IMPLEMENTED_NOT_EXECUTED |
+| 35 | `per-packet-svc-forwarding-admission-metadata.patch` | `per_packet_svc_forwarding_admission_metadata` | SOURCE_ONLY_NOT_EXECUTED |
+| 36 | `sparse-independent-vp9-and-profile-keyframes.patch` | `sparse_independent_vp9_and_profile_keyframes` | SOURCE_ONLY_NOT_EXECUTED |
+| 37 | `ice-nomination-acceptance-waits.patch` | `ice_nomination_acceptance_waits` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 38 | `vp9-temporal-component-packetization.patch` | `vp9_temporal_component_packetization` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 39 | `vp9-original-reference-translation.patch` | `vp9_original_reference_translation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 40 | `authenticated-original-packet-rate-observer.patch` | `authenticated_original_packet_rate_observer` | IMPLEMENTED_NOT_RUN |
+| 41 | `actual-transport-fallback-observations.patch` | `actual_transport_fallback_observations` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 42 | `original-video-packet-observer-real-poll-lifecycle.patch` | `original_packet_real_poll_lifecycle` | SOURCE_ONLY_NOT_RUN |
+| 43 | `original-packet-observer-duplex-srtp-readiness.patch` | `original_packet_observer_duplex_srtp_readiness` | IMPLEMENTED_NOT_RUN |
+| 44 | `selected-ice-last-received-observation.patch` | `selected_ice_last_received_observation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 45 | `av1-original-packet-send-padding-and-clock.patch` | `av1_original_packet_send_padding_and_clock` | IMPLEMENTED_NOT_RUN |
+| 46 | `selected-ice-receive-lifetime-and-restart-epochs.patch` | `selected_ice_receive_lifetime_and_restart_epochs` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 47 | `original-packet-sender-reserved-counter-fixture.patch` | `original_packet_sender_reserved_counter_fixture` | IMPLEMENTED_NOT_RUN |
+| 48 | `selected-ice-timeout-duration-qualification.patch` | `selected_ice_timeout_duration_qualification` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 49 | `receiver-rate-lifetime-identity.patch` | `receiver_rate_lifetime_identity` | IMPLEMENTED_NOT_RUN |
+| 50 | `primary-padding-receive-order.patch` | `primary_padding_receive_order` | IMPLEMENTED_NOT_RUN |
+| 51 | `dd-logical-rtp-rate-bytes.patch` | `dd_logical_rtp_rate_bytes` | IMPLEMENTED_NOT_RUN |
+| 52 | `keyframe-skip-ahead-after-gap.patch` | `keyframe_skip_ahead_after_gap` | VERIFIED_FUNCTIONAL_SUBSCOPE_VP8_VP9_KEYFRAME_RECOVERY |
+| 53 | `rtcp-feedback-intersection.patch` | `rtcp_feedback_intersection` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPUS_NACK_NEGOTIATION |
+| 54 | `answer-in-offer-order.patch` | `answer_in_offer_order` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_ANSWER_CODEC_ORDER |
+| 55 | `nack-throttle-until-keyframe.patch` | `nack_throttle_until_keyframe` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_NACK_THROTTLE |
+| 56 | `media-packet-arrival-counter.patch` | `media_packet_arrival_counter` | VERIFIED_FUNCTIONAL_SUBSCOPE_READ_ONLY_COUNTER |
+| 57 | `livekit-fir-media-ssrc.patch` | `livekit_fir_media_ssrc` | IMPLEMENTED_AUTHENTICATED_PACKET_REGRESSION |
+| 58 | `frame-tracker-packet-events.patch` | `frame_tracker_packet_events` | IMPLEMENTED |
+| 59 | `livekit-publisher-twcc-feedback.patch` | `livekit_publisher_twcc_feedback` | IMPLEMENTED |
+| 60 | `livekit-publisher-twcc-receipt-history.patch` | `livekit_publisher_twcc_receipt_history` | IMPLEMENTED |
+| 61 | `opus-outage-resume.patch` | `opus_outage_resume` | IMPLEMENTED |
+| 62 | `retained-opus-nack-m-lines.patch` | `retained_opus_nack_m_lines` | IMPLEMENTED |
+| 63 | `frame-vp9-logical-rtp-bytes.patch` | `frame_vp9_logical_rtp_bytes` | IMPLEMENTED |
+| 64 | `ice-local-preference-hook.patch` | `ice_local_preference_hook` | IMPLEMENTED |
+| 65 | `go-red-encoder-parity-and-primary-payload-type.patch` | `go_red_encoder_parity_and_primary_payload_type` | IMPLEMENTED |
+| 66 | `pion-rtp-padding-admission-parity.patch` | `pion_rtp_padding_admission_parity` | IMPLEMENTED |
+| 67 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
+| 68 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
 
 * 7 entries still carry a not-compiled status while their patch sits in the chain
   above (`ice_nomination_acceptance_waits`, `vp9_temporal_component_packetization`, `vp9_original_reference_translation`, `actual_transport_fallback_observations`, `selected_ice_last_received_observation`, `selected_ice_receive_lifetime_and_restart_epochs`, `selected_ice_timeout_duration_qualification`). Those labels predate the current chain, so each needs a human

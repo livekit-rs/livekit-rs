@@ -1,6 +1,6 @@
 --- a/src/bwe/api.rs
 +++ b/src/bwe/api.rs
-@@ -141,6 +141,26 @@
+@@ -141,6 +141,26 @@ impl<'a> Bwe<'a> {
          self.0.session.bwe_snapshot()
      }
  
@@ -24,12 +24,12 @@
 +        self.0.session.configured_bwe_pacing_rate()
 +    }
 +
-     /// Enable periodic ALR exploration (enabled by default).
+     /// Configure the desired bitrate.
      ///
-     /// Applications may disable this when their current allocation covers all
+     /// Configure the bandwidth estimation system with the desired bitrate.
 --- a/src/bwe/delay/control.rs
 +++ b/src/bwe/delay/control.rs
-@@ -147,6 +147,22 @@
+@@ -147,6 +147,22 @@ impl DelayController {
          self.trendline_estimator.hypothesis() == BandwidthUsage::Overuse
      }
  
@@ -54,18 +54,18 @@
          // Keep history as fallback in case smoothed RTT is not yet available
 --- a/src/bwe/mod.rs
 +++ b/src/bwe/mod.rs
-@@ -88,6 +88,10 @@
- 
-     pub fn end_probe(&mut self, now: Instant, cluster_id: TwccClusterId) {
+@@ -90,6 +90,10 @@ impl Bwe {
          self.bwe.end_probe(now, cluster_id);
-+    }
-+
-+    pub fn set_automatic_probing(&mut self, enabled: bool) -> bool {
-+        self.bwe.probe_control.set_automatic_probing(enabled)
      }
  
-     pub fn set_periodic_alr_probing(&mut self, enabled: bool, now: Instant) {
-@@ -242,6 +246,9 @@
++    pub fn set_automatic_probing(&mut self, enabled: bool) -> bool {
++        self.bwe.probe_control.set_automatic_probing(enabled)
++    }
++
+     pub fn snapshot(&self) -> BweSnapshot {
+         self.bwe.snapshot()
+     }
+@@ -236,6 +240,9 @@ impl SendSideBandwidthEstimator {
              self.last_twcc_feedback_at = Some(now);
          }
  
@@ -75,7 +75,7 @@
          let mut validation_feedback = false;
          if let Some(v) = &mut self.validation {
              let request = v.snapshot();
-@@ -251,11 +258,12 @@
+@@ -245,11 +252,12 @@ impl SendSideBandwidthEstimator {
                  {
                      validation_feedback = true;
                      if let Some(bytes) = record.validation_packet_size() {
@@ -89,7 +89,7 @@
                              now,
                          );
                      }
-@@ -331,7 +339,7 @@
+@@ -325,7 +333,7 @@ impl SendSideBandwidthEstimator {
                  .update(&acked_packets, acked_bitrate, probe_result, now);
  
          let Some(delay_estimate) = maybe_estimate else {
@@ -98,7 +98,7 @@
              return;
          };
  
-@@ -345,7 +353,7 @@
+@@ -339,7 +347,7 @@ impl SendSideBandwidthEstimator {
          // During startup with no loss, use delay-based estimate directly
          if in_startup_phase(self.started_at, now) && loss <= 0.001 {
              self.loss_controller.set_bandwidth_estimate(delay_estimate);
@@ -107,7 +107,7 @@
              return;
          }
  
-@@ -372,25 +380,35 @@
+@@ -366,25 +374,35 @@ impl SendSideBandwidthEstimator {
              }
          }
  
@@ -132,8 +132,6 @@
 -        if let Some(v) = &mut self.validation {
 -            if overuse {
 -                v.terminate(BweValidationStatus::Failed, now);
--            }
--            v.finish_batch(now);
 +        let measured_payload = self
 +            .validation
 +            .as_mut()
@@ -149,11 +147,12 @@
 +                    );
 +                    self.propagate_estimate();
 +                }
-+            }
+             }
+-            v.finish_batch(now);
          }
      }
  
-@@ -564,6 +582,11 @@
+@@ -558,6 +576,11 @@ impl SendSideBandwidthEstimator {
      /// to tell the estimator which cluster to watch for in TWCC feedback.
      /// Returns `true` if the probe was started, `false` if rejected.
      pub fn start_probe(&mut self, config: ProbeClusterConfig, now: Instant) -> bool {
@@ -165,42 +164,39 @@
          self.probe_estimator.probe_start(config, now)
      }
  
-@@ -581,9 +604,11 @@
+@@ -574,8 +597,10 @@ impl SendSideBandwidthEstimator {
+         // TWCC send records outlive a BWE reset. Never reuse a cluster identity
          // within this transport, including packets sent at the same Instant.
          let next_id = self.probe_control.next_cluster_id();
-         let periodic = self.probe_control.periodic_alr_policy();
 +        let automatic = self.probe_control.automatic_probing_enabled();
          *self = Self::new(init_bitrate);
          self.probe_control.continue_cluster_ids(next_id);
-         self.probe_control.restore_periodic_alr_policy(periodic);
 +        self.probe_control.set_automatic_probing(automatic);
      }
  }
  
 --- a/src/bwe/probe/control.rs
 +++ b/src/bwe/probe/control.rs
-@@ -81,6 +81,7 @@
+@@ -80,6 +80,7 @@ pub struct ProbeControl {
+ 
      scheduled_exponential: Option<Instant>,
      scheduled_periodic_alr: Option<Instant>,
-     periodic_alr_enabled: bool,
 +    automatic_probing_enabled: bool,
-     periodic_alr_not_before: Option<Instant>,
      scheduled_stagnant: Option<Instant>,
  }
-@@ -120,6 +121,7 @@
+ 
+@@ -117,6 +118,7 @@ impl Default for ProbeControl {
+             pending: VecDeque::new(),
              scheduled_exponential: None,
              scheduled_periodic_alr: None,
-             periodic_alr_enabled: true,
 +            automatic_probing_enabled: true,
-             periodic_alr_not_before: None,
              scheduled_stagnant: None,
          }
-@@ -152,6 +154,22 @@
-                 .with_duration(Duration::from_secs(2))
-                 .with_requested_at(now),
+     }
+@@ -150,6 +152,22 @@ impl ProbeControl {
          )
-+    }
-+
+     }
+ 
 +    pub(crate) fn automatic_probing_enabled(&self) -> bool {
 +        self.automatic_probing_enabled
 +    }
@@ -215,10 +211,12 @@
 +        }
 +        self.request_immediate();
 +        true
-     }
- 
-     pub(crate) fn periodic_alr_policy(&self) -> (bool, Option<Instant>) {
-@@ -253,7 +271,11 @@
++    }
++
+     pub fn enable(&mut self, v: bool) {
+         if !self.enabled && v {
+             self.enabled = true;
+@@ -227,7 +245,11 @@ impl ProbeControl {
      }
  
      pub fn poll_timeout(&self) -> Instant {
@@ -231,7 +229,7 @@
      }
  
      pub fn handle_timeout(&mut self, now: Instant) -> Option<ProbeClusterConfig> {
-@@ -265,6 +287,11 @@
+@@ -239,6 +261,11 @@ impl ProbeControl {
          // Timeout fired - reset to not_happening until we compute the next one.
          self.next_timeout = not_happening();
  
@@ -243,10 +241,11 @@
          // Probing is disabled until first packet sent and padding queue exists.
          if !self.enabled {
              return None;
-@@ -1057,6 +1084,41 @@
+@@ -1023,6 +1050,41 @@ mod test {
+         );
      }
  
-     #[test]
++    #[test]
 +    fn managed_discovery_keeps_capability_estimates_and_explicit_validation() {
 +        let now = Instant::now();
 +        let mut pc = ProbeControl::new();
@@ -281,13 +280,12 @@
 +        assert_eq!(pc.handle_timeout(now).unwrap().kind(), ProbeKind::Initial);
 +    }
 +
-+    #[test]
-     fn periodic_policy_removes_only_periodic_pending_and_preserves_validation_initial() {
-         let now = Instant::now();
+     #[test]
+     fn periodic_alr_probing() {
          let mut pc = ProbeControl::new();
 --- a/src/bwe/validation.rs
 +++ b/src/bwe/validation.rs
-@@ -60,6 +60,10 @@
+@@ -60,6 +60,10 @@ pub(super) struct Validation {
      last_send_size: u64,
      first_receive_size: u64,
      total_bytes: u64,
@@ -298,7 +296,7 @@
  }
  impl Validation {
      pub(super) fn new(id: u64, target: Bitrate, now: Instant) -> Self {
-@@ -87,6 +91,10 @@
+@@ -87,6 +91,10 @@ impl Validation {
              last_send_size: 0,
              first_receive_size: 0,
              total_bytes: 0,
@@ -309,7 +307,7 @@
          }
      }
      pub(super) fn snapshot(&self) -> BweValidationObservation {
-@@ -117,6 +125,7 @@
+@@ -117,6 +125,7 @@ impl Validation {
              self.terminate(BweValidationStatus::Failed, now);
          }
      }
@@ -317,10 +315,11 @@
      pub(super) fn record(
          &mut self,
          seq: u64,
-@@ -125,11 +134,23 @@
+@@ -124,12 +133,24 @@ impl Validation {
+         received: Option<Instant>,
          bytes: usize,
          now: Instant,
-     ) {
++    ) {
 +        // Historical zero-overhead synthetic vectors use equal byte units.
 +        self.record_packet(seq, sent, received, bytes, bytes, now);
 +    }
@@ -332,7 +331,7 @@
 +        bytes: usize,
 +        payload_bytes: usize,
 +        now: Instant,
-+    ) {
+     ) {
          self.timeout(now);
          if !self.active() || sent < self.observation.requested_at || !self.seen.insert(seq) {
              return;
@@ -342,7 +341,7 @@
              self.terminate(BweValidationStatus::Failed, now);
              return;
          }
-@@ -142,21 +163,25 @@
+@@ -142,21 +163,25 @@ impl Validation {
          self.observation.status = BweValidationStatus::Running;
          self.observation.received_packets += 1;
          let bytes = bytes as u64;
@@ -368,11 +367,10 @@
          self.observation.started_at = self.first_send;
          self.observation.send_span = self
              .last_send
-@@ -168,6 +193,37 @@
-             .duration_since(self.first_receive.unwrap());
+@@ -169,6 +194,37 @@ impl Validation {
          self.observation.send_bytes = self.total_bytes.saturating_sub(self.last_send_size);
          self.observation.recv_bytes = self.total_bytes.saturating_sub(self.first_receive_size);
-+    }
+     }
 +    /// Feed only the new passed edge, in native payload units from the same
 +    /// unique packet set and endpoint exclusions as the protected proof.
 +    /// Current batch loss prevents rebasing native loss control, even if that
@@ -403,10 +401,11 @@
 +        let rate = (send_bytes as f64 * 8.0 / self.observation.send_span.as_secs_f64())
 +            .min(recv_bytes as f64 * 8.0 / self.observation.recv_span.as_secs_f64());
 +        (rate > 0.0 && rate.is_finite()).then(|| rate.into())
-     }
++    }
      pub(super) fn finish_batch(&mut self, now: Instant) {
          self.timeout(now);
-@@ -286,3 +342,70 @@
+         if !self.active() {
+@@ -286,3 +342,70 @@ mod tests {
          assert_eq!(v.snapshot().lost_packets, 1);
      }
  }
@@ -479,7 +478,7 @@
 +}
 --- a/src/pacer/leaky.rs
 +++ b/src/pacer/leaky.rs
-@@ -213,6 +213,32 @@
+@@ -213,6 +213,32 @@ impl LeakyBucketPacer {
          self.probe_queue = keep;
      }
  
@@ -509,14 +508,13 @@
 +        (active_cancelled, cancelled)
 +    }
 +
-     pub(crate) fn cancel_periodic_alr_probes(&mut self) -> (bool, Vec<TwccClusterId>) {
-         let active_cancelled = self
-             .probe_queue
-@@ -564,6 +590,42 @@
-     use crate::rtp_::{DataSize, Mid, RtpHeader};
+     /// Start executing a probe cluster.
+     ///
+     /// The pacer will pace at the probe's target bitrate and track packets sent.
+@@ -543,6 +569,42 @@ mod test {
      use queue::{PacketKind, Queue, QueuedPacket};
      use std::time::{Duration, Instant};
-+
+ 
 +    #[test]
 +    fn managed_discovery_cancels_only_ordinary_queue_and_leaves_validation_active() {
 +        use crate::bwe_::ProbeKind;
@@ -552,18 +550,16 @@
 +        assert!(pacer.next_poll_queue.is_some());
 +        assert_eq!(pacer.completed_probes.pop_front(), Some(99.into()));
 +    }
- 
++
      #[test]
      fn queued_cluster_history_is_bounded_and_every_expiry_has_an_end_event() {
+         use crate::bwe_::ProbeKind;
 --- a/src/pacer/mod.rs
 +++ b/src/pacer/mod.rs
-@@ -34,6 +34,20 @@
-     pub fn cancel_probes(&mut self, validation_only: bool) {
-         if let PacerImpl::LeakyBucket(pacer) = self {
-             pacer.cancel_probes(validation_only);
-+        }
-+    }
-+
+@@ -37,6 +37,20 @@ impl PacerImpl {
+         }
+     }
+ 
 +    pub fn configured_pacing_rate(&self) -> Option<Bitrate> {
 +        match self {
 +            PacerImpl::Null(_) => None,
@@ -575,12 +571,15 @@
 +        match self {
 +            PacerImpl::Null(_) => (false, Vec::new()),
 +            PacerImpl::LeakyBucket(pacer) => pacer.cancel_automatic_probes(),
-         }
-     }
- 
++        }
++    }
++
+     pub fn start_probe(&mut self, config: ProbeClusterConfig) {
+         match self {
+             PacerImpl::Null(_) => {
 --- a/src/session.rs
 +++ b/src/session.rs
-@@ -1356,6 +1356,30 @@
+@@ -1356,6 +1356,30 @@ impl Session {
          }
      }
  
@@ -608,6 +607,6 @@
 +        }
 +    }
 +
-     pub fn set_periodic_alr_probing(&mut self, enabled: bool, now: Instant) {
-         let Some(bwe) = self.bwe.as_mut() else {
-             return;
+     pub fn start_bwe_validation(&mut self, target: Bitrate, now: Instant) -> Option<u64> {
+         if self.srtp_tx.is_none() || self.probe_media().is_none() {
+             return None;

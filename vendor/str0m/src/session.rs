@@ -2029,23 +2029,6 @@ impl Session {
         }
     }
 
-    pub fn set_periodic_alr_probing(&mut self, enabled: bool, now: Instant) {
-        let Some(bwe) = self.bwe.as_mut() else {
-            return;
-        };
-        bwe.set_periodic_alr_probing(enabled, now);
-        if !enabled {
-            let (active_cancelled, cancelled) = self.pacer.cancel_periodic_alr_probes();
-            for id in cancelled {
-                bwe.end_probe(now, id);
-            }
-            if active_cancelled {
-                self.streams.clear_pending_padding();
-                self.streams.set_probe_media(None);
-            }
-        }
-    }
-
     pub fn start_bwe_validation(&mut self, target: Bitrate, now: Instant) -> Option<u64> {
         if self.srtp_tx.is_none() || self.probe_media().is_none() {
             return None;
