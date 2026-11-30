@@ -5643,7 +5643,7 @@
   },
   "nack_throttle_until_keyframe": {
     "patch": "nack-throttle-until-keyframe.patch",
-    "patch_sha256": "8177a7101a9ddf406ffb8adb6d268c39701b3f00607304aa4d275e85393089ba",
+    "patch_sha256": "6d9370ac9a1e329ea545730c39d7a32c61b63a6c94f9b286456eaa0881aeb2b2",
     "status": "VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_NACK_THROTTLE",
     "upstream_reference": "livekit v1.13.10 pkg/sfu/downtrack.go FlagStopRTXOnPLI: a subscriber PLI sets isNACKThrottled, cleared when a keyframe is forwarded",
     "default_behavior": "nack_throttled=false: NACK handling unchanged unless the application sets it",
@@ -5651,9 +5651,9 @@
       "src/streams/send.rs": "807a83337c73b39db4623404d68106ef192c69fb3d05aeaafa698c1face1d358"
     },
     "source_files": {
-      "src/streams/send.rs": "e1a2bf0a41cce9aba8a51d2092355c9780cb11eeac108435a0f40adb1a3fed14"
+      "src/streams/send.rs": "7b01ea6e6c2a4da0ca1fb12b9f421722efa0c8ab37659f5774bcf07c4e6edc30"
     },
-    "scope": "StreamTx::set_nack_throttled/nack_throttled; handle_nack ignores incoming NACKs while throttled. Unit test nack_throttle_ignores_new_nacks_until_cleared.",
+    "scope": "StreamTx::set_nack_throttled/nack_throttled; handle_nack ignores incoming NACKs while throttled. Unit tests in this patch: nack_throttle_ignores_new_nacks_until_cleared, nack_throttle_gates_the_entry_and_keeps_the_queued_resend (a NACK arriving while throttled is discarded at the entry and never retroactively answered, while a resend scheduled before the window is still sent during it) and nack_throttle_keeps_the_rtx_cache_across_the_window (media keeps flowing and the RTX cache keeps filling across the window, which the released set_rtx_cache knob cannot emulate because it dumps the cache).",
     "license": "Existing str0m license files retained unchanged",
     "evidence": "livekit-rs-docs/evidence/2026-11-07/spec0077-m06-layers-bwe/",
     "reconstruction": {
@@ -6583,7 +6583,7 @@
       "src/change/sdp.rs": "b75257cd9fb841dad806b8d35086699ca63bd8fc8f6b37af707ab66bae15c4f4",
       "src/media/mod.rs": "99cb0da8520a365cb32fce7c1987db40017a0367c6e0022eb6c6ce4de7b04978",
       "src/session.rs": "a2b5cc4889d7a00e1ae3ad5ccd105009f76b1de1b1a2e9335b1d02497e7bc08b",
-      "src/streams/send.rs": "e1a2bf0a41cce9aba8a51d2092355c9780cb11eeac108435a0f40adb1a3fed14"
+      "src/streams/send.rs": "7b01ea6e6c2a4da0ca1fb12b9f421722efa0c8ab37659f5774bcf07c4e6edc30"
     },
     "source_files": {
       "src/change/direct.rs": "e42885475d94635a07d67ab2ff4dc1f1b2bc0a662370eb93050e65a9a18330dc",
