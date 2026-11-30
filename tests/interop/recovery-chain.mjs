@@ -501,7 +501,12 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
     const row = activity[index];
     if (!(row.atMs > restoreAtMs) || !atTarget(row) || !active(row)
       || !onMeasuredTrack(row) || !onPathSsrc(row)) continue;
-    if (atTarget(activity[index + 1]) && (activity[index + 1]?.framesDelta ?? 0) >= 1) sustained.push(index);
+    // The pair is the evidence, so the second sample has to pass the same identity predicates as the
+    // first: width and growth alone let the next tick's row be the sibling stream that took the layer,
+    // and a one-tick burst on the measured track gets completed by a stream the grant never addressed.
+    const next = activity[index + 1];
+    if (next && atTarget(next) && (next.framesDelta ?? 0) >= 1
+      && onMeasuredTrack(next) && onPathSsrc(next)) sustained.push(index);
   }
   // C116-b measured shape (rust-extended-run0 at a 120s window): unpausing the paused subscriber
   // restarts acquisition and the forwarder sent the top layer for ~2s while every alloc row in range
@@ -578,14 +583,19 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
   // P4: frames are presented at the pre-wall width after the layer arrived. A painted frame that never
   // changed is a freeze, not a presentation, so the loss test uses both the width and the counter.
   const widthPre = baseline?.widthPre ?? wantWidth ?? 0;
-  const baseFrames = ticks.find(row => row.atMs >= restoreAtMs)?.presentedFrames ?? 0;
-  const presentedLost = dipWindow.some(row => (row.presentedWidth ?? 0) < widthPre * widthTolerance
-    || (row.presentedDelta ?? 0) <= 0);
   // The chain's causal claim runs grant -> media -> paint, so presentation is scored only after the
   // granted layer actually arrived; anchoring at restore alone let a burst-width paint that predates the
   // recorded grant close p4 ahead of p3.
   const p4Anchor = p3 ? Math.max(restoreAtMs, p3.atMs) : restoreAtMs;
-  const p4 = ticks.find(row => row.atMs > p4Anchor && row.presentedFrames >= baseFrames + 20
+  // The count baseline is the last tick at or before that anchor: the frames p4 must add are the ones
+  // presentation produced *after* the granted delivery, so a paint burst between restore and p3 cannot
+  // bank toward the threshold - otherwise a stream that freezes right after the delivery still closes
+  // the chain on frames the grant never caused.
+  const p4AnchorRow = ticks.filter(row => row.atMs <= p4Anchor).at(-1) ?? null;
+  const baseFrames = p4AnchorRow?.presentedFrames ?? ticks.find(row => row.atMs >= restoreAtMs)?.presentedFrames ?? 0;
+  const presentedLost = dipWindow.some(row => (row.presentedWidth ?? 0) < widthPre * widthTolerance
+    || (row.presentedDelta ?? 0) <= 0);
+  const p4 = ticks.find(row => row.atMs > p4Anchor && row.presentedFrames >= baseFrames + P4_FRAMES_AFTER_DELIVERY
     && (row.presentedWidth ?? 0) >= widthPre * widthTolerance) ?? null;
   const presAtRestore = activity.filter(row => row.atMs <= restoreAtMs).at(-1) ?? null;
   const p4Probative = presAtRestore !== null && ((presAtRestore.presentedWidth ?? 0) < widthPre * widthTolerance
@@ -594,8 +604,11 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
     && (row.framesDelta ?? 0) >= 2 && row.decodedDelta === 0);
   stages[STAGES[3]] = p4 ? { ok: true, atMs: p4.atMs, presentedFrames: p4.presentedFrames,
     presentedWidth: p4.presentedWidth, probative: p4Probative,
+    framesAfterDelivery: p4.presentedFrames - baseFrames, framesRequiredAfterDelivery: P4_FRAMES_AFTER_DELIVERY,
+    baseFramesAtMs: p4AnchorRow?.atMs ?? null,
     state: presentedLost ? 'regained' : 'never-lost' }
     : { ok: false, probative: p4Probative, needPresentedFramesAbove: baseFrames, widthPre,
+      baseFramesAtMs: p4AnchorRow?.atMs ?? null,
       encodedReceivedNotDecoded: receivedNotDecoded,
       lastPresentedFrames: ticks.at(-1)?.presentedFrames ?? 0, lastPresentedWidth: ticks.at(-1)?.presentedWidth ?? null };
   // A stage the path was not depressed on at the restore instant carries no recovery evidence, and the
@@ -848,6 +861,10 @@ const LAYER_WIDTHS = [318, 635, 960];
 // window itself is 75s (tests/interop/run.mjs RECOVERY_WINDOW_MS). A tighter P2 budget would call a
 // recovering path overdue before the allocator had actually had its samples.
 export const DEADLINES = { [STAGES[0]]: 30000, [STAGES[1]]: 65000, [STAGES[2]]: 70000, [STAGES[3]]: 75000 };
+// P4 asks for painted frames *after* the granted delivery on top of the p3-anchored count. Derived from the
+// same run 510 green distribution as the deadlines: the restore-to-delivery leg already consumed most of the
+// window, so the presentation leg needs roughly a second of sustained 15 fps painting, not a momentary count.
+export const P4_FRAMES_AFTER_DELIVERY = 20;
 // P2/P3/P4 budgets were derived from the 75s window (0.867/0.933/1.0 of it), so a leg that widens the
 // REMB staircase window scales those three and keeps the P1 probe deadline at its cadence-derived 30s.
 // The default window returns the shipped constants unchanged.
@@ -877,7 +894,9 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
   emitBindings = engine === 'rust', bindingIds = 'shared', completionShift = 0, siblingSlots = 0,
   slotsNamed = siblingSlots > 0, grantSibling = false, measuredSlotAbsent = false, foreignTrack = false,
   offPathSsrc = false, receivedNotDecoded = false, unknownTrackId = false,
-  foreignIdOnPathSsrc = false, burstAfterRestoreMs = null } = {}) {
+  foreignIdOnPathSsrc = false, burstAfterRestoreMs = null,
+  secondSampleSwitchTrack = false, secondSampleSwitchSsrc = false, secondSampleStalled = false,
+  preP3BurstPaint = false, presentedHoldAfterDelivery = false } = {}) {
   const wallAtMs = now;
   const restoreAtMs = now + 18000;
   const ssrcToClient = new Map();
@@ -976,6 +995,9 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
       }
     }
   }
+  // The granted delivery lands on whole-second ticks, so the first sample that a recorded grant backs is
+  // the ceil of the delivery offset; the switch/stall arms key off it.
+  const firstGrantTick = Math.ceil((deliverAfterMs ?? restoreRankAfterMs ?? 30000) / 1000);
   for (let t = -20; t * 1000 <= lastTickMs; t++) {
     // Samples start before the wall: a stage that was not depressed when the wire restored carries no
     // recovery evidence, so the fixture has to be able to show both shapes.
@@ -994,8 +1016,15 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
       const width = untouched || frozenTail || preWall ? deliveredWidth : inWindow ? neverLostWidth ?? 318
         : grantedBack || burst ? deliveredWidth : widthBeforeGrant ?? 635;
       const flowing = untouched || !frozenTail || preWall;
-      const row = { client: path.client, receivedWidth: width, receivedFrames: flowing ? 100 + (t + 20) * 8 : 100,
-        presentedFrames: presented === 'grows' && flowing ? 400 + (t + 20) * 15 : 400,
+      // The stall arm keeps the target width in the stats but stops the frame counter after the first
+      // granted sample: the width sits there while nothing is being delivered.
+      const stalledAfterGrant = secondSampleStalled && grantedBack && t > firstGrantTick;
+      const row = { client: path.client, receivedWidth: width,
+        receivedFrames: flowing ? (stalledAfterGrant ? 100 + (firstGrantTick + 20) * 8 : 100 + (t + 20) * 8) : 100,
+        presentedFrames: presented === 'grows' && flowing
+          ? (presentedHoldAfterDelivery && grantedBack ? 400 + (firstGrantTick + 19) * 15
+            : 400 + (t + 20) * 15 + (preP3BurstPaint && burst ? 30 : 0))
+          : 400,
         presentedWidth: presented === 'grows' ? width : 635 };
       // The three delivery arms differ only in *which* inbound-rtp object grew, so they have to be built
       // from stats rather than from the resolved row - otherwise the arm asserts the fixture's own answer.
@@ -1027,6 +1056,23 @@ export function recoveryScenario({ engine = 'rust', now = 1_800_000_000_000, pro
           row.streams = [stat(path.videoSsrc, measuredTrack(path).trackId,
             untouched || preWall || grantedBack ? deliveredWidth : ownWidth, frames, preWall ? frames : 4_000)];
         }
+      }
+      // C117-a switch arms: the sibling stream exists in every stats sample (so its frame delta is
+      // computable when it takes over) but stays below the target width until the measured stream's one
+      // granted sample; from the next tick the measured stream disappears and the sibling is the stream
+      // at target width and growing. The sustained pair measured-sample -> sibling-at-target must not
+      // close P3: the second half is a stream the grant never addressed. switchTrack swaps the track
+      // identity, switchSsrc keeps the measured track id on an SSRC the path never committed.
+      if (secondSampleSwitchTrack || secondSampleSwitchSsrc) {
+        const slow = 100 + (t + 20) * 8;
+        const fast = 100 + (t + 20) * 40;
+        const switched = grantedBack && t > firstGrantTick;
+        const siblingSsrc = secondSampleSwitchTrack ? path.otherSsrc : path.otherSsrc + 900;
+        const siblingTrack = secondSampleSwitchTrack ? path.otherTrackId : measuredTrack(path).trackId;
+        row.streams = !switched
+          ? [stat(path.videoSsrc, measuredTrack(path).trackId, width, slow),
+            stat(siblingSsrc, siblingTrack, widthBeforeGrant ?? 635, slow)]
+          : [stat(siblingSsrc, siblingTrack, deliveredWidth, fast)];
       }
       return row;
     }) });
@@ -1221,6 +1267,46 @@ green: [recoveryScenario({ restoreRankAfterMs: 30000 }), 'PASS', null, null,
       && path.stages[STAGES[2]].unbackedDelivery?.receivedWidth === 960
       && path.stages[STAGES[2]].unbackedDelivery.atMs < path.stages[STAGES[1]].atMs
       && path.ordered), 0],
+  // --- C117-a pair-integrity arms: the sustained-delivery pair is evidence only when BOTH halves are the
+  // measured stream. A reader that completed the pair on width and growth alone credits a one-tick burst
+  // on the measured track by borrowing the next tick's sibling row - the first granted sample would close
+  // P3 on a stream the grant never addressed.
+  secondSampleSwitchTrack: [recoveryScenario({ restoreRankAfterMs: 30000, secondSampleSwitchTrack: true }),
+    'FAIL', STAGES[2], 'DELIVERY-NOT-ON-MEASURED-TRACK',
+    chain => chain.paths.every(path => path.stages[STAGES[2]].offPathDelivery?.trackIdentifier
+      === SCENARIO_PATHS[path.client].otherTrackId
+      && path.stages[STAGES[2]].offPathDelivery?.onMeasuredTrack === false), 3],
+  // Same shape, but the second sample keeps the measured track id and switches SSRC: the track predicate
+  // passes, so the refusal has to come from the path-SSRC predicate and name it.
+  secondSampleSwitchSsrc: [recoveryScenario({ restoreRankAfterMs: 30000, secondSampleSwitchSsrc: true }),
+    'FAIL', STAGES[2], 'DELIVERY-NOT-ON-PATH-SSRC',
+    chain => chain.paths.every(path => path.stages[STAGES[2]].offPathDelivery?.onPathSsrc === false
+      && path.stages[STAGES[2]].offPathDelivery?.onMeasuredTrack === true
+      && !path.stages[STAGES[2]].pathSsrcs.includes(path.stages[STAGES[2]].offPathDelivery.ssrc)), 3],
+  // The capture ends on the first granted sample: the width arrived but no second sample ever did, so the
+  // claim stays refused without either identity refusal - and without the stale-tail label, since nothing
+  // inactive was observed either.
+  secondSampleMissing: [recoveryScenario({ restoreRankAfterMs: 30000, lastTickMs: 30000 }),
+    'FAIL', STAGES[2], 'GRANTED-LAYER-NOT-DELIVERED',
+    chain => chain.paths.every(path => path.stages[STAGES[2]].refused === null
+      && path.stages[STAGES[2]].staleTail === false
+      && path.stages[STAGES[2]].maxReceivedWidth >= 960), 3],
+  // The second sample is present at the target width but its frame counter stopped: the width sits in the
+  // stats while nothing is being delivered, which is the stale-tail shape at the pair level.
+  secondSampleStalled: [recoveryScenario({ restoreRankAfterMs: 30000, secondSampleStalled: true }),
+    'FAIL', STAGES[2], 'STALE-TAIL-NOT-ACTIVE', null, 3],
+  // C117-b: the paint counter must be read from the p3 anchor, not from the restore instant. The burst
+  // banks +90 presented frames before the grant-backed delivery; a reader anchored at restore credits
+  // those toward the 20-frame requirement and closes P4 on a stream that froze the instant the granted
+  // layer arrived. The refusal has to name the anchor it counted from.
+  preP3BurstPaintBanked: [recoveryScenario({ restoreRankAfterMs: 30000, burstAfterRestoreMs: 21000,
+    preP3BurstPaint: true, presentedHoldAfterDelivery: true }),
+    'FAIL', STAGES[3], 'DECODE-STALL',
+    chain => chain.paths.every(path => path.stages[STAGES[2]].ok
+      && path.stages[STAGES[2]].unbackedDelivery?.receivedWidth === 960
+      && path.stages[STAGES[3]].baseFramesAtMs === path.stages[STAGES[2]].atMs
+      && path.stages[STAGES[3]].needPresentedFramesAbove === 1135
+      && path.stages[STAGES[3]].encodedReceivedNotDecoded === false), 3],
   };
 // An arm is accepted only when the chain status, the breaking stage, the reason, the arm-specific check and
 // the gate-failure count all agree with what is declared, so a reader that ignores its stimulus shows up

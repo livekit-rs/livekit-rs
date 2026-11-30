@@ -4,7 +4,7 @@
 // through the same envelope the server emits (`ts\tLEVEL\ttarget\tfile:line\tmessage\t{json}`).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CHAIN_ARMS, DEADLINES, SEED_CAPACITY_BPS, STAGES, RecoveryChainTracker, activeVideoDelivery, alignSampleClock,
+import { CHAIN_ARMS, DEADLINES, P4_FRAMES_AFTER_DELIVERY, SEED_CAPACITY_BPS, STAGES, RecoveryChainTracker, activeVideoDelivery, alignSampleClock,
   bindTransportsToClients, chainArmFailures, chainGateFailures, chainSettled, deadlinesForWindow, engineFromLabel, evaluatePath,
   goAllocation, parseServerRecords, recoveryScenario, replayCapture, runScenario, scenarioCapture,
   SCENARIO_PATHS } from './recovery-chain.mjs';
@@ -451,6 +451,89 @@ test('a granted width on another track or another SSRC is refused by name at P3'
       && stage.offPathDelivery.trackIdentifier === `track-main-${index}`
       && stage.offPathDelivery.ssrc !== SCENARIO_PATHS[index].videoSsrc;
   }), true, 'the delivery carries the measured track id, so only the SSRC can refuse it');
+
+  for (const name of ['secondSampleSwitchTrack', 'secondSampleSwitchSsrc']) {
+    assert.deepEqual([CHAIN_ARMS[name][1], CHAIN_ARMS[name][2], CHAIN_ARMS[name][3]],
+      ['FAIL', STAGES[2], name === 'secondSampleSwitchTrack'
+        ? 'DELIVERY-NOT-ON-MEASURED-TRACK' : 'DELIVERY-NOT-ON-PATH-SSRC'], name);
+  }
+});
+
+test('the sustained pair needs the second sample on the same track and path SSRC, so a takeover stream cannot finish p3', () => {
+  // The pair, not the row, is the evidence: C116's loose check let the *next tick's row* complete a granted
+  // sample regardless of whose stream it was. When the measured stream's one granted sample is followed by a
+  // sibling that takes the layer, the sibling's width and growth closed p3 on a delivery the grant never
+  // addressed - so the second half has to pass the same identity predicates as the first, on both axes.
+  const switchTrack = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, secondSampleSwitchTrack: true }));
+  assert.equal(switchTrack.paths.every(path => path.breakPoint === STAGES[2]
+    && path.reason === 'DELIVERY-NOT-ON-MEASURED-TRACK'), true);
+  assert.equal(switchTrack.paths.every((path, index) => {
+    const stage = path.stages[STAGES[2]];
+    return stage.ok === false && stage.offPathDelivery
+      && stage.offPathDelivery.trackIdentifier === SCENARIO_PATHS[index].otherTrackId
+      && stage.offPathDelivery.onMeasuredTrack === false
+      && (stage.maxReceivedWidth ?? 0) >= 960;
+  }), true, 'the sibling really took the layer - the refusal is about attribution, not absence');
+
+  const switchSsrc = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, secondSampleSwitchSsrc: true }));
+  assert.equal(switchSsrc.paths.every(path => path.breakPoint === STAGES[2]
+    && path.reason === 'DELIVERY-NOT-ON-PATH-SSRC'), true);
+  assert.equal(switchSsrc.paths.every((path, index) => {
+    const stage = path.stages[STAGES[2]];
+    return stage.ok === false && stage.offPathDelivery
+      && stage.offPathDelivery.trackIdentifier === `track-main-${index}`
+      && stage.offPathDelivery.onMeasuredTrack === true && stage.offPathDelivery.onPathSsrc === false
+      && !stage.pathSsrcs.includes(stage.offPathDelivery.ssrc);
+  }), true, 'keeping the measured track id on an SSRC the path never committed must still refuse');
+});
+
+test('a grant whose stream vanishes or freezes at the next sample is not sustained delivery', () => {
+  // The class-(b) shapes: the run ends on the granted sample, or the stream stops advancing the moment the
+  // grant lands. A reader that scores the granted sample alone closes p3 on both (mutation-proven), so the
+  // missing tail and the frozen tail must each name what they saw and what they never saw.
+  const missing = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, lastTickMs: 30000 }));
+  assert.equal(missing.paths.every(path => path.breakPoint === STAGES[2]
+    && path.reason === 'GRANTED-LAYER-NOT-DELIVERED'), true);
+  assert.equal(missing.paths.every(path => {
+    const stage = path.stages[STAGES[2]];
+    return stage.ok === false && stage.refused === null && stage.staleTail === false
+      && (stage.maxReceivedWidth ?? 0) >= 960;
+  }), true, 'the width arrived and nothing was refused - only the absence of any following sample explains the break');
+
+  const stalled = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, secondSampleStalled: true }));
+  assert.equal(stalled.paths.every(path => path.breakPoint === STAGES[2]
+    && path.reason === 'STALE-TAIL-NOT-ACTIVE'), true);
+  assert.equal(stalled.paths.every(path => {
+    const stage = path.stages[STAGES[2]];
+    return stage.ok === false && stage.refused === null && stage.staleTail === true
+      && (stage.maxReceivedWidth ?? 0) >= 960;
+  }), true, 'the frozen tail is a stale tail, not a refusal and not a missing window');
+});
+
+test('p4 counts painted frames from the p3 anchor, so a pre-p3 burst cannot bank toward the threshold', () => {
+  // The restore-anchored baseline let paint burst frames accumulated between restore and p3 sit in the count:
+  // a stream frozen from the delivery onward still closed the chain on frames the grant never caused
+  // (mutation-proven). The baseline is the last tick at or before the p3 instant, and both rows carry the
+  // provenance so a reader can re-apply the rule instead of trusting the number.
+  const green = runScenario(recoveryScenario({ restoreRankAfterMs: 30000 }));
+  assert.equal(green.paths.every(path => path.stages[STAGES[3]].ok
+    && path.stages[STAGES[3]].framesRequiredAfterDelivery === P4_FRAMES_AFTER_DELIVERY
+    && path.stages[STAGES[3]].framesAfterDelivery >= P4_FRAMES_AFTER_DELIVERY
+    && path.stages[STAGES[3]].baseFramesAtMs === path.stages[STAGES[2]].atMs), true,
+    'on the green window the baseline tick is the p3 close instant itself');
+
+  const banked = runScenario(recoveryScenario({ restoreRankAfterMs: 30000, burstAfterRestoreMs: 21000,
+    preP3BurstPaint: true, presentedHoldAfterDelivery: true }));
+  assert.equal(banked.paths.every(path => path.breakPoint === STAGES[3]
+    && path.reason === 'DECODE-STALL'), true);
+  assert.equal(banked.paths.every(path => {
+    const stage = path.stages[STAGES[3]], p3 = path.stages[STAGES[2]];
+    // 1135 is the counter value the fixture holds from the p3 tick onward; the restore-anchored baseline
+    // would read 700 here and let the held value pass.
+    return p3.ok && p3.unbackedDelivery?.receivedWidth === 960
+      && stage.baseFramesAtMs === p3.atMs && stage.needPresentedFramesAbove === 1135
+      && stage.encodedReceivedNotDecoded === false;
+  }), true, 'the baseline is the held counter at the p3 tick - the burst before it is excluded');
 });
 
 test('an unknown measured track id costs the per-track claim only, and a known mismatch names the predicate', () => {
