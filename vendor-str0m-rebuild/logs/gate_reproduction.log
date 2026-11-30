@@ -1,0 +1,19 @@
+# Reconstruction gate re-run for the retired-fixture chain (C114-d)
+
+    cd /private/tmp/c114d-wt && python3 scripts/check-str0m-reconstruction.py \
+        --reference-dir /Users/zoujiaqing/projects/livekit-rs/references/crates/str0m-0.24.1
+    exit 0, status PASS, source_sha256 6de2130d0717cf456bd1bbf2070e99e80bc640f6d0e738472109acc8ab646031,
+    original_file_count 257, exact_file_count 58, 69 sequential patches.
+
+The stdout is byte-identical to the filed receipts/gate_after_retire.json (sha256
+5cc38cc5a3c4694a... on both), so the retirement is reproducible from a second, independent invocation
+rather than only from the run that produced the original receipt.
+
+Two things a reader needs from the invocation itself:
+
+  * A linked worktree has no `references/` checkout (it is a project input, not tracked content), so
+    the default `--reference-dir` misses and the gate raises
+    `ValueError: original input file count differs`. That red is the missing input tree, not the
+    declared chain: pass the reference directory from the primary worktree, as above.
+  * The pyenv interpreter here prints `unsupported hash type blake2b/blake2s` tracebacks on stderr
+    from unrelated stdlib probing. They are non-fatal; the gate exits 0 and its JSON says PASS.

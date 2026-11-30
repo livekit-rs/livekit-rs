@@ -21,9 +21,15 @@ Arms, measured:
                               (the str0m lib carries 890 tests, so the rest show up as `filtered out`;
                               the selection proof is the named test line + the pass count, not a zero
                               filter count).
+           C0b determinism    the pristine folded body run --sample-runs times -> must be green every
+                              time; if the retained test only passes by luck, no red control below means
+                              anything.
            C1 reverse body    literal reverse of the fold's fixture half (hard-coded 1000/1004/1003/1005
-                              restored) -> must go red, because str0m seeds SeqNo::default() randomly in
-                              (1, 2^15-1), so a literal fixture is only green by luck.
+                              restored), run --sample-runs times because str0m seeds SeqNo::default()
+                              randomly in (1, 2^15-1): the arm requires >=1 red and records the split.
+                              A single run of this arm is not evidence either way, which is measured, not
+                              asserted - see logs/fold_c1_seed_flake.log for byte-identical mutations
+                              that came out RED in one run and GREEN in the next.
            C2 flipped assert  literal assertion-constant edit inside the test body -> must go red.
            C3 missing test    the test function deleted from the tree -> the runner must select 0 tests,
                               i.e. the harness reddens instead of silently passing.
@@ -216,6 +222,9 @@ def main() -> int:
     ap.add_argument("--skip-cargo", action="store_true",
                     help="omit arms C/D (compile tier); the byte arms still run")
     ap.add_argument("--cargo-timeout", type=int, default=2400)
+    ap.add_argument("--sample-runs", type=int, default=12,
+                    help="runs per sampled arm (C1 and C0b): the sequence literals meet a per-process "
+                         "random SeqNo seed, so one exit code proves nothing either way")
     args = ap.parse_args()
 
     repo = args.repo.resolve()
@@ -439,16 +448,64 @@ def main() -> int:
             })
             return res
 
+        def sampled(name, mutate_fn, runs, expect, note="", prior_claim=None):
+            """Run the same built binary `runs` times, with the edit applied (mutate_fn) or not (None).
+
+            mutate_fn=None means the pristine folded body. Revert is sha256-verified; the mutated file
+            is never read back. `expect` is ">=1_red" or "all_green".
+            """
+            before = sha(send)
+            txt = send.read_text(encoding="utf-8")
+            new_txt = mutate_fn(txt) if mutate_fn else txt
+            if mutate_fn:
+                assert new_txt != txt, f"{name}: mutation was a no-op"
+                send.write_text(new_txt, encoding="utf-8")
+            mutated = sha(send)
+            obs = [cargo(test_cmd, f"{name}#{n + 1}") for n in range(runs)]
+            if mutate_fn:
+                send.write_text(txt, encoding="utf-8")
+            reverted = sha(send) == before == pristine
+            reds = sum(1 for o in obs if o["exit"] != 0 or not o["selection"]["selected_ok"])
+            verdict_ok = reds >= 1 if expect == ">=1_red" else reds == 0
+            controls.append({
+                "name": name, "expect": expect, "note": note, "prior_claim": prior_claim,
+                "runs": len(obs), "red_runs": reds, "green_runs": len(obs) - reds,
+                "run_outcomes": [{"tag": o["tag"], "exit": o["exit"],
+                                   "result": (o["selection"] or {}).get("result_line")} for o in obs],
+                "verdict_matches_expectation": verdict_ok,
+                "pre_mutation_sha256": before, "mutated_sha256": mutated,
+                "reverted_sha256": sha(send) if reverted else "MISMATCH",
+                "revert_verified_by_sha256": reverted,
+                "mutation_diff": ("".join(list(difflib.unified_diff(
+                    txt.splitlines(keepends=True), new_txt.splitlines(keepends=True),
+                    "folded", name, n=1))[:40])[:2000]) if mutate_fn else "",
+                "observed": obs[-1], "verdict_ok": verdict_ok,
+            })
+            return obs
+
         # C1: literal reverse of the fold's fixture half (hard-coded sequence numbers back).
+        # Sampled, not single-shot: the body asserts against 1000/1004/1003/1005 while str0m seeds
+        # SeqNo::default() randomly in (1, 2^15-1) (src/rtp/id.rs:311), so one exit code says nothing -
+        # measured at logs/fold_c1_seed_flake.log, where byte-identical mutations gave RED in one run
+        # and GREEN in another. The arm is scored on the split across `--sample-runs` runs of the same
+        # built binary: >=1 red proves the literal body is not a reliable pass, 0 red would mean the
+        # fold's literals carry nothing.
+        n_runs = max(1, int(args.sample_runs))
+        sampled("C0b_folded_body_determinism", None, n_runs, "all_green",
+                note="the retained (folded) body derives its sequence literals from next_seq_no(), so it "
+                     f"must pass {n_runs}/{n_runs} times against one random seed per process; a folded "
+                     "body that only passes by luck would make every red control below meaningless")
+
         def rev_body(t):
             return (t.replace("        let base = *stream.next_seq_no();\n", "", 1)
                      .replace("base.into(), 30000", "1000.into(), 30000", 1)
                      .replace("(base + 4).into(),", "1004.into(),", 1)
                      .replace("(base + 3).into(),", "1003.into(),", 1)
                      .replace("base + 5,", "1005,", 1))
-        mutate("C1_reverse_folded_test_body", "red", rev_body,
-               note="SeqNo::default() is random in (1, 2^15-1) (src/rtp/id.rs:311), so the hard-coded "
-                    "literals are only green by luck; the folded body derives them from next_seq_no()")
+        sampled("C1_reverse_folded_test_body", rev_body, n_runs, ">=1_red",
+                note="the un-folded body the retired fixture left behind: with a per-process random "
+                     "SeqNo seed the hard-coded literals cannot be a reliable pass, so the arm requires "
+                     f"at least one red in {n_runs} runs and records the split")
 
         # C2: flipped assertion constant inside the folded body.
         def flip(t):

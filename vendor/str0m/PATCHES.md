@@ -1329,9 +1329,9 @@ The audio arm is not discriminated by them, because the harness never builds a
 subscriber session with audio on a bound m-line, and it is listed as open
 verification for SPEC-0077 C108 rather than claimed as tested.
 
-## C108/C109/C111/C112 retention receipts
+## C108/C109/C111/C112/C114 retention receipts
 
-The vendor chain is seventy sequential patches over fifty-eight changed files on top of
+The vendor chain was seventy sequential patches over fifty-eight changed files (C114-d takes it to sixty-nine; the file count is unchanged by the fold) on top of
 `algesten/str0m 0.24.1 @ 8c4c5284cb11b1e3c82962639cda5b3e95af73e8`.
 `python3 scripts/check-str0m-reconstruction.py` on the finalized tree exits `0` with
 `status: PASS`, `original_file_count: 257`, `exact_file_count: 58`, a
@@ -1369,6 +1369,7 @@ its SHA-256.
 | `data-track-writer-budget.patch` (retired in C111) | `c6c3cd9a9bcb1c52d061117655d868efd4787bab0a763f07f39fb224e014488b` | C111, on the 71-patch tree, red arm = drop only `.set_sctp_max_buffered_amount(usize::MAX)` from `build_rtc` (54 bytes, vendor tree intact): `14 passed; 5 failed; 4 ignored` - three `data_fanout.rs:329` `unreachable!("unbounded aggregate admission cannot return false")` panics, `data_track_latency.rs:207` `left: 120000, right: 200000`, `data_track_latency.rs:405` `remote advertises256KiB; local65535 must not become outbound truncation` | C111, 71-patch tree with the cap raised through the upstream public lever: `19 passed; 0 failed; 4 ignored` on the same filter and `670 passed; 0 failed; 43 ignored` for the whole `--lib` suite; `engine.rs` restored byte-identical (`1b883af6…`) |
 | `original-peer-connection-started.patch` (retired in C112) | `ed935faf661cf82c55e5d9a9f7eb02f43dcff03f8cff10411b09852b139e6e52` | C112, chain shortened to seventy: the seven seam legs report `7 passed; 0 failed`, `rtc-media --lib` `677 passed; 0 failed; 43 ignored` and `rtc-core --lib` `175 passed; 0 failed; 13 ignored`; removing only `is_alive()` from the delivery gate turns the fatal-first-drain and closed-before-first-drain legs red, so the retained caller-side gate is discriminated rather than assumed. | Vendor event restored with the application at HEAD (`logs/armV_run.log`): `6 passed; 1 failed`, because `Transport::drive` stages vendor events into a `VecDeque` sink (`transport.rs:628`) and can `disconnect()` inside the same call (`:606`, `:640`, `:657`), so the boundary reaches the engine after the peer connection was given up and a dead transport is registered. |
 | `snap-answer-requires-local-optin.patch` (retained, decided at product tier in C112-b) | `d80b405c37fdb87bd8a93c3cfdd1dd141bca613cbeedb8868dc4bc2c1f1711fb` | `git apply -R` for this patch alone on the seventy-patch tree (`logs/armK0_withdrawn.log`, exit 101): `cargo test -p rtc-media --lib warp::` reports `5 passed; 2 failed; 1 ignored` - `warp.rs:271` `assertion left == right failed: enable_warp=false answer mismatch: left: true, right: false` and `warp.rs:385` `without warp the answer must not opt into SNAP`, each with `a=sctp-init:AQAAGj+zl2cAEAAA/////8r5LMKACAAGgsA=` on the `m=application` section of an answer the application built with `.set_snap_enabled(false)` (`engine.rs:353`). | `git apply` restores both files byte-identically (`src/change/sdp.rs 58efbeca…`, `tests/sdp-negotiation.rs 2f5c192f…`); `warp::` reports `7 passed; 0 failed; 1 ignored` (`logs/armK1_shipped.log`) and the reconstruction gate exits `0` with `SOURCE.json` still `b5acd282…` (`logs/reconstruction_after_25_ablation.log`). |
+| `original-packet-sender-reserved-counter-fixture.patch` (retired in C114-d, folded into its owner) | `b22f232e6a9258d3fe00b3274d98e095229edd786d55c5f66b141f32d1916d87` | chain position 49 of 70 carried only the rewritten `#[test]` body, so the single-variable removal is the unfolded-owner arm: `src/streams/send.rs` is the one differing file and the clock-anchor test disappears with it (the C3 shape, `test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 889 filtered out`) | C114-d, 69-patch chain: its two hunks now live inside `av1-original-packet-send-padding-and-clock.patch` (`213e98d102cf…`), the replay reports `58/58` patch-touched files identical, the folded test runs green (C0, exit 0, 12/12 runs) and the reconstruction gate exits `0` on 58 exact files |
 
 The retained row above needed the tier move the register asked for, and the vendor tier is
 measurably blind to it: the same sixty-nine-patch tree reports `884 passed; 0 failed; 5 ignored;
@@ -1481,7 +1482,102 @@ exemption. Fixing the assertion means editing vendor source, which moves the
 frozen candidate and re-binds the 72-patch reconstruction digests, so it is
 filed as an open item instead of being folded into this gate.
 
-## Declared patch index (C109-e2, renumbered in C111-b and C112-b)
+## C114-d: the sender-test fixture folds into its owner patch
+
+`original-packet-sender-reserved-counter-fixture.patch` (70-patch chain, position 49) is retired. Its whole
+content was a rewrite of the body of the `#[test]` fn that `av1-original-packet-send-padding-and-clock.patch` adds, plus reliance on
+that patch's `pub fn next_seq_no`, so it is now carried inside that patch. The delivered chain is
+**69 patches over the same 58 patched files** built from the
+257-file published crate, and the replay still lands byte-exact on the
+vendored tree.
+
+**The folded patch is constructed, not authored.**
+`vendor-str0m-rebuild/derive/make_folded_owner.py` unpacks
+`str0m-0.24.1.crate` (sha256 `3e80c4a4ef14…`), applies chain positions
+1..46 and snapshots that tree as `a`
+(`src/streams/send.rs` `ff6fe4b47c47…`); it then applies the old
+#47 and #49 on a copy and snapshots it as `b` (`807a83337c73…`).
+The delivered patch is literally
+
+```
+cd /private/tmp/c114d-fold/foldgen && diff -ruN a b
+```
+
+with the BSD `diff` timestamp suffix trimmed off the `--- `/`+++ ` header lines so the shape matches the
+rest of the chain (`3ddb46387ed4…` ->
+`213e98d102cf…`; for each line beginning '--- ' or '+++ ', keep only the text before the first TAB/space (BSD diff appends a timestamp); verified line-by-line to touch no other line). Output:
+`vendor-str0m-rebuild/inputs/folded-av1-original-packet-send-padding-and-clock.patch`, `4786` bytes,
+sha256 `213e98d102cf633c912764ee39772e69c92f625d4fbd2e8e341010249882501b`, 12 hunks over
+1 file (src/streams/send.rs).
+The self-check in the same receipt replays that one file onto a fresh copy of `a` and compares every tree
+file with `b`: `reproduces_b_byte_exact: True`, so appliability at
+position 47 is measured, not asserted. The hand-written first attempt
+(sha256 `0d786b784276…`)
+aborted `git apply --check` at position 47; `vendor-str0m-rebuild/receipts/fold_proof_nocargo.json`
+keeps that FAIL as the counter-example that motivated this construction.
+
+| arm | claim | measured |
+| --- | --- | --- |
+| A | upstream + 1..46 + folded #47 + the rest, fixture dropped | `58/58` patch-touched files identical, `69` steps applied, `aborted: False`, test function present in `src/streams/send.rs`: True |
+| B | same series, owner NOT folded (archived pre-fold patch) | expected red: only `src/streams/send.rs` differs, and both hunks (1609, 1631) fall inside the test's own line span [1608, 1637] |
+| C0 | the folded tree compiles and the named test runs | exit 0: `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 889 filtered out` for `--exact streams::send::test::explicit_original_packet_holes_and_late_repair_preserve_sender_clock_anchor` (the str0m lib carries 889 other tests, which is what the `filtered out` column reports; selection is proved by the named test line plus `1 passed; 0 failed`) |
+| C0b | the folded body is not seed-lucky | 12/12 runs green on the unedited tree (`red_runs: 0`), so the C0 verdict is a property of the tree and not of one `SeqNo` seed |
+| C1 | reverse the fold's test-body half -> red | 11/12 runs red (last one exit 101: `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out`). The literal this arm restores compares the sequence numbers it generated against a per-process random `SeqNo::default()` seed (`src/rtp/id.rs:311`), so it is *sometimes* green and a single run cannot discriminate; the arm is scored on "at least one red in 12" and `vendor-str0m-rebuild/logs/fold_c1_seed_flake.log` keeps the two opposite outcomes recorded at the identical mutation digest that motivated the change |
+| C2 | flip one assertion constant -> red | exit 101: `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out` |
+| C3 | delete the test function -> the harness must notice | exit 0 with `test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 889 filtered out`: 0 passed, so a bare or wrong filter cannot pass this arm |
+| C4 | vendor-tier visibility control | **prior claim falsified**: restoring `pub(crate) fn next_seq_no` leaves the test green (0 / `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 889 filtered out`), because the test lives in the same crate's `#[cfg(test)] mod test`. The `pub` widening is load-bearing at the workspace tier, not the vendor tier |
+| C5 | the same edit through the real dependency graph | `cargo check -p rtc-media` pristine exit 0 (the control that must pass) -> with the edit exit 101, `error[E0624]: method 'next_seq_no' is private` |
+| C6 | remove the owner patch's sequence reservation gate -> red | exit 101: `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out` |
+| C7 | restore upstream's unconditional clock anchor write -> red | exit 101: `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out` |
+| D | source of truth never moved | 60 files snapshotted before the arms, drift `[]`, ledger drift `[]`, cargo copy at `/private/tmp/c114d-fold/cargo-tree` outside the repo |
+
+Every C control is a literal text edit of `vendor/str0m/src/streams/send.rs` inside the throwaway copy,
+recorded as a unified diff in the receipt, and every one of them hash-verified back to
+`7fff47d651b7…` (`all_controls_reverted_by_sha256:
+True`). The copy was proved to *be* the arm-A replay before anything was
+compiled: `0` files needed copying over the
+rsync'd worktree and `0` mismatched after
+(`byte_equal_after_overlay: True`).
+
+Receipt: `vendor-str0m-rebuild/receipts/fold_proof_after_retire.json`
+(sha256 `c17411bea6e8fe1316cc9ae5b7ce09db6f9909fbbe1d463a0f7fa5cea5549a4d`), construction receipt
+`vendor-str0m-rebuild/receipts/fold_make.json` (sha256 `518ac57784e921dd0419fcf1ec78efa9cef297d92d45d04c6b6f564422861d57`).
+
+**Retirement.** `vendor-str0m-rebuild/derive/retire_fixture_patch.py` replaced the #47 patch bytes with
+the folded file, deleted the fixture patch, and removed the filename from
+`22` `sequential_patches` lists (every entry prefix at or past the fold point),
+so `SOURCE.json` went `b5acd282a3e2…` ->
+`6de2130d0717…` at chain length 70 ->
+69. `vendor_patch_register.py` re-derived on the new chain:
+`58` files, `58` identical,
+`undocumented_drift: 0`,
+`all_identical: True`
+(`vendor-str0m-rebuild/receipts/rebuild_after_retire.json`, sha256 `bec586d978f973f00aa9e708daf9ba3ca84aa892aebde1e9717ace9174ec6937`). The repository gate `python3 scripts/check-str0m-reconstruction.py` exits 0 on the 69-patch chain with `exact_file_count: 58` and `source_sha256: 6de2130d0717…`; `vendor-str0m-rebuild/logs/gate_reproduction.log` records a second, independent invocation on a linked worktree whose stdout is byte-identical to the filed receipt, together with the `--reference-dir` that worktree needs and the non-fatal pyenv `blake2*` stderr noise.
+
+No behaviour disposition is claimed for any other patch by this section: the arms above measure the fold
+and the retired filename only.
+
+**Where this sits in the move-back classification.** The fixture was class A in the weakest sense the
+word is used in this file: it added no behaviour the product consumes, only a `#[test]` body and a
+dependency on `av1-original-packet-send-padding-and-clock.patch`'s `pub fn next_seq_no`. Retiring it therefore removes an input rather than
+moving a behaviour into `rtc-media`, and it is the reason the C111-b/C112-b precedents ("a patch whose
+lever already exists in released API is droppable") do not by themselves cover it - the fixture's lever
+existed only inside another patch's diff, and the fold is what makes the removal safe.
+
+**What this section does *not* change.** `SOURCE.json` still records
+`av1_original_packet_send_padding_and_clock` as `IMPLEMENTED_NOT_RUN`, and the C114-d arms above do not justify a different word: they
+establish that the folded patch *applies, and that its test compiles and runs green in isolation*, not
+that the AV1 send-padding/clock-anchor behaviour is verified against the fixed Go at the runtime tier.
+Re-cutting that status string would move the `SOURCE.json` digest
+(`6de2130d0717…`) that
+`receipts/fold_proof_after_retire.json`, `receipts/rebuild_after_retire.json` and
+`receipts/gate_after_retire.json` were taken against, so the register change is left to the batch that
+closes the runtime axis. The same entry's `fold.measured` still names
+`vendor-str0m-rebuild/receipts/fold_proof_full.json` - the pre-retirement run at the chain-70 head - because
+`retire_fixture_patch.py` writes the fold block before the post-retirement proof exists; the run this
+section reports is `vendor-str0m-rebuild/receipts/fold_proof_after_retire.json` at the chain-69 head.
+
+## Declared patch index (C109-e2, renumbered in C111-b, C112-b and C114-d)
 
 Every patch the chain declares, in reconstruction order, with the `SOURCE.json` key that
 carries it and the status now recorded there. 32 of these filenames appeared nowhere in this
@@ -1489,13 +1585,13 @@ document before the index: a reader could see a behaviour described in prose wit
 able to tell whether a patch file implemented it. C109-e2 published 72 rows; C111-b removed
 `data-track-writer-budget.patch` from the chain and C112-b removed
 `original-peer-connection-started.patch`, so the surviving rows shifted down and the
-table now declares 70. Six names do appear above and are *not* in the chain:
+table now declares 70. C114-d folded `original-packet-sender-reserved-counter-fixture.patch` into `av1-original-packet-send-padding-and-clock.patch` (its owner) and dropped it, so the table now declares 69. Seven names are known to this document and are *not* in the chain:
 `go-red-passthrough-on-negotiated-protected-pt.patch` (retired from the vendor
 tree), `data-track-writer-budget.patch` (retired from the vendor tree in C111-b),
 `original-peer-connection-started.patch` (retired from the vendor tree in C112-b),
 `pion-rtp-header-observation-formatting.patch` (folded into
 `pion-rtp-padding-admission-parity.patch`), `normal-pacing-pre-quantized.patch` and
-`zz-c109-gate-probe.patch` (a gate artefact, not a retained input).
+`zz-c109-gate-probe.patch` (a gate artefact, not a retained input) and `original-packet-sender-reserved-counter-fixture.patch` (carried as index row 49 until C114-d folded it into `av1-original-packet-send-padding-and-clock.patch`, which the section above measures).
 
 | # | patch | SOURCE.json key | status |
 |---:|---|---|---|
@@ -1547,28 +1643,27 @@ tree), `data-track-writer-budget.patch` (retired from the vendor tree in C111-b)
 | 46 | `selected-ice-last-received-observation.patch` | `selected_ice_last_received_observation` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
 | 47 | `av1-original-packet-send-padding-and-clock.patch` | `av1_original_packet_send_padding_and_clock` | IMPLEMENTED_NOT_RUN |
 | 48 | `selected-ice-receive-lifetime-and-restart-epochs.patch` | `selected_ice_receive_lifetime_and_restart_epochs` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 49 | `original-packet-sender-reserved-counter-fixture.patch` | `original_packet_sender_reserved_counter_fixture` | IMPLEMENTED_NOT_RUN |
-| 50 | `selected-ice-timeout-duration-qualification.patch` | `selected_ice_timeout_duration_qualification` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
-| 51 | `receiver-rate-lifetime-identity.patch` | `receiver_rate_lifetime_identity` | IMPLEMENTED_NOT_RUN |
-| 52 | `primary-padding-receive-order.patch` | `primary_padding_receive_order` | IMPLEMENTED_NOT_RUN |
-| 53 | `dd-logical-rtp-rate-bytes.patch` | `dd_logical_rtp_rate_bytes` | IMPLEMENTED_NOT_RUN |
-| 54 | `keyframe-skip-ahead-after-gap.patch` | `keyframe_skip_ahead_after_gap` | VERIFIED_FUNCTIONAL_SUBSCOPE_VP8_VP9_KEYFRAME_RECOVERY |
-| 55 | `rtcp-feedback-intersection.patch` | `rtcp_feedback_intersection` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPUS_NACK_NEGOTIATION |
-| 56 | `answer-in-offer-order.patch` | `answer_in_offer_order` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_ANSWER_CODEC_ORDER |
-| 57 | `nack-throttle-until-keyframe.patch` | `nack_throttle_until_keyframe` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_NACK_THROTTLE |
-| 58 | `media-packet-arrival-counter.patch` | `media_packet_arrival_counter` | VERIFIED_FUNCTIONAL_SUBSCOPE_READ_ONLY_COUNTER |
-| 59 | `livekit-fir-media-ssrc.patch` | `livekit_fir_media_ssrc` | IMPLEMENTED_AUTHENTICATED_PACKET_REGRESSION |
-| 60 | `frame-tracker-packet-events.patch` | `frame_tracker_packet_events` | IMPLEMENTED |
-| 61 | `livekit-publisher-twcc-feedback.patch` | `livekit_publisher_twcc_feedback` | IMPLEMENTED |
-| 62 | `livekit-publisher-twcc-receipt-history.patch` | `livekit_publisher_twcc_receipt_history` | IMPLEMENTED |
-| 63 | `opus-outage-resume.patch` | `opus_outage_resume` | IMPLEMENTED |
-| 64 | `retained-opus-nack-m-lines.patch` | `retained_opus_nack_m_lines` | IMPLEMENTED |
-| 65 | `frame-vp9-logical-rtp-bytes.patch` | `frame_vp9_logical_rtp_bytes` | IMPLEMENTED |
-| 66 | `ice-local-preference-hook.patch` | `ice_local_preference_hook` | IMPLEMENTED |
-| 67 | `go-red-encoder-parity-and-primary-payload-type.patch` | `go_red_encoder_parity_and_primary_payload_type` | IMPLEMENTED |
-| 68 | `pion-rtp-padding-admission-parity.patch` | `pion_rtp_padding_admission_parity` | IMPLEMENTED |
-| 69 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
-| 70 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
+| 49 | `selected-ice-timeout-duration-qualification.patch` | `selected_ice_timeout_duration_qualification` | SOURCE_ONLY_NOT_COMPILED_NOT_RUN |
+| 50 | `receiver-rate-lifetime-identity.patch` | `receiver_rate_lifetime_identity` | IMPLEMENTED_NOT_RUN |
+| 51 | `primary-padding-receive-order.patch` | `primary_padding_receive_order` | IMPLEMENTED_NOT_RUN |
+| 52 | `dd-logical-rtp-rate-bytes.patch` | `dd_logical_rtp_rate_bytes` | IMPLEMENTED_NOT_RUN |
+| 53 | `keyframe-skip-ahead-after-gap.patch` | `keyframe_skip_ahead_after_gap` | VERIFIED_FUNCTIONAL_SUBSCOPE_VP8_VP9_KEYFRAME_RECOVERY |
+| 54 | `rtcp-feedback-intersection.patch` | `rtcp_feedback_intersection` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPUS_NACK_NEGOTIATION |
+| 55 | `answer-in-offer-order.patch` | `answer_in_offer_order` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_ANSWER_CODEC_ORDER |
+| 56 | `nack-throttle-until-keyframe.patch` | `nack_throttle_until_keyframe` | VERIFIED_FUNCTIONAL_SUBSCOPE_OPT_IN_NACK_THROTTLE |
+| 57 | `media-packet-arrival-counter.patch` | `media_packet_arrival_counter` | VERIFIED_FUNCTIONAL_SUBSCOPE_READ_ONLY_COUNTER |
+| 58 | `livekit-fir-media-ssrc.patch` | `livekit_fir_media_ssrc` | IMPLEMENTED_AUTHENTICATED_PACKET_REGRESSION |
+| 59 | `frame-tracker-packet-events.patch` | `frame_tracker_packet_events` | IMPLEMENTED |
+| 60 | `livekit-publisher-twcc-feedback.patch` | `livekit_publisher_twcc_feedback` | IMPLEMENTED |
+| 61 | `livekit-publisher-twcc-receipt-history.patch` | `livekit_publisher_twcc_receipt_history` | IMPLEMENTED |
+| 62 | `opus-outage-resume.patch` | `opus_outage_resume` | IMPLEMENTED |
+| 63 | `retained-opus-nack-m-lines.patch` | `retained_opus_nack_m_lines` | IMPLEMENTED |
+| 64 | `frame-vp9-logical-rtp-bytes.patch` | `frame_vp9_logical_rtp_bytes` | IMPLEMENTED |
+| 65 | `ice-local-preference-hook.patch` | `ice_local_preference_hook` | IMPLEMENTED |
+| 66 | `go-red-encoder-parity-and-primary-payload-type.patch` | `go_red_encoder_parity_and_primary_payload_type` | IMPLEMENTED |
+| 67 | `pion-rtp-padding-admission-parity.patch` | `pion_rtp_padding_admission_parity` | IMPLEMENTED |
+| 68 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
+| 69 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
 
 * 7 entries still carry a not-compiled status while their patch sits in the chain
   above (`ice_nomination_acceptance_waits`, `vp9_temporal_component_packetization`, `vp9_original_reference_translation`, `actual_transport_fallback_observations`, `selected_ice_last_received_observation`, `selected_ice_receive_lifetime_and_restart_epochs`, `selected_ice_timeout_duration_qualification`). Those labels predate the current chain, so each needs a human

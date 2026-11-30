@@ -1,0 +1,40 @@
+# The single-run C1 control is seed-dependent: measured, not assumed
+
+Two runs of derive/fixture_fold_proof.py applied byte-identical mutations to the same tree shape and
+got opposite C1 outcomes:
+
+  receipts/fold_proof_full.json        repo_head 2fbb835 (pre-retirement chain, 70 patches)
+      C1 mutated_sha256 61bc8d2ac4ed50f8a29b6ed34f1ee1788ff725aa9f9ddba7bb805529076a2217
+      exit 101, "assertion `left == right` failed: reserved unknown holes are never reused after late repair"  -> RED
+  logs/fold_proof_c1_flake.json (= receipts/fold_proof_after_retire.json as first produced)
+      repo_head 8fa55068c46ec5d4bebae7be1097820e1fa7145a (post-retirement chain, 69 patches)
+      C1 mutated_sha256 61bc8d2ac4ed50f8a29b6ed34f1ee1788ff725aa9f9ddba7bb805529076a2217   <- identical bytes
+      exit 0, "1 passed; 0 failed"                                                                -> GREEN
+
+Every other control matched in both runs, and both runs reverted send.rs to
+7fff47d651b7e25640fbc5c85681ff80520513cee5537be6bda570d3ebf4d50f by digest, so this is not a mutation that failed to apply:
+the reverse-folded body asserts against hard-coded 1000/1004/1003/1005 while str0m seeds
+`SeqNo::default()` randomly in (1, 2^15-1) (src/rtp/id.rs:311), so whether that body reddens is a
+property of the per-process seed, not of the patch.
+
+Disposition: C1 becomes a sampled arm (k runs of the same built binary, scored on the red/green split,
+>=1 red required) and a pristine-body sample arm (k runs, 0 red required) is added next to it, so the
+fold's claim - the derived `base` is what makes the test deterministic - is measured rather than read
+off one exit code. That run is receipts/fold_proof_after_retire.json as filed.
+
+Measured split from the re-run (receipts/fold_proof_after_retire.json, repo_head 8fa5506, 69-patch
+chain, --sample-runs 12, one built binary per arm, verdict PASS, 8/8 controls):
+
+  C0b_folded_body_determinism   12 runs of the retained folded body -> 0 red / 12 green
+  C1_reverse_folded_test_body   12 runs of the mutated body (61bc8d2a...) -> 11 red / 1 green
+
+The green run is the same shape as the pre-retirement RED one, only inverted: the retired literal body
+compares `*stream.next_seq_no()` against 1005, and the counter it lands on depends on whether the
+process' random SeqNo seed sits below the literals (then the literal writes advance it to 1005 and the
+arm passes) or at/above them (then the `if self.seq_no <= seq_no` reservation gate rejects the stale
+writes and the assertion reads e.g. `left: 14254 right: 1005`). So a single run of the *negative*
+control can come out green without the fold being wrong, which is what happened at the first
+post-retirement run, and a single run can come out red for the pre-retirement tree, which is what the
+filed older receipt recorded. The folded body has no such dependence: its literals are derived from
+next_seq_no() before any write, so 12/12 green is the determinism claim, and ">=1 red in 12" is the
+discrimination claim. Both are now scored from samples.
