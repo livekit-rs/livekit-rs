@@ -182,6 +182,11 @@ function rustAllocationRows(line, at) {
     return [];
   }
   const caps = ((record.caps ?? '').match(/-?\d+/g) ?? []).map(Number);
+  // `slots` is the (mid, track sid) pair list in `caps` order (published by forward.rs next to the caps),
+  // so a cap belongs to a named track instead of to the transport position. The row carries the sid the
+  // reader attributes grants by; slotless rows keep the positional label.
+  const slots = [...String(record.slots ?? '').matchAll(/\("([^"]*)", "([^"]*)"\)/g)]
+    .map(match => ({ mid: match[1], sid: match[2] }));
   // `capacity_bps` is the committed channel capacity for this transport at the moment of the pass
   // (crates/rtc-feedback/src/feedback.rs `committed`), filed as evidence next to the request series.
   // The pinned Go has no equivalent field in `stream allocation:`, so it stays undefined there and
@@ -193,9 +198,10 @@ function rustAllocationRows(line, at) {
   return triplets.map((triplet, index) => {
     const resolved = triplet[2];
     const cap = caps[index] ?? -1;
+    const slot = slots[index] ?? null;
     return {
       atMs: at, mode: 'alloc cost sample', participant: `transport-${record.transport}`,
-      track: `layer-${index}`, IsDeficient: record.deficient === true, capacityBps,
+      track: slot?.sid ?? `layer-${index}`, slot, IsDeficient: record.deficient === true, capacityBps,
       BandwidthNeeded: Math.max(...resolved),
       BandwidthRquested: cap >= 0 && resolved[cap] !== undefined ? resolved[cap] : 0,
       TargetLayer: { Spatial: cap, Temporal: 0 },
@@ -941,11 +947,29 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       // and the old 5%-staircase-on-the-sum arm saw 0 up-steps in 26 qualified samples on a server
       // that demonstrably responded.
       const recoveryLog = allocatorLogRecords(process.env.INTEROP_SERVER_LOG);
-      const recoveryRecords = (Array.isArray(recoveryLog) ? recoveryLog : []).map(record => ({
-        key: record.participant, atMs: record.atMs, requestedBps: record.BandwidthRquested ?? 0,
+      const recoveryLogRows = Array.isArray(recoveryLog) ? recoveryLog : [];
+      // Paths are named by their nominal source, not by transport position: a Rust row names the (mid,
+      // sid) slot each cap belongs to, so when one transport's rows unanimously name one sid the path key
+      // is that sid and the same records the chain reader attributes by named slot are grouped the same
+      // way here. A transport with no slots, or rows naming more than one sid, falls back to the transport
+      // key (the old grouping) so nothing silently changes meaning; the mapping is filed on the row so a
+      // reader can re-apply either basis.
+      const sidByTransport = new Map();
+      for (const record of recoveryLogRows) {
+        if (!record.participant?.startsWith('transport-') || !record.slot?.sid) continue;
+        const current = sidByTransport.get(record.participant);
+        if (current === undefined) sidByTransport.set(record.participant, record.slot.sid);
+        else if (current !== record.slot.sid) sidByTransport.set(record.participant, null);
+      }
+      const pathKeyOf = participant => sidByTransport.get(participant) || participant;
+      const recoveryRecords = recoveryLogRows.map(record => ({
+        key: pathKeyOf(record.participant), transport: record.participant, atMs: record.atMs,
+        requestedBps: record.BandwidthRquested ?? 0,
         targetRank: allocatorTargetRank(record.TargetLayer), capacityBps: record.capacityBps,
         deficient: record.IsDeficient === true,
       }));
+      const pathKeys = Object.fromEntries([...new Set(recoveryLogRows.map(record => record.participant))]
+        .map(participant => [participant, pathKeyOf(participant)]));
       // The window is the client-side recovery wait plus the observation slack after it; the dip is
       // scored across the whole impaired-plus-recovery period, not up to the restore: in the filed Go
       // leg the wall lands at t=0 and the deepest cut (Spatial 2/T 3 -> Spatial 1/T 1, 312,592bps
@@ -957,7 +981,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const recovery = { windowMs: RECOVERY_WINDOW_MS, arms: recoveryArms, capacitySamples: recoveryCapacity.length,
         capacityFirst: recoveryCapacity[0] ?? null, capacityLast: recoveryCapacity.at(-1) ?? null,
         capacityMax: recoveryCapacity.length ? Math.max(...recoveryCapacity) : null, capacityUpSteps: recoverySteps,
-        restoreAtMs, gaugeStaircase, progress: recoveryProgress,
+        restoreAtMs, gaugeStaircase, progress: recoveryProgress, pathKeys,
         certifiedBy: recoveryProgress.status === 'PASS' ? 'per-path-allocator-records'
           : gaugeStaircase ? 'aggregate-gauge-staircase' : recoveryProgress.status,
         allocatorLogSource: process.env.INTEROP_SERVER_LOG ?? null,

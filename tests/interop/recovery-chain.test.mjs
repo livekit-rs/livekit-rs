@@ -6,7 +6,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CHAIN_ARMS, SEED_CAPACITY_BPS, STAGES, RecoveryChainTracker, activeVideoDelivery, alignSampleClock,
   bindTransportsToClients, chainArmFailures, chainGateFailures, chainSettled, engineFromLabel, evaluatePath,
-  goAllocation, recoveryScenario, replayCapture, runScenario, scenarioCapture, SCENARIO_PATHS } from './recovery-chain.mjs';
+  goAllocation, parseServerRecords, recoveryScenario, replayCapture, runScenario, scenarioCapture,
+  SCENARIO_PATHS } from './recovery-chain.mjs';
 import { CONTROLS, runControls, selftestCaptures } from './chain-record-controls.mjs';
 
 const rtp = (ssrc, frames, width) => ({ type: 'inbound-rtp', ssrc, framesReceived: frames, frameWidth: width });
@@ -109,6 +110,91 @@ test('a read that begins at the restore instant is not credited with seeing the 
   assert.equal(withGrants.stages[STAGES[3]].probative, false);
   assert.equal(withGrants.stages[STAGES[2]].ok, true);
   assert.equal(withGrants.aligned, false);
+});
+
+test('commit rows carry the stream inventory with the generation the server already emits', () => {
+  const line = '2026-12-01T00:00:00.000Z\tINFO\tlk\tfeedback.rs:1\tremote feedback sample\t'
+    + '{"committed_capacity_bps": "60000", "receiver_estimate_bps": "55000", "streams": '
+    + '"[(\\"3\\", 1621991832, 0, 1, 12, 0, 240, true, true), (\\"2\\", 999, 4242)]"}';
+  const { commits } = parseServerRecords([line]);
+  assert.equal(commits.length, 1);
+  assert.equal(commits[0].committedBps, 60000);
+  assert.deepEqual(commits[0].ssrcs, [1621991832, 999]);
+  assert.deepEqual(commits[0].streams, [
+    { mid: '3', ssrc: 1621991832, rtx: 0, generation: 1 },
+    { mid: '2', ssrc: 999, rtx: 4242, generation: null },
+  ]);
+});
+
+// The source chain is recorded on every path, verdict-affecting nowhere, so the fixture deliberately
+// fails at P1 (no completions) and the asserts below ride a FAIL row.
+const sourceChainFixture = ({ genPost = 1, postRestoreSsrc = 222, congestionSsrc = null, midPost = '3',
+  measured = { sid: 'TR_A' } } = {}) => {
+  const wall = 1_800_000_000_000;
+  const restore = wall + 18000;
+  const grants = [
+    { atMs: wall - 8000, client: 0, engine: 'rust', slots: [{ mid: '3', sid: 'TR_A' }], caps: [2], rank: 2, capSlots: 1,
+      deficient: false, costBps: 1800000 },
+    { atMs: wall + 2000, client: 0, engine: 'rust', slots: [{ mid: '3', sid: 'TR_A' }], caps: [0], rank: 0, capSlots: 1,
+      deficient: true, costBps: 1800000 },
+    { atMs: restore + 5000, client: 0, engine: 'rust', slots: [{ mid: '3', sid: 'TR_A' }], caps: [2], rank: 2, capSlots: 1,
+      deficient: false, capacityBps: 60000 },
+  ];
+  const commits = [
+    { client: 0, atMs: wall - 8000, ssrcs: [111], streams: [{ mid: '3', ssrc: 111, rtx: 0, generation: 0 }],
+      committedBps: 4000000 },
+    { client: 0, atMs: wall + 2000, ssrcs: [111], streams: [{ mid: '3', ssrc: 111, rtx: 0, generation: 0 }],
+      committedBps: 20000 },
+    ...(congestionSsrc ? [{ client: 0, atMs: wall + 10000, ssrcs: [congestionSsrc],
+      streams: [{ mid: '3', ssrc: congestionSsrc, rtx: 0, generation: 0 }], committedBps: 20000 }] : []),
+    { client: 0, atMs: restore + 5000, ssrcs: [postRestoreSsrc],
+      streams: [{ mid: midPost, ssrc: postRestoreSsrc, rtx: 0, generation: genPost }], committedBps: 60000 },
+  ];
+  const observed = Array.from({ length: 60 }, (_, i) => ({ atMs: wall - 20000 + i * 1000, ssrc: 222,
+    receivedWidth: i < 50 ? 318 : 960, framesDelta: 8, receivedFrames: 100 + i * 8,
+    presentedFrames: 400 + i * 15, presentedWidth: i < 50 ? 318 : 960 }));
+  return evaluatePath({ client: 0, baseline: { layerWidths: [318, 635, 960], widthPre: 960 },
+    wallAtMs: wall, restoreAtMs: restore, deadlines: {}, observed, measured,
+    records: { commits, grants, completions: [], bindings: [] } });
+};
+
+test('the source chain names the stream the breakpoints rode, from the named slot and the commits', () => {
+  const out = sourceChainFixture();
+  assert.equal(out.source.sid, 'TR_A');
+  assert.equal(out.source.mid, '3');
+  assert.equal(out.source.midBasis, 'named-slot');
+  assert.equal(out.source.generation, 0);
+  assert.equal(out.source.generationPost, 1);
+  assert.equal(out.source.generationBumped, true);
+  assert.equal(out.source.ssrc, 222);
+  assert.equal(out.source.ssrcInCommits, true);
+  assert.equal(out.source.deliverySsrcInPostRestoreCommits, true);
+  // The bookkeeping must not move the verdict: no completions, so P1 breaks exactly as before.
+  assert.equal(out.status, 'FAIL');
+  assert.equal(out.breakPoint, STAGES[0]);
+  // The P2 re-grant names the slot it rode.
+  assert.equal(out.stages[STAGES[1]].sid, 'TR_A');
+  assert.equal(out.stages[STAGES[1]].mid, '3');
+});
+
+test('the source chain names each residual instead of reading recovery into an uncommitted stream', () => {
+  const still = sourceChainFixture({ genPost: 0 });
+  assert.equal(still.source.generationBumped, false, 'a mutant that drops the restart must not read as bumped');
+  // The delivery rode a commit, but under a different mid than the named slot: mid-scoped membership is
+  // false even though a post-restore commit on this path carries the ssrc.
+  const offMid = sourceChainFixture({ midPost: '2' });
+  assert.equal(offMid.source.ssrc, 222);
+  assert.equal(offMid.source.ssrcInCommits, false);
+  assert.equal(offMid.source.deliverySsrcInPostRestoreCommits, true);
+  // Delivery credited, but no post-restore commit names the ssrc that delivered it.
+  const unnamed = sourceChainFixture({ postRestoreSsrc: 111, congestionSsrc: 222 });
+  assert.equal(unnamed.source.ssrc, 222);
+  assert.equal(unnamed.source.ssrcInCommits, true);
+  assert.equal(unnamed.source.deliverySsrcInPostRestoreCommits, false);
+  const anonymous = sourceChainFixture({ measured: null });
+  assert.equal(anonymous.source.sid, null);
+  assert.equal(anonymous.source.mid, null);
+  assert.equal(anonymous.source.midBasis, null);
 });
 
 test('a path the wall never depressed is recorded as unavailable, not as an aligned chain', () => {

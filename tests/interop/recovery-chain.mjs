@@ -48,10 +48,13 @@ export const SEED_CAPACITY_BPS = 100_000_000;
 // tie-break has to read the label's side rather than equal it.
 export const engineFromLabel = label => /(^|[-_])go([-_]|$)/i.test(String(label ?? '')) ? 'go' : 'rust';
 const TS = line => Date.parse(line.slice(0, line.indexOf('\t')));
-// Inventory/stream tuples are (mid, ssrc, rtx, ...). A probe owner can be an RTX SSRC, so RTX values map
-// back to the primary SSRC that browser stats actually report; rtx 0 means "no RTX stream".
-const tuples = text => [...String(text ?? '').matchAll(/\("(\d+)", (\d+), (\d+)/g)]
-  .map(match => ({ mid: match[1], ssrc: Number(match[2]), rtx: Number(match[3]) }));
+// Inventory/stream tuples are (mid, ssrc, rtx, generation, ...). A probe owner can be an RTX SSRC, so RTX
+// values map back to the primary SSRC that browser stats actually report; rtx 0 means "no RTX stream".
+// `generation` (4th, present since the inventory existed) names the send stream: forwarding restarts on a
+// congestion wall bump it, so pre/post-restore generations tie the recovery to the stream it rode.
+const tuples = text => [...String(text ?? '').matchAll(/\("(\d+)", (\d+), (\d+)(?:, (\d+))?/g)]
+  .map(match => ({ mid: match[1], ssrc: Number(match[2]), rtx: Number(match[3]),
+    generation: match[4] !== undefined ? Number(match[4]) : null }));
 const int = value => {
   const n = typeof value === 'number' ? value : Number(/(-?\d+)/.exec(String(value ?? ''))?.[1]);
   return Number.isFinite(n) ? n : undefined;
@@ -98,9 +101,10 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
     if (message.includes('remote feedback sample')) {
       const committed = int(record.committed_capacity_bps);
       if (committed === undefined) continue;
-      const clients = [...new Set(tuples(record.streams).map(tuple => clientOfSsrc(tuple.ssrc)).filter(v => v !== undefined))];
+      const streams = tuples(record.streams);
+      const clients = [...new Set(streams.map(tuple => clientOfSsrc(tuple.ssrc)).filter(v => v !== undefined))];
       commits.push({ atMs, engine, client: clients.length === 1 ? clients[0] : null,
-        ssrcs: tuples(record.streams).map(tuple => tuple.ssrc), committedBps: committed,
+        ssrcs: streams.map(tuple => tuple.ssrc), streams, committedBps: committed,
         estimateBps: int(record.receiver_estimate_bps) });
       continue;
     }
@@ -340,17 +344,18 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
   if (missing.length) return { client, status: 'INSUFFICIENT', breakPoint: null, reason: missing.join('+'),
     lastObservedAtMs: ticks.at(-1)?.atMs ?? null, stages: {}, sources, unavailable: [] };
   // A grant belongs to this path's measured track only if the record says so: Go names the track on every
-  // allocation row, Rust names the slot list, and one managed video track leaves no room for doubt.
+  // allocation row, Rust names the slot list, and one managed video track leaves no room for doubt. The
+  // matched slot is kept so the P2 row can name the (mid, sid) the re-grant rode.
   const slotOf = row => {
-    if (row.engine === 'go') return { rank: row.rank ?? null, basis: row.track ? 'per-track-record' : 'single-track' };
+    if (row.engine === 'go') return { rank: row.rank ?? null, basis: row.track ? 'per-track-record' : 'single-track', slot: null };
     if (!row.slots?.length) {
-      if ((row.capSlots ?? 0) > 1) return { rank: null, basis: 'slots-unattributed' };
-      return { rank: row.rank ?? null, basis: 'single-slot' };
+      if ((row.capSlots ?? 0) > 1) return { rank: null, basis: 'slots-unattributed', slot: null };
+      return { rank: row.rank ?? null, basis: 'single-slot', slot: null };
     }
-    if (!measured?.sid) return { rank: null, basis: 'slots-unattributed' };
+    if (!measured?.sid) return { rank: null, basis: 'slots-unattributed', slot: null };
     const index = row.slots.findIndex(slot => slot.sid === measured.sid);
-    return index >= 0 ? { rank: row.caps?.[index] ?? null, basis: 'named-slot' }
-      : { rank: null, basis: 'track-not-managed' };
+    return index >= 0 ? { rank: row.caps?.[index] ?? null, basis: 'named-slot', slot: row.slots[index] }
+      : { rank: null, basis: 'track-not-managed', slot: null };
   };
   const rankOf = row => slotOf(row).rank;
   const rankPre = Math.max(-1, ...pathGrants.filter(row => row.atMs < wallAtMs && rankOf(row) !== null).map(rankOf));
@@ -454,6 +459,7 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
     && ((rankOf(grantAtRestore) ?? -1) < rankPre || grantAtRestore.deficient === true);
   stages[STAGES[1]] = p2 ? { ok: true, probative: p2Probative, atMs: p2.row.atMs, rank: p2.rank,
     capacityBps: p2.row.capacityBps, engine: p2.row.engine, attribution: p2.basis,
+    sid: p2.slot?.sid ?? null, mid: p2.slot?.mid ?? null,
     capSlots: p2.row.capSlots ?? null }
     : { ok: false, probative: p2Probative, rankPre, costPreBps: costPre, capacityCeilingBps: ceiling,
       recordsAfterRestore: afterRestore.length, slotBasis: p2Basis, capSlots: Math.max(0, ...afterRestore.map(row => row.capSlots ?? 1)),
@@ -600,8 +606,36 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
   // subscriber probe record, a seed-pinned path has no detector-owned capacity), so the stage is not
   // counted as an event.
   const nonProbative = STAGES.filter(stage => !unavailable.includes(stage) && !reached.includes(stage));
+  // Source chain: name the nominal stream the four breakpoints rode, from the records themselves rather
+  // than from transport position. The named slot (mid, sid) of the measured track gives the mid; the
+  // commits' stream inventory for that mid gives the SSRCs and generations it carried before the wall and
+  // after the restore (a forwarding restart on the wall bumps the generation); the P3 delivery gives the
+  // SSRC those frames arrived on. Recorded on every path - verdict-affecting nowhere: a closed chain whose
+  // delivery SSRC never rode a post-restore commit is exactly the residual this chain has to keep visible.
+  const namedSlots = pathGrants.flatMap(row => (measured?.sid ? (row.slots ?? [])
+    .filter(slot => slot.sid === measured.sid).map(slot => ({ ...slot, atMs: row.atMs })) : []));
+  const namedMid = namedSlots.length ? namedSlots.at(-1).mid : null;
+  const midStreams = namedMid ? pathCommits.flatMap(row => (row.streams ?? [])
+    .filter(tuple => tuple.mid === namedMid).map(tuple => ({ ...tuple, atMs: row.atMs }))) : [];
+  const genPre = Math.max(-1, ...midStreams.filter(tuple => tuple.atMs < wallAtMs)
+    .map(tuple => tuple.generation ?? -1));
+  const genPost = midStreams.filter(tuple => tuple.atMs > restoreAtMs)
+    .map(tuple => tuple.generation).filter(generation => generation !== null);
+  const deliveredSsrc = p3?.ssrc ?? null;
+  const postRestoreCommits = pathCommits.filter(row => row.atMs > restoreAtMs);
+  const postRestoreSsrcs = new Set(postRestoreCommits.flatMap(row => (row.streams?.length
+    ? row.streams.map(tuple => tuple.ssrc) : row.ssrcs ?? [])));
+  const source = { sid: measured?.sid ?? null, mid: namedMid,
+    midBasis: namedMid !== null ? 'named-slot' : null, ssrc: deliveredSsrc,
+    ssrcInCommits: deliveredSsrc === null || !pathCommits.length ? null
+      : namedMid ? midStreams.some(tuple => tuple.ssrc === deliveredSsrc) : pathSsrcs.has(deliveredSsrc),
+    deliverySsrcInPostRestoreCommits: deliveredSsrc === null || !postRestoreCommits.length ? null
+      : postRestoreSsrcs.has(deliveredSsrc),
+    generation: genPre >= 0 ? genPre : null, generationPost: genPost.length ? Math.max(...genPost) : null,
+    generationBumped: genPre >= 0 && genPost.length ? Math.max(...genPost) > genPre : null,
+    commitsNamed: midStreams.length };
   return { client, status, breakPoint, reason, invertedPair, unavailable, nonProbative, ordered, samplingMs,
-    measuredTrackSid: measured?.sid ?? null, measuredTrackId: measured?.trackId ?? null,
+    measuredTrackSid: measured?.sid ?? null, measuredTrackId: measured?.trackId ?? null, source,
   lastObservedAtMs: lastAt,
   aligned: status === 'PASS' && reached.length === STAGES.length, overdue: typeof breakPoint === 'string'
     && stageDeadline(deadlines, breakPoint) !== null && lastAt - restoreAtMs >= stageDeadline(deadlines, breakPoint),
