@@ -1041,6 +1041,50 @@ Dated receipts are left as written. This file's C109-f6 and C109-e2 prose (the `
 The one consequence a reader has to carry: from patch 21 onward, any "chain position #N of 72"
 phrased in a dated receipt is one lower in the current chain than it was then.
 
+### Browser-tier confirmation of the same retirement (C114-d)
+
+The C111-b ablation above is compile-tier: five `rtc-media` arms and three failure mechanisms.
+`livekit-rs-docs/evidence/2026-11-30/spec0077-c114-vendor-rebuild/patch20_arms/` re-measures the
+same single-variable ablation through the launched browser tier on the current candidate, because the
+review asked for a real SDK load and real received data rather than a library test. Twenty legs, five
+per arm, one harness revision (`c114d2-2`), one pinned bundle: PRE is `7633fe14` with patch 20 still
+applied, CUR is `d68c997` with the public-API call, NEG is `d68c997` with that one call deleted, GO is
+the fixed v1.13.10 oracle. The only source difference between CUR and NEG is
+`crates/rtc-media/src/engine.rs`: `builds/worktree_porcelain.txt` records `git status --porcelain` per
+arm worktree, and restricted to `crates/`, `Cargo.toml` and `Cargo.lock` PRE and CUR are clean while NEG
+shows that one file. That harness revision is now the committed one at
+`tests/interop/patch20-sctp-boundary/` (`run.mjs` `e7797b9109583973…`, `probe.mjs` `effad95de7498cfb…`),
+so the filed tuple and the repository bytes are the same; the directory README records the measured
+config digests and their port shift.
+
+Out of 160 SCTP chunks / 40 messages on a per-sender FIFO data track, received chunks sorted per arm:
+PRE `[149,149,154,160,160]`, CUR `[110,144,152,152,159]`, GO `[119,149,160,160,160]`, NEG
+`[0,0,0,0,53]`. Messages: PRE `[34,35,38,40,40]`, CUR `[22,33,35,37,39]`, GO `[21,36,40,40,40]`, NEG
+`[0,0,0,0,4]`. The gate row records only the first five panic lines the harness keeps (a sample, never
+a count), so this batch re-counted the archived logs themselves: every NEG leg carries exactly 7
+`panicked at` lines, all at `crates/rtc-media/src/data_fanout.rs:329:26` - the same
+`unreachable!("unbounded aggregate admission cannot return false")` the compile-tier arm fires - and no
+non-NEG leg carries one; the publisher's own push settles 40/40 on all twenty legs, so the loss is in
+the fan-out, not the write call. All 20 legs load the pinned bundle: the page-side `crypto.subtle`
+digest is byte-exact `fb646f2260d84f91…` over 610302 B (re-hashed from disk in the same batch), and the
+independent CDP view agrees on the same object with the `text/javascript` charset re-encode applied
+(`feece504ca3062fc…`, +10 B). `loaded_bundle_matched` is the conjunction of the two, which is what makes
+"real SDK" more than a claim about `node_modules`.
+
+Two things this adds rather than repeats. First, the budget is quantitatively exceeded, not merely
+removed: the publisher-side peak `bufferedAmount` is 256768 B on every leg, about twice the 128 KiB
+`DEFAULT_MAX_BUFFERED_AMOUNT` that stands whenever the released call is absent, so the burst could not
+have been admitted under that transport default. Second, the SDK-load recorders themselves were
+falsified: blinding either recorder (`CTRL-1` CDP, `CTRL-3` page-side) turns `matched` false while the
+surviving clause still reports the pinned bytes, and serving a one-byte-perturbed copy (`CTRL-2`) moves
+both digests off `fb646f22…` and fails the leg - so the `MATCH` above is a discriminating observation,
+not a fixed string.
+
+Scope stays as C111-b left it. CUR is not claimed tighter than PRE (two PRE legs reach 160/40, no CUR
+leg does); the claim is that with the released call present the guard never fires and with it absent it
+fires every time. The vendor tier still cannot run `tests/data-channel.rs`, so nothing here comes from
+the fork's own integration tests.
+
 ## Proposed patch21: SCTP source options and local advertised capability
 
 Adds default-preserving optional association congestion controls and local SDP advertisement, consumed by the application fixed source configuration. All original20 patches retained byte-for-byte. Local advertised65535 does not alter negotiated remote outbound maximum or impose association-wide65535 reassembly failure. SNAP local INIT transport agrees with selected options. Exact file table/reconstruction in SOURCE is source identity, not executed behavior.

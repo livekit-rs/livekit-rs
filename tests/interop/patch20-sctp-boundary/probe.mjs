@@ -22,6 +22,7 @@
  *  refusal shows up as a measured gap pattern instead of an assumption.
  *  Usage: called by run.mjs, which owns the server process: runProbe(opts) -> report. */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -120,8 +121,22 @@ function mkPayload(seq, size) {
 function seqOf(buf) { return new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(0, false); }
 `;
 
+/** The pinned browser bundle this lane is contracted to measure against
+ *  (livekit-client 2.23.0 dist/livekit-client.umd.js in tests/interop/node_modules).
+ *  Hard-coded so that a silently different installed dependency reddens the gate rather
+ *  than being accepted because the two self-computed digests still agree with each other. */
+const EXPECTED_PINNED_BUNDLE_SHA256 = 'fb646f2260d84f91238d0a2dc10726c456631d6a26c7cafc43cfee5959b4d31d';
+const EXPECTED_PINNED_BUNDLE_BYTES = 610302;
+
 /** bump whenever arm semantics change, so a receipt can be traced to the code that made it */
-const PROBE_REV = 'c112a-3';
+// c114d2-1: identical arms, thresholds and counts as c112a-3. The only additions are passive
+// identity recording (browser build + the digest of the SDK bytes the page actually received)
+// and a control switch that serves an explicitly named perturbed bundle copy when
+// C114D2_BUNDLE_PATH is set, which exists solely to prove that recorder can go red.
+// c114d2-2: the bundle recorder gains two byte-exact views. The measured legs are unchanged;
+// only the identity clauses around the /sdk.js load are stricter (see captureBundleIdentity).
+const PROBE_REV = 'c114d2-2';
+const RECORDER_REV = 'c114d2-2';
 
 const PAGE = `<!doctype html>
 <script src="/sdk.js"></script>
@@ -278,7 +293,9 @@ export async function runProbe(opts = {}) {
   // A receipt that dies mid-arm is only usable if it says which page disappeared and when, so
   // page and browser lifecycle is recorded rather than inferred from a stack line.
   const watchdog = { created: [], closed: [], crashed: [], browser_disconnected: null };
-  let host, browser; const pages = {};
+  // `context` joins host/browser at function scope for the same reason as the recorder state
+  // below: a const declared inside the try block is invisible to the probe defined before it.
+  let host, browser, context; const pages = {};
 
   const mkTok = async (identity, admin) => {
     const t = admin ? new AccessToken(key, secret) : new AccessToken(key, secret, { identity });
@@ -287,13 +304,114 @@ export async function runProbe(opts = {}) {
     return t.toJwt();
   };
 
+  // The bundle recorder's state lives at function scope, not inside the try below: the finally
+  // block must publish it even when a leg dies before the recorder is wired, and a `const`
+  // declared in the try body is not visible from the finally block.
+  const loadedBundle = { responses: [], sha256: null, bytes: null, url: null,
+    content_type: null, exact: null, script_load: null, cdp_decode_model: null,
+    matched: false, match_clauses: null, capture_error: null, exact_error: null };
+  let bundleCaptureOpen = true;
+  let bundleControl = null;
+  const onBundleResponse = async response => {
+    try {
+      const u = response.url();
+      if (!/\/sdk\.js(\?|$)/.test(u)) return;
+      const body = Buffer.from(await response.body());
+      const rec = { url: u, status: response.status(),
+        content_length: Number(response.headers()['content-length'] ?? body.length),
+        bytes: body.length, content_type: response.headers()['content-type'] ?? null,
+        sha256: createHash('sha256').update(body).digest('hex'), at: new Date().toISOString() };
+      loadedBundle.responses.push(rec);
+      if (!loadedBundle.sha256) { loadedBundle.sha256 = rec.sha256; loadedBundle.bytes = rec.bytes;
+        loadedBundle.url = rec.url; loadedBundle.content_type = rec.content_type; }
+    } catch (e) {
+      // a closed page/browser mid-capture must show up as a recorded failure, never vanish
+      loadedBundle.capture_error = String(e && e.message || e).slice(0, 200);
+    }
+  };
+  const attachBundleListener = p => { p.on('response', r => { if (bundleCaptureOpen) onBundleResponse(r); }); };
+  /** Page-side, byte-exact view of the same /sdk.js the leg pages load as a <script>.
+   *  Chromium answers Network.getResponseBody with TEXT decoded per the response charset, and a
+   *  charset-less text/javascript body is decoded as windows-1252 then re-encoded as UTF-8 by
+   *  Playwright, so the CDP digest can never equal the pinned file (measured: 610302 bytes /
+   *  fb646f22.. arrives as 610312 bytes / feece504..). Rather than loosen the gate to accept
+   *  that, this reads the bytes in the page: crypto.subtle over arrayBuffer() is charset-free,
+   *  and resource timing gives the on-wire size of the REAL script-tag load (initiator
+   *  "script"), which is the load the arms actually executed. A throwaway page is used so the
+   *  extra request never lands inside a leg page's measurement window. */
+  const captureBundleIdentity = async pageUrl => {
+    let p = null;
+    try {
+      p = await context.newPage();
+      await p.goto(pageUrl);
+      const got = await p.evaluate(async () => {
+        const script = performance.getEntriesByType('resource')
+          .filter(x => /\/sdk\.js(\?|$)/.test(x.name))
+          .map(x => ({ url: x.name, initiator: x.initiatorType, encoded_bytes: x.encodedBodySize,
+            decoded_bytes: x.decodedBodySize, transfer_bytes: x.transferSize,
+            duration_ms: Math.round(x.duration) }));
+        const r = await fetch('/sdk.js', { cache: 'no-store' });
+        const buf = await r.arrayBuffer();
+        const dig = await crypto.subtle.digest('SHA-256', buf);
+        return { secure_context: window.isSecureContext, script,
+          fetched: { url: r.url, status: r.status, ok: r.ok,
+            content_type: r.headers.get('content-type'), bytes: buf.byteLength,
+            sha256: Array.from(new Uint8Array(dig), b => b.toString(16).padStart(2, '0')).join('') } };
+      });
+      loadedBundle.script_load = got.script;
+      loadedBundle.exact = { via: 'page fetch + crypto.subtle (no charset transform)',
+        secure_context: got.secure_context, ...got.fetched };
+    } catch (e) {
+      // its own error field: a failed page-side probe must not also blank out the CDP evidence,
+      // and vice versa, otherwise one clause silently decides the other
+      loadedBundle.exact_error = String(e && e.message || e).slice(0, 200);
+    } finally {
+      if (p) await p.close().catch(() => {});
+    }
+  };
+
   try {
     await mkdir('/tmp/c112a/out', { recursive: true });
     const sdkPath = require.resolve('livekit-client');
     const sdkBytes = await readFile(sdkPath);
+    // C114-d2 identity gap closure: the digest of the bytes the page REALLY received, not
+    // of the file on disk. The listener is registered before any navigation and only reads
+    // the response body; it never routes, rewrites or blocks a request, so it cannot change
+    // what the arms measure. A second, explicitly named perturbed copy may be served next
+    // to the pinned bundle purely to prove this recorder can go red (derive control).
+    const servedBundlePath = process.env.C114D2_BUNDLE_PATH || null;
+    const servedBundle = servedBundlePath ? await readFile(servedBundlePath) : sdkBytes;
+    bundleControl = { env_var: 'C114D2_BUNDLE_PATH', set: !!servedBundlePath,
+      path: servedBundlePath,
+      served_bytes: servedBundle.length,
+      // Deliberately NOT recorded: a digest of the perturbed control copy. If the receipt
+      // carried it, `loaded_bundle.sha256 === served.sha256` would be true by construction
+      // and the gate would be vacuous. The only comparison the gate may make is against the
+      // pinned on-disk bundle below; the control's own digest is derived offline from the
+      // temp file by derive/bundle_gate.py.
+      served_is_pinned_copy: !servedBundlePath,
+      pinned_on_disk_path: sdkPath,
+      pinned_on_disk_bytes: sdkBytes.length,
+      pinned_on_disk_sha256: createHash('sha256').update(sdkBytes).digest('hex'),
+      expected_pinned_sha256: EXPECTED_PINNED_BUNDLE_SHA256,
+      expected_pinned_bytes: EXPECTED_PINNED_BUNDLE_BYTES };
+    // What the CDP body SHOULD look like, derived only from the pinned file. If a perturbed
+    // copy is served, its transcode is not in this set, so the clause cannot be satisfied by
+    // construction; and if the transcode were a no-op the two accepted digests would collapse
+    // into one, which the receipt says explicitly instead of hiding behind a passing gate.
+    const w1252 = Buffer.from(new TextDecoder('windows-1252').decode(sdkBytes), 'utf8');
+    bundleControl.cdp_decode_model = {
+      decoder: 'windows-1252',
+      reason: 'charset-less text/javascript response body read through CDP getResponseBody',
+      pinned_sha256: bundleControl.pinned_on_disk_sha256,
+      transcoded_sha256: createHash('sha256').update(w1252).digest('hex'),
+      transcoded_bytes: w1252.length,
+      transcode_is_lossless: w1252.length === sdkBytes.length
+        && createHash('sha256').update(w1252).digest('hex') === bundleControl.pinned_on_disk_sha256,
+    };
     host = createServer(async (req, res) => {
       const noCache = { 'cache-control': 'no-store, no-cache, must-revalidate' };
-      if (req.url === '/sdk.js') { res.writeHead(200, { 'content-type': 'text/javascript', ...noCache }); res.end(sdkBytes); return; }
+      if (req.url === '/sdk.js') { res.writeHead(200, { 'content-type': 'text/javascript', ...noCache }); res.end(servedBundle); return; }
       res.writeHead(200, { 'content-type': 'text/html', ...noCache }); res.end(PAGE);
     });
     await new Promise(r => host.listen(0, '127.0.0.1', r));
@@ -301,8 +419,9 @@ export async function runProbe(opts = {}) {
 
     browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
     browser.on('disconnected', () => { watchdog.browser_disconnected = new Date().toISOString(); });
-    const context = await browser.newContext();
+    context = await browser.newContext();
     await context.addInitScript(TAP_SCRIPT);
+    await captureBundleIdentity(pageUrl);
 
     const mkPage = async identity => {
       const page = await context.newPage();
@@ -313,6 +432,8 @@ export async function runProbe(opts = {}) {
       page.on('crash', () => watchdog.crashed.push({ page: identity, at: new Date().toISOString() }));
       page.on('console', m => { if (page.__console.length < 60) page.__console.push(m.type() + ':' + m.text().slice(0, 160)); });
       page.on('pageerror', e => { if (page.__console.length < 60) page.__console.push('pageerror:' + String(e).slice(0, 160)); });
+      try { attachBundleListener(page); }   // C114-d2: registered BEFORE navigation
+      catch (e) { loadedBundle.capture_error = 'attach:' + String(e && e.message || e).slice(0, 160); }
       await page.goto(pageUrl);
       await page.evaluate(a => window.h.connect(...a), [url, await mkTok(identity)]);
       return page;
@@ -611,6 +732,46 @@ export async function runProbe(opts = {}) {
     report.page_states = Object.fromEntries(Object.entries(pages).map(([k, p]) =>
       [k, { closed: p.isClosed(), last_console: (p.__console || []).slice(-6) }]));
   } finally {
+    bundleCaptureOpen = false;
+    // browser build is only known once Playwright has launched it; recorded here so every
+    // leg receipt carries the executable that actually ran, not an assumption about it.
+    report.browser_identity = {
+      browser_version: (() => { try { return browser ? browser.version() : null; } catch (e) { return 'ERR:' + String(e); } })(),
+      chromium_version: (() => { try { return chromium.version(); } catch (e) { return 'ERR:' + String(e); } })(),
+      executable: (() => { try { return chromium.executablePath(); } catch (e) { return 'ERR:' + String(e); } })(),
+      playwright_package: (() => { try {
+        return JSON.parse(require('node:fs').readFileSync(require.resolve('playwright/package.json'), 'utf8')).version; }
+        catch (e) { return 'ERR:' + String(e); } })(),
+      launch_options: { headless: true, args: ['--no-sandbox'] },
+    };
+    report.loaded_bundle = loadedBundle;
+    report.served_bundle = bundleControl;
+    // R114-B1: the bundle the page really loaded must be exactly the pinned one. A blank or
+    // missing capture is matched:false, never skipped. Each clause is falsified by its own
+    // control (CTRL-1 detaches the CDP listener, CTRL-2 serves a perturbed copy, CTRL-3
+    // detaches the page-side recorder), so no single clause can carry the verdict alone.
+    const pin = bundleControl;
+    const exact = loadedBundle.exact;
+    const model = bundleControl ? bundleControl.cdp_decode_model : null;
+    loadedBundle.match_clauses = {
+      pinned_constants_agree: !!(pin && pin.pinned_on_disk_sha256 === pin.expected_pinned_sha256
+        && pin.pinned_on_disk_bytes === pin.expected_pinned_bytes),
+      page_bytes_exact: !!(pin && exact && !loadedBundle.exact_error
+        && exact.sha256 === pin.pinned_on_disk_sha256
+        && exact.sha256 === pin.expected_pinned_sha256
+        && exact.bytes === pin.pinned_on_disk_bytes
+        && exact.bytes === pin.expected_pinned_bytes && exact.status === 200 && exact.ok),
+      script_tag_load_measured: !!(pin && !loadedBundle.exact_error
+        && Array.isArray(loadedBundle.script_load)
+        && loadedBundle.script_load.length >= 1
+        && loadedBundle.script_load.every(t => t.initiator === 'script'
+          && t.encoded_bytes === pin.pinned_on_disk_bytes)),
+      cdp_capture_present: loadedBundle.responses.length >= 1 && !loadedBundle.capture_error,
+      cdp_capture_explained: !!(model && loadedBundle.responses.length >= 1
+        && loadedBundle.responses.every(r => r.sha256 === model.pinned_sha256
+          || r.sha256 === model.transcoded_sha256)),
+    };
+    loadedBundle.matched = Object.values(loadedBundle.match_clauses).every(Boolean);
     if (browser) await browser.close().catch(() => {});
     if (host) host.close();
   }

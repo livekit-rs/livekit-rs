@@ -14,7 +14,12 @@
  *   5. teardown kills only the PID this run spawned, then waits for the ports to close.
  *  Usage: SERVER_BIN=/path/to/livekit-server SERVER_KIND=rust CONFIG=base node run.mjs
  *  Env:   SERVER_KIND, CONFIG (base|cap128|cap1m|slow1m), LEGS ("A,B,C"),
- *         OUT_DIR (default /tmp/c112a/out), SERVER_PID_FILE. */
+ *         OUT_DIR (default /tmp/c112a/out), SERVER_PID_FILE,
+ *         CONFIG_DIR (where config-<cfg>.yaml lives, default this directory),
+ *         INTEROP_DIR (the tests/checkout whose node_modules carries the pinned SDK,
+ *                      default <three levels up>/tests/interop — a harness copy parked
+ *                      outside the tree must name it, or the SDK resolution below silently
+ *                      looks at a directory that does not exist). */
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
@@ -27,7 +32,12 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(dir, '..', '..', '..');
-const interopDir = path.join(repoRoot, 'tests', 'interop');
+const interopDir = process.env.INTEROP_DIR || path.join(repoRoot, 'tests', 'interop');
+if (!existsSync(path.join(interopDir, 'node_modules', 'livekit-client'))) {
+  console.error(`INTEROP_DIR=${interopDir} has no pinned livekit-client; the SDK the page would `
+    + 'load cannot be resolved, so this run cannot attribute its bundle. Refusing to launch.');
+  process.exit(2);
+}
 
 const bin = process.env.SERVER_BIN;
 if (!bin) {
@@ -39,7 +49,8 @@ const kind = process.env.SERVER_KIND || 'unknown';
 const cfgName = process.env.CONFIG || 'base';
 const legs = (process.env.LEGS || 'A,B,C').split(',').map(s => s.trim()).filter(Boolean);
 const outDir = process.env.OUT_DIR || '/tmp/c112a/out';
-const config = path.join(dir, `config-${cfgName}.yaml`);
+const configDir = process.env.CONFIG_DIR || dir;
+const config = path.join(configDir, `config-${cfgName}.yaml`);
 const tag = `${kind}-${cfgName}`;
 const out = path.join(outDir, `receipt-${tag}.json`);
 const logPath = path.join(outDir, `server-${tag}.log`);
@@ -72,7 +83,11 @@ const identity = {
   recorded_before_launch: new Date().toISOString(),
   sdk_declared: (JSON.parse(await readFile(path.join(interopDir, 'package.json'), 'utf8'))).dependencies,
   sdk_resolved: {
+    interop_dir: interopDir,
     livekit_client_path: path.relative(repoRoot, sdkPath),
+    // absolute too: a harness copy parked outside the tree makes the relative form escape
+    // the repository, and the receipt must still name the bundle file that was measured
+    livekit_client_abs: sdkPath,
     livekit_client_sha256: await sha256(sdkPath),
     livekit_client_version: JSON.parse(await readFile(path.join(interopDir, 'node_modules', 'livekit-client', 'package.json'), 'utf8')).version,
     protocol_entry: path.relative(repoRoot, protocolPath),
@@ -155,16 +170,41 @@ try {
 
   await writeFile(out, JSON.stringify({ status: 'RUNNING', started_at: new Date().toISOString(), identity }, null, 2) + '\n');
 
-  const { runProbe } = await import('./probe.mjs');
+  const { runProbe } = await import(new URL('file://' + path.join(dir, 'probe.mjs')).href);
   report = await runProbe({
     url: httpUrl.replace(/^http/, 'ws'), httpUrl, roomName: 'c112a-' + tag + '-' + Date.now(),
     out, serverPid: server.pid, legs,
   });
-  // browser build is only known once Playwright has launched it
+  // R114-A1: the browser that actually ran. The probe reports the launched browser's own
+  // version string; the executable path is resolved from BOTH playwright callsites (this
+  // runner and the probe module) so a discrepancy is visible instead of assumed away.
+  let pwExec = null, pwErr = null;
   try {
     const { chromium } = require('playwright');
-    identity.browser = { chromium_version: chromium.version(), executable: chromium.executablePath() };
-  } catch { identity.browser = { unavailable: true }; }
+    pwExec = chromium.executablePath();
+  } catch (e) { pwErr = String(e && e.message || e).slice(0, 200); }
+  const rev = (report && report.probe_rev) || null;
+  identity.browser = {
+    source: 'playwright chromium + probe-reported launched browser',
+    browser_version_reported_by_probe: (report && report.browser_identity && report.browser_identity.browser_version) ?? null,
+    chromium_version: (() => { try { return require('playwright').chromium.version(); } catch { return null; } })(),
+    executable_from_run_mjs: pwExec,
+    executable_from_probe: (report && report.browser_identity && report.browser_identity.executable) ?? null,
+    executables_agree: !!(pwExec && report && report.browser_identity
+      && report.browser_identity.executable === pwExec),
+    executable_basename: pwExec ? pwExec.split('/').slice(-3).join('/') : null,
+    revision_dir: pwExec ? pwExec.split('/').slice(0, -1).join('/') : null,
+    executable_exists: (() => { try { return pwExec ? existsSync(pwExec) : false; } catch { return null; } })(),
+    playwright_version_resolved: identity.sdk_resolved.playwright_version,
+    probe_browser_identity: report && report.browser_identity ? report.browser_identity : null,
+    run_mjs_lookup_error: pwErr,
+    // c112a-3 had no browser recording at all; this harness must say which revision made a receipt.
+    recorder_probe_rev_required: 'c114d2-2',
+    recorder_active: rev === 'c114d2-2',
+  };
+  // R114-B1/B2: the bundle the page really received, plus the on-disk digest it must equal.
+  identity.loaded_bundle = (report && report.loaded_bundle) || { capture_missing: true, matched: false };
+  identity.served_bundle = (report && report.served_bundle) || { capture_missing: true };
 
   const log = await readFile(logPath, 'utf8');
   const lines = log.split('\n');

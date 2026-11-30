@@ -83,3 +83,39 @@ Dependencies live in `tests/interop/node_modules` (`livekit-client` 2.23.0,
 
 Raw receipts, per-leg server logs and runner logs go to `OUT_DIR` (scratch). The receipts
 are the authority for any claim; a claim is only as strong as the tier it was measured at.
+
+## Revision `c114d2-2` (task C114-d) — four-arm re-measurement
+
+The promoted `run.mjs` (`e7797b9109583973…`) and `probe.mjs` (`effad95de7498cfb…`) are the
+revision that produced
+`livekit-rs-docs/evidence/2026-11-30/spec0077-c114-vendor-rebuild/patch20_arms/`, so the
+harness identity in the filed tuple and the harness in this directory are the same bytes.
+Twenty legs, five per arm: `base` run four times plus `cap128`, on four binaries that differ
+only in the retirement — PRE `7633fe14` (patch #20 still applied, `444d4e609421fa75…`), CUR
+`d68c997` (`82b9d0fe3ba77fe7…`), NEG `d68c997` with the single
+`RtcConfig::set_sctp_max_buffered_amount` call deleted (`353a511169afd5e4…`), GO the fixed
+v1.13.10 oracle (`4bc2378e636740b2…`).
+
+This revision adds one recorder on top of C112-a: what the page actually *loaded*. Each leg
+digests the SDK bundle two independent ways - a page-side `fetch` + `crypto.subtle` hash, and
+the CDP network view - and gates on the conjunction (`loaded_bundle_matched`). The page-side
+digest is the only byte-exact one: 610 302 B / `fb646f2260d84f91…`, equal to the pinned
+`tests/interop/node_modules/livekit-client/dist/livekit-client.umd.js`. `Network.getResponseBody`
+returns text decoded per the response charset, so a charset-less `text/javascript` body arrives
+windows-1252 transcoded - 610 312 B / `feece504ca3062fc…` - and the CDP digest is checked against
+the pinned file *and* against that documented transcode, never against itself. The gate refuses a
+degenerate model (`transcode_is_lossless` must be false and the transcoded length must differ from
+the pinned length), otherwise the CDP clause would silently collapse into plain equality. The
+recorders were falsified before being trusted: blind one of them (`CTRL-1` CDP, `CTRL-3` page-side)
+and `matched` goes false while the surviving clause still reports the pinned bytes; serve a
+one-byte-perturbed copy (`CTRL-2`, `C114D2_BUNDLE_PATH`) and both digests move off the pin. Without
+this, "the original SDK ran" is only a statement about `node_modules`.
+
+The C114-d legs bind `config_sha256` to a port-shifted copy of two files in this directory,
+not to the copies above: `base` measured `2da1fdae03d7cc31…` on ports 7820/7821/7822
+(committed `119514bfea830867…` on 8991/8992/8993) and `cap128` measured
+`11ee59e5e718803e…` on 7830/7831/7832 (committed `ea77b3c41140903c…` on
+8981/8982/8983). `diff` between each pair is exactly those three port lines; every config
+key, cap and threshold is byte-identical. The port shift is a collision-avoidance measure on
+a shared dev host, so the filed digests are regenerable from the committed files by rewriting
+only those lines.
