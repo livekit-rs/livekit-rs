@@ -1123,6 +1123,10 @@ Patch 25 file correction (2026-11-07): the committed `keyframe-skip-ahead-after-
 
 `media-packet-arrival-counter.patch` adds the read-only `StreamRx::media_packets_received`, counting RTP packets with a non-empty payload as they arrive, before depacketization. Fixed Go `streamtracker_packet.go` observes each packet on arrival; str0m only surfaces whole frames after the depacketizing buffer, which hides stopped or resumed layers for up to the hold-back time. The application's Go stream-tracker port reads this counter.
 
+Patch 29 re-measurement (2026-11-30, C114-i3). The claim above is now falsifiable rather than asserted, and the test travels inside the patch: `scripts/check-str0m-reconstruction.py` byte-compares every patch-touched file, so a verification test cannot be hand-written into the vendor tree without reddening the gate. `patch58_media_packet_arrival_counter_vs_public_raw_packet_surface` is therefore folded into this patch as one hunk appended to `src/transport_fallback_tests.rs` (`@@ -126,3 +126,346 @@`, 343 lines) - the file chain patch #43 `actual-transport-fallback-observations.patch` creates and none of the twelve patches after #58 rewrites, which is why it is the carrier and not `src/session.rs`, where nine of those twelve put hunks and which cannot take an insertion that large. The test drives `Session::handle_rtp_receive` through published API only (`RtcConfig::set_rtp_mode`/`enable_raw_packets`, `Streams::expect_stream_rx`, `Media::from_direct_api` with `set_remote_pts`, `SrtpContext::protect_rtp`, `RtpHeader::parse`, `packet::RedEncoder::encode`) and compares, on thirteen labelled observations, the register delta against the events the application could read on the published raw-packet surface (`session.raw_packets`, `RawPacket::RtpRx`). Five arms, each an isolated edit of the single predicate at `src/streams/receive.rs:661` and reverted byte-for-byte before the next (final identity `receive.rs 7f765922…`, host `5c0ed152…`): BASE `0/13` diverged and exit 0; count-every-packet fires `blank_padding`, `aggregate_media_arrivals`, `red_empty_primary_frame_mode` (`3/13`); never-count fires six; a padding-flag predicate (`!header.has_padding`) fires `padded_packet_with_media`, `aggregate_media_arrivals`, `red_empty_primary_frame_mode` (`3/13`); a wire-length predicate (`wire_payload_len > 0`) fires `red_empty_primary_frame_mode` (`1/13`). That last arm is the boundary worth naming rather than hiding: in RTP mode the depayloaded emptiness test and a wire-length test are the same expression - `src/session.rs:1058` captures the input length, `:1147` uses it only when `is_red && !self.rtp_mode`, and the `Arc<[u8]>` handed to `make_rtp_packet` is the byte buffer the raw event publishes - so no RTP-mode arm can discriminate it, and the two frame-mode RED arms do, because only there does `un_red` narrow the delivered payload to the primary block while the wire length stays whole (an empty primary behind a three-byte redundant block counts 0 and still publishes one raw event of the full RED wire length; the same shape with a two-byte primary counts 1). Receipts: livekit-docs `server/evidence/2026-11-30/spec0077-c114-vendor-rebuild/patch58_arms/`, on `SOURCE.json a582187264915145e1858c0e9d2e628a8ce12f54a585a9687526a830b4d2fd63`, gate exit 0 at 70 patches / 58 files / 257 inputs.
+
+Retention, with the counterexample the retirement would have to beat: the register is app-consumed at `crates/rtc-media/src/forward.rs:500`, `:1204` and `crates/rtc-media/src/one_dd_forward.rs:153`, where it feeds `observe_layer_count`, and it cannot be replaced by the raw-packet surface as it stands, because that surface also publishes what the register excludes - a wire duplicate of an already-received sequence counts 0 yet appears as `RtpRx`, and SSRC-0 probing traffic appears too. Removal condition: retire this patch once rtc-media carries its own sequence/SSRC dedup on the caller side, the thirteen observations reproduce against that ported register, and the #432 congestion leg stays green on the shortened chain.
+
 ## Patch 30: LiveKit FIR media SSRC admission
 
 `livekit-fir-media-ssrc.patch` retains the common FIR media SSRC when parsing RTCP. Native routing still uses each FCI target. LiveKit mode requires the common media SSRC to appear in the FCI, then dispatches once to that stream. Fixed Go's Pion SRTCP layer routes the FIR to its distinct FCI targets before `DownTrack.handleRTCP` checks the common media SSRC. The authenticated regression covers zero and mismatched media SSRCs, multiple targets, repeated FCI entries, and a compound PLI. The SFU enables this mode on its transport.
@@ -1373,7 +1377,7 @@ The audio arm is not discriminated by them, because the harness never builds a
 subscriber session with audio on a bound m-line, and it is listed as open
 verification for SPEC-0077 C108 rather than claimed as tested.
 
-## C108/C109/C111/C112 retention receipts
+## C108/C109/C111/C112/C114 retention receipts
 
 The vendor chain is seventy sequential patches over fifty-eight changed files on top of
 `algesten/str0m 0.24.1 @ 8c4c5284cb11b1e3c82962639cda5b3e95af73e8`.
@@ -1431,6 +1435,72 @@ conditions on, and the only remaining lever, `RtcSctp::disable_pending_snap()` (
 is unreachable because `Rtc::sctp` is a private field (`lib.rs:931`), so an application-side strip
 of the emitted attribute would leave `snap_init` populated (`ensure_local_snap_init`,
 `sctp/mod.rs:490-501`) while the SDP denied SNAP - the divergence the patch exists to prevent.
+
+### Patch 58 predicate arms on the public raw-packet surface (C114-i3)
+
+C114 adds a re-measurement rather than a retirement. Chain position #58,
+`media-packet-arrival-counter.patch`, carries its own verification test now, folded into the patch
+as one hunk appended to `src/transport_fallback_tests.rs` - a hand edit would break the byte-compare
+at `scripts/check-str0m-reconstruction.py:90`. The carrier choice is measured, not convenient: of the
+twelve patches after #58, nine carry hunks in `src/session.rs`
+(`livekit-fir-media-ssrc`, `frame-tracker-packet-events`, `livekit-publisher-twcc-feedback`,
+`livekit-publisher-twcc-receipt-history`, `opus-outage-resume`, `retained-opus-nack-m-lines`,
+`frame-vp9-logical-rtp-bytes`, `send-metering-and-first-packet-padding-drop`,
+`probe-padding-binds-the-remb-owner-m-line`) and none rewrites the file #43
+`actual-transport-fallback-observations.patch` creates, whose host digest is identical at all twelve
+later steps. Patch identities moved with the fold: pristine pre-fold
+`ad2755c21dc7e64d35b54104cd25829532b361bab01caa2d5763a7841cab17e8`, which is what the receipts above
+bind at `SOURCE.json b5acd282a3e2008ac03df2894956d3804d5f7565d35b4888c4116b4121b0fcd1`, then this
+batch's 11-observation fold `e92f874b1a94f89c259575ef1adcdcd3e442c1e2d2bc946382af82ae91a01e5c`, then
+the final 13-observation fold `89f67da2172d2e80864a86e575295b2a731e92ccbec3a3eccb1e946623b563c5`. The
+host file is newly declared by this entry (`base_files e06bd62627e88cff03a39ea3866a2fe99764c2762cc4dc108cae06528276f381`,
+`source_files 5c0ed152ead8965c73c2f8ccbd12a1cc91b5476631b8e891f01738c4a7d2904d`) because patch 58 now
+edits it, and `SOURCE.json` moves to `a582187264915145e1858c0e9d2e628a8ce12f54a585a9687526a830b4d2fd63`.
+The gate still exits `0` with 70 patches / 58 files / 257 inputs, and `src/streams/receive.rs` stays
+`7f765922e7f0e60dea286178cc0e33aa6503fb6f80c1af179e983634a31225d4` - the fold adds a test, no
+behaviour.
+
+The register is one predicate at `src/streams/receive.rs:661` (`if !packet.payload.is_empty()`),
+so the falsification is a predicate-mutation campaign, not a removal: five arms over thirteen
+labelled observations, each arm an isolated edit reverted byte-for-byte before the next
+(`server/evidence/2026-11-30/spec0077-c114-vendor-rebuild/patch58_arms/logs/arm-*.log`).
+
+| arm | predicate | diverged | arms fired |
+| --- | --- | --- | --- |
+| BASE | shipped `!packet.payload.is_empty()` | 0/13, exit 0 | - |
+| M1_unconditional | `if true` | 3/13 | `blank_padding`, `aggregate_media_arrivals`, `red_empty_primary_frame_mode` |
+| M2_never | `if false` | 6/13 | `primary_with_payload`, `malformed_drop_then_next_seq`, `padded_packet_with_media`, `repair_of_missing_seq`, `aggregate_media_arrivals`, `red_primary_with_payload_frame_mode` |
+| M3_wire_len | `wire_payload_len > 0` | 1/13 | `red_empty_primary_frame_mode` |
+| M4_pad_flag | `!header.has_padding` | 3/13 | `padded_packet_with_media`, `aggregate_media_arrivals`, `red_empty_primary_frame_mode` |
+
+The first eleven observations are RTP-mode feeds that pair the register delta with the events the
+published raw-packet surface delivers (`session.raw_packets`, `RawPacket::RtpRx`), so a packet the
+register skips but the surface still shows is a recorded divergence rather than an assumption: a wire
+duplicate of an already-received sequence counts 0 and publishes one event, a zero-pad-count packet is
+rejected before both boundaries and publishes nothing, an OSN-only repair counts 0 and publishes a
+2-byte prefix, and SSRC-0 probing counts 0. `M2_never` is the arm that proves the positive
+observations can fail; `M4_pad_flag` is the one Go's `streamtracker_packet.go`-style reading (skip
+padding) would produce, and it is red here on `padded_packet_with_media`, a padded packet that still
+carries media.
+
+`M3_wire_len` is the boundary this round had to name rather than paper over, and it was green on the
+first 13-observation draft for a real reason. In RTP mode the depayloaded emptiness test and a
+wire-length test are the same expression: `src/session.rs:1058` captures `wire_payload_len` from the
+input buffer, `src/session.rs:1147` uses it only `if is_red && !self.rtp_mode`, and the `Arc<[u8]>`
+handed to `make_rtp_packet` is the byte buffer the raw event later publishes, so `!payload.is_empty()`
+and `wire_payload_len > 0` cannot differ on any RTP-mode feed. Two frame-mode arms close that gap:
+with Opus RED in frame mode, `un_red` narrows the delivered payload to the primary block while the
+metered length stays the whole wire, so an empty primary behind a three-byte redundant block counts 0
+and still publishes one event of the full RED wire length, and the same encoder call with a two-byte
+primary counts 1. Those two arms are what make the predicate observable and what `M3_wire_len` fails
+on.
+
+Retention stands, with the counterexample recorded so the next round does not re-derive it: the
+register feeds `observe_layer_count` at `crates/rtc-media/src/forward.rs:500` and `:1204` and
+`crates/rtc-media/src/one_dd_forward.rs:153`, and the raw-packet surface is not yet a substitute
+because it also publishes what the register excludes (wire duplicates, SSRC-0 probes), so a port needs
+a sequence and SSRC register of its own. `derive/fold58b.py` is the re-fold from the pristine patch,
+`derive/mutate58.py` the campaign driver, and `derive/address_scan.py` the privacy sweep for this slot.
 
 The `final_tree_reproduction` blocks in `SOURCE.json` were recorded after `cargo fmt -p rtc-media`
 on the 73-patch tree, so their instrument counts describe that source state: `--lib red_` was
