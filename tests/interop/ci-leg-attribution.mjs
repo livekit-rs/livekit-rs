@@ -21,6 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { leafSpki } from './tls-der.mjs';
+import { redactAddresses } from './address-redact.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const output = process.env.INTEROP_OUTPUT_DIR ? resolve(process.env.INTEROP_OUTPUT_DIR) : join(root, 'output');
@@ -33,19 +34,14 @@ const CA_FILE = process.env.TLS_CA_FILE || join(output, 'tls', 'root.pem');
 const SPKI_FILE = process.env.TLS_SPKI_FILE || join(output, 'tls', 'spki-sha256.txt');
 const BROWSER_CHANNEL = process.env.BROWSER_CHANNEL || 'chrome';
 const CHROMIUM_LOG = process.env.CHROMIUM_LOG || join(output, 'chromium-netlog.log');
-// RFC 1918 ranges are replaced in every string field before writing; the same
-// placeholder scheme the committed evidence summaries use (RFC 5737 documentation space).
-const REDACTED_PREFIX = '198.51.100.';
-const PRIVATE_CIDR = /\b(10|192\.168|172\.(1[6-9]|2\d|3[01]))((\.\d{1,3}){1,3})\b/g;
-// One mapping for every RFC 1918 form, keeping only the last octet so the committed
-// placeholder stays a valid single address instead of a five-octet string.
-function redactAddress(match) {
-  return REDACTED_PREFIX + match.split('.').pop();
-}
-
+// Every string field is passed through the shared address policy before writing
+// (address-redact.mjs): RFC 1918 to RFC 5737 TEST-NET-2, publicly routable to TEST-NET-1, both
+// keeping the last octet. The routable class is the one the local RFC 1918-only copy missed, and
+// this collector records exactly the fields that carry it - the ICE candidate `ip`, including the
+// STUN-derived srflx row, and the os.networkInterfaces() dump.
 function redact(value) {
   if (typeof value === 'string') {
-    return value.replace(PRIVATE_CIDR, redactAddress);
+    return redactAddresses(value);
   }
   if (Array.isArray(value)) return value.map(redact);
   if (value && typeof value === 'object') {

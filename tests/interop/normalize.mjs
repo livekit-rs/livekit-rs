@@ -1,11 +1,18 @@
 // Normalize ephemeral values while preserving their cross-message relationships.
+import { redactAddresses } from './address-redact.mjs';
+
 export function normalizer() {
   const identifiers = new Map();
   const id = value => {
     if (!identifiers.has(value)) identifiers.set(value, `<id-${identifiers.size + 1}>`);
     return identifiers.get(value);
   };
-  const text = value => value
+  // The structural rules below only reach the fields they recognise. A candidate carried as an
+  // embedded JSON string (the SDK's AddIceCandidate `candidateInit`) keeps its address text, and on
+  // a host with a public NIC that text is the STUN-derived server-reflexive address. So the last
+  // pass is the shared class rule, which is inert over the <address>/<redacted>/<port> tokens that
+  // the structural rules emit.
+  const text = value => redactAddresses(value
     .replace(/\b(?:PA|TR|RM|ND|EV|CO)_[A-Za-z0-9]+\b/g, id)
     .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, id)
     .replace(/(^|\r?\n)(a=ice-(?:ufrag|pwd):)[^\r\n]+/g, '$1$2<redacted>')
@@ -21,7 +28,7 @@ export function normalizer() {
       }
       return newline + prefix + fields.join(' ');
     })
-    .replace(/(^|\r?\n)(m=\w+) \d+ /g, '$1$2 <port> ');
+    .replace(/(^|\r?\n)(m=\w+) \d+ /g, '$1$2 <port> '));
   function normalize(value, key = '') {
     if (typeof value === 'string') {
       if (/token|credential|password|secret/i.test(key)) return '<redacted>';

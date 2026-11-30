@@ -19,20 +19,15 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { redactAddresses } from './address-redact.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const resultsPath = resolve(process.env.CI_STEP_RESULTS_FILE || join(root, 'output', 'ci-leg-results.json'));
 const TAIL_BYTES = 4000;
 
-// RFC 1918 host addresses reach the artifact through leg stdout, so the embedded tail
-// uses the same RFC 5737 TEST-NET-2 placeholder as the committed evidence, keeping the
-// last octet so a reader can still tell interfaces apart.
-function redact(text) {
-  return String(text).replace(/\b(10|192\.168|172\.(1[6-9]|2\d|3[01]))((\.\d{1,3}){1,3})\b/g, match => {
-    const octets = match.split('.');
-    return `198.51.100.${octets[octets.length - 1]}`;
-  });
-}
+// Host addresses reach the artifact through leg stdout, so the embedded tail is redacted with the
+// one policy every interop writer shares (see address-redact.mjs): RFC 1918 to TEST-NET-2, publicly
+// routable to TEST-NET-1, both keeping the last octet.
 
 function load() {
   try {
@@ -125,7 +120,7 @@ child.on('error', error => {
   record(id, {
     command: command.join(' '), conclusion: 'error', exitCode: null,
     signal: null, error: `${error.code || error.name}: ${error.message}`,
-    durationMs: Date.now() - started, startedAt, finishedAt, outputTail: redact(tail),
+    durationMs: Date.now() - started, startedAt, finishedAt, outputTail: redactAddresses(tail),
   });
   console.error(`::error::leg ${id} could not start: ${error.message}`);
   process.exit(1);
@@ -136,7 +131,7 @@ child.on('close', (code, signal) => {
   const conclusion = signal ? 'signal' : code === 0 ? 'success' : 'failure';
   record(id, {
     command: command.join(' '), conclusion, exitCode: code, signal,
-    durationMs: Date.now() - started, startedAt, finishedAt, outputTail: redact(tail),
+    durationMs: Date.now() - started, startedAt, finishedAt, outputTail: redactAddresses(tail),
   });
   if (conclusion !== 'success') {
     console.error(`leg ${id} recorded ${conclusion} (exit=${code} signal=${signal}); the job continues and the aggregation step fails on it`);

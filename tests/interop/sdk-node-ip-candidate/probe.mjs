@@ -38,6 +38,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AccessToken } from 'livekit-server-sdk';
+import { redactAddressesDeep } from '../address-redact.mjs';
 import { chromium } from 'playwright';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -134,7 +135,7 @@ const receipt = {
   timed_out: false,
 };
 
-const persist = () => writeFileSync(out, JSON.stringify(receipt, null, 2) + '\n');
+const persist = () => writeFileSync(out, JSON.stringify(redactAddressesDeep(receipt), null, 2) + '\n');
 let browser = null;
 try {
   browser = await chromium.launch({ args: fakeDeviceArgs });
@@ -163,7 +164,7 @@ try {
     launch_args: fakeDeviceArgs,
     static_origin: `http://127.0.0.1:${staticPort}`,
   };
-  const persist = () => writeFileSync(out, JSON.stringify(receipt, null, 2) + '\n');
+  const persist = () => writeFileSync(out, JSON.stringify(redactAddressesDeep(receipt), null, 2) + '\n');
   let timer = null;
   const budget = new Promise((resolve) => {
     timer = setTimeout(() => resolve('__timeout__'), budgetMs);
