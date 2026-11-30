@@ -817,6 +817,18 @@ const LAYER_WIDTHS = [318, 635, 960];
 // window itself is 75s (tests/interop/run.mjs RECOVERY_WINDOW_MS). A tighter P2 budget would call a
 // recovering path overdue before the allocator had actually had its samples.
 export const DEADLINES = { [STAGES[0]]: 30000, [STAGES[1]]: 65000, [STAGES[2]]: 70000, [STAGES[3]]: 75000 };
+// P2/P3/P4 budgets were derived from the 75s window (0.867/0.933/1.0 of it), so a leg that widens the
+// REMB staircase window scales those three and keeps the P1 probe deadline at its cadence-derived 30s.
+// The default window returns the shipped constants unchanged.
+export function deadlinesForWindow(windowMs) {
+  const window = Math.floor(windowMs);
+  if (window === 75000) return { ...DEADLINES };
+  const scale = window / 75000;
+  return { [STAGES[0]]: DEADLINES[STAGES[0]],
+    [STAGES[1]]: Math.round(DEADLINES[STAGES[1]] * scale),
+    [STAGES[2]]: Math.round(DEADLINES[STAGES[2]] * scale),
+    [STAGES[3]]: Math.round(DEADLINES[STAGES[3]] * scale) };
+}
 
 /**
  * One scenario generator whose counter-arms are single-knob changes from the green reference, so an arm

@@ -14,7 +14,7 @@ import { normalizer } from './normalize.mjs';
 import { TurnUdpProxy } from './network-proxy.mjs';
 import { ACCURACY_SETTLE_US, accuracyVerdict, evaluateRecoveryProgress, evaluateSeedResponse } from './bandwidth-timeline-gate.mjs';
 import { preWallInventory, probeSelection, probeGateFailures, competitorGateFailures } from './congestion-records.mjs';
-import { DEADLINES, RecoveryChainTracker, alignSampleClock, activeVideoDelivery, chainGateFailures,
+import { deadlinesForWindow, RecoveryChainTracker, alignSampleClock, activeVideoDelivery, chainGateFailures,
   chainSettled, engineFromLabel } from './recovery-chain.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -806,7 +806,10 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       // 960x544 layer costs 1.9-2.2Mbps measured, so the upgrade needs the 8th-10th commit - 45-60s
       // after restore. The window is therefore the staircase envelope, not a frame budget, and the
       // progress assertion below is what keeps it from passing on a stalled estimate.
-      const RECOVERY_WINDOW_MS = 75000;
+      // CONGESTION_RECOVERY_WINDOW_MS widens the envelope for attribution arms (e.g. measuring the
+      // full REMB staircase to the 1.8Mbps top layer); the shipped default stays 75s and every other
+      // knob reads the same value.
+      const RECOVERY_WINDOW_MS = Number(process.env.CONGESTION_RECOVERY_WINDOW_MS) || 75000;
       // The client arms may consume the whole window before the allocator series is read, so the
       // per-path claim is scored over the window plus the observation phase that follows it instead
       // of a hard cut where the client arms stop waiting.
@@ -836,7 +839,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         const preWallWidths = new Map(chainClients.map(client => [client, new Set()]));
         const prevStats = new Map();
         const tracker = new RecoveryChainTracker({ clients: chainClients, engine: engineFromLabel(label),
-          wallAtMs: constraintWallMs, restoreAtMs, deadlines: DEADLINES, ssrcToClient, measuredTracks,
+          wallAtMs: constraintWallMs, restoreAtMs, deadlines: deadlinesForWindow(RECOVERY_WINDOW_MS), ssrcToClient, measuredTracks,
           // The Go allocator names the subscriber by participant identity in its own records, and this leg
           // issues that identity in the join token above, so the map is a known input rather than an
           // inference. Left empty it silently un-binds every Go grant and the paths read INSUFFICIENT for
@@ -898,7 +901,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         // The two instants are what the stage latencies are measured from, and they are Date.now() epochs
         // on the same clock the server log stamps, so a reader can re-derive the per-path verdict from the
         // filed log without this checkout.
-        return { ...chain, source: chainLog, clock, polls, ingestedLines: seenLines, deadlines: DEADLINES,
+        return { ...chain, source: chainLog, clock, polls, ingestedLines: seenLines, deadlines: deadlinesForWindow(RECOVERY_WINDOW_MS),
           capture: { ...tracker.capture(), clock, wallAtMs: constraintWallMs, restoreAtMs },
           wallAtMs: constraintWallMs, restoreAtMs, gate: chainGateFailures(chain, { allowPartial: engine === 'go' }) };
       })().catch(error => ({ status: 'ERROR', error: String(error?.stack ?? error).split('\n').slice(0, 4).join(' | '),

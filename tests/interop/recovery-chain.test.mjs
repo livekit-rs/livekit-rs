@@ -4,8 +4,8 @@
 // through the same envelope the server emits (`ts\tLEVEL\ttarget\tfile:line\tmessage\t{json}`).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CHAIN_ARMS, SEED_CAPACITY_BPS, STAGES, RecoveryChainTracker, activeVideoDelivery, alignSampleClock,
-  bindTransportsToClients, chainArmFailures, chainGateFailures, chainSettled, engineFromLabel, evaluatePath,
+import { CHAIN_ARMS, DEADLINES, SEED_CAPACITY_BPS, STAGES, RecoveryChainTracker, activeVideoDelivery, alignSampleClock,
+  bindTransportsToClients, chainArmFailures, chainGateFailures, chainSettled, deadlinesForWindow, engineFromLabel, evaluatePath,
   goAllocation, parseServerRecords, recoveryScenario, replayCapture, runScenario, scenarioCapture,
   SCENARIO_PATHS } from './recovery-chain.mjs';
 import { CONTROLS, runControls, selftestCaptures } from './chain-record-controls.mjs';
@@ -559,4 +559,18 @@ test('every record control discriminates on a real window shape and none misread
     'a control that moved no path verdict on either window asserts nothing');
   assert.deepEqual(results.filter(r => r.skipped).map(r => r.name), [],
     'a skipped control means the fixture lost the record shape it is supposed to refuse');
+});
+
+test('deadline scaling is identity at the shipped window and moves every window-derived budget off it', () => {
+  assert.deepEqual(deadlinesForWindow(75000), DEADLINES);
+  const widened = deadlinesForWindow(120000);
+  assert.equal(widened[STAGES[0]], DEADLINES[STAGES[0]]);
+  assert.notDeepEqual(widened, DEADLINES);
+  assert.equal(widened[STAGES[1]], Math.round(DEADLINES[STAGES[1]] * 120000 / 75000));
+  assert.equal(widened[STAGES[2]], Math.round(DEADLINES[STAGES[2]] * 120000 / 75000));
+  assert.equal(widened[STAGES[3]], 120000);
+  // A window the envelope never uses must not silently reuse the 75s constants: the scaling has to be
+  // a real function of the input, so the mutant below proves the identity branch is the only shortcut.
+  assert.notDeepEqual(deadlinesForWindow(90000), DEADLINES);
+  assert.equal(deadlinesForWindow(90000)[STAGES[3]], 90000);
 });
