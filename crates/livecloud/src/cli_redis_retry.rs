@@ -312,4 +312,87 @@ mod tests {
             )
         );
     }
+
+    /// Upstream meaning of the fixed oracle's `port`, in the pinned Go1.26.3
+    /// checkout (`references/go-stdlib-go1.26.3/src/net/`, BSD-3-Clause):
+    /// `ResolveTCPAddr` (tcpsock.go:84) delegates to `internetAddrList`, which
+    /// splits the literal at ipsock.go:258 and resolves the service half at
+    /// ipsock.go:261 through `Resolver.LookupPort` (lookup.go:415 ->
+    /// port.go:15 `parsePort`; the empty-service legacy zero is documented at
+    /// port.go:16-20, overflow bounds at port.go:21-24). The result is
+    /// `TCPAddr.Port` (tcpsock.go:106), and `(*TCPAddr).sockaddr` hands exactly
+    /// that number to `ipToSockaddr` (tcpsock_posix.go:36-40) — so `port` is the
+    /// destination port the official binary dials, not a decorative echo of the
+    /// string it already parsed.
+    ///
+    /// The Rust counterpart is the typed `ConnectionAddr::Tcp(_, port)` redis-rs
+    /// dials. The sealed reader compares accepted/endpoint/error only, so
+    /// corrupting `port` on every row still passed; this helper is the per-row
+    /// coupling that was missing.
+    fn compare_go_port(id: &str, actual: u16, row: &serde_json::Value) {
+        assert!(
+            row["accepted"].as_bool().unwrap(),
+            "{id}: a rejected row has no upstream port to couple"
+        );
+        let Some(expected) = row.get("port").and_then(|port| port.as_u64()) else {
+            panic!("{id}: an accepted Go row must report TCPAddr.Port")
+        };
+        assert_eq!(
+            u64::from(actual),
+            expected,
+            "{id}: typed dial port must equal Go TCPAddr.Port"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires independently executed fixed Go18 ResolveTCPAddr rows"]
+    async fn actual_go_port_field_couples_the_typed_dial_port() {
+        let path = std::env::var_os("LIVEKIT_REDIS_PORT_GO_ACTUAL").expect("actual Go18 output");
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).expect("actual Go18 JSONL row"))
+            .collect();
+        assert_eq!(rows.len(), 18, "complete actual Go18 inventory");
+        let mut coupled = 0;
+        for row in &rows {
+            let id = row["id"].as_str().unwrap();
+            let accepted = row["accepted"].as_bool().unwrap();
+            // The fixed oracle assigns `port` on its success branch only, so
+            // presence is itself part of the compared contract.
+            assert_eq!(
+                row.get("port").is_some(),
+                accepted,
+                "{id}: upstream port emitted iff the address resolved"
+            );
+            let actual =
+                crate::cli_nodes::redis_address::parse(row["address"].as_str().unwrap()).await;
+            match (accepted, actual) {
+                (true, Ok(address)) => {
+                    let redis::ConnectionAddr::Tcp(_, port) = address.connection else {
+                        panic!("{id}: a tcp literal must yield a typed Tcp port")
+                    };
+                    compare_go_port(id, port, row);
+                    assert_eq!(address.network, "tcp", "{id}: tcp network selection");
+                    coupled += 1;
+                }
+                (false, Err(_)) => {}
+                (true, Err(error)) => panic!("{id}: Go resolved but Rust rejected: {error}"),
+                (false, Ok(address)) => {
+                    panic!("{id}: Go rejected but Rust accepted {}", address.endpoint)
+                }
+            }
+        }
+        assert_eq!(coupled, 10, "ten of eighteen rows resolve a numeric port");
+        // Falsification, in-test: the coupling must trip on a single-row tamper
+        // and on a missing field, not only when every row is corrupted.
+        let trips = |row: serde_json::Value| {
+            std::panic::catch_unwind(|| compare_go_port("synthetic", 80, &row)).is_err()
+        };
+        assert!(trips(serde_json::json!({"accepted":true,"port":81})));
+        assert!(trips(serde_json::json!({"accepted":true,"port":79})));
+        assert!(trips(serde_json::json!({"accepted":true})));
+        assert!(!trips(serde_json::json!({"accepted":true,"port":80})));
+    }
 }
