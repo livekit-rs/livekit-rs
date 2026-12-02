@@ -20,6 +20,9 @@ use redis::{
     Value,
 };
 #[cfg(test)]
+#[path = "redis_endpoint/cluster_real_tests.rs"]
+mod cluster_real_tests;
+#[cfg(test)]
 #[path = "redis_endpoint/cluster_tls_tests.rs"]
 mod cluster_tls_tests;
 #[path = "redis_endpoint/cluster_watch.rs"]
