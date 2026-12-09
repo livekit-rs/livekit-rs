@@ -171,6 +171,17 @@ impl Room {
         if !participant.is_dependent() && self.joined_at_s == 0 {
             self.joined_at_s = crate::util::unix_s();
         }
+        // Go `room.go:485-490`: the first recorder to arrive flips the room's
+        // `active_recording` sticky-on flag. Go reads the value it serves back through
+        // `protoProxy.Get()` (`room.go:324-326`), whose cache another goroutine
+        // refreshes, so a Go joiner's own JoinResponse still carries the pre-flip value
+        // and learns the flip from the immediate RoomUpdate. Rust has no proxy cache:
+        // the flag is committed before the response is built, so the joiner sees it at
+        // once and still receives the immediate update like every other subscriber.
+        let recorder_flipped = participant.is_recorder() && !self.info.active_recording;
+        if recorder_flipped {
+            self.info.active_recording = true;
+        }
         self.by_identity
             .insert(params.identity.clone(), sid.clone());
         self.participants.insert(sid.clone(), participant);
@@ -231,7 +242,7 @@ impl Room {
         };
         self.flush_queued_updates(&sid);
         self.broadcast_participant(&sid, false, now);
-        self.schedule_room_update(now);
+        self.mark_room_dirty(recorder_flipped, now);
 
         // Subscribe to existing tracks before the first subscriber offer (fast
         // start, v>7) or for single PC; otherwise this happens at ACTIVE.
@@ -581,6 +592,18 @@ impl Room {
         self.speakers.remove(sid);
         self.left_at_s = crate::util::unix_s();
 
+        // Go `room.go:1441-1455`: only a departing recorder makes the room re-read
+        // itself, and that rescan sees the participants left after the removal. Nothing
+        // else ever clears the flag -- not a grant downgrade, not a plain departure.
+        let mut recording_changed = false;
+        if p.is_recorder() {
+            let active = self.participants.values().any(|q| q.is_recorder());
+            if self.info.active_recording != active {
+                self.info.active_recording = active;
+                recording_changed = true;
+            }
+        }
+
         p.set_state(ParticipantState::Disconnected);
         p.info.disconnect_reason = reason;
         p.mark_dirty();
@@ -616,6 +639,6 @@ impl Room {
             }
         };
         self.event(event);
-        self.schedule_room_update(now);
+        self.mark_room_dirty(recording_changed, now);
     }
 }

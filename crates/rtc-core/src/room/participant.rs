@@ -161,6 +161,13 @@ impl Participant {
             || self.capabilities.one_shot
     }
 
+    /// Go `ParticipantImpl.IsRecorder` (`pkg/rtc/participant.go:603-606`): an egress
+    /// participant or a token carrying the recorder grant. Hidden and dependent state
+    /// are irrelevant here -- this is the only input to `Room.ActiveRecording`.
+    pub fn is_recorder(&self) -> bool {
+        self.info.kind == ParticipantKind::Egress || self.info.permission.recorder
+    }
+
     pub fn is_agent(&self) -> bool {
         self.info.kind == ParticipantKind::Agent || self.info.permission.agent
     }

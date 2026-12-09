@@ -1,0 +1,253 @@
+//! `Room.ActiveRecording`, derived where Go derives it: the join check in
+//! `pkg/rtc/room.go:485-490`, the rescan in `pkg/rtc/room.go:1441-1455`, and the
+//! predicate `pkg/rtc/participant.go:603-606`. The flag is sticky on the way up and
+//! is only ever re-read when a recorder departs, so a grant downgrade leaves it set.
+
+use super::*;
+
+fn with_recorder(mut p: JoinParams) -> JoinParams {
+    p.grants.video.recorder = true;
+    p
+}
+
+fn with_egress_kind(mut p: JoinParams) -> JoinParams {
+    p.grants.kind = crate::model::ParticipantKind::Egress;
+    p
+}
+
+fn room_updates(effects: &[Effect], to: &ParticipantSid) -> Vec<RoomInfo> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Signal {
+                to: t,
+                event: SignalEvent::RoomUpdate(room),
+            } if t == to => Some(room.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn joined_room(effects: &[Effect], to: &ParticipantSid) -> RoomInfo {
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Signal {
+                to: t,
+                event: SignalEvent::Join(join),
+            } if t == to => Some(join.room.clone()),
+            _ => None,
+        })
+        .expect("the joiner receives a JoinResponse carrying the room")
+}
+
+fn left_room(effects: &[Effect]) -> RoomInfo {
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Event(
+                crate::events::EngineEvent::ParticipantLeft { room, .. }
+                | crate::events::EngineEvent::ParticipantConnectionAborted { room, .. },
+            ) => Some(room.clone()),
+            _ => None,
+        })
+        .expect("a departure reports the room to the engine")
+}
+
+#[test]
+fn a_recorder_flips_the_flag_and_reaches_both_the_joiner_and_the_room_at_once() {
+    for shape in [with_recorder, with_egress_kind] {
+        let (mut r, at) = room();
+        let viewer = r.join(params("viewer", 17, true), at).unwrap();
+        r.take_effects();
+        assert!(!r.info().active_recording, "no recorder has arrived yet");
+
+        let rec = r.join(shape(params("recorder", 17, true)), at).unwrap();
+        let effects = r.take_effects();
+        assert!(r.info().active_recording);
+        assert!(
+            joined_room(&effects, &rec.sid).active_recording,
+            "Rust has no protoProxy cache, so the joiner's own JoinResponse already \
+             carries the committed flag; fixed Go serves the cached proto here and \
+             delivers the flip only through the immediate RoomUpdate"
+        );
+        let pushed = room_updates(&effects, &viewer.sid);
+        assert!(
+            pushed.iter().any(|room| room.active_recording),
+            "Go marks the proxy dirty with immediate=true, so a ready subscriber is \
+             told now rather than after the 5 s refresh interval"
+        );
+        r.tick(at + Duration::from_secs(20));
+        assert!(
+            room_updates(&r.take_effects(), &viewer.sid).is_empty(),
+            "the immediate push consumed the pending refresh; nothing is sent twice"
+        );
+    }
+}
+
+#[test]
+fn plain_participants_leave_it_false_and_on_the_refresh_interval_only() {
+    let (mut r, at) = room();
+    let viewer = r.join(params("viewer", 17, true), at).unwrap();
+    let late = r.join(params("late", 17, true), at).unwrap();
+    let effects = r.take_effects();
+    assert!(!r.info().active_recording);
+    assert!(!joined_room(&effects, &late.sid).active_recording);
+    assert!(
+        room_updates(&effects, &viewer.sid).is_empty(),
+        "an ordinary join keeps the debounced schedule"
+    );
+    r.tick(at + Duration::from_secs(20));
+    let pushed = room_updates(&r.take_effects(), &viewer.sid);
+    assert!(
+        pushed.iter().all(|room| !room.active_recording),
+        "the debounced count update still says nothing is recording"
+    );
+}
+
+#[test]
+fn a_departing_plain_participant_never_re_reads_the_flag() {
+    let (mut r, at) = room();
+    let rec = r
+        .join(with_recorder(params("recorder", 17, true)), at)
+        .unwrap();
+    r.take_effects();
+    let viewer = r.join(params("viewer", 17, true), at).unwrap();
+    r.take_effects();
+
+    r.remove_participant(&viewer.sid, DisconnectReason::ClientInitiated, true, at);
+    let effects = r.take_effects();
+    assert!(r.info().active_recording);
+    assert!(left_room(&effects).active_recording);
+    assert!(
+        room_updates(&effects, &rec.sid).is_empty(),
+        "Go only rescans when the departing participant IsRecorder, so this stays on \
+         the interval"
+    );
+    r.tick(at + Duration::from_secs(20));
+    assert!(
+        room_updates(&r.take_effects(), &rec.sid)
+            .iter()
+            .all(|room| room.active_recording)
+    );
+}
+
+#[test]
+fn the_last_recorder_leaving_clears_the_flag_and_pushes_at_once() {
+    let (mut r, at) = room();
+    let viewer = r.join(params("viewer", 17, true), at).unwrap();
+    let rec = r
+        .join(with_recorder(params("recorder", 17, true)), at)
+        .unwrap();
+    r.take_effects();
+    assert!(r.info().active_recording);
+
+    r.remove_participant(&rec.sid, DisconnectReason::ClientInitiated, true, at);
+    let effects = r.take_effects();
+    assert!(!r.info().active_recording);
+    assert!(
+        !left_room(&effects).active_recording,
+        "the departure event carries the cleared room, not the old value"
+    );
+    assert!(
+        room_updates(&effects, &viewer.sid)
+            .iter()
+            .any(|room| !room.active_recording),
+        "a flip on the way out is immediateChange=true in Go"
+    );
+}
+
+#[test]
+fn one_recorder_leaving_keeps_the_flag_while_another_remains() {
+    let (mut r, at) = room();
+    let first = r
+        .join(with_recorder(params("first", 17, true)), at)
+        .unwrap();
+    let second = r
+        .join(with_egress_kind(params("second", 17, true)), at)
+        .unwrap();
+    r.take_effects();
+    assert!(r.info().active_recording);
+
+    r.remove_participant(&first.sid, DisconnectReason::ClientInitiated, true, at);
+    let effects = r.take_effects();
+    assert!(
+        r.info().active_recording,
+        "the rescan finds the egress participant still recording"
+    );
+    assert!(
+        room_updates(&effects, &second.sid).is_empty(),
+        "the value did not change, so nothing is pushed immediately"
+    );
+    assert!(left_room(&effects).active_recording);
+}
+
+#[test]
+fn a_downgraded_recorder_leaks_the_flag_exactly_like_go() {
+    let (mut r, at) = room();
+    let plain = r.join(params("plain", 17, true), at).unwrap();
+    let rec = r
+        .join(with_recorder(params("recorder", 17, true)), at)
+        .unwrap();
+    r.take_effects();
+    assert!(r.info().active_recording);
+
+    let identity = r.participants[&rec.sid].info.identity.clone();
+    let mut permission = r.participants[&rec.sid].info.permission.clone();
+    permission.recorder = false;
+    r.api_update_participant(
+        &identity,
+        "",
+        "",
+        &std::collections::BTreeMap::new(),
+        Some(permission),
+        at,
+    )
+    .expect("the grant rewrite is accepted");
+    r.take_effects();
+    assert!(
+        r.info().active_recording,
+        "no recompute runs on a permission update; Go has no hook there"
+    );
+
+    // The former recorder is no longer one, so its departure does not re-scan either.
+    r.remove_participant(&rec.sid, DisconnectReason::ClientInitiated, true, at);
+    r.take_effects();
+    assert!(
+        r.info().active_recording,
+        "Go reads IsRecorder from the live grants, so the cleared departure skips the \
+         rescan and the flag outlives the recorder"
+    );
+
+    // Only a participant that is still a recorder at departure time clears it.
+    let egress = r
+        .join(with_egress_kind(params("egress", 17, true)), at)
+        .unwrap();
+    r.take_effects();
+    r.remove_participant(&egress.sid, DisconnectReason::ClientInitiated, true, at);
+    let effects = r.take_effects();
+    assert!(
+        !r.info().active_recording,
+        "the rescan sees the downgraded participant and nobody else recording"
+    );
+    assert!(
+        room_updates(&effects, &plain.sid)
+            .iter()
+            .any(|room| !room.active_recording)
+    );
+}
+
+#[test]
+fn a_hidden_recorder_still_counts_as_recording() {
+    let (mut r, at) = room();
+    let mut p = with_recorder(params("hidden", 17, true));
+    p.grants.video.hidden = true;
+    let rec = r.join(p, at).unwrap();
+    r.take_effects();
+    assert!(r.participants[&rec.sid].is_recorder());
+    assert!(
+        r.info().active_recording,
+        "hidden changes the participant count, never the recorder predicate"
+    );
+    assert_eq!(r.participant_count(), 1);
+}

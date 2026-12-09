@@ -479,6 +479,20 @@ impl Room {
         }
     }
 
+    /// Go `protoProxy.MarkDirty(immediate)`: `false` waits out the refresh interval,
+    /// `true` pushes the room to every ready subscriber now (`protoproxy.go:62-80`,
+    /// `room.go:1618-1622`). Consuming the pending refresh is what keeps the immediate
+    /// push from being sent twice, because Go drops the notification when the rebuilt
+    /// proto equals the cached one (`protoproxy.go:123-127`).
+    fn mark_room_dirty(&mut self, immediate: bool, now: Instant) {
+        if !immediate {
+            self.schedule_room_update(now);
+            return;
+        }
+        self.room_update_due = None;
+        self.broadcast_room_update();
+    }
+
     fn expire_nonces(&mut self, now: Instant) {
         while self
             .nonces
