@@ -486,6 +486,10 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     } else {
         None
     };
+    // No analytics intake is attached here: the pinned Go build never dials a recorder
+    // stream, so its node discards every WEBHOOK analytics event at
+    // telemetry/analyticsservice.go:88-90. An embedder that owns a collector attaches it
+    // with `WebhookNotifier::attach_analytics`.
     let notifier = if cfg.webhook.urls.is_empty() && !redis_enabled {
         None
     } else {
@@ -2204,3 +2208,7 @@ mod boot_leaf_projection_tests;
 #[cfg(test)]
 #[path = "redis_webtransport_leaf_projection_tests.rs"]
 mod redis_webtransport_leaf_projection_tests;
+
+#[cfg(test)]
+#[path = "webhook_analytics_reachability_tests.rs"]
+mod webhook_analytics_reachability_tests;
