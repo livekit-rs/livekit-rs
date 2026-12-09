@@ -91,6 +91,12 @@ struct Item {
     enqueued: Instant,
     /// Wall-clock enqueue time, which is what Go reports as `QueuedAt`.
     queued_at: SystemTime,
+    /// Whether the queue that owns this item has a processed hook, i.e. whether its
+    /// outcome reaches analytics at all. Go's `DefaultNotifier` registers the hook on
+    /// its static notifiers only (`notifier.go:163-167`) and never hands it to the
+    /// `extraWebhookNotifier` it builds at `:98-103`, so the extras queue delivers and
+    /// counts but reports nothing.
+    reports: bool,
     /// The `WebhookInfo` legs that come from the event itself, shared by every
     /// destination of one notification (`analytics::seed_info`).
     seed: Arc<lk_protocol::livekit::WebhookInfo>,
@@ -314,7 +320,15 @@ impl Inner {
 
     /// Hands Go's `WEBHOOK` analytics event for one recorded dispatch outcome to the
     /// attached intake (`analytics.rs`).
+    ///
+    /// The gate is the hook, not the outcome: an item that came off the extras queue
+    /// belongs to a notifier that never had one registered, so its outcome is recorded
+    /// in the dispatch series and in the logs but not in analytics
+    /// (`notifier.go:163-167`).
     fn report(&self, item: &Item, report: analytics::Report<'_>) {
+        if !item.reports {
+            return;
+        }
         let now = SystemTime::now();
         self.analytics.emit(analytics::build(
             &item.seed,
@@ -610,6 +624,7 @@ impl WebhookNotifier {
                         body: body.clone(),
                         enqueued: now,
                         queued_at,
+                        reports: true,
                         seed: seed.clone(),
                     },
                 )?;
@@ -646,6 +661,9 @@ impl WebhookNotifier {
                     body: body.clone(),
                     enqueued: now,
                     queued_at,
+                    // Upstream's extra-webhook notifier is built without ever
+                    // receiving the processed hook, so nothing on this queue reports.
+                    reports: false,
                     seed: seed.clone(),
                 },
             )?;
@@ -1183,6 +1201,7 @@ mod extra_tests {
                 body: Bytes::new(),
                 enqueued: Instant::now(),
                 queued_at: SystemTime::now(),
+                reports: false,
                 seed: Arc::new(analytics::seed_info(
                     &lk_protocol::livekit::WebhookEvent::default(),
                 )),

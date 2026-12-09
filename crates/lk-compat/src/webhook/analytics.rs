@@ -8,7 +8,10 @@
 //! envelope on the Rust delivery path and gives the runtime an intake to attach.
 //!
 //! Emission follows the invariant that the pinned Go build has: exactly one event
-//! per *recorded* dispatch outcome. The notifier's own early returns (closed
+//! per *recorded* dispatch outcome on a *hooked* queue. Upstream registers the hook on
+//! the static notifiers and never on the extra-webhook notifier it builds alongside
+//! them (`notifier.go:163-167`, `:98-103`), so a delegated dispatch is delivered and
+//! counted but produces no event. The notifier's own early returns (closed
 //! before a counter, the Rust-only per-URL queue bound) record no dispatch series
 //! and therefore emit no event, as upstream's `errClosed` path does not reach its
 //! hook either (`protocol/webhook/resource_url_notifier.go:197-199`).
@@ -245,6 +248,9 @@ pub(crate) fn build(
 mod analytics_tests {
     use super::*;
     use crate::auth::KeyStore;
+    use crate::webhook::stats::{
+        REASON_AGE, REASON_QUEUE_FULL, STATUS_DROP, STATUS_FAILURE, STATUS_SUCCESS,
+    };
     use crate::webhook::{WebhookError, WebhookNotifier};
     use axum::{
         Router,
@@ -253,6 +259,7 @@ mod analytics_tests {
         response::{IntoResponse, Response},
         routing::any,
     };
+    use lk_protocol::livekit as pb;
     use lk_protocol::livekit::{
         EgressInfo, EgressStatus, IngressInfo, IngressState, ParticipantInfo, Room, TrackInfo,
         ingress_state::Status,
@@ -667,6 +674,8 @@ mod analytics_tests {
 
     /// The exported no-op intake is what a runtime attaches to keep Go's behaviour
     /// while no collector is dialed.
+    /// The exported no-op intake is what a runtime attaches to keep Go's behaviour
+    /// while no collector is dialed.
     #[tokio::test]
     async fn a_null_intake_replaces_the_previous_one() {
         let receiver = receiver(StatusCode::OK, None, false).await;
@@ -678,5 +687,223 @@ mod analytics_tests {
         notifier.stop(true).await;
         assert!(cap.all().is_empty(), "the last intake attached wins");
         assert_eq!(notifier.delivered_count(), 1);
+    }
+
+    /// Go's `DefaultNotifier.RegisterProcessedHook` walks `n.notifiers` only
+    /// (`notifier.go:163-167`) and `NewDefaultNotifier` never hands the hook to the
+    /// `extraWebhookNotifier` it builds at `:98-103`. A delegated dispatch is therefore
+    /// delivered and counted but never reported. Pinned-build figures (C368-g witness,
+    /// `dual_delivery`/`extras_only`): one `QueueNotify` with an extra POSTs to both
+    /// destinations, moves `livekit_webhook_dispatch_total{status="success"}` twice and
+    /// yields events naming the static url alone; an extras-only notifier posts once,
+    /// counts once and yields no event.
+    #[tokio::test]
+    async fn an_extras_dispatch_delivers_and_counts_without_reporting() {
+        let static_recv = receiver(StatusCode::OK, None, false).await;
+        let extra_recv = receiver(StatusCode::OK, None, false).await;
+        let cap = Arc::new(Capture::default());
+        let mut cfg = config(&static_recv.url);
+        cfg.urls = vec![static_recv.url.clone()];
+        let notifier = WebhookNotifier::new(&cfg, keys(), false).expect("notifier");
+        notifier.attach_analytics(cap.clone());
+        let extra = pb::WebhookConfig {
+            url: extra_recv.url.clone(),
+            ..Default::default()
+        };
+        // The fan-out leg: this one event goes to the static url and to the extra.
+        notifier
+            .notify_webhook_with_extras(event("egress_started"), &[extra.clone()])
+            .expect("fan-out enqueue");
+        // The control leg: a static-only dispatch on the same notifier must report.
+        notifier
+            .notify_webhook_with_extras(event("egress_ended"), &[])
+            .expect("static enqueue");
+        notifier.stop(true).await;
+        assert_eq!(static_recv.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(extra_recv.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(notifier.delivered_count(), 3);
+        assert_eq!(
+            notifier.stats().snapshot().dispatch,
+            vec![((STATUS_SUCCESS.to_owned(), String::new()), 3)],
+            "the extras dispatch must still move the series"
+        );
+        let events = cap.all();
+        assert_eq!(events.len(), 2, "one event per reported dispatch outcome");
+        assert_eq!(
+            events
+                .iter()
+                .map(|ev| info(ev).url.clone())
+                .collect::<Vec<_>>(),
+            vec![static_recv.url.clone(), static_recv.url.clone()],
+            "an extras dispatch produced a WEBHOOK event"
+        );
+        assert_eq!(
+            events[0].webhook.as_ref().expect("info").event,
+            "egress_started"
+        );
+        assert_eq!(
+            events[1].webhook.as_ref().expect("info").event,
+            "egress_ended"
+        );
+    }
+
+    /// The same leg with no static url at all, which is what an egress worker's
+    /// webhook list looks like (`worker_notifications.rs:25`): delivered, counted,
+    /// reported never (`extras_only` in the C368-g witness).
+    #[tokio::test]
+    async fn an_extras_only_dispatch_reports_nothing() {
+        let extra_recv = receiver(StatusCode::OK, None, false).await;
+        let cap = Arc::new(Capture::default());
+        let mut cfg = config(&extra_recv.url);
+        cfg.urls.clear();
+        let notifier = WebhookNotifier::new(&cfg, keys(), false).expect("notifier");
+        notifier.attach_analytics(cap.clone());
+        notifier
+            .notify_webhook_with_extras(
+                event("egress_started"),
+                &[pb::WebhookConfig {
+                    url: extra_recv.url.clone(),
+                    ..Default::default()
+                }],
+            )
+            .expect("extras enqueue");
+        notifier.stop(true).await;
+        assert_eq!(extra_recv.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(notifier.delivered_count(), 1);
+        assert_eq!(
+            notifier.stats().snapshot().dispatch,
+            vec![((STATUS_SUCCESS.to_owned(), String::new()), 1)]
+        );
+        assert!(
+            cap.all().is_empty(),
+            "an extras-only dispatch reported {:?}",
+            cap.all()
+                .iter()
+                .map(|ev| info(ev).url.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The age-drop branch reaches the hook through the same un-registered notifier
+    /// (`resource_url_notifier.go:310-325`), so a stale extras item is counted as a
+    /// drop and reported never. Pinned figure: `drop_extras` moved
+    /// `{success:1, drop/age:1}` with 0 events while `drop_static` moved the identical
+    /// series and reported both legs. The static half is `notifier.go`-hooked and
+    /// covered by `an_expired_event_reports_a_year_one_sent_at`.
+    #[tokio::test]
+    async fn an_extras_age_drop_counts_without_reporting() {
+        let static_recv = receiver(StatusCode::OK, None, false).await;
+        let extra_recv = receiver(StatusCode::OK, None, false).await;
+        let cap = Arc::new(Capture::default());
+        let mut cfg = config(&static_recv.url);
+        cfg.max_age = rtc_core::config::PolicyDuration::from_nanos(-1);
+        let notifier = WebhookNotifier::new(&cfg, keys(), false).expect("notifier");
+        notifier.attach_analytics(cap.clone());
+        notifier
+            .notify_webhook_with_extras(
+                event("egress_started"),
+                &[pb::WebhookConfig {
+                    url: extra_recv.url.clone(),
+                    ..Default::default()
+                }],
+            )
+            .expect("fan-out enqueue");
+        notifier.stop(true).await;
+        assert_eq!(
+            static_recv.hits.load(Ordering::SeqCst),
+            0,
+            "nothing is POSTed"
+        );
+        assert_eq!(extra_recv.hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            notifier.stats().snapshot().dispatch,
+            vec![((STATUS_DROP.to_owned(), REASON_AGE.to_owned()), 2)],
+            "both the static and the extras age drop must be counted"
+        );
+        let events = cap.all();
+        assert_eq!(events.len(), 1, "only the hooked notifier reports");
+        let whi = info(&events[0]);
+        assert!(whi.is_dropped);
+        assert_eq!(whi.url, static_recv.url);
+    }
+
+    /// The enqueue-overflow leg (`resource_url_notifier.go:250-272`), paired with the
+    /// static control `a_full_queue_reports_two_year_one_timestamps`.
+    #[tokio::test]
+    async fn an_extras_overflow_drop_counts_without_reporting() {
+        let extra_recv = receiver(StatusCode::OK, None, true).await;
+        let cap = Arc::new(Capture::default());
+        let mut cfg = config(&extra_recv.url);
+        cfg.urls.clear();
+        cfg.max_depth = 1;
+        let notifier = WebhookNotifier::new(&cfg, keys(), false).expect("notifier");
+        notifier.attach_analytics(cap.clone());
+        let extra = pb::WebhookConfig {
+            url: extra_recv.url.clone(),
+            ..Default::default()
+        };
+        notifier
+            .notify_webhook_with_extras(event("egress_started"), &[extra.clone()])
+            .expect("the first event occupies the queue");
+        while extra_recv.hits.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        notifier
+            .notify_webhook_with_extras(event("egress_ended"), &[extra.clone()])
+            .expect("the second event fills the slot");
+        assert!(matches!(
+            notifier.notify_webhook_with_extras(event("participant_joined"), &[extra]),
+            Err(WebhookError::QueueFull)
+        ));
+        assert_eq!(
+            notifier.stats().snapshot().dispatch,
+            vec![((STATUS_DROP.to_owned(), REASON_QUEUE_FULL.to_owned()), 1)],
+            "the extras overflow is still a counted drop"
+        );
+        assert!(cap.all().is_empty(), "an extras drop reported an event");
+        extra_recv.release();
+        notifier.stop(true).await;
+        assert!(
+            cap.all().is_empty(),
+            "an extras attempt reported an event: {:?}",
+            cap.all()
+                .iter()
+                .map(|ev| info(ev).url.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(notifier.delivered_count(), 2);
+    }
+
+    /// The failed-send leg (`resource_url_notifier.go:336-358`, `retries_exhausted` in
+    /// the witness reported one `failure` series and one event on the hooked notifier);
+    /// the static control is `a_failed_send_reports_an_attempt_with_the_send_error`.
+    #[tokio::test]
+    async fn an_extras_failed_send_counts_without_reporting() {
+        let extra_recv = receiver(StatusCode::SERVICE_UNAVAILABLE, Some("0"), false).await;
+        let cap = Arc::new(Capture::default());
+        let mut cfg = config(&extra_recv.url);
+        cfg.urls.clear();
+        let notifier = WebhookNotifier::new(&cfg, keys(), false).expect("notifier");
+        notifier.attach_analytics(cap.clone());
+        notifier
+            .notify_webhook_with_extras(
+                event("egress_started"),
+                &[pb::WebhookConfig {
+                    url: extra_recv.url.clone(),
+                    ..Default::default()
+                }],
+            )
+            .expect("extras enqueue");
+        notifier.stop(true).await;
+        assert!(
+            extra_recv.hits.load(Ordering::SeqCst) > 1,
+            "the retry policy must still run inside one outcome"
+        );
+        assert_eq!(
+            notifier.stats().snapshot().dispatch,
+            vec![((STATUS_FAILURE.to_owned(), String::new()), 1)]
+        );
+        assert!(cap.all().is_empty(), "an extras failure reported an event");
+        assert_eq!(notifier.dropped_count(), 1);
     }
 }
