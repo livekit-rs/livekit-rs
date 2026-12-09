@@ -3637,6 +3637,38 @@ mod automatic_recording_owner_tests {
         executor.drain().await;
         net.shutdown();
     }
+    // Fixed Go pkg/rtc/room.go:1138 gates only the auto-track branch on
+    // `participant.Kind() != livekit.ParticipantInfo_EGRESS`; the auto-participant
+    // branch above it has no kind predicate. The engine event used to arrive with
+    // the webhook-reduced kind, which made that exclusion unreachable here.
+    #[tokio::test]
+    async fn egress_kind_publisher_keeps_participant_attempt_but_never_auto_track() {
+        let (mut task, executor, mut received, net) = video_owner().await;
+        let mut request = params("egress-side", 17, true);
+        request.grants.kind = ParticipantKind::Egress;
+        let joined = owner_join(&mut task, request).await;
+        let media = video_ack(&mut task, &joined, "video-from-egress", "0");
+        accepted_video(&mut task, media, "egress-side");
+        let action = tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(action,RecordingLaunch::Participant {participant_sid,..} if participant_sid==joined.participant_sid),
+            "auto-participant must still attempt for an EGRESS-kind publisher"
+        );
+        no_intent(&mut received).await;
+        let second = video_ack(&mut task, &joined, "video-from-egress-2", "1");
+        accepted_video(&mut task, second, "egress-side");
+        no_intent(&mut received).await;
+        let standard = owner_join(&mut task, params("standard-side", 17, true)).await;
+        let control = video_ack(&mut task, &standard, "video-from-standard", "0");
+        accepted_video(&mut task, control, "standard-side");
+        two_intents(&mut received, &standard.participant_sid).await;
+        task.shutdown().await;
+        executor.drain().await;
+        net.shutdown();
+    }
 }
 
 #[cfg(test)]

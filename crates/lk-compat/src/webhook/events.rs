@@ -190,9 +190,15 @@ mod tests {
 
     #[test]
     fn track_events_use_minimal_room_and_participant() {
+        let mut publisher = participant();
+        // The engine event carries the publisher's real kind because the room task's
+        // auto-track exclusion reads it; `track_published` on the wire must stay
+        // `{sid, identity}` (pkg/telemetry/events.go:267-276).
+        publisher.kind = ParticipantKind::Egress;
+        publisher.tracks = vec![track()];
         let e = EngineEvent::TrackPublished {
             room: room(),
-            participant: participant(),
+            participant: publisher.clone(),
             track: track(),
         };
         let w = to_webhook_event(&e, false);
@@ -207,10 +213,27 @@ mod tests {
             (p.identity.as_str(), p.name.as_str(), p.metadata.as_str()),
             ("alice", "", "")
         );
+        assert_eq!(p.sid, "PA_a");
+        assert_eq!(p.kind, pb::participant_info::Kind::Standard as i32);
+        assert!(p.permission.is_none());
         assert_eq!(w.track.unwrap().sid, "TR_a");
 
         let w = to_webhook_event(&e, true);
         assert_eq!(w.room.unwrap().empty_timeout, 300);
+
+        let unpublished = EngineEvent::TrackUnpublished {
+            room: room(),
+            participant: publisher,
+            track: track(),
+        };
+        let w = to_webhook_event(&unpublished, false);
+        assert_eq!(w.event, "track_unpublished");
+        let p = w.participant.unwrap();
+        assert_eq!(p.kind, pb::participant_info::Kind::Standard as i32);
+        assert_eq!(
+            (p.sid.as_str(), p.identity.as_str(), p.name.as_str()),
+            ("PA_a", "alice", "")
+        );
     }
 
     #[test]

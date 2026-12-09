@@ -988,7 +988,12 @@ impl Room {
     }
 }
 
-/// Track webhooks carry only `{sid, identity}` of the participant.
+/// Reduction applied to the participant of track engine events: the public
+/// `track_published`/`track_unpublished` payload is `{sid, identity}` only, so
+/// transient room state is dropped here. `kind` is kept because consumers
+/// inside the process need it: the auto-track EGRESS exclusion and the
+/// dependent-participant agent guard both read the publisher's kind, and the
+/// webhook encoder still emits only `{sid, identity}`.
 fn webhook_participant(p: &ParticipantInfo) -> ParticipantInfo {
     ParticipantInfo {
         sid: p.sid.clone(),
@@ -1004,7 +1009,7 @@ fn webhook_participant(p: &ParticipantInfo) -> ParticipantInfo {
         permission: p.permission.clone(),
         region: String::new(),
         is_publisher: false,
-        kind: ParticipantKind::Standard,
+        kind: p.kind,
         disconnect_reason: DisconnectReason::Unknown,
         client_protocol: 0,
         capabilities: Vec::new(),
