@@ -9,6 +9,8 @@
 //! * `max_depth` (default 200) is enforced at enqueue ("queue is full"),
 //!   `max_age` (default 30 s) at dequeue ("age").
 //! * A queue idle for 5 min is retired by its worker.
+//! * Dispatch and queue-depth Prometheus series are incremented at the same
+//!   points as upstream (`stats.rs`).
 //! * Body: camelCase protojson of `WebhookEvent` (defaults omitted). Headers:
 //!   `Authorization: <raw JWT>` (no `Bearer`), `content-type:
 //!   application/webhook+json`, `User-Agent: LiveKit`. The JWT (5 min, `sha256`
@@ -21,6 +23,7 @@
 pub mod delivery;
 pub mod events;
 mod retry_after;
+pub mod stats;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -35,6 +38,7 @@ use tokio::task::JoinHandle;
 
 use crate::auth::{KeyStore, TokenMinter};
 use delivery::DeliveryOutcome;
+use stats::{REASON_AGE, REASON_QUEUE_CLOSED, REASON_QUEUE_FULL, WebhookStats};
 
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_DEPTH: usize = 200;
@@ -84,6 +88,10 @@ struct Item {
 struct QueueEntry {
     id: u64,
     tx: mpsc::Sender<Item>,
+    /// Items held by the queue. Both the enqueueing side and the worker mutate it
+    /// under this lock, which is what makes the recorded length the post-push
+    /// depth Go reads from its mutex-guarded deque (`resource_queue.go:85-99`).
+    depth: Arc<Mutex<usize>>,
     worker: JoinHandle<()>,
 }
 
@@ -111,6 +119,7 @@ struct Inner {
     next_queue_id: AtomicU64,
     dropped: AtomicU64,
     delivered: AtomicU64,
+    stats: Arc<WebhookStats>,
 }
 
 /// Engine event sink that posts LiveKit webhooks.
@@ -217,6 +226,7 @@ impl WebhookNotifier {
                 next_queue_id: AtomicU64::new(1),
                 dropped: AtomicU64::new(0),
                 delivered: AtomicU64::new(0),
+                stats: Arc::new(WebhookStats::new()),
             }),
         })
     }
@@ -232,6 +242,13 @@ impl WebhookNotifier {
 
     pub fn delivered_count(&self) -> u64 {
         self.inner.delivered.load(Ordering::Relaxed)
+    }
+
+    /// The node's webhook Prometheus series, shared by every queue this notifier
+    /// owns. Livecloud renders it at `/metrics` even when webhooks are disabled,
+    /// because Go registers both families during Prometheus init.
+    pub fn stats(&self) -> Arc<WebhookStats> {
+        self.inner.stats.clone()
     }
 
     /// Stop accepting events. `drain = true` lets every queue finish (upstream
@@ -276,11 +293,14 @@ impl Inner {
         item: Item,
     ) -> Result<(), WebhookError> {
         if self.state.load(Ordering::SeqCst) != OPEN {
+            // Go returns `errClosed` before it reaches a counter
+            // (`resource_url_notifier.go:197-199`), so this drop has no series.
             self.note_drop(&item.url, &item.event, "notifier is closed");
             return Err(WebhookError::Closed);
         }
         if self.max_depth == 0 {
-            self.note_drop(&item.url, &item.event, "queue is full");
+            self.note_drop(&item.url, &item.event, REASON_QUEUE_FULL);
+            self.stats.inc_drop(REASON_QUEUE_FULL);
             return Err(WebhookError::QueueFull);
         }
         let runtime = {
@@ -302,6 +322,9 @@ impl Inner {
         for _ in 0..2 {
             if !map.contains_key(key) {
                 if map.len() >= MAX_QUEUES_PER_URL {
+                    // This build bounds the queue count; upstream lets the map grow
+                    // without limit, so there is no upstream reason string and the
+                    // drop stays invisible to the dispatch counter.
                     if let Some(i) = item.take() {
                         self.note_drop(&i.url, &i.event, "too many queues");
                     }
@@ -309,30 +332,58 @@ impl Inner {
                 }
                 let id = self.next_queue_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = mpsc::channel(self.max_depth);
+                let depth = Arc::new(Mutex::new(0usize));
                 let worker = runtime.spawn(run_worker(
                     self.clone(),
                     urlq.clone(),
                     key.to_string(),
                     id,
+                    depth.clone(),
                     rx,
                 ));
-                map.insert(key.to_string(), QueueEntry { id, tx, worker });
+                map.insert(
+                    key.to_string(),
+                    QueueEntry {
+                        id,
+                        tx,
+                        depth,
+                        worker,
+                    },
+                );
             }
-            let entry = map.get(key).expect("queue present");
-            match entry.tx.try_send(item.take().expect("item present")) {
-                Ok(()) => return Ok(()),
+            let (tx, depth) = {
+                let entry = map.get(key).expect("queue present");
+                (entry.tx.clone(), entry.depth.clone())
+            };
+            let mut held = depth.lock().unwrap_or_else(|e| e.into_inner());
+            // Reserve before the push and release it under the same lock as the
+            // worker's pop, so the recorded length is the depth with this item in it.
+            *held += 1;
+            match tx.try_send(item.take().expect("item present")) {
+                Ok(()) => {
+                    let q_len = *held;
+                    drop(held);
+                    self.stats.record_queue_length(q_len);
+                    return Ok(());
+                }
                 Err(mpsc::error::TrySendError::Full(i)) => {
-                    self.note_drop(&i.url, &i.event, "queue is full");
+                    *held -= 1;
+                    drop(held);
+                    self.note_drop(&i.url, &i.event, REASON_QUEUE_FULL);
+                    self.stats.inc_drop(REASON_QUEUE_FULL);
                     return Err(WebhookError::QueueFull);
                 }
                 Err(mpsc::error::TrySendError::Closed(i)) => {
+                    *held -= 1;
+                    drop(held);
                     map.remove(key);
                     item = Some(i);
                 }
             }
         }
         if let Some(i) = item {
-            self.note_drop(&i.url, &i.event, "queue is closed");
+            self.note_drop(&i.url, &i.event, REASON_QUEUE_CLOSED);
+            self.stats.inc_drop(REASON_QUEUE_CLOSED);
         }
         Err(WebhookError::Closed)
     }
@@ -364,7 +415,11 @@ impl Inner {
             {
                 Ok(t) => t,
                 Err(_) => {
+                    // Go hands this error back from `send` to `Process`, which counts
+                    // a failed dispatch rather than a drop (`resource_url_notifier.go
+                    // :336-338`), and the reason label stays empty.
                     self.note_drop(url, &item.event, "no singing key or secret was provided");
+                    self.stats.inc_send_outcome(false);
                     return;
                 }
             };
@@ -373,9 +428,13 @@ impl Inner {
         {
             DeliveryOutcome::Delivered(status) => {
                 self.delivered.fetch_add(1, Ordering::Relaxed);
+                self.stats.inc_send_outcome(true);
                 tracing::debug!(url, event = %item.event, status, "sent webhook");
             }
-            DeliveryOutcome::Failed(reason) => self.note_drop(url, &item.event, &reason),
+            DeliveryOutcome::Failed(reason) => {
+                self.note_drop(url, &item.event, &reason);
+                self.stats.inc_send_outcome(false);
+            }
         }
     }
 }
@@ -385,6 +444,7 @@ async fn run_worker(
     urlq: Arc<UrlQueues>,
     key: String,
     id: u64,
+    depth: Arc<Mutex<usize>>,
     mut rx: mpsc::Receiver<Item>,
 ) {
     loop {
@@ -396,7 +456,15 @@ async fn run_worker(
                 None => return,
             },
         };
+        {
+            let mut held = depth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *held = held.saturating_sub(1);
+        }
         if inner.state.load(Ordering::SeqCst) == DROPPING {
+            // Go's `Stop(true)` makes the worker return without processing its
+            // backlog, so an abandoned item gets no series either.
             inner.note_drop(&item.url, &item.event, "notifier is closed");
             return;
         }
@@ -404,7 +472,8 @@ async fn run_worker(
             .max_age
             .is_none_or(|max_age| item.enqueued.elapsed() > max_age)
         {
-            inner.note_drop(&item.url, &item.event, "age");
+            inner.note_drop(&item.url, &item.event, REASON_AGE);
+            inner.stats.inc_drop(REASON_AGE);
             continue;
         }
         inner.send(item).await;
@@ -1011,6 +1080,7 @@ mod extra_tests {
             QueueEntry {
                 id: 77,
                 tx: tx.clone(),
+                depth: Arc::new(Mutex::new(1)),
                 worker: tokio::spawn(async {}),
             },
         );
@@ -1250,5 +1320,232 @@ mod default_key_ordering_tests {
             "/extra"
         );
         assert!(server.rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod dispatch_metrics_tests {
+    use super::*;
+    use lk_protocol::livekit as pb;
+    use std::io::{Read as _, Write as _};
+
+    fn keys() -> Arc<KeyStore> {
+        Arc::new(KeyStore::new(vec![("key".into(), "secret".into())]))
+    }
+
+    fn cfg(urls: &[&str]) -> WebhookConfig {
+        WebhookConfig {
+            urls: urls.iter().map(|u| (*u).to_owned()).collect(),
+            api_key: "key".into(),
+            ..Default::default()
+        }
+    }
+
+    fn room_event(room: &str) -> pb::WebhookEvent {
+        pb::WebhookEvent {
+            event: "room_started".into(),
+            room: Some(pb::Room {
+                name: room.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A sink that answers every POST with `status` and closes, with no HTTP stack
+    /// of its own so the retry policy stays the only variable.
+    fn sink(status: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("sink port");
+        let url = format!("http://{}/hook", listener.local_addr().expect("sink addr"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        url
+    }
+
+    async fn await_series(stats: &WebhookStats) -> Vec<((String, String), u64)> {
+        for _ in 0..300 {
+            let dispatch = stats.snapshot().dispatch;
+            if !dispatch.is_empty() {
+                return dispatch;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stats.snapshot().dispatch
+    }
+
+    fn successes(stats: &WebhookStats) -> u64 {
+        stats
+            .snapshot()
+            .dispatch
+            .iter()
+            .filter(|((status, _), _)| status == "success")
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn queue_length_is_the_post_push_depth_of_one_resource_queue() {
+        let url = sink("200 OK");
+        let n = WebhookNotifier::new(&cfg(&[&url]), keys(), false).unwrap();
+        // The delivery worker has not been polled yet, so all five items are still
+        // held by the room's queue and the depths are exactly 1..=5, the way Go
+        // reads `items.Len()` after `PushBack` (`resource_queue.go:96-98`).
+        for _ in 0..5 {
+            n.notify_webhook(room_event("room-a"));
+        }
+        let s = n.stats().snapshot();
+        assert_eq!(s.queue_count, 5, "one observation per accepted enqueue");
+        assert_eq!(s.queue_sum, 15);
+        assert_eq!(s.queue_buckets, [1, 2, 3, 4, 5, 5, 5, 5, 5, 5]);
+        assert!(s.dispatch.is_empty(), "nothing has been dispatched yet");
+        n.stop(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_queue_only_counts_its_own_resource_backlog() {
+        let url = sink("200 OK");
+        let n = WebhookNotifier::new(&cfg(&[&url]), keys(), false).unwrap();
+        n.notify_webhook(room_event("room-a"));
+        n.notify_webhook(room_event("room-b"));
+        n.notify_webhook(room_event("room-a"));
+        // Nothing has been delivered yet, so room-a's second event sees depth 2 while
+        // room-b starts a fresh queue at 1: the observation is per resource queue,
+        // never the notifier total (`resource_url_notifier.go:237-250`).
+        let s = n.stats().snapshot();
+        assert_eq!((s.queue_count, s.queue_sum), (3, 4));
+        assert_eq!(s.queue_buckets, [2, 3, 3, 3, 3, 3, 3, 3, 3, 3]);
+        n.stop(true).await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_queue_reports_one_like_the_go_drain_capture() {
+        let url = sink("200 OK");
+        let n = WebhookNotifier::new(&cfg(&[&url]), keys(), false).unwrap();
+        // Four events on one room, each fully delivered before the next is queued, so
+        // every post-push depth is 1. That is the exact shape of the committed Go
+        // scrape `drain-go-metrics-pre-term.txt`: `status="success"` 4 at :384 and
+        // queue_length count 4 / sum 4 / every bucket 4 at :385-398.
+        for round in 1..=4u64 {
+            n.notify_webhook(room_event("room-idle"));
+            let stats = n.stats();
+            let mut delivered = 0;
+            for _ in 0..300 {
+                delivered = successes(&stats);
+                if delivered == round {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(delivered, round, "each round must deliver before the next");
+        }
+        let s = n.stats().snapshot();
+        assert_eq!((s.queue_count, s.queue_sum), (4, 4));
+        assert_eq!(s.queue_buckets, [4, 4, 4, 4, 4, 4, 4, 4, 4, 4]);
+        n.stop(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_rejected_enqueue_drops_without_recording_a_length() {
+        let mut c = cfg(&["http://127.0.0.1:1/hook"]);
+        c.max_depth = 1;
+        let n = WebhookNotifier::new(&c, keys(), false).unwrap();
+        n.notify_webhook(room_event("room-a"));
+        n.notify_webhook(room_event("room-a"));
+        assert_eq!(
+            n.stats().snapshot().dispatch,
+            vec![(("drop".to_owned(), "queue is full".to_owned()), 1)]
+        );
+        let s = n.stats().snapshot();
+        assert_eq!(
+            (s.queue_count, s.queue_sum),
+            (1, 1),
+            "Go records the length only for an accepted enqueue"
+        );
+        n.stop(true).await;
+
+        // A negative limit is the other way into the same reason string: Go keeps
+        // the configured value, so `Len() >= MaxDepth` is always true.
+        let mut c = cfg(&["http://127.0.0.1:1/hook"]);
+        c.max_depth = -1;
+        let n = WebhookNotifier::new(&c, keys(), false).unwrap();
+        n.notify_webhook(room_event("room-a"));
+        assert_eq!(
+            n.stats().snapshot().dispatch,
+            vec![(("drop".to_owned(), "queue is full".to_owned()), 1)]
+        );
+        assert_eq!(n.stats().snapshot().queue_count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stale_item_drops_with_age_instead_of_dispatching() {
+        let mut c = cfg(&[&sink("200 OK")]);
+        c.max_age = PolicyDuration::from_micros(1);
+        let n = WebhookNotifier::new(&c, keys(), false).unwrap();
+        n.notify_webhook(room_event("room-a"));
+        // Nothing runs before the first await, so the item is already older than the
+        // limit by the time the worker dequeues it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let s = n.stats().snapshot();
+        assert_eq!(
+            s.dispatch,
+            vec![((String::from("drop"), String::from("age")), 1)]
+        );
+        assert_eq!(
+            (s.queue_count, s.queue_sum),
+            (1, 1),
+            "the depth was recorded at enqueue, before the age check"
+        );
+        assert_eq!(n.delivered_count(), 0);
+        n.stop(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_delivered_event_counts_as_success_with_an_empty_reason() {
+        let url = sink("200 OK");
+        let n = WebhookNotifier::new(&cfg(&[&url]), keys(), false).unwrap();
+        n.notify_webhook(room_event("room-a"));
+        assert_eq!(
+            await_series(&n.stats()).await,
+            vec![((String::from("success"), String::new()), 1)]
+        );
+        assert_eq!(n.delivered_count(), 1);
+        n.stop(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_status_the_retry_policy_ignores_still_counts_as_success() {
+        // `go-retryablehttp` returns the response without an error once
+        // `CheckRetry` says not to retry (`client.go:807-809`), so Go logs "sent
+        // webhook" and counts success for a 404.
+        let url = sink("404 Not Found");
+        let n = WebhookNotifier::new(&cfg(&[&url]), keys(), false).unwrap();
+        n.notify_webhook(room_event("room-a"));
+        assert_eq!(
+            await_series(&n.stats()).await,
+            vec![((String::from("success"), String::new()), 1)]
+        );
+        n.stop(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_notifier_drops_without_any_series() {
+        let n = WebhookNotifier::new(&cfg(&["http://127.0.0.1:1/hook"]), keys(), false).unwrap();
+        n.stop(false).await;
+        n.notify_webhook(room_event("room-a"));
+        assert!(
+            n.stats().snapshot().dispatch.is_empty(),
+            "Go returns errClosed before touching a counter (resource_url_notifier.go:197)"
+        );
+        assert_eq!(n.dropped_count(), 1);
     }
 }

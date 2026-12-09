@@ -105,6 +105,9 @@ async fn actual_handler_matches_fixed_go21_for_all_17_wire_headers() {
             State(MetricsState {
                 manager: manager.clone(),
                 node_id: "owned-handler-node".into(),
+                // Empty on purpose: the families must appear even for a node that
+                // never dispatched, as the pinned Go binary does.
+                webhook: Arc::new(WebhookStats::new()),
                 basic_auth: Some((
                     case["username"].as_str().unwrap().into(),
                     case["password"].as_str().unwrap().into(),
@@ -242,10 +245,14 @@ async fn forward_stats_shared_collector_reaches_actual_metrics_handler_and_node_
         proto.forward_latency, 5_000_000,
         "actual runtime→node sampler→official protobuf consumer"
     );
+    let webhook = Arc::new(WebhookStats::new());
+    webhook.inc_send_outcome(true);
+    webhook.record_queue_length(1);
     let response = metrics(
         State(MetricsState {
             manager: manager.clone(),
             node_id: "ND_forward_owned".into(),
+            webhook: webhook.clone(),
             basic_auth: None,
         }),
         HeaderMap::new(),
@@ -256,6 +263,12 @@ async fn forward_stats_shared_collector_reaches_actual_metrics_handler_and_node_
         .await
         .unwrap();
     let body = std::str::from_utf8(&bytes).unwrap();
+    // The unauthenticated production handler renders the webhook families from the
+    // live notifier state, not only the pure helper of `webhook_series_tests`.
+    assert!(body.contains("livekit_webhook_dispatch_total{node_id=\"ND_forward_owned\",node_type=\"SERVER\",reason=\"\",status=\"success\"} 1\n"));
+    assert!(body.contains(
+        "livekit_webhook_queue_length_count{node_id=\"ND_forward_owned\",node_type=\"SERVER\"} 1\n"
+    ));
     assert!(body.contains(
         "livekit_forward_latency{node_id=\"ND_forward_owned\",node_type=\"SERVER\"} 5000000\n"
     ));

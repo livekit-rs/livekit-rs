@@ -8,6 +8,7 @@ use axum::serve::ListenerExt;
 use lk_compat::CompatServices;
 use lk_compat::auth::{KeyStore, TokenClaims, TokenMinter};
 use lk_compat::webhook::WebhookNotifier;
+use lk_compat::webhook::stats::WebhookStats;
 use lk_config::LoadedConfig;
 use rtc_core::config::ServerConfig;
 use rtc_core::events::{EventSink, NullSink};
@@ -501,6 +502,11 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
         Some(n) => n.clone(),
         None => Arc::new(NullSink),
     };
+    // Go registers both webhook families during Prometheus init whether or not a
+    // webhook URL is configured, so a node without one still exports them.
+    let webhook_stats = notifier
+        .as_ref()
+        .map_or_else(|| Arc::new(WebhookStats::new()), |n| n.stats());
 
     // Validate certificates and reserve every HTTP/HTTPS/metrics address before
     // spawning any tasks. A failed bind drops all prior sockets transactionally.
@@ -979,7 +985,12 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
         _ => None,
     };
     for listener in metric_sockets {
-        let app = metrics::router(manager.clone(), auth.clone(), cfg.node_id.clone());
+        let app = metrics::router(
+            manager.clone(),
+            auth.clone(),
+            cfg.node_id.clone(),
+            webhook_stats.clone(),
+        );
         let shutdown = Shutdown(stop_rx.clone());
         listeners.push(tokio::spawn(async move {
             if let Err(error) = metrics::serve(listener, app, shutdown).await {

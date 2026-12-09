@@ -2,6 +2,7 @@
 //! exposition format; labels are bounded (no room/participant ids, §9).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::State;
@@ -9,6 +10,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine as _;
+use lk_compat::webhook::stats::{QUEUE_LENGTH_BUCKETS, WebhookSnapshot, WebhookStats};
 use prometheus_client::encoding::text::encode;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
@@ -19,12 +21,14 @@ struct MetricsState {
     manager: RoomManager,
     basic_auth: Option<(String, String)>,
     node_id: String,
+    webhook: Arc<WebhookStats>,
 }
 
 pub fn router(
     manager: RoomManager,
     basic_auth: Option<(String, String)>,
     node_id: String,
+    webhook: Arc<WebhookStats>,
 ) -> Router {
     Router::new()
         .route("/metrics", get(metrics))
@@ -32,6 +36,7 @@ pub fn router(
             manager,
             basic_auth,
             node_id,
+            webhook,
         })
 }
 
@@ -170,6 +175,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     }
     append_forward_histogram(&mut out, &st.node_id, &s.forward_stats);
     append_packet_bytes(&mut out, &st.node_id, &s);
+    append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
     (
         StatusCode::OK,
         [(
@@ -254,6 +260,182 @@ fn append_packet_bytes(out: &mut String, node_id: &str, s: &rtc_runtime::api::No
         ));
     }
     out.push_str("# EOF\n");
+}
+
+/// The two webhook families of `webhook/stats.go:31-66`, rendered as the pinned
+/// official binary (v1.13.10) exposes them. The shapes below are the committed Go
+/// scrapes in `livekit-docs/server/evidence/`: the histogram is present with every
+/// bucket at zero before any event (`spec0078-s1-launch-contract/metrics/
+/// go-idle-metrics.txt:156-169`), a counter series exists only once its exact
+/// `(status, reason)` pair has been incremented (`spec0078-s2-packet-bytes/metrics/
+/// drain-go-metrics-pre-term.txt:382-384`), const labels come first and the
+/// variable labels follow in declaration order with `le` last, and a histogram ends
+/// with `_sum` then `_count` (`.../campaign7-go-after-room-close-p0.txt:563-576`).
+/// Written directly for the same reason as `append_packet_bytes`: the registry is
+/// rebuilt per scrape, so replaying cumulative buckets through the library's
+/// `Histogram::observe` would double count.
+fn append_webhook(out: &mut String, node_id: &str, s: &WebhookSnapshot) {
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = node_id
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    // Reasons come from the notifier's own constants, never from a peer, so no
+    // label value needs escaping here.
+    if !s.dispatch.is_empty() {
+        out.push_str(
+            "# HELP livekit_webhook_dispatch_total \n# TYPE livekit_webhook_dispatch_total counter\n",
+        );
+        for ((status, reason), count) in &s.dispatch {
+            out.push_str(&format!("livekit_webhook_dispatch_total{{node_id=\"{node_id}\",node_type=\"SERVER\",reason=\"{reason}\",status=\"{status}\"}} {count}\n"));
+        }
+    }
+    out.push_str(
+        "# HELP livekit_webhook_queue_length \n# TYPE livekit_webhook_queue_length histogram\n",
+    );
+    let bounds = QUEUE_LENGTH_BUCKETS
+        .iter()
+        .map(|bound| bound.to_string())
+        .chain(std::iter::once("+Inf".to_owned()));
+    for (le, count) in bounds.zip(s.queue_buckets) {
+        out.push_str(&format!(
+            "livekit_webhook_queue_length_bucket{{node_id=\"{node_id}\",node_type=\"SERVER\",le=\"{le}\"}} {count}\n"
+        ));
+    }
+    out.push_str(&format!("livekit_webhook_queue_length_sum{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\nlivekit_webhook_queue_length_count{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\n# EOF\n",s.queue_sum,s.queue_count));
+}
+
+#[cfg(test)]
+mod webhook_series_tests {
+    use super::*;
+    use lk_compat::webhook::stats::{REASON_AGE, REASON_QUEUE_FULL, WebhookStats};
+
+    fn lines<'a>(text: &'a str, family: &str) -> Vec<&'a str> {
+        text.lines()
+            .filter(|line| line.starts_with(family) && !line.starts_with("# "))
+            .collect()
+    }
+
+    #[test]
+    fn idle_node_exports_the_zero_histogram_and_no_counter_like_the_go_capture() {
+        let mut out = "# EOF\n".to_string();
+        append_webhook(&mut out, "ND_wQY4g65EWLUg", &WebhookStats::new().snapshot());
+        // Byte-for-byte the webhook block of the committed idle Go scrape, whose
+        // node id is the one in that capture.
+        assert_eq!(
+            out,
+            "# HELP livekit_webhook_queue_length \n\
+             # TYPE livekit_webhook_queue_length histogram\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"1\"} 0\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"2\"} 0\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"3\"} 0\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"4\"} 0\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"5\"} 0\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"10\"} 0\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"20\"} 0\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"40\"} 0\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"80\"} 0\n\
+             livekit_webhook_queue_length_bucket{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\",le=\"+Inf\"} 0\n\
+             livekit_webhook_queue_length_sum{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\"} 0\n\
+             livekit_webhook_queue_length_count{node_id=\"ND_wQY4g65EWLUg\",node_type=\"SERVER\"} 0\n\
+             # EOF\n"
+        );
+    }
+
+    #[test]
+    fn four_immediate_dispatches_reproduce_the_go_success_capture() {
+        let stats = WebhookStats::new();
+        // `drain-go-metrics-pre-term.txt:382-398`: four events, each queued into an
+        // empty queue and each delivered.
+        for _ in 0..4 {
+            stats.record_queue_length(1);
+            stats.inc_send_outcome(true);
+        }
+        let mut out = String::new();
+        append_webhook(&mut out, "ND_RVFfixqzyXqQ", &stats.snapshot());
+        assert!(out.contains("livekit_webhook_dispatch_total{node_id=\"ND_RVFfixqzyXqQ\",node_type=\"SERVER\",reason=\"\",status=\"success\"} 4\n"));
+        assert!(
+            lines(&out, "livekit_webhook_queue_length")
+                .iter()
+                .all(|line| line.ends_with("} 4"))
+        );
+        assert!(!out.contains("status=\"failure\""));
+        assert!(!out.contains("status=\"drop\""));
+    }
+
+    #[test]
+    fn a_backlog_reproduces_the_go_cumulative_buckets_and_sum() {
+        let stats = WebhookStats::new();
+        // `campaign7-go-after-room-close-p0.txt:563-576`: eight enqueues with
+        // post-push depths 1,1,2,3,4,5,6,7 against a stalled sink.
+        for depth in [1usize, 1, 2, 3, 4, 5, 6, 7] {
+            stats.record_queue_length(depth);
+        }
+        stats.inc_send_outcome(false);
+        let s = stats.snapshot();
+        assert_eq!(
+            s.queue_buckets,
+            [2, 3, 4, 5, 6, 8, 8, 8, 8, 8],
+            "an observation lands in its own bucket and every wider one"
+        );
+        assert_eq!((s.queue_count, s.queue_sum), (8, 29));
+        let mut out = String::new();
+        append_webhook(&mut out, "ND_r6YWtEwEfZh5", &s);
+        assert!(out.contains("livekit_webhook_queue_length_bucket{node_id=\"ND_r6YWtEwEfZh5\",node_type=\"SERVER\",le=\"5\"} 6\n"));
+        assert!(out.contains("livekit_webhook_queue_length_sum{node_id=\"ND_r6YWtEwEfZh5\",node_type=\"SERVER\"} 29\n"));
+        assert!(out.contains("livekit_webhook_queue_length_count{node_id=\"ND_r6YWtEwEfZh5\",node_type=\"SERVER\"} 8\n"));
+        assert!(out.contains("reason=\"\",status=\"failure\"} 1\n"));
+        assert!(
+            out.find("_sum").expect("sum line") < out.find("_count{node_id").expect("count line"),
+            "Go writes sum before count"
+        );
+    }
+
+    #[test]
+    fn drop_reasons_are_separate_series_sorted_by_status_then_reason() {
+        let stats = WebhookStats::new();
+        stats.inc_drop(REASON_AGE);
+        stats.inc_drop(REASON_QUEUE_FULL);
+        stats.inc_drop(REASON_AGE);
+        stats.inc_send_outcome(true);
+        let mut out = String::new();
+        append_webhook(&mut out, "ND_x", &stats.snapshot());
+        let series: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("livekit_webhook_dispatch_total{"))
+            .map(|line| line.split("node_type=\"SERVER\",").nth(1).expect("labels"))
+            .collect();
+        assert_eq!(
+            series,
+            vec![
+                "reason=\"age\",status=\"drop\"} 2",
+                "reason=\"queue is full\",status=\"drop\"} 1",
+                "reason=\"\",status=\"success\"} 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_observation_above_the_widest_bucket_only_reaches_plus_inf() {
+        let stats = WebhookStats::new();
+        stats.record_queue_length(200);
+        let s = stats.snapshot();
+        assert_eq!(&s.queue_buckets[..9], &[0; 9]);
+        assert_eq!(s.queue_buckets[9], 1);
+        assert_eq!((s.queue_count, s.queue_sum), (1, 200));
+    }
+
+    #[test]
+    fn node_id_is_escaped_and_the_block_keeps_one_eof() {
+        let mut out = "livekit_room_total 1\n# EOF\n".to_string();
+        append_webhook(&mut out, "ND_\"x", &WebhookStats::new().snapshot());
+        assert!(out.starts_with("livekit_room_total 1\n"));
+        assert!(out.contains("node_id=\"ND_\\\"x\",node_type=\"SERVER\",le=\"1\""));
+        assert_eq!(out.matches("# EOF").count(), 1);
+        assert!(out.ends_with("# EOF\n"));
+    }
 }
 
 #[cfg(test)]
