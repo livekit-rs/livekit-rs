@@ -220,6 +220,20 @@ impl WhipRpc {
             .unwrap_or_default();
         let mut params = crate::cluster_signal::codec::join_params(key, &start)?;
         super::prepare_owner(&self.state, &mut params.grants).map_err(rpc_error)?;
+        // Pinned StartSession reaches getOrCreateRoom on the selected WHIP owner
+        // exactly as for WS (whipservice.go:191-198 then roommanager.go:296-306),
+        // so the catalog generation and its stored policy own the session's room.
+        // It stays after the grant checks: a rejected token has no room side effect.
+        if let Some(control) = &self.state.room_control {
+            control
+                .prepare_signal_room(start.create_room.clone().unwrap_or_else(|| {
+                    lk_protocol::livekit::CreateRoomRequest {
+                        name: start.room_name.clone(),
+                        ..Default::default()
+                    }
+                }))
+                .await?;
+        }
         params.add_tracks = offer::synthesize(&request.offer_sdp);
         let room = params.room.clone();
         let identity = params.identity.clone();

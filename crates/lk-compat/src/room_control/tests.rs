@@ -1224,6 +1224,8 @@ mod create_room_context;
 
 mod create_room_claimed_egress;
 
+mod whip_owner_catalog;
+
 #[tokio::test]
 #[ignore = "requires coordinator-owned CLUSTER_CONTROL_REDIS_URL; real initial store conflict and request-pump admission"]
 async fn actual_superseded_initial_catalog_projection_does_not_admit_rtc_requests() {
