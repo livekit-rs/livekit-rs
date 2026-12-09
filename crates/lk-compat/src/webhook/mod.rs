@@ -11,6 +11,11 @@
 //! * A queue idle for 5 min is retired by its worker.
 //! * Dispatch and queue-depth Prometheus series are incremented at the same
 //!   points as upstream (`stats.rs`).
+//! * Every recorded dispatch outcome also builds a Go-shaped `WEBHOOK` analytics
+//!   event (`analytics.rs`) and hands it to the intake attached with
+//!   `WebhookNotifier::attach_analytics`. With nothing attached the event is
+//!   dropped, which is what the pinned Go build does while its analytics client
+//!   has no recorder stream dialed.
 //! * Body: camelCase protojson of `WebhookEvent` (defaults omitted). Headers:
 //!   `Authorization: <raw JWT>` (no `Bearer`), `content-type:
 //!   application/webhook+json`, `User-Agent: LiveKit`. The JWT (5 min, `sha256`
@@ -20,6 +25,7 @@
 //! validity and hostname verification. Per-attempt requests are bounded (30 s connect, 30 s total),
 //! unlike upstream's unbounded client.
 
+pub mod analytics;
 pub mod delivery;
 pub mod events;
 mod retry_after;
@@ -28,7 +34,7 @@ pub mod stats;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use rtc_core::config::{PolicyDuration, ServerConfig, WebhookConfig};
@@ -83,6 +89,11 @@ struct Item {
     event: String,
     body: Bytes,
     enqueued: Instant,
+    /// Wall-clock enqueue time, which is what Go reports as `QueuedAt`.
+    queued_at: SystemTime,
+    /// The `WebhookInfo` legs that come from the event itself, shared by every
+    /// destination of one notification (`analytics::seed_info`).
+    seed: Arc<lk_protocol::livekit::WebhookInfo>,
 }
 
 struct QueueEntry {
@@ -120,6 +131,7 @@ struct Inner {
     dropped: AtomicU64,
     delivered: AtomicU64,
     stats: Arc<WebhookStats>,
+    analytics: Arc<analytics::AnalyticsSlot>,
 }
 
 /// Engine event sink that posts LiveKit webhooks.
@@ -227,12 +239,26 @@ impl WebhookNotifier {
                 dropped: AtomicU64::new(0),
                 delivered: AtomicU64::new(0),
                 stats: Arc::new(WebhookStats::new()),
+                analytics: Arc::new(analytics::AnalyticsSlot::default()),
             }),
         })
     }
 
     pub fn is_enabled(&self) -> bool {
         !self.inner.urls.is_empty()
+    }
+
+    /// Routes the per-delivery `WEBHOOK` analytics events to `sink`. Upstream wires
+    /// this once during injection (`pkg/service/wire.go:184`); here the notifier
+    /// is built before the runtime knows its collector, so it is attached after.
+    /// Until something is attached the events are discarded, which is what the
+    /// pinned Go build does with no recorder stream dialed.
+    pub fn attach_analytics(&self, sink: Arc<dyn analytics::AnalyticsSink>) {
+        self.inner.analytics.attach(sink);
+    }
+
+    pub fn analytics_slot(&self) -> Arc<analytics::AnalyticsSlot> {
+        self.inner.analytics.clone()
     }
 
     /// Events dropped (full queue, age, closed, signing failure, delivery failure).
@@ -286,6 +312,19 @@ impl Inner {
         tracing::warn!(url, event, reason, "dropped webhook");
     }
 
+    /// Hands Go's `WEBHOOK` analytics event for one recorded dispatch outcome to the
+    /// attached intake (`analytics.rs`).
+    fn report(&self, item: &Item, report: analytics::Report<'_>) {
+        let now = SystemTime::now();
+        self.analytics.emit(analytics::build(
+            &item.seed,
+            &item.url,
+            item.queued_at,
+            now,
+            &report,
+        ));
+    }
+
     fn enqueue(
         self: &Arc<Self>,
         urlq: &Arc<UrlQueues>,
@@ -301,6 +340,7 @@ impl Inner {
         if self.max_depth == 0 {
             self.note_drop(&item.url, &item.event, REASON_QUEUE_FULL);
             self.stats.inc_drop(REASON_QUEUE_FULL);
+            self.report(&item, analytics::Report::dropped_at_enqueue());
             return Err(WebhookError::QueueFull);
         }
         let runtime = {
@@ -371,6 +411,7 @@ impl Inner {
                     drop(held);
                     self.note_drop(&i.url, &i.event, REASON_QUEUE_FULL);
                     self.stats.inc_drop(REASON_QUEUE_FULL);
+                    self.report(&i, analytics::Report::dropped_at_enqueue());
                     return Err(WebhookError::QueueFull);
                 }
                 Err(mpsc::error::TrySendError::Closed(i)) => {
@@ -384,6 +425,7 @@ impl Inner {
         if let Some(i) = item {
             self.note_drop(&i.url, &i.event, REASON_QUEUE_CLOSED);
             self.stats.inc_drop(REASON_QUEUE_CLOSED);
+            self.report(&i, analytics::Report::dropped_at_enqueue());
         }
         Err(WebhookError::Closed)
     }
@@ -406,8 +448,13 @@ impl Inner {
         None
     }
 
-    async fn send(&self, item: Item) {
+    async fn send_with(&self, queue_duration: Duration, item: Item) {
         let url = &item.url;
+        // Upstream stamps `sentAt` before it mints the token, so the reported send
+        // duration covers signing plus every POST attempt
+        // (`resource_url_notifier.go:329-331`, the mint is at `:373`).
+        let sent_at = SystemTime::now();
+        let send_started = Instant::now();
         let jwt =
             match self
                 .minter
@@ -418,22 +465,59 @@ impl Inner {
                     // Go hands this error back from `send` to `Process`, which counts
                     // a failed dispatch rather than a drop (`resource_url_notifier.go
                     // :336-338`), and the reason label stays empty.
-                    self.note_drop(url, &item.event, "no singing key or secret was provided");
+                    const NO_KEY: &str = "no singing key or secret was provided";
+                    self.note_drop(url, &item.event, NO_KEY);
                     self.stats.inc_send_outcome(false);
+                    self.report(
+                        &item,
+                        analytics::Report::attempted(
+                            queue_duration,
+                            sent_at,
+                            send_started.elapsed(),
+                            Some(NO_KEY),
+                        ),
+                    );
                     return;
                 }
             };
-        match delivery::deliver_with_https(&self.client, &self.https_client, url, &jwt, item.body)
-            .await
+        match delivery::deliver_with_https(
+            &self.client,
+            &self.https_client,
+            url,
+            &jwt,
+            item.body.clone(),
+        )
+        .await
         {
             DeliveryOutcome::Delivered(status) => {
                 self.delivered.fetch_add(1, Ordering::Relaxed);
                 self.stats.inc_send_outcome(true);
                 tracing::debug!(url, event = %item.event, status, "sent webhook");
+                // `status` stays out of the payload: `webhookInfo` never fills
+                // `http_status_code`, even though the response is in scope at its
+                // call sites (`protocol/webhook/notifier.go:276-336`).
+                self.report(
+                    &item,
+                    analytics::Report::attempted(
+                        queue_duration,
+                        sent_at,
+                        send_started.elapsed(),
+                        None,
+                    ),
+                );
             }
             DeliveryOutcome::Failed(reason) => {
                 self.note_drop(url, &item.event, &reason);
                 self.stats.inc_send_outcome(false);
+                self.report(
+                    &item,
+                    analytics::Report::attempted(
+                        queue_duration,
+                        sent_at,
+                        send_started.elapsed(),
+                        Some(&reason),
+                    ),
+                );
             }
         }
     }
@@ -468,15 +552,16 @@ async fn run_worker(
             inner.note_drop(&item.url, &item.event, "notifier is closed");
             return;
         }
-        if inner
-            .max_age
-            .is_none_or(|max_age| item.enqueued.elapsed() > max_age)
-        {
+        // Go reads the queue age once at the top of `Process` and reports that same
+        // value on both the drop and the attempt leg (`resource_url_notifier.go:302,346`).
+        let queue_duration = item.enqueued.elapsed();
+        if inner.max_age.is_none_or(|max_age| queue_duration > max_age) {
             inner.note_drop(&item.url, &item.event, REASON_AGE);
             inner.stats.inc_drop(REASON_AGE);
+            inner.report(&item, analytics::Report::dropped_now(queue_duration));
             continue;
         }
-        inner.send(item).await;
+        inner.send_with(queue_duration, item).await;
     }
 }
 
@@ -511,6 +596,8 @@ impl WebhookNotifier {
         );
         let key = events::event_key(&ev);
         let now = Instant::now();
+        let queued_at = SystemTime::now();
+        let seed = Arc::new(analytics::seed_info(&ev));
         if static_allowed {
             for urlq in &inner.urls {
                 inner.enqueue(
@@ -522,6 +609,8 @@ impl WebhookNotifier {
                         event: ev.event.clone(),
                         body: body.clone(),
                         enqueued: now,
+                        queued_at,
+                        seed: seed.clone(),
                     },
                 )?;
             }
@@ -556,6 +645,8 @@ impl WebhookNotifier {
                     event: ev.event.clone(),
                     body: body.clone(),
                     enqueued: now,
+                    queued_at,
+                    seed: seed.clone(),
                 },
             )?;
         }
@@ -1091,6 +1182,10 @@ mod extra_tests {
                 event: "egress_started".into(),
                 body: Bytes::new(),
                 enqueued: Instant::now(),
+                queued_at: SystemTime::now(),
+                seed: Arc::new(analytics::seed_info(
+                    &lk_protocol::livekit::WebhookEvent::default(),
+                )),
             })
             .is_ok()
         );

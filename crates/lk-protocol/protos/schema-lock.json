@@ -5,6 +5,7 @@
   "sha256": {
     "livekit_agent.proto": "60b189a51a1b2701bab7b5319fd2d81fcb824aa4f2ed2287f628f7f828327aa5",
     "livekit_agent_dispatch.proto": "d7d513a303ae4a468d0e70029f464ba5b52065e907f495e25db1e7ef83bd7b59",
+    "livekit_analytics.proto": "a828ff2a4e6428785765feac265d55b017a9b93c612c62581c4b2e6b16d1b692",
     "livekit_egress.proto": "20c87b9d0a798fe4176720af0acb5471d6fd7bf654c0b15b11a9cbe765bc4290",
     "livekit_ingress.proto": "c04ed0c0deb05c76c1d9ac1dc64e4284ec88b92441ec08be846173cf7dceb86b",
     "livekit_internal.proto": "7b99b4093409e1ad9ce5a7c4849223dce6a4296451e9e5f8cdad85d4385d8814",

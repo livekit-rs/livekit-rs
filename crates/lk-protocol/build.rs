@@ -33,6 +33,7 @@ const FILES: &[&str] = &[
     "livekit_sip.proto",
     "livekit_agent.proto",
     "livekit_agent_dispatch.proto",
+    "livekit_analytics.proto",
     "livekit_webhook.proto",
     "logger/options.proto",
 ];
