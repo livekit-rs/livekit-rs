@@ -6,9 +6,10 @@ Each side boots from its own binary with `webhook.urls` pointed at a sink we own
 authenticated `/rtc` WebSocket join/close makes the node queue and dispatch webhooks;
 `/metrics` is scraped. Beside the sink we bind a decoy port standing in for an analytics
 collector: nothing in either config points at it, so any connection it accepts came from a
-node that decided to report unbidden. Each side's own TCP inventory (`lsof`) is sampled at
-three phases, so the silence claim is about the process's sockets, not about a missing log
-line. SPEC-0077 C368-f.
+node that decided to report unbidden. Each side's own TCP inventory (`lsof`) is polled for the
+whole run - the sink withholds each 200 for a second and a half so the node's webhook socket is
+definitely in the table - so the silence claim is about the process's sockets, not about a
+missing log line. SPEC-0077 C368-f.
 
 Expected outcome, and what the pinned Go source says it must be: Go's analytics stream is
 never dialled (`analyticsservice.go:66-71` ignores its config and never assigns `events`,
@@ -19,7 +20,7 @@ only (this host's python3 has no PyYAML).
 
     python3 -I run-paired.py --go <livekit-server> --rust <livecloud> --node node --output <dir> [--self-test]
 """
-import argparse, copy, hashlib, http.server, json, os, pathlib, re, signal, socket, subprocess, threading, time, urllib.request
+import argparse, copy, hashlib, http.server, json, os, pathlib, re, signal, socket, subprocess, sys, threading, time, urllib.request
 
 p = argparse.ArgumentParser()
 p.add_argument('--go', required=True, type=pathlib.Path)
@@ -35,6 +36,9 @@ a.output.mkdir(parents=True, exist_ok=True)
 
 SINK_PORT, DECOY_PORT = 18390, 18391
 PORTS = {'go': (18392, 18393), 'rust': (18394, 18395)}
+# The sink withholds its 200 for this long so the node's webhook socket is open across
+# several inventory polls; a connection that finishes in a millisecond is not evidence.
+SINK_HOLD = 1.5
 
 
 def free(port):
@@ -66,6 +70,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with SINK['lock']:
             SINK['posts'].append({'event': ev, 'side': side,
                                   'auth': bool(self.headers.get('authorization'))})
+        time.sleep(SINK_HOLD)
         self.send_response(200)
         self.send_header('content-length', '0')
         self.end_headers()
@@ -178,20 +183,78 @@ LOOPBACK_RE = re.compile(r'^(127\.\d+\.\d+\.\d+|::1|::ffff:127\.\d+\.\d+\.\d+)$'
 LSOF_RE = re.compile(r'TCP\s+(\S+)->(\S+)(?:\s+\((\w+)\))?$')
 
 
-def inventory(pid):
-    """The process's own TCP view. `lsof` failing, or seeing nothing, is a leg failure: an
-    empty inventory must never read as "no egress"."""
-    r = subprocess.run(['lsof', '-nP', '-a', '-p', str(pid), '-i', 'TCP'],
+def inventory_multi(pids):
+    """One `lsof` pass over several PIDs, split by the process that owns each socket.
+
+    Columns are COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME, so the address lives in
+    the last field and `LSOF_RE` is matched against the whole line (it needs the `TCP` type).
+    """
+    r = subprocess.run(['lsof', '-nP', '-a', '-p', ','.join(str(x) for x in pids), '-i', 'TCP'],
                        capture_output=True, text=True, timeout=60)
-    assert r.returncode == 0, ('lsof failed', pid, r.returncode, r.stderr[:200])
-    established, listen = [], []
-    for line in r.stdout.splitlines()[1:]:
-        m = LSOF_RE.search(line.strip())
-        if not m:
-            listen.append(line.strip())
-            continue
-        established.append({'peer': m.group(2), 'state': m.group(3) or ''})
-    return {'established': established, 'listeners': len(listen)}
+    assert r.returncode == 0, ('lsof failed', pids, r.returncode, r.stderr[:200])
+    per = {p: {'established': [], 'listeners': 0} for p in pids}
+    rows = [l for l in r.stdout.splitlines()[1:] if l.strip()]
+    for line in rows:
+        f = line.split()
+        assert len(f) >= 9 and f[1].isdigit(), ('unparsable lsof row', line)
+        m = LSOF_RE.search(line)
+        if m:
+            per[int(f[1])]['established'].append({'peer': m.group(2), 'state': m.group(3) or ''})
+        else:
+            per[int(f[1])]['listeners'] += 1
+    assert len(rows) or not pids, ('lsof printed no rows at all', pids)
+    return per
+
+
+class Inventory(threading.Thread):
+    """Poll every node's own TCP view for the whole run and keep the union of peers seen.
+
+    A snapshot taken between two webhook POSTs shows an idle node whether or not the node
+    reports to a collector, so an inventory that never saw the sink socket proves nothing:
+    the leg requires the destination to appear, and `lsof` failing or seeing nothing is a
+    leg failure rather than a clean result.
+    """
+
+    def __init__(self, pids, interval=0.05):
+        super().__init__(daemon=True)
+        self.pids, self.interval = list(pids), interval
+        self.peers = {p: {} for p in pids}
+        self.rounds = {p: 0 for p in pids}
+        self.listener_max = {p: 0 for p in pids}
+        self.phases = set()
+        self.errors = []
+        self.lock = threading.Lock()
+        self.stop_evt = threading.Event()
+        self.phase = 'boot'
+
+    def run(self):
+        while not self.stop_evt.is_set():
+            t0 = time.monotonic()
+            try:
+                per = inventory_multi(self.pids)
+            except Exception as err:
+                with self.lock:
+                    self.errors.append(f'{self.phase}: {err}')
+                per = {}
+            with self.lock:
+                if per:
+                    self.phases.add(self.phase)
+                for pid, inv in per.items():
+                    self.rounds[pid] += 1
+                    self.listener_max[pid] = max(self.listener_max[pid], inv['listeners'])
+                    for x in inv['established']:
+                        rec = self.peers[pid].setdefault(
+                            x['peer'], {'peer': x['peer'], 'state': x['state'], 'phases': []})
+                        if self.phase not in rec['phases']:
+                            rec['phases'].append(self.phase)
+            time.sleep(max(0.0, self.interval - (time.monotonic() - t0)))
+
+    def snapshot(self, pid):
+        with self.lock:
+            return {'inv_rounds': self.rounds[pid], 'inv_errors': list(self.errors),
+                    'inv_listeners': self.listener_max[pid],
+                    'inv_phases': sorted(self.phases),
+                    'inv_peers': sorted(self.peers[pid].values(), key=lambda x: x['peer'])}
 
 
 LOG_SCAN_RE = re.compile(r'analytic|ingest|recorder|failed to send event', re.I)
@@ -234,13 +297,27 @@ def leg_no_analytics_contact(data):
     probes = set(x['peer'] for x in data['decoy_probes'])
     extra = [x for x in data['decoy_peers'] if x not in probes]
     assert not extra, ('a node connected to the analytics decoy', extra)
+    # The decoy's accept loop and the nodes' own socket tables must agree; either alone
+    # could be blind (a listener that died, an `lsof` that was not looking).
+    for name in ('go', 'rust'):
+        seen = [x['peer'] for x in data['sides'][name]['inv_peers']
+                if x['peer'].endswith(f':{DECOY_PORT}')]
+        assert not seen, (name, 'the inventory shows a socket to the analytics decoy', seen)
 
 
 def leg_loopback_only(data):
     for name in ('go', 'rust'):
         s = data['sides'][name]
-        peers = [x['peer'] for sample in s['samples'] for x in sample['established']]
-        assert len(s['samples']) == 3, (name, 'expected three inventory phases', s['samples'])
+        assert s['inv_rounds'] >= 10, (name, 'the inventory barely polled the process',
+                                       s['inv_rounds'])
+        assert not s['inv_errors'], (name, 'lsof failed during the run', s['inv_errors'][:3])
+        # http + prometheus + the media tcp port: proof the poll was watching a live server,
+        # not a PID that had already exited.
+        assert s['inv_listeners'] >= 2, (name, 'the polled process owns no listening sockets',
+                                        s['inv_listeners'])
+        assert {'idle', 'during-joins', 'settled'} <= set(s['inv_phases']), \
+            (name, 'the inventory did not cover the whole run', s['inv_phases'])
+        peers = [x['peer'] for x in s['inv_peers']]
         bad = [x for x in peers if not LOOPBACK_RE.match(norm_peer(x))]
         assert not bad, (name, 'a TCP peer is not loopback', bad)
         assert any(x.endswith(f':{SINK_PORT}') for x in peers), \
@@ -288,8 +365,24 @@ MUT = [
     ('node-socket-to-analytics-decoy', 'leg_no_analytics_contact',
      lambda d: d['decoy_peers'].append('127.0.0.1:65111')),
     ('external-analytics-peer', 'leg_loopback_only',
-     lambda d: d['sides']['rust']['samples'][0]['established'].append(
-         {'peer': '93.184.216.34:443', 'state': 'ESTABLISHED'})),
+     lambda d: d['sides']['rust']['inv_peers'].append(
+         {'peer': '93.184.216.34:443', 'state': 'ESTABLISHED', 'phases': ['during-joins']})),
+    ('analytics-decoy-in-inventory', 'leg_no_analytics_contact',
+     lambda d: d['sides']['go']['inv_peers'].append(
+         {'peer': f'127.0.0.1:{DECOY_PORT}', 'state': 'ESTABLISHED',
+          'phases': ['during-joins']})),
+    ('inventory-blind', 'leg_loopback_only',
+     lambda d: d['sides']['rust'].__setitem__(
+         'inv_peers', [x for x in d['sides']['rust']['inv_peers']
+                       if not x['peer'].endswith(f':{SINK_PORT}')])),
+    ('inventory-never-polled', 'leg_loopback_only',
+     lambda d: d['sides']['go'].__setitem__('inv_rounds', 3)),
+    ('inventory-not-a-server', 'leg_loopback_only',
+     lambda d: d['sides']['rust'].__setitem__('inv_listeners', 0)),
+    ('inventory-phase-gap', 'leg_loopback_only',
+     lambda d: d['sides']['go'].__setitem__('inv_phases', ['idle', 'during-joins'])),
+    ('inventory-lsof-error', 'leg_loopback_only',
+     lambda d: d['sides']['go']['inv_errors'].append('during-joins: lsof: killed')),
     ('decoy-listener-dead', 'leg_decoy_listener_live',
      lambda d: d['decoy_peers'].clear()),
     ('rust-webhook-series-dropped', 'leg_metrics_equal',
@@ -342,6 +435,7 @@ for side in ('go', 'rust'):
 save()
 
 states, data = {}, {'sides': {}, 'decoy_peers': [], 'decoy_probes': []}
+inv = None
 try:
     for side, (http_port, prom) in PORTS.items():
         path = a.output / f'analytics-{side}.yaml'
@@ -353,11 +447,18 @@ try:
                                 stdout=log, stderr=subprocess.STDOUT)
         wait_ready(f'http://127.0.0.1:{http_port}', proc)
         states[side] = {'proc': proc, 'log': log, 'log_path': log_path, 'prom': prom,
-                        'pid': proc.pid, 'samples': [],
+                        'pid': proc.pid,
                         'config_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
-        states[side]['samples'].append({'phase': 'idle', **inventory(proc.pid)})
+
+    # Poll both processes from before the first join until after the queues drain.
+    inv = Inventory([states[s]['pid'] for s in PORTS])
+    inv.phase = 'idle'
+    inv.start()
+    time.sleep(1.5)
+    for side in states:
         decoy_probe(f'{side}-idle')
 
+    inv.phase = 'during-joins'
     for side in PORTS:
         out_path = a.output / f'analytics-{side}.joins.log'
         env = dict(os.environ, SINK_URL=f'http://127.0.0.1:{SINK_PORT}',
@@ -366,9 +467,6 @@ try:
                             f'wh-analytics-{side}', 'simple'], env=env,
                            stdout=out_path.open('wb'), stderr=subprocess.STDOUT, timeout=180)
         assert r.returncode == 0, (side, 'join driver failed; see its .joins.log', r.returncode)
-
-    for side, st in states.items():
-        st['samples'].append({'phase': 'during-joins', **inventory(st['pid'])})
 
     # Wait for the queues to drain, then take the final scrape: `success == posts` is only
     # meaningful against a settled counter.
@@ -383,19 +481,21 @@ try:
             break
         time.sleep(1)
 
+    inv.phase = 'settled'
+    time.sleep(1.5)
+    inv.stop_evt.set()
+    inv.join(timeout=60)
+
     for side, st in states.items():
-        st['samples'].append({'phase': 'settled', **inventory(st['pid'])})
+        st.update(inv.snapshot(st['pid']))
         st['final'] = webhook_lines(scrape(st['prom']))
         st['block'] = norm(st['final'])
-        st['idle'] = st['samples'][0]
         st['log_scan'] = scan_log(st['log_path'])
         st['posts'] = [x for x in SINK['posts'] if x['side'] == side]
         st['observed'] = {'posts': len(st['posts']),
                           'events': sorted(x['event'] for x in st['posts']),
                           'metrics_success': success_count(st['final']),
-                          'established_peers': [x['peer'] for smp in st['samples']
-                                                for x in smp['established']]}
-        del st['idle']
+                          'established_peers': [x['peer'] for x in st['inv_peers']]}
         st['proc'].send_signal(signal.SIGINT)
         try:
             st['exit'] = st['proc'].wait(timeout=60)
@@ -424,9 +524,12 @@ try:
         manifest['profile_controls'] = {
             'posts_per_side': {s: states[s]['observed']['posts'] for s in PORTS},
             'events_per_side': {s: states[s]['observed']['events'] for s in PORTS},
-            'inventory_phases_per_side': {s: [x['phase'] for x in states[s]['samples']] for s in PORTS},
-            'lsof_saw_sink_socket': {s: any(x.endswith(f':{SINK_PORT}')
-                                            for x in states[s]['observed']['established_peers'])
+            'inventory_polls_per_side': {s: states[s]['inv_rounds'] for s in PORTS},
+            'inventory_phases_per_side': {s: states[s]['inv_phases'] for s in PORTS},
+            'inventory_peers_per_side': {s: [x['peer'] for x in states[s]['inv_peers']]
+                                         for s in PORTS},
+            'lsof_saw_sink_socket': {s: any(x['peer'].endswith(f':{SINK_PORT}')
+                                            for x in states[s]['inv_peers'])
                                      for s in PORTS},
             'decoy_accepted': len(data['decoy_peers']),
             'decoy_probes': len(data['decoy_probes']),
@@ -436,6 +539,9 @@ try:
     if a.self_test:
         manifest['self_test'] = self_test(data)
 finally:
+    if inv is not None:
+        inv.stop_evt.set()
+        inv.join(timeout=60)
     for st in states.values():
         if st['proc'].poll() is None:
             st['proc'].kill()
