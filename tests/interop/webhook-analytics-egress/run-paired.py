@@ -9,7 +9,10 @@ collector: nothing in either config points at it, so any connection it accepts c
 node that decided to report unbidden. Each side's own TCP inventory (`lsof`) is polled for the
 whole run - the sink withholds each 200 for a second and a half so the node's webhook socket is
 definitely in the table - so the silence claim is about the process's sockets, not about a
-missing log line. SPEC-0077 C368-f.
+missing log line. The nodes run at `logging.level: info` for the same reason: the log leg first
+requires a stream that exists (>=5 lines) and only then requires zero lines describing analytics
+traffic leaving; lines that merely *name* telemetry (a startup dial complaint, say) are published
+as `analytics_adjacent` instead of being silently dropped. SPEC-0077 C368-f.
 
 Expected outcome, and what the pinned Go source says it must be: Go's analytics stream is
 never dialled (`analyticsservice.go:66-71` ignores its config and never assigns `events`,
@@ -117,7 +120,9 @@ def cfg_yaml(port, prom, mt, mu):
     return (f"port: {port}\nbind_addresses:\n- 127.0.0.1\nrtc:\n  tcp_port: {mt}\n  udp_port: {mu}\n"
             "  node_ip: 127.0.0.1\n  use_external_ip: false\n  enable_loopback_candidate: true\n"
             "  ips:\n    includes:\n    - 127.0.0.1/32\nkeys:\n  devkey: secret\nturn:\n  enabled: false\n"
-            "logging:\n  level: error\n"
+            # `level: info`, not `error`: at error both logs are empty, and an empty log passes any
+            # "no analytics line" claim. The leg needs a stream that actually exists to grade.
+            "logging:\n  level: info\n"
             f"prometheus:\n  port: {prom}\nwebhook:\n  api_key: devkey\n  urls:\n"
             f"  - http://127.0.0.1:{SINK_PORT}/hook\n")
 
@@ -257,13 +262,26 @@ class Inventory(threading.Thread):
                     'inv_peers': sorted(self.peers[pid].values(), key=lambda x: x['peer'])}
 
 
-LOG_SCAN_RE = re.compile(r'analytic|ingest|recorder|failed to send event', re.I)
+# Two patterns, because "the log names analytics" and "the log shows an analytics send" are
+# different claims. A startup line about an undialable collector is honest output and is published
+# as `analytics_adjacent`; only a line describing traffic actually leaving is a hit.
+LOG_SEND_RE = re.compile(
+    r'failed to send event|ingest ?(events|stats|node)|'
+    r'analytic\w*.{0,30}\b(send|sends|sending|sent|report|reports|reporting|deliver|delivers|'
+    r'delivered|flush|flushes|dial|dialing|connecting)\b|'
+    r'\b(send|sends|sending|sent|report|reports|reporting|deliver|delivers|delivered|flush|'
+    r'flushes|dial|dialing|connecting)\b.{0,30}analytic',
+    re.I)
+LOG_ADJ_RE = re.compile(r'analytic|telemetry|ingest|recorder|collector', re.I)
 
 
 def scan_log(path):
     text = path.read_bytes().decode('utf-8', 'replace')
-    return {'bytes': len(text), 'lines': len(text.splitlines()),
-            'analytics_hits': [l for l in text.splitlines() if LOG_SCAN_RE.search(l)]}
+    lines = text.splitlines()
+    return {'bytes': len(text), 'lines': len(lines),
+            'analytics_hits': [l for l in lines if LOG_SEND_RE.search(l)][:8],
+            'analytics_adjacent': [l for l in lines if LOG_ADJ_RE.search(l)][:8],
+            'head': lines[:3], 'tail': lines[-3:]}
 
 
 # --- legs, over a snapshot so the self-test can mutate data without touching the sockets ---
@@ -340,8 +358,14 @@ def leg_metrics_equal(data):
 def leg_no_analytics_log(data):
     for name in ('go', 'rust'):
         s = data['sides'][name]
+        # Grade a stream that exists first. The leaf used to run the nodes at `logging.level: error`,
+        # which left both logs at zero bytes - a silence claim over an empty file proves nothing.
+        assert s['log_scan']['lines'] >= 5 and s['log_scan']['bytes'] > 200, \
+            (name, 'the node log is (near-)empty, so "no analytics line" grades nothing',
+             s['log_scan']['bytes'], s['log_scan']['lines'])
         assert s['log_scan']['analytics_hits'] == [], \
-            (name, 'the node logged analytics activity', s['log_scan']['analytics_hits'][:3])
+            (name, 'the node logged analytics traffic leaving',
+             s['log_scan']['analytics_hits'][:3])
 
 
 LEGS = [leg_sink, leg_decoy_listener_live, leg_no_analytics_contact, leg_loopback_only,
@@ -391,6 +415,8 @@ MUT = [
     ('analytics-log-line', 'leg_no_analytics_log',
      lambda d: d['sides']['go']['log_scan']['analytics_hits'].append(
          'ERROR analytics: failed to send event type=WEBHOOK')),
+    ('log-silent', 'leg_no_analytics_log',
+     lambda d: d['sides']['rust']['log_scan'].update({'lines': 0, 'bytes': 0})),
     ('sink-posts-emptied', 'leg_sink', lambda d: d['sides']['rust']['posts'].clear()),
     ('metrics-success-disagrees', 'leg_sink',
      lambda d: d['sides']['go']['observed'].__setitem__('metrics_success', 42)),
