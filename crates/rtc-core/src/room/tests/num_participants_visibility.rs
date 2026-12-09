@@ -1,0 +1,345 @@
+//! Go derives the exported room counts in one place: `Room.updateProto`
+//! (`pkg/rtc/room.go:1589-1606`) sums `!IsDependent()` into `NumParticipants` and applies
+//! no filter at all to `NumPublishers`. Hidden is a different axis (`Hidden()` is
+//! `grants.Video.Hidden`, `pkg/rtc/participant.go:1922-1924`) and stays counted.
+//! Rust computes the same two fields in `Room::info()`, which is the only source for
+//! `JoinResponse.room`, the debounced `RoomUpdate` and every `RoomInfo` converted to proto.
+use super::*;
+
+fn with_hidden(mut p: JoinParams) -> JoinParams {
+    p.grants.video.hidden = true;
+    p
+}
+
+fn with_agent_kind(mut p: JoinParams) -> JoinParams {
+    p.grants.kind = crate::model::ParticipantKind::Agent;
+    p
+}
+
+fn with_egress_kind(mut p: JoinParams) -> JoinParams {
+    p.grants.kind = crate::model::ParticipantKind::Egress;
+    p
+}
+
+fn with_agent_grant(mut p: JoinParams) -> JoinParams {
+    p.grants.video.agent = true;
+    p
+}
+
+fn with_recorder_grant(mut p: JoinParams) -> JoinParams {
+    p.grants.video.recorder = true;
+    p
+}
+
+fn with_one_shot(mut p: JoinParams) -> JoinParams {
+    p.capabilities.one_shot = true;
+    p
+}
+
+fn leave(r: &mut Room, p: &Joined, at: Instant) -> Vec<Effect> {
+    r.handle_request(
+        &p.sid,
+        p.generation,
+        SessionRequest::Leave {
+            reason: DisconnectReason::ClientInitiated,
+        },
+        at,
+    );
+    r.take_effects()
+}
+
+/// Drive the primary transport up (JOINING -> ACTIVE) and hand back the effects, so the
+/// `participant_joined` engine event can be read off the same call.
+fn connect_capture(r: &mut Room, p: &Joined, at: Instant) -> Vec<Effect> {
+    let transport = transport_of(&r.take_effects(), &p.sid, PcRole::Single);
+    r.handle_media_event(
+        MediaEvent::TransportConnected {
+            participant: p.sid.clone(),
+            transport,
+        },
+        at,
+    );
+    r.take_effects()
+}
+
+/// The `room` object a webhook payload is built from (`webhook/events.rs:45/50`).
+fn event_room(effects: &[Effect]) -> Option<RoomInfo> {
+    effects.iter().find_map(|e| match e {
+        Effect::Event(
+            crate::events::EngineEvent::ParticipantJoined { room, .. }
+            | crate::events::EngineEvent::ParticipantLeft { room, .. }
+            | crate::events::EngineEvent::ParticipantConnectionAborted { room, .. },
+        ) => Some(room.clone()),
+        _ => None,
+    })
+}
+
+/// Join a publisher that owns one live audio track, so `is_publisher` is set by the real
+/// publication path (`publish.rs:694`).
+fn publisher_with_audio(r: &mut Room, at: Instant, who: &str) -> Joined {
+    let p = r.join(params(who, 17, true), at).unwrap();
+    let transport = transport_of(&r.take_effects(), &p.sid, PcRole::Single);
+    r.handle_media_event(
+        MediaEvent::TransportConnected {
+            participant: p.sid.clone(),
+            transport,
+        },
+        at,
+    );
+    r.handle_request(
+        &p.sid,
+        p.generation,
+        SessionRequest::AddTrack(add_track(
+            "audio",
+            TrackKind::Audio,
+            TrackSource::Microphone,
+        )),
+        at,
+    );
+    r.media_arrives(
+        RemoteMedia {
+            registration: crate::media_api::PublicationRegistration::Pending,
+            receiver_ssrc: None,
+            participant: p.sid.clone(),
+            transport,
+            mid: "1".into(),
+            kind: TrackKind::Audio,
+            msid_track_id: "audio".into(),
+            rids: vec![],
+            mime_type: "audio/opus".into(),
+        },
+        at,
+    );
+    assert!(r.participants[&p.sid].info.is_publisher);
+    r.take_effects();
+    p
+}
+
+#[test]
+fn ordinary_participants_count_and_a_departure_decrements() {
+    let (mut r, at) = room();
+    let alice = r.join(params("alice", 17, true), at).unwrap();
+    let bob = r.join(params("bob", 17, true), at).unwrap();
+    r.take_effects();
+    assert_eq!(
+        r.info().num_participants,
+        2,
+        "two visible participants are both counted"
+    );
+
+    leave(&mut r, &bob, at);
+    assert_eq!(
+        r.info().num_participants,
+        1,
+        "a leaving participant drops out of the count"
+    );
+    let _ = alice;
+}
+
+#[test]
+fn a_hidden_participant_is_counted_and_its_departure_decrements() {
+    let (mut r, at) = room();
+    r.join(params("alice", 17, true), at).unwrap();
+    let ghost = r.join(with_hidden(params("ghost", 17, true)), at).unwrap();
+    r.take_effects();
+    assert!(r.participants[&ghost.sid].is_hidden());
+    assert!(
+        !r.participants[&ghost.sid].is_grant_dependent(),
+        "hidden is its own axis; Go does not treat it as dependent"
+    );
+    assert_eq!(
+        r.info().num_participants,
+        2,
+        "Go's NumParticipants includes hidden occupants (room.go:1596 filters IsDependent only)"
+    );
+
+    leave(&mut r, &ghost, at);
+    assert_eq!(
+        r.info().num_participants,
+        1,
+        "and the hidden participant's departure decrements it"
+    );
+}
+
+#[test]
+fn dependent_participants_are_excluded_from_the_count() {
+    for (label, shape) in [
+        (
+            "agent kind",
+            with_agent_kind as fn(JoinParams) -> JoinParams,
+        ),
+        ("egress kind", with_egress_kind),
+        ("agent grant", with_agent_grant),
+        ("recorder grant", with_recorder_grant),
+    ] {
+        let (mut r, at) = room();
+        r.join(params("alice", 17, true), at).unwrap();
+        let dep = r.join(shape(params("dep", 17, true)), at).unwrap();
+        r.take_effects();
+        assert!(
+            r.participants[&dep.sid].is_grant_dependent(),
+            "{label}: the fixture really is dependent"
+        );
+        assert_eq!(
+            r.participants.len(),
+            2,
+            "{label}: a dependent is still a room member"
+        );
+        assert_eq!(
+            r.info().num_participants,
+            1,
+            "{label}: a dependent must not raise num_participants"
+        );
+        assert_eq!(
+            r.info().num_participants,
+            r.participants
+                .values()
+                .filter(|p| !p.is_grant_dependent())
+                .count() as u32,
+            "{label}: the count is exactly the non-dependent membership"
+        );
+    }
+}
+
+#[test]
+fn a_dependent_publisher_still_counts_towards_num_publishers() {
+    let (mut r, at) = room();
+    let pub_p = publisher_with_audio(&mut r, at, "publisher");
+    assert_eq!(r.info().num_participants, 1);
+    assert_eq!(r.info().num_publishers, 1);
+
+    // Go's loop applies the dependent filter to NumParticipants only
+    // (`room.go:1596-1602`); `IsPublisher()` is tested unfiltered.
+    r.participants.get_mut(&pub_p.sid).unwrap().info.kind = crate::model::ParticipantKind::Egress;
+    assert!(r.participants[&pub_p.sid].is_grant_dependent());
+    assert_eq!(
+        r.info().num_participants,
+        0,
+        "the now-dependent participant leaves the participant count"
+    );
+    assert_eq!(
+        r.info().num_publishers,
+        1,
+        "and stays in the publisher count"
+    );
+}
+
+#[test]
+fn a_one_shot_participant_is_still_counted() {
+    let (mut r, at) = room();
+    let one = r
+        .join(with_one_shot(params("one-shot", 17, true)), at)
+        .unwrap();
+    r.take_effects();
+    assert!(
+        r.participants[&one.sid].is_dependent(),
+        "one-shot is dependent for the Rust-only idle/admission rules"
+    );
+    assert!(
+        !r.participants[&one.sid].is_grant_dependent(),
+        "but Go has no one-shot term in IsDependent"
+    );
+    assert_eq!(
+        r.info().num_participants,
+        1,
+        "so a one-shot participant is exported in num_participants"
+    );
+}
+
+#[test]
+fn the_room_update_reaching_a_client_carries_the_filtered_count() {
+    fn counts(effects: &[Effect], to: &ParticipantSid) -> Vec<u32> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Signal {
+                    to: t,
+                    event: SignalEvent::RoomUpdate(info),
+                } if t == to => Some(info.num_participants),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Debounced push: an agent arrival leaves ActiveRecording alone, so Go would refresh
+    // the proxy on its interval (`room.go:68`, `protoproxy.go:151-157`) and Rust waits out
+    // ROOM_UPDATE_DEBOUNCE.
+    let (mut r, at) = room();
+    let alice = r.join(params("alice", 17, true), at).unwrap();
+    r.join(with_agent_kind(params("agent", 17, true)), at)
+        .unwrap();
+    r.take_effects();
+    r.tick(at + Duration::from_secs(6));
+    assert_eq!(
+        counts(&r.take_effects(), &alice.sid),
+        vec![1],
+        "the debounced RoomUpdate reports the visible population, not the membership"
+    );
+
+    // Immediate push: an egress arrival flips ActiveRecording, which Go pushes at once
+    // (`room.go:485-487`), so the filtered count must already hold on that path too.
+    let (mut r, at) = room();
+    let bob = r.join(params("bob", 17, true), at).unwrap();
+    r.join(with_egress_kind(params("egress", 17, true)), at)
+        .unwrap();
+    let immediate = counts(&r.take_effects(), &bob.sid);
+    assert!(
+        immediate.iter().any(|c| *c == 1),
+        "the immediate RoomUpdate pushed by a recorder arrival is filtered: {immediate:?}"
+    );
+}
+
+#[test]
+fn webhook_room_projections_exclude_dependents_on_join_and_leave() {
+    let (mut r, at) = room();
+    let alice = r.join(params("alice", 17, true), at).unwrap();
+    connect_capture(&mut r, &alice, at);
+    let agent = r
+        .join(with_agent_kind(params("agent", 17, true)), at)
+        .unwrap();
+
+    // The agent's own arrival: the room object the `participant_joined` webhook carries.
+    let joined = event_room(&connect_capture(&mut r, &agent, at))
+        .expect("an active participant's arrival reaches the engine");
+    assert_eq!(
+        joined.num_participants, 1,
+        "participant_joined reports the visible population, not the membership"
+    );
+
+    // Its departure: already excluded on both sides of the event.
+    let left = event_room(&leave(&mut r, &agent, at)).expect("departure reaches the engine");
+    assert_eq!(
+        left.num_participants, 1,
+        "an agent leaving changes nothing in the exported count"
+    );
+
+    // An ordinary departure does move it, so the filter is not simply pinning the value.
+    let left = event_room(&leave(&mut r, &alice, at)).expect("departure reaches the engine");
+    assert_eq!(
+        left.num_participants, 0,
+        "the visible population empties once the ordinary participant is gone"
+    );
+}
+
+#[test]
+fn a_joiner_sees_the_filtered_count_in_its_own_join_response() {
+    let (mut r, at) = room();
+    r.join(with_agent_kind(params("agent", 17, true)), at)
+        .unwrap();
+    let late = r.join(params("late", 17, true), at).unwrap();
+    let effects = r.take_effects();
+    let seen = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Signal {
+                to,
+                event: SignalEvent::Join(join),
+            } if to == &late.sid => Some(join.room.num_participants),
+            _ => None,
+        })
+        .expect("the joiner gets a JoinResponse carrying the room");
+    assert_eq!(
+        seen, 1,
+        "JoinResponse.room.num_participants already excludes the resident agent"
+    );
+}

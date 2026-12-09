@@ -161,6 +161,20 @@ impl Participant {
             || self.capabilities.one_shot
     }
 
+    /// Go `ParticipantImpl.IsDependent` (`pkg/rtc/participant.go:613-621`) verbatim:
+    /// participant kind AGENT/EGRESS, or the `agent`/`recorder` token grant. Unlike
+    /// [`Participant::is_dependent`] this omits one-shot, which is a Rust-only transport
+    /// capability with no Go counterpart -- Go counts a one-shot-signalling participant
+    /// in `Room.NumParticipants` (`pkg/rtc/room.go:1596-1599`), so the exported count
+    /// must not treat it as dependent.
+    pub fn is_grant_dependent(&self) -> bool {
+        matches!(
+            self.info.kind,
+            ParticipantKind::Agent | ParticipantKind::Egress
+        ) || self.info.permission.agent
+            || self.info.permission.recorder
+    }
+
     /// Go `ParticipantImpl.IsRecorder` (`pkg/rtc/participant.go:603-606`): an egress
     /// participant or a token carrying the recorder grant. Hidden and dependent state
     /// are irrelevant here -- this is the only input to `Room.ActiveRecording`.

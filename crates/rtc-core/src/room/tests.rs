@@ -6495,6 +6495,8 @@ mod active_recording;
 
 mod recorder_permission_exemption;
 
+mod num_participants_visibility;
+
 #[test]
 fn resolved_room_stream_sync_and_firefox_capability_reach_actual_pc_creation() {
     for sync in [false, true] {
