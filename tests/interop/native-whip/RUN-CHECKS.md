@@ -11,6 +11,13 @@ evidence. This document is the reproducible procedure, not a runtime PASS.
    RTPStats6 methods, then the six scoped WHIP Rust comparisons and receiver
    comparison. The toolchain defaults to the actually used Go1.26.3. Preserved
    references and source locks must match; no precomputed Go results are inputs.
+   The HTTP-envelope comparison needs the live captured rows of step 3 and is
+   passed with `--go-http-rows GO_JSON`; without it that one test is reported
+   `BLOCKED_INPUT` and skipped, while the other five WHIP rows and the receiver
+   comparison still run. Each Rust leg is graded from its own log, so a leg that
+   reports no `running N` banner or a missing test id fails instead of passing
+   vacuously. `python3 -m unittest discover -s tests/oracles/native-whip -p
+   'test_*.py'` covers that grading itself.
 2. Run full release workspace tests, strict Clippy/fmt, release build, source
    reconstruction, protocol-schema and dependency/security/license checks.
    Run from the server workspace so its ARMv8 RustCrypto configuration applies.
