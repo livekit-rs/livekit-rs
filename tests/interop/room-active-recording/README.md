@@ -79,14 +79,25 @@ cannot agree with itself.
 
 ## Result (2026-12-09)
 
-`livekit-docs/evidence/2026-12-09/c368-active-recording/` holds the paired runs
-against both Go builds of `e5655ac20267fa5005dccaf3f0e3bfc3ea688c07` (v1.13.10):
-`a88cd5bceb9a082b51d36ed4189c15a8489927f45f0b3b2724756aff7e3425c5` (Go 1.26.3)
-and `bb7e763b9b725d997b51a7ab29f0078dd433eeec45010c0cb8f6809d7ad70d26`
-(Go 1.27.4), plus the two mutant legs that show the assertions are load-bearing.
-This host caches no Go 1.26.0 toolchain, so the ledger's earlier oracle sha for
-this commit cannot be byte-reproduced here; the source commit, toolchain and
-resulting sha are recorded instead.
+`livekit-rs-docs/evidence/2026-12-09/spec0077-368-active-recording-pair/` holds
+the passing paired run (`PASS_ACTIVE_RECORDING_FLAG_PAIR`, runner/Go/Rust exits
+`0/0/0`), both configs, and both server logs — empty, since the config sets
+`logging.level: error` and nothing errored.
+
+The reference binary there is
+`bb7e763b9b725d997b51a7ab29f0078dd433eeec45010c0cb8f6809d7ad70d26`, built from
+`e5655ac20267fa5005dccaf3f0e3bfc3ea688c07` (v1.13.10) with Go 1.27.4. A second
+oracle build from the same source with Go 1.26.3
+(`a88cd5bceb9a082b51d36ed4189c15a8489927f45f0b3b2724756aff7e3425c5`) exists but
+was **not** paired before the round's cleanup, and this host caches no Go 1.26.0
+toolchain, so the ledger's earlier oracle sha for that commit cannot be
+byte-reproduced here; source commit, toolchain and resulting sha are recorded
+instead.
+
+No source-mutation leg was run for this delivery. The discriminating legs inside
+the harness are the `plain-control` profile, which a grant-blind server cannot
+distinguish from `recorder-grant`, the named `JOIN_PATH` pair, and the
+phase-1-empty requirement that punishes any server pushing on every join.
 
 ## Not covered
 
