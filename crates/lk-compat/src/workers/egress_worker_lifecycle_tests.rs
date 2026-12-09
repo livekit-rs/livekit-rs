@@ -122,6 +122,7 @@ impl Recorder {
                 IoEvent::EgressStarted(_) => "started",
                 IoEvent::EgressUpdated(_) => "updated",
                 IoEvent::EgressEnded(_) => "ended",
+                IoEvent::EgressEndedWithoutAnalytics(_) => "ended_without_analytics",
                 IoEvent::IngressCreated(_) => "ingress_created",
                 IoEvent::IngressDeleted(_) => "ingress_deleted",
                 IoEvent::IngressStarted(_) => "ingress_started",

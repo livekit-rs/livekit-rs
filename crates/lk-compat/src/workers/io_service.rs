@@ -15,6 +15,12 @@ pub enum IoEvent {
     EgressStarted(Box<pb::EgressInfo>),
     EgressUpdated(Box<pb::EgressInfo>),
     EgressEnded(Box<pb::EgressInfo>),
+    /// Go reports a launch that never reached a worker through
+    /// `telemetry.NotifyEgressEvent` alone (`pkg/rtc/egress.go:55`, `:116`), which is
+    /// the webhook half of `EgressEnded` without its `SendEvent` half. Keeping it as a
+    /// separate variant is what stops the failure notice from inventing a recording
+    /// lifecycle record in analytics.
+    EgressEndedWithoutAnalytics(Box<pb::EgressInfo>),
     IngressCreated(Box<pb::IngressInfo>),
     IngressDeleted(Box<pb::IngressInfo>),
     IngressStarted(Box<pb::IngressInfo>),
@@ -23,6 +29,11 @@ pub enum IoEvent {
 }
 pub trait IoEvents: Send + Sync {
     fn notify(&self, event: IoEvent);
+    /// Delivery for the `NotifyEgressEvent`-only call sites. Defaults to `notify`, so a
+    /// harness that treats every event alike still observes this one.
+    fn notify_without_analytics(&self, event: IoEvent) {
+        self.notify(event)
+    }
 }
 pub trait SipCallbacks: Send + Sync {
     fn authenticate(

@@ -1,4 +1,5 @@
-//! Webhook-driven analytics events.
+//! Analytics events on the worker/telemetry path: the per-delivery `WEBHOOK` record
+//! plus the `EGRESS_*`/`INGRESS_*` lifecycle records built beside it.
 //!
 //! Upstream registers `telemetryService.Webhook` as the notifier's processed hook
 //! (`pkg/service/wire.go:181-187`, the registration is `:184`), builds the payload in `webhookInfo`
@@ -20,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lk_protocol::livekit::{
-    AnalyticsEvent, AnalyticsEventType, EgressInfo, WebhookEvent, WebhookInfo,
+    AnalyticsEvent, AnalyticsEventType, EgressInfo, IngressInfo, WebhookEvent, WebhookInfo,
 };
 use lk_protocol::well_known::Timestamp;
 
@@ -94,6 +95,33 @@ pub(crate) fn to_timestamp(at: SystemTime) -> Timestamp {
     Timestamp {
         seconds: since.as_secs() as i64,
         nanos: since.subsec_nanos() as i32,
+    }
+}
+
+/// Go `newEgressEvent` (`pkg/telemetry/events.go:615-623`): the type, a fresh
+/// timestamp, and the two identifiers copied out of the record alongside the whole
+/// `EgressInfo`. Nothing else of the event is derived, so a lifecycle transition
+/// carries the same request arm the worker reported.
+pub fn egress_event(kind: AnalyticsEventType, info: &EgressInfo) -> AnalyticsEvent {
+    AnalyticsEvent {
+        r#type: kind as i32,
+        timestamp: Some(to_timestamp(SystemTime::now())),
+        egress_id: info.egress_id.clone(),
+        room_id: info.room_id.clone(),
+        egress: Some(info.clone()),
+        ..Default::default()
+    }
+}
+
+/// Go `newIngressEvent` (`pkg/telemetry/events.go:625-632`). Unlike the egress
+/// builder this one leaves `room_id` unset even though the info carries a room name.
+pub fn ingress_event(kind: AnalyticsEventType, info: &IngressInfo) -> AnalyticsEvent {
+    AnalyticsEvent {
+        r#type: kind as i32,
+        timestamp: Some(to_timestamp(SystemTime::now())),
+        ingress_id: info.ingress_id.clone(),
+        ingress: Some(info.clone()),
+        ..Default::default()
     }
 }
 

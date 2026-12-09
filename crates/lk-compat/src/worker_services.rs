@@ -977,9 +977,14 @@ impl rtc_runtime::automatic_recording::RecordingLauncher for AutomaticRecordingA
             };
             if let Err(error) = &result {
                 failure.error = error.clone();
-                events.notify(crate::workers::io_service::IoEvent::EgressEnded(Box::new(
-                    failure,
-                )));
+                // Go's auto-launch failure is `NotifyEgressEvent` alone
+                // (`pkg/rtc/egress.go:55`, `:116`): the `egress_ended` webhook with no
+                // analytics record, since no recording ever existed to report on.
+                events.notify_without_analytics(
+                    crate::workers::io_service::IoEvent::EgressEndedWithoutAnalytics(Box::new(
+                        failure,
+                    )),
+                );
             }
             result
         })
@@ -1157,14 +1162,25 @@ mod automatic_recording_shutdown_redis_tests {
     use super::*;
     use rtc_runtime::automatic_recording::RecordingLauncher;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Events(AtomicUsize);
+    #[derive(Default)]
+    struct Events {
+        with_analytics: AtomicUsize,
+        without_analytics: AtomicUsize,
+    }
     impl IoEvents for Events {
         fn notify(&self, event: crate::workers::io_service::IoEvent) {
             assert!(matches!(
                 event,
                 crate::workers::io_service::IoEvent::EgressEnded(_)
             ));
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.with_analytics.fetch_add(1, Ordering::SeqCst);
+        }
+        fn notify_without_analytics(&self, event: crate::workers::io_service::IoEvent) {
+            assert!(matches!(
+                event,
+                crate::workers::io_service::IoEvent::EgressEndedWithoutAnalytics(_)
+            ));
+            self.without_analytics.fetch_add(1, Ordering::SeqCst);
         }
     }
     /// Actual RESP3 PubSub ACKs and original EgressGateway retries. Observer
@@ -1195,7 +1211,7 @@ mod automatic_recording_shutdown_redis_tests {
             let state = crate::CompatServices::new(Arc::new(crate::test_support::config()))
                 .assemble(net.clone(), Arc::new(rtc_core::events::NullSink));
             let manager = state.manager().clone();
-            let events = Arc::new(Events(AtomicUsize::new(0)));
+            let events = Arc::new(Events::default());
             let observer = RedisTransport::connect(
                 &url,
                 TransportLimits {
@@ -1296,8 +1312,14 @@ mod automatic_recording_shutdown_redis_tests {
             assert_eq!(result.unwrap_err(), "request canceled");
             assert_eq!(services.start_client.pending_count(), 0);
             assert_eq!(
-                events.0.load(Ordering::SeqCst),
-                if composite { 0 } else { 1 }
+                events.without_analytics.load(Ordering::SeqCst),
+                if composite { 0 } else { 1 },
+                "the launch failure notice is the webhook leg alone"
+            );
+            assert_eq!(
+                events.with_analytics.load(Ordering::SeqCst),
+                0,
+                "a recording that never launched must not produce an analytics pair"
             );
             assert!(
                 services

@@ -72,6 +72,13 @@ impl IoEvents for Recorder {
                 v.started_at,
                 v.updated_at,
             ),
+            IoEvent::EgressEndedWithoutAnalytics(v) => (
+                "egress_ended_without_analytics",
+                v.egress_id,
+                v.status,
+                v.started_at,
+                v.updated_at,
+            ),
             IoEvent::IngressCreated(v) => ingress("ingress_created", *v),
             IoEvent::IngressDeleted(v) => ingress("ingress_deleted", *v),
             IoEvent::IngressStarted(v) => ingress("ingress_started", *v),
