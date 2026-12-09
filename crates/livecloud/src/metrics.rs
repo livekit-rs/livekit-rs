@@ -318,6 +318,78 @@ mod webhook_series_tests {
             .collect()
     }
 
+    /// The `livekit_webhook_queue_length` family as an operator parses it: twelve
+    /// sample lines whose values have to agree with each other.
+    struct Histogram {
+        buckets: Vec<u64>,
+        count: u64,
+        sum: u64,
+    }
+
+    impl Histogram {
+        fn parse(text: &str) -> Option<Self> {
+            let value_of =
+                |line: &str| -> Option<u64> { line.rsplit("} ").next()?.trim().parse().ok() };
+            let mut buckets = Vec::new();
+            let mut count = None;
+            let mut sum = None;
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("livekit_webhook_queue_length_bucket{") {
+                    buckets.push(value_of(rest)?);
+                } else if let Some(rest) = line.strip_prefix("livekit_webhook_queue_length_count{")
+                {
+                    count = Some(value_of(rest)?);
+                } else if let Some(rest) = line.strip_prefix("livekit_webhook_queue_length_sum{") {
+                    sum = Some(value_of(rest)?);
+                }
+            }
+            Some(Self {
+                buckets,
+                count: count?,
+                sum: sum?,
+            })
+        }
+
+        /// The invariants that hold for *any* sequence of observations, so a scrape
+        /// that violated them was not reading a real queue.
+        fn check(&self) -> Result<(), String> {
+            if self.buckets.len() != QUEUE_LENGTH_BUCKETS.len() + 1 {
+                return Err(format!(
+                    "rendered {} bucket lines, expected {}",
+                    self.buckets.len(),
+                    QUEUE_LENGTH_BUCKETS.len() + 1
+                ));
+            }
+            for (bound, got) in QUEUE_LENGTH_BUCKETS.iter().zip(&self.buckets) {
+                if got > &self.count {
+                    return Err(format!("le={bound} is {got}, above _count={}", self.count));
+                }
+            }
+            for pair in self.buckets.windows(2) {
+                if pair[0] > pair[1] {
+                    return Err(format!(
+                        "buckets are not cumulative: {} then {}",
+                        pair[0], pair[1]
+                    ));
+                }
+            }
+            if self.buckets.last() != Some(&self.count) {
+                return Err(format!(
+                    "le=+Inf is {} but _count is {}",
+                    self.buckets.last().unwrap(),
+                    self.count
+                ));
+            }
+            if !(self.count..=self.count * 200).contains(&self.sum) {
+                return Err(format!(
+                    "_sum={} is unreachable for _count={} across depths 1..=200",
+                    self.sum, self.count
+                ));
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn idle_node_exports_the_zero_histogram_and_no_counter_like_the_go_capture() {
         let mut out = "# EOF\n".to_string();
@@ -435,6 +507,138 @@ mod webhook_series_tests {
         assert!(out.contains("node_id=\"ND_\\\"x\",node_type=\"SERVER\",le=\"1\""));
         assert_eq!(out.matches("# EOF").count(), 1);
         assert!(out.ends_with("# EOF\n"));
+    }
+
+    /// What an operator actually reads is the exposition text, so the same conserved
+    /// quantity is asserted on the rendered lines: every scrape must carry cumulative
+    /// buckets, `+Inf == _count`, and a `_sum` the observed depths could add up to.
+    /// A scrape that reads the family as independent values can break all three while
+    /// each individual counter stays correct.
+    #[test]
+    fn a_scrape_of_a_busy_notifier_never_renders_an_impossible_histogram() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // (depth, expected sum contribution) pairs that span every boundary.
+        const DEPTHS: [usize; 5] = [1, 3, 9, 79, 200];
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 5_000;
+
+        let stats = Arc::new(WebhookStats::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scraper = {
+            let (stats, stop, seen) = (Arc::clone(&stats), Arc::clone(&stop), Arc::clone(&seen));
+            std::thread::spawn(move || {
+                let mut scrapes = 0usize;
+                let mut last = (0u64, 0u64);
+                loop {
+                    let mut block = String::new();
+                    append_webhook(&mut block, "ND_concurrent", &stats.snapshot());
+                    let observed = match Histogram::parse(&block) {
+                        Some(observed) => observed,
+                        None => {
+                            stop.store(true, Ordering::Relaxed);
+                            panic!("scrape {scrapes} rendered no queue-length family:\n{block}");
+                        }
+                    };
+                    scrapes += 1;
+                    if scrapes <= 4 {
+                        seen.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(observed.count);
+                    }
+                    if let Err(why) = observed.check() {
+                        stop.store(true, Ordering::Relaxed);
+                        panic!("scrape {scrapes}: {why}");
+                    }
+                    // Two scrapes of a cumulative counter cannot disagree about
+                    // direction; the whole family sits behind one lock, so the pair
+                    // moves together or not at all.
+                    if observed.count < last.0 || observed.sum < last.1 {
+                        stop.store(true, Ordering::Relaxed);
+                        panic!(
+                            "count went {} -> {} and sum {} -> {} across two scrapes",
+                            last.0, observed.count, last.1, observed.sum
+                        );
+                    }
+                    last = (observed.count, observed.sum);
+                    if stop.load(Ordering::Relaxed) {
+                        return scrapes;
+                    }
+                }
+            })
+        };
+        let producers: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let (stats, stop) = (Arc::clone(&stats), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        stats.record_queue_length(DEPTHS[(round + thread) % DEPTHS.len()]);
+                        stats.inc_send_outcome(round % 2 == 0);
+                    }
+                })
+            })
+            .collect();
+        let joined: Vec<_> = producers.into_iter().map(|h| h.join()).collect();
+        stop.store(true, Ordering::Relaxed);
+        let scrapes = scraper.join().expect("the scraping thread panicked");
+        assert!(
+            joined.iter().all(|r| r.is_ok()),
+            "a producing thread stopped early: {joined:?}"
+        );
+        assert!(
+            scrapes >= 50,
+            "only {scrapes} scrapes overlapped {} observations, so the legs never ran \
+             concurrently",
+            THREADS * ROUNDS
+        );
+        let first_counts = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            first_counts.iter().any(|count| *count > 0),
+            "every scrape saw an empty family, so the scrape loop never observed traffic: \
+             {first_counts:?}"
+        );
+        let final_block = {
+            let mut block = String::new();
+            append_webhook(&mut block, "ND_concurrent", &stats.snapshot());
+            block
+        };
+        let final_histogram = Histogram::parse(&final_block)
+            .expect("the final scrape must still render the queue-length family");
+        // Each thread cycles the five depths 1_000 times, so the cumulative counts are
+        // known exactly: le=1/2 hold only depth 1, le=3/4/5 add depth 3, le=10/20/40 add
+        // depth 9, le=80 adds 79, and depth 200 reaches only +Inf.
+        assert_eq!(
+            final_histogram.buckets,
+            vec![
+                4_000, 4_000, 8_000, 8_000, 8_000, 12_000, 12_000, 12_000, 16_000, 20_000
+            ],
+            "after {scrapes} scrapes"
+        );
+        assert_eq!(final_histogram.count, (THREADS * ROUNDS) as u64);
+        assert_eq!(
+            final_histogram.sum,
+            4_000 * 292,
+            "sum of the observed depths"
+        );
+        assert_eq!(
+            final_block
+                .lines()
+                .filter(|line| line.starts_with("livekit_webhook_dispatch_total{"))
+                .count(),
+            2,
+            "the dispatch family must carry exactly the success and failure series"
+        );
+        assert_eq!(
+            lines(&final_block, "livekit_webhook_queue_length").len(),
+            12
+        );
+        final_histogram
+            .check()
+            .expect("the settled scrape must satisfy the invariants the load loop asserted");
     }
 }
 
