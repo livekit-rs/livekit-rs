@@ -9,10 +9,12 @@ collector: nothing in either config points at it, so any connection it accepts c
 node that decided to report unbidden. Each side's own TCP inventory (`lsof`) is polled for the
 whole run - the sink withholds each 200 for a second and a half so the node's webhook socket is
 definitely in the table - so the silence claim is about the process's sockets, not about a
-missing log line. The nodes run at `logging.level: info` for the same reason: the log leg first
-requires a stream that exists (>=5 lines) and only then requires zero lines describing analytics
-traffic leaving; lines that merely *name* telemetry (a startup dial complaint, say) are published
-as `analytics_adjacent` instead of being silently dropped. SPEC-0077 C368-f.
+missing log line. The nodes run at `logging.level: debug` for the same reason: Go writes
+`sent webhook` at info and livecloud writes it at debug, so debug is the lowest level where both
+logs contain the dispatch - the log leg requires the stream to name the sink at least as often as
+the sink was POSTed to, and only then requires zero lines describing analytics traffic leaving;
+lines that merely *name* telemetry (a startup dial complaint, say) are published as
+`analytics_adjacent` instead of being silently dropped. SPEC-0077 C368-f.
 
 Expected outcome, and what the pinned Go source says it must be: Go's analytics stream is
 never dialled (`analyticsservice.go:66-71` ignores its config and never assigns `events`,
@@ -69,7 +71,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ev = json.loads(body).get('event')
         except Exception:
             ev = 'UNPARSED'
-        side = (re.search(r'wh-analytics-(go|rust)"', body) or [None, None])[1]
+        # The room is deliberately NOT named after analytics: the sink's own POST body carries the
+        # room name, and a room called "wh-analytics-go" makes every log line about that room look
+        # like analytics traffic. See LOG_SEND_RE.
+        side = (re.search(r'wh-dispatch-(go|rust)"', body) or [None, None])[1]
         with SINK['lock']:
             SINK['posts'].append({'event': ev, 'side': side,
                                   'auth': bool(self.headers.get('authorization'))})
@@ -120,9 +125,11 @@ def cfg_yaml(port, prom, mt, mu):
     return (f"port: {port}\nbind_addresses:\n- 127.0.0.1\nrtc:\n  tcp_port: {mt}\n  udp_port: {mu}\n"
             "  node_ip: 127.0.0.1\n  use_external_ip: false\n  enable_loopback_candidate: true\n"
             "  ips:\n    includes:\n    - 127.0.0.1/32\nkeys:\n  devkey: secret\nturn:\n  enabled: false\n"
-            # `level: info`, not `error`: at error both logs are empty, and an empty log passes any
-            # "no analytics line" claim. The leg needs a stream that actually exists to grade.
-            "logging:\n  level: info\n"
+            # `level: debug`, not `error` or `info`: the log leg has to grade a stream that shows the
+            # dispatch it claims is silent toward analytics. Go logs `sent webhook` at info, livecloud
+            # logs it at debug (lk-compat/src/webhook/mod.rs:495), so debug is the lowest level where
+            # both nodes write the neighbouring send into their own log.
+            "logging:\n  level: debug\n"
             f"prometheus:\n  port: {prom}\nwebhook:\n  api_key: devkey\n  urls:\n"
             f"  - http://127.0.0.1:{SINK_PORT}/hook\n")
 
@@ -273,6 +280,9 @@ LOG_SEND_RE = re.compile(
     r'flushes|dial|dialing|connecting)\b.{0,30}analytic',
     re.I)
 LOG_ADJ_RE = re.compile(r'analytic|telemetry|ingest|recorder|collector', re.I)
+# The payload test is "this stream records the sink traffic", not "the file has N lines": the two
+# nodes write very different volumes and formats, so a line count would be an arbitrary number.
+LOG_SINK_RE = re.compile(rf'127\.0\.0\.1:{SINK_PORT}')
 
 
 def scan_log(path):
@@ -281,6 +291,7 @@ def scan_log(path):
     return {'bytes': len(text), 'lines': len(lines),
             'analytics_hits': [l for l in lines if LOG_SEND_RE.search(l)][:8],
             'analytics_adjacent': [l for l in lines if LOG_ADJ_RE.search(l)][:8],
+            'sink_lines': [l for l in lines if LOG_SINK_RE.search(l)][:8],
             'head': lines[:3], 'tail': lines[-3:]}
 
 
@@ -358,14 +369,18 @@ def leg_metrics_equal(data):
 def leg_no_analytics_log(data):
     for name in ('go', 'rust'):
         s = data['sides'][name]
-        # Grade a stream that exists first. The leaf used to run the nodes at `logging.level: error`,
-        # which left both logs at zero bytes - a silence claim over an empty file proves nothing.
-        assert s['log_scan']['lines'] >= 5 and s['log_scan']['bytes'] > 200, \
-            (name, 'the node log is (near-)empty, so "no analytics line" grades nothing',
-             s['log_scan']['bytes'], s['log_scan']['lines'])
-        assert s['log_scan']['analytics_hits'] == [], \
+        # Grade a stream that records the run first. The leaf used to run the nodes at
+        # `logging.level: error` (both logs 0 bytes) and then at `info` with a bare line count, which
+        # livecloud clears with five startup lines and nothing about the dispatch. A silence claim
+        # only grades something once the same log shows the webhook traffic to the sink.
+        sc = s['log_scan']
+        assert sc['bytes'] > 200, (name, 'the node log is empty, so "no analytics line" grades nothing', sc['bytes'])
+        assert len(sc['sink_lines']) >= len(s['posts']), \
+            (name, 'the node log never names the sink, so it is not evidence about this run',
+             len(sc['sink_lines']), 'sink lines vs', len(s['posts']), 'POSTs')
+        assert sc['analytics_hits'] == [], \
             (name, 'the node logged analytics traffic leaving',
-             s['log_scan']['analytics_hits'][:3])
+             sc['analytics_hits'][:3])
 
 
 LEGS = [leg_sink, leg_decoy_listener_live, leg_no_analytics_contact, leg_loopback_only,
@@ -416,7 +431,8 @@ MUT = [
      lambda d: d['sides']['go']['log_scan']['analytics_hits'].append(
          'ERROR analytics: failed to send event type=WEBHOOK')),
     ('log-silent', 'leg_no_analytics_log',
-     lambda d: d['sides']['rust']['log_scan'].update({'lines': 0, 'bytes': 0})),
+     lambda d: d['sides']['rust']['log_scan'].update(
+         {'sink_lines': [], 'analytics_adjacent': [], 'lines': 0, 'bytes': 0})),
     ('sink-posts-emptied', 'leg_sink', lambda d: d['sides']['rust']['posts'].clear()),
     ('metrics-success-disagrees', 'leg_sink',
      lambda d: d['sides']['go']['observed'].__setitem__('metrics_success', 42)),
@@ -490,7 +506,7 @@ try:
         env = dict(os.environ, SINK_URL=f'http://127.0.0.1:{SINK_PORT}',
                    LIVEKIT_API_KEY='devkey', LIVEKIT_API_SECRET='secret')
         r = subprocess.run([a.node, str(JOINS), f'http://127.0.0.1:{PORTS[side][0]}',
-                            f'wh-analytics-{side}', 'simple'], env=env,
+                            f'wh-dispatch-{side}', 'simple'], env=env,
                            stdout=out_path.open('wb'), stderr=subprocess.STDOUT, timeout=180)
         assert r.returncode == 0, (side, 'join driver failed; see its .joins.log', r.returncode)
 
@@ -551,6 +567,12 @@ try:
             'posts_per_side': {s: states[s]['observed']['posts'] for s in PORTS},
             'events_per_side': {s: states[s]['observed']['events'] for s in PORTS},
             'inventory_polls_per_side': {s: states[s]['inv_rounds'] for s in PORTS},
+            'log_bytes_per_side': {s: states[s]['log_scan']['bytes'] for s in PORTS},
+            'log_sink_lines_per_side': {s: len(states[s]['log_scan']['sink_lines']) for s in PORTS},
+            'log_analytics_hits_per_side': {s: len(states[s]['log_scan']['analytics_hits'])
+                                            for s in PORTS},
+            'log_analytics_adjacent_per_side': {s: len(states[s]['log_scan']['analytics_adjacent'])
+                                                for s in PORTS},
             'inventory_phases_per_side': {s: states[s]['inv_phases'] for s in PORTS},
             'inventory_peers_per_side': {s: [x['peer'] for x in states[s]['inv_peers']]
                                          for s in PORTS},
