@@ -244,12 +244,15 @@ impl Room {
             let allowed = self.participants.get(&subscriber).is_some_and(|sp| {
                 sp.info.permission.can_subscribe
                     && !sp.is_disconnected()
-                    && self.participants.iter().any(|(publisher, pp)| {
-                        publisher != &subscriber
-                            && !pp.is_disconnected()
-                            && pp.info.data_tracks.iter().any(|t| t.sid == track)
-                            && pp.allows_subscriber(&track, &subscriber, &sp.info.identity)
-                    })
+                    // DataTrack.RevokeDisallowedSubscribers / ResolveDataTrackForSubscriber
+                    // both honour the recorder exemption (datatrack.go:178, room.go:758).
+                    && (self.is_exempt_from_track_permissions(&subscriber)
+                        || self.participants.iter().any(|(publisher, pp)| {
+                            publisher != &subscriber
+                                && !pp.is_disconnected()
+                                && pp.info.data_tracks.iter().any(|t| t.sid == track)
+                                && pp.allows_subscriber(&track, &subscriber, &sp.info.identity)
+                        }))
             });
             if let Some(p) = self.participants.get_mut(&subscriber) {
                 let bound = p
@@ -334,7 +337,10 @@ impl Room {
                 *subscriber != sid
                     && p.is_active()
                     && p.info.permission.can_subscribe
-                    && publisher.allows_subscriber(&track, subscriber, &p.info.identity)
+                    // Membership of a Go DataTrack's subscribedTracks is what gates
+                    // forwarding, and an exempt subscriber is never revoked from it.
+                    && (p.is_recorder()
+                        || publisher.allows_subscriber(&track, subscriber, &p.info.identity))
             })
             .filter_map(|(subscriber, p)| {
                 p.data_subscriptions

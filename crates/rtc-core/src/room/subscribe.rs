@@ -56,6 +56,13 @@ impl Room {
         self.resolve_subscription_with_limit(sid, track_sid, now, false);
     }
 
+    /// Go `Room.IsParticipantExemptFromTrackPermissionsRestrictions`
+    /// (`pkg/rtc/room.go:2207-2211`): egress/recorder participants are not gated by the
+    /// publisher's subscription permission list. An unknown participant is not exempt.
+    pub(super) fn is_exempt_from_track_permissions(&self, sid: &ParticipantSid) -> bool {
+        self.participants.get(sid).is_some_and(|p| p.is_recorder())
+    }
+
     fn resolve_subscription_with_limit(
         &mut self,
         sid: &ParticipantSid,
@@ -137,10 +144,15 @@ impl Room {
             return;
         }
 
-        let allowed = self
-            .participants
-            .get(&publisher)
-            .is_some_and(|pp| pp.allows_subscriber(track_sid, sid, &subscriber_identity));
+        // Go `IsParticipantExemptFromTrackPermissionsRestrictions` (room.go:2207-2211) is
+        // OR-ed into `res.HasPermission` by both resolvers (room.go:734, :758): an
+        // egress/recorder subscriber bypasses the publisher's list because auto-egress has
+        // no way to know it. Capacity and `can_subscribe` still apply.
+        let allowed = self.is_exempt_from_track_permissions(sid)
+            || self
+                .participants
+                .get(&publisher)
+                .is_some_and(|pp| pp.allows_subscriber(track_sid, sid, &subscriber_identity));
         self.report_permission(sid, &publisher, track_sid, allowed);
         if !allowed {
             return;
@@ -461,10 +473,14 @@ impl Room {
                     .get(sub_sid)
                     .and_then(|p| p.subscriptions.get(&track).map(|s| s.requested));
                 let Some(requested) = wants else { continue };
-                let allowed = self
-                    .participants
-                    .get(publisher)
-                    .is_some_and(|pp| pp.allows_subscriber(&track, sub_sid, sub_identity));
+                // RevokeDisallowedSubscribers skips exempt subscribers outright
+                // (mediatrackreceiver.go:625), so a recorder is neither torn down nor
+                // reported to.
+                let allowed = self.is_exempt_from_track_permissions(sub_sid)
+                    || self
+                        .participants
+                        .get(publisher)
+                        .is_some_and(|pp| pp.allows_subscriber(&track, sub_sid, sub_identity));
                 // A publisher-denied subscription has no active bind attempt. A later
                 // grant creates a fresh monitor, as source setHasPermission(true) does.
                 if !allowed {

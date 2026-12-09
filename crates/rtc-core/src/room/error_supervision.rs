@@ -173,13 +173,16 @@ impl Room {
             // unpublication or authorization changes. Fixed Go reconcile resolves
             // track/permission again before classifying a subscription failure.
             let eligible = p.info.permission.can_subscribe
-                && self.track_owner.get(track).is_some_and(|owner| {
-                    owner != sid
-                        && self.participants.get(owner).is_some_and(|publisher| {
-                            publisher.published(track).is_some()
-                                && publisher.allows_subscriber(track, sid, &p.info.identity)
-                        })
-                });
+                // Go re-resolves through the same exempt-aware resolver before it
+                // classifies a subscription failure, so a recorder stays eligible.
+                && (p.is_recorder()
+                    || self.track_owner.get(track).is_some_and(|owner| {
+                        owner != sid
+                            && self.participants.get(owner).is_some_and(|publisher| {
+                                publisher.published(track).is_some()
+                                    && publisher.allows_subscriber(track, sid, &p.info.identity)
+                            })
+                    }));
             if !eligible {
                 watch.failed = None;
                 watch.notified_at = None;
