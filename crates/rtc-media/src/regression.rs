@@ -4418,18 +4418,159 @@ fn publication_sdp_receiver_identity_is_available_before_rtp() {
         assert_eq!(native, expected_native, "{case}");
         if matches!(case, "declared" | "primary-only") {
             assert_eq!(media.registration, PublicationRegistration::SdpReceiver);
-            assert_eq!(media.receiver_ssrc, expected_native, "{case}");
+            // `native` proves the FID partner really exists on the receiver; only the
+            // primary is handed to core, because Go records no repair SSRC from SDP.
+            assert_eq!(
+                media.receiver_ssrc,
+                native.map(|(primary, _)| primary),
+                "{case}"
+            );
             assert!(media.rids.is_empty());
         } else {
             assert_eq!(media.registration, PublicationRegistration::Pending);
             assert_eq!(media.receiver_ssrc, None, "{case}");
         }
+        eprintln!(
+            "witness receiver_identity: case={case} native_primary={:?} native_repair={:?} \
+             core_receiver_ssrc={:?} registration={:?} mime={} partner_reached_core={}",
+            native.map(|(primary, _)| primary),
+            native.map(|(_, repair)| repair),
+            media.receiver_ssrc,
+            media.registration,
+            media.mime_type,
+            native
+                .is_some_and(|(_, repair)| { repair != 0 && media.receiver_ssrc == Some(repair) }),
+        );
         assert!(engine.transports[&tid].publication_rtp.is_empty());
         assert!(!events.iter().any(|event| matches!(
             event,
             MediaEvent::PublicationRtpRegistered { .. } | MediaEvent::TrackMediaStarted { .. }
         )));
     }
+}
+
+/// Go fills a published track's codec identity from the receiver, never from the
+/// server's own answer preference: `onMediaTrack` assigns `ti.MimeType =
+/// track.Codec().MimeType` and backfills `ti.Codecs[0].MimeType` only when the
+/// synthesized pending track left it empty (participant.go:3525-3529), and the
+/// pending track for an SDP-synthesized publication carries no mime at all
+/// (participant.go:1059-1101, 3168-3177). The RED preference lives only in
+/// `configureReceiverCodecs(transceiver, "audio/red", true)`
+/// (participant_sdp.go:317, gated by `preferRED := IsRedEnabled(ti)` at :311).
+#[test]
+fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_preference() {
+    use rtc_core::media_api::{MediaCommand, PublishedTrackSpec};
+    use rtc_core::model::{TrackCodec, TrackKind, TrackSource};
+
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "audio/red".into(),
+        fmtp_line: String::new(),
+    });
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    // The WHIP adapter announces this itself (lk-compat/src/whip/offer.rs), and the
+    // synthesized request names no codec, so the pending spec's codec mime is empty.
+    engine.handle_command(
+        MediaCommand::ExpectTrack {
+            transport: tid,
+            track: PublishedTrackSpec {
+                backup_codec_policy: Default::default(),
+                sid: TrackSid::from("TR_whip_audio"),
+                kind: TrackKind::Audio,
+                source: TrackSource::Microphone,
+                cid: "c63-audio".into(),
+                layers: vec![],
+                codecs: vec![TrackCodec {
+                    cid: "c63-audio".into(),
+                    ..Default::default()
+                }],
+                stereo: false,
+                disable_dtx: true,
+                disable_red: false,
+                encrypted: false,
+                muted: false,
+            },
+        },
+        now,
+    );
+    let mut peer = Rtc::builder()
+        .set_crypto_provider(rtc_crypto::provider().into())
+        .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+        .enable_opus(true, true)
+        .build(now);
+    let events = offer(&mut engine, &mut peer, tid, now, |change| {
+        change.add_media(
+            MediaKind::Audio,
+            Direction::SendOnly,
+            Some("c63-stream".into()),
+            Some("c63-audio".into()),
+            None,
+        );
+    });
+    let media = events
+        .iter()
+        .find_map(|event| match event {
+            MediaEvent::RemoteMediaAdded(media) => Some(media),
+            _ => None,
+        })
+        .expect("the accepted audio section announces a publication");
+    let mid = Mid::from(media.mid.as_str());
+    // Positive sighting that the chain type really was negotiated on this m-line:
+    // without it "opus" would also pass for a session that never offered RED.
+    assert_eq!(
+        engine.transports[&tid].remote_red_pts.get(&mid),
+        Some(&vec![63]),
+        "the publisher must actually negotiate the RED payload type"
+    );
+    assert_eq!(
+        media.mime_type, "audio/opus",
+        "the published codec identity is the negotiated stream codec"
+    );
+    let answer = events
+        .iter()
+        .find_map(|event| match event {
+            MediaEvent::LocalDescription {
+                kind: SdpType::Answer,
+                sdp,
+                ..
+            } => Some(sdp.clone()),
+            _ => None,
+        })
+        .expect("server answers a real client offer");
+    let section = answer
+        .split("m=audio")
+        .nth(1)
+        .expect("answer keeps the audio section");
+    let first_pt = section
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(2))
+        .expect("audio section lists its payload types");
+    let advertised: Vec<&str> = section
+        .lines()
+        .filter_map(|line| line.strip_prefix("a=rtpmap:"))
+        .collect();
+    let encoding = advertised
+        .iter()
+        .filter_map(|value| value.split_once(' '))
+        .find(|(pt, _)| *pt == first_pt)
+        .map_or("", |(_, encoding)| encoding);
+    assert_eq!(first_pt, "63", "advertised maps: {advertised:?}");
+    assert!(
+        encoding.starts_with("red/"),
+        "the answer must still prefer RED — the fix removes the identity stamp, not the \
+         preference (advertised maps: {advertised:?})"
+    );
+    eprintln!(
+        "witness audio_identity: published_mime={} red_pts={:?} answer_first_pt={} \
+         first_encoding={} answer_still_prefers_red={}",
+        media.mime_type,
+        engine.transports[&tid].remote_red_pts.get(&mid),
+        first_pt,
+        encoding,
+        encoding.starts_with("red/"),
+    );
 }
 
 /// Actual ICE/DTLS/SRTP first-packet producer: a video fragment with no marker

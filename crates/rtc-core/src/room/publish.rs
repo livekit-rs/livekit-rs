@@ -1100,12 +1100,12 @@ fn is_svc(mime: &str) -> bool {
     m == "video/vp9" || m == "video/av1"
 }
 
-fn apply_sdp_receiver_ssrc(
-    track: &mut TrackInfo,
-    codec_index: usize,
-    receiver_ssrc: Option<(u32, u32)>,
-) {
-    let Some((ssrc, repair_ssrc)) = receiver_ssrc else {
+/// The offered `a=ssrc-group:FID` partner is deliberately absent: Go binds only the
+/// primary SSRC here (`SetLayerSsrcsForRid(mimeType, track.RID(), ssrc, 0)`,
+/// mediatrack.go:565), and the sole repair writer needs an actual RID
+/// (`setLayerRtxInfo`, mediatrackreceiver.go:732-737 with rtx.go:104-109).
+fn apply_sdp_receiver_ssrc(track: &mut TrackInfo, codec_index: usize, receiver_ssrc: Option<u32>) {
+    let Some(ssrc) = receiver_ssrc else {
         return;
     };
     if track.kind != TrackKind::Video {
@@ -1121,9 +1121,6 @@ fn apply_sdp_receiver_ssrc(
         && layer.ssrc == 0
     {
         layer.ssrc = ssrc;
-        if repair_ssrc != 0 {
-            layer.repair_ssrc = repair_ssrc;
-        }
     }
     if codec_index == 0 {
         track.layers = codec.layers.clone();

@@ -608,19 +608,18 @@ impl MediaEngine {
                         },
                     };
                     if t.remote_mids.insert(s.mid) {
-                        let mime_type = if prefers_audio_red {
-                            "audio/red"
-                        } else {
-                            mime_of_media(&t.rtc, m)
-                        }
-                        .to_string();
+                        // Go stamps the published identity from the receiver, never
+                        // from the server's own answer preference: `ti.MimeType =
+                        // track.Codec().MimeType` (participant.go:3525-3529) while
+                        // RED only reaches the receiver's codec configuration
+                        // (`configureReceiverCodecs(transceiver, "audio/red", true)`,
+                        // participant_sdp.go:317, gated by `IsRedEnabled(ti)` at :311).
+                        let mime_type = mime_of_media(&t.rtc, m).to_string();
                         let receiver_ssrc = if s.sdp_registration {
                             t.rtc
                                 .direct_api()
                                 .stream_rx_by_mid(s.mid, None)
-                                .map(|stream| {
-                                    (*stream.ssrc(), stream.rtx().map(|ssrc| *ssrc).unwrap_or(0))
-                                })
+                                .map(|stream| *stream.ssrc())
                         } else {
                             None
                         };

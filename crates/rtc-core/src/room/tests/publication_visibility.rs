@@ -285,19 +285,19 @@ fn sdp_publication_without_rids_clears_signalled_layer_rids() {
 fn sdp_receiver_identity_precedes_publication_and_preserves_signalled_ssrc() {
     use crate::media_api::PublicationRegistration::SdpReceiver;
     for already_connected in [false, true] {
-        for (ssrc, repair, received_repair, expected_ssrc, expected_repair) in [
-            (0, 0, 29, 23, 29),
-            (0, 19, 0, 23, 19),
-            (17, 19, 29, 17, 19),
-            (17, 0, 29, 17, 0),
-        ] {
+        // `ssrc`/`repair` are the values the client signalled in AddTrack, which Go
+        // clones verbatim (participant.go:3168-3177). The offered FID partner is no
+        // longer an input here at all — `regression::
+        // publication_sdp_receiver_identity_is_available_before_rtp` grades that the
+        // native repair SSRC stays out of the core identity.
+        for (ssrc, repair, expected_ssrc) in [(0, 0, 23), (0, 19, 23), (17, 19, 17), (17, 0, 17)] {
             let (mut room, now, alice, transport, ack) = video_metadata_setup("f", ssrc, repair);
             if already_connected {
                 connected(&mut room, &alice.sid, transport, now);
             }
             room.take_effects();
             let mut media = video_media(&alice, transport, SdpReceiver);
-            media.receiver_ssrc = Some((23, received_repair));
+            media.receiver_ssrc = Some(23);
             room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
             let effects = room.take_effects();
             let updated = effects
@@ -311,7 +311,8 @@ fn sdp_receiver_identity_precedes_publication_and_preserves_signalled_ssrc() {
             expected[0].rid.clear();
             expected[0].spatial_layer = 0;
             expected[0].ssrc = expected_ssrc;
-            expected[0].repair_ssrc = expected_repair;
+            // No repair assignment: `ack.layers` already carries the signalled value,
+            // and the SDP partner must not add one.
             assert_eq!(updated.layers, expected);
             assert_eq!(updated.codecs[0].layers, expected);
             let tracks = if already_connected {
@@ -674,8 +675,9 @@ fn check_no_rid_layer_presence(qualities: &[VideoQuality], spatial: &[i32]) {
         layer.rid.clear();
     }
     if let Some(layer) = expected.iter_mut().find(|layer| layer.spatial_layer == 0) {
+        // The offered FID partner stays out: `receiver_ssrc` contributes the primary
+        // SSRC only, exactly like Go's `SetLayerSsrcsForRid(.., ssrc, 0)`.
         layer.ssrc = 424242;
-        layer.repair_ssrc = 424243;
     }
     room.handle_request(
         &alice.sid,
@@ -686,7 +688,7 @@ fn check_no_rid_layer_presence(qualities: &[VideoQuality], spatial: &[i32]) {
     connected(&mut room, &alice.sid, transport, now);
     room.take_effects();
     let mut media = video_media(&alice, transport, SdpReceiver);
-    media.receiver_ssrc = Some((424242, 424243));
+    media.receiver_ssrc = Some(424242);
     room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
     let effects = room.take_effects();
     let tracks = publication_tracks(&effects);

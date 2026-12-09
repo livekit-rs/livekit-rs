@@ -271,9 +271,11 @@ pub enum PublicationRegistration {
 pub struct RemoteMedia {
     /// Explicit source registration proof. Plain m-line announcements are Pending.
     pub registration: PublicationRegistration,
-    /// Actual native primary and repair SSRCs of the SDP-registered receiver.
-    /// Repair is zero when absent; Pending/RID announcements carry no identity.
-    pub receiver_ssrc: Option<(u32, u32)>,
+    /// Actual native primary SSRC of the SDP-registered receiver. The offered FID
+    /// repair partner is not carried: Go never lets it reach TrackInfo, and the
+    /// repair identity arrives through the observed RID instead
+    /// (`setLayerRtxInfo`, mediatrackreceiver.go:732-737).
+    pub receiver_ssrc: Option<u32>,
 
     pub participant: ParticipantSid,
     pub transport: TransportId,

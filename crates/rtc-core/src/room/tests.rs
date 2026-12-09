@@ -6341,11 +6341,7 @@ fn check_backup_codec_announcement(announced_mime: &str) {
     );
     room.take_effects();
     let event = |mid: &str, cid: &str, mime: &str, transport| RemoteMedia {
-        receiver_ssrc: Some(if cid == "primary-cid" {
-            (23, 29)
-        } else {
-            (31, 37)
-        }),
+        receiver_ssrc: Some(if cid == "primary-cid" { 23 } else { 31 }),
         registration: crate::media_api::PublicationRegistration::SdpReceiver,
         participant: owner.sid.clone(),
         transport,
@@ -6424,9 +6420,11 @@ fn check_backup_codec_announcement(announced_mime: &str) {
     )));
     assert_eq!(info.layers, info.codecs[0].layers);
     assert_eq!(info.layers[0].ssrc, 23);
-    assert_eq!(info.layers[0].repair_ssrc, 29);
+    // The offered FID partners (29/37) stay out of TrackInfo; the repair identity
+    // arrives only with the observed-RID snapshot below.
+    assert_eq!(info.layers[0].repair_ssrc, 0);
     assert_eq!(info.codecs[1].layers[0].ssrc, 31);
-    assert_eq!(info.codecs[1].layers[0].repair_ssrc, 37);
+    assert_eq!(info.codecs[1].layers[0].repair_ssrc, 0);
     let primary_layers = vec![VideoLayer {
         quality: VideoQuality::High,
         width: 1280,

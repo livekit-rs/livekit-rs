@@ -303,7 +303,7 @@ mod c63_publication_metadata {
                 } else {
                     PublicationRegistration::Pending
                 },
-                receiver_ssrc: input.fire_on_track_by_sdp.then_some((input.sdp_ssrc, 0)),
+                receiver_ssrc: input.fire_on_track_by_sdp.then_some(input.sdp_ssrc),
                 participant: publisher.sid.clone(),
                 transport,
                 mid: input.sdp_mid.clone(),
