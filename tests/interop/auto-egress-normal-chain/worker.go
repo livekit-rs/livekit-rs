@@ -29,6 +29,17 @@ type worker struct {
 	create bool
 	hold   string
 	fail   map[string]bool
+
+	// The real-recording mode. `recordRoom` and `recKind` gate it to one leg's room and egress kind
+	// so every other leg keeps the invented-file behaviour it was graded with before this mode
+	// existed.
+	recordRoom string
+	recKind    string
+	recURL     string
+	recKey     string
+	recSecret  string
+	recDir     string
+	recSeconds int
 }
 
 func (w *worker) event(value map[string]any) {
@@ -167,13 +178,15 @@ func (w *worker) holdActive(kind string, info *livekit.EgressInfo) {
 }
 
 func (w *worker) update(start *livekit.EgressInfo, kind string) {
+	var rec *recording
+	recorded := w.records(kind, start.RoomName)
+	started := time.Now()
 	statuses := []*livekit.EgressInfo{
 		{EgressId: start.EgressId, RoomId: start.RoomId, RoomName: start.RoomName,
 			Status: livekit.EgressStatus_EGRESS_ACTIVE, Request: start.Request, StartedAt: start.StartedAt},
 		{EgressId: start.EgressId, RoomId: start.RoomId, RoomName: start.RoomName,
 			Status: livekit.EgressStatus_EGRESS_COMPLETE, Request: start.Request,
-			StartedAt: start.StartedAt, EndedAt: time.Now().UnixNano(),
-			FileResults: []*livekit.FileInfo{{Filename: kind + "-" + start.EgressId + ".file"}}},
+			StartedAt: start.StartedAt, EndedAt: time.Now().UnixNano()},
 	}
 	for _, info := range statuses {
 		if w.upd == "active" && info.Status == livekit.EgressStatus_EGRESS_COMPLETE {
@@ -181,6 +194,20 @@ func (w *worker) update(start *livekit.EgressInfo, kind string) {
 		}
 		if info.Status == livekit.EgressStatus_EGRESS_COMPLETE {
 			w.holdActive(kind, info)
+			// The hold is the harness's mid-flight window; the recording is the reason the egress is
+			// still ACTIVE, so it is stretched to its minimum length before the file is closed.
+			if rec != nil {
+				rec.waited(started, w.recSeconds)
+				facts := rec.stop()
+				info.FileResults = fileResults(facts)
+				if len(facts) == 0 {
+					w.event(map[string]any{"phase": "record_no_artifact", "kind": kind,
+						"egress_id": info.EgressId})
+				}
+			} else {
+				info.FileResults = []*livekit.FileInfo{
+					{Filename: kind + "-" + start.EgressId + ".file"}}
+			}
 			info.EndedAt = time.Now().UnixNano()
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -188,8 +215,55 @@ func (w *worker) update(start *livekit.EgressInfo, kind string) {
 		cancel()
 		w.event(map[string]any{"phase": "io_update", "kind": kind, "egress_id": info.EgressId,
 			"status": info.Status.String(), "error": fmt.Sprint(err)})
+		if info.Status == livekit.EgressStatus_EGRESS_ACTIVE && recorded {
+			rec = w.record(start.RoomName, start.EgressId, fileTemplate(start))
+		}
 		time.Sleep(250 * time.Millisecond)
 	}
+}
+
+// records gates the real-recording mode to the room prefix the harness hands it, so every other leg
+// keeps reporting the invented file name it was graded with before this mode existed.
+func (w *worker) records(kind, roomName string) bool {
+	return w.recordRoom != "" && strings.HasPrefix(roomName, w.recordRoom) &&
+		(w.recKind == "" || w.recKind == kind)
+}
+
+// fileTemplate is the object path the request asked this kind of egress to write. A recorder names
+// its artifact from that template, so the graded leg uses a placeholder-free one and the reported
+// filename is comparable across engines.
+func fileTemplate(info *livekit.EgressInfo) string {
+	switch req := info.GetRequest().(type) {
+	case *livekit.EgressInfo_RoomComposite:
+		return req.RoomComposite.GetFile().GetFilepath()
+	case *livekit.EgressInfo_Participant:
+		files := req.Participant.GetFileOutputs()
+		if len(files) == 0 {
+			return ""
+		}
+		return files[0].GetFilepath()
+	case *livekit.EgressInfo_Track:
+		return req.Track.GetFile().GetFilepath()
+	default:
+		return ""
+	}
+}
+
+// fileResults reports the artifacts the session actually wrote: the resolved name plus the size and
+// sample duration read back from disk, and the wall clock the file spans.
+func fileResults(facts []trackFacts) []*livekit.FileInfo {
+	out := make([]*livekit.FileInfo, 0, len(facts))
+	for _, f := range facts {
+		started, ended := f.FirstPacketAt, f.LastPacketAt
+		if started == 0 {
+			started, ended = f.SubscribedAt, time.Now().UnixNano()
+		}
+		out = append(out, &livekit.FileInfo{
+			Filename: f.Filename, StartedAt: started, EndedAt: ended, Size: f.Size,
+			Location: "file://" + f.Path, Duration: int64(f.OpusSamples) * int64(time.Second) / 48000,
+		})
+	}
+	return out
 }
 
 // WORKER_REDIS_DB selects the keyspace the worker listens on. A run that shares one broker across
@@ -225,7 +299,17 @@ func main() {
 	}
 	defer io.Close()
 	w := &worker{out: json.NewEncoder(os.Stdout), io: io, upd: os.Getenv("WORKER_UPDATE"),
-		create: os.Getenv("WORKER_CREATE") == "1", hold: os.Getenv("WORKER_HOLD_FILE")}
+		create: os.Getenv("WORKER_CREATE") == "1", hold: os.Getenv("WORKER_HOLD_FILE"),
+		recordRoom: os.Getenv("WORKER_RECORD_ROOM"), recURL: os.Getenv("WORKER_URL"),
+		recKey: envOr("WORKER_KEY", "devkey"), recSecret: os.Getenv("WORKER_SECRET"),
+		recDir: os.Getenv("WORKER_OUTPUT_DIR"), recSeconds: envInt("WORKER_RECORD_SECONDS", 6),
+		recKind: envOr("WORKER_RECORD_KIND", "participant")}
+	if w.recSeconds < 0 {
+		log.Fatal("bad WORKER_RECORD_SECONDS")
+	}
+	if w.recordRoom != "" && (w.recURL == "" || w.recDir == "") {
+		log.Fatal("WORKER_RECORD_ROOM needs WORKER_URL and WORKER_OUTPUT_DIR")
+	}
 	if w.upd == "" {
 		w.upd = "complete"
 	}
@@ -244,6 +328,27 @@ func main() {
 		log.Fatal(err)
 	}
 	w.event(map[string]any{"phase": "ready", "update": w.upd, "fail": os.Getenv("WORKER_FAIL"),
-		"create": w.create, "redis_db": redisDB()})
+		"create": w.create, "redis_db": redisDB(), "record_room": w.recordRoom,
+		"record_seconds": w.recSeconds, "record_url": w.recURL != "",
+		"record_dir": w.recDir, "record_kind": w.recKind})
 	<-ctx.Done()
+}
+
+func envOr(key, fallback string) string {
+	if raw := os.Getenv(key); raw != "" {
+		return raw
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		log.Fatalf("bad %s %q", key, raw)
+	}
+	return value
 }

@@ -32,11 +32,15 @@ the real handler guards against), `UpdateEgress(EGRESS_ACTIVE)`, then
 `UpdateEgress(EGRESS_COMPLETE)` with a file result. Every step is written as a
 JSONL witness to stdout.
 
-That worker is the only recorder in these runs. It writes **no media** and opens
-**no connection to any storage service**; the file results are strings it makes
-up. A PASS here means the server produced the same requests, the same store
-transitions and the same webhooks as Go — it is not evidence that an
-`audio/ogg` file was ever encoded or uploaded.
+That worker is the only recorder in these runs, and it opens **no connection to any storage
+service**. Thirteen of the fourteen legs report a file name it invented, because what those legs
+grade is the server's request/store/webhook behaviour, not media. The fourteenth
+(`record-actual-egress`) is different: there the worker joins the room as an EGRESS-kind
+participant, reads the Opus the server forwards, and writes a real Ogg file whose name, size and
+duration it then reports. A PASS on the other legs is still not evidence that anything was encoded
+or uploaded; a PASS on that one is evidence that a subscribe session carried media that landed on
+disk and survived every public read path — see the next section for what those words do and do not
+cover.
 
 `启动链路本身没有注入`：server 用 `--config` + `--dev` 正常启动，房间通过公共 Twirp
 或带 grant 的 JWT 创建，媒体来自真实 Chromium。`--dev` 只在没有配置 key 时补占位
@@ -52,7 +56,7 @@ Grade the grader first — it starts nothing:
 python3 -I -B run-owned.py --selftest-parity
 ```
 
-Sixty-five guards must print `"status": "PASS"`. They prove the parity matrix rejects
+Ninety-three guards must print `"status": "PASS"`. They prove the parity matrix rejects
 a mutated witness, a missed expectation, an empty run, a missing leg set, an
 absent leg name, an ACTIVE window that never held anything and a recorder series
 that never sighted a recorder, that `Engine.listing` really is
@@ -74,10 +78,30 @@ port reservation: a number `reserve_ports` returns must be genuinely bound by th
 until the launch that needs it (a plain bind of the same address must fail), and it must be
 free again after `release_ports`.
 
-Twenty-one guards joined the twenty-nine the C368-k harness commit left; C368-l replaced six
-of them — the bounded-launch-target group — with the four exact-target guards above, and fifteen
-more arrived with the Redis modes (see below), so the delivered tree carries sixty-five.
-Thirteen belong to the published-identity figure rather than to the launch
+Twenty-eight guards joined the sixty-five the C368-l harness delivered: twenty-one belong to the
+recording leg this round adds, four to the clock and forwarding figures that leg grades, and three to
+the Redis mode verdict being filed rather than implied. Eight grade the container validator against files this harness
+writes itself — a good stream, a page whose bytes no longer match its checksum, a stream cut
+mid-page, a second logical bitstream, a head packet that is not first, a file the writer never
+closed, an empty file, and the granule rule that ties the last page to the sample total plus the
+pre-skip. Thirteen grade what the leg's column and its gate have to refuse: an artifact missing from
+the store read, one missing from the terminal webhook, a corrupt container, a recording too short to
+be media, a sample total that outruns the clock its own packets arrived across, a mono header over
+stereo frames, a named recording failure, an empty recording window, a leg that wrote no file at all
+while staying healthy on every other term, a column builder that drops either read-back path, the
+store shape that must bind names without binding values, the byte-total mask, and the two witness
+tables that decide which phases count as failures. Four more came from the first graded pair, which
+refused both engines for a property of the browser publisher rather than of either server (the next
+section is that story): the forwarding floor rejecting a recording that carries a fraction of what its
+own session published while staying a perfectly formed file; the denominator being the largest
+single-session total rather than a sum over polls, since each `getStats` row is a snapshot of a
+cumulative counter and adding them credits one packet once per poll; a leg whose publisher filed no
+total being refused instead of exempted; and the two clock terms replayed through the figures a real
+recording filed — 485 packets, 465,600 samples across a 21.7 s window — so a term quietly rewritten to
+stop looking at them fails a guard on the spot. Three grade the mode verdict itself: filed beside a
+clean audit, filed together with the claim that broke for a mutated one, and absent rather than
+invented for a run that never audited a broker. So the delivered tree carries ninety-three.
+The thirteen before them belong to the published-identity figure rather than to the launch
 counts, because that figure is what the round's Rust fix moves: the wire codec list the
 browser's own `outbound-rtp` stats name, the payload order of the publisher's `m=audio`
 line, the order the server answered with, the participant row read while the publisher was
@@ -88,7 +112,8 @@ differs on **no other** column, which is what separates "the server promoted its
 in the answer text" from "the receiver prefers it".
 
 `livekit-docs/server/evidence/<date>/<slot>/derive/plant_grader.py` then breaks the
-harness on purpose (twenty-nine plants: a blanket exemption, a normaliser that swallows every
+harness on purpose (forty-seven plants: the twenty-nine C368-l delivered — a blanket exemption, a
+normaliser that swallows every
 identity figure, a leg-wide exemption, an ignored unexercised exemption, a dropped
 row count, a flattened repair SSRC, an unchecked extra-launch shape, an unexplained
 difference inside a declared leg, a stale declaration kept, an intersection that hides the
@@ -96,7 +121,7 @@ undeclared side's delta keys, an empty read credited with rows, an ungraded offe
 ungraded answer order, a run that files no SDP at all, the three ways the participant
 mask can be widened — applied to every read, extended onto the published codec, or inherited
 by the during-session read — the three ways the rejoin leg's exact launch target can be wrong
-(turned into a floor, which is this round's defect: a re-publish that starts a second pair;
+(turned into a floor, which was C368-l's defect: a re-publish that starts a second pair;
 turned into a ceiling, which is the direction a server that never fires `hasPublished` fails
 in and the reason the old bound kept the oracle figure as a floor; or allowed to skip a kind),
 a run whose expectation gate stops reading the legs at all, the two ways a port reservation can
@@ -105,7 +130,15 @@ oracle, and never handed back at all), and the six ways the Redis modes can be w
 layout that hands every leg the same keyspace, a topology claim that stops being compared to the
 promise, a broker a leg was allowed to stop, a keyspace census that always agrees, a worker whose
 reported keyspace is no longer read against the layout, and a leg whose audit filed no connection
-figure at all) and shows `selftest()` rejects each one by the guard whose
+figure at all — kept verbatim because every rule they grade is still in the harness) plus eighteen
+over this round's recording leg: a byte-total mask widened to the artifact's name, the failure list
+the gate reads, each container term the artifact window requires (completeness and checksums, the
+two-second floor, the clock ceiling, the forwarding floor, the channel floor, and the presence of an
+artifact at all), the publisher total being summed across polls instead of maxed, the column builder discarding the store read or the webhook, a healthy `record_stopped` moved into
+the failure table, the four ways the container validator can be made to lie (skip the checksum,
+accept a cut page, accept a second bitstream, accept a stream whose first packet is not `OpusHead`),
+and a store read that stops binding the recorder's own filename) and shows
+`selftest()` rejects each one by the guard whose
 judgement it destroyed.
 
 Full paired run (~20 minutes, four engine starts):
@@ -164,8 +197,10 @@ during the run — and one a leg *was* handed must not be.
 
 `redis_verdict` turns `mode_held`, `every_leg_audited`, `no_leg_stopped_the_broker` or
 `keyspaces_match_layout` reading false, or any leg whose `config_matches.ok` is false, into a
-run-level `FAIL` and files the list in `redis.verdict_failures`. Fifteen guards hold that
-rule over synthetic twins, and six plants of the harness — collapsing the shared layout onto
+run-level `FAIL`, and files the answer beside the audit as `redis.mode_verdict` with the named claims in
+`redis.mode_verdict_failures` — filed on a run that failed for some other reason too, so a reader can
+tell "the topology held and a leg timed out" from "the topology never held". A run that audited no
+broker files neither key rather than a pass. Eighteen guards hold that rule over synthetic twins, and six plants of the harness — collapsing the shared layout onto
 one keyspace, forcing `mode_held`, forcing `no_leg_stopped_the_broker`, forcing
 `keyspaces_match_layout`, dropping the worker-keyspace claim, dropping the connection figure
 — are each rejected by the guard whose judgement they destroy, so the grading is
@@ -192,6 +227,7 @@ binaries must be rebuilt from the recipes below.
 | `whip-into-api-room` | WHIP into an API-created room | participant + 2 tracks |
 | `recorder-active-recording` | WHIP with `video.recorder` grant, no egress policy | `ListRooms` sampled across the session: `active_recording` true then false, and when each engine lets a count reach the stored room |
 | `recorder-publish-policy` | WHIP with `video.recorder` grant into a room holding both policies | the recorder is still a publisher: participant 1, track 2 |
+| `record-actual-egress` | SDK publication; the worker joins the same room as an EGRESS participant and records | participant 1, track 1, plus a real Ogg artifact on disk that reaches the store and the webhook (see the recording leg) |
 | `create-without-worker` | `CreateRoom` with no worker on the bus | no launch, no hang |
 | `reattach-worker` | worker joins after the create | retained generation does not relaunch |
 
@@ -202,8 +238,10 @@ payloads), `io_create`/`io_update` (the replayed `IOInfo` calls),
 (`Egress.ListEgress` by room, active-only and by id, plus the global read with the
 rows that were already in the store when the leg started removed), `tracks`
 (`RoomService.ListParticipants` — what the server really holds), `mid`
-(`active:true` listings taken while the worker holds the recording ACTIVE) and
-`stats` (the browser's own `outbound-rtp` counters). Row collections are
+(`active:true` listings taken while the worker holds the recording ACTIVE), `stats` (the browser's
+own `outbound-rtp` counters) and — on the recording leg only — `record`, the artifact witnesses
+described above. Every other leg files `record: null`, which is also what makes an accidental
+second recording leg visible. Row collections are
 compared as sorted multisets with the count kept beside them, so ordering noise
 cannot fake a difference and a dropped or duplicated row cannot hide one.
 
@@ -213,6 +251,116 @@ charged to six columns and the matrix would say "many things disagree" about a s
 cause. `Engine.listing(..., drop=)` removes the rows whose ids were already witnessed
 before the leg began, and the untouched whole-store figures stay filed next to the
 graded ones as `global_rows`/`global_items`, outside the matrix.
+
+## The recording leg
+
+`record-actual-egress` is the leg where something is actually recorded. `record.go` is compiled
+into the same worker binary and switches on inside the worker process; it is gated to one room
+prefix (`WORKER_RECORD_ROOM=ae-record`) and one egress kind (`WORKER_RECORD_KIND=participant`), so
+the other thirteen legs keep reporting the invented file name they were graded with before this
+mode existed.
+
+The media path is a normal subscriber session: `sdk.ConnectToRoom` with
+`ParticipantKind: sdk.ParticipantEgress` over the same `/rtc` signaling the browser uses, one peer
+connection, identity `EA_<egress_id>`. For each track the server forwards, `consume` reads
+`ReadRTP()`, parses the Opus TOC and muxes the payload into one logical Ogg stream whose serial
+number is the track's SSRC: `OpusHead` (version 1, the channel count the subscription's codec
+reported, pre-skip 312, 48 kHz, gain 0, mapping family 0), `OpusTags`, then one page per 200
+packets plus a final EOS page, CRC-32 over the Ogg polynomial `0x04c11db7` with zero init and no
+reflection. Granulepos counts decoded samples plus the pre-skip, so the last page's granulepos
+minus 312 is the sample total, and that is the figure the leg's `Duration` in `file_results`
+derives from. The join happens right after the `UpdateEgress(EGRESS_ACTIVE)` call lands and the
+file is closed before the `EGRESS_COMPLETE` one, which is what ties the recording window to the
+same ACTIVE hold the `mid` listings read during.
+
+Two things about the framing are worth stating because both were gotchas in this round's first
+smoke runs:
+
+- All **32** TOC config values are assigned (RFC 6716 §3.1: 0-11 SILK at narrow/wide/super-wide,
+  12-15 the two hybrid modes, 16-31 CELT-only at narrow through full bandwidth), each group
+  covering 2.5/5/10/20 ms → 120/240/480/960 samples at 48 kHz. A recorder that carries only the
+  first sixteen treats a legitimate CELT-only frame as unparsable and drops it — which is exactly
+  what happened on *both* engines (`bad_reasons: {"reserved opus config 31": …}`, first bytes
+  `f8…`, i.e. config 31 / 20 ms), and it would have looked like a media-path divergence between the
+  servers. The header's channel count comes from the subscription's codec rather than a hardcoded
+  one: this host's forwards read `stereo_packets: 0` with `channels: 2`, which is legal (RFC 7845
+  §5.1 upmixes mono frames in a two-channel stream), so the gate forbids only the reverse error.
+- Code 2 (the constant-bitrate framing) states its frame lengths as octets, not durations, and this
+  recorder does not decode them: it times such a packet from the RTP timestamp advance instead and
+  files the count as `code2_packets`. The graded column `timed_by_toc` requires that count to be
+  zero, so a stream that had to lean on the clock instead of the TOC is visible rather than
+  silently accepted. The histogram the worker files as `framing` names every TOC byte it saw; the
+  C368-m recording run read `{78: 946}` on the oracle and `{78: 687, f8: 36}` on the candidate —
+  20 ms frames either way, which is encoder-side variation, not a graded column.
+
+What the harness files is deliberately split in two. The **vacuity gate** (`artifact_window_observed`)
+requires, on both engines, that a subscribe session really joined, that at least one artifact
+exists, that no named recording failure fired, and that the file on disk — re-parsed by
+`ogg_container` rather than taken on the worker's word — is a complete stream: capture pattern,
+version 0 headers, BOS and EOS, contiguous page sequence, matching CRC on every page, monotonic
+granules, the head packet first, `granule_last == opus_samples + pre_skip`, serial equal to the
+SSRC the subscribe witness named, size equal to the file the harness read, at least two seconds of
+samples, a declared duration that cannot outrun the wall clock those packets arrived across
+(`media_within_clock`), and a packet count that accounts for what the leg's own publisher sent
+(`forwarded_matches_published`) — and a header that is valid (1 or 2 channels, 48 kHz, family 0,
+version 1) that does not under-declare the frames it carries. `media_within_clock` is the figure that
+sees a duration table counting one frame twice: the page arithmetic and the packet count both stay
+self-consistent when a code-2 octet length is mistaken for samples, so only the comparison against
+elapsed time catches it. `forwarded_matches_published` is the figure that sees a recording of the
+wrong media: the denominator is the leg's own `detail.publish` rows, taken as the largest
+single-session audio `packetsSent` (a max rather than a sum, because each row is a snapshot of a
+cumulative counter and summing them counts one packet once per poll), and a leg whose publisher
+filed no total is refused by the `record_published_total_unavailable` failure instead of passing for
+want of a denominator. The **parity columns** are the quality figures that the
+oracle's own stream decides — `no_bad_toc`, `no_seq_gaps`, `timed_by_toc` — plus the shapes of the
+`file_results` as they come back from the store read and the terminal webhook. A gate that demanded
+zero dropped packets could refuse a run in which both servers behaved identically, so those are
+graded, not gated.
+
+Those two clock figures replaced one term, and the reason is a measurement worth keeping. The first
+graded pair of runs gated `media_matches_clock`, the two-sided band
+`abs(reported / 48000 - window) <= 2.0`. It refused both engines: the oracle recorded 485 packets
+across a 21.72 s window carrying 465,600 samples (9.7 s of media, 12.02 s short of its own clock), the
+candidate 970 across 22.72 s carrying 931,200 (19.4 s, 3.32 s short). Nothing about either server
+produced the
+shortfall — the publisher on both legs was the same pinned `livekit-client` (`sdkVersion 2.2.9` in
+each `join` witness), and its own stats say it *sent* 498 audio packets on the oracle leg while the
+recorder wrote 485 of them, so the deficit is encoder pacing on a host running several rounds, not
+forwarding. The band's worse effect is visible in the second of those runs: there the oracle leg landed
+inside it (`20.02 s` of media over a `21.70 s` window, 1.68 s) while the candidate leg missed it by
+0.22 s (`19.34 s` over `21.56 s`), and the leg was filed as `record-actual-egress/record = DIFF` with
+**every container term true on both sides** — a parity difference manufactured by a rounding of the host's
+encoder, which is exactly the failure mode a gate must not have. A band that fails the reference
+implementation for host reasons grades nothing, so the
+term was split: the clock comparison stayed as a one-sided ceiling (media cannot be longer than the
+time its packets took to arrive, plus the 2 s a late last page needs to be sighted), and the
+"did the session's audio reach the file" question moved onto the publisher's own count, where a
+recording thin because the publisher paced it that way still passes and one thin because the server
+stopped forwarding does not. Both halves are guarded in both directions, and
+`clock_terms_grade_measured_numbers` replays the figures above through `record_shape` so a future
+relaxation has to fail that guard rather than only a run.
+
+The artifact is then followed out of the process along three paths, and all three are in the
+compared column: the bytes on disk, the public read, the webhook. For the read, note two API shapes
+this round established. Both engines' Twirp JSON **wants camelCase in the request and answers in
+snake_case**; a body spelled the proto way (`egress_id`) unmarshals to an empty request and answers
+404 rather than "no rows", which is easy to misread as a store that lost the record. And the
+single-egress read is `ListEgress{"egressId": …}`, not `GetEgress`: the pinned Go server defines no
+`GetEgress` method on its Egress service at all, so that route 404s before reaching any store
+(`pkg/service/egress.go:361-369` shows the listing handler; `pkg/service/ioservice.go:139-152` and
+`pkg/service/ioservice.go:153-168` show both internal paths landing on the same `LoadEgress`). Rust has
+the same shape for the same reason — the Egress method table has a `ListEgress` arm and no `GetEgress`
+arm (`crates/lk-compat/src/twirp/other_services/egress.rs:46-100`), and `ListEgress` reaches the store
+through `workers/egress.rs:217` → `workers/io_service.rs:131-140`, which filters `egress_id` onto
+`load_egress_wire` exactly as Go filters it onto `LoadEgress`. Both engines therefore answer the
+nonexistent route the same way, and the run files that agreement rather than working around it.
+
+What this leg does **not** claim: the host has no Opus decoder, so no decoded-sample, RMS or
+tone assertion is made and nothing here says a media player accepts the file — the checks are
+container-level. The official recorder (`livekit/egress` with GStreamer, Chrome for layouts, and
+this repo's own `tests/interop/egress-linux` VM runner) is not part of any run on this machine
+because QEMU is not installed, so upstream's encoding, layout and upload behaviour remains
+unverified here.
 
 ## What the matrix normalises, and what it lets disagree
 
@@ -371,38 +519,42 @@ GOTOOLCHAIN=go1.26.3 GOWORK=off GOFLAGS=-mod=readonly \
 GOCACHE=/tmp/auto-egress-chain/gocache /opt/homebrew/bin/go build -o /tmp/.../livekit-server ./cmd/server
 # a88cd5bceb9a082b51d36ed4189c15a8489927f45f0b3b2724756aff7e3425c5
 
-# PSRPC probe worker — same module, main.go replaced by worker.go from this directory
-mkdir -p /tmp/wbuild/cmd/probe-egress-worker
-cp references/livekit-stable/go.mod references/livekit-stable/go.sum /tmp/wbuild/
-cp worker.go /tmp/wbuild/cmd/probe-egress-worker/main.go
-cd /tmp/wbuild
+# PSRPC probe worker — this directory is its own module (`module probe-egress-worker`), pinned to
+# the same protocol/psrpc/server-sdk revisions the oracle builds against, with the same pion
+# replaces. Two files build it: `worker.go` (the lifecycle stub) and `record.go` (the recording half).
+cd tests/interop/auto-egress-normal-chain
 GOTOOLCHAIN=go1.26.3 GOWORK=off GOPROXY=off GOFLAGS=-mod=readonly \
-GOCACHE=/tmp/auto-egress-chain/gocache /opt/homebrew/bin/go build -o probe-egress-worker ./cmd/probe-egress-worker
-# 5e52cced142203d2d1c2ed79fa14cd42523e03c7066badeaae21b0e7fc01073c — the binary the C368-l
-# runs launched (`/private/tmp/c368l-bin/probe-egress-worker-r2`).
-# This source reads WORKER_HOLD_FILE and blocks inside UpdateEgress while that marker
-# file exists, which is what gives the `mid` (`active:true`) listings rows to find.
-# A worker binary older than the hold support leaves `active_window_observed` false and
-# the run cannot PASS, so rebuild after every change to worker.go.
+GOCACHE=/tmp/auto-egress-chain/gocache /opt/homebrew/bin/go build -o /private/tmp/c368m-bin/probe-egress-worker-rec2 .
+# bb0c195a4e3f0dc288a10cb6cae606083d8fb7729bbf97415829fd27192a5d5b — the binary C368-m's runs launch.
+# 547afbc9844209129498c0609e0bf3e2715f0f43425763c2bbdb1803efee7b85 (`probe-egress-worker-rec`) is the
+# build whose `record_artifact` witness stopped short of the framing and channel histograms; the graded
+# column reads those, so the runs use rec2.
+# Build offline against the warm cache this round used: `go.sum` carries the pins, and every
+# dependency is already in GOCACHE/module cache from the oracle build, so `GOPROXY=off` succeeds.
 #
-# It also reads WORKER_REDIS_DB, the keyspace it subscribes on, and files the value in its
-# own `ready` row as `redis_db`. `--redis-mode shared` sets it per leg; a worker built before
-# that support listens on db 0 whatever its server was told, so a shared-mode leg would simply
-# never see a `StartEgress`. The receipt reads the row back as `worker_reported_dbs` and grades
-# it against the layout (see the Redis section).
+# Before the recording mode existed this recipe staged `worker.go` as `cmd/probe-egress-worker/main.go`
+# inside a copy of the pinned `go.mod`/`go.sum`; those builds are what the older digests name —
+# 5e52cced142203d2d1c2ed79fa14cd42523e03c7066badeaae21b0e7fc01073c (`/private/tmp/c368l-bin/
+# probe-egress-worker-r2`, the C368-l runs), 1c366afa… (the same staging directory with the
+# pre-`WORKER_REDIS_DB` source), and 2d61491f…/14efb29b…/7235edcf…/87db665d… for staging trees that
+# no longer exist. A digest identifies a build, not a source: Go embeds absolute paths. Compare
+# `inputs.worker.sha256` in a receipt against the binary that run launched — the harness hashes it
+# before the first leg starts, so the pairing is in the receipt and needs no number from here.
 #
-# A worker digest identifies a source compiled in one named staging directory, not the source
-# alone: Go embeds absolute paths in the binary. Measured against this round's tree: the
-# delivered `worker.go` built in `/private/tmp/c368l-bin/wbuild` is 5e52cced…, and the
-# pre-`WORKER_REDIS_DB` source built in that same directory today is 1c366afa…. Neither is
-# `2d61491f…`, which is what `c368l-pair1` recorded — that binary carries no `redis_db` in its
-# ready row either, so it is the previous source, built in a staging tree that has since been
-# removed and is unreproducible from the recipe above. The same goes for the two values
-# earlier rounds published (14efb29b…, then 7235edcf… for `/private/tmp/c368k-bin/wbuild`, and
-# 87db665d… for `/tmp/wbuild`): each identifies a build, and the directory behind it is gone or
-# was never the one a given run used. Compare `inputs.worker.sha256` in a receipt against the
-# digest of the binary that run launched — the harness hashes it before the first leg starts,
-# so the pairing is in the receipt and needs no number from here.
+# The worker grows its behaviour from environment, and every knob is filed in its own `ready` row so
+# a receipt says which build ran with what: `WORKER_UPDATE` (`complete`/`active`/`none`),
+# `WORKER_CREATE`, `WORKER_FAIL`, `WORKER_HOLD_FILE`, `WORKER_REDIS_DB`, and the recording mode's
+# `WORKER_RECORD_ROOM` / `WORKER_URL` / `WORKER_KEY` / `WORKER_SECRET` / `WORKER_OUTPUT_DIR` /
+# `WORKER_RECORD_SECONDS` / `WORKER_RECORD_KIND`. `WORKER_RECORD_ROOM` with no `WORKER_URL` or
+# `WORKER_OUTPUT_DIR` is a fatal configuration error rather than a silently inert leg.
+#
+# Two of those knobs are what the graded columns depend on. `WORKER_HOLD_FILE` is read inside
+# `UpdateEgress` while the marker exists, which is what gives the `mid` (`active:true`) listings rows
+# to find; a worker built before that support leaves `active_window_observed` false and the run cannot
+# PASS. `WORKER_REDIS_DB` is the keyspace it subscribes on — `--redis-mode shared` sets it per leg,
+# and a worker left on db 0 never sees a `StartEgress` from a leg on db 1..3, because PSRPC's bus is
+# plain Redis pub/sub on that connection. The receipt reads both back (`worker_reported_dbs`) and
+# grades them against the layout. Rebuild after every change to `worker.go` or `record.go`.
 
 # Rust candidate — livekit-rs @ the delivered commit (debug profile is what the runs use:
 # target/debug/livecloud)
@@ -428,12 +580,26 @@ requested through Chromium flags, so no real camera or microphone is used.
 
 ## 覆盖与未覆盖
 
-- **NOT_RUN — 真实录制 worker。** `tests/interop/automatic-egress` 的 F105
-  验收（livekit-egress 编码音频/视频并把文件写进对象存储）不在本探针范围内，
-  本机没有该 worker，也没有凭据。这里证明的是 launcher、IoInfo 存储迁移与
-  webhook,不是产物内容。
-- **NOT_RUN — 录制参与者进入房间。** `ListRooms.active_recording` 在这里由
-  grant 触发（Go `room.go:485-490`），真实 recorder 会以 EGRESS kind 再加入一次。
+- **已修（C368-m）— 真实录制产物。** 早前十四腿全部由 worker 自编的文件名计分,
+  `ListRooms.active_recording` 只由 grant 触发,EGRESS kind 的订阅者从未真正进过房间。
+  现在 `record-actual-egress` 这条腿里 worker 以 `ParticipantEgress` 经普通 `/rtc`
+  信令加入,读服务器转发过来的 RTP,把 Opus 帧封成真实 Ogg 文件,再把该文件的
+  名字/大小/时长上报 `UpdateEgress`。三条例证链都在矩阵里:磁盘上重新解析的容器、
+  `ListEgress{egressId}` 读回的 `file_results`、终止 webhook 里的同一份
+  `file_results`。范围仍然只是容器级:本机没有 Opus 解码器,不做解码样本/RMS/音调
+  断言,也不声称播放器接受该文件;官方 recorder（`livekit/egress` + GStreamer +
+  Chrome,以及 `tests/interop/egress-linux` 的 VM runner）在本机 NOT_RUN,因为没有
+  QEMU。
+- **已修（C368-m）— 录制侧的 TOC 表把服务器的帧判成坏帧。** 第一版 `record.go` 只
+  照 §3.1 的前十六个 config 建表,于是 CELT-only 的 20 ms 帧（TOC `f8`：config 31、
+  单声道位 0）
+  被当成 "reserved opus config 31" 丢弃,两侧一样,看起来像引擎间的媒体差异;实际是
+  录制器自己的表错了,RFC 6716 给 0..31 每个 config 都署了名——本轮四个产物的
+  `framing` 直方图只出现 `78` 与 `f8` 两种 TOC,`bad_toc`、`seq_gaps`、
+  `code2_packets` 在四份文件里都是 0。同一版还把 OpusHead 的声道数写死成
+  1,现在改取订阅编解码器报的值,门控只禁止“声明少于帧里实际带的声道”这一种错法
+  （`channels_hold_frames`）,并用 `timed_by_toc`/`framing` 把“长度来自 TOC 还是 RTP
+  时钟”区分出来。
 - 跨节点、分片 Redis、`egress.io` 超时与并发限流未覆盖；单节点、单 worker。
 - SDK 侧的 video 轨道在这台主机上从不产生 RTP（`stats` 与 `tracks` 两个 witness
   在原版与候选两侧都一样记录它没到），因此 SDK legs 只有一条 track 录制；
@@ -508,7 +674,78 @@ requested through Chromium flags, so no real camera or microphone is used.
   以及改写的 `floor_and_no_packets`。修完后同一 trace 与 oracle 一致:`quality=excellent`、
   一个 socket、每会话一个 sid,这条腿正好 2+2。
 
-## Result
+## Result — C368-m
+
+`livekit-docs/server/evidence/2026-12-11/spec0077-368m-real-recording-artifact/logs/pair/` holds this
+round's two paired receipts: `execution.json` is `c368m-pair-iso2`, the default `isolated` topology, and
+`execution-shared.json` is `c368m-pair-shared2`, the same execution with `--redis-mode shared`. Both were
+launched against the bytes this directory carries — `run-owned.py` sha256 `77003c7c…`, `worker.go`
+`9667d05e…`, `record.go` `4cf5889f…`, `go.mod` `73b4983f…`, `go.sum` `3728f882…`, `publisher.mjs`
+`bfbefeb9…`, `whip-publisher.mjs` `2522cbd9…`, this `README.md` `47df8d5b…` — against the pinned oracle
+`a88cd5bc…`, the recording probe worker `bb0c195a…`, `livecloud` `e02c2fb0…` and `redis-server`
+`fe3cc74f…`, each recorded in the receipt's `inputs` before the first leg started.
+
+Both report `PASS` on `13` legs per engine plus the two `no-worker` legs: `271` parity pairs, `270`
+reading `same`, the one excluded pair still `recorder-active-recording/api` (Go's 5 s room-store refresh,
+which Rust has no counterpart for — `compared: true`, 18 columns graded instead), and `diffs`,
+`launch_excess`, `stale_divergences`, `uncompared_exemptions`, `declared_divergences`,
+`divergent_columns` and `divergence_shape_mismatch` all empty. All **nine** vacuity gates are true,
+including `artifact_window_observed`, which is this round's addition and which no run of the pre-split
+harness ever satisfied. `release_clean` is true and every engine exits `0` for `main` and `worker`.
+
+**The recording leg wrote real media, on both engines, in both topologies.** Each file was read back by
+`derive/validate_ogg.py` — a second Ogg parser with its own CRC table and segment reassembly, sharing no
+code with the Go writer — and filed in `logs/regression/ogg-container-facts.txt` (8 rows across the four
+runs of this round, all 8 agreeing):
+
+| run / engine | file | bytes | sha256 | pages | packets | media | arrival window | publisher total |
+|---|---|---|---|---|---|---|---|---|
+| `isolated` / go | `go/record/preset/part.ogg` | 87,683 | `8e3c8e47…` | 4 | 796 | 15.92 s | 21.70 s | 810 |
+| `isolated` / rust | `rust/record/preset/part.ogg` | 132,923 | `4ad47b0a…` | 6 | 1,089 | 21.78 s | 21.68 s | 1,105 |
+| `shared` / go | `go/record/preset/part.ogg` | 82,203 | `78876c24…` | 4 | 772 | 15.44 s | 21.40 s | 787 |
+| `shared` / rust | `rust/record/preset/part.ogg` | 115,218 | `7420fe23…` | 5 | 992 | 19.84 s | 21.62 s | 1,006 |
+
+Every one is a complete single-bitstream Ogg: `bos` and `eos` present, page sequence numbers contiguous,
+every page checksum recomputed from the bytes, `OpusHead` the first packet and `OpusTags` the second,
+final granule = the stream's samples + the header's 312-sample pre-skip, header
+`{version: 1, channels: 2, input_sample_rate: 48000, pre_skip: 312, mapping_family: 0}` on all four, and
+the file closed without error (`close_error: ""`, `seq_gaps: 0`, `bad_toc: 0`, `code2_packets: 0`). Both
+read-back paths carried the same artifact: `ListEgress{"egressId": …}` answered 200 with one
+`file_results` row whose `filename` is the recorder's own path (`names_known: true`, keys
+`filename/location/size/duration/started_at/ended_at`), and the terminal webhook's `files` list names the
+same entry. The Ogg writer lives in the probe worker, which is one binary hashed identically in both
+receipts, so these container terms grade the stream each engine forwarded, not two muxers.
+
+The Redis mode choice is now audited rather than asserted: `redis.mode_verdict` is `PASS` in both, with
+no `mode_verdict_failures`, and each leg files its own `port`, `db`, `owned`, `connections_opened` and
+client counts read off the broker. `isolated`: four brokers on four reserved ports (`64980` go, `50132`
+go-no-worker, `63551` rust, `50098` rust-no-worker), every leg on db 0, `owned: true`,
+`connections_opened` 8/6/5/5, keyspaces `["64980:0", "50132:0", "63551:0", "50098:0"]`. `shared`: one
+broker on port `50190` with `--databases 16` (the receipt re-reads `CONFIG GET databases`), four legs on
+dbs 0..3 (`rust` 0, `go` 1, `rust-no-worker` 2, `go-no-worker` 3), `owned: false` and
+`still_up_after_stop: true` for all four, `connections_opened` 5/9/5/6, `connected_clients_peak`
+7/11/7/8 over 986/992/67/66 samples, and the final census
+`db_sizes: [14, 14, 4, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]` against `dbs_handed_out: [0, 1, 2, 3]` —
+so `keyspaces_match_layout` is true, keys only where a leg was handed a keyspace.
+
+Two disclosures. The sampler runs only against the shared broker, so an `isolated` leg files
+`port`, `db`, `owned`, `connections_opened` and start/end client counts but no `connected_clients_peak`
+or `samples`, and `keyspaces_match_layout` is `null` there by design — the mode verdict grades the four
+claims that *are* present and files neither verdict key for a run that audited no broker. And this
+section was written *after* the runs it describes: the receipts hashed this README at `47df8d5b…`, and
+the file now on disk differs by prose only (this section, the `## Result — C368-l` retitle, the corrected
+`f8` TOC sentence, and the guard/plant counts), which no graded column reads.
+
+Against these bytes `--selftest-parity` reports `93` guards, none false, and `derive/plant_grader.py`
+writes `47` mutations of the harness, all rejected, each naming the guard that caught it — eighteen of
+them this round's, one per judgement the recording leg makes. The two pre-split runs
+(`c368m-pair-iso`, `c368m-pair-shared`, filed as `logs/pair/execution-first-draft-*.json`) are the
+evidence for the split: they report `FAIL` with `artifact_window_observed` false, and in the shared one
+the discarded ±2.0 s band put the oracle leg 1.68 s inside itself and the candidate leg 0.22 s outside,
+which is why that run carries `record-actual-egress/record = DIFF` over a leg whose container terms are
+all true on both sides.
+
+## Result — C368-l
 
 `livekit-docs/server/evidence/2026-12-10/spec0077-368l-unmeasured-quality-window-republish/logs/pair/`
 holds two paired receipts for the delivered tree: `execution.json` is `c368l-pair3`, the default

@@ -15,6 +15,7 @@ import os
 import platform
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -50,6 +51,27 @@ RECORDING = {
     "participant": {"preset": "H264_720P_60", "fileOutputs": [{"filepath": "preset/part.ogg"}]},
     "tracks": {"filepath": "preset/tracks/{track_id}.ogg"},
 }
+
+
+# The room prefix the worker's real-recording mode is gated to, and the shortest window it holds an
+# egress ACTIVE to record it. Only a leg whose room starts with this prefix makes the worker join as
+# an EGRESS participant and write a file; every other leg keeps the invented file result it was
+# graded with before the mode existed.
+RECORD_PREFIX = "ae-record"
+RECORD_SECONDS = 6
+# `size` joins the masked set for this leg's own reads: the byte total of a few seconds of live audio
+# is per-run media data, and the figure graded in its place is the artifact's positivity and name match
+# inside the leg's `record` column.
+RECORD_VOLATILE = VOLATILE_ITEMS | {"size"}
+# The witnesses that mean a recording did not happen. `record_stopped` is deliberately absent: it is how
+# a healthy session ends and it names anything that went wrong in its own `errors` field, so a table that
+# filed the phase itself would refuse every leg that really recorded. One named table rather than a
+# literal in the reader, because this split is what the leg's gate rests on.
+RECORD_FAILURE_PHASES = ("record_join_failed", "record_join_timeout", "record_dir_failed",
+                         "record_name_failed", "record_no_artifact")
+# The healthy witnesses the same reader must not treat as failures, filed so the two tables are graded
+# against each other instead of only against their comments.
+RECORD_HEALTHY_PHASES = ("record_joined", "record_subscribed", "record_artifact", "record_stopped")
 
 
 def identity(path):
@@ -526,6 +548,240 @@ POST_SESSION_TRANSIENT = ("muted",)
 LIVE_SESSION_TRANSIENT = ()
 
 
+# ---------- recorded artifacts --------------------------------------------
+# The Ogg CRC-32 is the 0x04c11db7 polynomial with a zero init, no reflection and no final xor,
+# which is not the zlib CRC every language already ships, so the table is built here.
+OGG_CRC_TABLE = []
+for _i in range(256):
+    _r = _i << 24
+    for _ in range(8):
+        _r = ((_r << 1) ^ 0x04C11DB7) if _r & 0x80000000 else (_r << 1)
+        _r &= 0xFFFFFFFF
+    OGG_CRC_TABLE.append(_r)
+
+
+def ogg_crc(data):
+    crc = 0
+    for byte in data:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ OGG_CRC_TABLE[((crc >> 24) ^ byte) & 0xFF]
+    return crc
+
+
+def ogg_container(raw):
+    """Structural facts of one Ogg bitstream, read back off the disk the recorder wrote.
+
+    This walks every page and checks what a container check can check without a decoder: the capture
+    pattern, header version, the BOS/EOS flags, one serial for the whole stream, contiguous page
+    sequence numbers, each page's own CRC recomputed with its checksum field zeroed, the segment table
+    adding up to the bytes the page carries, granulepos never going backwards, and the OpusHead packet
+    decoded field by field. It says nothing about whether the audio inside is intelligible: this host
+    has no Opus decoder, so no decoded-sample, RMS or tone assertion is made anywhere in this slot.
+    """
+    off, pages, serial, packets, carry = 0, [], None, [], b""
+    problems = []
+    while off < len(raw):
+        if raw[off:off + 4] != b"OggS":
+            problems.append("capture_pattern")
+            break
+        if off + 27 > len(raw):
+            problems.append("truncated_header")
+            break
+        version = raw[off + 4]
+        flags = raw[off + 5]
+        granule = struct.unpack_from("<q", raw, off + 6)[0]
+        page_serial = struct.unpack_from("<I", raw, off + 14)[0]
+        seq = struct.unpack_from("<I", raw, off + 18)[0]
+        stored = struct.unpack_from("<I", raw, off + 22)[0]
+        seg_count = raw[off + 26]
+        segs = raw[off + 27:off + 27 + seg_count]
+        if len(segs) != seg_count:
+            problems.append("segment_table")
+            break
+        body_at = off + 27 + seg_count
+        body = raw[body_at:body_at + sum(segs)]
+        if len(body) != sum(segs):
+            problems.append("short_body")
+            break
+        check = bytearray(raw[off:body_at + len(body)])
+        check[22:26] = b"\x00\x00\x00\x00"
+        pages.append({"seq": seq, "granule": granule, "flags": flags, "version": version,
+                      "serial": page_serial, "crc_ok": ogg_crc(bytes(check)) == stored})
+        serial = page_serial if serial is None else serial
+        if serial != page_serial:
+            problems.append("serial_changed")
+        pos = 0
+        for seg in segs:
+            if seg < 255:
+                packets.append(carry + body[pos:pos + seg])
+                carry = b""
+                pos += seg
+            else:
+                carry += body[pos:pos + 255]
+                pos += 255
+        off = body_at + len(body)
+    head = next((p for p in packets if p[:8] == b"OpusHead"), None)
+    opus_head = None
+    if head is not None and len(head) >= 19:
+        opus_head = {"version": head[8], "channels": head[9],
+                     "pre_skip": struct.unpack_from("<H", head, 10)[0],
+                     "input_sample_rate": struct.unpack_from("<I", head, 12)[0],
+                     "output_gain": struct.unpack_from("<h", head, 16)[0],
+                     "mapping_family": head[18]}
+    audio = [p for p in packets if p[:8] not in (b"OpusHead", b"OpusTags")]
+    return {"bytes": len(raw), "pages": len(pages), "complete": not problems,
+            "problems": problems, "version_zero": bool(pages) and all(p["version"] == 0 for p in pages),
+            "bos": any(p["flags"] & 0x02 for p in pages),
+            "eos": any(p["flags"] & 0x04 for p in pages),
+            "serial": serial, "seq_contiguous": [p["seq"] for p in pages] == list(range(len(pages))),
+            "all_crc_match": bool(pages) and all(p["crc_ok"] for p in pages),
+            "granule_monotonic": all(pages[i]["granule"] <= pages[i + 1]["granule"]
+                                     for i in range(len(pages) - 1)),
+            "granule_last": pages[-1]["granule"] if pages else None,
+            "packets": len(packets), "audio_packets": len(audio), "opus_head": opus_head,
+            "header_first": bool(packets) and packets[0][:8] == b"OpusHead"}
+
+
+def published_audio_packets(publishes):
+    """What the leg's own publisher says it sent, in audio packets, or `None`.
+
+    The publisher's stats rows are the only sighting of what left the client, so they are the denominator
+    the recording leg measures itself against. Each row is a snapshot of a cumulative counter rather than a
+    delta, so the largest single session total is the figure - summing the rows would count the same packet
+    once per poll.
+    """
+    totals = []
+    for entry in publishes or []:
+        for row in entry.get("legs") or []:
+            audio = sum(rep.get("packetsSent") or 0 for rep in row.get("reports") or []
+                        if rep.get("kind") == "audio")
+            if audio:
+                totals.append(audio)
+    return max(totals) if totals else None
+
+
+def record_shape(artifacts, joined, failures, store, webhook, sent=None):
+    """One recording leg reduced to figures two engines can be held to the same line on.
+
+    Anything a recording legitimately varies - packet counts, byte totals, exact page counts - is
+    filed as a threshold or an internal-consistency check rather than a number, because a recording
+    of nine seconds of live audio is not supposed to weigh the same twice. What *is* held equal is
+    structural: the container either parses or it does not, and the `file_results` the public read
+    reports either carry the artifact's own name, size and duration or they do not.
+
+    `sent` is the audio packet total the leg's own publisher reported sending, which is what turns
+    "a file with valid pages in it" into "a recording of the media this session published".
+    """
+    rows = []
+    for art in artifacts:
+        container = art.get("container") or {}
+        head = container.get("opus_head") or {}
+        reported = art.get("opus_samples") or 0
+        pre_skip = head.get("pre_skip") or 0
+        # The wall clock the parsed packets actually arrived across, which is what the sample total
+        # claimed below has to agree with.
+        window = (((art.get("last_packet_at") or 0) - (art.get("first_packet_at") or 0)) / 1e9)
+        rows.append({
+            "filename": art.get("filename"), "mime": art.get("mime"), "kind": art.get("kind"),
+            "complete": container.get("complete"), "bos": container.get("bos"),
+            "eos": container.get("eos"),
+            "seq_contiguous": container.get("seq_contiguous"),
+            "all_crc_match": container.get("all_crc_match"),
+            "granule_monotonic": container.get("granule_monotonic"),
+            "header_first": container.get("header_first"),
+            "opus_head": head or None,
+            "pages_match_writer": container.get("pages") == art.get("ogg_pages"),
+            "packets_match_writer": container.get("packets") == art.get("ogg_packets"),
+            "size_matches_disk": container.get("bytes") == art.get("size") and bool(art.get("size")),
+            # The granule rule the writer uses: the last page counts the samples the stream carries
+            # plus the pre-skip. Checked against the writer's own sample total, never against a
+            # cross-engine constant.
+            "granule_carries_samples": container.get("granule_last") == reported + pre_skip,
+            "serial_is_ssrc": art.get("serial_is_ssrc"),
+            "closed_clean": not art.get("close_error"),
+            "no_bad_toc": (art.get("bad_toc") or 0) == 0,
+            "no_seq_gaps": (art.get("seq_gaps") or 0) == 0,
+            "at_least_two_seconds": reported >= 2 * 48000,
+            # The sample total the TOC table produced cannot outrun the clock its own packets arrived
+            # across. A table that double-counts frames - the code-1 form read as two packets, or a
+            # code-2 length taken as samples - inflates the duration past the wall clock without
+            # touching the container's internal arithmetic, so this is the only figure that sees it.
+            # One-sided on purpose, and this round's first draft was not: measured against a two-second
+            # bound in both directions the term refused every recording leg on this host, because the
+            # SDK publisher paces its encoder slower than the nominal 50 frames/s - the run this slot
+            # files recorded 485 packets across a 21.7 s arrival window while its own publisher had sent
+            # 498. Thin media is a property of what was published, not of what was forwarded, so the
+            # deficit belongs to `forwarded_matches_published` and the inflation stays here.
+            "media_within_clock": window > 0 and reported / 48000 <= window + 2.0,
+            # The other half of "real media": what the recorder received has to account for what the
+            # session published. Ten percent of slack covers the close of a session, where the publisher
+            # has stopped while the recorder is still draining a socket, and nothing more - a leg that
+            # received half of what was sent is a leg that recorded something else.
+            "forwarded_matches_published": not sent or art.get("packets", 0) >= 0.9 * sent,
+            # A stream may mix mono and stereo frames, but it may not declare fewer channels than the
+            # frames it carries: that is the one header error a player turns into garbage.
+            "channels_hold_frames": (head.get("channels") or 0) >= 2 or not art.get("stereo_packets"),
+            "channels_valid": head.get("channels") in (1, 2),
+            # Every duration came out of the TOC, so none of them was guessed from the clock.
+            "timed_by_toc": (art.get("code2_packets") or 0) == 0,
+            # The recorder filed which TOC bytes it saw, so a framing neither engine has produced
+            # before cannot arrive without a name.
+            "framing_named": bool(art.get("framing")),
+        })
+    return {"joined": joined, "failures": sorted(failures), "artifacts": rows,
+            "artifact_count": len(rows), "store": jsort(store or []),
+            # The terminal webhook is the third path an artifact can be lost on: the store may keep
+            # `file_results` and the event builder still drop it.
+            "webhook": jsort(webhook or [])}
+
+
+def recording_column_paths(store, webhook):
+    """What the recording column must still carry for the two read-back paths it was built from.
+
+    `record_shape` is where an artifact's store read and terminal webhook enter the graded matrix, so a
+    builder that filed an empty list for either would make an artifact lost on the way out invisible -
+    and the fixtures that compare columns would not notice, because they hand the comparison a finished
+    column rather than calling the builder. Calling it here with the shapes a real leg produces is what
+    keeps those two paths graded.
+    """
+    column = record_shape([], joined=True, failures=[], store=store, webhook=webhook)
+    return {"store_kept": column["store"] == jsort(store or []),
+            "webhook_kept": column["webhook"] == jsort(webhook or []),
+            # An artifact list of nothing has to read as nothing, which is the same judgement the
+            # vacuity gate makes about a leg that wrote no file.
+            "empty_artifact_window_counts_as_empty": column["artifact_count"] == 0
+                                                     and column["artifacts"] == []}
+
+
+def webhook_files_shape(files):
+    """One webhook event's `file_results`, reduced the same way `file_results_shape` reduces a read."""
+    if files is None:
+        return None
+    entries = files if isinstance(files, list) else []
+    return {"entries": len(entries),
+            "keys": sorted({k for f in entries if isinstance(f, dict) for k in f}),
+            "positives": sorted({k for f in entries if isinstance(f, dict) for k, v in f.items()
+                                 if v not in (None, "", 0, "0")})}
+
+
+def file_results_shape(payload, artifacts):
+    """What the public single-egress read says about the files this recording wrote, keys and positivity.
+
+    The numbers themselves vary with the media, so this files which fields the store kept and whether
+    each one carries a value, plus whether the name matches the artifact on disk. An engine that
+    writes a real `file_results` into its store and then drops it on the way out shows up here as
+    `present: false` while the oracle shows `entries: 1` with every field positive.
+    """
+    files = (payload or {}).get("fileResults") or (payload or {}).get("file_results") or []
+    names = {a.get("filename") for a in artifacts}
+    out = {"present": bool(files), "entries": len(files),
+           "keys": sorted({k for f in files for k in f}),
+           "positives": sorted({k for f in files for k, v in f.items()
+                                if v not in (None, "", 0, "0")}),
+           "names_known": bool(files) and all(
+               (f.get("filename") or f.get("Filename")) in names for f in files)}
+    return out
+
+
 # Columns that cannot be compared as published, named exactly once with the reason and the figure
 # that is graded instead. An entry here is never "same": the run records it as `excluded`, the
 # status rule allows only listed pairs, and the substitute figures stay in the matrix.
@@ -691,6 +947,14 @@ class Engine:
         self.env.update(WORKER_UPDATE="complete", WORKER_CREATE="1",
                         WORKER_HOLD_FILE=str(self.dir / "hold"),
                         WORKER_REDIS_DB=str(self.redis_db))
+        # The recording worker writes its artifacts under this directory and reports the same paths in
+        # its witnesses, which is how `record_facts` reads them back below.
+        self.record_dir = self.dir / "record"
+        self.record_dir.mkdir()
+        self.env.update(WORKER_URL="http://127.0.0.1:%d" % self.http_port, WORKER_KEY=KEY,
+                        WORKER_SECRET=SECRET, WORKER_OUTPUT_DIR=str(self.record_dir),
+                        WORKER_RECORD_ROOM=RECORD_PREFIX, WORKER_RECORD_KIND="participant",
+                        WORKER_RECORD_SECONDS=str(RECORD_SECONDS))
 
     # ---------- lifecycle -------------------------------------------------
     def launch(self, name, command, log_name, extra_env=None):
@@ -761,7 +1025,13 @@ class Engine:
                     sink.events.append({"event": event.get("event"),
                                         "egress_id": info.get("egressID") or info.get("egressId")
                                         or info.get("egress_id"),
-                                        "status": info.get("status")})
+                                        "status": info.get("status"),
+                                        # Only the shape of the artifact list is kept: the graded
+                                        # webhook columns read event/status, and a recording leg also
+                                        # needs to know whether the file survived the event builder.
+                                        "files": webhook_files_shape(
+                                            info.get("fileResults")
+                                            or info.get("file_results"))})
                 self2.send_response(200)
                 self2.end_headers()
                 self2.wfile.write(b"{}")
@@ -950,6 +1220,115 @@ class Engine:
                 rows.append(json.loads(line))
         return rc, rows, path.name
 
+    # ---------- recording witnesses ---------------------------------------
+    def recorder_presence(self, room_names):
+        """The recorder's own row in each room, as the store lists it while it is recording.
+
+        Reduced to the fields the claim needs and nothing per-run: that an EGRESS-kind participant is
+        listed at all, that the server does not count it as a publisher, and that it carries no tracks
+        of its own. Its sid and join time are left out, so the figure compares between two engines.
+        """
+        out = {}
+        for room in room_names:
+            status, payload = self.twirp("RoomService", "ListParticipants", {"room": room})
+            rows = (payload.get("participants") or []) if isinstance(payload, dict) else []
+            recs = [r for r in rows if str(r.get("identity", "")).startswith("EA_")]
+            out[room] = {"status": status, "recorders": len(recs),
+                         "kinds": sorted({str(r.get("kind")) for r in recs}),
+                         "states": sorted({str(r.get("state")) for r in recs}),
+                         "publishers": sorted({bool(r.get("is_publisher")) for r in recs}),
+                         "track_counts": sorted({len(r.get("tracks") or []) for r in recs}),
+                         "permissions": jsort([r.get("permission") or {} for r in recs])}
+        return out
+
+    def active_recording(self, room_names, settle=7.0):
+        """`RoomInfo.active_recording`, sampled until it stops moving.
+
+        Go flips the flag from a join grant that carries `recorder` (room.go:485-490) and only lets the
+        stored room doc catch up on its 5 s proxy refresh, so a single read cannot tell a stale row from
+        a missing rule. Sampling past one refresh interval and filing the settled value plus a stability
+        flag is what makes the figure gradeable; `recorder-active-recording` grades the same flag for a
+        recorder-granted publisher, and this reads it for a recorder that actually records.
+        """
+        out = {}
+        for room in room_names:
+            seen = []
+            until = time.monotonic() + settle
+            while time.monotonic() < until:
+                status, payload = self.twirp("RoomService", "ListRooms", {"names": [room]})
+                info = ((payload.get("rooms") or [{}])[0] if isinstance(payload, dict) else {})
+                seen.append([status, bool(info.get("active_recording"))])
+                time.sleep(.5)
+            out[room] = {"last": seen[-1], "stable": len(set(map(tuple, seen))) == 1,
+                         "samples": len(seen)}
+        return out
+
+    def record_facts(self, ids, events, publishes=None):
+        """This leg's recording witnesses, with every artifact read back off the disk it was written to.
+
+        The container facts come from the bytes rather than from the worker's claim about them; the
+        worker's own numbers stay filed as the cross-check they are. A leg the worker never recorded
+        for has no rows here and reads as `None`.
+        """
+        rows = [r for r in self.rows() if str(r.get("phase", "")).startswith("record_")
+                and r.get("egress_id") in ids]
+        if not rows:
+            return None
+        ssrc = {r.get("sid"): r.get("ssrc") for r in rows if r.get("phase") == "record_subscribed"}
+        artifacts, failures = [], set()
+        for row in rows:
+            phase = row.get("phase")
+            # Named, not "anything unexpected": the healthy path is `RECORD_HEALTHY_PHASES`, and a gate
+            # that filed the witness a clean recording ends with as a failure would refuse every run that
+            # recorded something. Both tables are graded against each other in the selftest.
+            if phase in RECORD_FAILURE_PHASES:
+                failures.add(str(phase))
+            if phase == "record_stopped" and row.get("errors"):
+                failures.add("record_stopped_errors")
+            if phase != "record_artifact":
+                continue
+            art = dict(row)
+            if art.get("close_error"):
+                failures.add("record_artifact_close_error")
+            try:
+                raw = Path(art.get("path", "")).read_bytes()
+            except OSError as error:
+                art["container"] = dict(ogg_container(b""))
+                art["container"]["problems"] = ["unreadable:" + type(error).__name__]
+            else:
+                art["container"] = ogg_container(raw)
+                art["serial_is_ssrc"] = (art["container"]["serial"] == ssrc.get(art.get("sid")))
+            artifacts.append(art)
+        recorded = sorted({r["egress_id"] for r in rows if r.get("phase") == "record_artifact"})
+        store = []
+        for egress_id in recorded:
+            # Camel-case in the request, snake_case in the answer: both engines' Twirp JSON unmarshal
+            # discards a key spelled the proto way, so `egress_id` here reads as an empty request and
+            # answers 404 rather than missing a stored row. Every other public read in this harness is
+            # issued the same way for the same reason.
+            #
+            # `ListEgress` filtered by id, not `GetEgress`: the pinned Go server defines no
+            # `GetEgress` method on its Egress service at all, so that route answers 404 before it
+            # reaches any store, and Rust matches it. The single-row read both engines really do
+            # serve is `ListEgress` with `egressId`, which lands on the same `LoadEgress` the
+            # recorder's own store path uses.
+            status, payload = self.twirp("Egress", "ListEgress", {"egressId": egress_id})
+            items = payload.get("items") if isinstance(payload, dict) else None
+            items = items if isinstance(items, list) else []
+            shape = file_results_shape(items[0] if len(items) == 1 else None, artifacts)
+            shape["status"] = status
+            shape["rows"] = len(items)
+            store.append(shape)
+        webhook = [e.get("files") for e in events if e.get("egress_id") in recorded and e.get("files")]
+        sent = published_audio_packets(publishes)
+        # A recording nobody can account for against its source is the case the term above would wave
+        # through by having no denominator, so it is named instead: the leg fails its own gate rather
+        # than reading as a recording whose media was perfectly forwarded.
+        if artifacts and not sent:
+            failures.add("record_published_total_unavailable")
+        return record_shape(artifacts, any(r.get("phase") == "record_joined" for r in rows),
+                            sorted(failures), store, webhook, sent=sent)
+
     def settle(self, expected, seconds=25):
         """Wait until the entered-kind counts reach `expected` (or the deadline)."""
         until = time.monotonic() + seconds
@@ -1020,7 +1399,13 @@ class Engine:
             time.sleep(.25)
         return sum(len(self.entered(k)) for k in kinds)
 
-    def leg(self, name, expect, action, hold=False):
+    def leg(self, name, expect, action, hold=False, volatile=VOLATILE_ITEMS):
+        """Run one leg and file its witnesses.
+
+        `volatile` is the key set the store reads mask: a leg that records media carries per-run byte
+        totals in its rows, and masking those is what lets the same column compare two engines. Every
+        leg that does not record keeps the default set.
+        """
         kinds = ("room_composite", "participant", "track")
         decl = divergence(self.name, name)
         # The oracle figure is what the pinned Go server is verified to reach; a declared
@@ -1046,8 +1431,9 @@ class Engine:
         room_names = sorted({r.get("room_name") for k in fresh for r in fresh[k]
                              if r.get("room_name")})
         mid = None
+        recording = False
         if hold:
-            active = self.wait_updates(ids, "EGRESS_ACTIVE", seconds=40)
+            active = self.wait_updates(ids, "EGRESS_ACTIVE", seconds=60)
             mid = {"active_rows": len(ids), "all_reached_active": active,
                    # The worker itself records that it blocked: without this a listing could
                    # be "equal and empty" because no ACTIVE window ever existed.
@@ -1060,9 +1446,19 @@ class Engine:
             mid["all"]["global_items"] = (mid["all"]["count"] or 0) + mid["all"].pop("baseline_rows")
             for room_name in room_names:
                 mid["room-active:" + room_name] = self.listing(
-                    "Egress", "ListEgress", {"roomName": room_name, "active": True})
+                    "Egress", "ListEgress", {"roomName": room_name, "active": True},
+                    volatile=volatile)
+            recording = any(n.startswith(RECORD_PREFIX) for n in room_names)
+            if recording:
+                # The hold is only released once the recorder has actually joined: a presence read
+                # taken before the subscribe connection lands would grade an empty room, and the
+                # worker's own witness is what says whether it ever joined at all.
+                mid["recorder_joined_witnessed"] = self.poll_until(
+                    lambda: [r for r in self.rows("record_joined") if r["egress_id"] in ids], 25)
+                mid["recorder_presence"] = self.recorder_presence(room_names)
+                mid["active_recording"] = self.active_recording(room_names)
             (self.dir / "hold").unlink(missing_ok=True)
-            mid["all_completed"] = self.wait_updates(ids, "EGRESS_COMPLETE", seconds=40)
+            mid["all_completed"] = self.wait_updates(ids, "EGRESS_COMPLETE", seconds=60)
         # Captured after the hold releases: the terminal webhook arrives then, and taking
         # the snapshot earlier would grade an intentionally truncated event stream.
         with self.lock:
@@ -1075,16 +1471,18 @@ class Engine:
         listings = {}
         for room_name in room_names:
             listings["room:" + room_name] = self.listing("Egress", "ListEgress",
-                                                         {"roomName": room_name})
+                                                         {"roomName": room_name}, volatile=volatile)
             listings["room-active:" + room_name] = self.listing(
-                "Egress", "ListEgress", {"roomName": room_name, "active": True})
-        listings["all"] = self.listing("Egress", "ListEgress", {}, drop=baseline)
+                "Egress", "ListEgress", {"roomName": room_name, "active": True}, volatile=volatile)
+        listings["all"] = self.listing("Egress", "ListEgress", {}, drop=baseline,
+                                       volatile=volatile)
         # `baseline_rows` is how many whole-store rows the leg-local read removed. It is filed
         # outside the graded columns: it counts every earlier leg too, so leaving it inside a
         # listing would charge this leg for a divergence that belongs to another one.
         global_rows = {"all_items": (listings["all"]["count"] or 0)
                                   + listings["all"].pop("baseline_rows")}
-        by_id = [self.listing("Egress", "ListEgress", {"egressId": i}) for i in ids]
+        by_id = [self.listing("Egress", "ListEgress", {"egressId": i}, volatile=volatile)
+                 for i in ids]
         # What the server actually holds for each publisher: the track kinds it received
         # RTP for. A launch count can only be judged against this, never against what the
         # client asked to publish.
@@ -1098,7 +1496,10 @@ class Engine:
         # Every per-egress collection is compared as a sorted multiset of normalised JSON
         # strings: two track launches in one leg share the same `EG_<id>` after
         # normalisation, so a dict keyed by it would silently drop one figure.
+        # The recording leg carries the artifact witnesses; every other leg reads `record: null`.
+        record = self.record_facts(ids, seen, detail.get("publish")) if recording else None
         row = {"leg": name, "expect": expect, "expect_self": expect_self, "delta": delta,
+               "record": record,
                "global_rows": global_rows,
                "api": [norm(x, VOLATILE_ITEMS) for x in detail.pop("api", [])],
                "stats": jsort(detail.pop("stats", [])),
@@ -1146,8 +1547,9 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
     if ONLY:
         real_leg = engine.leg
 
-        def leg(leg_name, expect, action, hold=False):
-            return real_leg(leg_name, expect, action, hold) if wanted(leg_name) else None
+        def leg(leg_name, expect, action, hold=False, volatile=VOLATILE_ITEMS):
+            return (real_leg(leg_name, expect, action, hold, volatile)
+                    if wanted(leg_name) else None)
         engine.leg = leg
     try:
         engine.start()
@@ -1235,6 +1637,22 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                                            precreate={"participant": RECORDING["participant"],
                                                       "tracks": RECORDING["tracks"]},
                                            recorder=True))
+            # The leg where the worker really records: it joins this room as an EGRESS-kind
+            # participant over the ordinary /rtc signaling, reads the Opus the server forwards, muxes
+            # it into an Ogg file, and reports that file's own name, size and duration through
+            # UpdateEgress. The room carries both automatic policies on purpose: the recorder's arrival
+            # is itself a launch-count claim, because a server that counts a subscribing EGRESS
+            # participant as a publisher launches more than the oracle does here. The participant
+            # template is placeholder-free so the reported filename compares across engines, and
+            # `RECORD_VOLATILE` masks only the byte total of the media.
+            engine.leg("record-actual-egress",
+                       {"room_composite": 0, "participant": 1, "track": 1},
+                       lambda: leg_publish(engine, RECORD_PREFIX + "-sdk", join="sdk",
+                                           room_config={"egress": {
+                                               "participant": RECORDING["participant"],
+                                               "tracks": RECORDING["tracks"]}},
+                                           publish_seconds=22),
+                       hold=True, volatile=RECORD_VOLATILE)
         else:
             leg_no_worker(engine)
     except Exception as error:
@@ -1246,7 +1664,7 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
 
 
 def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precreate=None,
-                sessions=1, recorder=False):
+                sessions=1, recorder=False, publish_seconds=None):
     api = []
     if precreate is not None:
         api.append(["CreateRoom", *engine.twirp("RoomService", "CreateRoom",
@@ -1278,17 +1696,20 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
         # the departing peer or by this session's peer before it has announced anything. Waiting for
         # the identity to be absent is also what makes the launch count attributable to this leg.
         engine.wait(lambda: not peers(), "no publisher of this identity in the room", 30)
+        # A leg that records needs the publisher to still be there when the worker's subscribe session
+        # opens, so it may ask for a longer session than the run default.
+        seconds = max(engine.publish_seconds, publish_seconds or 0)
         if join == "sdk":
             script, env = "publisher.mjs", {
                 "LIVEKIT_URL": "http://127.0.0.1:%d" % engine.http_port,
-                "LIVEKIT_TOKEN": tok, "PUBLISH_SECONDS": str(engine.publish_seconds)}
+                "LIVEKIT_TOKEN": tok, "PUBLISH_SECONDS": str(seconds)}
             keep = VOLATILE_ITEMS
             accepted = lambda r: r.get("phase") in ("published", "closed")
         else:
             script, env = "whip-publisher.mjs", {
                 "WHIP_URL": "http://127.0.0.1:%d" % engine.http_port,
                 "WHIP_LEGS": json.dumps([{"name": room, "room": room, "token": tok}]),
-                "WHIP_SECONDS": str(engine.publish_seconds)}
+                "WHIP_SECONDS": str(seconds)}
             keep = VOLATILE | {"location"}
             accepted = lambda r: "legs" in r
         # Read the room while the publisher is still in it: a read taken after the session closed
@@ -1637,24 +2058,35 @@ def keyspace_isolation(shared):
     }
 
 
-def redis_verdict(receipt):
-    """The mode is a claim about isolation, so it is part of the verdict rather than a comment on it.
+def redis_mode_verdict(receipt):
+    """Grade the mode claim on its own terms and file the result, returning "PASS", "FAIL" or None.
 
-    Anything below failing means the run did not do what `--redis-mode` said: the legs shared a broker
+    Anything failing here means the run did not do what `--redis-mode` said: the legs shared a broker
     when they were graded on separate ones (or the reverse), a leg's own config named a keyspace the
     layout never gave it, a leg stopped a broker it only borrowed, a keyspace nobody was handed ended up
-    holding keys, or a keyspace a leg was handed stayed empty.
+    holding keys, or a keyspace a leg was handed stayed empty. The verdict is filed because a reader who
+    wants to know whether the topology held should not have to re-derive it from six audit figures -
+    and because a run that died for an unrelated reason still deserves an answer to that question.
+
+    None means nothing was audited, which is filed as no key rather than as a pass.
     """
     redis = receipt.get("redis") or {}
     audit = redis.get("audit")
     if not audit:
-        return receipt["status"]
+        return None
     bad = [k for k in ("mode_held", "every_leg_audited", "no_leg_stopped_the_broker",
                        "keyspaces_match_layout") if audit.get(k) is False]
     bad += ["config:" + name for name, claim in (redis.get("layout") or {}).items()
             if not (claim.get("config_matches") or {}).get("ok")]
+    redis["mode_verdict"] = "FAIL" if bad else "PASS"
     if bad:
-        redis["verdict_failures"] = sorted(bad)
+        redis["mode_verdict_failures"] = sorted(bad)
+    return redis["mode_verdict"]
+
+
+def redis_verdict(receipt):
+    """The mode is a claim about isolation, so it is part of the verdict rather than a comment on it."""
+    if redis_mode_verdict(receipt) == "FAIL":
         return "FAIL"
     return receipt["status"]
 
@@ -1699,8 +2131,9 @@ def main():
               "worker": identity(args.worker), "redis": identity(args.redis),
               "runner": identity(Path(__file__).resolve()),
               "harness": {p: identity(HERE / p)
-                          for p in ("worker.go", "publisher.mjs", "whip-publisher.mjs",
-                                    "README.md") if (HERE / p).exists()}}
+                          for p in ("worker.go", "record.go", "go.mod", "go.sum",
+                                    "publisher.mjs", "whip-publisher.mjs", "README.md")
+                          if (HERE / p).exists()}}
     receipt = {"status": "RUNNING", "inputs": inputs,
                "config_template": {"room": {"room_configurations": {"record": RECORDING}}},
                "engines": {}, "scope": "Automatic recording through the normal Redis-configured "
@@ -1747,6 +2180,10 @@ def main():
             # Graded after the broker is gone because the figure it needs is the final keyspace census, but
             # still a verdict: a shared run whose legs left keys in a db nobody was given is not a pass.
             receipt["status"] = redis_verdict(receipt)
+        else:
+            # The run failed for some other reason; the mode still gets judged and filed on its own terms,
+            # so a reader can tell "the topology held and a leg timed out" from "the topology never held".
+            redis_mode_verdict(receipt)
         text = json.dumps(receipt, indent=2) + "\n"
         (out / "execution.json").write_text(text.replace(SECRET, "<synthetic-secret>"))
     print(json.dumps({"status": receipt["status"], "parity": receipt.get("parity"),
@@ -1807,7 +2244,7 @@ def compare(receipt):
             for field in ("entered", "io_create", "io_update", "api", "listings",
                           "list_by_id", "webhook_per_egress", "webhook_counts", "stats",
                           "wire", "neg", "answer_order", "mid", "tracks", "tracks_live",
-                          "expect", "delta"):
+                          "expect", "delta", "record"):
                 key = "%s/%s" % (leg, field)
                 if json.dumps(la.get(field), sort_keys=True) == json.dumps(lb.get(field),
                                                                           sort_keys=True):
@@ -1849,6 +2286,7 @@ def compare(receipt):
     held = [(n, l) for n, e in engines.items() for l in e["legs"] if l.get("mid")]
     rec = [(n, l) for n, e in engines.items() for l in e["legs"]
            if (l.get("detail") or {}).get("recorder_series")]
+    artifacts = [(n, l) for n, e in engines.items() for l in e["legs"] if l.get("record")]
     receipt["vacuity"] = {
         "leg_sets_present": all(c["legs"] >= 12 for c in worker_runs) and all(
             len(engines[n]["legs"]) == 2 for n in engines if "no-worker" in n),
@@ -1858,10 +2296,38 @@ def compare(receipt):
                                   for c in worker_runs),
         # The `active:true` read must have found rows while the worker held them, on both
         # engines, or the whole lifecycle half of the matrix would be comparing empty sets.
-        "active_window_observed": len(held) == 2 and all(
+        # Every engine must have run a hold leg whose window really opened; the count is per engine
+        # rather than a fixed two because the recording leg holds as well.
+        "active_window_observed": len(held) >= 2 and len({n for n, _ in held}) == 2 and all(
             l["mid"]["hold_rows"] >= 1 and l["mid"]["all_reached_active"]
             and l["mid"]["all_completed"] and (l["mid"]["all"]["count"] or 0) >= 1
             for _, l in held),
+        # The recording leg only grades anything if a real subscribe session really ran on both sides:
+        # the worker joined, the server forwarded a track, and the file it wrote parses as an Ogg stream
+        # of more than two seconds whose `file_results` reached the store. Two empty `record` columns
+        # would otherwise read `same` about nothing. What the forwarded media was *made* of — whether
+        # every packet parsed and every sequence number arrived — is a parity column, not a gate: the
+        # oracle's own stream decides those, and a gate that demanded perfection could refuse a run
+        # where both servers behaved identically. What is gated is the two claims the leg cannot make
+        # without: that the duration the file declares fits the clock it arrived across, and that the
+        # packets in it account for what the session published.
+        "artifact_window_observed": len(artifacts) == 2 and all(
+            (l.get("record") or {}).get("joined")
+            and (l.get("record") or {}).get("artifact_count", 0) >= 1
+            and not (l.get("record") or {}).get("failures")
+            and all(a["complete"] and a["all_crc_match"] and a["bos"] and a["eos"]
+                    and a["seq_contiguous"] and a["granule_carries_samples"]
+                    and a["serial_is_ssrc"] and a["size_matches_disk"]
+                    and a["at_least_two_seconds"] and a["media_within_clock"]
+                    and a["forwarded_matches_published"]
+                    and a["closed_clean"] and a["pages_match_writer"]
+                    and a["packets_match_writer"] and a["header_first"]
+                    and a["channels_valid"] and a["channels_hold_frames"] and a["framing_named"]
+                    and (a["opus_head"] or {}).get("input_sample_rate") == 48000
+                    and (a["opus_head"] or {}).get("version") == 1
+                    and (a["opus_head"] or {}).get("mapping_family") == 0
+                    for a in l["record"]["artifacts"])
+            for _, l in artifacts),
         # A recorder join that launches nothing is only evidence if the same series proves the
         # recorder was in the room, published, reached the stored room doc as a publisher and
         # then left; otherwise every "same" in that leg compares two empty sets.
@@ -2025,7 +2491,7 @@ def selftest():
                 "expect_self": {"room_composite": 1}, "delta": {"room_composite": 1},
                 "entered": {"room_composite": ['{"a":%d}' % i for i in range(3)]},
                 "io_create": ['{"b":%d}' % i for i in range(3)],
-                "io_update": [], "api": [], "stats": [], "mid": None,
+                "io_update": [], "api": [], "stats": [], "mid": None, "record": None,
                 "wire": [jsort([{"kind": "audio", "codecs": ["audio/opus"]}])],
                 # The offer figure a WHIP-shaped leg files: one row per publishing session, holding
                 # the codec names in the order the publisher's own m=audio line listed them.
@@ -2085,11 +2551,59 @@ def selftest():
                             "track": ['{"kind": "track"}'] * 2}}
         return row(**{**base, **over})
 
-    twin = [row(leg="leg%d" % i) for i in range(10)] + [held_row(), recorder_row(), rejoin_row()]
+    def artifact(**over):
+        """One artifact exactly as `record_shape` files it: reduced, with no raw media figure left in.
+
+        Every key the gate reads is spelled out rather than defaulted, because a fixture missing one
+        would make the gate compare `None` instead of proving the key is checked.
+        """
+        art = {"filename": "preset/part.ogg", "mime": "audio/opus", "kind": "audio",
+               "complete": True, "problems": [], "bos": True, "eos": True,
+               "seq_contiguous": True, "all_crc_match": True, "granule_monotonic": True,
+               "header_first": True,
+               "opus_head": {"version": 1, "channels": 1, "pre_skip": 312,
+                             "input_sample_rate": 48000, "output_gain": 0, "mapping_family": 0},
+               "pages_match_writer": True, "packets_match_writer": True,
+               "size_matches_disk": True, "granule_carries_samples": True,
+               "serial_is_ssrc": True, "closed_clean": True, "no_bad_toc": True,
+               "no_seq_gaps": True, "at_least_two_seconds": True, "channels_valid": True,
+               "channels_hold_frames": True, "timed_by_toc": True, "framing_named": True,
+               "media_within_clock": True, "forwarded_matches_published": True}
+        return {**art, **over}
+
+    def record_column(**over):
+        """The recording leg's graded column, with the artifact present on all three paths.
+
+        `store` and `webhook` are the shapes `file_results_shape` and `webhook_files_shape` report,
+        not the payloads: those carry wall-clock and byte totals no two runs share, so only which
+        fields survived is filed.
+        """
+        col = {"joined": True, "failures": [], "artifacts": [artifact()], "artifact_count": 1,
+               "store": jsort([{"status": 200, "rows": 1, "present": True, "entries": 1,
+                                "keys": ["duration", "ended_at", "filename", "location",
+                                         "size", "started_at"],
+                                "positives": ["duration", "ended_at", "filename", "location",
+                                              "size", "started_at"], "names_known": True}]),
+               "webhook": jsort([{"entries": 1, "keys": ["filename", "size"],
+                                  "positives": ["filename", "size"]}])}
+        return {**col, **over}
+
+    def record_row(**over):
+        """A row shaped like the recording leg: the worker joined as an EGRESS participant, the
+        server forwarded one Opus track, and the file it wrote reached the store and the webhook."""
+        return row(leg="record-actual-egress", record=over.pop("record", record_column()),
+                   mid=over.pop("mid", {"active_rows": 1, "all_reached_active": True,
+                                        "hold_rows": 1, "all_completed": True,
+                                        "all": {"status": 200, "count": 1, "rest": {},
+                                                "items": ['{"i":1}']}}), **over)
+
+    twin = ([row(leg="leg%d" % i) for i in range(10)]
+            + [held_row(), recorder_row(), rejoin_row(), record_row()])
     # Named by leg, not by offset: the mutations below must keep targeting the leg they grade however
     # many fixtures are added.
     HELD = next(i for i, l in enumerate(twin) if l["leg"] == "held")
     REC = next(i for i, l in enumerate(twin) if l["leg"] == "recorder-active-recording")
+    RECORD = next(i for i, l in enumerate(twin) if l["leg"] == "record-actual-egress")
     pair = [row(leg="nw%d" % i) for i in range(2)]
     # These fixtures carry the three named legs they grade plus ten numbered ones, so an exemption
     # filed for a real leg no fixture contains would read `uncompared_exemptions` and every status
@@ -2355,6 +2869,303 @@ def selftest():
     # a recorder leg that never saw a recorder.
     results["empty_recorder_window_is_not_pass"] = (
         receipt["status"] != "PASS" and not receipt["vacuity"]["recorder_window_observed"])
+
+    # ---------- the recording leg -------------------------------------------
+    # An artifact reaches the graded matrix along three separate paths — the file on disk, the store
+    # read, the terminal webhook — so each is broken on one engine below. A column that graded only
+    # the container would read parity for a store that silently dropped `file_results` on the way out.
+    import copy
+    lost = copy.deepcopy(twin)
+    lost[RECORD]["record"]["store"] = jsort([
+        {"status": 200, "rows": 0, "present": False, "entries": 0, "keys": [], "positives": [],
+         "names_known": False}])
+    receipt = {"engines": {"rust": engine(twin), "go": engine(lost),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["artifact_missing_from_the_store_is_a_diff"] = (
+        receipt["parity"]["record-actual-egress/record"] == "DIFF"
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    import copy
+    late_loss = copy.deepcopy(twin)
+    late_loss[RECORD]["record"]["webhook"] = []
+    receipt = {"engines": {"rust": engine(twin), "go": engine(late_loss),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["artifact_missing_from_the_webhook_is_a_diff"] = (
+        receipt["parity"]["record-actual-egress/record"] == "DIFF"
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    import copy
+    corrupt = copy.deepcopy(twin)
+    corrupt[RECORD]["record"]["artifacts"][0]["all_crc_match"] = False
+    receipt = {"engines": {"rust": engine(corrupt), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    # A container that stopped matching its own bytes reads as a difference *and* trips the gate: the
+    # leg's claim is that real media was written, so half a run of it certifies nothing either way.
+    results["corrupt_container_is_a_diff"] = (
+        receipt["parity"]["record-actual-egress/record"] == "DIFF" and receipt["status"] == "FAIL"
+        and not receipt["vacuity"]["artifact_window_observed"])
+
+    import copy
+    brief = copy.deepcopy(twin)
+    brief[RECORD]["record"]["artifacts"][0]["at_least_two_seconds"] = False
+    receipt = {"engines": {"rust": engine(twin), "go": engine(brief),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    # The same for the shortest figure the leg will call media: a recording under two seconds is a
+    # threshold the gate reads, not a number the matrix compares, so both must react.
+    results["recording_too_short_to_be_media_is_a_diff"] = (
+        receipt["parity"]["record-actual-egress/record"] == "DIFF"
+        and receipt["status"] == "FAIL"
+        and not receipt["vacuity"]["artifact_window_observed"])
+
+    import copy
+    inflated = copy.deepcopy(twin)
+    inflated[RECORD]["record"]["artifacts"][0]["media_within_clock"] = False
+    receipt = {"engines": {"rust": engine(twin), "go": engine(inflated),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    # A sample total that outruns the clock its own packets arrived across is the signature of a
+    # duration table that counts one frame twice - the mistake that would have made this leg's
+    # `opus_samples`, and the `Duration` derived from it, a fabricated figure rather than a measured
+    # one. Neither the container's own arithmetic nor the packet count sees it, so the arrival window
+    # is filed beside them.
+    results["sample_total_ahead_of_the_clock_is_a_diff"] = (
+        receipt["parity"]["record-actual-egress/record"] == "DIFF"
+        and receipt["status"] == "FAIL"
+        and not receipt["vacuity"]["artifact_window_observed"])
+
+    # The denominator itself: a publisher's stats rows are successive snapshots of one cumulative
+    # counter, so a reader that sums them invents packets and turns a faithful recording into a starved
+    # one. Graded against two polls of the same session.
+    results["published_total_counts_a_packet_once_per_poll"] = (
+        published_audio_packets([{"legs": [{"reports": [{"kind": "audio", "packetsSent": 498}]}]}]) == 498
+        and published_audio_packets([{"legs": [
+            {"reports": [{"kind": "audio", "packetsSent": 300}]},
+            {"reports": [{"kind": "audio", "packetsSent": 498}]}]}]) == 498
+        and published_audio_packets([{"legs": [{"reports": [{"kind": "video", "packetsSent": 40}]}]}]) is None)
+
+    import copy
+    thin = copy.deepcopy(twin)
+    thin[RECORD]["record"]["artifacts"][0]["forwarded_matches_published"] = False
+    receipt = {"engines": {"rust": engine(twin), "go": engine(thin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    # A file whose packets do not account for what the session published is a recording of something
+    # other than this leg's media, however well its pages parse. This is the term that replaces the
+    # two-second band this round first filed: that band refused both engines on real data because the
+    # SDK publisher paces below its nominal frame rate, which is a client fact the recording cannot be
+    # blamed for - the deficit here is measured against the source instead of against the wall clock.
+    results["recording_short_of_what_was_published_is_a_diff"] = (
+        receipt["parity"]["record-actual-egress/record"] == "DIFF"
+        and receipt["status"] == "FAIL"
+        and not receipt["vacuity"]["artifact_window_observed"])
+
+    # The two clock terms, graded against the numbers this round's isolated run actually measured
+    # rather than against a flipped boolean: the recorded stream was 485 packets of 20 ms Opus spread
+    # across a 21.7 s arrival window, and its publisher had sent 498. Thin against the window, faithful
+    # to the source - which is exactly the pair of facts the old two-sided term could not tell apart.
+    measured = {"filename": "preset/part.ogg", "packets": 485, "opus_samples": 465600,
+                "first_packet_at": 1796928013110661000, "last_packet_at": 1796928034830413000}
+    faithful = record_shape([dict(measured)], True, [], [], [], sent=498)["artifacts"][0]
+    starved = record_shape([dict(measured)], True, [], [], [], sent=1085)["artifacts"][0]
+    inflated_total = record_shape([dict(measured, opus_samples=30 * 48000)], True, [], [], [],
+                                  sent=498)["artifacts"][0]
+    results["clock_terms_grade_measured_numbers"] = (
+        faithful["media_within_clock"] is True and faithful["forwarded_matches_published"] is True
+        and starved["forwarded_matches_published"] is False
+        and inflated_total["media_within_clock"] is False)
+    # A leg that wrote a file its publisher cannot account for is named as a failure rather than passed
+    # for want of a denominator: the same twin on both engines, so parity holds and the gate still
+    # refuses. Without this the term above would read `True` exactly when nothing measured it.
+    import copy
+    unaccounted = copy.deepcopy(twin)
+    unaccounted[RECORD]["record"]["failures"] = ["record_published_total_unavailable"]
+    receipt = {"engines": {"rust": engine(unaccounted), "go": engine(unaccounted),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["missing_publisher_total_stops_the_run"] = (
+        receipt["parity"]["record-actual-egress/record"] == "same"
+        and receipt["status"] != "PASS" and not receipt["vacuity"]["artifact_window_observed"])
+
+    import copy
+    mislabeled = copy.deepcopy(twin)
+    mislabeled[RECORD]["record"]["artifacts"][0]["channels_hold_frames"] = False
+    receipt = {"engines": {"rust": engine(twin), "go": engine(mislabeled),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    # A header that declares fewer channels than the frames carry is the one container error a player
+    # turns into noise, so it is both a difference and a refusal.
+    results["mono_header_under_stereo_frames_is_a_diff"] = (
+        receipt["parity"]["record-actual-egress/record"] == "DIFF" and receipt["status"] == "FAIL"
+        and not receipt["vacuity"]["artifact_window_observed"])
+
+    import copy
+    named_failure = copy.deepcopy(twin)
+    named_failure[RECORD]["record"]["failures"] = ["record_name_failed"]
+    receipt = {"engines": {"rust": engine(named_failure), "go": engine(named_failure),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    # The worker can name a failure and still write a file that parses; the gate reads the name.
+    results["a_named_recording_failure_stops_the_run"] = (
+        receipt["parity"]["record-actual-egress/record"] == "same"
+        and receipt["status"] != "PASS"
+        and not receipt["vacuity"]["artifact_window_observed"])
+
+    import copy
+    silent_art = copy.deepcopy(twin)
+    silent_art[RECORD]["record"] = record_column(joined=False, failures=["record_join_failed"],
+                                                 artifacts=[], artifact_count=0, store=[],
+                                                 webhook=[])
+    receipt = {"engines": {"rust": engine(silent_art), "go": engine(silent_art),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    # Equal everywhere, so only the vacuity gate can refuse a "recording" leg that recorded nothing.
+    results["empty_recording_window_is_not_pass"] = (
+        receipt["status"] != "PASS" and not receipt["vacuity"]["artifact_window_observed"])
+
+    import copy
+    no_file = copy.deepcopy(twin)
+    no_file[RECORD]["record"] = record_column(artifacts=[], artifact_count=0, store=[], webhook=[])
+    receipt = {"engines": {"rust": engine(no_file), "go": engine(no_file),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    # The empty set on its own, with the healthy leg kept whole: joined, no named failure, every artifact
+    # term true - there is simply no file. `all()` over an empty artifact list is vacuously true, so this
+    # is the one fixture that grades the count the gate reads before it.
+    results["no_artifact_written_is_not_a_recording_window"] = (
+        receipt["status"] != "PASS" and not receipt["vacuity"]["artifact_window_observed"])
+
+    # The builder the column above comes from, graded on the two paths an artifact travels out of the
+    # process on. Neither fixture can see this: they compare a column that was already built.
+    paths = recording_column_paths([{"status": 200, "rows": 1, "present": True}],
+                                   [{"entries": 1, "keys": ["filename", "size"]}])
+    results["recording_column_keeps_the_paths_it_is_given"] = (
+        paths["store_kept"] and paths["webhook_kept"]
+        and paths["empty_artifact_window_counts_as_empty"])
+
+    # The two phase tables the reader works from, graded against each other. A clean recording ends with
+    # `record_stopped`, so a failure table that grew to include it refuses every leg that really recorded
+    # - the mistake this round's first draft of the leg actually made.
+    results["the_failure_table_names_only_failures"] = (
+        not set(RECORD_FAILURE_PHASES) & set(RECORD_HEALTHY_PHASES)
+        and set(RECORD_FAILURE_PHASES) == {"record_join_failed", "record_join_timeout",
+                                           "record_dir_failed", "record_name_failed",
+                                           "record_no_artifact"})
+
+    # The mask the recording leg grades its store reads with: a byte total is per-run media data, so
+    # it must not read as a difference, while the fields the leg claims to keep must still survive.
+    part = {"filename": "preset/part.ogg", "size": "4096", "duration": "12000000",
+            "location": "file:///run/record/preset/part.ogg"}
+
+    def egress_row(**over):
+        return {"egress_id": "EG_1", "file_results": [{**part, **over}]}
+
+    def read(row, **over):
+        return Engine.listing(Fake({"items": [row]}), "Egress", "ListEgress", {}, **over)
+
+    masked, heavier = read(egress_row(), volatile=RECORD_VOLATILE), read(
+        egress_row(size="99999"), volatile=RECORD_VOLATILE)
+    renamed = read(egress_row(filename="preset/other.ogg"), volatile=RECORD_VOLATILE)
+    unmasked = read(egress_row())
+    results["recording_mask_hides_only_the_byte_total"] = (
+        masked == heavier and '"size": "*"' in masked["items"][0] and masked != renamed
+        and unmasked != heavier and '"location": "*"' in masked["items"][0])
+
+    # ---------- the Ogg validator -------------------------------------------
+    # Nothing above proves `ogg_container` works, and every container figure in the leg leans on it: a
+    # validator that reported `complete` for arbitrary bytes would turn each gate green over a corrupt
+    # file. So it is graded against streams built to the rules the worker writes, plus one copy of
+    # every way a recording can break.
+    def ogg_page(serial, seq, granule, packets, flags=0):
+        """One well-formed page: the 27-byte header, its segment table, then the packet bodies."""
+        head = (b"OggS" + bytes([0, flags]) + struct.pack("<q", granule)
+                + struct.pack("<II", serial, seq) + b"\0\0\0\0"
+                + bytes([len(packets)] + [len(p) for p in packets]))
+        page = bytearray(head + b"".join(packets))
+        struct.pack_into("<I", page, 22, ogg_crc(bytes(page)))
+        return bytes(page)
+
+    opus_head = (b"OpusHead" + bytes([1, 1]) + struct.pack("<H", 312)
+                 + struct.pack("<I", 48000) + struct.pack("<h", 0) + bytes([0]))
+    opus_tags = b"OpusTags" + bytes(4)
+    frames = [bytes([0x4b]) + bytes(range(40)) for _ in range(4)]
+    stream = (ogg_page(7, 0, 312, [opus_head, opus_tags], flags=0x02)
+              + ogg_page(7, 1, 312 + 4 * 960, frames, flags=0x04))
+    parsed = ogg_container(stream)
+    results["ogg_validator_accepts_what_the_writer_emits"] = (
+        parsed["complete"] and not parsed["problems"] and parsed["pages"] == 2
+        and parsed["version_zero"] and parsed["bos"] and parsed["eos"]
+        and parsed["seq_contiguous"] and parsed["all_crc_match"]
+        and parsed["granule_monotonic"] and parsed["serial"] == 7 and parsed["packets"] == 6
+        and parsed["audio_packets"] == 4 and parsed["header_first"]
+        and parsed["granule_last"] == 312 + 4 * 960
+        and parsed["opus_head"] == {"version": 1, "channels": 1, "pre_skip": 312,
+                                    "input_sample_rate": 48000, "output_gain": 0,
+                                    "mapping_family": 0})
+    # The granule rule the gate leans on: the last page carries the samples plus the pre-skip, so a
+    # stream written that way satisfies `granule_carries_samples` against the writer's own total.
+    results["ogg_granule_counts_samples_plus_pre_skip"] = (
+        parsed["granule_last"] - parsed["opus_head"]["pre_skip"] == 4 * 960)
+
+    tampered = bytearray(stream)
+    tampered[-1] ^= 0xFF
+    torn = ogg_container(bytes(tampered))
+    results["ogg_validator_rejects_bytes_that_do_not_match_their_checksum"] = (
+        torn["complete"] and not torn["all_crc_match"] and torn["pages"] == 2)
+
+    cut = ogg_container(stream[:-12])
+    results["ogg_validator_rejects_a_stream_cut_mid_page"] = (
+        not cut["complete"] and cut["problems"] == ["short_body"] and cut["pages"] == 1
+        and not ogg_container(b"OggSnot a stream")["complete"])
+
+    split = ogg_container(ogg_page(7, 0, 312, [opus_head, opus_tags], flags=0x02)
+                          + ogg_page(9, 1, 312 + 4 * 960, frames, flags=0x04))
+    results["ogg_validator_rejects_a_second_logical_stream"] = (
+        not split["complete"] and split["problems"] == ["serial_changed"])
+
+    shuffled = ogg_container(ogg_page(7, 0, 312, [opus_tags, opus_head], flags=0x02)
+                             + ogg_page(7, 1, 312 + 4 * 960, frames, flags=0x04))
+    results["ogg_validator_requires_the_head_packet_first"] = (
+        shuffled["complete"] and not shuffled["header_first"]
+        and shuffled["audio_packets"] == 4)
+
+    unclosed = ogg_container(ogg_page(7, 0, 312, [opus_head, opus_tags], flags=0x02))
+    results["ogg_validator_reports_a_file_the_writer_never_closed"] = (
+        unclosed["complete"] and not unclosed["eos"] and unclosed["granule_last"] == 312)
+
+    # A zero-byte file parses as a stream with no problems in it, so the gate has to refuse it on the
+    # fields rather than on `complete`; this is the shape a worker killed before its first flush leaves.
+    hollow = ogg_container(b"")
+    results["ogg_validator_refuses_an_empty_file_on_the_fields_the_gate_reads"] = (
+        hollow["complete"] and not hollow["pages"] and hollow["granule_last"] is None
+        and not hollow["all_crc_match"] and not hollow["bos"] and not hollow["eos"]
+        and not hollow["header_first"] and hollow["opus_head"] is None
+        and hollow["serial"] is None and not hollow["audio_packets"])
+
+    # The two shape reducers are the only thing standing between a payload and a graded figure, so
+    # both spellings the engines emit are fed through them: the public Twirp JSON is snake_case with
+    # int64s as strings, and a field that arrived as the numeric zero must not count as present.
+    snake = file_results_shape({"file_results": [{"filename": "preset/part.ogg", "size": "4096",
+                                                 "duration": "12000000", "started_at": "1",
+                                                 "ended_at": "2", "location": "file:///x"}]},
+                              [{"filename": "preset/part.ogg"}])
+    camel = file_results_shape({"fileResults": [{"filename": "preset/part.ogg", "size": 0,
+                                                "duration": 0}]}, [{"filename": "preset/part.ogg"}])
+    stranger = file_results_shape({"file_results": [{"filename": "EG_9/other.ogg"}]},
+                                 [{"filename": "preset/part.ogg"}])
+    results["file_results_shape_keeps_names_and_drops_values"] = (
+        snake["present"] and snake["names_known"] and snake["entries"] == 1
+        and snake["keys"] == ["duration", "ended_at", "filename", "location", "size", "started_at"]
+        and snake["positives"] == snake["keys"]
+        and camel["positives"] == ["filename"] and camel["keys"] == ["duration", "filename", "size"]
+        and not stranger["names_known"]
+        and not file_results_shape({"file_results": []}, [{"filename": "x"}])["present"]
+        and not file_results_shape(None, [])["present"] and webhook_files_shape(None) is None
+        and webhook_files_shape([{"filename": "preset/part.ogg", "size": "0"}])["positives"]
+        == ["filename"])
 
     import copy
     late_converged = copy.deepcopy(twin)
@@ -2732,6 +3543,19 @@ def selftest():
     iso, sha = redis_run("isolated", ISOLATED), redis_run("shared", SHARED, SHARED_BROKER)
     results["both_clean_modes_pass_their_own_audit"] = (
         redis_verdict(iso) == "PASS" and redis_verdict(sha) == "PASS")
+    # The verdict has to be readable without recomputing it: filed for a clean run, filed with the claim
+    # that broke for a mutated one, and absent rather than invented for a run that never audited a broker.
+    results["the_mode_verdict_is_filed_beside_the_audit"] = (
+        iso["redis"]["mode_verdict"] == sha["redis"]["mode_verdict"] == "PASS"
+        and "mode_verdict_failures" not in iso["redis"] and "mode_verdict_failures" not in sha["redis"])
+    stopped = redis_run("shared", SHARED[:1] + [redis_leg(7000, 1, False, still_up_after_stop=False)]
+                        + SHARED[2:], SHARED_BROKER)
+    results["a_mutated_mode_files_which_claim_broke"] = (
+        redis_verdict(stopped) == "FAIL" and stopped["redis"]["mode_verdict"] == "FAIL"
+        and stopped["redis"]["mode_verdict_failures"] == ["no_leg_stopped_the_broker"])
+    unaudited = {"status": "PASS", "redis": {"mode": "isolated"}}
+    results["an_unaudited_run_invents_no_mode_verdict"] = (
+        redis_mode_verdict(unaudited) is None and "mode_verdict" not in unaudited["redis"])
     results["the_two_modes_audited_differently"] = (
         (iso["redis"]["audit"]["brokers"], sha["redis"]["audit"]["brokers"]) == (4, 1)
         and iso["redis"]["audit"]["distinct_keyspaces"] == sha["redis"]["audit"]["distinct_keyspaces"]
