@@ -33,16 +33,20 @@ import (
 // COMPLETE wait times out.
 const joinBound = 20 * time.Second
 
-// opusConfigSamples is RFC 6716 §3.1's per-frame duration for each TOC config, in samples at 48 kHz:
-// 0-11 are SILK at narrow, wide and super-wide bandwidth, 12-15 the two hybrid modes at 10 and 20 ms,
-// and 16-31 CELT-only at narrow through full bandwidth. Every one of the 32 config values is assigned,
-// so a config is never on its own a reason to drop a packet.
+// opusConfigSamples is RFC 6716 §3.1 Table 2's per-frame duration for each TOC config, in samples at
+// 48 kHz. The three mode families have different ladders, which is the part that is easy to get wrong:
+// the twelve SILK-only configs (0-11, narrowband then medium-band then wideband) run 10/20/40/60 ms,
+// the four hybrid configs (12-15, super-wideband then fullband) run 10/20 ms, and the sixteen
+// CELT-only configs (16-31, narrowband then wideband then super-wideband then fullband — there is no
+// CELT-only medium-band row) run 2.5/5/10/20 ms. Every one of the 32 config values is assigned, so a
+// config is never on its own a reason to drop a packet. `record_test.go` grades this table against the
+// RFC; the first version of it was the CELT ladder repeated, which timed a SILK frame 4-6x short.
 var opusConfigSamples = [32]int{
-	120, 240, 480, 960, // SILK narrowband
-	120, 240, 480, 960, // SILK wideband
-	120, 240, 480, 960, // SILK super-wideband
+	480, 960, 1920, 2880, // SILK narrowband, 10/20/40/60 ms
+	480, 960, 1920, 2880, // SILK medium-band
+	480, 960, 1920, 2880, // SILK wideband
 	480, 960, 480, 960, // hybrid, 10 and 20 ms
-	120, 240, 480, 960, // CELT narrowband
+	120, 240, 480, 960, // CELT narrowband, 2.5/5/10/20 ms
 	120, 240, 480, 960, // CELT wideband
 	120, 240, 480, 960, // CELT super-wideband
 	120, 240, 480, 960, // CELT fullband

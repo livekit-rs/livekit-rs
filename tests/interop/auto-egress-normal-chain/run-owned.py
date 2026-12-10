@@ -2131,7 +2131,7 @@ def main():
               "worker": identity(args.worker), "redis": identity(args.redis),
               "runner": identity(Path(__file__).resolve()),
               "harness": {p: identity(HERE / p)
-                          for p in ("worker.go", "record.go", "go.mod", "go.sum",
+                          for p in ("worker.go", "record.go", "record_test.go", "go.mod", "go.sum",
                                     "publisher.mjs", "whip-publisher.mjs", "README.md")
                           if (HERE / p).exists()}}
     receipt = {"status": "RUNNING", "inputs": inputs,

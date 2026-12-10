@@ -276,30 +276,47 @@ same ACTIVE hold the `mid` listings read during.
 Two things about the framing are worth stating because both were gotchas in this round's first
 smoke runs:
 
-- All **32** TOC config values are assigned: 0-11 are SILK-only at narrow, medium and wide bandwidth in
-  2.5/5/10/20 ms each, 12-15 the two hybrid modes at super-wide and full bandwidth in 10 and 20 ms,
-  16-31 CELT-only at narrow through full bandwidth (RFC 6716 §3.1), so a frame names 120/240/480/960
-  samples at 48 kHz. A recorder that carries only the
-  first sixteen treats a legitimate CELT-only frame as unparsable and drops it — which is exactly
-  what happened on *both* engines (`bad_reasons: {"reserved opus config 31": 241}` on the oracle leg and
-  `109` on the candidate leg of `c368m-smoke3`, first bytes `f8…`, i.e. config 31 / 20 ms; those rows are
-  filed as `logs/smoke/c368m-smoke3/{go,rust}/worker.jsonl` and projected into
-  `logs/regression/smoke-inputs.txt`), and the run before it is where the asymmetry reached the graded
+- All **32** TOC config values are named by RFC 6716 §3.1's Table 2, but the three families do not share
+  one frame-size ladder: 0-11 are SILK-only at narrow, medium and wide bandwidth in 10/20/40/60 ms each,
+  12-15 the two hybrid modes (super-wide, then full) in 10 and 20 ms, and 16-31 CELT-only at narrow,
+  wide, super-wide and full bandwidth — there is no CELT-only medium-band row — in 2.5/5/10/20 ms. So a
+  CELT-only frame names 120/240/480/960 samples at 48 kHz while a SILK-only one names
+  480/960/1920/2880. Two mistakes against that table have been made in this recorder, and
+  `record_test.go` now grades both. The first recording builds (`17d6d89e…`, `25822d22…`) refused config
+  31 outright as "reserved opus config 31", so they dropped legitimate CELT-only fullband frames; every
+  build from `770c338c…` on accepts the frame. The build the superseded paired run launched
+  (`bb0c195a…`, from `record.go` `4cf5889f…`) is the one that timed the twelve SILK-only configs with the
+  CELT ladder, which understates a SILK frame by four to six times. The first mistake is visible in the
+  witness: `bad_toc` 401 on `c368m-smoke2`'s oracle leg alone, and on `c368m-smoke3` `bad_reasons`
+  `{"reserved opus config 31": 241}` go / `109` rust, first bytes `f8…` — config 31 / 20 ms. Both runs'
+  receipts and `worker.jsonl` are filed under `logs/smoke/` and the counts are projected into
+  `logs/regression/smoke-inputs.txt`. The second mistake never was, because nothing here forwarded a SILK
+  frame: across the four graded files and the six smoke files with a histogram, every `framing` value is a
+  mix of `78` (config 15) and `f8` (config 31) alone — both 20 ms, both 960 samples — so no delivered
+  sample total moves with the correction.
+  That asymmetry is the point of the test — a table can be wrong for twenty of its thirty-two rows and
+  still read green against whatever this host happened to encode. The run before `smoke3` is where the
+  asymmetry reached the graded
   matrix at all: `c368m-smoke2` filed `record-actual-egress/record = DIFF` with the other seventeen
   columns reading `same`, over two legs whose container terms were otherwise alike. A band the width of
   the encoder's choice would have looked like a media-path divergence between the servers.
-  The header's channel count comes from the subscription's codec rather than a hardcoded
-  one: this host's forwards read `stereo_packets: 0` with `channels: 2`, which is legal (RFC 7845
-  §5.1 upmixes mono frames in a two-channel stream), so the gate forbids only the reverse error.
+  The header's channel count comes from the subscription's codec rather than a constant:
+  this host's forwards read `stereo_packets: 0` with `channels: 2` in all four graded files, which is
+  legal (RFC 7845 §5.1.1 initializes the family-0 stream as stereo whenever `C == 2`, and RFC 6716
+  §2.1.2 states that "when decoding a mono frame in a stereo decoder, the left and right channels are
+  identical"), so the gate forbids only the reverse error.
 - Code 2 (the constant-bitrate framing) states its frame lengths as octets, not durations, and this
   recorder does not decode them: it times such a packet from the RTP timestamp advance instead and
   files the count as `code2_packets`. The graded column `timed_by_toc` requires that count to be
   zero, so a stream that had to lean on the clock instead of the TOC is visible rather than
   silently accepted. The histogram the worker files as `framing` names every TOC byte it saw. Across the
-  four graded files it reads `{78: 635, f8: 161}` and `{78: 91, f8: 998}` on the isolated pair,
-  `{78: 772}` and `{78: 972, f8: 20}` on the shared one — all 20 ms frames, config 15 (hybrid, fullband)
-  or config 31 (CELT-only, fullband), and the mix moves between two runs of the *same* engine more than it
-  separates the engines, which is why it is filed rather than gated. `c368m-smoke6`, kept in
+  four graded files it reads `{78: 77, f8: 716}` and `{78: 926}` on the isolated pair,
+  `{78: 434, f8: 643}` and `{78: 609, f8: 401}` on the shared one — all 20 ms frames, config 15 (hybrid,
+  fullband) or config 31 (CELT-only, fullband). The config-15 share of each file is 9.7 % / 100 % isolated
+  and 40.3 % / 60.3 % shared: the two engines of one topology disagree by 90 points there and by 20 here,
+  while the same engine moves 31 and 40 points between its two runs. Nothing about that mix is a property
+  of either server — it is what the browser encoder chose to emit in that window — which is why the
+  histogram is filed rather than gated. `c368m-smoke6`, kept in
   `logs/regression/ogg-container-facts-smoke.txt`, shows the same shape at a different ratio
   (`{78: 946}` oracle, `{78: 687, f8: 36}` candidate).
 
@@ -533,13 +550,25 @@ GOCACHE=/tmp/auto-egress-chain/gocache /opt/homebrew/bin/go build -o /tmp/.../li
 # PSRPC probe worker — this directory is its own module (`module probe-egress-worker`), pinned to
 # the same protocol/psrpc/server-sdk revisions the oracle builds against, with the same pion
 # replaces. Two files build it: `worker.go` (the lifecycle stub) and `record.go` (the recording half).
+# A third, `record_test.go`, is not in the binary: it grades `record.go`'s Opus duration table against
+# RFC 6716 §3.1 Table 2 (`go test ./`), which is the regression for the SILK rows that this round found
+# mis-signalled.
 cd tests/interop/auto-egress-normal-chain
 GOTOOLCHAIN=go1.26.3 GOWORK=off GOPROXY=off GOFLAGS=-mod=readonly \
-GOCACHE=/tmp/auto-egress-chain/gocache /opt/homebrew/bin/go build -o /private/tmp/c368m-bin/probe-egress-worker-rec2 .
-# bb0c195a4e3f0dc288a10cb6cae606083d8fb7729bbf97415829fd27192a5d5b — the binary C368-m's runs launch.
-# 547afbc9844209129498c0609e0bf3e2715f0f43425763c2bbdb1803efee7b85 (`probe-egress-worker-rec`) is the
-# build whose `record_artifact` witness stopped short of the framing and channel histograms; the graded
-# column reads those, so the runs use rec2.
+GOCACHE=/tmp/auto-egress-chain/gocache /opt/homebrew/bin/go build -o /private/tmp/c368m-bin/probe-egress-worker-rec3 .
+# 913758cb50cba1e45847b2ea60f8b7b1611a9da54ec649894ccc8146fdff37e7 (`probe-egress-worker-rec3`) — the
+# binary the delivered runs launched, built from `record.go` `01fd5dd3…`.
+# bb0c195a4e3f0dc288a10cb6cae606083d8fb7729bbf97415829fd27192a5d5b (`probe-egress-worker-rec2`) is the
+# build C368-m's two pre-correction paired runs launched — the pre-split drafts and the superseded pair
+# (`c368m-pair-iso2`, `-shared2`) — from `record.go` `4cf5889f…`, whose twelve SILK-only configs carried the
+# CELT durations. The durations those rows assign are
+# unreachable in this host's streams — every one of the twelve re-parsed files times its frames from
+# configs 15 and 31 — so the superseded receipts stand or fall on the same arithmetic the delivered ones do;
+# they are kept under `logs/pair/execution-toc-table-superseded-*.json` as the witness of that.
+# 547afbc9844209129498c0609e0bf3e2715f0f43425763c2bbdb1803efee7b85 is the build `c368m-smoke5` and
+# `-smoke6` launched, the first whose `record_artifact` witness carries the `framing` histogram and the
+# channel counts. The `rec`-named builds before it (`770c338c…`, `25822d22…`, `17d6d89e…`) filed neither, so
+# the graded columns that read those figures could not be satisfied there.
 # Build offline against the warm cache this round used: `go.sum` carries the pins, and every
 # dependency is already in GOCACHE/module cache from the oracle build, so `GOPROXY=off` succeeds.
 #
@@ -601,16 +630,22 @@ requested through Chromium flags, so no real camera or microphone is used.
   断言,也不声称播放器接受该文件;官方 recorder（`livekit/egress` + GStreamer +
   Chrome,以及 `tests/interop/egress-linux` 的 VM runner）在本机 NOT_RUN,因为没有
   QEMU。
-- **已修（C368-m）— 录制侧的 TOC 表把服务器的帧判成坏帧。** 第一版 `record.go` 只
-  照 §3.1 的前十六个 config 建表,于是 CELT-only 的 20 ms 帧（TOC `f8`：config 31、
-  单声道位 0）
-  被当成 "reserved opus config 31" 丢弃,两侧一样,看起来像引擎间的媒体差异;实际是
-  录制器自己的表错了,RFC 6716 给 0..31 每个 config 都署了名——本轮四个产物的
-  `framing` 直方图只出现 `78` 与 `f8` 两种 TOC,`bad_toc`、`seq_gaps`、
-  `code2_packets` 在四份文件里都是 0。同一版还把 OpusHead 的声道数写死成
-  1,现在改取订阅编解码器报的值,门控只禁止“声明少于帧里实际带的声道”这一种错法
-  （`channels_hold_frames`）,并用 `timed_by_toc`/`framing` 把“长度来自 TOC 还是 RTP
-  时钟”区分出来。
+- **已修（C368-m）— 录制侧的 TOC 表。** `record.go` 里的时长表先后错过两次,现在由
+  `record_test.go` 对着 RFC 6716 §3.1 表 2 逐 config 计分（`go test ./`,32 个 config ×
+  码 0/1/3 × 单/双声道）。第一次是丢弃:那一版把 CELT-only 的 20 ms 帧（TOC `f8`：
+  config 31、单声道位 0）当成 "reserved opus config 31" 扔掉,看起来像引擎间的媒体差异,
+  实际是录制器自己的表错了——丢弃在 witness 里可查:`c368m-smoke3` 两侧
+  `bad_reasons` 分别是 `{"reserved opus config 31": 241}` 与 `{…: 109}`,
+  `c368m-smoke2` 的 oracle 腿丢了 401 个包（那一版只记了计数,还没记原因表）。第二次的
+  后果不在 witness 里:SILK-only 的 12 个 config（0-11）被按 CELT 的 2.5/5/10/20 ms 阶梯
+  计时,而 RFC 给它们署的是 10/20/40/60 ms,于是一帧少记 4-6 倍、granulepos 与
+  `file_results` 的 `duration` 跟着少。这条是本轮把代码读回 RFC 时才发现的,运行本身查不
+  出来——十份已归档产物（四份计分 + 六份带 `framing` 的 smoke）的直方图只有 `78`
+  与 `f8` 两种 TOC,SILK 行从没被走到,所以修表不动任何一个已交付数字。RFC 6716 给
+  0..31 每个 config 都署了名,`bad_toc`、`seq_gaps`、`code2_packets` 在四份计分文件里都
+  是 0。OpusHead 的声道数取订阅编解码器报的值,门控只禁止“声明少于帧里实际带的声道”
+  这一种错法（`channels_hold_frames`）,并用 `timed_by_toc`/`framing` 把“长度来自 TOC 还是
+  RTP 时钟”区分出来。
 - 跨节点、分片 Redis、`egress.io` 超时与并发限流未覆盖；单节点、单 worker。
 - SDK 侧的 video 轨道在这台主机上从不产生 RTP（`stats` 与 `tracks` 两个 witness
   在原版与候选两侧都一样记录它没到），因此 SDK legs 只有一条 track 录制；
@@ -688,13 +723,17 @@ requested through Chromium flags, so no real camera or microphone is used.
 ## Result — C368-m
 
 `livekit-docs/server/evidence/2026-12-11/spec0077-368m-real-recording-artifact/logs/pair/` holds this
-round's two paired receipts: `execution.json` is `c368m-pair-iso2`, the default `isolated` topology, and
-`execution-shared.json` is `c368m-pair-shared2`, the same execution with `--redis-mode shared`. Both were
-launched against the bytes this directory carries — `run-owned.py` sha256 `77003c7c…`, `worker.go`
-`9667d05e…`, `record.go` `4cf5889f…`, `go.mod` `73b4983f…`, `go.sum` `3728f882…`, `publisher.mjs`
-`bfbefeb9…`, `whip-publisher.mjs` `2522cbd9…`, this `README.md` `47df8d5b…` — against the pinned oracle
-`a88cd5bc…`, the recording probe worker `bb0c195a…`, `livecloud` `e02c2fb0…` and `redis-server`
-`fe3cc74f…`, each recorded in the receipt's `inputs` before the first leg started.
+round's two paired receipts: `execution.json` is `c368m-pair-iso3`, the default `isolated` topology, and
+`execution-shared.json` is `c368m-pair-shared3`, the same execution with `--redis-mode shared`. Both were
+launched against the bytes this directory carries — `run-owned.py` sha256 `36b72b69…`, `worker.go`
+`9667d05e…`, `record.go` `01fd5dd3…`, `record_test.go` `3503b36a…`, `go.mod` `73b4983f…`, `go.sum`
+`3728f882…`, `publisher.mjs` `bfbefeb9…`, `whip-publisher.mjs` `2522cbd9…`, this `README.md`
+`46cf8b76…` — against the pinned oracle `a88cd5bc…`, the recording probe worker `913758cb…`, `livecloud`
+`e02c2fb0…` and `redis-server` `fe3cc74f…`, each recorded in the receipt's `inputs` before the first leg
+started. The receipts the run made before `record.go`'s SILK rows were corrected are filed beside them as
+`execution-toc-table-superseded-{isolated,shared}.json`, and the two before the clock band was split as
+`execution-first-draft-*.json`; the independent Ogg re-parse reads all six run directories into one
+transcript, so the difference between the drafts is a filed figure rather than a recollection.
 
 Both report `PASS` on `13` legs per engine plus the two `no-worker` legs: `271` parity pairs, `270`
 reading `same`, the one excluded pair still `recorder-active-recording/api` (Go's 5 s room-store refresh,
@@ -708,17 +747,19 @@ directory grew the recording path. `release_clean` is true and every engine exit
 
 **The recording leg wrote real media, on both engines, in both topologies.** Each file was read back by
 `derive/validate_ogg.py` — a second Ogg parser with its own CRC table and segment reassembly, sharing no
-code with the Go writer — and filed in `logs/regression/ogg-container-facts.txt` (8 rows across the four
-runs of this round, all 8 agreeing; the seven earlier smoke runs are re-read the same way into
+code with the Go writer — and filed in `logs/regression/ogg-container-facts.txt` (12 rows across the six
+paired runs of this round — the delivered pair, the pair this round superseded with the duration-table
+correction, and the pre-split drafts — all 12 agreeing, 4 of them flagged `built_from_the_delivered_tree`
+by the receipt digests they came from; the seven earlier smoke runs are re-read the same way into
 `logs/regression/ogg-container-facts-smoke.txt`, with their receipts and worker witnesses filed under
 `logs/smoke/`):
 
 | run / engine | file | bytes | sha256 | pages | packets | media | arrival window | publisher total |
 |---|---|---|---|---|---|---|---|---|
-| `isolated` / go | `go/record/preset/part.ogg` | 87,683 | `8e3c8e47…` | 4 | 796 | 15.92 s | 21.70 s | 810 |
-| `isolated` / rust | `rust/record/preset/part.ogg` | 132,923 | `4ad47b0a…` | 6 | 1,089 | 21.78 s | 21.68 s | 1,105 |
-| `shared` / go | `go/record/preset/part.ogg` | 82,203 | `78876c24…` | 4 | 772 | 15.44 s | 21.40 s | 787 |
-| `shared` / rust | `rust/record/preset/part.ogg` | 115,218 | `7420fe23…` | 5 | 992 | 19.84 s | 21.62 s | 1,006 |
+| `isolated` / go | `go/record/preset/part.ogg` | 93,595 | `4cfa2865…` | 4 | 793 | 15.86 s | 21.70 s | 807 |
+| `isolated` / rust | `rust/record/preset/part.ogg` | 97,696 | `3a6fece1…` | 5 | 926 | 18.52 s | 21.48 s | 942 |
+| `shared` / go | `go/record/preset/part.ogg` | 129,303 | `08cab7d7…` | 6 | 1,077 | 21.54 s | 21.72 s | 1,090 |
+| `shared` / rust | `rust/record/preset/part.ogg` | 120,333 | `c234553f…` | 6 | 1,010 | 20.20 s | 21.61 s | 1,025 |
 
 Every one is a complete single-bitstream Ogg: `bos` and `eos` present, page sequence numbers contiguous,
 every page checksum recomputed from the bytes, `OpusHead` the first packet and `OpusTags` the second,
@@ -729,38 +770,59 @@ read-back paths carried the same artifact: `ListEgress{"egressId": …}` answere
 `file_results` row whose `filename` is the recorder's own path (`names_known: true`, keys
 `filename/location/size/duration/started_at/ended_at`), and the terminal webhook's `files` list names the
 same entry. The Ogg writer lives in the probe worker, which is one binary hashed identically in both
-receipts, so these container terms grade the stream each engine forwarded, not two muxers.
+receipts, so these container terms grade the stream each engine forwarded, not two muxers. Each file's
+sample total is exactly 960 times its audio packet count — 793 → 761,280, 926 → 888,960, 1,077 →
+1,033,920, 1,010 → 969,600 — which is the arithmetic form of the statement that the corrected SILK rows are
+unreachable here: every frame in every delivered file is a 20 ms config-15 or config-31 frame, and the
+superseded table already timed both of those correctly.
 
 The Redis mode choice is now audited rather than asserted: `redis.mode_verdict` is `PASS` in both, with
 no `mode_verdict_failures`, and each leg files its own `port`, `db`, `owned`, `connections_opened` and
-client counts read off the broker. `isolated`: four brokers on four reserved ports (`64980` go, `50132`
-go-no-worker, `63551` rust, `50098` rust-no-worker), every leg on db 0, `owned: true`,
-`connections_opened` 8/6/5/5, keyspaces `["64980:0", "50132:0", "63551:0", "50098:0"]`. `shared`: one
-broker on port `50190` with `--databases 16` (the receipt re-reads `CONFIG GET databases`), four legs on
+client counts read off the broker. `isolated`: four brokers on four reserved ports (`59079` go, `60574`
+go-no-worker, `57656` rust, `60531` rust-no-worker), every leg on db 0, `owned: true`,
+`connections_opened` 8/6/5/5, keyspaces `["57656:0", "59079:0", "60531:0", "60574:0"]`. `shared`: one
+broker on port `60618` with `--databases 16` (the receipt re-reads `CONFIG GET databases`), four legs on
 dbs 0..3 (`rust` 0, `go` 1, `rust-no-worker` 2, `go-no-worker` 3), `owned: false` and
-`still_up_after_stop: true` for all four, `connections_opened` 5/9/5/6, `connected_clients_peak`
-7/11/7/8 over 986/992/67/66 samples, and the final census
+`still_up_after_stop: true` for all four, `connections_opened` 8/6/5/5, `connected_clients_peak`
+10/8/7/7 over 1003/66/985/68 samples, and the final census
 `db_sizes: [14, 14, 4, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]` against `dbs_handed_out: [0, 1, 2, 3]` —
 so `keyspaces_match_layout` is true, keys only where a leg was handed a keyspace.
 
-Two disclosures. The sampler runs only against the shared broker, so an `isolated` leg files
+Three disclosures. The sampler runs only against the shared broker, so an `isolated` leg files
 `port`, `db`, `owned`, `connections_opened` and start/end client counts but no `connected_clients_peak`
 or `samples`, and `keyspaces_match_layout` is `null` there by design — the mode verdict grades the four
-claims that *are* present and files neither verdict key for a run that audited no broker. And this
-section was written *after* the runs it describes: the receipts hashed this README at `47df8d5b…`, and
-the file now on disk differs by prose only (this section, the `## Result — C368-l` retitle, the RFC 6716
-bandwidth wording and the `f8` TOC sentence, the framing and smoke-run figures re-pointed at the two
-filed transcripts, the pinned `livekit-client` version, and the guard/plant counts), which no graded
+claims that *are* present and files neither verdict key for a run that audited no broker. The two runs this
+round superseded are filed rather than deleted, because they are the witness that the duration-table
+correction moves nothing: their `record.go` is `4cf5889f…` and their worker `bb0c195a…`, and all twelve files
+in that transcript — the drafts, the superseded pair and the delivered pair — hold `opus_samples == 960 ×
+audio packets` with `bad_toc`, `seq_gaps` and `code2_packets` at zero, so the corrected rows were never
+reached and no graded figure depends on them. And this
+section was written *after* the runs it describes: the delivered receipts hashed this README at
+`46cf8b76…`, and the file now on disk differs by prose only (this section re-pointed at `c368m-pair-iso3`
+and `-shared3`, the RFC 6716 Table 2 wording and the build attribution in `## The recording leg`, the
+superseded pair named where its digest appears, and the `record_test.go` recipe below), which no graded
 column reads.
 
-Against these bytes `--selftest-parity` reports `93` guards, none false, and `derive/plant_grader.py`
-writes `47` mutations of the harness, all rejected, each naming the guard that caught it — eighteen of
-them this round's, one per judgement the recording leg makes. The two pre-split runs
+Against the delivered `run-owned.py` (`36b72b69…`) `--selftest-parity` reports `93` guards, none false, and
+`derive/plant_grader.py` writes `47` mutations of the harness, all rejected, each naming the guard that
+caught it — eighteen of them this round's, one per judgement the recording leg makes. The two pre-split runs
 (`c368m-pair-iso`, `c368m-pair-shared`, filed as `logs/pair/execution-first-draft-*.json`) are the
 evidence for the split: they report `FAIL` with `artifact_window_observed` false, and in the shared one
 the discarded ±2.0 s band put the oracle leg 1.68 s inside itself and the candidate leg 0.22 s outside,
 which is why that run carries `record-actual-egress/record = DIFF` over a leg whose container terms are
-all true on both sides.
+all true on both sides. Re-running the same two topologies after the table correction — `c368m-pair-iso3`,
+`-shared3` — is what makes the delivered pair's receipts hash `record_test.go` at all, and both still report
+`PASS` with `record-actual-egress/record = same`.
+
+The recorder's own regression is `logs/regression/opus-toc-regression.txt`:
+`GOTOOLCHAIN=go1.26.3 GOWORK=off GOPROXY=off go test -run TestOpus -v ./` exits 1 against
+`record.go` `4cf5889f…` with 86 error lines — 12 naming configs 0-11 one by one, 72 the config × code ×
+channel matrix, 2 the code-2 clock fallback — and exits 0 against `record.go` `01fd5dd3…`, the three tests
+`TestOpusConfigSamplesAreRFC6716Table2`, `TestOpusFrameEveryConfigIsAssignedAndTimed`,
+`TestOpusFrameCode2FallsBackToTheClock` all `PASS`. `record_test.go` is the only test file in this package, and the full `go test ./` under the recipe's own
+`-mod=readonly` exits 0 the same way. The wrong table entered with `42eaab19e`, this round's first commit,
+and nothing in any run would have caught it: not one of the twelve re-parsed files above holds a SILK-only
+frame, so only the read-back against the RFC could show it.
 
 ## Result — C368-l
 
