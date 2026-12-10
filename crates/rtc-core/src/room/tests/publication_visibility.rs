@@ -116,12 +116,16 @@ fn rid_or_undeclared_section_waits_for_its_first_rtp_even_when_connected() {
     assert_eq!(room.published_track_count(), 1);
 }
 
-/// Go stamps an audio publication's identity from the codec of the first payload type it actually
-/// reads (`checkAndUpdateTrack`, webrtc-pion track_remote.go:173-190 -> `ti.MimeType =
-/// track.Codec().MimeType` and the single empty codec entry at participant.go:3525-3529), and it
-/// never restamps it from later frames. A client that wraps Opus in an RFC 2198 chain therefore
-/// publishes `audio/red` while its m-line's primary codec stays Opus. SPEC-0077 C368-k saw exactly
-/// this pair on the livekit-client legs of the paired automatic-recording run.
+/// What the room does with an identity its producer names, which is the half of the pair visible
+/// here: `ti.MimeType` and the single codec entry the AddTrack request left unnamed are stamped once,
+/// at publication, and a later frame never revises them (`participant.go:3525-3529`). Which mime an
+/// audio event carries is decided upstream - by the receiver's first codec, not by the payload type of
+/// the packet that arrived (`participant.go:2405-2425`), graded in `rtc-media`'s
+/// `published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payload_type` - while a
+/// video publication really is stamped from the packet its track fired on (`checkAndUpdateTrack`,
+/// webrtc-pion track_remote.go:173-190). So a publication whose receiver prefers the RFC 2198 chain
+/// type keeps `audio/red` as its identity while its m-line's primary codec stays Opus, and the
+/// depacketized frames that follow name Opus without undoing the stamp.
 #[test]
 fn wire_chain_type_stamps_the_audio_identity_and_later_frames_cannot_revert_it() {
     use crate::media_api::PublicationRegistration::SdpReceiver;
@@ -197,8 +201,9 @@ fn wire_chain_type_stamps_the_audio_identity_and_later_frames_cannot_revert_it()
     assert_eq!(info.mime_type, "audio/red", "{info:?}");
     assert_eq!(info.codecs[0].mime_type, "audio/red");
     room.take_effects();
-    // Control arm: a plain-Opus first packet (the WHIP shape) keeps the negotiated primary codec,
-    // so the revision is the payload type rather than a blanket rename.
+    // Control arm: an event naming the primary codec (the WHIP shape, whose receiver keeps the order
+    // the offer carried) leaves the negotiated identity in place, so the stamp is a revision to the
+    // identity the producer read rather than a blanket rename.
     let (mut room, now, bob, transport) = setup();
     connected(&mut room, &bob.sid, transport, now);
     room.handle_media_event(
