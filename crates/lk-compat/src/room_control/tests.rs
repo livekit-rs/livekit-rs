@@ -174,6 +174,9 @@ async fn real_two_entry_public_control_routes_actual_owner_crud_and_live_partici
     .await;
     assert_eq!(listed.rooms.len(), 1);
     assert_eq!(listed.rooms[0].sid, created.sid);
+    // Go's server never populates livekit.Room.version (only TrackInfo carries a
+    // TimedVersion), so the catalog's reconcile ordering must not reach the wire.
+    assert_eq!(listed.rooms[0].version, None);
     let changed: pb::Room = call(
         &b,
         &auth,
@@ -186,10 +189,22 @@ async fn real_two_entry_public_control_routes_actual_owner_crud_and_live_partici
     .await;
     assert_eq!(changed.sid, created.sid);
     assert_eq!(changed.metadata, "actual-remote-owner");
+    assert_eq!(changed.version, None);
     assert_eq!(
         a.manager.list_rooms(&key.project, &[])[0].metadata,
         "actual-remote-owner"
     );
+    let relisted: pb::ListRoomsResponse = call(
+        &b,
+        &auth,
+        "ListRooms",
+        &pb::ListRoomsRequest {
+            names: vec![room.clone()],
+        },
+    )
+    .await;
+    assert_eq!(relisted.rooms[0].metadata, "actual-remote-owner");
+    assert_eq!(relisted.rooms[0].version, None);
     let identity = "real-runtime-participant";
     let session = a
         .manager

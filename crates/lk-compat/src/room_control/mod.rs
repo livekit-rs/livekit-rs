@@ -981,7 +981,13 @@ impl RoomControl {
                 .await
                 .map_err(RpcError::from)?
                 .into_iter()
-                .map(|r| r.message)
+                .map(|r| {
+                    // The catalog stores a reconcile-ordering TimedVersion that the Go server
+                    // never writes into livekit.Room, so it stays off the wire (catalog.rs:352).
+                    let mut room = r.message;
+                    room.version = None;
+                    room
+                })
                 .collect(),
         })
     }
