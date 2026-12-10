@@ -41,6 +41,8 @@ pub(crate) struct Scorer {
     // current window
     packets: u64,
     lost: f64,
+    // a stats event landed in the current window: without one there is no window to score
+    sampled: bool,
     layer_distance_sum: f64,
     layer_samples: u32,
     last_packet_at: Option<Instant>,
@@ -56,6 +58,7 @@ impl Scorer {
             score: MAX_SCORE,
             packets: 0,
             lost: 0.0,
+            sampled: false,
             layer_distance_sum: 0.0,
             layer_samples: 0,
             last_packet_at: None,
@@ -72,6 +75,7 @@ impl Scorer {
     /// One stats sample: `packets` new packets, `loss` fraction (0..=1) if a report
     /// was seen in that interval.
     pub(crate) fn add_sample(&mut self, packets: u64, loss: Option<f32>, now: Instant) {
+        self.sampled = true;
         self.packets += packets;
         if packets > 0 {
             self.last_packet_at = Some(now);
@@ -100,7 +104,7 @@ impl Scorer {
         self.muted = muted;
     }
 
-    /// Bandwidth pause: POOR immediately (scorer.go:518-538).
+    /// Bandwidth pause: POOR immediately (scorer.go:342-355).
     pub(crate) fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         if paused {
@@ -110,10 +114,18 @@ impl Scorer {
 
     /// Close the window and update the score.
     pub(crate) fn update(&mut self, now: Instant) -> f64 {
+        // No stats event for this window means the transport has no stream to measure, which is not
+        // a measurement of silence: fixed Go returns the current score untouched when the delta
+        // provider has no streams (connectionstats.go:290-294), and str0m emits nothing for a stream
+        // that has never carried a byte. A track whose RTP never arrives must not read as LOST.
+        if !self.sampled {
+            return self.score;
+        }
         let packets = std::mem::take(&mut self.packets);
         let lost = std::mem::take(&mut self.lost);
         let dist_sum = std::mem::take(&mut self.layer_distance_sum);
         let dist_n = std::mem::take(&mut self.layer_samples);
+        self.sampled = false;
         if self.muted {
             return self.score;
         }
@@ -122,9 +134,11 @@ impl Scorer {
             return self.score;
         }
         if packets == 0 {
+            // scorer.go:417-424: LOST needs a report that went stale, so the absence of any RTCP
+            // sighting is the dry case.
             let rtcp_stale = self
                 .last_rtcp_at
-                .is_none_or(|t| now.saturating_duration_since(t) > QUALITY_WINDOW);
+                .is_some_and(|t| now.saturating_duration_since(t) > QUALITY_WINDOW);
             self.score = if rtcp_stale { LOST_SCORE } else { POOR_SCORE };
             return self.score;
         }
@@ -206,12 +220,44 @@ mod tests {
         let mut s = Scorer::new("audio/opus");
         s.add_sample(100, Some(1.0), t0);
         assert_eq!(s.update(t0), MIN_SCORE);
-        // no packets, no recent RTCP → LOST
-        assert_eq!(s.update(t0 + Duration::from_secs(10)), LOST_SCORE);
+        // A window that reports no packets but was measured: dry, so POOR (scorer.go:417-424).
+        s.add_sample(0, None, t0 + Duration::from_secs(5));
+        assert_eq!(s.update(t0 + Duration::from_secs(5)), POOR_SCORE);
+        // and LOST needs an RTCP sighting that went stale, not merely the absence of packets.
+        s.mark_rtcp(t0 + Duration::from_secs(10));
+        s.add_sample(0, None, t0 + Duration::from_secs(16));
+        assert_eq!(s.update(t0 + Duration::from_secs(16)), LOST_SCORE);
         assert_eq!(quality_of(s.score()), ConnectionQuality::Lost);
-        // no packets but fresh RTCP → POOR
-        s.mark_rtcp(t0 + Duration::from_secs(14));
-        assert_eq!(s.update(t0 + Duration::from_secs(15)), POOR_SCORE);
+    }
+
+    #[test]
+    fn an_unmeasured_window_leaves_the_score_alone() {
+        // Fixed Go scores a window only when the transport produced stream stats for it:
+        // `updateScoreAt` returns the current score when `GetDeltaStats()` is empty
+        // (connectionstats.go:290-294), and str0m emits no stats at all for a stream that has never
+        // carried a byte (`StreamRxStats::fill`, `StreamTxStats::fill`: `if self.bytes == 0 { return }`).
+        // A published video track whose RTP never arrives is exactly that stream, so it must keep
+        // EXCELLENT. Scoring it LOST makes the official SDK fire `lostQualityTimeout` ten seconds
+        // later and do a full reconnect, which republishes every local track under a new participant
+        // sid - and a re-publish is a fresh auto-egress launch for both kinds (SPEC-0077 #368 C368-l).
+        let t0 = Instant::now();
+        let mut s = Scorer::new("video/VP8");
+        for i in 1..4 {
+            assert_eq!(s.update(t0 + i * QUALITY_WINDOW), MAX_SCORE);
+        }
+        assert_eq!(quality_of(s.score()), ConnectionQuality::Excellent);
+    }
+
+    #[test]
+    fn a_stream_that_started_measuring_still_decays() {
+        // The other half of the rule: once stats arrive, a silent window moves the score again, so a
+        // publisher that really does stop sending is still reported.
+        let t0 = Instant::now();
+        let mut s = Scorer::new("video/VP8");
+        s.add_sample(500, Some(0.0), t0);
+        assert_eq!(s.update(t0), MAX_SCORE);
+        s.add_sample(0, None, t0 + QUALITY_WINDOW);
+        assert_eq!(s.update(t0 + QUALITY_WINDOW), POOR_SCORE);
     }
 
     #[test]

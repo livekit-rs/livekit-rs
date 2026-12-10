@@ -125,10 +125,324 @@ def release_ports(held):
         held.pop(name).close()
 
 
-# The ports one engine owns: its own Redis, the API listener, the RTC tcp/udp pair and the webhook
-# sink. Named at module level because `Engine.__init__` reserves exactly this set, `Engine.start`
-# releases it in the order the processes come up, and the selftest grades the two against each other.
-RESERVED_PORTS = {"redis": "tcp", "http": "tcp", "tcp": "tcp", "udp": "udp", "sink": "tcp"}
+# The ports a leg always owns: the API listener, the RTC tcp/udp pair and the webhook sink. `redis`
+# joins them only in `isolated` mode, where every leg starts its own broker; in `shared` mode the
+# broker's port belongs to the run, so a leg must not claim its release. Named at module level because
+# `Engine.__init__` reserves exactly one of these two sets, `Engine.start` releases it in the order the
+# processes come up, `Engine.stop` proves those same ports open again, and the selftest grades the two
+# against each other.
+LEG_PORTS = {"http": "tcp", "tcp": "tcp", "udp": "udp", "sink": "tcp"}
+BROKER_PORTS = {"redis": "tcp"}
+RESERVED_PORTS = {**BROKER_PORTS, **LEG_PORTS}
+# `redis.db` exists on both engines (`protocol-stable/redis/redis.go:37`,
+# `crates/lk-config/src/official.rs:557`), so one broker can carry one keyspace per leg.
+REDIS_DBS = 16
+# The legs a full run consists of, in the order `main` runs them. `main` derives both the binaries and the
+# keyspace layout from this, and the selftest grades the layout against the same names, so a leg added
+# here cannot arrive without a Redis claim filed for it.
+WORKER_LEGS = ("rust", "go")
+LEG_NAMES = WORKER_LEGS + ("rust-no-worker", "go-no-worker")
+
+
+def leg_ports(owns_redis):
+    """The port names one leg reserves, releases and proves open again - see `Engine.stop`."""
+    return (["redis"] if owns_redis else []) + ["http", "tcp", "udp", "sink"]
+
+
+def redis_layout(mode, legs, databases=REDIS_DBS):
+    """Who runs Redis for which leg, and in which keyspace.
+
+    `isolated` is what every graded paired receipt of this harness has used: one broker process per
+    leg, so no two engines can see each other's keys, room docs or PSRPC inbox rows. `shared` keeps one
+    broker for the whole run and separates the legs by `redis.db`. It is only sound because the legs run
+    sequentially - Redis pub/sub is global across db indexes, so two engines connected at once would
+    answer each other's `StartEgress` - and it is graded here so a future parallel runner cannot reach
+    this layout by accident.
+    """
+    assert mode in ("isolated", "shared"), mode
+    if mode == "shared" and len(legs) > databases:
+        raise AssertionError("shared Redis needs one db index per leg, %d legs > %d databases"
+                             % (len(legs), databases))
+    return {leg: {"broker": leg if mode == "isolated" else "shared",
+                  "owned": mode == "isolated", "db": 0 if mode == "isolated" else index}
+            for index, leg in enumerate(legs)}
+
+
+def _encode(args):
+    out = b"*%d\r\n" % len(args)
+    for arg in args:
+        raw = str(arg).encode()
+        out += b"$%d\r\n%s\r\n" % (len(raw), raw)
+    return out
+
+
+class RedisConnection:
+    """One persistent RESP connection against 127.0.0.1:`port`, no external client.
+
+    Held open on purpose. The shared broker's `total_connections_received` is the figure the receipt
+    files to prove a leg's connections are its own, and a sampler that reconnects every poll would move
+    that counter by four per second - so the sampler keeps a single connection and reports how many
+    connections it accounts for instead.
+    """
+
+    def __init__(self, port, timeout=2.0, on_reconnect=None):
+        self.port = port
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.reconnects = 0
+        self.on_reconnect = on_reconnect
+
+    def commands(self, commands, timeout=2.0):
+        """Several commands on this connection, replies in order.
+
+        `SELECT` is connection state, so a keyspace-scoped pair - select a db then flush it - has to
+        share a socket. Two separate connections would flush db 0 instead.
+        """
+        self.sock.settimeout(timeout)
+        self.sock.sendall(b"".join(_encode(args) for args in commands))
+        return [_read_reply(self.sock) for _ in commands]
+
+    def command(self, *args, timeout=2.0):
+        return self.commands([args], timeout=timeout)[0]
+
+    def reset(self):
+        """Reconnect after an interruption, counting the connection this adds to the broker."""
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+        self.reconnects += 1
+        if self.on_reconnect is not None:
+            self.on_reconnect()
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def redis_command(port, *args, timeout=2.0):
+    """One inline RESP command over a throwaway connection.
+
+    Used to read `INFO` (the connection figures the receipt files) where the caller has no business
+    holding a client slot on the broker. Written against RESP2 because that is what a plain
+    `redis-server` answers for a RESP2-shaped request, whatever RESP3 support it has.
+    """
+    with RedisConnection(port, timeout) as conn:
+        return conn.command(*args, timeout=timeout)
+
+
+def _read_line(sock):
+    buf = b""
+    while not buf.endswith(b"\r\n"):
+        chunk = sock.recv(1)
+        if not chunk:
+            raise OSError("short read from redis")
+        buf += chunk
+    return buf[:-2]
+
+
+def _read_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("short read from redis")
+        buf += chunk
+    return buf
+
+
+def _read_reply(sock):
+    line = _read_line(sock)
+    kind, rest = line[:1], line[1:].decode()
+    if kind == b"+":
+        return rest
+    if kind == b"-":
+        raise RuntimeError("redis error: " + rest)
+    if kind == b":":
+        return int(rest)
+    if kind == b"$":
+        length = int(rest)
+        if length < 0:
+            return None
+        return _read_exact(sock, length + 2)[:-2].decode("utf8", "replace")
+    if kind == b"*":
+        return [_read_reply(sock) for _ in range(int(rest))]
+    raise RuntimeError("unparsed redis reply: %r" % line)
+
+
+def redis_commands(port, commands, timeout=2.0):
+    """Several inline commands on one throwaway connection, replies in order."""
+    with RedisConnection(port, timeout) as conn:
+        return conn.commands(commands, timeout=timeout)
+
+
+def redis_info(port, section="clients stats", conn=None):
+    """`INFO <section>` as a dict, the two sections the connection figures live in.
+
+    Takes a held connection from the sampler, which is the only caller allowed to occupy a client slot.
+    """
+    owned = conn is None
+    conn = conn or RedisConnection(port)
+    try:
+        text = conn.command("INFO", *section.split())
+    finally:
+        if owned:
+            conn.close()
+    out = {}
+    for line in text.splitlines():
+        if ":" in line and not line.startswith("#"):
+            key, _, value = line.partition(":")
+            out[key.strip()] = value.strip()
+    return out
+
+
+class SharedRedis:
+    """One throwaway broker for the whole run, on a port this process reserves until it binds it.
+
+    The same discipline as a per-leg Redis: `--save "" --appendonly no`, an ephemeral port held from
+    before launch to after bind, and no reuse of a host service. What is different is the lifetime - it
+    outlives every engine leg, is flushed per keyspace rather than per process, and is stopped only once
+    the last leg has released its own ports. `samples` is the connection series the receipt files, so a
+    reader can see the broker was genuinely shared rather than merely named that way.
+    """
+
+    def __init__(self, binary, out, databases=REDIS_DBS):
+        self.binary = binary
+        self.dir = out / "redis-shared"
+        self.dir.mkdir(parents=True, exist_ok=False)
+        self.databases = databases
+        self.ports, self.held = reserve_ports(BROKER_PORTS)
+        self.port = self.ports["redis"]
+        self.proc = None
+        self.log = None
+        self.samples = []
+        self.used = []
+        self.stopping = False
+        self.thread = None
+        self.conn = None
+        self.reconnections = []
+        self.report = {"port": self.port, "databases": databases, "mode": "shared"}
+
+    def start(self):
+        self.release()
+        self.log = (self.dir / "redis.log").open("wb")
+        self.proc = subprocess.Popen(
+            [str(self.binary), "--bind", "127.0.0.1", "--port", str(self.port),
+             "--save", "", "--appendonly", "no", "--databases", str(self.databases),
+             "--dir", str(self.dir)], stdout=self.log, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                self.report["connected_clients_at_start"] = int(
+                    redis_info(self.port)["connected_clients"])
+                break
+            except (OSError, KeyError, ValueError):
+                time.sleep(.1)
+        else:
+            raise RuntimeError("deadline: shared redis")
+        self.conn = RedisConnection(self.port, on_reconnect=self.reconnections.append)
+        self.report["databases"] = int(self.conn.command("CONFIG", "GET", "databases")[1])
+        assert self.report["databases"] >= self.databases, (
+            "the shared broker carries %d databases, the layout asked for %d"
+            % (self.report["databases"], self.databases))
+        self.thread = threading.Thread(target=self._sample, daemon=True)
+        self.thread.start()
+
+    def release(self):
+        held = self.held.pop("redis", None)
+        if held is not None:
+            held.close()
+
+    def _sample(self):
+        # One connection for every poll, held for the whole run: `total_connections_received` is the
+        # figure the receipt files per leg, and a reconnect-per-poll sampler would dominate it.
+        while not self.stopping:
+            try:
+                info = redis_info(self.port, conn=self.conn)
+                self.samples.append((time.monotonic(), int(info["connected_clients"]),
+                                     int(info["total_connections_received"])))
+            except (OSError, KeyError, ValueError):
+                try:
+                    self.conn.reset()
+                except OSError:
+                    time.sleep(.5)
+            time.sleep(.25)
+
+    def take_db(self):
+        """Next free keyspace for a leg, flushed so a re-used index starts empty.
+
+        On its own connection: `SELECT` is connection state, and moving the sampler into a leg's db
+        would not change what `INFO` reports but would make the polling slot belong to that leg.
+        """
+        index = len(self.used)
+        assert index < self.databases, "shared broker ran out of db indexes"
+        redis_commands(self.port, [["SELECT", index], ["FLUSHDB", "ASYNC"]])
+        self.used.append(index)
+        return index
+
+    def figures(self, started, stopped):
+        """What this broker's polling saw while one leg ran.
+
+        `sampler_reconnections` is what the Engine has to remove from its `connections_opened` delta: the
+        broker counts the sampler's slot as a client, and the harness knows it was not the leg's. The peak
+        comes from the series rather than from the two marks because `connected_clients` is a gauge, so it
+        only has a value at the instants the sampler happens to look.
+        """
+        window = [s for s in self.samples if started <= s[0] <= stopped]
+        return {"connected_clients_peak": max((s[1] for s in window), default=0),
+                "samples": len(window),
+                "sampler_reconnections": sum(1 for t in self.reconnections
+                                              if started <= t <= stopped),
+                "sampler_held": 1 if self.conn is not None else 0}
+
+    def finish(self):
+        self.stopping = True
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+        if self.conn is not None:
+            self.report["sampler_reconnections"] = self.conn.reconnects
+            # Before the broker goes away, ask it how many keys each keyspace ended with. The legs write
+            # room docs, egress records and PSRPC inbox rows and never delete them, so a non-empty db the
+            # layout never handed out means a process reached the broker with the wrong `redis.db`.
+            commands = [c for i in range(self.databases) for c in ((["SELECT", i], ["DBSIZE"]))]
+            try:
+                replies = redis_commands(self.port, commands)
+                self.report["db_sizes"] = [int(r) for r in replies[1::2]]
+            except (OSError, ValueError, RuntimeError) as error:
+                self.report["db_sizes"] = "unavailable: " + str(error)
+            self.conn.close()
+        if self.proc is not None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.report["exit"] = self.proc.wait(timeout=45)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.report["exit"] = "KILLED"
+        if self.log is not None:
+            self.log.close()
+        self.release()
+        try:
+            port_open(self.port)
+            self.report["ports_released"] = True
+        except OSError as error:
+            self.report["ports_released"] = False
+            self.report["release_error"] = str(error)
+        self.report["samples"] = [[round(t - self.samples[0][0], 2), clients, total]
+                                  for t, clients, total in self.samples] if self.samples else []
+        self.report["total_connections_received"] = (self.samples[-1][2] if self.samples else 0)
+        self.report["peak_connected_clients"] = max((s[1] for s in self.samples), default=0)
+        self.report["dbs_handed_out"] = list(self.used)
+        return self.report
 
 
 def port_open(port, udp=False):
@@ -220,31 +534,6 @@ NON_COMPARABLE = {
         "the ListRooms samples in this leg's api rows carry Go's 5 s room-store refresh "
         "(room.go roomUpdateInterval), which Rust does not have; the graded substitutes are the "
         "filed `detail.recorder_series` timeline and the compared `detail.recorder_converged`",
-    # The same-identity rejoin leg, nine columns. Not a measurement window and not a tolerance for a
-    # known gap: the figure itself is not reproducible. Across the graded paired runs of this harness
-    # the leg launched one extra participant/track pair on Rust (pair2-pair6), none (pair7), and two
-    # (pair8, pair10, pair12), and its live read alternated between the published peer and a peer back
-    # in JOINED with no tracks (pair6, pair7) while on another run it was the oracle's row that still
-    # carried the mute window (pair5). The cause is on the publish side, not in the recording chain: the
-    # SDK publisher's own `localTrackPublished` handler fires between two and four times per session
-    # against Rust and exactly twice against the oracle, so the room is handed a varying number of
-    # publications and starts a pair for each. A count that moves run to run cannot be published as
-    # comparable and cannot be declared either - an exact `DIVERGENCE` entry reads `DIFF` when the
-    # number grows and `stale_divergences` when it shrinks, failing the run either way. So these
-    # columns are named here, each paired run files its own figures in `detail.publish`, `entered` and
-    # `launch_excess`, and the run's own launch target is bounded below rather than dropped;
-    # `livekit-rs-docs/server/evidence/2026-12-10/spec0077-368k-whip-published-codec-identity/logs/pair/divergence-history.json`
-    # carries the whole series. **Delete these nine entries, and the bound that follows from them, in
-    # the round that fixes the re-publish** (SPEC-0077 C368-l); while they stand, no column of the
-    # parity matrix grades how many recordings this leg started.
-    **{("sdk-rejoin-same-identity", f):
-       "launch counts on the same-identity rejoin leg vary run to run on Rust (+0/+1/+2 participant and "
-       "track pairs over the graded paired runs) because the publisher re-publishes its local tracks a "
-       "varying number of times; the per-run figures are filed in `detail.publish` and `launch_excess` "
-       "and in the round's divergence-history.json, the leg's own target is bounded at the +2 that "
-       "series reached, and the columns return to grading when C368-l settles the re-publish"
-       for f in ("entered", "io_create", "io_update", "listings", "list_by_id",
-                 "webhook_per_egress", "webhook_counts", "delta", "tracks_live")},
 }
 
 # A known functional difference between the two engines, named per side and per leg: the figure the
@@ -255,56 +544,25 @@ NON_COMPARABLE = {
 # only). Any other shape reads `DIFF`, and a declaration that stops being exercised fails the run.
 #
 # Empty on the delivered tree, and it has to stay that way. The one shape this rule was written for -
-# the same-identity SDK rejoin launching extra participant/track pairs on Rust - is real and was sighted
-# across the graded paired runs of this harness, but its magnitude moves: one extra pair on
-# pair2-pair6, none on pair7, two on pair8, two on pair10 and two on pair12. An entry here states an
-# exact figure, so
-# it reads `DIFF` when the count grows
-# and lands in `stale_divergences` when it shrinks; the run fails either way and the filed claim is
-# wrong half the time. The leg's count columns therefore live in NON_COMPARABLE above, with the
-# mechanism (a varying number of `localTrackPublished` events on the Rust side) named there and the
-# per-run figures filed in this round's `logs/pair/` receipts, and the fix belongs to SPEC-0077 C368-l -
-# which should delete those exemptions rather than re-fill this dict.
+# the same-identity SDK rejoin launching extra participant/track pairs on Rust - was real, and C368-l
+# found and fixed it: the room scored the publisher's silent video up-track from a window that held no
+# stats at all, so `Scorer::update` dropped it to LOST, the SDK's `lostQualityTimeout` fired a full
+# reconnect ten seconds later, and the republish arrived as a new participant sid that legitimately
+# launched its own pair. See `crates/rtc-media/src/quality.rs` and this round's evidence.
 DIVERGENCE = {}
 
-# The per-engine half of the same statement. Each engine also grades its own launch counts against
-# `expect_self`, and that judgement gates the exit code, so a leg whose eight count columns are
-# declared non-comparable above would still fail every run that varied - the exemption would buy
-# nothing and the harness could not be used as another round's baseline. The target is therefore
-# bounded rather than dropped: the oracle figure stays a floor (an engine that launches *fewer*
-# recordings than Go has a defect, and this says so in the direction that matters), and the ceiling is
-# the largest excess the series above reached. A bounded leg is quiesced before it is counted, so the
-# figure is the settled launch total rather than whatever landed inside a trailing sleep. Neither half
-# survives the other being removed: deleting the nine NON_COMPARABLE entries deletes the bound with
-# them and the exact target returns, which is what SPEC-0077 C368-l is expected to do.
-COUNT_COLUMNS = ("delta", "entered", "io_create", "io_update", "listings", "list_by_id",
-                 "webhook_per_egress", "webhook_counts")
+# The kinds that carry a launch, used where a leg's `delta` is graded kind by kind.
 COUNT_KINDS = ("participant", "track")
-LAUNCH_EXTRA_BOUND = {"sdk-rejoin-same-identity": 2}
-
-
-def counts_exempt(leg):
-    return all((leg, field) in NON_COMPARABLE for field in COUNT_COLUMNS)
-
-
-def extra_bound(leg):
-    return LAUNCH_EXTRA_BOUND.get(leg) if counts_exempt(leg) else None
 
 
 def expectation_ok(row):
     """One rule for both a leg's `match` and the run's `expectations_met`, so they cannot drift.
 
-    A kind whose column is exempt may rise to `expect_self + bound` above the oracle figure and may
-    not fall below it; every other kind is exact.
+    Every kind is exact against `expect_self`: the oracle figure is both the floor and the ceiling.
     """
     target = row.get("expect_self") or row.get("expect") or {}
-    bound = extra_bound(row.get("leg"))
     for kind, want in target.items():
-        got = row["delta"].get(kind, want)
-        if bound is None or kind not in COUNT_KINDS:
-            if got != want:
-                return False
-        elif not want <= got <= want + bound:
+        if row["delta"].get(kind, want) != want:
             return False
     return True
 
@@ -379,33 +637,46 @@ def divergence_explained(field, oracle, divergent, decl, launches):
 
 
 class Engine:
-    """One server process plus its own Redis, worker, webhook sink and witness."""
+    """One server process plus its worker, webhook sink and witness, and its Redis either owned
+    (`isolated`, the default every graded receipt so far used) or shared with the run (`shared`)."""
 
     def __init__(self, name, binary, worker, redis_binary, out, node_bin, with_worker=True,
-                 publish_seconds=12):
+                 publish_seconds=12, shared=None):
         self.name = name
         self.binary = binary
         self.worker = worker
         self.redis_binary = redis_binary
+        self.shared = shared
+        self.owns_redis = shared is None
         self.out = out
         self.node_bin = node_bin
         self.publish_seconds = publish_seconds
         self.dir = out / name
         self.dir.mkdir(parents=True, exist_ok=False)
-        self.ports, self.held = reserve_ports(RESERVED_PORTS)
+        self.ports, self.held = reserve_ports(
+            RESERVED_PORTS if self.owns_redis else LEG_PORTS)
         (self.redis_port, self.http_port, self.tcp_port, self.udp_port,
-         self.sink_port) = (self.ports[n] for n in ("redis", "http", "tcp", "udp", "sink"))
+         self.sink_port) = ((shared.port if shared else self.ports["redis"]),
+                            *(self.ports[n] for n in ("http", "tcp", "udp", "sink")))
+        self.redis_db = shared.take_db() if shared else 0
+        # The keyspace this leg's processes must agree on: the server through `redis.db`, the worker
+        # through `WORKER_REDIS_DB`. Both come from `redis_layout`, never from the leg.
+        self.redis_conn = None
+        self.redis_mark0 = None
+        self.leg_time = None
         self.procs = []
         self.events = []
         self.with_worker = with_worker
         self.sink = None
         self.lock = threading.Lock()
-        self.report = {"engine": name, "ports": {"http": self.http_port},
+        self.report = {"engine": name, "ports": {"http": self.http_port,
+                                                 "redis": self.redis_port},
                        "legs": [], "with_worker": with_worker}
         self.worker_path = self.dir / "worker.jsonl"
         config = {
             "port": self.http_port, "bind_addresses": ["127.0.0.1"],
-            "keys": {KEY: SECRET}, "redis": {"address": f"127.0.0.1:{self.redis_port}"},
+            "keys": {KEY: SECRET},
+            "redis": {"address": f"127.0.0.1:{self.redis_port}", "db": self.redis_db},
             "rtc": {"tcp_port": self.tcp_port, "udp_port": self.udp_port,
                     "node_ip": "127.0.0.1", "use_external_ip": False,
                     "enable_loopback_candidate": True, "ips": {"includes": ["127.0.0.1/32"]}},
@@ -418,7 +689,8 @@ class Engine:
         self.config_path.write_text(json.dumps(config))
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("LIVEKIT_")}
         self.env.update(WORKER_UPDATE="complete", WORKER_CREATE="1",
-                        WORKER_HOLD_FILE=str(self.dir / "hold"))
+                        WORKER_HOLD_FILE=str(self.dir / "hold"),
+                        WORKER_REDIS_DB=str(self.redis_db))
 
     # ---------- lifecycle -------------------------------------------------
     def launch(self, name, command, log_name, extra_env=None):
@@ -455,11 +727,22 @@ class Engine:
                 held.close()
 
     def start(self):
-        self.release("redis")
-        self.launch("redis", [str(self.redis_binary), "--bind", "127.0.0.1",
-                              "--port", str(self.redis_port), "--save", "", "--appendonly", "no",
-                              "--dir", str(self.dir)], "redis.log")
-        self.wait(lambda: self._ping(), "redis")
+        self.leg_time = [time.monotonic(), None]
+        if self.owns_redis:
+            self.release("redis")
+            self.launch("redis", [str(self.redis_binary), "--bind", "127.0.0.1",
+                                  "--port", str(self.redis_port), "--save", "", "--appendonly", "no",
+                                  "--dir", str(self.dir)], "redis.log")
+            self.wait(lambda: self._ping(), "redis")
+        else:
+            # The broker belongs to the run, not to this leg: it is already listening, this leg only
+            # owns the keyspace `redis_layout` handed it, and nothing below may stop it.
+            self.wait(lambda: self._ping(), "the shared redis is up", 10)
+        # Held for the whole leg so the two `INFO` reads below are the exact endpoints of this leg's
+        # connection window: a throwaway client would move `total_connections_received` every poll and
+        # add a phantom slot to `connected_clients`.
+        self.redis_conn = RedisConnection(self.redis_port)
+        self.redis_mark0 = self._redis_mark()
         if self.with_worker:
             self.launch("worker", [str(self.worker), f"127.0.0.1:{self.redis_port}"],
                         "worker.jsonl")
@@ -497,6 +780,11 @@ class Engine:
         time.sleep(.5)
 
     def stop(self):
+        if self.leg_time is not None:
+            self.leg_time[1] = time.monotonic()
+        # Read the broker's counters while its clients are still connected: after the teardown below they
+        # all read zero, and a zero is exactly the figure a reader cannot audit.
+        self.audit_redis()
         # A run that died before binding every port must still hand the reservations back, or the
         # release check below reports this process as the one still holding them.
         self.release(*list(self.held))
@@ -517,9 +805,10 @@ class Engine:
         except Exception:
             pass
         try:
-            for port in (self.redis_port, self.http_port, self.tcp_port, self.udp_port,
-                         self.sink_port):
-                port_open(port)
+            # Only the ports this leg reserved. A shared broker is still listening on its own, and
+            # claiming its release here would be the harness lying about a process it did not stop.
+            for name in leg_ports(self.owns_redis):
+                port_open(self.ports[name])
             port_open(self.udp_port, True)
             self.report["ports_released"] = True
         except OSError as error:
@@ -527,6 +816,12 @@ class Engine:
             self.report["release_error"] = str(error)
         assert all(v == 0 for k, v in self.report.get("exits", {}).items()
                    if k in ("redis", "worker")), "owned helper exited non-zero"
+        if not self.owns_redis:
+            # The mode's one hard rule: a leg borrows the broker and gives it back running. Pinging after
+            # teardown is the only way the receipt can say the leg did not stop it.
+            entry = self.report.setdefault("redis", {})
+            entry["still_up_after_stop"] = self._ping()
+            assert entry["still_up_after_stop"], "a leg stopped the Redis it does not own"
 
     # ---------- witnesses -------------------------------------------------
     def rows(self, phase=None):
@@ -561,6 +856,60 @@ class Engine:
                 return reply.status, raw[:300].decode("utf8", "replace")
         finally:
             conn.close()
+
+    def _redis_mark(self):
+        """This broker's own counters, read on the connection held for the leg.
+
+        The reader opens before the first mark, so both `connected_clients` figures carry that one slot
+        and `connections_opened` excludes it - `reading_connection` files the offset instead of leaving a
+        reader to guess why the counts are one high.
+        """
+        info = redis_info(self.redis_port, conn=self.redis_conn)
+        return (time.monotonic(), int(info["connected_clients"]),
+                int(info["total_connections_received"]))
+
+    def audit_redis(self):
+        """File which Redis this leg talked to and how many clients it put on it.
+
+        Both modes record the same things - port, keyspace index, whether the leg ran the process, and the
+        connection figures - because the point of `--redis-mode` is that a reader can tell from the receipt
+        alone which one ran. `isolated` has no peak because nothing polls its broker; `shared` merges the
+        sampler series, which is where a peak can come from.
+        """
+        entry = {"mode": "shared" if self.shared else "isolated", "port": self.redis_port,
+                 "db": self.redis_db, "owned": self.owns_redis,
+                 "config": str(self.config_path)}
+        if self.redis_conn is None:
+            entry["error"] = "the leg never reached its broker"
+            self.report["redis"] = entry
+            return
+        try:
+            mark1 = self._redis_mark()
+        except OSError as error:
+            entry["error"] = "info: " + str(error)
+            self.report["redis"] = entry
+            self.redis_conn.close()
+            self.redis_conn = None
+            return
+        entry.update({"connected_clients_start": self.redis_mark0[1],
+                      "connected_clients_end": mark1[1],
+                      "connections_opened": mark1[2] - self.redis_mark0[2],
+                      "seconds": round(mark1[0] - self.redis_mark0[0], 2),
+                      "reading_connection": 1,
+                      # The worker's own claim, from its `ready` row: the config above is what the server
+                      # read, this is what the recorder-side process bound to.
+                      "worker_reported_dbs": [r["redis_db"] for r in self.rows("ready")
+                                              if "redis_db" in r]})
+        if self.shared is not None and self.leg_time and self.leg_time[1]:
+            figures = self.shared.figures(*self.leg_time)
+            # The sampler reconnects to keep polling, and the broker counts each such slot as a client.
+            # Subtracting what the harness itself admits to is what leaves the leg's real figure.
+            entry["connections_opened"] -= figures["sampler_reconnections"]
+            entry.update(figures)
+            entry["dbs_taken_at_audit"] = list(self.shared.used)
+        self.report["redis"] = entry
+        self.redis_conn.close()
+        self.redis_conn = None
 
     def _ping(self):
         try:
@@ -686,9 +1035,10 @@ class Engine:
             (self.dir / "hold").write_text("held")
         detail = dict(action() or {})
         self.settle({k: v + before[k] for k, v in expect_self.items()})
-        if decl or extra_bound(name) is not None:
-            # A bounded leg waits for the same reason: the figure filed there has to be the settled
-            # count, so the bound grades the engine rather than the sample timing.
+        if decl:
+            # A leg with a declared divergence is quiesced before it is counted: `divergence_explained`
+            # compares whole row multisets, so it has to grade the settled launch total rather than
+            # whatever had landed inside a trailing sleep.
             self.quiesce(kinds)
         delta = {k: len(self.entered(k)) - before[k] for k in kinds}
         fresh = {k: self.entered(k)[before[k]:] for k in kinds}
@@ -771,12 +1121,11 @@ class Engine:
                "answer_order": jsort(detail.pop("answer_order", [])),
                "list_by_id": jsort([[v["status"], v["count"], v["items"]] for v in by_id])}
         row["match"] = expectation_ok(row)
-        # Filed whether or not the leg is exempted: the figure a run actually reached is the evidence
-        # a later round grades, and the bound above only says how much excess still lets it pass.
+        # Filed whether or not the leg matched: the figure a run actually reached is the evidence a
+        # later round grades, and a zero excess is the claim that the target was hit exactly.
         row["launch_excess"] = {k: delta.get(k, expect_self.get(k, 0)) - expect_self.get(k, 0)
                                 for k in COUNT_KINDS
                                 if delta.get(k, expect_self.get(k, 0)) != expect_self.get(k, 0)}
-        row["launch_extra_bound"] = extra_bound(name)
         row["detail"] = detail
         self.report["legs"].append(row)
         return row
@@ -791,9 +1140,9 @@ def wanted(name):
     return not ONLY or any(part in name for part in ONLY)
 
 
-def run_engine(name, binary, args, out, with_worker=True):
+def run_engine(name, binary, args, out, with_worker=True, shared=None):
     engine = Engine(name, binary, args.worker, args.redis, out, args.node, with_worker,
-                    args.publish_seconds)
+                    args.publish_seconds, shared=shared)
     if ONLY:
         real_leg = engine.leg
 
@@ -1213,6 +1562,103 @@ def leg_no_worker(engine):
                                              and payload.get("sid") == same_sid)}})
 
 
+def redis_config_claims(report, claim):
+    """What the leg's own generated config and its worker say about Redis, against the layout.
+
+    `main.json` is the file the server process actually read and the `ready` row is the worker's own
+    report of the keyspace it subscribed on, so this pair is the leg's account of where it ran - not the
+    receipt's bookkeeping about it. A shared run whose configs all still say db 0 is a run where the mode
+    quietly did nothing, and that has to be visible rather than merely untested.
+    """
+    audit = report.get("redis") or {}
+    try:
+        config = json.loads(Path(audit["config"]).read_text())["redis"]
+    except (OSError, TypeError, ValueError, KeyError) as error:
+        return {"ok": False, "error": "%s: %s" % (type(error).__name__, error)}
+    return {
+        "ok": (config.get("db") == claim["db"] and audit.get("db") == claim["db"]
+               and audit.get("owned") == claim["owned"]
+               and str(config.get("address", "")).rpartition(":")[2] == str(audit.get("port"))
+               and bool(audit.get("worker_reported_dbs"))
+               and all(db == claim["db"] for db in audit["worker_reported_dbs"])),
+        "address": config.get("address"), "config_db": config.get("db"),
+        "layout_db": claim["db"], "broker": claim["broker"],
+        "worker_reported_dbs": audit.get("worker_reported_dbs"),
+    }
+
+
+def redis_audit(receipt, layout, mode):
+    """Fold the per-leg Redis figures into the one number that separates the modes.
+
+    How many brokers the run really talked to: four in `isolated`, one in `shared`, with a distinct
+    keyspace per leg either way. The per-leg connection figures are filed beside it because they are what
+    a reader uses to see the legs were the broker's only clients - the condition that makes sharing one
+    without cross-talk sound at all.
+    """
+    per = {name: rep.get("redis") or {} for name, rep in receipt["engines"].items()}
+    ports = sorted({str(a.get("port")) for a in per.values() if a.get("port")})
+    dbs = sorted({a.get("db") for a in per.values() if a.get("db") is not None})
+    keys = ("port", "db", "owned", "mode", "connections_opened", "connected_clients_start",
+            "connected_clients_end", "connected_clients_peak", "samples", "still_up_after_stop")
+    return {
+        "mode": mode, "legs": len(per), "brokers": len(ports), "broker_ports": ports,
+        "keyspaces": sorted("%s:%s" % (a.get("port"), a.get("db")) for a in per.values()),
+        "distinct_keyspaces": len({(a.get("port"), a.get("db")) for a in per.values()}),
+        "per_leg": {name: {k: a.get(k) for k in keys} for name, a in per.items()},
+        # A leg that recorded no connection figure at all is an audit that never ran, which is worse than
+        # a bad number because it reads as an empty one.
+        "every_leg_audited": bool(per) and all(
+            isinstance(a.get("port"), int) and isinstance(a.get("connections_opened"), int)
+            and a["connections_opened"] > 0 for a in per.values()),
+        "mode_held": (len(ports) == len(per) and dbs in ([0], [])) if mode == "isolated"
+                     else (len(ports) == 1 and len(dbs) == len(per)),
+        "no_leg_stopped_the_broker": mode == "isolated" or all(
+            a.get("still_up_after_stop") for a in per.values()),
+        "layout_dbs": sorted(claim["db"] for claim in layout.values()),
+    }
+
+
+def keyspace_isolation(shared):
+    """Did the broker's keyspaces match the layout? Only a shared run can answer that, and only once the
+    broker has been censused - a per-leg process cannot leak into a neighbour it cannot reach.
+
+    Both directions are graded: a keyspace no leg was handed must hold nothing (that is a client outside
+    the run, or a leg that wrote where it was not told to), and a keyspace a leg *was* handed must hold
+    something by the time the broker is censused - a handed keyspace that stayed empty means the mode
+    produced no observable per-leg state, which is exactly what the audit is there to rule out.
+    """
+    sizes = shared.get("db_sizes")
+    if not isinstance(sizes, list):
+        return {"keyspaces_match_layout": False, "db_sizes": sizes}
+    handed = set(shared.get("dbs_handed_out") or [])
+    return {
+        "db_sizes": sizes, "dbs_handed_out": sorted(handed),
+        "keyspaces_match_layout": all(bool(n) == (i in handed) for i, n in enumerate(sizes)),
+    }
+
+
+def redis_verdict(receipt):
+    """The mode is a claim about isolation, so it is part of the verdict rather than a comment on it.
+
+    Anything below failing means the run did not do what `--redis-mode` said: the legs shared a broker
+    when they were graded on separate ones (or the reverse), a leg's own config named a keyspace the
+    layout never gave it, a leg stopped a broker it only borrowed, a keyspace nobody was handed ended up
+    holding keys, or a keyspace a leg was handed stayed empty.
+    """
+    redis = receipt.get("redis") or {}
+    audit = redis.get("audit")
+    if not audit:
+        return receipt["status"]
+    bad = [k for k in ("mode_held", "every_leg_audited", "no_leg_stopped_the_broker",
+                       "keyspaces_match_layout") if audit.get(k) is False]
+    bad += ["config:" + name for name, claim in (redis.get("layout") or {}).items()
+            if not (claim.get("config_matches") or {}).get("ok")]
+    if bad:
+        redis["verdict_failures"] = sorted(bad)
+        return "FAIL"
+    return receipt["status"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--go", type=Path)
@@ -1223,6 +1669,12 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--publish-seconds", type=int, default=12,
                         help="how long each browser session keeps publishing")
+    parser.add_argument("--redis-mode", choices=("isolated", "shared"), default="isolated",
+                        help="isolated (the default, and what every graded receipt so far used) runs "
+                             "one throwaway broker per engine leg; shared runs one broker for the whole "
+                             "execution and gives each leg its own redis.db keyspace. Legs are sequential "
+                             "either way: Redis pub/sub spans db indexes, so PSRPC would cross legs in a "
+                             "parallel runner")
     parser.add_argument("--skip-no-worker", action="store_true")
     parser.add_argument("--legs", help="debug only: run legs whose name contains one of these "
                                        "comma-separated substrings; a filtered run is not a receipt")
@@ -1254,21 +1706,47 @@ def main():
                "engines": {}, "scope": "Automatic recording through the normal Redis-configured "
                                        "launch chain with a generated PSRPC Egress worker. "
                                        "Not the real livekit-egress recorder binary."}
+    # Written before any leg runs, so a receipt that dies on the first one still says which mode it was
+    # asked for. `layout` is the claim; `redis_config_claims` is where each leg's own generated config and
+    # its worker's `ready` row are checked against it.
+    binaries = {"rust": args.rust, "go": args.go, "rust-no-worker": args.rust,
+                "go-no-worker": args.go}
+    names = [n for n in LEG_NAMES if not (args.skip_no_worker and n not in WORKER_LEGS)]
+    layout = redis_layout(args.redis_mode, names)
+    receipt["redis"] = {"mode": args.redis_mode, "layout": layout}
     (out / "execution.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    shared = None
+    if args.redis_mode == "shared":
+        shared = SharedRedis(args.redis, out)
+        shared.start()
+        receipt["redis"]["shared"] = {"port": shared.port, "pid": shared.proc.pid,
+                                      "databases": shared.report["databases"],
+                                      "dir": str(shared.dir)}
+        (out / "execution.json").write_text(json.dumps(receipt, indent=2) + "\n")
     try:
-        for name, binary in (("rust", args.rust), ("go", args.go)):
-            receipt["engines"][name] = run_engine(name, binary.resolve(), args, out)
+        for name in names:
+            report = run_engine(name, binaries[name].resolve(), args, out,
+                                with_worker=name in WORKER_LEGS, shared=shared)
+            receipt["engines"][name] = report
+            receipt["redis"]["layout"][name]["config_matches"] = redis_config_claims(
+                report, layout[name])
             (out / "execution.json").write_text(json.dumps(receipt, indent=2) + "\n")
-        if not args.skip_no_worker:
-            for name, binary in (("rust-no-worker", args.rust), ("go-no-worker", args.go)):
-                receipt["engines"][name] = run_engine(name, binary.resolve(), args, out,
-                                                      with_worker=False)
-                (out / "execution.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        # Filed before `compare` so the vacuity gate can require it: a run that never audited its brokers
+        # cannot claim a mode.
+        receipt["redis"]["audit"] = redis_audit(receipt, layout, args.redis_mode)
         compare(receipt)
     except Exception as error:
         receipt["status"] = "FAIL"
         receipt["error"] = type(error).__name__ + ": " + str(error)
     finally:
+        if shared is not None:
+            receipt["redis"]["shared"].update(shared.finish())
+            if receipt["redis"].get("audit") is not None:
+                receipt["redis"]["audit"].update(keyspace_isolation(receipt["redis"]["shared"]))
+        if receipt["status"] in ("PASS", "PASS_WITH_DIFF"):
+            # Graded after the broker is gone because the figure it needs is the final keyspace census, but
+            # still a verdict: a shared run whose legs left keys in a db nobody was given is not a pass.
+            receipt["status"] = redis_verdict(receipt)
         text = json.dumps(receipt, indent=2) + "\n"
         (out / "execution.json").write_text(text.replace(SECRET, "<synthetic-secret>"))
     print(json.dumps({"status": receipt["status"], "parity": receipt.get("parity"),
@@ -1415,19 +1893,21 @@ def compare(receipt):
                                         or l["leg"] == "recorder-publish-policy"),
         "parity_matrix_populated": len(checks) >= 200 and not any(
             v == "missing on one engine" for v in checks.values()),
+        # Which Redis topology the run actually used is graded outside this block, by `redis_verdict`: it
+        # needs the final keyspace census, which only exists once the broker has been stopped, and that
+        # happens after the verdict below is written.
     }
     expect_all = all(expectation_ok(l) for e in engines.values() for l in e["legs"])
     exits_clean = all(not e.get("forced") and e.get("ports_released") and "error" not in e
                       and all(v == 0 for v in e.get("exits", {}).values())
                       for e in engines.values())
     receipt["expectations_met"] = expect_all
-    # Every launch count that did not land on the oracle figure, per engine and per leg, with the
-    # tolerance that let it pass (or `null` where the target is exact). This is what keeps an exempted
-    # leg's variance visible instead of merely unstated.
+    # Every launch count that did not land on its target, per engine and per leg, with the target it
+    # was judged against. This keeps a missed expectation visible as a figure rather than only as a
+    # failed column.
     receipt["launch_excess"] = [
         {"engine": side, "leg": l["leg"], "excess": l["launch_excess"],
-         "bound": l.get("launch_extra_bound"), "expect_self": l.get("expect_self"),
-         "delta": l["delta"]}
+         "expect_self": l.get("expect_self"), "delta": l["delta"]}
         for side, e in engines.items() for l in e["legs"] if l.get("launch_excess")]
     receipt["release_clean"] = exits_clean
     witnesses = all(receipt["vacuity"].values())
@@ -1593,16 +2073,16 @@ def selftest():
         return {"legs": list(legs), "ports_released": True, "exits": {"main": 0}, **over}
 
     def rejoin_row(**over):
-        """A row shaped like the same-identity rejoin leg: two SDK sessions under one identity, so the
-        oracle target is two participant/track pairs and the candidate's is that plus its excess. The
-        leg carries the nine-entry count exemption, which is what the bound below reads."""
+        """A row shaped like the same-identity rejoin leg: two SDK sessions under one identity, each
+        of which reaches the oracle's one participant/track pair. C368-l fixed the re-publish that made
+        this leg's counts move run to run, so it carries no exemption and no bound: its target is the
+        oracle figure exactly, in both directions."""
         base = {"leg": "sdk-rejoin-same-identity",
                 "expect": {"participant": 2, "track": 2, "room_composite": 0},
                 "expect_self": {"participant": 2, "track": 2, "room_composite": 0},
-                "delta": {"participant": 4, "track": 4, "room_composite": 0},
-                "entered": {"participant": ['{"kind": "participant"}'] * 4,
-                            "track": ['{"kind": "track"}'] * 4},
-                "launch_excess": {"participant": 2, "track": 2}, "launch_extra_bound": 2}
+                "delta": {"participant": 2, "track": 2, "room_composite": 0},
+                "entered": {"participant": ['{"kind": "participant"}'] * 2,
+                            "track": ['{"kind": "track"}'] * 2}}
         return row(**{**base, **over})
 
     twin = [row(leg="leg%d" % i) for i in range(10)] + [held_row(), recorder_row(), rejoin_row()]
@@ -1611,11 +2091,11 @@ def selftest():
     HELD = next(i for i, l in enumerate(twin) if l["leg"] == "held")
     REC = next(i for i, l in enumerate(twin) if l["leg"] == "recorder-active-recording")
     pair = [row(leg="nw%d" % i) for i in range(2)]
-    # These fixtures carry the three named legs they grade plus ten numbered ones, so the exemptions
-    # filed for the other real legs would all read `uncompared_exemptions` and every status assertion
-    # below would fail for the wrong reason. Prune to the legs the fixtures actually contain and put the
-    # rest back on return; the rule itself is graded by `unexercised_exemption_is_not_pass`, which adds
-    # its own name for a leg no fixture has, and by `the_bound_needs_its_exemption`, which removes them.
+    # These fixtures carry the three named legs they grade plus ten numbered ones, so an exemption
+    # filed for a real leg no fixture contains would read `uncompared_exemptions` and every status
+    # assertion below would fail for the wrong reason. Prune to the legs the fixtures actually contain
+    # and put the rest back on return; the rule itself is graded by `unexercised_exemption_is_not_pass`,
+    # which adds its own name for a leg no fixture has.
     filed_exemptions = dict(NON_COMPARABLE)
     NON_COMPARABLE.clear()
     NON_COMPARABLE.update({k: v for k, v in filed_exemptions.items()
@@ -1934,40 +2414,16 @@ def selftest():
     finally:
         del NON_COMPARABLE[("recorder-never-ran", "api")]
 
-    # The bounded launch target is the per-engine half of the nine exemptions, so it is graded the same
-    # way: an excess the round sighted passes, an excess it never saw fails, a shortfall fails, the
-    # non-count kinds stay exact, and the bound does not outlive the exemption that created it.
-    def excess_receipt(delta):
-        one = copy.deepcopy(twin)
-        for one_row in one:
-            if one_row["leg"] == "sdk-rejoin-same-identity":
-                one_row["delta"] = dict(one_row["delta"], **delta)
-        return {"engines": {"rust": engine(one), "go": engine(one),
-                            "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
-
-    for label, delta, want in (
-            ("bounded_launch_excess_still_passes", {"participant": 4, "track": 4}, "PASS"),
-            ("launch_excess_beyond_the_bound_fails", {"participant": 5, "track": 5}, "FAIL"),
-            ("a_missing_launch_still_fails_under_the_bound", {"participant": 1, "track": 2}, "FAIL")):
-        receipt = excess_receipt(delta)
-        compare(receipt)
-        filed_leg = next(l for l in receipt["engines"]["rust"]["legs"]
-                         if l["leg"] == "sdk-rejoin-same-identity")
-        results[label] = receipt["status"] == want and bool(filed_leg["launch_excess"])
-
-    results["the_bound_leaves_room_composite_exact"] = not expectation_ok(
-        rejoin_row(delta={"participant": 4, "track": 4, "room_composite": 1}))
-
-    filed = dict(NON_COMPARABLE)
-    try:
-        for field in COUNT_COLUMNS:
-            NON_COMPARABLE.pop(("sdk-rejoin-same-identity", field), None)
-        results["the_bound_needs_its_exemption"] = (
-            extra_bound("sdk-rejoin-same-identity") is None
-            and not expectation_ok(rejoin_row()))
-    finally:
-        NON_COMPARABLE.clear()
-        NON_COMPARABLE.update(filed)
+    # With the exemption and the bound gone, the rejoin leg's own target is exact in both directions:
+    # the oracle figure passes, a pair over it fails, a pair short of it fails, and the kind that is
+    # not a launch kind is graded by the same rule.
+    results["rejoin_launch_excess_fails"] = not expectation_ok(
+        rejoin_row(delta={"participant": 3, "track": 3, "room_composite": 0}))
+    results["rejoin_missing_launch_fails"] = not expectation_ok(
+        rejoin_row(delta={"participant": 1, "track": 1, "room_composite": 0}))
+    results["rejoin_leaves_room_composite_exact"] = not expectation_ok(
+        rejoin_row(delta={"participant": 2, "track": 2, "room_composite": 1}))
+    results["rejoin_oracle_figure_passes"] = expectation_ok(rejoin_row())
 
     import copy
     missed = copy.deepcopy(twin)
@@ -2177,12 +2633,6 @@ def selftest():
     # the synthetic entry the divergence guards use as well as on every committed one.
     results["declarations_are_well_formed"] = well_formed(synthetic_divergence()) and all(
         well_formed(decl) for decl in DIVERGENCE.values())
-    # A bound that names a leg without the exemption is a bound that never applies, so the shipped
-    # entries are checked against the dict that creates them rather than only against a fixture.
-    results["bounds_are_tied_to_their_exemptions"] = all(
-        bound > 0 and counts_exempt(leg) and extra_bound(leg) == bound
-        and all((leg, field) in NON_COMPARABLE for field in COUNT_COLUMNS)
-        for leg, bound in LAUNCH_EXTRA_BOUND.items())
     # Port reservation is graded in-process, with no server started, because the property the run
     # depends on is about this process holding a number: an allocation that hands the port back the
     # moment it is read is exactly the race that cost c368k-pair13 its oracle.
@@ -2209,6 +2659,114 @@ def selftest():
             strays(n, reserved, n == "udp") for n in reserved)
     finally:
         release_ports(held)
+    # ---------- the Redis mode claim --------------------------------------
+    # `--redis-mode` is a claim about isolation, so it is graded rather than merely filed. The ways it can
+    # be quietly wrong are: a mode that never changes the topology, a leg that stops the broker it only
+    # borrowed, a leg whose own config names a keyspace the layout never gave it, a worker left on db 0
+    # while its server runs elsewhere, an audit that recorded nothing, and keys left in a keyspace nobody
+    # was handed. Each of those must turn the verdict below from PASS into FAIL.
+    cfg_dir = Path(os.environ.get("TMPDIR", "/tmp")) / ("harness-redis-selftest-%d" % os.getpid())
+    cfg_dir.mkdir(exist_ok=True)
+    seq = []
+
+    def redis_leg(port, db, owned, worker_dbs=None, **over):
+        """One leg's filed figures, shaped exactly as `Engine.audit_redis` writes them.
+
+        Writes the `main.json` it points at too, because the claim being graded is the one read off that
+        file - a fixture that only carried the receipt's own numbers would grade nothing. `worker_dbs`
+        overrides the worker's own report under the name the receipt files it with, so a guard that leaves
+        it alone cannot be mistaken for one that changed it.
+        """
+        seq.append(1)
+        config_db = over.pop("config_db", db)
+        cfg = cfg_dir / ("cfg-%d.json" % len(seq))
+        cfg.write_text(json.dumps({"redis": {"address": "127.0.0.1:%s" % port, "db": config_db}}))
+        entry = {"port": port, "db": db, "owned": owned,
+                 "mode": "isolated" if owned else "shared", "config": str(cfg),
+                 "connections_opened": 6, "connected_clients_start": 3, "connected_clients_end": 7,
+                 "still_up_after_stop": True, "seconds": 40.0,
+                 "worker_reported_dbs": [db] if worker_dbs is None else worker_dbs}
+        if not owned:
+            entry.update({"connected_clients_peak": 9, "samples": 160, "sampler_held": 1,
+                          "sampler_reconnections": 0, "dbs_taken_at_audit": [0, 1, 2, 3]})
+        entry.update(over)
+        return entry
+
+    def redis_run(mode, legs, shared=None):
+        """A whole receipt: the layout the mode promised, the legs' own claims, and the folded audit."""
+        layout = redis_layout(mode, LEG_NAMES)
+        engines = {name: engine(twin, redis=a) for name, a in zip(LEG_NAMES, legs)}
+        for name in LEG_NAMES:
+            layout[name]["config_matches"] = redis_config_claims(engines[name], layout[name])
+        audit = redis_audit({"engines": engines}, layout, mode)
+        if shared is not None:
+            audit.update(keyspace_isolation(shared))
+        return {"status": "PASS", "engines": engines,
+                "redis": {"mode": mode, "layout": layout, "audit": audit, "shared": shared}}
+
+    ISOLATED = [redis_leg(7000 + i, 0, True) for i in range(4)]
+    SHARED = [redis_leg(7000, i, False) for i in range(4)]
+    SHARED_BROKER = {"db_sizes": [3, 3, 3, 3] + [0] * 12, "dbs_handed_out": [0, 1, 2, 3]}
+    results["isolated_layout_gives_each_leg_its_own_broker"] = all(
+        c["owned"] and c["db"] == 0 and c["broker"] == n
+        for n, c in redis_layout("isolated", LEG_NAMES).items())
+    results["shared_layout_gives_each_leg_its_own_keyspace"] = (
+        len({c["db"] for c in redis_layout("shared", LEG_NAMES).values()}) == 4
+        and len({c["broker"] for c in redis_layout("shared", LEG_NAMES).values()}) == 1
+        and not any(c["owned"] for c in redis_layout("shared", LEG_NAMES).values()))
+
+    def layout_refuses(mode, count):
+        try:
+            redis_layout(mode, ["leg%d" % i for i in range(count)])
+            return False
+        except AssertionError:
+            return True
+
+    results["shared_layout_refuses_more_legs_than_databases"] = layout_refuses("shared", REDIS_DBS + 1)
+    results["isolated_layout_never_runs_out_of_databases"] = not layout_refuses("isolated", REDIS_DBS + 5)
+    results["only_an_owning_leg_claims_the_brokers_port"] = (
+        leg_ports(True)[0] == "redis" and "redis" not in leg_ports(False)
+        and set(leg_ports(False)) == set(LEG_PORTS) and all(
+            ("redis" in reserved) == owns for owns, reserved in
+            ((True, RESERVED_PORTS), (False, LEG_PORTS))))
+    iso, sha = redis_run("isolated", ISOLATED), redis_run("shared", SHARED, SHARED_BROKER)
+    results["both_clean_modes_pass_their_own_audit"] = (
+        redis_verdict(iso) == "PASS" and redis_verdict(sha) == "PASS")
+    results["the_two_modes_audited_differently"] = (
+        (iso["redis"]["audit"]["brokers"], sha["redis"]["audit"]["brokers"]) == (4, 1)
+        and iso["redis"]["audit"]["distinct_keyspaces"] == sha["redis"]["audit"]["distinct_keyspaces"]
+        == 4)
+    # Each failure below is one mutation of the clean shared run; the pair of assertions around it is what
+    # keeps a guard from passing because the audit function always says no.
+    results["shared_collapsing_to_one_keyspace_is_not_pass"] = (
+        redis_verdict(redis_run("shared", [redis_leg(7000, 0, False) for _ in range(4)],
+                               SHARED_BROKER)) == "FAIL")
+    results["isolated_collapsing_to_one_broker_is_not_pass"] = (
+        redis_verdict(redis_run("isolated", [redis_leg(7000, 0, True) for _ in range(4)])) == "FAIL")
+    results["a_leg_stopping_the_shared_broker_is_not_pass"] = (
+        redis_verdict(redis_run("shared", SHARED[:1]
+                                + [redis_leg(7000, 1, False, still_up_after_stop=False)]
+                                + SHARED[2:], SHARED_BROKER)) == "FAIL")
+    results["a_config_naming_another_keyspace_is_not_pass"] = (
+        redis_verdict(redis_run("shared", SHARED[:2] + [redis_leg(7000, 2, False, config_db=0)]
+                                + SHARED[3:], SHARED_BROKER)) == "FAIL")
+    results["a_worker_left_on_the_default_keyspace_is_not_pass"] = (
+        redis_verdict(redis_run("shared", SHARED[:1] + [redis_leg(7000, 1, False, worker_dbs=[0])]
+                                + SHARED[2:], SHARED_BROKER)) == "FAIL")
+    results["a_leg_with_no_connection_figure_is_not_pass"] = (
+        redis_verdict(redis_run("shared", SHARED[:3] + [redis_leg(7000, 3, False,
+                                                                 connections_opened=0)],
+                                SHARED_BROKER)) == "FAIL")
+    results["keys_in_an_untouched_keyspace_are_not_pass"] = (
+        redis_verdict(redis_run("shared", SHARED,
+                                {"db_sizes": [3, 3, 3, 3, 7] + [0] * 11,
+                                 "dbs_handed_out": [0, 1, 2, 3]})) == "FAIL")
+    # The other direction of the same census: db 1 was handed to a leg and holds nothing, so the shared
+    # run produced no per-leg state to audit. Fatal, and checked through the verdict as well as the figure.
+    EMPTY_HANDED = {"db_sizes": [3, 0, 3, 3] + [0] * 12, "dbs_handed_out": [0, 1, 2, 3]}
+    results["a_handed_keyspace_that_stayed_empty_is_a_finding"] = (
+        keyspace_isolation(EMPTY_HANDED)["keyspaces_match_layout"] is False
+        and redis_verdict(redis_run("shared", SHARED, EMPTY_HANDED)) == "FAIL")
     NON_COMPARABLE.clear()
     NON_COMPARABLE.update(filed_exemptions)
     return results

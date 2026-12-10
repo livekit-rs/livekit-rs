@@ -8,9 +8,12 @@ protocol-level test cannot: does `CreateRoom`, a named preset, a JWT-carried
 launcher in the built server, and does the server then answer the same public
 reads as Go.
 
-Each engine owns its Redis (`--save no --appendonly no`), its Egress worker, its
+By default each engine leg owns its Redis (`--save "" --appendonly no`), its Egress worker, its
 webhook sink and its server process, on ephemeral ports, with `node_ip:
-127.0.0.1` and TURN disabled. Nothing is shared between the two runs. The ports are
+127.0.0.1` and TURN disabled. Nothing is shared between the two runs. `--redis-mode shared`
+relaxes the first clause only: one broker the harness starts and keeps for the whole run, each leg
+on its own db index with a keyspace flushed at hand-out — and the run grades which topology it
+actually got, per leg, rather than trusting the flag (see the Redis section). The ports are
 *reserved* rather than merely sampled: `reserve_ports` keeps each probe socket bound until
 the launch that needs it closes it, because on a host running several rounds at once a
 number that was read free and then let go is routinely taken by someone else before the
@@ -49,7 +52,7 @@ Grade the grader first — it starts nothing:
 python3 -I -B run-owned.py --selftest-parity
 ```
 
-Fifty-two guards must print `"status": "PASS"`. They prove the parity matrix rejects
+Sixty-five guards must print `"status": "PASS"`. They prove the parity matrix rejects
 a mutated witness, a missed expectation, an empty run, a missing leg set, an
 absent leg name, an ACTIVE window that never held anything and a recorder series
 that never sighted a recorder, that `Engine.listing` really is
@@ -64,16 +67,17 @@ of its leg, and an exemption that stops being exercised blocks `PASS`. Six more
 grade the declared-divergence rules (below): allowed and filed, refused when the
 leg now agrees, refused when the extra rows are not whole duplicate launches,
 refused on the undeclared side, refused outside the columns it names, and the
-committed entries themselves checked for shape. Six grade the bounded launch target that
-goes with the exempted leg: the sighted excess passes, a larger one fails, a shortfall
-fails, `room_composite` stays exact, the bound disappears with the exemption it belongs
-to, and every committed bound is checked against the dict that creates it. Two grade the
+committed entries themselves checked for shape. Four grade the rejoin leg's launch target
+now that it is exact again: the oracle figure passes, a pair over it fails, a pair short of
+it fails, and `room_composite` stays exact whatever the launch kinds do. Two grade the
 port reservation: a number `reserve_ports` returns must be genuinely bound by this process
 until the launch that needs it (a plain bind of the same address must fail), and it must be
 free again after `release_ports`.
 
-Twenty-three guards join the twenty-nine the last harness commit left, and thirteen of them
-belong to the published-identity figure rather than to the launch
+Twenty-one guards joined the twenty-nine the C368-k harness commit left; C368-l replaced six
+of them — the bounded-launch-target group — with the four exact-target guards above, and fifteen
+more arrived with the Redis modes (see below), so the delivered tree carries sixty-five.
+Thirteen belong to the published-identity figure rather than to the launch
 counts, because that figure is what the round's Rust fix moves: the wire codec list the
 browser's own `outbound-rtp` stats name, the payload order of the publisher's `m=audio`
 line, the order the server answered with, the participant row read while the publisher was
@@ -84,18 +88,24 @@ differs on **no other** column, which is what separates "the server promoted its
 in the answer text" from "the receiver prefers it".
 
 `livekit-docs/server/evidence/<date>/<slot>/derive/plant_grader.py` then breaks the
-harness on purpose (twenty-three plants: a blanket exemption, a normaliser that swallows every
+harness on purpose (twenty-nine plants: a blanket exemption, a normaliser that swallows every
 identity figure, a leg-wide exemption, an ignored unexercised exemption, a dropped
 row count, a flattened repair SSRC, an unchecked extra-launch shape, an unexplained
 difference inside a declared leg, a stale declaration kept, an intersection that hides the
 undeclared side's delta keys, an empty read credited with rows, an ungraded offer order, an
 ungraded answer order, a run that files no SDP at all, the three ways the participant
 mask can be widened — applied to every read, extended onto the published codec, or inherited
-by the during-session read — the four ways the launch bound can be wrong (removed,
-made infinite, kept after its exemption is deleted, or stretched over a kind no filed
-variance ever covered), and the two ways a port reservation can be wrong: handed back the
-moment it is read, which is the race that cost `c368k-pair13` its oracle, and never handed
-back at all) and shows `selftest()` rejects each one by the guard whose
+by the during-session read — the three ways the rejoin leg's exact launch target can be wrong
+(turned into a floor, which is this round's defect: a re-publish that starts a second pair;
+turned into a ceiling, which is the direction a server that never fires `hasPublished` fails
+in and the reason the old bound kept the oracle figure as a floor; or allowed to skip a kind),
+a run whose expectation gate stops reading the legs at all, the two ways a port reservation can
+be wrong (handed back the moment it is read, which is the race that cost `c368k-pair13` its
+oracle, and never handed back at all), and the six ways the Redis modes can be wrong: a shared
+layout that hands every leg the same keyspace, a topology claim that stops being compared to the
+promise, a broker a leg was allowed to stop, a keyspace census that always agrees, a worker whose
+reported keyspace is no longer read against the layout, and a leg whose audit filed no connection
+figure at all) and shows `selftest()` rejects each one by the guard whose
 judgement it destroyed.
 
 Full paired run (~20 minutes, four engine starts):
@@ -111,6 +121,55 @@ python3 -I -B run-owned.py \
 run can never satisfy the vacuity gate and is never a receipt.
 `--publish-seconds` (default 12) sets how long each browser session publishes.
 `--skip-no-worker` drops the two worker-less legs.
+`--redis-mode {isolated,shared}` (default `isolated`) chooses how the four legs get their
+Redis; the next section is about what each mode promises and what the run files to prove it.
+
+## Redis topology: `--redis-mode {isolated,shared}`
+
+`isolated` is what every graded paired receipt of this harness has used: each of the four
+legs starts its own `redis-server` on its own reserved free port and stops it with the leg,
+so no two engines can see each other's keys, room docs or PSRPC rows.
+
+`shared` starts one broker for the whole run on one reserved port (`--bind 127.0.0.1 --save ""
+--appendonly no --databases 16`), hands each leg a flushed keyspace — `SELECT <db>` then
+`FLUSHDB ASYNC` on one connection, because `SELECT` is connection state — and keeps that
+process up until the last leg has stopped. `CONFIG GET databases` is read back and asserted
+before the run goes on, so a build with fewer databases than legs cannot silently collapse
+two legs onto one keyspace. The leg's generated config carries `"redis": {"db": <index>}` and
+the probe worker is launched with `WORKER_REDIS_DB` set to the same index.
+
+Sharing is sound here only because the legs run **sequentially**. PSRPC's Redis bus
+(`protocol/rpc` → `psrpc/pkg/bus/redisbus`) is plain Pub/Sub, and Pub/Sub channels are global
+across db indexes — there is no bus namespace knob — so two engines attached at the same time
+would answer each other's `StartEgress`. That is why `db` separation is paired with the
+sequential schedule instead of offered as general isolation, why `redis_layout` refuses a
+shared run with more legs than `REDIS_DBS`, and why the worker needs its own
+`WORKER_REDIS_DB`: a worker left on db 0 listens on a different keyspace than its leg's server
+and never sees the request.
+
+The mode is graded, not merely filed. `receipt["redis"]` is written before any leg runs and
+carries the `mode`, the `layout` (which leg owns which broker and db, plus `config_matches` —
+that leg's own `main.json` and its worker's `ready` row read back against the layout), and
+then the folded `audit`: `brokers`/`broker_ports`, `keyspaces`/`distinct_keyspaces`,
+`per_leg`, and the gates. `per_leg` is what makes the choice auditable — for each leg its
+`port` (the `redis_port` it connected to), `db`, `owned`, `mode`, `connections_opened`,
+`connected_clients_start`/`_end`, and on a borrowed broker also `connected_clients_peak`, the
+sampler's `samples` and `sampler_reconnections`, and `still_up_after_stop`. Those numbers come
+from `INFO clients stats` read on one persistent RESP connection per leg:
+`connections_opened` is the leg's `total_connections_received` delta with the shared sampler's
+own reconnections subtracted (the offset is filed as `reading_connection` rather than
+silently dropped). `keyspaces_match_layout` is the broker-side census of every db index: one
+no leg was handed must be empty — which is also the proof no other client used the instance
+during the run — and one a leg *was* handed must not be.
+
+`redis_verdict` turns `mode_held`, `every_leg_audited`, `no_leg_stopped_the_broker` or
+`keyspaces_match_layout` reading false, or any leg whose `config_matches.ok` is false, into a
+run-level `FAIL` and files the list in `redis.verdict_failures`. Fifteen guards hold that
+rule over synthetic twins, and six plants of the harness — collapsing the shared layout onto
+one keyspace, forcing `mode_held`, forcing `no_leg_stopped_the_broker`, forcing
+`keyspaces_match_layout`, dropping the worker-keyspace claim, dropping the connection figure
+— are each rejected by the guard whose judgement they destroy, so the grading is
+load-bearing rather than decorative.
 
 The run writes `execution.json` beside per-engine `main.log`, `worker.jsonl`,
 `redis.log` and the browser scripts' JSONL output. Receipts in
@@ -127,7 +186,7 @@ binaries must be rebuilt from the recipes below.
 | `unknown-preset` | `CreateRoom{roomPreset:"nope"}` | rejected, nothing launched |
 | `sdk-preset-token` | WS join, `roomPreset` in JWT | composite + participant (+ every track the server received RTP for) |
 | `sdk-token-config` | WS join, `roomConfig.egress` in JWT | participant + track, held ACTIVE then listed |
-| `sdk-rejoin-same-identity` | two WS sessions, same identity, each session entering only after no publisher of that identity is listed | the oracle launches one participant/track pair per session; the candidate launches that many, one more, or two more depending on the run, so the leg's nine count/read columns are exempted, its own target is bounded at the +2 the series reached, and every run's figures are filed (see below) |
+| `sdk-rejoin-same-identity` | two WS sessions, same identity, each session entering only after no publisher of that identity is listed | one participant/track pair per session, exactly: `participant 2, track 2, room_composite 0`, no exemption and no bound on either engine (see below) |
 | `whip-preset-room` | WHIP, `roomPreset` in JWT | composite + participant + 2 tracks |
 | `whip-token-config` | WHIP, `roomConfig.egress` in JWT | participant + 2 tracks |
 | `whip-into-api-room` | WHIP into an API-created room | participant + 2 tracks |
@@ -202,19 +261,12 @@ it is already answering (`participant.go:1059-1109`, reached from the one-shot b
 exactly that pair, and both columns must agree on both engines: `neg`/`answer_order` for what
 was negotiated, `tracks`/`tracks_live` for what the room then reports.
 
-Ten columns are declared non-comparable, in code, each with its reason. One is
-`("recorder-active-recording", "api")`: those rows are `ListRooms`
+One column is declared non-comparable, in code, with its reason:
+`("recorder-active-recording", "api")`. Those rows are `ListRooms`
 samples taken on a wall-clock schedule, and Go refreshes the stored room doc every
 5 s (`room.go`, `roomUpdateInterval`) where Rust writes the flag when the grant lands,
-so the sample series differs in *timing*, not in outcome. The other nine are the
-`sdk-rejoin-same-identity` launch counts and its live read, named for the reason the next
-section states. Naming them there is not enough on its own: each engine also grades its own
-launch target, and that judgement gates the exit code, so the same leg's target is *bounded*
-rather than dropped — the oracle figure stays a floor and the ceiling is the excess the filed
-series reached (`LAUNCH_EXTRA_BOUND`, two pairs), with the run's own numbers filed in
-`launch_excess` either way. A leg that carries the bound is settled with `Engine.quiesce`
-before it is counted, so the bound grades the server rather than the sample timing, and it
-disappears the moment the nine entries do. Either way the run records a named pair as `excluded` (never silently
+so the sample series differs in *timing*, not in outcome. Naming a pair is not a way to
+look away: the run records it as `excluded` (never silently
 `same`), files the columns graded in its place, and still
 compares the derived figures: the whole `detail.recorder_series` timeline is filed for
 each engine and `detail.recorder_converged` — the sample where both engines agree the
@@ -222,72 +274,90 @@ publisher count reached the stored doc — is a graded column of its own.
 
 A real behavioural gap is a different kind of exception, so it is declared separately,
 per engine and per leg, in `DIVERGENCE`. Nine guards hold that rule over a synthetic entry,
-so it stays graded whatever the dict contains; the dict itself is **empty on this round's
-delivered tree** because the one shape it was written for has no fixed size:
+so it stays graded whatever the dict contains; the dict itself is **empty on the delivered
+tree, and it has to stay that way**:
 
 ```python
-DIVERGENCE = {}   # was: {("rust", "sdk-rejoin-same-identity"): {
-                  #   "delta": {"participant": 3, "track": 3},
-                  #   "extra": {"participant": 1, "track": 1}, ...}}
+DIVERGENCE = {}
 ```
 
-That entry said the same-identity SDK rejoin launches one extra participant/track pair on
-Rust, and five consecutive paired runs filed it as `divergent` — the shape held exactly:
-identical row shapes and statuses, multiplicity higher on the named side, witness columns
-scaled by the oracle's own per-launch cadence (two `CreateEgress`, one ACTIVE and one
-COMPLETE `UpdateEgress`, one by-id read and one webhook series per launch). Two things then
-moved. First, that entry had been grading a partly artificial row set: `sdk-rejoin-same-
-identity` reuses `sdk-token-config`'s room and identity, so its first session could be
-declared published by the earlier session's peer while that peer was still listed, and the
-second session could join before the server had finished removing the first. Waiting for no
-publisher of that identity to be listed before *every* session, which is what the leg does
-now, removed that artifact — and the launch count started moving instead of settling: none
-on the graded run after the fix, then two extra pairs on each of the three graded runs after
-that. (Two runs were stopped mid-way when the harness changed under them, so they filed no
-verdict.) So the
-figure itself has three observed values (+1, +0, +2) where the entry stated one, and the
-live read is unstable the same way: on two runs the first during-session read caught the
-rejoining peer still in `JOINED` with no tracks while the oracle's read already showed it
-`ACTIVE`, and on another it was the oracle's row that still carried the mute window.
-`detail.publish` names the cause, which sits on the publish side rather than in the
-recording chain: against Rust the publisher's own `localTrackPublished` handler fires two
-to four times per session (audio, video, audio, video, again) against exactly twice against
-the oracle, so the room is handed a second publication of each local track and auto-egress
-starts a pair for each. `crates/rtc-core/src/auto_egress.rs` mirrors Go's two memos
+The one shape this rule was written for — the same-identity SDK rejoin launching extra
+participant/track pairs on Rust — was real. An earlier round declared it as a `+1` figure and
+five consecutive paired runs filed it as `divergent` with the shape holding exactly: identical
+row shapes and statuses, multiplicity higher on the named side, witness columns scaled by the
+oracle's own per-launch cadence (two `CreateEgress`, one ACTIVE and one COMPLETE `UpdateEgress`,
+one by-id read and one webhook series per launch). Then the declaration stopped being tenable,
+and the reason was instructive. `sdk-rejoin-same-identity` had been reusing `sdk-token-config`'s
+room and identity, so its first session could be declared published by the earlier session's peer
+while that peer was still listed, and the second could join before the server had finished
+removing the first — the `+1` was grading that artifact. Once the leg waited for no publisher of
+the identity before *every* session, the artifact went and the count started moving instead: `+0`
+on one graded run, `+2` on each of the three after it (two more runs were stopped mid-way when the
+harness changed under them, so they filed no verdict), and the during-session live read was
+unstable the same way. An exact declaration cannot carry a figure with no exact value — it reads
+`DIFF` when the count grows and lands in `stale_divergences` when it shrinks, failing the run
+either way — so that round named the leg's nine count/read columns in `NON_COMPARABLE`, bounded the
+leg's own target at the `+2` the series reached, and wrote the deadline into the entry: delete
+those nine columns **and the bound** in the round that fixes the re-publish, rather than re-filling
+this dict.
+
+C368-l did exactly that, and the re-publish was not in the recording chain at all. `detail.publish`
+showed the publisher's own `localTrackPublished` handler firing two to four times per session
+against Rust and exactly twice against the oracle, i.e. the SDK re-published its local tracks; the
+extra launches were never duplicates of a live publication, because each of them named a participant
+sid and track sids the server had not seen before. Instrumenting the browser session (patching
+`window.WebSocket` and `window.RTCPeerConnection`, logging every SDK event with its sid) showed why,
+and showed it needs no rejoin: one browser session, and one `QUALITY_WINDOW` after join the room
+reports `connectionQuality: LOST` for the publisher, which is what the web client's
+`lostQualityTimeout` watches for — ten seconds of LOST while publishing is a full reconnect
+(`RR_PUBLISHER_FAILED`), so the signaling socket closes, the identity gets a fresh participant sid,
+and `republishAllTracks` hands the room a new publication of every local track. Each of those
+publications legitimately starts its own participant/track pair, so the count was never going to be
+stable while the quality figure was wrong. `crates/rtc-core/src/auto_egress.rs` mirrors Go's two memos
 faithfully (`hasPublished` and `launchedTrackEgresses`, both cleared by
-`RemoveParticipant` at `room.go:1431`), so nothing here is explained by the lifecycle model.
+`RemoveParticipant` at `room.go:1431`), so nothing here was explained by the lifecycle model.
 
-An exact declaration cannot carry a figure with no exact value: it reads `DIFF` when the
-count grows, which is what the pair8 receipt filed here shows, and
-`stale_divergences` when it shrinks, which is what pair7 shows. Either way the run fails,
-so the shipped harness names those nine columns in `NON_COMPARABLE`, bounds the leg's own
-launch target at the +2 that series reached, files each paired run's numbers in `entered`,
-`detail.publish` and `launch_excess`, and hands the re-publish to
-SPEC-0077 C368-l — whose round should **delete those nine entries and the bound** rather than
-re-fill this dict, because the columns return to grading only once the count is reproducible.
-The bound is the cost of that choice, stated plainly: a run where Rust launches one or two
-extra pairs passes, and a run where it launches none, three, or fewer than the oracle would
-fail. What the exemption cannot do is hide the figure — every paired receipt this round files
-carries it.
+The gap sat in `crates/rtc-media/src/quality.rs`. The SDK publisher negotiates a video up-track it
+never sends bytes on (the browser's own `outbound-rtp` stats read `{"kind":"video","sent":false}` on
+*both* engines), so str0m emits no `MediaIngressStats` for that stream at all — both
+`StreamRxStats::fill` and `SendStreamStats::fill` return early on `bytes == 0`. `Scorer::update`
+treated that empty window as a measurement of silence: `packets == 0` with no RTCP sighting, and
+`Option::is_none_or(stale)` read the absence of a sighting as a stale one, giving `LOST_SCORE`. The
+participant's quality is the min over its up- and down-tracks, so one silent up-track scored the
+whole participant LOST. Go does neither thing: `ConnectionStats.updateScoreAt` returns the *current*
+score untouched when `GetDeltaStats()` yields no streams (`connectionstats.go:290-294`), and
+`qualityScorer.updateAtLocked` reaches LOST only for a report that actually went stale,
+`!stat.lastRTCPAt.IsZero() && at.Sub(stat.lastRTCPAt) > stat.duration`, otherwise POOR
+(`scorer.go:417-424`). The Rust scorer now carries a `sampled` flag that a stats event sets: an
+unmeasured window leaves the score alone, a measured window with no packets is dry (POOR) unless
+there is a real RTCP sighting that has aged past `QUALITY_WINDOW` (LOST). A stream that did start
+measuring still decays, so a publisher that genuinely stops sending is still reported.
 
-What the rule still guarantees on every column that is still graded: a column may read
+Post-fix, Rust matches the oracle on the session that produced the trace: `quality=excellent`, one
+signaling socket, one participant sid per session, and the rejoin leg launching exactly two
+participant and two track recordings. With that, the nine exemptions and the launch bound are gone —
+`expectation_ok` is exact for every kind on every leg, `launch_excess` now files a miss rather than a
+permitted distance, and `Engine.quiesce` runs before a leg is counted only for a leg with a declared
+divergence, which is none of them.
+
+What the rule still guarantees on every column that is graded: a column may read
 `divergent` only for a declared leg and only in the columns the declaration names, `delta`
 is a graded column so a launch count is visible rather than inferred, a leg that launches
 more or different-shaped
 rows reads `DIFF`, a difference on the *undeclared* side reads `DIFF`, and a declaration whose
 leg ran and now agrees is `stale_divergences` — a failing run rather than a permanent
-allowance, the same rule as an exemption whose leg did not run, and the reason the rejoin leg
-is settled until no further `StartEgress` arrives (`Engine.quiesce`) instead of at whatever
-count fell inside a fixed sleep.
+allowance, the same rule as an exemption whose leg did not run. A leg that carries a declared
+divergence is also settled until no further `StartEgress` arrives (`Engine.quiesce`) rather than at
+whatever count fell inside a fixed sleep, because that comparison reads whole row multisets; with no
+declaration to grade, no leg is quiesced and every count is whatever the engine had launched at the
+leg's own settle point.
 
 Verdicts: `PASS` requires every column on both engine pairs to be `same` or `excluded`,
-all vacuity gates filled, every leg's count met — exactly, or within the launch bound an
-exempted leg carries — clean releases, and every filed
+all vacuity gates filled, every leg's launch count met exactly, clean releases, and every filed
 exemption and declaration still exercised. One or more `divergent` columns, or any
 `DIFF`, gives `PASS_WITH_DIFF`; the script still exits non-zero while a `DIFF` remains,
 so a filed divergence is the only disagreement a green exit may carry. `FAIL` covers a
-missed expectation (including an excess above the bound or a shortfall below the oracle
-figure), an unclean release, an unfilled vacuity gate, an unexercised
+missed expectation (an excess over the oracle figure or a shortfall below it), an unclean release, an unfilled vacuity gate, an unexercised
 exemption, and a stale or wrong-shaped divergence declaration.
 
 ## Build recipes
@@ -308,22 +378,31 @@ cp worker.go /tmp/wbuild/cmd/probe-egress-worker/main.go
 cd /tmp/wbuild
 GOTOOLCHAIN=go1.26.3 GOWORK=off GOPROXY=off GOFLAGS=-mod=readonly \
 GOCACHE=/tmp/auto-egress-chain/gocache /opt/homebrew/bin/go build -o probe-egress-worker ./cmd/probe-egress-worker
-# 7235edcf9c683e926e82f78266ab6b56b0f44ebf2f2f7040f63656f783327f77
+# 5e52cced142203d2d1c2ed79fa14cd42523e03c7066badeaae21b0e7fc01073c — the binary the C368-l
+# runs launched (`/private/tmp/c368l-bin/probe-egress-worker-r2`).
 # This source reads WORKER_HOLD_FILE and blocks inside UpdateEgress while that marker
 # file exists, which is what gives the `mid` (`active:true`) listings rows to find.
 # A worker binary older than the hold support leaves `active_window_observed` false and
 # the run cannot PASS, so rebuild after every change to worker.go.
 #
-# A worker digest identifies this source compiled in one named directory, not this source
-# alone: Go embeds absolute paths in the binary. The value this README published before
-# (14efb29b…) was the digest of a build made in a staging directory that no longer exists,
-# and it is what `c368k-pair2` and `c368k-pair3` recorded; every run from `c368k-pair4` on
-# used the build under `/private/tmp/c368k-bin/wbuild`, which is 7235edcf… (rebuilt twice
-# after this round's verdict, same digest) and is the value the filed receipts carry. The
-# same source compiled in the directory the recipe above uses (`/tmp/wbuild`) gives
-# 87db665d62119acf749406670ee40b36673bae82a6ea51b5804ed239895e585c instead. Compare
-# `inputs.worker.sha256` in a receipt against the digest of the binary you launched, not
-# against a number copied from here.
+# It also reads WORKER_REDIS_DB, the keyspace it subscribes on, and files the value in its
+# own `ready` row as `redis_db`. `--redis-mode shared` sets it per leg; a worker built before
+# that support listens on db 0 whatever its server was told, so a shared-mode leg would simply
+# never see a `StartEgress`. The receipt reads the row back as `worker_reported_dbs` and grades
+# it against the layout (see the Redis section).
+#
+# A worker digest identifies a source compiled in one named staging directory, not the source
+# alone: Go embeds absolute paths in the binary. Measured against this round's tree: the
+# delivered `worker.go` built in `/private/tmp/c368l-bin/wbuild` is 5e52cced…, and the
+# pre-`WORKER_REDIS_DB` source built in that same directory today is 1c366afa…. Neither is
+# `2d61491f…`, which is what `c368l-pair1` recorded — that binary carries no `redis_db` in its
+# ready row either, so it is the previous source, built in a staging tree that has since been
+# removed and is unreproducible from the recipe above. The same goes for the two values
+# earlier rounds published (14efb29b…, then 7235edcf… for `/private/tmp/c368k-bin/wbuild`, and
+# 87db665d… for `/tmp/wbuild`): each identifies a build, and the directory behind it is gone or
+# was never the one a given run used. Compare `inputs.worker.sha256` in a receipt against the
+# digest of the binary that run launched — the harness hashes it before the first leg starts,
+# so the pairing is in the receipt and needs no number from here.
 
 # Rust candidate — livekit-rs @ the delivered commit (debug profile is what the runs use:
 # target/debug/livecloud)
@@ -396,68 +475,94 @@ requested through Chromium flags, so no real camera or microphone is used.
   两侧都留在 `same` 列里。fork 源码在 Go module cache
   （`github.com/livekit/webrtc-pion/v4@v4.2.18-warp.6`，由
   `livekit-stable/go.mod:170` 的 `replace` 固定），不在 `references/` 里。
-- **未定（本轮改为不评级）— 同身份重连到底多启动几对录制。** 早前五轮成对运行里
-  `sdk-rejoin-same-identity` 在候选侧多启动一对（3+3,原版两次：离开时 `room.go:1431`
+- **已修（C368-l）— 同身份重连多启动录制:根因是质量分,不是录制链。** 早前五轮成对运行里
+  `sdk-rejoin-same-identity` 在候选侧多启动一到两对（离开时 `room.go:1431`
   清掉 `hasPublished`）,并按上面的 `DIVERGENCE` 规则申报为分歧。C368-k 把这条腿的读取
   范围收紧之后,那个申报不再成立,但原因不是“两侧对齐了”：这条腿复用 `sdk-token-config`
   的 room 与 identity,所以“第一条会话已发布”的判断可能被上一轮残留的 peer 满足,第二条
-  会话也会在上一个 peer 还没被摘掉时就加进来,正是在这种叠加下才多启动那一对。等每条会话
-  开始前都先确认该 identity 不在房间里之后,启动数不再收敛而是来回变：一次 +0、随后三次
-  各 +2（pair8、pair10、pair12；另有 pair9、pair11 两次在运行中途因 harness 改动被终止,
-  没有判定）,而会话中的那次
-  live 读取也
-  同样不稳——有两次候选侧读到重连的 peer 还在 `JOINED`、没有 track,原版却已经 `ACTIVE`;
-  另一次是原版的行还停在静音窗口里。机制在发布侧而不在录制链：同一个 publisher.mjs 跑在
-  Rust 上时,自己的 `localTrackPublished` 回调每个会话触发 2 到 4 次,跑在 oracle 上恰好
-  两次,于是房间拿到重复的本地轨道发布,自动录制按发布逐对启动。`auto_egress.rs` 的两张
-  memo 与 Go 完全对齐,所以这不是生命周期模型的差异。一个没有固定值的计数无法用精确申报
-  承载：变大读 `DIFF`（已归档的 pair8）,变小进 `stale_divergences`（已归档的 pair7）,两种
-  都会让运行失败。因此交付版 harness 把这条腿的九个计数/读取列写进 `NON_COMPARABLE`。只豁免
-  比较列还不够:每个引擎自己的启动目标 `expect_self` 同样卡着退出码,那样这条腿每次抖动都会
-  红,豁免等于没买任何东西。所以目标改成**有界**而不是取消:oracle 的值是下界（少启动就是真
-  缺陷,必须失败）,上界取归档序列实际达到的 +2（`LAUNCH_EXTRA_BOUND`）,带界的腿在计数前先
-  `quiesce`,评的是settled后的总数而不是睡眠窗口里的快照;九条豁免一删,上界同时失效,精确目标
-  立刻回来。每轮的真实数字记在 `entered`、`detail.publish` 与 `launch_excess` 里并归档到本轮
-  evidence,把重发布本身交给 **SPEC-0077 C368-l**：那一轮的修复应删除这九条例外**和那个上界**
-  让列重新参评,而不是往 `DIVERGENCE` 里填一个新数字。代价说清楚:只要这九条豁免还在,parity
-  矩阵就不评测“启动了几次录制”,+1 与 +2 都会绿;失败留给“比原版少启动”和“超出归档过的幅度”,
-  所以归档的是逐轮数字而不是一句结论。
+  会话也会在上一个 peer 还没被摘掉时就加进来。等每条会话开始前都先确认该 identity 不在房间
+  里之后,启动数不再收敛而是来回变：一次 +0、随后三次各 +2（pair8、pair10、pair12；另有
+  pair9、pair11 两次在运行中途因 harness 改动被终止,没有判定）,会话中的那次 live 读取也
+  同样不稳。因此那一轮的 harness 把这条腿的九个计数/读取列写进 `NON_COMPARABLE`,并按
+  `expect_self` 给启动目标加了一个 +2 上界,同时在条目里写明:修复重发布的那一轮必须把这九条
+  例外**和那个上界**一起删掉,而不是往 `DIVERGENCE` 里填一个新数字。C368-l 照此执行,并按要求
+  先判定“多出来的启动到底是重复还是新发布”:给浏览器会话注入探针（劫持
+  `window.WebSocket`/`window.RTCPeerConnection`,记录每个 SDK 事件与 sid)后单会话即可复现,不需要
+  重连—加入后正好一个 `QUALITY_WINDOW`,房间就把该 publisher 判成 `LOST`,livekit-client 的
+  `lostQualityTimeout`（发布态连续 10 秒 LOST）随即触发**整会话重连**（`RR_PUBLISHER_FAILED`）：
+  signaling WS 关闭、identity 拿到**新的 participant sid**、`republishAllTracks` 用**新的 track
+  sid** 重新发布。所以 worker 侧多出的每个 `StartEgress` 都指向服务器此前从未见过的 sid——它们不是
+  同一发布的重复,而是合法的新发布;也不是测试竞态:单会话、无重连、确定性发生。缺陷在
+  `crates/rtc-media/src/quality.rs`:SDK 的 video 上行轨道从不发字节(两侧 `outbound-rtp` 都是
+  `{"kind":"video","sent":false}`),str0m 对从未收到字节的流根本**不产 stats**
+  （`StreamRxStats::fill`、`SendStreamStats::fill` 在 `bytes == 0` 时直接返回）,而旧实现把这种
+  “窗口里没有样本”当成“测到了静默”:`packets == 0` 且 `last_rtcp_at` 为 `None` 时,
+  `is_none_or(stale)` 把“从未见过 RTCP”读成“RTCP 已过期”,给出 `LOST_SCORE`,再按参与者取
+  min 扩散到整条会话。Go 两处都不是:`updateScoreAt` 在 `GetDeltaStats()` 为空时**原样返回当前
+  分**(`connectionstats.go:290-294`),`updateAtLocked` 只有在 `!stat.lastRTCPAt.IsZero()` 且过期
+  时才 LOST,否则 POOR(`scorer.go:417-424`)。修复后 scorer 带 `sampled` 标记:没有样本的窗口不动
+  分数;有样本但零包是 dry→POOR,只有真实 RTCP 记录老化超过 `QUALITY_WINDOW` 才 LOST;一旦某条流
+  开始被测量,静默窗口照常衰减分数,真正停发的 publisher 仍会被报出来。回归在
+  `crates/rtc-media/src/quality.rs`:`an_unmeasured_window_leaves_the_score_alone`（先红:修复前
+  `left: 20.0 right: 100.0`）、`a_stream_that_started_measuring_still_decays`（另一半年仍然成立）,
+  以及改写的 `floor_and_no_packets`。修完后同一 trace 与 oracle 一致:`quality=excellent`、
+  一个 socket、每会话一个 sid,这条腿正好 2+2。
 
 ## Result
 
-`livekit-docs/server/evidence/2026-12-10/spec0077-368k-*/` holds the paired
-receipt for the delivered commit, and the verdict run is `c368k-pair15`, launched against
-the bytes this directory carries (`run-owned.py` sha256
-`6b3256642465baa2f07bc5cc39b42b64bf63af30ba8df232ead1b272b34b7435`, recorded in the
-receipt's `inputs.runner.sha256`). Its status is `PASS` on `12` legs per engine: `239`
-parity pairs, every graded column reading `same`, `diffs`, `stale_divergences`,
-`divergence_shape_mismatch`, `uncompared_exemptions`, `declared_divergences` and
-`divergent_columns` all empty, all eight vacuity gates true (including
-`sdp_offer_observed` and `active_window_observed`), `release_clean` true, and each engine
-exiting `0` for `main`, `worker` and `redis`. The inputs were the pinned oracle
-`a88cd5bc…`, the hold-capable probe worker `7235edcf…` and `livecloud` `3b2b4797…`.
+`livekit-docs/server/evidence/2026-12-10/spec0077-368l-unmeasured-quality-window-republish/logs/pair/`
+holds two paired receipts for the delivered tree: `execution.json` is `c368l-pair3`, the default
+`isolated` run, and `execution-shared.json` is `c368l-shared2`, the same execution with
+`--redis-mode shared`. Both were launched against the bytes this directory carries — `run-owned.py`
+sha256 `6eb64760535401ef4c8a56be7a89c6ec465f8f7107ecc65cc09f8ed583107cf0`, `worker.go` `1a9c4045…`,
+`publisher.mjs` `bfbefeb9…`, `whip-publisher.mjs` `2522cbd9…`, this `README.md` `0b6b1bf5…`, each
+recorded in the receipt's `inputs` before the first leg started — against the pinned oracle
+`a88cd5bc…`, the hold-capable probe worker `5e52cced…`, `livecloud` `020e6d6d…` and
+`redis-server` `fe3cc74f…`.
 
-The one figure that still moves is the one the exemptions exist for: the
-same-identity SDK rejoin leg launched `2` participant and `2` track recordings against the
-oracle and `4` and `4` against Rust, and the run files that distance rather than hiding it —
-`launch_excess: [{engine: rust, leg: sdk-rejoin-same-identity, excess: {participant: 2,
-track: 2}, bound: 2, expect_self: {participant: 2, track: 2}}]`. Ten legs are exempted from
-comparison (`non_comparable`: one `recorder-active-recording/api` room-store sample, nine
-on the rejoin leg) and each carries what grades in its place.
+Both report `PASS` on `12` legs per engine: `239` parity pairs, `238` reading `same`, the one
+excluded pair being `recorder-active-recording/api` (the filed `non_comparable` reason is Go's 5 s
+room-store refresh, which Rust has no counterpart for), and `diffs`, `stale_divergences`,
+`divergence_shape_mismatch`, `uncompared_exemptions`, `declared_divergences` and `divergent_columns`
+all empty. All eight vacuity gates are true, `release_clean` is true, and each engine exits `0` for
+`main`, `worker` and `redis`. **`launch_excess` is empty in both**, which is what removing the nine
+rejoin exemptions was meant to make observable rather than permitted: the
+`sdk-rejoin-same-identity` leg files the same exact target on both engines —
+`expect: {room_composite: 0, participant: 2, track: 2}` — so Rust launches what the oracle launches
+and the run grades the equality instead of a distance.
 
-Six earlier receipts sit beside the verdict because they are the evidence for those
-choices, not duplicates of it: `execution-overlap.json` (`pair6`) and
-`execution-variance.json` (`pair7`) for the measurement artifact the per-leg wait removed
-and the counts that moved when it did, `execution-republish.json` (`pair8`) for the
-publisher's own re-publish, `execution-declared.json` (`pair10`) for the exact `+2`
-declaration that a varying count cannot carry, `execution-target-fail.json` (`pair12`) for
-the run that was green on every column and still exited `FAIL` on its exact target, and
+The Redis audit differs exactly as the flag says, and each figure is read off the broker rather than
+from the request. `isolated`: four brokers on four reserved ports (`59218`, `60689`, `62139`,
+`62178`), every leg on db 0, `owned: true`, `connections_opened` 5/9/5/6 per leg, `mode_held` true.
+`shared`: one broker on port `62238` started by the harness with `--databases 16` (the receipt
+re-reads `CONFIG GET databases`), four legs handed dbs 0..3 with `SELECT` + `FLUSHDB ASYNC` at each
+hand-out, `owned: false` and `still_up_after_stop: true` for all four, `distinct_keyspaces: 4`,
+`connections_opened` 5/9/5/6, `connected_clients_peak` 7/11/7/8 over 857/863/67/67 samples, and the
+final census `db_sizes: [13, 13, 4, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]` against
+`dbs_handed_out: [0, 1, 2, 3]` — keys only where a leg was given a keyspace, so
+`keyspaces_match_layout` is true. Each leg's worker `ready` row also names the db it subscribed on,
+and the audit refuses a claim the config contradicts.
+
+Two asymmetries are disclosed rather than smoothed over. The sampler only runs against the shared
+broker, so an `isolated` leg files `port`, `db`, `connections_opened` and the start/end client counts
+but no `connected_clients_peak`/`samples`, and `keyspaces_match_layout` is only a shared-run figure
+(`redis_verdict` treats a missing one as not-false, not as a pass). And this section, plus two
+corrected Go line references in the gap prose above, were written *after* the runs they describe: the
+README the receipts hashed is `0b6b1bf5…`, and the only difference in the file now on disk is prose.
+
+Six earlier receipts sit beside the verdict because they are the evidence for those choices, not
+duplicates of it: `execution-overlap.json` (`pair6`) and `execution-variance.json` (`pair7`) for the
+measurement artifact the per-leg wait removed and the counts that moved when it did,
+`execution-republish.json` (`pair8`) for the publisher's own re-publish, `execution-declared.json`
+(`pair10`) for the exact `+2` declaration that a varying count cannot carry, `execution-target-fail.json`
+(`pair12`) for the run that was green on every column and still exited `FAIL` on its exact target, and
 `execution-portrace.json` (`pair13`) for the oracle that lost its port to another process
 between allocation and bind — the failure `reserve_ports` exists to close, with its
-transcript in `logs/pair/oracle-bind-collision.txt`. `logs/pair/divergence-history.json`
-projects the same leg across the ten runs that sighted it — five at `+1`, one at `+0`, four
-at `+2` — and names the two runs it skipped.
+transcript in `logs/pair/oracle-bind-collision.txt`. `logs/pair/divergence-history.json` projects the
+same leg across the ten runs that sighted it — five at `+1`, one at `+0`, four at `+2` — and names the
+two runs it skipped. Those are C368-k's; C368-l's `c368l-pair1` (runner `1fa90a54…`, worker
+`2d61491f…`) is the last run that graded the exemptions this round deleted.
 
-Against these bytes `--selftest-parity` reports `52` guards, none false, and
-`derive/plant_grader.py` writes `23` mutations of the harness, all rejected, each naming
-the guard that caught it.
+Against these bytes `--selftest-parity` reports `65` guards, none false, and
+`derive/plant_grader.py` writes `29` mutations of the harness, all rejected, each naming the guard that
+caught it — six of them grade the Redis modes, one per judgement the audit carries.

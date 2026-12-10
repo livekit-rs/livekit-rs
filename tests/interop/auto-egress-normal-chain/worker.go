@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,13 +22,13 @@ import (
 
 type worker struct {
 	rpc.UnimplementedEgressInternalServer
-	out  *json.Encoder
-	mu   sync.Mutex
-	io   rpc.IOInfoClient
-	upd  string
+	out    *json.Encoder
+	mu     sync.Mutex
+	io     rpc.IOInfoClient
+	upd    string
 	create bool
-	hold string
-	fail map[string]bool
+	hold   string
+	fail   map[string]bool
 }
 
 func (w *worker) event(value map[string]any) {
@@ -191,13 +192,28 @@ func (w *worker) update(start *livekit.EgressInfo, kind string) {
 	}
 }
 
+// WORKER_REDIS_DB selects the keyspace the worker listens on. A run that shares one broker across
+// engine legs separates them by `redis.db`, and PSRPC's bus is plain Redis pub/sub on that same
+// connection, so a worker left on db 0 would never see a request from a leg running on db 1..3.
+func redisDB() int {
+	raw := os.Getenv("WORKER_REDIS_DB")
+	if raw == "" {
+		return 0
+	}
+	db, err := strconv.Atoi(raw)
+	if err != nil || db < 0 {
+		log.Fatalf("bad WORKER_REDIS_DB %q", raw)
+	}
+	return db
+}
+
 func main() {
 	if len(os.Args) != 2 {
 		log.Fatal("supply owned Redis address")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	client := redis.NewClient(&redis.Options{Addr: os.Args[1]})
+	client := redis.NewClient(&redis.Options{Addr: os.Args[1], DB: redisDB()})
 	defer client.Close()
 	if err := client.Ping(ctx).Err(); err != nil {
 		log.Fatal(err)
@@ -227,6 +243,7 @@ func main() {
 	if err := server.RegisterStartEgressTopic(""); err != nil {
 		log.Fatal(err)
 	}
-	w.event(map[string]any{"phase": "ready", "update": w.upd, "fail": os.Getenv("WORKER_FAIL"), "create": w.create})
+	w.event(map[string]any{"phase": "ready", "update": w.upd, "fail": os.Getenv("WORKER_FAIL"),
+		"create": w.create, "redis_db": redisDB()})
 	<-ctx.Done()
 }
