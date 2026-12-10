@@ -116,6 +116,113 @@ fn rid_or_undeclared_section_waits_for_its_first_rtp_even_when_connected() {
     assert_eq!(room.published_track_count(), 1);
 }
 
+/// Go stamps an audio publication's identity from the codec of the first payload type it actually
+/// reads (`checkAndUpdateTrack`, webrtc-pion track_remote.go:173-190 -> `ti.MimeType =
+/// track.Codec().MimeType` and the single empty codec entry at participant.go:3525-3529), and it
+/// never restamps it from later frames. A client that wraps Opus in an RFC 2198 chain therefore
+/// publishes `audio/red` while its m-line's primary codec stays Opus. SPEC-0077 C368-k saw exactly
+/// this pair on the livekit-client legs of the paired automatic-recording run.
+#[test]
+fn wire_chain_type_stamps_the_audio_identity_and_later_frames_cannot_revert_it() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    let (mut room, now, alice, transport) = setup();
+    connected(&mut room, &alice.sid, transport, now);
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(audio(&alice.sid, transport, SdpReceiver, vec![])),
+        now,
+    );
+    room.take_effects();
+    let sid = room.participants[&alice.sid].info.tracks[0].sid.clone();
+    assert_eq!(
+        room.participants[&alice.sid].info.tracks[0].mime_type, "audio/opus",
+        "the declared section announces its negotiated primary codec first"
+    );
+    room.handle_media_event(
+        MediaEvent::PublicationRtpRegistered {
+            participant: alice.sid.clone(),
+            transport,
+            track_sid: sid.clone(),
+            mime_type: "audio/red".into(),
+            payload_type: 63,
+            receiver_layers: None,
+        },
+        now,
+    );
+    let info = room.participants[&alice.sid].info.tracks[0].clone();
+    eprintln!(
+        "witness wire_identity_metadata: mime={} codecs={:?} version={}",
+        info.mime_type,
+        info.codecs
+            .iter()
+            .map(|c| (c.cid.clone(), c.mid.clone(), c.mime_type.clone()))
+            .collect::<Vec<_>>(),
+        info.version.ticks,
+    );
+    assert_eq!(
+        info.mime_type, "audio/red",
+        "the observed chain type is the published identity"
+    );
+    assert_eq!(info.codecs.len(), 1);
+    assert_eq!(
+        info.codecs[0].mime_type, "audio/red",
+        "Go fills the single codec entry the AddTrack request left unnamed"
+    );
+    let published = room.take_effects();
+    let owner_updates = signals_to(&published, &alice.sid)
+        .into_iter()
+        .filter_map(|event| match event {
+            SignalEvent::ParticipantUpdate(infos) => infos
+                .into_iter()
+                .find(|info| info.sid == alice.sid)
+                .map(|info| info.tracks),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        owner_updates,
+        vec![vec![info.clone()]],
+        "the revised identity must reach the participant snapshot"
+    );
+    // The depacketized frame is an Opus frame: str0m resolves the chain type onto the primary
+    // codec's payload params, so the media plane keeps naming Opus. It must not undo the stamp.
+    room.handle_media_event(
+        MediaEvent::TrackMediaStarted {
+            track_sid: sid.clone(),
+            mime_type: "audio/opus".into(),
+            layers: vec![],
+        },
+        now,
+    );
+    let info = room.participants[&alice.sid].info.tracks[0].clone();
+    assert_eq!(info.mime_type, "audio/red", "{info:?}");
+    assert_eq!(info.codecs[0].mime_type, "audio/red");
+    room.take_effects();
+    // Control arm: a plain-Opus first packet (the WHIP shape) keeps the negotiated primary codec,
+    // so the revision is the payload type rather than a blanket rename.
+    let (mut room, now, bob, transport) = setup();
+    connected(&mut room, &bob.sid, transport, now);
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(audio(&bob.sid, transport, SdpReceiver, vec![])),
+        now,
+    );
+    room.take_effects();
+    let sid = room.participants[&bob.sid].info.tracks[0].sid.clone();
+    room.handle_media_event(
+        MediaEvent::PublicationRtpRegistered {
+            participant: bob.sid.clone(),
+            transport,
+            track_sid: sid,
+            mime_type: "audio/opus".into(),
+            payload_type: 111,
+            receiver_layers: None,
+        },
+        now,
+    );
+    let info = room.participants[&bob.sid].info.tracks[0].clone();
+    assert_eq!(info.mime_type, "audio/opus");
+    assert_eq!(info.codecs[0].mime_type, "audio/opus");
+}
+
 #[test]
 fn publisher_whose_transport_never_connects_never_exposes_the_track() {
     use crate::media_api::PublicationRegistration::SdpReceiver;

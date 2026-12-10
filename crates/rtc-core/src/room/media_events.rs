@@ -251,6 +251,30 @@ impl Room {
                     } else {
                         self.track_media_started(&track_sid, mime_type, layers, now);
                     }
+                } else if track.kind == TrackKind::Audio {
+                    // An audio publication has no observed-RID snapshot, so the authenticated wire
+                    // payload type is the only event that can carry its identity: Go stamps the
+                    // codec it read together with the single codec entry the AddTrack request left
+                    // unnamed (`ti.MimeType = track.Codec().MimeType` and
+                    // `ti.Codecs[0].MimeType = …`, participant.go:3525-3529). The visibility gate is
+                    // untouched, so this revises metadata only.
+                    if p.info.tracks.iter().any(|t| t.sid == track_sid) {
+                        self.track_media_started(&track_sid, mime_type.clone(), Vec::new(), now);
+                    } else {
+                        // A publication still waiting for its gate is stamped where it lives, so the
+                        // frame that releases it cannot name the primary codec of its chain instead.
+                        if let Some(deferred) =
+                            self.participants.get_mut(&participant).and_then(|p| {
+                                p.deferred_publications
+                                    .iter_mut()
+                                    .find(|d| d.info.sid == track_sid)
+                            })
+                            && update_receiver_metadata(&mut deferred.info, &mime_type, &[])
+                        {
+                            deferred.info.version.advance();
+                        }
+                        return;
+                    }
                 } else if !p.info.tracks.iter().any(|t| t.sid == track_sid) {
                     // No-RID/audio registration retains its existing visibility boundary.
                     return;
@@ -263,6 +287,16 @@ impl Room {
                 mime_type,
                 layers,
             } => {
+                // A frame names the depacketized codec, and str0m resolves an RFC 2198 chain onto
+                // the payload params of its primary codec, so the first frame of a chain-type audio
+                // publication is Opus. Go stamps an audio identity from the codec it read, once, at
+                // publication (participant.go:3525-3529) and never revises it as frames arrive, so a
+                // stamped audio publication keeps its chain type and only its layers would move.
+                let mime_type = if self.frame_may_not_rename(&track_sid, &mime_type) {
+                    String::new()
+                } else {
+                    mime_type
+                };
                 let deferred_owner = self.participants.iter_mut().find_map(|(sid, p)| {
                     let deferred = p
                         .deferred_publications
@@ -407,6 +441,23 @@ impl Room {
                 }
             }
         }
+    }
+
+    /// True when a frame's codec names a different codec than an audio publication already carries,
+    /// i.e. the frame path is looking beneath an RFC 2198 chain rather than reporting a change.
+    fn frame_may_not_rename(&self, track_sid: &TrackSid, mime_type: &str) -> bool {
+        self.participants.values().any(|p| {
+            p.info
+                .tracks
+                .iter()
+                .chain(p.deferred_publications.iter().map(|d| &d.info))
+                .any(|t| {
+                    t.sid == *track_sid
+                        && t.kind == TrackKind::Audio
+                        && !t.mime_type.is_empty()
+                        && !t.mime_type.eq_ignore_ascii_case(mime_type)
+                })
+        })
     }
 
     fn track_media_started(

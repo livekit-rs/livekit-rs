@@ -4573,6 +4573,195 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
     );
 }
 
+/// The published audio identity is the codec of the payload type actually seen on the wire, which
+/// includes the RFC 2198 chain type. Go resolves it per packet (`checkAndUpdateTrack`,
+/// webrtc-pion track_remote.go:173-190, reached by the peek at `peerconnection.go:1427`) and stamps
+/// it once at publication (`ti.MimeType = track.Codec().MimeType`, participant.go:3525-3529), so a
+/// client that wraps its Opus frames publishes `audio/red` even though the negotiated primary codec
+/// of the m-line is Opus. The paired run of SPEC-0077 C368-k saw the livekit-client legs on both
+/// engines and the WHIP legs on both engines; only the wire chain type separates them.
+#[test]
+fn published_audio_identity_follows_the_wire_payload_type_including_the_red_chain_type() {
+    use crate::net::Datagram;
+    use rtc_core::media_api::PublicationRegistration;
+    use str0m::format::Codec;
+    use str0m::net::{Protocol, Receive};
+    use str0m::rtp::RtpWrite;
+    use str0m::{Candidate, Input, Output};
+
+    for wire_red in [true, false] {
+        let start = Instant::now();
+        let mut engine = engine(start);
+        engine.cfg.enabled_codecs.push(CodecSpec {
+            mime: "audio/red".into(),
+            fmtp_line: String::new(),
+        });
+        let packets = PacketQueue::default();
+        engine.out = Box::new(packets.clone());
+        let tid = transport(&mut engine, PcRole::Publisher, start);
+        let server_addr: std::net::SocketAddr = "127.0.0.1:9491".parse().unwrap();
+        let peer_addr: std::net::SocketAddr = "127.0.0.1:9492".parse().unwrap();
+        let t = engine.transports.get_mut(&tid).unwrap();
+        let candidate = t
+            .rtc
+            .add_local_candidate(Candidate::host(server_addr, "udp").unwrap())
+            .unwrap()
+            .clone();
+        t.candidates.push(candidate);
+        let mut peer = Rtc::builder()
+            .set_crypto_provider(rtc_crypto::provider().into())
+            .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+            .enable_opus(true, true)
+            .build(start);
+        peer.add_local_candidate(Candidate::host(peer_addr, "udp").unwrap());
+        let announced = offer(&mut engine, &mut peer, tid, start, |change| {
+            change.add_media(
+                MediaKind::Audio,
+                Direction::SendOnly,
+                Some("wire-stream".into()),
+                Some("wire-audio".into()),
+                None,
+            );
+        });
+        let mid = published_mid(&announced);
+        assert!(
+            announced.iter().any(|e| matches!(
+                e,
+                MediaEvent::RemoteMediaAdded(m) if m.registration == PublicationRegistration::SdpReceiver
+            )),
+            "the declared audio section announces an SDP receiver"
+        );
+        let sid = TrackSid::from("TR_wire_payload_type_identity");
+        engine.bind_track(tid, &mid.to_string(), sid.clone(), start);
+        // Both arms negotiate the chain type, so the two cases differ only in what the peer puts on
+        // the wire. Without these sightings a vacuous session would let either arm pass.
+        assert_eq!(
+            engine.transports[&tid].remote_red_pts.get(&mid),
+            Some(&vec![63]),
+            "the peer named an RFC 2198 type on this m-line"
+        );
+        let folded = engine.transports[&tid]
+            .rtc
+            .codec_config()
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == Codec::Opus)
+            .and_then(|p| p.red())
+            .is_some_and(|pt| *pt == 63);
+        assert!(
+            folded,
+            "the negotiated Opus payload params carry the chain type str0m folds onto them"
+        );
+
+        let mut sent = false;
+        let mut registered: Vec<(String, u8)> = vec![];
+        for tick in 0..2000u64 {
+            let now = start + Duration::from_millis(tick);
+            peer.handle_input(Input::Timeout(now)).unwrap();
+            if peer.is_connected() && !sent {
+                let mut opus_pt = None;
+                let mut red_pt = None;
+                for p in peer.writer(mid).unwrap().payload_params() {
+                    if p.spec().codec == Codec::Opus {
+                        opus_pt = Some(p.pt());
+                        red_pt = p.red();
+                    }
+                }
+                let opus_pt = opus_pt.expect("the answer negotiates Opus");
+                let red_pt =
+                    red_pt.expect("the answer folds the chain type onto the published codec");
+                let mut direct = peer.direct_api();
+                let stream = direct
+                    .stream_tx_by_mid(mid, None)
+                    .expect("the published audio m-line has a sender stream");
+                let seq = stream.next_seq_no();
+                // The RED arm writes a genuine RFC 2198 block at the chain type, exactly as a
+                // livekit-client with RED enabled does; the control arm writes the bare primary.
+                let (pt, payload) = if wire_red {
+                    (red_pt, published_red_chain(0))
+                } else {
+                    (opus_pt, opus_frame(0))
+                };
+                stream.write_rtp(RtpWrite::new(pt, seq, 960, now, payload));
+                sent = true;
+            }
+            loop {
+                match peer.poll_output().unwrap() {
+                    Output::Transmit(packet) => engine.handle_datagram(Datagram {
+                        transport: tid,
+                        proto: Proto::Udp,
+                        source: peer_addr,
+                        destination: server_addr,
+                        data: &packet.contents,
+                        received_at: now,
+                    }),
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+            engine.handle_timeout(now);
+            for bytes in packets.0.lock().unwrap().drain(..).collect::<Vec<_>>() {
+                peer.handle_input(Input::Receive(
+                    now,
+                    Receive::new(Protocol::Udp, server_addr, peer_addr, &bytes).unwrap(),
+                ))
+                .unwrap();
+            }
+            let mut events = vec![];
+            engine.drain_events(&mut events);
+            for event in events {
+                if let MediaEvent::PublicationRtpRegistered {
+                    track_sid,
+                    mime_type,
+                    payload_type,
+                    receiver_layers,
+                    ..
+                } = event
+                {
+                    assert_eq!(track_sid, sid);
+                    assert!(
+                        receiver_layers.is_none(),
+                        "an audio publication has no observed-RID layer snapshot"
+                    );
+                    registered.push((mime_type, payload_type));
+                }
+            }
+            if sent && !registered.is_empty() {
+                break;
+            }
+        }
+        assert!(sent, "the peer must connect and protect a first packet");
+        let want = if wire_red {
+            ("audio/red".to_string(), 63u8)
+        } else {
+            ("audio/opus".to_string(), 111u8)
+        };
+        assert_eq!(
+            registered,
+            vec![want.clone()],
+            "the first authenticated payload type is the published identity"
+        );
+        let proof = engine.transports[&tid]
+            .publication_rtp
+            .get(&mid)
+            .map(|p| (p.mime.clone(), p.payload_type));
+        assert_eq!(
+            proof,
+            Some(want.clone()),
+            "the stored proof must agree with the event it replays on bind"
+        );
+        eprintln!(
+            "witness wire_pt_identity: wire_red={} registered={:?} stored_proof={:?} \
+             remote_red_pts={:?} folded_chain_type={}",
+            wire_red,
+            registered,
+            proof,
+            engine.transports[&tid].remote_red_pts.get(&mid),
+            folded,
+        );
+    }
+}
+
 /// Actual ICE/DTLS/SRTP first-packet producer: a video fragment with no marker
 /// cannot complete a MediaData frame, but must establish the negotiated codec.
 #[test]
