@@ -70,7 +70,10 @@ pub(crate) struct ChannelEntry {
 pub(crate) struct RemoteInfo {
     pub msid_track_id: String,
     pub rids: Vec<String>,
-    pub prefers_audio_red: bool,
+    /// The publisher's receiver prefers the RFC 2198 chain type, so the published identity is read
+    /// from it rather than from the payload order the offer carried. Never a change to the answer
+    /// text: pion answers in the offer's order however the preferences are set.
+    pub receiver_prefers_red: bool,
     /// Current non-RID receiver's declared primary sources. Native receive
     /// streams may outlive an inactive m-line and its previous publication.
     /// RID and undeclared-source discovery have no fixed SSRC list.
@@ -472,6 +475,33 @@ impl Transport {
         self.rtc
             .media(mid)
             .is_some_and(|m| m.direction().is_sending() && !m.disabled())
+    }
+
+    /// What Go reads as the identity of a published audio m-line:
+    /// `rtpReceiver.GetParameters().Codecs[0]` (`participant.go:2405-2415`, `fromSdp = true`), which
+    /// answers from the transceiver's own codec order (`webrtc-pion rtpreceiver.go:126`,
+    /// `rtptransceiver.go:74-98`) and is handed to `sfu.NewTrackRemoteFromSdp` (`participant.go:2425`)
+    /// whose `Codec()` returns that codec instead of the one the packet carried
+    /// (`pkg/sfu/track_remote.go:46-48`). So the promotion `configureReceiverCodecs` writes with
+    /// `SetCodecPreferences` (`transport.go:3377`) is the only thing that moves an audio identity, and
+    /// an arriving payload type never does. `None` for a video or unknown m-line, whose published
+    /// identity Go does read from the packet it fired the track on.
+    pub(crate) fn audio_receiver_codec(&self, mid: Mid) -> Option<&'static str> {
+        let media = self.rtc.media(mid)?;
+        if !matches!(media.kind(), MediaKind::Audio) {
+            return None;
+        }
+        Some(
+            if self
+                .remote_info
+                .get(&mid)
+                .is_some_and(|info| info.receiver_prefers_red)
+            {
+                "audio/red"
+            } else {
+                crate::signaling::mime_of_media(&self.rtc, media)
+            },
+        )
     }
 
     /// Effective egress allocation capacity, including an explicit override.

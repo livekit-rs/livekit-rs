@@ -4457,139 +4457,187 @@ fn publication_sdp_receiver_identity_is_available_before_rtp() {
 /// (participant.go:1059-1101, 3168-3177). The RED preference lives only in
 /// `configureReceiverCodecs(transceiver, "audio/red", true)`
 /// (participant_sdp.go:317, gated by `preferRED := IsRedEnabled(ti)` at :311).
+///
+/// That preference is a receiver-side configuration and never reaches the answer text: in the
+/// paired run of SPEC-0077 C368-k the oracle's `m=audio` line keeps the publisher's own payload
+/// order in both browser legs. Which publications get the preference at all is decided by what Go
+/// knew while it read the offer: the pending TrackInfo is looked up by the m-line's stream id
+/// (`participant_sdp.go:239-252`), and a one-shot (WHIP) publisher's request is synthesized from that
+/// same offer only afterwards (`participant.go:1059-1109`, reached from the one-shot branch at
+/// `:1235`), so it is found for a livekit-client publisher and missing for a WHIP one. The oracle
+/// reads back `audio/red` on the client legs and `audio/opus` on the WHIP legs. livecloud used to
+/// derive the preference from its own answer text instead, which promoted the chain payload type in
+/// the answer and stamped `audio/red` on both entries - the divergence this test pins, on the answer
+/// order and on the bound identity, for both entries.
 #[test]
 fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_preference() {
     use rtc_core::media_api::{MediaCommand, PublishedTrackSpec};
     use rtc_core::model::{TrackCodec, TrackKind, TrackSource};
 
-    let now = Instant::now();
-    let mut engine = engine(now);
-    engine.cfg.enabled_codecs.push(CodecSpec {
-        mime: "audio/red".into(),
-        fmtp_line: String::new(),
-    });
-    let tid = transport(&mut engine, PcRole::Publisher, now);
-    // The WHIP adapter announces this itself (lk-compat/src/whip/offer.rs), and the
-    // synthesized request names no codec, so the pending spec's codec mime is empty.
-    engine.handle_command(
-        MediaCommand::ExpectTrack {
-            transport: tid,
-            track: PublishedTrackSpec {
-                backup_codec_policy: Default::default(),
-                sid: TrackSid::from("TR_whip_audio"),
-                kind: TrackKind::Audio,
-                source: TrackSource::Microphone,
-                cid: "c63-audio".into(),
-                layers: vec![],
-                codecs: vec![TrackCodec {
+    for (one_shot, entry, want) in [(true, "whip", "audio/opus"), (false, "signal", "audio/red")] {
+        let now = Instant::now();
+        let mut engine = engine(now);
+        engine.cfg.enabled_codecs.push(CodecSpec {
+            mime: "audio/red".into(),
+            fmtp_line: String::new(),
+        });
+        let tid = transport(&mut engine, PcRole::Publisher, now);
+        // The WHIP adapter joins as a one-shot publisher (lk-compat/src/whip/runtime.rs:140), which is
+        // the figure that decides whether Go knows about the publication while it reads the offer.
+        engine.transports.get_mut(&tid).unwrap().spec.one_shot = one_shot;
+        // The WHIP adapter synthesizes the request from the offer itself
+        // (lk-compat/src/whip/offer.rs), and a livekit-client audio publish declares no codec mime, so
+        // either way the pending spec's first codec is empty and `IsRedEnabled` answers from
+        // `disable_red`.
+        engine.handle_command(
+            MediaCommand::ExpectTrack {
+                transport: tid,
+                track: PublishedTrackSpec {
+                    backup_codec_policy: Default::default(),
+                    sid: TrackSid::from("TR_whip_audio"),
+                    kind: TrackKind::Audio,
+                    source: TrackSource::Microphone,
                     cid: "c63-audio".into(),
-                    ..Default::default()
-                }],
-                stereo: false,
-                disable_dtx: true,
-                disable_red: false,
-                encrypted: false,
-                muted: false,
+                    layers: vec![],
+                    codecs: vec![TrackCodec {
+                        cid: "c63-audio".into(),
+                        ..Default::default()
+                    }],
+                    stereo: false,
+                    disable_dtx: true,
+                    disable_red: false,
+                    encrypted: false,
+                    muted: false,
+                },
             },
-        },
-        now,
-    );
-    let mut peer = Rtc::builder()
-        .set_crypto_provider(rtc_crypto::provider().into())
-        .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
-        .enable_opus(true, true)
-        .build(now);
-    let events = offer(&mut engine, &mut peer, tid, now, |change| {
-        change.add_media(
-            MediaKind::Audio,
-            Direction::SendOnly,
-            Some("c63-stream".into()),
-            Some("c63-audio".into()),
-            None,
+            now,
         );
-    });
-    let media = events
-        .iter()
-        .find_map(|event| match event {
-            MediaEvent::RemoteMediaAdded(media) => Some(media),
-            _ => None,
-        })
-        .expect("the accepted audio section announces a publication");
-    let mid = Mid::from(media.mid.as_str());
-    // Positive sighting that the chain type really was negotiated on this m-line:
-    // without it "opus" would also pass for a session that never offered RED.
-    assert_eq!(
-        engine.transports[&tid].remote_red_pts.get(&mid),
-        Some(&vec![63]),
-        "the publisher must actually negotiate the RED payload type"
-    );
-    assert_eq!(
-        media.mime_type, "audio/opus",
-        "the published codec identity is the negotiated stream codec"
-    );
-    let answer = events
-        .iter()
-        .find_map(|event| match event {
-            MediaEvent::LocalDescription {
-                kind: SdpType::Answer,
-                sdp,
-                ..
-            } => Some(sdp.clone()),
-            _ => None,
-        })
-        .expect("server answers a real client offer");
-    let section = answer
-        .split("m=audio")
-        .nth(1)
-        .expect("answer keeps the audio section");
-    let first_pt = section
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(2))
-        .expect("audio section lists its payload types");
-    let advertised: Vec<&str> = section
-        .lines()
-        .filter_map(|line| line.strip_prefix("a=rtpmap:"))
-        .collect();
-    let encoding = advertised
-        .iter()
-        .filter_map(|value| value.split_once(' '))
-        .find(|(pt, _)| *pt == first_pt)
-        .map_or("", |(_, encoding)| encoding);
-    assert_eq!(first_pt, "63", "advertised maps: {advertised:?}");
-    assert!(
-        encoding.starts_with("red/"),
-        "the answer must still prefer RED — the fix removes the identity stamp, not the \
-         preference (advertised maps: {advertised:?})"
-    );
-    eprintln!(
-        "witness audio_identity: published_mime={} red_pts={:?} answer_first_pt={} \
-         first_encoding={} answer_still_prefers_red={}",
-        media.mime_type,
-        engine.transports[&tid].remote_red_pts.get(&mid),
-        first_pt,
-        encoding,
-        encoding.starts_with("red/"),
-    );
+        let mut peer = Rtc::builder()
+            .set_crypto_provider(rtc_crypto::provider().into())
+            .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+            .enable_opus(true, true)
+            .build(now);
+        let events = offer(&mut engine, &mut peer, tid, now, |change| {
+            change.add_media(
+                MediaKind::Audio,
+                Direction::SendOnly,
+                Some("c63-stream".into()),
+                Some("c63-audio".into()),
+                None,
+            );
+        });
+        let media = events
+            .iter()
+            .find_map(|event| match event {
+                MediaEvent::RemoteMediaAdded(media) => Some(media),
+                _ => None,
+            })
+            .expect("the accepted audio section announces a publication");
+        let mid = Mid::from(media.mid.as_str());
+        // Positive sighting that the chain type really was negotiated on this m-line:
+        // without it "opus" would also pass for a session that never offered RED.
+        assert_eq!(
+            engine.transports[&tid].remote_red_pts.get(&mid),
+            Some(&vec![63]),
+            "{entry}: the publisher must actually negotiate the RED payload type"
+        );
+        assert_eq!(
+            media.mime_type, "audio/opus",
+            "{entry}: the announced codec is the negotiated stream codec of the m-line"
+        );
+        let answer = events
+            .iter()
+            .find_map(|event| match event {
+                MediaEvent::LocalDescription {
+                    kind: SdpType::Answer,
+                    sdp,
+                    ..
+                } => Some(sdp.clone()),
+                _ => None,
+            })
+            .expect("server answers a real client offer");
+        let section = answer
+            .split("m=audio")
+            .nth(1)
+            .expect("answer keeps the audio section");
+        let first_pt = section
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(2))
+            .expect("audio section lists its payload types");
+        let advertised: Vec<&str> = section
+            .lines()
+            .filter_map(|line| line.strip_prefix("a=rtpmap:"))
+            .collect();
+        let encoding = advertised
+            .iter()
+            .filter_map(|value| value.split_once(' '))
+            .find(|(pt, _)| *pt == first_pt)
+            .map_or("", |(_, encoding)| encoding);
+        assert_eq!(
+            first_pt, "111",
+            "{entry}: the answer keeps the payload order the publisher offered even where the server \
+             prefers the chain type on its own receiver (advertised maps: {advertised:?})"
+        );
+        assert!(
+            encoding.starts_with("opus/"),
+            "{entry}: the fix removes an answer rewrite, not a receiver preference: in the paired run \
+             of SPEC-0077 C368-k the oracle's m=audio line starts with the primary codec in both \
+             browser legs (`111 63 0 8` for WHIP, `opus,red,PCMU,PCMA` for livekit-client) \
+             (advertised maps: {advertised:?})"
+        );
+        // Binding is where the server's own preference used to reach a reader: the answer text is
+        // identical for both entries, so the published identity is the only place they differ.
+        let sid = TrackSid::from("TR_whip_audio");
+        engine.bind_track(tid, &mid.to_string(), sid.clone(), now);
+        let bound = engine
+            .up_by_mid
+            .get(&(tid, mid))
+            .and_then(|ui| engine.ups.get(*ui))
+            .map(|up| up.mime.clone());
+        assert_eq!(
+            bound.as_deref(),
+            Some(want),
+            "{entry}: a publication Go could not name while it read the offer keeps its negotiated \
+             identity through bind, and one it knew about takes the chain type"
+        );
+        eprintln!(
+            "witness audio_identity: entry={entry} one_shot={one_shot} published_mime={} \
+             red_pts={:?} answer_first_pt={first_pt} first_encoding={encoding} bound_mime={bound:?}",
+            media.mime_type,
+            engine.transports[&tid].remote_red_pts.get(&mid),
+        );
+    }
 }
 
-/// The published audio identity is the codec of the payload type actually seen on the wire, which
-/// includes the RFC 2198 chain type. Go resolves it per packet (`checkAndUpdateTrack`,
-/// webrtc-pion track_remote.go:173-190, reached by the peek at `peerconnection.go:1427`) and stamps
-/// it once at publication (`ti.MimeType = track.Codec().MimeType`, participant.go:3525-3529), so a
-/// client that wraps its Opus frames publishes `audio/red` even though the negotiated primary codec
-/// of the m-line is Opus. The paired run of SPEC-0077 C368-k saw the livekit-client legs on both
-/// engines and the WHIP legs on both engines; only the wire chain type separates them.
+/// A published audio track's identity is the codec its receiver prefers, never the payload type of
+/// the packet that announced it. `onMediaTrack` reads `rtpReceiver.GetParameters().Codecs[0]` for
+/// every audio section (`participant.go:2405-2415`, `fromSdp = true`) and hands that codec to
+/// `sfu.NewTrackRemoteFromSdp` (`participant.go:2425`), whose `Codec()` answers with the wrapper's
+/// codec rather than the one the packet carried (`pkg/sfu/track_remote.go:46-48`) - and that is what
+/// `ti.MimeType` and the empty-only codec backfill are stamped from (`participant.go:3525-3529`).
+/// `GetParameters()` follows the transceiver's own list (`webrtc-pion rtpreceiver.go:126`,
+/// `rtptransceiver.go:74-98`), so the `SetCodecPreferences` write at the end of
+/// `configureReceiverCodecs` (`transport.go:3377`) is the only thing that moves an audio identity, and
+/// it moves it without touching the answer.
+///
+/// SPEC-0077 C368-i read the same oracle figures the other way and stamped the audio identity from the
+/// authenticated payload type, which is why the paired C368-k run reported `audio/opus` on the
+/// livekit-client legs where the oracle reported `audio/red`: a browser protects its first audio packet
+/// at the primary payload type, so the promotion is invisible on the wire. The arms below separate the
+/// two figures - only the receiver's preference moves the identity, only the packet moves the reported
+/// payload type - and each arm is the case the other would let pass on a guess.
 #[test]
-fn published_audio_identity_follows_the_wire_payload_type_including_the_red_chain_type() {
+fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payload_type() {
     use crate::net::Datagram;
-    use rtc_core::media_api::PublicationRegistration;
+    use rtc_core::media_api::{MediaCommand, PublicationRegistration, PublishedTrackSpec};
+    use rtc_core::model::{TrackCodec, TrackKind, TrackSource};
     use str0m::format::Codec;
     use str0m::net::{Protocol, Receive};
     use str0m::rtp::RtpWrite;
     use str0m::{Candidate, Input, Output};
 
-    for wire_red in [true, false] {
+    for (promoted, wire_red) in [(true, false), (false, true)] {
         let start = Instant::now();
         let mut engine = engine(start);
         engine.cfg.enabled_codecs.push(CodecSpec {
@@ -4608,6 +4656,34 @@ fn published_audio_identity_follows_the_wire_payload_type_including_the_red_chai
             .unwrap()
             .clone();
         t.candidates.push(candidate);
+        // A one-shot publisher is the arm Go cannot promote: its request is synthesized from the offer
+        // only after the offer was read, so no pending track existed for `configureReceiverCodecs` to
+        // look up (see [`audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_preference`]).
+        engine.transports.get_mut(&tid).unwrap().spec.one_shot = !promoted;
+        let sid = TrackSid::from("TR_receiver_codec_identity");
+        engine.handle_command(
+            MediaCommand::ExpectTrack {
+                transport: tid,
+                track: PublishedTrackSpec {
+                    backup_codec_policy: Default::default(),
+                    sid: sid.clone(),
+                    kind: TrackKind::Audio,
+                    source: TrackSource::Microphone,
+                    cid: "wire-audio".into(),
+                    layers: vec![],
+                    codecs: vec![TrackCodec {
+                        cid: "wire-audio".into(),
+                        ..Default::default()
+                    }],
+                    stereo: false,
+                    disable_dtx: true,
+                    disable_red: false,
+                    encrypted: false,
+                    muted: false,
+                },
+            },
+            start,
+        );
         let mut peer = Rtc::builder()
             .set_crypto_provider(rtc_crypto::provider().into())
             .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
@@ -4631,14 +4707,14 @@ fn published_audio_identity_follows_the_wire_payload_type_including_the_red_chai
             )),
             "the declared audio section announces an SDP receiver"
         );
-        let sid = TrackSid::from("TR_wire_payload_type_identity");
         engine.bind_track(tid, &mid.to_string(), sid.clone(), start);
-        // Both arms negotiate the chain type, so the two cases differ only in what the peer puts on
-        // the wire. Without these sightings a vacuous session would let either arm pass.
+        // Both arms negotiate the chain type, so the two cases differ only in what the receiver was
+        // told to prefer and what the peer puts on the wire. Without these sightings a vacuous session
+        // would let either arm pass.
         assert_eq!(
             engine.transports[&tid].remote_red_pts.get(&mid),
             Some(&vec![63]),
-            "the peer named an RFC 2198 type on this m-line"
+            "promoted={promoted}: the peer named an RFC 2198 type on this m-line"
         );
         let folded = engine.transports[&tid]
             .rtc
@@ -4650,7 +4726,27 @@ fn published_audio_identity_follows_the_wire_payload_type_including_the_red_chai
             .is_some_and(|pt| *pt == 63);
         assert!(
             folded,
-            "the negotiated Opus payload params carry the chain type str0m folds onto them"
+            "promoted={promoted}: the negotiated Opus payload params carry the chain type str0m folds \
+             onto them"
+        );
+        assert_eq!(
+            engine.transports[&tid]
+                .remote_info
+                .get(&mid)
+                .map(|info| info.receiver_prefers_red),
+            Some(promoted),
+            "promoted={promoted}: the figure the identity is read from is the receiver's preference"
+        );
+        let bound = engine
+            .up_by_mid
+            .get(&(tid, mid))
+            .and_then(|ui| engine.ups.get(*ui))
+            .map(|up| up.mime.clone());
+        assert_eq!(
+            bound.as_deref(),
+            Some(if promoted { "audio/red" } else { "audio/opus" }),
+            "promoted={promoted}: bind names the publication by its receiver, which is the figure a \
+             later packet must not revise"
         );
 
         let mut sent = false;
@@ -4675,8 +4771,8 @@ fn published_audio_identity_follows_the_wire_payload_type_including_the_red_chai
                     .stream_tx_by_mid(mid, None)
                     .expect("the published audio m-line has a sender stream");
                 let seq = stream.next_seq_no();
-                // The RED arm writes a genuine RFC 2198 block at the chain type, exactly as a
-                // livekit-client with RED enabled does; the control arm writes the bare primary.
+                // The chain arm writes a genuine RFC 2198 block; the primary arm writes a bare Opus
+                // frame, which is what a browser's first audio packet is on either entry.
                 let (pt, payload) = if wire_red {
                     (red_pt, published_red_chain(0))
                 } else {
@@ -4731,15 +4827,15 @@ fn published_audio_identity_follows_the_wire_payload_type_including_the_red_chai
             }
         }
         assert!(sent, "the peer must connect and protect a first packet");
-        let want = if wire_red {
-            ("audio/red".to_string(), 63u8)
-        } else {
-            ("audio/opus".to_string(), 111u8)
-        };
+        let want = (
+            if promoted { "audio/red" } else { "audio/opus" }.to_string(),
+            if wire_red { 63u8 } else { 111u8 },
+        );
         assert_eq!(
             registered,
             vec![want.clone()],
-            "the first authenticated payload type is the published identity"
+            "promoted={promoted}, wire_red={wire_red}: the identity comes from the receiver and the \
+             payload type from the packet, so neither arm may borrow the other's figure"
         );
         let proof = engine.transports[&tid]
             .publication_rtp
@@ -4748,12 +4844,12 @@ fn published_audio_identity_follows_the_wire_payload_type_including_the_red_chai
         assert_eq!(
             proof,
             Some(want.clone()),
-            "the stored proof must agree with the event it replays on bind"
+            "promoted={promoted}, wire_red={wire_red}: the stored proof must agree with the event it \
+             replays on bind"
         );
         eprintln!(
-            "witness wire_pt_identity: wire_red={} registered={:?} stored_proof={:?} \
-             remote_red_pts={:?} folded_chain_type={}",
-            wire_red,
+            "witness receiver_codec_identity: promoted={promoted} wire_red={wire_red} \
+             registered={:?} stored_proof={:?} bound_mime={bound:?} red_pts={:?} folded_chain_type={}",
             registered,
             proof,
             engine.transports[&tid].remote_red_pts.get(&mid),

@@ -539,22 +539,6 @@ impl MediaEngine {
         self.note_remote_red_pts(tid, sdp);
 
         let role = self.transports[&tid].role();
-        let red_answer_mids: Vec<_> = sdp_munge::split_sections(&text)
-            .1
-            .into_iter()
-            .filter(|section| {
-                sdp_munge::section_kind(section) == Some("audio")
-                    && section.lines().any(|line| {
-                        line.strip_prefix("a=rtpmap:")
-                            .and_then(|value| value.split_once(' '))
-                            .is_some_and(|(_, encoding)| {
-                                encoding.to_ascii_lowercase().starts_with("red/")
-                            })
-                    })
-            })
-            .filter_map(sdp_munge::section_mid)
-            .map(Mid::from)
-            .collect();
 
         // ---- remote (published) media in this offer ----
         let mut added = Vec::new();
@@ -578,13 +562,29 @@ impl MediaEngine {
                         .msid_track
                         .clone()
                         .unwrap_or_else(|| m.track_id().to_string());
-                    let prefers_audio_red = red_answer_mids.contains(&s.mid)
+                    // Go's promotion is a receiver write driven by the publication it already knows:
+                    // `setCodecPreferencesForPublisherMedia` resolves the pending TrackInfo for the
+                    // m-line's stream id (`participant_sdp.go:239-252`) and the opus/RED fallback that
+                    // follows (`:264-322`) asks `IsRedEnabled` of that same TrackInfo
+                    // (`utils.go:201-210`), which prefers the chain type unless the declared first
+                    // codec names another one or the publisher set `disable_red`. A signal-channel
+                    // publisher announced itself with AddTrack before it offered, so it is found and
+                    // promoted, and its identity - read as `GetParameters().Codecs[0]` - comes back
+                    // `audio/red`. A one-shot publisher (WHIP) has no such announcement: Go
+                    // synthesizes its request from the offer it is already answering
+                    // (`participant.go:1059-1109`, reached from the one-shot branch at `:1235`), so no
+                    // TrackInfo exists while the preferences run, the receiver keeps the payload order
+                    // the browser offered, and the identity is `audio/opus`.
+                    let receiver_prefers_red = !t.spec.one_shot
+                        && t.remote_red_pts
+                            .get(&s.mid)
+                            .is_some_and(|pts| !pts.is_empty())
                         && if let Some(previous) = t
                             .remote_info
                             .get(&s.mid)
                             .filter(|info| info.msid_track_id == msid_track_id)
                         {
-                            previous.prefers_audio_red
+                            previous.receiver_prefers_red
                         } else {
                             match_expected(
                                 &t.expected,
@@ -600,7 +600,7 @@ impl MediaEngine {
                     let info = RemoteInfo {
                         primary_ssrcs: s.primary_ssrcs.clone(),
                         msid_track_id,
-                        prefers_audio_red,
+                        receiver_prefers_red,
                         rids: if s.rids.is_empty() {
                             rids_of(m.rids_rx())
                         } else {
@@ -741,15 +741,6 @@ impl MediaEngine {
                     });
                     if let Some((stereo, no_dtx)) = opts {
                         out = Some(sdp_munge::munge_opus_answer(sec, stereo, no_dtx));
-                    }
-                    if t.remote_info
-                        .get(&mid)
-                        .is_some_and(|info| info.prefers_audio_red)
-                    {
-                        out = Some(sdp_munge::prioritize_publisher_codec(
-                            out.as_deref().unwrap_or(sec),
-                            "audio/red",
-                        ));
                     }
                 }
                 if sdp_munge::section_kind(sec) == Some("video")
@@ -1429,7 +1420,7 @@ impl MediaEngine {
             return;
         }
         let info = RemoteInfo {
-            prefers_audio_red: false,
+            receiver_prefers_red: false,
             primary_ssrcs: None,
             msid_track_id: m.track_id().to_string(),
             rids: rids_of(m.rids_rx()),
@@ -1502,14 +1493,14 @@ impl MediaEngine {
             return;
         };
         let kind = codecs::track_kind(m.kind());
-        let mime = if t
-            .remote_info
-            .get(&mid)
-            .is_some_and(|info| info.prefers_audio_red)
-        {
-            "audio/red"
-        } else {
-            mime_of_media(&t.rtc, m)
+        // Go reads the published identity as `rtpReceiver.GetParameters().Codecs[0]`
+        // (`participant.go:2405-2415`, `fromSdp = true` for every audio track). The receiver order is
+        // the payload order the publisher offered, except where LiveKit promoted the chain type onto
+        // it - a promotion that only reaches a publication Go could look up while it read the offer,
+        // so a one-shot (WHIP) publication keeps `audio/opus` here.
+        let mime = match t.audio_receiver_codec(mid) {
+            Some(identity) => identity,
+            None => mime_of_media(&t.rtc, m),
         }
         .to_string();
         let rids = t

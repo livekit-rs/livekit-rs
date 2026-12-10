@@ -252,9 +252,11 @@ impl Room {
                         self.track_media_started(&track_sid, mime_type, layers, now);
                     }
                 } else if track.kind == TrackKind::Audio {
-                    // An audio publication has no observed-RID snapshot, so the authenticated wire
-                    // payload type is the only event that can carry its identity: Go stamps the
-                    // codec it read together with the single codec entry the AddTrack request left
+                    // An audio publication has no observed-RID snapshot, so the authenticated first
+                    // packet is the only event that can carry its identity. The mime that event names is
+                    // the publication's receiver codec, not the packet's payload type: Go wraps the
+                    // track in `sfu.NewTrackRemoteFromSdp` (`participant.go:2405-2425`) and stamps the
+                    // wrapper's codec together with the single codec entry the AddTrack request left
                     // unnamed (`ti.MimeType = track.Codec().MimeType` and
                     // `ti.Codecs[0].MimeType = …`, participant.go:3525-3529). The visibility gate is
                     // untouched, so this revises metadata only.
@@ -289,9 +291,10 @@ impl Room {
             } => {
                 // A frame names the depacketized codec, and str0m resolves an RFC 2198 chain onto
                 // the payload params of its primary codec, so the first frame of a chain-type audio
-                // publication is Opus. Go stamps an audio identity from the codec it read, once, at
-                // publication (participant.go:3525-3529) and never revises it as frames arrive, so a
-                // stamped audio publication keeps its chain type and only its layers would move.
+                // publication is Opus. Go stamps an audio identity from the publication's receiver,
+                // once, at publication (participant.go:3525-3529) and never revises it as frames
+                // arrive, so a stamped audio publication keeps its receiver codec and only its layers
+                // would move.
                 let mime_type = if self.frame_may_not_rename(&track_sid, &mime_type) {
                     String::new()
                 } else {

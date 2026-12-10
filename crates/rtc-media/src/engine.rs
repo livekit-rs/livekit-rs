@@ -1456,28 +1456,6 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&tid).filter(|t| t.receives_media()) else {
             return;
         };
-        // Go resolves the codec of the payload type it actually read
-        // (`getRTPParametersByPayloadType`, webrtc-pion track_remote.go:183), and in its media
-        // engine an RFC 2198 chain type is a codec of its own (`RedCodecParameters`, protocol
-        // codecs/codecs.go:38-46, registered by mediaengine.go:42). str0m instead folds the chain
-        // type onto its primary codec's payload params, so both lookups are needed: a livekit-client
-        // audio publication writes its first packet at the chain type, while WHIP writes the primary.
-        let params = t.rtc.codec_config().params();
-        let primary = params
-            .iter()
-            .find(|p| p.pt() == header.payload_type)
-            .map(|p| codecs::mime_of(p.spec().codec))
-            .unwrap_or("");
-        let chain = params
-            .iter()
-            .filter(|p| p.spec().codec.kind().is_audio())
-            .find(|p| p.red() == Some(header.payload_type))
-            .map(|_| codecs::mime_of(str0m::format::Codec::Red))
-            .unwrap_or("");
-        let mime = if primary.is_empty() { chain } else { primary };
-        if mime.is_empty() {
-            return;
-        } // RTX/FEC/unknown PT is neither a primary codec nor a negotiated chain type.
         let receiver = {
             let mut direct = t.rtc.direct_api();
             direct.stream_rx(&header.ssrc).map(|stream| {
@@ -1496,6 +1474,28 @@ impl MediaEngine {
         let Some((mid, receiver)) = receiver else {
             return;
         }; // RTX SSRC does not resolve as primary.
+        // An audio publication is identified by its receiver, never by the type of the packet that
+        // arrived on it (Go wraps the track in `sfu.NewTrackRemoteFromSdp`, so the codec it stamps is
+        // the receiver's first preference: `participant.go:2405-2415, 2425, 3525-3529`). A video
+        // publication is the opposite case: Go fires the track on the packet and reads the codec of
+        // its payload type (`checkAndUpdateTrack`, webrtc-pion track_remote.go:173-190, reached by the
+        // peek at `peerconnection.go:1427`). str0m folds an RFC 2198 chain type onto its primary
+        // codec's params, so no `pt()`-only lookup can name a chain type - which is precisely why the
+        // audio figure is not taken from the payload params at all.
+        let mime = match t.audio_receiver_codec(mid) {
+            Some(identity) => identity,
+            None => t
+                .rtc
+                .codec_config()
+                .params()
+                .iter()
+                .find(|p| p.pt() == header.payload_type)
+                .map(|p| codecs::mime_of(p.spec().codec))
+                .unwrap_or(""),
+        };
+        if mime.is_empty() {
+            return;
+        } // RTX/FEC/unknown PT is not a negotiated codec.
         let Some(info) = t.remote_info.get(&mid) else {
             return;
         };
