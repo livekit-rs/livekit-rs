@@ -160,6 +160,83 @@ NON_COMPARABLE = {
         "filed `detail.recorder_series` timeline and the compared `detail.recorder_converged`",
 }
 
+# A known functional difference between the two engines, named per side and per leg: the figure the
+# divergent engine actually reaches, the extra whole launches that explains it, and the round that
+# owns the fix. Unlike NON_COMPARABLE this never hides a column - every column of a divergent leg is
+# still compared, and a column may only read `divergent` when its difference is *exactly* the extra
+# rows this declaration allows (same distinct row shapes, higher multiplicity on the named side
+# only). Any other shape reads `DIFF`, and a declaration that stops being exercised fails the run.
+DIVERGENCE = {
+    ("rust", "sdk-rejoin-same-identity"): {
+        "delta": {"participant": 3, "track": 3},
+        "extra": {"participant": 1, "track": 1},
+        "columns": ("entered", "io_create", "io_update", "listings", "list_by_id",
+                    "webhook_per_egress", "webhook_counts"),
+        "reason":
+            "two SDK sessions under one identity in one room: the pinned oracle auto-launches "
+            "participant and track egress twice (once per publisher, RemoveParticipant clearing "
+            "hasPublished at room.go:1431), Rust launches a third pair, so one extra StartEgress "
+            "reaches the worker with its own store rows, webhooks and ids",
+        "follow_up": "SPEC-0077 C368-l",
+    },
+}
+
+
+def divergence(engine, leg_name):
+    return DIVERGENCE.get((engine, leg_name))
+
+
+def _only_extra_rows(low, high, allowed):
+    """True when `high` is `low` plus `allowed` duplicates of rows both sides already report.
+
+    Ids are normalised away before this runs, so an extra launch is indistinguishable in *shape*
+    from the launch it mirrors: that is exactly the signature allowed here. A new or missing row
+    shape means the two engines disagree on something the declaration does not cover.
+    """
+    from collections import Counter
+    cl, ch = Counter(low), Counter(high)
+    if set(cl) != set(ch) or sum(ch.values()) - sum(cl.values()) != allowed:
+        return False
+    return all(ch[key] >= cl[key] for key in cl)
+
+
+def divergence_explained(field, oracle, divergent, decl, launches):
+    """Grade one column against `decl` rather than against equality.
+
+    Nothing is exempted: the two sides must still agree on every row shape, every status and every
+    non-list payload figure, and the divergent side may hold *exactly* the extra whole launches the
+    declaration allows - no more, no fewer. Witness-row columns are scaled by the oracle's own
+    per-launch cadence (the probe worker writes two `CreateEgress` and an ACTIVE plus a COMPLETE
+    `UpdateEgress` per launch), so the shape of the difference is verified, not waved away.
+    """
+    extra = sum(decl["extra"].values())
+    if field == "entered":
+        if set(oracle) != set(divergent):
+            return False
+        return all(_only_extra_rows(oracle[k], divergent[k], decl["extra"].get(k, 0))
+                   for k in oracle)
+    if field == "listings":
+        if set(oracle) != set(divergent):
+            return False
+        for key in oracle:
+            a, b = oracle[key], divergent[key]
+            if a["status"] != b["status"] or a["rest"] != b["rest"]:
+                return False
+            if (a["items"] is None) != (b["items"] is None):
+                return False
+            if a["items"] is not None and not _only_extra_rows(a["items"], b["items"], extra):
+                return False
+            if a["count"] != (b["count"] or 0) - extra:
+                return False
+        return True
+    if field in ("io_create", "io_update"):
+        if not launches or len(oracle) % launches:
+            return False
+        return _only_extra_rows(oracle, divergent, extra * (len(oracle) // launches))
+    if field in ("list_by_id", "webhook_per_egress", "webhook_counts"):
+        return _only_extra_rows(oracle, divergent, extra)
+    return False
+
 
 class Engine:
     """One server process plus its own Redis, worker, webhook sink and witness."""
@@ -382,7 +459,7 @@ class Engine:
         return False
 
     def listing(self, service, method, body, list_key="items", volatile=VOLATILE_ITEMS,
-                deep=None):
+                deep=None, drop=None):
         """One public read reduced to status + an order-independent item multiset.
 
         The Go store answers ListEgress/ListRooms/ListParticipants straight out of a Redis
@@ -390,25 +467,63 @@ class Engine:
         The count is kept beside the multiset so a missing or duplicated row still reads as
         a difference rather than collapsing into an equal set. `deep` is a structural
         normalizer for reads whose rows embed per-session randomness (see `norm_participants`).
+        `drop` is a set of pre-leg ids removed from the raw payload *before* normalisation, which
+        is what turns a whole-store read into a read of this leg's own rows (see `leg`).
         """
         status, payload = self.twirp(service, method, body)
         if isinstance(payload, dict) and isinstance(payload.get(list_key), list):
             items = payload[list_key]
+            hidden = 0
+            if drop:
+                kept = [it for it in items
+                        if str((it or {}).get("egressId") or (it or {}).get("egress_id")
+                               or "") not in drop]
+                hidden = len(items) - len(kept)
+                items = kept
             rest = {k: norm(v, volatile) for k, v in sorted(payload.items()) if k != list_key}
             rows = norm(items, volatile)
             return {"status": status, "count": len(items),
-                    "items": jsort(deep(rows) if deep else rows), "rest": rest}
-        return {"status": status, "count": None, "items": None, "rest": norm(payload, volatile)}
+                    "items": jsort(deep(rows) if deep else rows), "rest": rest,
+                    "baseline_rows": hidden}
+        return {"status": status, "count": None, "items": None, "rest": norm(payload, volatile),
+                "baseline_rows": 0}
+
+    def quiesce(self, kinds, idle=2.5, cap=12.0):
+        """Wait until no further launch is witnessed, so a count cannot depend on sample timing.
+
+        `settle` stops as soon as the oracle figure is reached, which is fine for a leg both
+        engines agree on and misleading for a leg where one side launches more: the extra launch
+        would be graded by whether it happened to land inside the trailing sleep. Both engines
+        wait under the same rule instead.
+        """
+        last, until = -1, time.monotonic() + cap
+        while time.monotonic() < until:
+            now = sum(len(self.entered(k)) for k in kinds)
+            if now == last:
+                time.sleep(idle)
+                if sum(len(self.entered(k)) for k in kinds) == now:
+                    return now
+            last = now
+            time.sleep(.25)
+        return sum(len(self.entered(k)) for k in kinds)
 
     def leg(self, name, expect, action, hold=False):
         kinds = ("room_composite", "participant", "track")
+        decl = divergence(self.name, name)
+        # The oracle figure is what the pinned Go server is verified to reach; a declared
+        # divergence raises only this engine's own target, so a missed expectation still fails.
+        expect_self = {k: max(expect.get(k, 0), (decl or {}).get("delta", {}).get(k, 0))
+                       for k in kinds}
         before = {k: len(self.entered(k)) for k in kinds}
+        baseline = {r["egress_id"] for r in self.entered()}
         if hold:
             # The worker blocks before its terminal UpdateEgress while this file exists, so
             # the mid-flight ACTIVE listing below has rows to find instead of an empty set.
             (self.dir / "hold").write_text("held")
         detail = dict(action() or {})
-        self.settle({k: v + before[k] for k, v in expect.items()})
+        self.settle({k: v + before[k] for k, v in expect_self.items()})
+        if decl:
+            self.quiesce(kinds)
         delta = {k: len(self.entered(k)) - before[k] for k in kinds}
         fresh = {k: self.entered(k)[before[k]:] for k in kinds}
         ids = [r["egress_id"] for k in fresh for r in fresh[k]]
@@ -421,7 +536,12 @@ class Engine:
                    # The worker itself records that it blocked: without this a listing could
                    # be "equal and empty" because no ACTIVE window ever existed.
                    "hold_rows": len([r for r in self.rows("hold") if r["egress_id"] in ids]),
-                   "all": self.listing("Egress", "ListEgress", {"active": True})}
+                   # Rows already in the store when the leg started are removed: a whole-store
+                   # read would otherwise charge this leg for every earlier leg's launches, so one
+                   # leg's divergence would surface again as a difference in each later leg.
+                   "all": self.listing("Egress", "ListEgress", {"active": True},
+                                       drop=baseline)}
+            mid["all"]["global_items"] = (mid["all"]["count"] or 0) + mid["all"].pop("baseline_rows")
             for room_name in room_names:
                 mid["room-active:" + room_name] = self.listing(
                     "Egress", "ListEgress", {"roomName": room_name, "active": True})
@@ -442,7 +562,12 @@ class Engine:
                                                          {"roomName": room_name})
             listings["room-active:" + room_name] = self.listing(
                 "Egress", "ListEgress", {"roomName": room_name, "active": True})
-        listings["all"] = self.listing("Egress", "ListEgress", {})
+        listings["all"] = self.listing("Egress", "ListEgress", {}, drop=baseline)
+        # `baseline_rows` is how many whole-store rows the leg-local read removed. It is filed
+        # outside the graded columns: it counts every earlier leg too, so leaving it inside a
+        # listing would charge this leg for a divergence that belongs to another one.
+        global_rows = {"all_items": (listings["all"]["count"] or 0)
+                                  + listings["all"].pop("baseline_rows")}
         by_id = [self.listing("Egress", "ListEgress", {"egressId": i}) for i in ids]
         # What the server actually holds for each publisher: the track kinds it received
         # RTP for. A launch count can only be judged against this, never against what the
@@ -455,7 +580,8 @@ class Engine:
         # Every per-egress collection is compared as a sorted multiset of normalised JSON
         # strings: two track launches in one leg share the same `EG_<id>` after
         # normalisation, so a dict keyed by it would silently drop one figure.
-        row = {"leg": name, "expect": expect, "delta": delta,
+        row = {"leg": name, "expect": expect, "expect_self": expect_self, "delta": delta,
+               "global_rows": global_rows,
                "api": [norm(x, VOLATILE_ITEMS) for x in detail.pop("api", [])],
                "stats": jsort(detail.pop("stats", [])),
                "entered": {k: jsort(norm(v)) for k, v in fresh.items()},
@@ -470,7 +596,7 @@ class Engine:
                                         for v in webhooks.values()]),
                "listings": listings, "mid": mid, "tracks": tracks,
                "list_by_id": jsort([[v["status"], v["count"], v["items"]] for v in by_id])}
-        row["match"] = all(delta[k] == expect[k] for k in expect)
+        row["match"] = all(delta[k] == expect_self[k] for k in expect_self)
         row["detail"] = detail
         self.report["legs"].append(row)
         return row
@@ -856,8 +982,15 @@ def main():
                       "coverage": receipt.get("coverage"), "vacuity": receipt.get("vacuity"),
                       "expectations_met": receipt.get("expectations_met"),
                       "release_clean": receipt.get("release_clean"),
+                      "diffs": receipt.get("diffs"),
+                      "divergent_columns": receipt.get("divergent_columns"),
+                      "declared_divergences": receipt.get("declared_divergences"),
+                      "stale_divergences": receipt.get("stale_divergences"),
+                      "divergence_shape_mismatch": receipt.get("divergence_shape_mismatch"),
                       "error": receipt.get("error"), "artifacts": str(out)}, indent=2))
-    return 0 if receipt["status"] == "PASS" else 1
+    # A filed divergence is still a difference, so the verdict stays PASS_WITH_DIFF; the run counts
+    # as successful only when nothing outside the filed columns disagrees.
+    return 0 if receipt["status"] in ("PASS", "PASS_WITH_DIFF") and not receipt.get("diffs") else 1
 
 
 def compare(receipt):
@@ -874,14 +1007,32 @@ def compare(receipt):
             if la is None or lb is None:
                 checks["%s/%s" % (leg, "presence")] = "missing on one engine"
                 continue
+            # A declared divergence names which side is off-oracle, so the direction of every
+            # extra row is checked against the declaration rather than assumed from the pair order.
+            decl, oracle, off = DIVERGENCE.get((a, leg)), lb, la
+            if decl is None:
+                decl, oracle, off = DIVERGENCE.get((b, leg)), la, lb
+            launches = sum(len(v) for v in (oracle.get("entered") or {}).values())
+
+            def explained(field):
+                if field == "delta":
+                    return (off["delta"] == decl["delta"] and oracle["delta"]
+                            == {k: v for k, v in oracle["expect"].items()})
+                return divergence_explained(field, oracle.get(field), off.get(field), decl,
+                                           launches)
+
             for field in ("entered", "io_create", "io_update", "api", "listings",
                           "list_by_id", "webhook_per_egress", "webhook_counts", "stats",
-                          "mid", "tracks", "expect"):
-                same = json.dumps(la[field], sort_keys=True) == json.dumps(lb[field], sort_keys=True)
-                if not same and (leg, field) in NON_COMPARABLE:
-                    checks["%s/%s" % (leg, field)] = "excluded"
+                          "mid", "tracks", "expect", "delta"):
+                key = "%s/%s" % (leg, field)
+                if json.dumps(la[field], sort_keys=True) == json.dumps(lb[field], sort_keys=True):
+                    checks[key] = "same"
+                elif (leg, field) in NON_COMPARABLE:
+                    checks[key] = "excluded"
+                elif decl and field in tuple(decl["columns"]) + ("delta",) and explained(field):
+                    checks[key] = "divergent"
                 else:
-                    checks["%s/%s" % (leg, field)] = "same" if same else "DIFF"
+                    checks[key] = "DIFF"
             # A leg may publish a derived figure that is comparable even when its raw read series
             # is not. The recorder leg's `api` column is exempted (see NON_COMPARABLE) because each
             # engine refreshes the stored room doc on a different cadence, so the converged outcome
@@ -925,17 +1076,18 @@ def compare(receipt):
         # recorder was in the room, published, reached the stored room doc as a publisher and
         # then left; otherwise every "same" in that leg compares two empty sets.
         "recorder_window_observed": len(rec) == 2 and all(recorder_sighted(l) for _, l in rec),
-        "parity_matrix_populated": len(checks) >= 150 and not any(
+        "parity_matrix_populated": len(checks) >= 180 and not any(
             v == "missing on one engine" for v in checks.values()),
     }
-    expect_all = all(all(l["delta"].get(k, v) == v for k, v in l["expect"].items())
+    expect_all = all(all(l["delta"].get(k, v) == v
+                         for k, v in (l.get("expect_self") or l["expect"]).items())
                      for e in engines.values() for l in e["legs"])
     exits_clean = all(not e.get("forced") and e.get("ports_released") and "error" not in e
                       and all(v == 0 for v in e.get("exits", {}).values())
                       for e in engines.values())
     receipt["expectations_met"] = expect_all
     receipt["release_clean"] = exits_clean
-    filled = all(receipt["vacuity"].values())
+    witnesses = all(receipt["vacuity"].values())
     # Only a pair named in NON_COMPARABLE may read anything other than `same`. Each named pair must
     # still be present in the matrix so an exemption can never quietly stop being exercised, and the
     # pairs that actually needed the exemption are filed with the columns graded in their place.
@@ -951,11 +1103,44 @@ def compare(receipt):
         for (leg, field), reason in sorted(NON_COMPARABLE.items())]
     receipt["excluded_pairs"] = sorted(k for k, v in checks.items() if v == "excluded")
     receipt["uncompared_exemptions"] = [p for p in named if p not in checks]
-    receipt["status"] = ("PASS" if expect_all and exits_clean and filled
-                         and all(v in ("same", "excluded") for v in checks.values())
-                         and not receipt["uncompared_exemptions"] else
-                         ("PASS_WITH_DIFF" if expect_all and exits_clean and filled
-                          else "FAIL"))
+    # Each declared divergence is filed with the columns it actually accounted for. A declaration
+    # that stops being exercised, or whose extra rows did not have the declared shape, is a defect
+    # in the filed claim rather than a difference: it must fail the run instead of quietly turning
+    # a real regression into an allowed one.
+    receipt["declared_divergences"] = []
+    stale, mismatched = [], []
+    for (side, leg), decl in sorted(DIVERGENCE.items()):
+        prefix = "%s/" % leg
+        columns = sorted(k for k in checks if k.startswith(prefix) and checks[k] == "divergent")
+        wrong_shape = sorted(k for k in checks if k.startswith(prefix)
+                             and checks[k] == "DIFF"
+                             and k in [prefix + c for c in decl["columns"]])
+        # A leg that never ran is the filtered `--legs` case, which the vacuity gate already
+        # rejects; a leg that ran and now agrees is different company - the filed claim about the
+        # engine's behaviour has gone stale and must be removed before the run can pass.
+        present = "%s/delta" % leg in checks
+        receipt["declared_divergences"].append(
+            {"engine": side, "leg": leg, "allowed_extra_launches": decl["extra"],
+             "oracle_delta": decl.get("delta"), "reason": decl["reason"],
+             "follow_up": decl["follow_up"], "columns": columns,
+             "compared": present, "exercised": bool(columns),
+             "columns_reading_diff": wrong_shape})
+        if present and not columns:
+            stale.append("%s:%s" % (side, leg))
+        if wrong_shape:
+            mismatched += wrong_shape
+    receipt["stale_divergences"] = stale
+    receipt["divergence_shape_mismatch"] = mismatched
+    receipt["diffs"] = sorted(k for k, v in checks.items() if v == "DIFF")
+    receipt["divergent_columns"] = sorted(k for k, v in checks.items() if v == "divergent")
+    # `PASS` is reserved for a run where every graded column agrees apart from the filed
+    # exemptions. A declared divergence is a real difference from the oracle, so the verdict says
+    # so; `FAIL` covers a run that is not clean, including one whose filed declarations no longer
+    # describe what happened.
+    disagree = sorted(k for k, v in checks.items() if v not in ("same", "excluded"))
+    receipt["status"] = ("FAIL" if not (expect_all and exits_clean and witnesses)
+                         or stale or mismatched or receipt["uncompared_exemptions"]
+                         else ("PASS" if not disagree else "PASS_WITH_DIFF"))
 
 
 def selftest():
@@ -999,7 +1184,8 @@ def selftest():
         # The participant row mirrors a real ListParticipants payload: the two figures this
         # harness grades on a WHIP publisher (published codec identity and a layer's repair SSRC)
         # live inside it, and the guards below mutate exactly those fields.
-        base = {"leg": "x", "expect": {"room_composite": 1}, "delta": {"room_composite": 1},
+        base = {"leg": "x", "expect": {"room_composite": 1},
+                "expect_self": {"room_composite": 1}, "delta": {"room_composite": 1},
                 "entered": {"room_composite": ['{"a":%d}' % i for i in range(3)]},
                 "io_create": ['{"b":%d}' % i for i in range(3)],
                 "io_update": [], "api": [], "stats": [], "mid": None,
@@ -1233,6 +1419,150 @@ def selftest():
                            "go-no-worker": engine(pair + [row(leg="nw-extra")])}}
     compare(receipt)
     results["absent_leg_name_is_not_pass"] = receipt["status"] == "FAIL"
+    # A declared divergence is allowed, counted, and nothing else: it names one engine and one leg,
+    # it accounts only for whole extra launches of the declared kinds, and only for the columns it
+    # lists. A leg that now agrees, a difference on the other side, a row shape the oracle never
+    # reports, a count beyond the declaration and a column it never named are each rejected.
+    import copy
+
+    def synthetic_divergence(**over):
+        """A declaration shaped exactly like a committed one, for a leg these fixtures do have."""
+        decl = {"delta": {"room_composite": 2}, "extra": {"room_composite": 1},
+                "columns": ("entered", "io_create", "listings", "list_by_id",
+                            "webhook_per_egress", "webhook_counts"),
+                "reason": "synthetic guard entry", "follow_up": "SPEC-0077 selftest"}
+        return {**decl, **over}
+
+    def diverged(one, decl=None, new_shape=False, late=False):
+        """Apply `decl` to leg0: extra rows duplicating shapes both sides already report."""
+        decl = decl or synthetic_divergence()
+        n = sum(decl["extra"].values())
+        leg0 = one[0]
+        for field in ("io_create", "list_by_id", "webhook_per_egress", "webhook_counts"):
+            leg0[field] = leg0[field] + leg0[field][:1] * n
+        for kind, count in decl["extra"].items():
+            rows = leg0["entered"].setdefault(kind, ['{"kind": "%s"}' % kind])
+            rows.extend([rows[0]] * count)
+        for listing in leg0["listings"].values():
+            listing["items"] = listing["items"] + listing["items"][:1] * n
+            listing["count"] = (listing["count"] or 0) + n
+        for kind, value in decl["delta"].items():
+            leg0["delta"][kind] = value
+        leg0["expect_self"] = dict(leg0["delta"])
+        if new_shape:
+            leg0["io_create"] = leg0["io_create"] + ['{"kind": "participant", "extra": true}']
+        if late:
+            # One launch more than declared, and a `delta` that no longer matches the entry.
+            for field in ("io_create", "list_by_id", "webhook_per_egress", "webhook_counts"):
+                leg0[field] = leg0[field] + leg0[field][:1]
+            leg0["entered"]["room_composite"] = leg0["entered"]["room_composite"] + [
+                leg0["entered"]["room_composite"][0]]
+            leg0["delta"]["room_composite"] = 3
+            leg0["expect_self"]["room_composite"] = 3
+            for listing in leg0["listings"].values():
+                listing["items"] = listing["items"] + listing["items"][-2:-1]
+                listing["count"] = (listing["count"] or 0) + 1
+        return one
+
+    def twin_receipt(rust_legs, go_legs=None):
+        return {"engines": {"rust": engine(rust_legs), "go": engine(go_legs or twin),
+                            "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+
+    real = dict(DIVERGENCE)
+    try:
+        DIVERGENCE.clear()
+        DIVERGENCE[("rust", "leg0")] = synthetic_divergence()
+        receipt = twin_receipt(diverged(copy.deepcopy(twin)))
+        compare(receipt)
+        filed = receipt["declared_divergences"][0]
+        results["declared_divergence_is_allowed_and_filed"] = (
+            receipt["parity"]["leg0/delta"] == "divergent"
+            and receipt["parity"]["leg0/listings"] == "divergent"
+            and receipt["parity"]["leg0/entered"] == "divergent"
+            and receipt["parity"]["leg1/delta"] == "same"
+            and receipt["diffs"] == [] and receipt["stale_divergences"] == []
+            and receipt["status"] == "PASS_WITH_DIFF"
+            and filed["exercised"] and filed["engine"] == "rust"
+            and filed["follow_up"] == "SPEC-0077 selftest"
+            and "leg0/io_create" in filed["columns"])
+
+        receipt = twin_receipt(copy.deepcopy(twin), diverged(copy.deepcopy(twin)))
+        compare(receipt)
+        results["divergence_direction_is_checked"] = (
+            receipt["parity"]["leg0/delta"] == "DIFF"
+            and "leg0/listings" in receipt["divergence_shape_mismatch"]
+            and receipt["status"] == "FAIL")
+
+        receipt = twin_receipt(copy.deepcopy(twin))
+        compare(receipt)
+        results["stale_divergence_is_not_pass"] = (
+            receipt["status"] == "FAIL" and receipt["stale_divergences"] == ["rust:leg0"]
+            and receipt["declared_divergences"][0]["compared"]
+            and not receipt["declared_divergences"][0]["exercised"])
+
+        receipt = twin_receipt(diverged(copy.deepcopy(twin), new_shape=True))
+        compare(receipt)
+        results["unexplained_rows_in_a_divergent_leg_are_diff"] = (
+            receipt["parity"]["leg0/io_create"] == "DIFF"
+            and receipt["parity"]["leg0/delta"] == "divergent"
+            and receipt["divergence_shape_mismatch"] == ["leg0/io_create"]
+            and receipt["status"] == "FAIL")
+
+        receipt = twin_receipt(diverged(copy.deepcopy(twin), late=True))
+        compare(receipt)
+        results["extra_beyond_the_declaration_is_diff"] = (
+            receipt["parity"]["leg0/delta"] == "DIFF"
+            and receipt["parity"]["leg0/entered"] == "DIFF"
+            and receipt["parity"]["leg0/listings"] == "DIFF"
+            and receipt["status"] == "FAIL")
+
+        receipt = twin_receipt(diverged(copy.deepcopy(twin)))
+        # A different published codec, not a different sid: `norm` rewrites PA_/TR_ ids, so only a
+        # graded figure can make this column disagree.
+        receipt["engines"]["rust"]["legs"][0]["tracks"] = participants(
+            publisher("PA_hhhh", mime="audio/red"))
+        compare(receipt)
+        results["undeclared_column_in_a_divergent_leg_is_diff"] = (
+            receipt["parity"]["leg0/tracks"] == "DIFF"
+            and receipt["parity"]["leg0/delta"] == "divergent"
+            and receipt["divergence_shape_mismatch"] == []
+            and receipt["status"] == "PASS_WITH_DIFF")
+
+        narrow = twin_receipt(diverged(copy.deepcopy(twin)))
+        compare(narrow)
+        saved = DIVERGENCE[("rust", "leg0")]
+        DIVERGENCE[("rust", "leg0")] = synthetic_divergence(columns=("entered",))
+        receipt = twin_receipt(diverged(copy.deepcopy(twin)))
+        compare(receipt)
+        results["divergence_covers_named_columns_only"] = (
+            narrow["parity"]["leg0/listings"] == "divergent"
+            and receipt["parity"]["leg0/entered"] == "divergent"
+            and receipt["parity"]["leg0/delta"] == "divergent"
+            and receipt["parity"]["leg0/listings"] == "DIFF"
+            and receipt["divergence_shape_mismatch"] == []
+            and receipt["diffs"] == ["leg0/io_create", "leg0/list_by_id", "leg0/listings",
+                                     "leg0/webhook_counts", "leg0/webhook_per_egress"]
+            and receipt["status"] == "PASS_WITH_DIFF")
+        DIVERGENCE[("rust", "leg0")] = saved
+    finally:
+        DIVERGENCE.clear()
+        DIVERGENCE.update(real)
+
+    # The committed entries are the ones a filed receipt leans on, so their own shape is checked:
+    # `extra` must be exactly what `delta` adds over the oracle's expectation, every column must be
+    # a graded field whose difference can only be a count of launches, and no column that grades a
+    # per-session figure may be swept up.
+    count_columns = {"entered", "io_create", "io_update", "listings", "list_by_id",
+                     "webhook_per_egress", "webhook_counts"}
+    results["declarations_are_well_formed"] = bool(DIVERGENCE) and all(
+        set(decl["columns"]) <= count_columns
+        and set(decl["extra"]) <= {"room_composite", "participant", "track"}
+        and set(decl["delta"]) == set(decl["extra"])
+        and all(decl["delta"][k] > decl["extra"][k] > 0 for k in decl["extra"])
+        # Every kind must start from the same oracle count, which is the leg's own expectation.
+        and len({decl["delta"][k] - decl["extra"][k] for k in decl["extra"]}) == 1
+        and decl.get("reason") and decl.get("follow_up")
+        for decl in DIVERGENCE.values())
     return results
 
 

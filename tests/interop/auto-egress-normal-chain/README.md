@@ -44,7 +44,7 @@ Grade the grader first — it starts nothing:
 python3 -I -B run-owned.py --selftest-parity
 ```
 
-Twenty-one guards must print `"status": "PASS"`. They prove the parity matrix rejects
+Twenty-nine guards must print `"status": "PASS"`. They prove the parity matrix rejects
 a mutated witness, a missed expectation, an empty run, a missing leg set, an
 absent leg name, an ACTIVE window that never held anything and a recorder series
 that never sighted a recorder, that `Engine.listing` really is
@@ -53,14 +53,20 @@ reads as DIFF), and that the `tracks` column sees the two figures this round
 fixes *through* the participant normaliser — a changed published codec mime and a
 layer that gained a repair SSRC each read as DIFF on their own leg and `same` on the
 untouched one, a fresh session's own msid/SSRCs and a swapped track order read as
-`same`, and a missing row still reads as DIFF. The last three prove the single
+`same`, and a missing row still reads as DIFF. Three guards prove the single
 non-comparable column is narrow: it is allowed, filed, and does not exempt the rest
-of its leg, while an exemption that stops being exercised blocks `PASS`.
+of its leg, while an exemption that stops being exercised blocks `PASS`. Six more
+grade the declared-divergence rules (below): allowed and filed, refused when the
+leg now agrees, refused when the extra rows are not whole duplicate launches,
+refused on the undeclared side, refused outside the columns it names, and the
+committed entries themselves checked for shape.
 
 `livekit-docs/server/evidence/<date>/<slot>/derive/plant_grader.py` then breaks the
-harness on purpose (six plants: a blanket exemption, a normaliser that swallows every
+harness on purpose (nine plants: a blanket exemption, a normaliser that swallows every
 identity figure, a leg-wide exemption, an ignored unexercised exemption, a dropped
-row count, a flattened repair SSRC) and shows `selftest()` rejects each one by name.
+row count, a flattened repair SSRC, an unchecked extra-launch shape, an unexplained
+difference inside a declared leg, a stale declaration kept) and shows `selftest()`
+rejects each one by name.
 
 Full paired run (~20 minutes, four engine starts):
 
@@ -91,7 +97,7 @@ binaries must be rebuilt from the recipes below.
 | `unknown-preset` | `CreateRoom{roomPreset:"nope"}` | rejected, nothing launched |
 | `sdk-preset-token` | WS join, `roomPreset` in JWT | composite + participant (+ every track the server received RTP for) |
 | `sdk-token-config` | WS join, `roomConfig.egress` in JWT | participant + track, held ACTIVE then listed |
-| `sdk-rejoin-same-identity` | two WS sessions, same identity | participant twice, dedupe cleared on leave |
+| `sdk-rejoin-same-identity` | two WS sessions, same identity | oracle: participant twice, dedupe cleared on leave; Rust launches a third pair — declared divergence, see below |
 | `whip-preset-room` | WHIP, `roomPreset` in JWT | composite + participant + 2 tracks |
 | `whip-token-config` | WHIP, `roomConfig.egress` in JWT | participant + 2 tracks |
 | `whip-into-api-room` | WHIP into an API-created room | participant + 2 tracks |
@@ -104,14 +110,22 @@ Every leg carries the same witness bundle: `entered` (worker `StartEgress`
 payloads), `io_create`/`io_update` (the replayed `IOInfo` calls),
 `webhook_per_egress`/`webhook_counts` (what the sink received),
 `api` (the public call that made it happen), `listings`/`list_by_id`
-(`Egress.ListEgress` by room, active-only, global and by id), `tracks`
+(`Egress.ListEgress` by room, active-only and by id, plus the global read with the
+rows that were already in the store when the leg started removed), `tracks`
 (`RoomService.ListParticipants` — what the server really holds), `mid`
 (`active:true` listings taken while the worker holds the recording ACTIVE) and
 `stats` (the browser's own `outbound-rtp` counters). Row collections are
 compared as sorted multisets with the count kept beside them, so ordering noise
 cannot fake a difference and a dropped or duplicated row cannot hide one.
 
-## What the matrix normalises, and the one column it does not grade
+The global `ListEgress` read is graded **leg-locally** on purpose: unfiltered, a
+later leg's column reports every earlier leg's rows, so one leg's behaviour would be
+charged to six columns and the matrix would say "many things disagree" about a single
+cause. `Engine.listing(..., drop=)` removes the rows whose ids were already witnessed
+before the leg began, and the untouched whole-store figures stay filed next to the
+graded ones as `global_rows`/`global_items`, outside the matrix.
+
+## What the matrix normalises, and what it lets disagree
 
 `ListParticipants` rows embed what a fresh browser session invents, so the `tracks`
 column is structurally normalised (`norm_participants`) before it is compared:
@@ -134,10 +148,41 @@ so the sample series differs in *timing*, not in outcome. The run records that p
 `excluded` (never silently `same`), files the columns graded in its place, and still
 compares the derived figures: the whole `detail.recorder_series` timeline is filed for
 each engine and `detail.recorder_converged` — the sample where both engines agree the
-publisher count reached the stored doc — is a graded column of its own. A `PASS`
-therefore requires every other column, in every leg, on both engine pairs, to be
-`same`; an unnamed difference drops it to `PASS_WITH_DIFF`, and an exemption whose leg
-did not run drops it too.
+publisher count reached the stored doc — is a graded column of its own.
+
+A real behavioural gap is a different kind of exception, so it is declared separately,
+per engine and per leg, in `DIVERGENCE`:
+
+```python
+DIVERGENCE = {("rust", "sdk-rejoin-same-identity"): {
+    "delta": {"participant": 3, "track": 3}, "extra": {"participant": 1, "track": 1},
+    "columns": ("entered", "io_create", "io_update", "listings", "list_by_id",
+                "webhook_per_egress", "webhook_counts"),
+    "reason": "... the pinned oracle launches two pairs, Rust a third ...",
+    "follow_up": "SPEC-0077 C368-l"}}
+```
+
+This never hides a column: every one of those legs' columns is still compared, and a
+column may read `divergent` only when the difference is *exactly* the declared whole
+extra launches — identical row shapes, identical statuses and non-list payload fields,
+multiplicity higher on the named side by the declared count, with the witness-row
+columns scaled by the oracle's own per-launch cadence (two `CreateEgress`, one ACTIVE
+and one COMPLETE `UpdateEgress`, one by-id read and one webhook series per launch).
+`delta` is a graded column too, so the launch count itself is where the difference is
+first visible. A leg that launches more, or different-shaped, rows reads `DIFF`; a
+difference on the *undeclared* side reads `DIFF`; and a declaration whose leg ran and
+now agrees is `stale_divergences`, which fails the run rather than quietly turning a
+fixed behaviour into a permanent allowance — the same rule as an exemption whose leg did
+not run, and the reason the rejoin leg is settled until no further `StartEgress` arrives
+(`Engine.quiesce`) instead of at whatever count fell inside a fixed sleep.
+
+Verdicts: `PASS` requires every column on both engine pairs to be `same` or `excluded`,
+all vacuity gates filled, every leg's count met, clean releases, and every filed
+exemption and declaration still exercised. One or more `divergent` columns, or any
+`DIFF`, gives `PASS_WITH_DIFF`; the script still exits non-zero while a `DIFF` remains,
+so a filed divergence is the only disagreement a green exit may carry. `FAIL` covers a
+missed expectation, an unclean release, an unfilled vacuity gate, an unexercised
+exemption, and a stale or wrong-shaped divergence declaration.
 
 ## Build recipes
 
@@ -167,7 +212,9 @@ GOCACHE=/tmp/auto-egress-chain/gocache /opt/homebrew/bin/go build -o probe-egres
 # Rust candidate — livekit-rs @ the delivered commit (debug profile is what the runs use:
 # target/debug/livecloud)
 PATH=/opt/homebrew/opt/rustup/bin:$PATH cargo build -p livecloud --bin livecloud
-# d8370f5d7f15848242023472a92be5984e0a95ec00cb182aba817201353dc0f0
+# No digest is claimed here: the candidate binary is recorded per run in the receipt's
+# `inputs.rust.sha256`, and a debug rebuild after `cargo clean` is not byte-reproducible, so that
+# value identifies a build, not a commit. The Go oracle and the probe worker above are.
 ```
 
 `go.sum` must come from the pinned module: a hand-written `go.mod` fails to
@@ -202,27 +249,39 @@ requested through Chromium flags, so no real camera or microphone is used.
   `len(ti.Codecs)==1 && ti.Codecs[0].MimeType==""` 时回填
   `Codecs[0]`（`participant.go:3525-3529`）。Rust 曾把服务端 answer 的 RED 偏好
   直接写成发布身份（`audio/red`），而 Go 里 RED 只影响接收端的 codec 配置
-  （`configureReceiverCodecs(transceiver, "audio/red", true)`，
-  `participant_sdp.go:317`，由 `:311` 的 `preferRED := IsRedEnabled(ti)` 把关，
-  `utils.go:201-207`）；同一处还把 offer 的
-  `a=ssrc-group:FID` 伙伴写进了 `layers[].repair_ssrc`，而 Go 的 SDP 路径只绑定主
-  SSRC（`SetLayerSsrcsForRid(mimeType, track.RID(), uint32(track.SSRC()), 0)`，
-  `mediatrack.go:565`；唯一带 repair 的调用点是迁移用的 `SimTracks` 分支
-  `mediatrack.go:504`），另一个写入者需要真实 RID（`setLayerRtxInfo`，
-  `mediatrackreceiver.go:732-737` 配 `rtx.go:104-109`）。两条都由本轮修复，回归见
-  `crates/rtc-media/src/regression.rs` 的
+  `mediatrackreceiver.go:732-737` 配 `rtx.go:104-109`）。两条都由本轮修复。回归（按
+  引入顺序）：`crates/rtc-media/src/regression.rs` 里既有的
+  `publication_sdp_receiver_identity_is_available_before_rtp`（C63 引入，本轮按
+  “SDP 只绑主 SSRC”改写）、本轮新增的
   `audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_preference`
-  与 `publication_sdp_receiver_identity_is_available_before_rtp`。
-- **边界 — 线上 PT 与协商 PT 不一致的情况没有 leg 覆盖。** Go 的 mime 是逐包可修正
-  的：`checkAndUpdateTrack`（pion fork `track_remote.go:173-193`，由
+  与 `published_audio_identity_follows_the_wire_payload_type_including_the_red_chain_type`，
+  加 `crates/rtc-core/src/room/tests/publication_visibility.rs` 新增的
+  `wire_chain_type_stamps_the_audio_identity_and_later_frames_cannot_revert_it`。
+- **已修 — 线上 PT 与协商 PT 不一致（RFC 2198 链型）。** Go 的 mime 是逐包可修正
+  的：`checkAndUpdateTrack`（pion fork `track_remote.go:173-195`，由
   `peerconnection.go:1427` 在 `onTrack` 之前 peek 调用）发现 wire PT 变化就按该 PT
-  重解 codec。Rust 有对应机制（首包 PT → `engine.rs:1459-1466` →
-  `PublicationRtpRegistered` → `update_receiver_metadata`，
-  `media_events.rs:533-560`），但这条链只在 packet PT 与声明列表不一致时才与 Go
-  产生可比较的差异；这台主机上 Chromium 与 WHIP 的首个协商 PT 就是线上 PT，两侧
-  witness 因此只记录了它们一致的那一支。fork 源码在 Go module cache
+  重解 codec（`getRTPParametersByPayloadType(b[1]&0x7f)` → `t.codec =
+  params.Codecs[0]`），而在 Go 的 media engine 里链型本身就是**一个独立 codec**
+  （`RedCodecParameters`：`audio/red`、PT 63，protocol `codecs/codecs.go:38-46`，
+  `mediaengine.go:42` 在启用 RED 时注册）。str0m 不注册 PT 63 的参数,而是把链型折叠
+  到主 codec 的 payload params 上（`enable_opus(true,true)` → `set_red_pt` →
+  `p.red = Some(63)`；远端 SDP 采纳见 `sdp/data.rs:413`,重映射见
+  `format/payload_params.rs:846`），所以按 `pt()` 查表永远看不到它——livekit-client
+  的音频发布首包就写在链型上。现在 `engine.rs` 的
+  `observe_publication_rtp` 先查 `pt()`,再在音频 params 里查 `red()`,命中链型即报
+  `audio/red`;`media_events.rs` 的 `PublicationRtpRegistered` 音频分支把该 mime 连同
+  `Codecs[0]` 一起盖章（对齐 `participant.go:3525-3529`）,并且此后到达的帧不得再改名
+  （`frame_may_not_rename`：str0m 会把链型解析回主 codec,而 Go 只盖章一次）。RED 在
+  str0m 里从不折到视频（`sdp/data.rs:2584`），RTX/FEC 等非主 codec PT 也不会被当成身份,
+  两侧都留在 `same` 列里。fork 源码在 Go module cache
   （`github.com/livekit/webrtc-pion/v4@v4.2.18-warp.6`，由
   `livekit-stable/go.mod:170` 的 `replace` 固定），不在 `references/` 里。
+- **未修 — 同身份重连多启动一对录制（已申报的分歧）。** `sdk-rejoin-same-identity`
+  里两条 SDK 会话用同一 identity 先后加入同一房间：原版在第一条会话离开时清掉
+  `hasPublished`（`room.go:1431`），因此自动 participant/track 各启动两次；候选多启动
+  一对（3+3）。这属于 publisher 记账与 launcher 那条轴,不是 codec 身份这条轴,本轮只按
+  上面的 `DIVERGENCE` 规则如实记录（多出的那一整次启动在 worker witness、store 迁移、
+  webhook 与 listing 里都留下成对的行）,修复归 **SPEC-0077 C368-l**。
 
 ## Result
 
