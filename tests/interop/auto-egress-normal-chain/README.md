@@ -276,22 +276,32 @@ same ACTIVE hold the `mid` listings read during.
 Two things about the framing are worth stating because both were gotchas in this round's first
 smoke runs:
 
-- All **32** TOC config values are assigned (RFC 6716 §3.1: 0-11 SILK at narrow/wide/super-wide,
-  12-15 the two hybrid modes, 16-31 CELT-only at narrow through full bandwidth), each group
-  covering 2.5/5/10/20 ms → 120/240/480/960 samples at 48 kHz. A recorder that carries only the
+- All **32** TOC config values are assigned: 0-11 are SILK-only at narrow, medium and wide bandwidth in
+  2.5/5/10/20 ms each, 12-15 the two hybrid modes at super-wide and full bandwidth in 10 and 20 ms,
+  16-31 CELT-only at narrow through full bandwidth (RFC 6716 §3.1), so a frame names 120/240/480/960
+  samples at 48 kHz. A recorder that carries only the
   first sixteen treats a legitimate CELT-only frame as unparsable and drops it — which is exactly
-  what happened on *both* engines (`bad_reasons: {"reserved opus config 31": …}`, first bytes
-  `f8…`, i.e. config 31 / 20 ms), and it would have looked like a media-path divergence between the
-  servers. The header's channel count comes from the subscription's codec rather than a hardcoded
+  what happened on *both* engines (`bad_reasons: {"reserved opus config 31": 241}` on the oracle leg and
+  `109` on the candidate leg of `c368m-smoke3`, first bytes `f8…`, i.e. config 31 / 20 ms; those rows are
+  filed as `logs/smoke/c368m-smoke3/{go,rust}/worker.jsonl` and projected into
+  `logs/regression/smoke-inputs.txt`), and the run before it is where the asymmetry reached the graded
+  matrix at all: `c368m-smoke2` filed `record-actual-egress/record = DIFF` with the other seventeen
+  columns reading `same`, over two legs whose container terms were otherwise alike. A band the width of
+  the encoder's choice would have looked like a media-path divergence between the servers.
+  The header's channel count comes from the subscription's codec rather than a hardcoded
   one: this host's forwards read `stereo_packets: 0` with `channels: 2`, which is legal (RFC 7845
   §5.1 upmixes mono frames in a two-channel stream), so the gate forbids only the reverse error.
 - Code 2 (the constant-bitrate framing) states its frame lengths as octets, not durations, and this
   recorder does not decode them: it times such a packet from the RTP timestamp advance instead and
   files the count as `code2_packets`. The graded column `timed_by_toc` requires that count to be
   zero, so a stream that had to lean on the clock instead of the TOC is visible rather than
-  silently accepted. The histogram the worker files as `framing` names every TOC byte it saw; the
-  C368-m recording run read `{78: 946}` on the oracle and `{78: 687, f8: 36}` on the candidate —
-  20 ms frames either way, which is encoder-side variation, not a graded column.
+  silently accepted. The histogram the worker files as `framing` names every TOC byte it saw. Across the
+  four graded files it reads `{78: 635, f8: 161}` and `{78: 91, f8: 998}` on the isolated pair,
+  `{78: 772}` and `{78: 972, f8: 20}` on the shared one — all 20 ms frames, config 15 (hybrid, fullband)
+  or config 31 (CELT-only, fullband), and the mix moves between two runs of the *same* engine more than it
+  separates the engines, which is why it is filed rather than gated. `c368m-smoke6`, kept in
+  `logs/regression/ogg-container-facts-smoke.txt`, shows the same shape at a different ratio
+  (`{78: 946}` oracle, `{78: 687, f8: 36}` candidate).
 
 What the harness files is deliberately split in two. The **vacuity gate** (`artifact_window_observed`)
 requires, on both engines, that a subscribe session really joined, that at least one artifact
@@ -734,8 +744,10 @@ Two disclosures. The sampler runs only against the shared broker, so an `isolate
 or `samples`, and `keyspaces_match_layout` is `null` there by design — the mode verdict grades the four
 claims that *are* present and files neither verdict key for a run that audited no broker. And this
 section was written *after* the runs it describes: the receipts hashed this README at `47df8d5b…`, and
-the file now on disk differs by prose only (this section, the `## Result — C368-l` retitle, the corrected
-`f8` TOC sentence, and the guard/plant counts), which no graded column reads.
+the file now on disk differs by prose only (this section, the `## Result — C368-l` retitle, the RFC 6716
+bandwidth wording and the `f8` TOC sentence, the framing and smoke-run figures re-pointed at the two
+filed transcripts, the pinned `livekit-client` version, and the guard/plant counts), which no graded
+column reads.
 
 Against these bytes `--selftest-parity` reports `93` guards, none false, and `derive/plant_grader.py`
 writes `47` mutations of the harness, all rejected, each naming the guard that caught it — eighteen of
