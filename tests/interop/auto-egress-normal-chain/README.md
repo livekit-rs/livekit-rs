@@ -257,7 +257,7 @@ graded ones as `global_rows`/`global_items`, outside the matrix.
 `record-actual-egress` is the leg where something is actually recorded. `record.go` is compiled
 into the same worker binary and switches on inside the worker process; it is gated to one room
 prefix (`WORKER_RECORD_ROOM=ae-record`) and one egress kind (`WORKER_RECORD_KIND=participant`), so
-the other thirteen legs keep reporting the invented file name they were graded with before this
+the other twelve legs keep reporting the invented file name they were graded with before this
 mode existed.
 
 The media path is a normal subscriber session: `sdk.ConnectToRoom` with
@@ -591,7 +591,7 @@ requested through Chromium flags, so no real camera or microphone is used.
 
 ## 覆盖与未覆盖
 
-- **已修（C368-m）— 真实录制产物。** 早前十四腿全部由 worker 自编的文件名计分,
+- **已修（C368-m）— 真实录制产物。** C368-l 的十二腿全部由 worker 自编的文件名计分,
   `ListRooms.active_recording` 只由 grant 触发,EGRESS kind 的订阅者从未真正进过房间。
   现在 `record-actual-egress` 这条腿里 worker 以 `ParticipantEgress` 经普通 `/rtc`
   信令加入,读服务器转发过来的 RTP,把 Opus 帧封成真实 Ogg 文件,再把该文件的
@@ -700,14 +700,18 @@ Both report `PASS` on `13` legs per engine plus the two `no-worker` legs: `271` 
 reading `same`, the one excluded pair still `recorder-active-recording/api` (Go's 5 s room-store refresh,
 which Rust has no counterpart for — `compared: true`, 18 columns graded instead), and `diffs`,
 `launch_excess`, `stale_divergences`, `uncompared_exemptions`, `declared_divergences`,
-`divergent_columns` and `divergence_shape_mismatch` all empty. All **nine** vacuity gates are true,
-including `artifact_window_observed`, which is this round's addition and which no run of the pre-split
-harness ever satisfied. `release_clean` is true and every engine exits `0` for `main` and `worker`.
+`divergent_columns` and `divergence_shape_mismatch` all empty. All **nine** vacuity gates are true. The
+ninth is `artifact_window_observed`, this round's addition: C368-l's receipts carry eight gates and no
+`record-actual-egress` leg in any engine's leg list, so that gate had nothing to be true about before this
+directory grew the recording path. `release_clean` is true and every engine exits `0` for `main` and
+`worker`.
 
 **The recording leg wrote real media, on both engines, in both topologies.** Each file was read back by
 `derive/validate_ogg.py` — a second Ogg parser with its own CRC table and segment reassembly, sharing no
 code with the Go writer — and filed in `logs/regression/ogg-container-facts.txt` (8 rows across the four
-runs of this round, all 8 agreeing):
+runs of this round, all 8 agreeing; the seven earlier smoke runs are re-read the same way into
+`logs/regression/ogg-container-facts-smoke.txt`, with their receipts and worker witnesses filed under
+`logs/smoke/`):
 
 | run / engine | file | bytes | sha256 | pages | packets | media | arrival window | publisher total |
 |---|---|---|---|---|---|---|---|---|
