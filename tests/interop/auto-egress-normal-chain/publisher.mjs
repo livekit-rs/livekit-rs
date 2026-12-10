@@ -34,6 +34,21 @@ try {
     window.RTCPeerConnection = function (...args) { const pc = new Orig(...args); pcs.push(pc); return pc; };
     window.RTCPeerConnection.prototype = Orig.prototype;
     const room = new window.LivekitClient.Room();
+    // The m=audio payload order of each description, with the rtpmap lines it names: the
+    // publisher-side record of which audio codec the negotiation put first. Go takes the
+    // published identity from codecs[0] of the receiver (participant.go:2405-2415), so the
+    // order is the figure, not the payload numbers that spell it out.
+    const audioSdp = (sdp) => {
+      const rows = (sdp || '').split('\n').map((l) => l.trim());
+      const line = rows.find((l) => l.startsWith('m=audio ')) || '';
+      const pts = line.split(/\s+/).slice(3);
+      const map = {};
+      rows.forEach((l) => {
+        const m = /^a=rtpmap:(\d+)\s([^\s]+)/.exec(l);
+        if (m) map[m[1]] = m[2];
+      });
+      return { pts: pts.join(' '), order: pts.map((p) => map[p] || '?').join(',') };
+    };
     const log = [];
     room.on('localTrackPublished', ({ track }) => log.push({ e: 'published', sid: track.sid, kind: track.kind }));
     room.on('participantConnected', () => log.push({ e: 'connected' }));
@@ -44,19 +59,39 @@ try {
     for (const track of stream.getTracks()) await room.localParticipant.publishTrack(track);
     await new Promise((r) => setTimeout(r, a.wait));
     const reports = [];
+    const negotiations = [];
     for (const pc of pcs) {
       try {
         const stats = await pc.getStats();
+        // The `codec` entry an outbound stream names is what the negotiated answer selected, so
+        // it is the publisher-side sighting of the payload type the server will read.
+        const codecs = new Map();
         stats.forEach((s) => {
-          if (s.type === 'outbound-rtp') reports.push({ kind: s.kind, bytesSent: s.bytesSent,
-            framesSent: s.framesSent, packetsSent: s.packetsSent, rid: s.rid || '',
-            frameWidth: s.frameWidth, frameHeight: s.frameHeight });
+          if (s.type === 'codec') codecs.set(s.id, { mime: s.mimeType, pt: s.payloadType });
         });
+        let audio = false;
+        stats.forEach((s) => {
+          if (s.type === 'outbound-rtp') {
+            const c = codecs.get(s.codecId) || {};
+            if (s.kind === 'audio') audio = true;
+            reports.push({ kind: s.kind, bytesSent: s.bytesSent,
+              framesSent: s.framesSent, packetsSent: s.packetsSent, rid: s.rid || '',
+              frameWidth: s.frameWidth, frameHeight: s.frameHeight,
+              codec: c.mime || '', codec_pt: c.pt === undefined ? -1 : c.pt });
+          }
+        });
+        // The publisher leg is the pc this page offered on; the subscriber pc carries the
+        // server's offer, so its descriptions say nothing about what the publisher negotiated.
+        if (audio && pc.localDescription?.type === 'offer') {
+          negotiations.push({ offer: audioSdp(pc.localDescription.sdp),
+            answer: audioSdp(pc.remoteDescription?.sdp) });
+        }
       } catch (e) { reports.push({ error: String(e) }); }
     }
-    const local = room.localParticipant.trackPublications ? Object.values(room.localParticipant.trackPublications)
-      .map((p) => ({ kind: p.kind, sid: p.sid, muted: p.isMuted })) : [];
-    return { log, local, reports, sid: room.localParticipant.sid,
+    const pubs = room.localParticipant.trackPublications;
+    const local = (pubs instanceof Map ? [...pubs.values()] : Object.values(pubs || {}))
+      .map((p) => ({ kind: p.kind, sid: p.sid, muted: p.isMuted }));
+    return { log, local, reports, sid: room.localParticipant.sid, negotiation: negotiations[0],
       identity: room.localParticipant.identity, engine: room.connectionState };
   }, { url, token, wait: duration * 1000 });
   emit({ phase: 'published', ...result });
