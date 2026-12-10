@@ -323,9 +323,10 @@ graded pair of runs gated `media_matches_clock`, the two-sided band
 across a 21.72 s window carrying 465,600 samples (9.7 s of media, 12.02 s short of its own clock), the
 candidate 970 across 22.72 s carrying 931,200 (19.4 s, 3.32 s short). Nothing about either server
 produced the
-shortfall — the publisher on both legs was the same pinned `livekit-client` (`sdkVersion 2.2.9` in
-each `join` witness), and its own stats say it *sent* 498 audio packets on the oracle leg while the
-recorder wrote 485 of them, so the deficit is encoder pacing on a host running several rounds, not
+shortfall — both legs drive the same pinned `livekit-client` (2.23.0, `tests/interop/package.json:13`)
+through the one hashed `publisher.mjs`, and its own stats say it *sent* 498 audio packets on the oracle
+leg while the recorder wrote 485 of them, so the deficit is encoder pacing on a host running several
+rounds, not
 forwarding. The band's worse effect is visible in the second of those runs: there the oracle leg landed
 inside it (`20.02 s` of media over a `21.70 s` window, 1.68 s) while the candidate leg missed it by
 0.22 s (`19.34 s` over `21.56 s`), and the leg was filed as `record-actual-egress/record = DIFF` with
