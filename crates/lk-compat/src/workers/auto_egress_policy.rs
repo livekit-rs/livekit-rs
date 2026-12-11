@@ -479,4 +479,192 @@ mod tests {
         assert!(!request.screen_share);
         assert!(request.stream_outputs.is_empty());
     }
+
+    /// A room auto-create launch rebuilds the composite from the neutral policy
+    /// (`composite_in` at allocation, `composite_out` at `launch_room`/
+    /// `create_local_owner`), so any pinned field the projection forgets vanishes
+    /// from the recording request the worker sees. Field set comes from
+    /// `references/protocol-stable/protobufs/livekit_egress.proto`, byte-identical
+    /// to the vendored `crates/lk-protocol/protos/livekit_egress.proto`.
+    #[test]
+    fn room_composite_projection_carries_every_field_the_launch_can_send() {
+        use prost::Message;
+        let proxy = || pb::ProxyConfig {
+            url: "http://proxy.example.invalid".into(),
+            username: "proxy-user".into(),
+            password: "proxy-pass".into(),
+        };
+        let s3 = || pb::S3Upload {
+            access_key: "AKIA".into(),
+            secret: "sk".into(),
+            session_token: "sts".into(),
+            assume_role_arn: "arn:aws:iam::1:role/egress".into(),
+            assume_role_external_id: "external".into(),
+            region: "us-east-1".into(),
+            endpoint: "https://s3.example.invalid".into(),
+            bucket: "bucket".into(),
+            force_path_style: true,
+            metadata: [("k".to_string(), "v".to_string())].into_iter().collect(),
+            tagging: "tag=1".into(),
+            content_disposition: "inline".into(),
+            proxy: Some(proxy()),
+        };
+        let segments = |output| pb::SegmentedFileOutput {
+            protocol: 1,
+            filename_prefix: "segments/prefix".into(),
+            playlist_name: "index.m3u8".into(),
+            live_playlist_name: "live.m3u8".into(),
+            segment_duration: 4,
+            filename_suffix: 1,
+            disable_manifest: true,
+            output,
+        };
+        let composite = pb::RoomCompositeEgressRequest {
+            room_name: "preset-name".into(),
+            layout: "speaker-dark".into(),
+            audio_only: true,
+            audio_mixing: 999,
+            video_only: true,
+            custom_base_url: "https://example.invalid/custom.html".into(),
+            output: Some(pb::room_composite_egress_request::Output::Segments(
+                segments(Some(segmented_file_output::Output::Gcp(pb::GcpUpload {
+                    credentials: "{\"type\":\"service_account\"}".into(),
+                    bucket: "gcp-bucket".into(),
+                    proxy: Some(proxy()),
+                }))),
+            )),
+            options: Some(pb::room_composite_egress_request::Options::Advanced(
+                pb::EncodingOptions {
+                    width: 1920,
+                    height: 1080,
+                    depth: 24,
+                    framerate: 30,
+                    audio_codec: 1,
+                    audio_bitrate: 128,
+                    audio_frequency: 48_000,
+                    video_codec: 2,
+                    video_bitrate: 4500,
+                    // NaN is only comparable through `FloatBits`; a raw f64 field
+                    // would make the owning policy unequal to itself.
+                    key_frame_interval: f64::NAN,
+                    audio_quality: 5,
+                    video_quality: 6,
+                },
+            )),
+            file_outputs: vec![pb::EncodedFileOutput {
+                file_type: 999,
+                filepath: "rooms/{room}/composite-{time}.ogg".into(),
+                disable_manifest: true,
+                output: Some(encoded_file_output::Output::S3(s3())),
+            }],
+            stream_outputs: vec![pb::StreamOutput {
+                protocol: 0,
+                urls: vec![
+                    "rtmp://a.example.invalid/live".into(),
+                    "rtmp://b.example.invalid/live".into(),
+                ],
+            }],
+            segment_outputs: vec![segments(Some(segmented_file_output::Output::Azure(
+                pb::AzureBlobUpload {
+                    account_name: "account".into(),
+                    account_key: "key".into(),
+                    container_name: "container".into(),
+                },
+            )))],
+            image_outputs: vec![pb::ImageOutput {
+                capture_interval: 5,
+                width: 640,
+                height: 480,
+                filename_prefix: "images/room".into(),
+                filename_suffix: 1,
+                image_codec: 1,
+                disable_manifest: false,
+                output: Some(pb::image_output::Output::AliOss(pb::AliOssUpload {
+                    access_key: "AK".into(),
+                    secret: "SK".into(),
+                    region: "cn-hangzhou".into(),
+                    endpoint: "https://oss.example.invalid".into(),
+                    bucket: "ali-bucket".into(),
+                })),
+            }],
+            webhooks: vec![pb::WebhookConfig {
+                url: "https://hook.example.invalid".into(),
+                signing_key: "hook-key".into(),
+                filter_params: Some(pb::FilterParams {
+                    include_events: vec!["EgressStarted".into()],
+                    exclude_events: vec![],
+                }),
+            }],
+        };
+        let projected = composite_out(&composite_in(&composite));
+        assert_eq!(projected.encode_to_vec(), composite.encode_to_vec());
+        let domain = composite_in(&composite);
+        let Some(core::RecordingEncoding::Advanced(advanced)) = &domain.encoding else {
+            panic!("advanced encoding lost")
+        };
+        assert_eq!(
+            advanced.key_frame_interval,
+            core::FloatBits::from_value(f64::NAN)
+        );
+        assert_eq!(domain, composite_in(&composite));
+
+        for legacy in [
+            pb::room_composite_egress_request::Output::File(pb::EncodedFileOutput {
+                file_type: 2,
+                filepath: "legacy.mp4".into(),
+                disable_manifest: false,
+                output: Some(encoded_file_output::Output::S3(s3())),
+            }),
+            pb::room_composite_egress_request::Output::Stream(pb::StreamOutput {
+                protocol: 1,
+                urls: vec!["rtsps://example.invalid/live".into()],
+            }),
+        ] {
+            let mut value = composite.clone();
+            value.output = Some(legacy);
+            assert_eq!(
+                composite_out(&composite_in(&value)).encode_to_vec(),
+                value.encode_to_vec()
+            );
+        }
+        let mut preset = composite.clone();
+        preset.options = Some(pb::room_composite_egress_request::Options::Preset(7));
+        assert!(matches!(
+            composite_in(&preset).encoding,
+            Some(core::RecordingEncoding::Preset(7))
+        ));
+        assert_eq!(
+            composite_out(&composite_in(&preset)).encode_to_vec(),
+            preset.encode_to_vec()
+        );
+
+        // The container keeps an absent `room` absent: a fabricated empty composite
+        // would turn every tracks-only room into an unexpected room recording.
+        let tracks_only = pb::RoomEgress {
+            tracks: Some(pb::AutoTrackEgress {
+                filepath: "tracks/{track_id}.ogg".into(),
+                disable_manifest: true,
+                output: Some(auto_track_egress::Output::AliOss(pb::AliOssUpload {
+                    access_key: "AK".into(),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        };
+        let projected = room_egress_in(&tracks_only);
+        assert!(projected.room.is_none());
+        assert_eq!(
+            room_egress_out(&projected).encode_to_vec(),
+            tracks_only.encode_to_vec()
+        );
+        let container = pb::RoomEgress {
+            room: Some(composite),
+            participant: Some(pb::AutoParticipantEgress::default()),
+            tracks: tracks_only.tracks.clone(),
+        };
+        assert_eq!(
+            room_egress_out(&room_egress_in(&container)).encode_to_vec(),
+            container.encode_to_vec()
+        );
+    }
 }
