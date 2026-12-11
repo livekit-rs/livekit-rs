@@ -184,6 +184,7 @@ mod tests {
             empty_timeout_s: 0,
             departure_timeout_s: 0,
             max_participants: 0,
+            creation_time_s: 0,
             creation_time_ms: 0,
             metadata: String::new(),
             num_participants: 0,

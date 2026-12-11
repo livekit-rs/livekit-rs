@@ -130,6 +130,7 @@ mod tests {
             empty_timeout_s: 300,
             departure_timeout_s: 20,
             max_participants: 0,
+            creation_time_s: 1_700_000_000,
             creation_time_ms: 1_700_000_000_000,
             metadata: String::new(),
             num_participants: 0,

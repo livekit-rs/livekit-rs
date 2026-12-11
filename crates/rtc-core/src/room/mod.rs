@@ -175,32 +175,46 @@ impl Room {
     ) -> Room {
         let d = &policy;
         let pick = |v: Option<u32>, default: u32| v.filter(|v| *v > 0).unwrap_or(default);
-        let mut info = bootstrap.unwrap_or_else(|| RoomInfo {
-            sid: RoomSid::generate(),
-            name: key.name.clone(),
-            empty_timeout_s: pick(overrides.empty_timeout_s, d.empty_timeout.as_secs() as u32),
-            departure_timeout_s: pick(
-                overrides.departure_timeout_s,
-                d.departure_timeout.as_secs() as u32,
-            ),
-            max_participants: pick(overrides.max_participants, d.max_participants),
-            creation_time_ms: crate::util::unix_ms(),
-            metadata: overrides.metadata.clone().unwrap_or_default(),
-            num_participants: 0,
-            num_publishers: 0,
-            active_recording: false,
-            enabled_codecs: d.enabled_codecs.clone(),
-            version: TimedVersion::now(),
-            turn_password: crate::util::random_secret(),
+        let mut info = bootstrap.unwrap_or_else(|| {
+            // One instant seeds both fields, as the fixed allocator does
+            // (`roomallocator.go:76-83`).
+            let now_ms = crate::util::unix_ms();
+            RoomInfo {
+                sid: RoomSid::generate(),
+                name: key.name.clone(),
+                empty_timeout_s: pick(overrides.empty_timeout_s, d.empty_timeout.as_secs() as u32),
+                departure_timeout_s: pick(
+                    overrides.departure_timeout_s,
+                    d.departure_timeout.as_secs() as u32,
+                ),
+                max_participants: pick(overrides.max_participants, d.max_participants),
+                creation_time_s: now_ms / 1000,
+                creation_time_ms: now_ms,
+                metadata: overrides.metadata.clone().unwrap_or_default(),
+                num_participants: 0,
+                num_publishers: 0,
+                active_recording: false,
+                enabled_codecs: d.enabled_codecs.clone(),
+                version: TimedVersion::now(),
+                turn_password: crate::util::random_secret(),
+            }
         });
-        // Upstream repairs the room object rather than the stored record, and for
-        // timeouts only: a persisted 0 means the writer left it unset, not "retire
-        // at once" (`rtc.NewRoom`).
+        // Upstream repairs the room object rather than the stored record: a persisted 0
+        // timeout means the writer left it unset, not "retire at once" (`rtc.NewRoom`,
+        // `room.go:295-300`).
         if info.empty_timeout_s == 0 {
             info.empty_timeout_s = d.empty_timeout.as_secs() as u32;
         }
         if info.departure_timeout_s == 0 {
             info.departure_timeout_s = d.departure_timeout.as_secs() as u32;
+        }
+        // `rtc.NewRoom` stamps the creation pair only when the seconds field is missing
+        // (`room.go:301-305`), so a record written before `creation_time_ms` existed keeps
+        // that field unset instead of gaining a derived one.
+        if info.creation_time_s == 0 {
+            let now_ms = crate::util::unix_ms();
+            info.creation_time_s = now_ms / 1000;
+            info.creation_time_ms = now_ms;
         }
         let sync_streams = overrides.sync_streams.unwrap_or(d.sync_streams);
         // Upstream replaces the entire pair if either request endpoint is set.
@@ -435,7 +449,7 @@ impl Room {
         if self.joined_at_s > 0 && self.left_at_s > 0 {
             now_s - self.left_at_s >= i64::from(self.info.departure_timeout_s)
         } else {
-            now_s - self.info.creation_time_ms / 1000 >= i64::from(self.info.empty_timeout_s)
+            now_s - self.info.creation_time_s >= i64::from(self.info.empty_timeout_s)
         }
     }
 

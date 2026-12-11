@@ -952,7 +952,7 @@ fn room_debug_json(snapshot: rtc_core::room::DebugRoomSnapshot) -> serde_json::V
     }).collect();
     serde_json::json!({
         "Name": info.name.to_string(), "Sid": info.sid.to_string(),
-        "CreatedAt": info.creation_time_ms / 1000, "Participants": participants
+        "CreatedAt": info.creation_time_s, "Participants": participants
     })
 }
 

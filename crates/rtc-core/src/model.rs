@@ -454,6 +454,10 @@ pub struct RoomInfo {
     pub empty_timeout_s: u32,
     pub departure_timeout_s: u32,
     pub max_participants: u32,
+    /// `Room.creation_time` (field 5) and `Room.creation_time_ms` (field 15) stay separate:
+    /// the baseline's idle rule measures the seconds field (`room.go:798`) and a record
+    /// persisted before field 15 existed carries seconds only, which nothing backfills.
+    pub creation_time_s: i64,
     pub creation_time_ms: i64,
     pub metadata: String,
     pub num_participants: u32,

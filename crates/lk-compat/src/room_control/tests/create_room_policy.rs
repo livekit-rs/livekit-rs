@@ -521,3 +521,139 @@ async fn public_create_room_rehydration_falls_back_to_the_configured_timeouts() 
     app.shutdown_workers().await;
     net.shutdown_and_wait().await;
 }
+
+/// `Room.creation_time_ms` is field 15 of the message, added long after field 5, so a room
+/// hash persisted by an older release carries seconds only. Both baseline guards on the
+/// creation pair test the *seconds* field — `rtc.NewRoom` (`room.go:301-305`) and
+/// `RedisStore.StoreRoom` (`redisstore.go:127-132`) — so a seconds-only record stays
+/// seconds-only on the room object, and every surface that echoes that object says the same:
+/// the CreateRoom reply (`roommanager.go:283`), `JoinResponse.room` (`room.go:1050-1051`),
+/// the room_started webhook (`roommanager.go:734`) and the reconciled room hash
+/// (`roommanager.go:714-718`). The idle-close worker reads the seconds field directly
+/// (`room.go:798`), so the restored room keeps its grace either way. Rust collapsed the pair
+/// into one millisecond field and filled it from seconds, which answers those replies with a
+/// timestamp the stored record never carried and writes it back on the next projection.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; seconds-only persisted record, real owner rehydrate"]
+async fn public_create_room_does_not_invent_a_millisecond_creation_time() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut cfg = loaded(1, "10s", &node);
+    cfg.room.empty_timeout = Duration::from_secs(300);
+    let mut app =
+        crate::state::CompatServices::new(Arc::new(cfg)).assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let legacy =
+        |name: &str, sid: &str, creation_time: i64, creation_time_ms: i64| catalog::SharedRoom {
+            room: WireValue::from_message(pb::Room {
+                sid: sid.into(),
+                name: name.into(),
+                creation_time,
+                creation_time_ms,
+                turn_password: "legacy-secret".into(),
+                ..Default::default()
+            }),
+            internal: None,
+        };
+    let ago = rtc_core::util::unix_ms() / 1000 - 60;
+    let name = rtc_core::ids::new_sid("seconds-only-");
+    let sid = rtc_core::ids::new_sid("RM_");
+    control
+        .allocator
+        .catalog
+        .store(&legacy(&name, &sid, ago, 0))
+        .await
+        .unwrap();
+
+    let room: pb::Room = control
+        .create_room(pb::CreateRoomRequest {
+            name: name.clone(),
+            node_id: node.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        room.sid, sid,
+        "the persisted generation is the restored room"
+    );
+    assert_eq!(room.creation_time, ago);
+    assert_eq!(
+        room.creation_time_ms, 0,
+        "a create reply cannot report a millisecond field the record never carried"
+    );
+
+    // The same object is what the signal join reply and the webhooks project, so the
+    // live owner's snapshot has to agree with the reply.
+    let live = app.manager.list_rooms(&app.room_key(&name).project, &[]);
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].creation_time_ms, 0);
+
+    // The owner projection write is Go's `OnRoomUpdated -> StoreRoom`; it carries the
+    // room object, so the durable hash must stay seconds-only instead of gaining a value.
+    control
+        .allocator
+        .catalog
+        .reconcile_generation(
+            &rtc_core::events::RoomProjection {
+                room: live[0].clone(),
+                participants: vec![],
+                terminal: false,
+            },
+            &node,
+            || true,
+            |_| Some(vec![]),
+        )
+        .await
+        .unwrap();
+    let stored = control.allocator.catalog.load(&name).await.unwrap();
+    assert_eq!(stored.room.message.creation_time, ago);
+    assert_eq!(
+        stored.room.message.creation_time_ms, 0,
+        "the restore leaves the persisted record's unset field alone"
+    );
+
+    // A record that carries both fields is echoed untouched, and the room keeps the idle
+    // grace measured from its stored seconds (`room.go:798`).
+    let dated = rtc_core::ids::new_sid("both-fields-");
+    let dated_sid = rtc_core::ids::new_sid("RM_");
+    let dated_ms = ago * 1_000 + 250;
+    control
+        .allocator
+        .catalog
+        .store(&legacy(&dated, &dated_sid, ago, dated_ms))
+        .await
+        .unwrap();
+    let room: pb::Room = control
+        .create_room(pb::CreateRoomRequest {
+            name: dated.clone(),
+            node_id: node.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(room.sid, dated_sid);
+    assert_eq!(room.creation_time, ago);
+    assert_eq!(room.creation_time_ms, dated_ms);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(
+        app.manager.room_exists(&app.room_key(&name)),
+        "the seconds-only restore keeps its configured empty grace"
+    );
+    assert_eq!(control.client.pending_count(), 0);
+    for room in [name, dated] {
+        control
+            .delete_room(pb::DeleteRoomRequest { room })
+            .await
+            .unwrap();
+    }
+    control.shutdown().await.unwrap();
+    assert!(control.generations.lock().await.is_empty());
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}

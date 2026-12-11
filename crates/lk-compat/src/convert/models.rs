@@ -279,7 +279,7 @@ pub fn room_info_to_proto(r: &RoomInfo) -> pb::Room {
         empty_timeout: r.empty_timeout_s,
         departure_timeout: r.departure_timeout_s,
         max_participants: r.max_participants,
-        creation_time: r.creation_time_ms.div_euclid(1000),
+        creation_time: r.creation_time_s,
         creation_time_ms: r.creation_time_ms,
         turn_password: r.turn_password.clone(),
         enabled_codecs: r.enabled_codecs.iter().map(codec_spec_to_proto).collect(),
@@ -291,19 +291,17 @@ pub fn room_info_to_proto(r: &RoomInfo) -> pb::Room {
     }
 }
 
+/// Both creation fields are carried as stored. `rtc.NewRoom` only stamps the pair when the
+/// seconds field is zero (`room.go:301-305`), and that repair lives in `Room::construct`.
 pub fn room_info_from_proto(r: &pb::Room) -> RoomInfo {
-    let creation_time_ms = if r.creation_time_ms != 0 {
-        r.creation_time_ms
-    } else {
-        r.creation_time.saturating_mul(1000)
-    };
     RoomInfo {
         sid: RoomSid(r.sid.clone()),
         name: RoomName(r.name.clone()),
         empty_timeout_s: r.empty_timeout,
         departure_timeout_s: r.departure_timeout,
         max_participants: r.max_participants,
-        creation_time_ms,
+        creation_time_s: r.creation_time,
+        creation_time_ms: r.creation_time_ms,
         metadata: r.metadata.clone(),
         num_participants: r.num_participants,
         num_publishers: r.num_publishers,
@@ -749,6 +747,7 @@ mod tests {
             empty_timeout_s: 300,
             departure_timeout_s: 20,
             max_participants: 3,
+            creation_time_s: 1_700_000_000,
             creation_time_ms: 1_700_000_000_999,
             metadata: "md".into(),
             num_participants: 2,
@@ -781,6 +780,51 @@ mod tests {
         let min = minimal_room_proto(&r);
         assert_eq!(min.name, "room");
         assert_eq!(min.empty_timeout, 0);
+    }
+
+    /// `creation_time_ms` is field 15 of `livekit.Room`, added long after field 5, so a
+    /// room hash written by an older release carries seconds only. Both baseline guards on
+    /// the creation pair test the *seconds* field (`rtc.NewRoom` `room.go:301-305`,
+    /// `RedisStore.StoreRoom` `redisstore.go:127-132`), so such a record keeps its
+    /// millisecond field unset on the room object and therefore on every surface that
+    /// echoes it: the CreateRoom reply (`roommanager.go:283`), `JoinResponse.room`
+    /// (`room.go:1050-1051`), the room_started webhook (`roommanager.go:734`) and the
+    /// reconciled room hash (`roommanager.go:714-718`). Nothing in the chain synthesises it.
+    #[test]
+    fn a_seconds_only_record_echoes_its_millisecond_field_as_unset() {
+        let legacy = pb::Room {
+            sid: "RM_legacy".into(),
+            name: "room".into(),
+            creation_time: 1_700_000_000,
+            ..Default::default()
+        };
+        let echoed = room_info_to_proto(&room_info_from_proto(&legacy));
+        assert_eq!(
+            echoed.creation_time, 1_700_000_000,
+            "the stored seconds field survives untouched"
+        );
+        assert_eq!(
+            echoed.creation_time_ms, 0,
+            "a field the persisted record never carried must not appear in the reply"
+        );
+    }
+
+    /// The two fields are independent in the message, so the room object carries the pair
+    /// it was handed. Deriving either from the other rewrites the durable record on the
+    /// next owner publication and moves the idle-close anchor, which Go reads from
+    /// `protoRoom.CreationTime` itself (`room.go:798`).
+    #[test]
+    fn a_record_whose_creation_fields_disagree_echoes_both_as_stored() {
+        let stored = pb::Room {
+            sid: "RM_disagree".into(),
+            name: "room".into(),
+            creation_time: 1_600_000_000,
+            creation_time_ms: 1_700_000_000_999,
+            ..Default::default()
+        };
+        let echoed = room_info_to_proto(&room_info_from_proto(&stored));
+        assert_eq!(echoed.creation_time, 1_600_000_000);
+        assert_eq!(echoed.creation_time_ms, 1_700_000_000_999);
     }
 
     #[test]
