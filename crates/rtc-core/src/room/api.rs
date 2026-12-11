@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use super::requests::{IdentityField, IdentityPatch};
 use super::*;
 use crate::media_api::DataKind;
 use crate::permission::ParticipantPermission;
@@ -181,7 +182,26 @@ impl Room {
             }
             return Err(OpError::MetadataLimit(cause));
         }
-        let mut changed = self.apply_identity_update(&sid, name, metadata, attributes);
+        // Each accepted setter in `UpdateMetadata` runs its own `OnParticipantUpdate` +
+        // `onClaimsChanged` (participant.go:757-765 with :786-790, :811-815, :846-850), so the admin
+        // entry fans out per field exactly like the client request path does.
+        let patch = IdentityPatch {
+            name,
+            metadata,
+            attributes,
+        };
+        for field in IdentityField::ORDER {
+            if !self.apply_identity_field(&sid, field, &patch) {
+                continue;
+            }
+            self.broadcast_participant(&sid, true, now);
+            if let Some(p) = self.participants.get_mut(&sid) {
+                let claims =
+                    crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone());
+                self.signal(&sid, SignalEvent::ClaimsChanged(Box::new(claims)));
+            }
+        }
+        let mut permission_applied = false;
 
         if let Some(new_perm) = permission {
             let old_perm = self
@@ -190,7 +210,7 @@ impl Room {
                 .map(|p| p.info.permission.clone())
                 .ok_or(OpError::NotFound(PARTICIPANT_NOT_FOUND))?;
             if old_perm != new_perm {
-                changed = true;
+                permission_applied = true;
                 if let Some(p) = self.participants.get_mut(&sid) {
                     // Grants are stored explicitly once the server rewrote them.
                     p.grants.video.can_publish = Some(new_perm.can_publish);
@@ -275,7 +295,10 @@ impl Room {
             }
         }
 
-        if changed {
+        if permission_applied {
+            // `SetPermission` owns this work (participant.go:890-919) and answers with one further
+            // broadcast + claims pair, so an identity-only update never touches data tracks or
+            // subscriptions, and a permission equal to the resolved grants produces no pair at all.
             if self
                 .participants
                 .get(&sid)

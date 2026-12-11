@@ -400,26 +400,6 @@ impl Room {
         accepted
     }
 
-    /// The three setters collapsed into one accept/dirty pass, for entrypoints that broadcast once.
-    pub(super) fn apply_identity_update(
-        &mut self,
-        sid: &ParticipantSid,
-        name: &str,
-        metadata: &str,
-        attributes: &std::collections::BTreeMap<String, String>,
-    ) -> bool {
-        let patch = IdentityPatch {
-            name,
-            metadata,
-            attributes,
-        };
-        let mut changed = false;
-        for field in IdentityField::ORDER {
-            changed |= self.apply_identity_field(sid, field, &patch);
-        }
-        changed
-    }
-
     /// SyncState after resume (signaling.md §11.1 step 8).
     fn sync_state(&mut self, sid: &ParticipantSid, state: SyncState, now: Instant) {
         let missing = match self.participants.get(sid) {

@@ -187,6 +187,32 @@ fn identity_signals(
     out
 }
 
+/// Same traversal as `identity_signals`, keyed on the permission instead of the metadata fields, which
+/// is what separates the identity broadcasts from the one `SetPermission` adds.
+fn permission_signals(
+    effects: &[Effect],
+    to: &ParticipantSid,
+    subject: &ParticipantSid,
+) -> Vec<(&'static str, u32, bool)> {
+    let mut out = Vec::new();
+    for event in signals_to(effects, to) {
+        let (kind, infos): (&'static str, &[ParticipantInfo]) = match &event {
+            SignalEvent::ParticipantUpdate(infos) => ("update", infos),
+            SignalEvent::ClaimsChanged(claims) => {
+                ("claims", std::slice::from_ref(&claims.participant))
+            }
+            _ => continue,
+        };
+        out.extend(
+            infos
+                .iter()
+                .filter(|p| &p.sid == subject)
+                .map(|p| (kind, p.version, p.permission.can_subscribe)),
+        );
+    }
+    out
+}
+
 fn add_track(cid: &str, kind: TrackKind, source: TrackSource) -> AddTrack {
     AddTrack {
         token: 1,
@@ -3062,6 +3088,178 @@ fn signal_request_update_metadata_fans_out_one_broadcast_per_accepted_field() {
         version(3),
         "no broadcast means no version bump"
     );
+}
+
+#[test]
+fn admin_update_participant_fans_out_per_field_and_keeps_permission_work_in_setpermission() {
+    // `roommanager.UpdateParticipant` (roommanager.go:885-909) calls `UpdateMetadata(fromAdmin=true)`
+    // and then a separate `SetPermission`, so one request that renames, sets metadata, sets attributes
+    // and revokes permission reaches the wire as the identity setters' pairs followed by the permission
+    // pair, each carrying progressively newer state.
+    let (mut room, now) = room();
+    let joined = room.join(params("admin-fan", 17, true), now).unwrap();
+    let watcher = room.join(params("admin-watch", 17, true), now).unwrap();
+    let identity = Identity::from("admin-fan");
+    room.take_effects();
+    let before = room.get_participant(&identity).unwrap();
+    let version = |step: u32| before.version.wrapping_add(step);
+
+    let answer = room
+        .api_update_participant(
+            &identity,
+            "renamed",
+            "meta-1",
+            &BTreeMap::from([("plan".into(), "pro".into())]),
+            None,
+            now,
+        )
+        .unwrap();
+    let effects = room.take_effects();
+    assert_eq!(
+        identity_signals(&effects, &joined.sid, &joined.sid),
+        [
+            (
+                "update",
+                version(1),
+                "renamed".into(),
+                String::new(),
+                vec![]
+            ),
+            (
+                "claims",
+                version(1),
+                "renamed".into(),
+                String::new(),
+                vec![]
+            ),
+            (
+                "update",
+                version(2),
+                "renamed".into(),
+                "meta-1".into(),
+                vec![]
+            ),
+            (
+                "claims",
+                version(2),
+                "renamed".into(),
+                "meta-1".into(),
+                vec![]
+            ),
+            (
+                "update",
+                version(3),
+                "renamed".into(),
+                "meta-1".into(),
+                vec!["plan".into()]
+            ),
+            (
+                "claims",
+                version(3),
+                "renamed".into(),
+                "meta-1".into(),
+                vec!["plan".into()]
+            ),
+        ],
+        "the admin entry shares UpdateMetadata's per-setter fan-out"
+    );
+    assert_eq!(
+        identity_signals(&effects, &watcher.sid, &joined.sid)
+            .iter()
+            .map(|(_, v, ..)| *v)
+            .collect::<Vec<_>>(),
+        [version(1), version(2), version(3)],
+        "others see the same progressive snapshots"
+    );
+    assert_eq!(answer.version, version(3));
+    assert_eq!(
+        room.get_participant_stored(&identity).unwrap().version,
+        version(3)
+    );
+    assert!(
+        !signals_to(&effects, &joined.sid)
+            .iter()
+            .any(|event| matches!(event, SignalEvent::OwnedMetadataRequestResponse { .. })),
+        "an accepted admin update never answers the participant"
+    );
+
+    // A single changed field stays one pair, and a permission that already matches the resolved grants
+    // is an early return (auth/grants.go:396-431) rather than a second broadcast.
+    room.take_effects();
+    let answer = room
+        .api_update_participant(&identity, "", "meta-2", &BTreeMap::new(), None, now)
+        .unwrap();
+    assert_eq!(
+        identity_signals(&room.take_effects(), &joined.sid, &joined.sid),
+        [
+            (
+                "update",
+                version(4),
+                "renamed".into(),
+                "meta-2".into(),
+                vec!["plan".into()]
+            ),
+            (
+                "claims",
+                version(4),
+                "renamed".into(),
+                "meta-2".into(),
+                vec!["plan".into()]
+            ),
+        ],
+        "only the metadata setter accepts"
+    );
+    assert_eq!(answer.version, version(4));
+
+    room.take_effects();
+    let answer = room
+        .api_update_participant(
+            &identity,
+            "",
+            "",
+            &BTreeMap::new(),
+            Some(crate::permission::ParticipantPermission::default()),
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        identity_signals(&room.take_effects(), &joined.sid, &joined.sid),
+        [],
+        "an identical permission is not a change"
+    );
+    assert_eq!(answer.version, version(4));
+
+    // `SetPermission` adds its own pair after the identity fan-out, so the name broadcast still carries
+    // the pre-revocation permission (participant.go:786-790 with :915-919).
+    room.take_effects();
+    let revoked = crate::permission::ParticipantPermission {
+        can_subscribe: false,
+        can_publish_data: false,
+        ..Default::default()
+    };
+    let answer = room
+        .api_update_participant(
+            &identity,
+            "renamed-2",
+            "",
+            &BTreeMap::new(),
+            Some(revoked.clone()),
+            now,
+        )
+        .unwrap();
+    let effects = room.take_effects();
+    assert_eq!(
+        permission_signals(&effects, &joined.sid, &joined.sid),
+        [
+            ("update", version(5), true),
+            ("claims", version(5), true),
+            ("update", version(6), false),
+            ("claims", version(6), false),
+        ],
+        "identity and permission each broadcast once, in the order the entry point applies them"
+    );
+    assert_eq!(answer.version, version(6));
+    assert_eq!(answer.permission, revoked);
 }
 
 #[test]
