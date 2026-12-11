@@ -99,11 +99,16 @@ fn now_ms() -> i64 {
     rtc_core::util::unix_ms()
 }
 
-fn target_from_proto(v: i32) -> SignalTarget {
-    if v == pb::SignalTarget::Subscriber as i32 {
-        SignalTarget::Subscriber
+/// `SignalTarget` is an open int32 on the wire. `AddICECandidate` switches on the two known values
+/// and its `default:` only logs "ice candidate for unknown signal target"
+/// (`pkg/rtc/transportmanager.go:584-602`), so anything else names no peer connection at all.
+fn target_from_proto(v: i32) -> Option<SignalTarget> {
+    if v == pb::SignalTarget::Publisher as i32 {
+        Some(SignalTarget::Publisher)
+    } else if v == pb::SignalTarget::Subscriber as i32 {
+        Some(SignalTarget::Subscriber)
     } else {
-        SignalTarget::Publisher
+        None
     }
 }
 
@@ -163,30 +168,42 @@ pub fn decode_request(req: pb::SignalRequest, cache: &mut RequestCache) -> Inbou
             sdp: sd.sdp,
             id: sd.id,
         }),
-        Req::Trickle(t) => match serde_json::from_str::<CandidateJson>(&t.candidate_init) {
-            // Only the refusal echoes a trickle. Caching the original of an accepted one would put
-            // an entry that is never taken into the bounded echo cache, displacing the pending
-            // originals of unrelated requests (participant.go:1201-1216).
-            Ok(c) => Inbound::Forward(SessionRequest::Trickle {
-                candidate: CandidateInit {
-                    candidate: c.candidate,
-                    sdp_mid: c.sdp_mid,
-                    sdp_mline_index: c.sdp_mline_index,
-                    username_fragment: c.username_fragment,
+        Req::Trickle(t) => {
+            // The candidate is parsed before the target is consulted, because that is the order
+            // `HandleICETrickle` runs in: an unparsable `candidate_init` with an unknown target still
+            // gets its refusal (participant.go:1202-1213).
+            let target = target_from_proto(t.target);
+            match serde_json::from_str::<CandidateJson>(&t.candidate_init) {
+                // Only the refusal echoes a trickle. Caching the original of an accepted one would put
+                // an entry that is never taken into the bounded echo cache, displacing the pending
+                // originals of unrelated requests (participant.go:1201-1216).
+                Ok(c) => match target {
+                    Some(target) => Inbound::Forward(SessionRequest::Trickle {
+                        candidate: CandidateInit {
+                            candidate: c.candidate,
+                            sdp_mid: c.sdp_mid,
+                            sdp_mline_index: c.sdp_mline_index,
+                            username_fragment: c.username_fragment,
+                        },
+                        target,
+                        last: t.r#final,
+                    }),
+                    // `signalhandler.go:53` counted the request as signal activity before the switch,
+                    // and the transport manager's `default:` branch does nothing beyond logging, so the
+                    // candidate reaches no peer connection and no answer goes back.
+                    None => Inbound::Forward(SessionRequest::SignalActivity),
                 },
-                target: target_from_proto(t.target),
-                last: t.r#final,
-            }),
-            Err(e) => Inbound::ForwardAndReply(
-                Box::new(SessionRequest::SignalActivity),
-                response(Resp::RequestResponse(pb::RequestResponse {
-                    request_id: 0,
-                    reason: pb::request_response::Reason::UnclassifiedError as i32,
-                    message: e.to_string(),
-                    request: Some(Echo::Trickle(t)),
-                })),
-            ),
-        },
+                Err(e) => Inbound::ForwardAndReply(
+                    Box::new(SessionRequest::SignalActivity),
+                    response(Resp::RequestResponse(pb::RequestResponse {
+                        request_id: 0,
+                        reason: pb::request_response::Reason::UnclassifiedError as i32,
+                        message: e.to_string(),
+                        request: Some(Echo::Trickle(t)),
+                    })),
+                ),
+            }
+        }
         Req::AddTrack(a) => {
             let token = cache.store(Echo::AddTrack(a.clone()));
             Inbound::Forward(SessionRequest::AddTrack(add_track_from_proto(&a, token)))
@@ -711,6 +728,72 @@ mod tests {
                 ));
             }
             _ => panic!("expected request response"),
+        }
+    }
+
+    // `HandleICETrickle` parses first and only then hands the candidate to the target switch, so an
+    // unparsable candidate on an unknown target is still refused, while a parsable one on an unknown
+    // target has no peer connection to reach and no answer to carry
+    // (participant.go:1202-1215, transportmanager.go:584-602).
+    #[test]
+    fn trickle_target_selects_the_peer_connection_or_nothing() {
+        for (wire, expected) in [
+            (
+                pb::SignalTarget::Publisher as i32,
+                Some(SignalTarget::Publisher),
+            ),
+            (
+                pb::SignalTarget::Subscriber as i32,
+                Some(SignalTarget::Subscriber),
+            ),
+            (2, None),
+            (-1, None),
+            (i32::MAX, None),
+        ] {
+            let mut cache = RequestCache::default();
+            let inbound = decode_request(trickle("{bad", wire), &mut cache);
+            match inbound {
+                Inbound::ForwardAndReply(
+                    _,
+                    pb::SignalResponse {
+                        message: Some(Resp::RequestResponse(r)),
+                    },
+                ) => assert_eq!(
+                    r.reason,
+                    pb::request_response::Reason::UnclassifiedError as i32,
+                    "a parse failure is refused whatever the target says"
+                ),
+                _ => panic!("expected the parse refusal for {wire}"),
+            }
+            let mut cache = RequestCache::default();
+            match decode_request(
+                trickle(
+                    r#"{"candidate":"candidate:1 1 udp 2130706431 1.2.3.4 7882 typ host"}"#,
+                    wire,
+                ),
+                &mut cache,
+            ) {
+                Inbound::Forward(SessionRequest::Trickle { target, .. }) => {
+                    assert_eq!(expected, Some(target), "wire target {wire}")
+                }
+                Inbound::Forward(SessionRequest::SignalActivity) => assert_eq!(
+                    expected, None,
+                    "only an unknown target may skip the transport, wire target {wire}"
+                ),
+                other => {
+                    panic!("an accepted trickle must not be answered while decoding: {other:?}")
+                }
+            }
+        }
+    }
+
+    fn trickle(candidate_init: &str, target: i32) -> pb::SignalRequest {
+        pb::SignalRequest {
+            message: Some(Req::Trickle(pb::TrickleRequest {
+                candidate_init: candidate_init.into(),
+                target,
+                r#final: false,
+            })),
         }
     }
 

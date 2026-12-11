@@ -7057,6 +7057,65 @@ fn resolved_room_stream_sync_and_firefox_capability_reach_actual_pc_creation() {
     }
 }
 
+// `HandleICETrickle` hands a parsed candidate straight to `TransportManager.AddICECandidate`
+// (participant.go:1215), which routes on the *target* rather than on which side negotiated the PC:
+// PUBLISHER uses `t.publisher`, SUBSCRIBER uses `t.subscriber`, and a nil peer connection only logs
+// (transportmanager.go:584-602). A single-PC session therefore has no subscriber peer connection for
+// a SUBSCRIBER candidate to land on, and no branch of that switch answers the client.
+#[test]
+fn trickle_lands_on_the_peer_connection_its_target_names() {
+    for single_pc in [false, true] {
+        let (mut room, now) = room();
+        let joined = room
+            .join(params("trickle-target", 17, single_pc), now)
+            .unwrap();
+        let publisher = room.participants[&joined.sid].publish_transport();
+        let subscriber = room.participants[&joined.sid].transport(PcRole::Subscriber);
+        assert_eq!(subscriber.is_some(), !single_pc, "fixture PC shapes");
+        room.take_effects();
+        for (target, expected) in [
+            (SignalTarget::Publisher, Some(publisher)),
+            (SignalTarget::Subscriber, subscriber),
+        ] {
+            room.handle_request(
+                &joined.sid,
+                joined.generation,
+                SessionRequest::Trickle {
+                    candidate: CandidateInit {
+                        candidate: format!(
+                            "candidate:1 1 udp 2130706431 1.2.3.4 {} typ host",
+                            7882 + single_pc as u32
+                        ),
+                        ..Default::default()
+                    },
+                    target,
+                    last: false,
+                },
+                now,
+            );
+            let effects = room.take_effects();
+            let landed: Vec<TransportId> = effects
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::Media(MediaCommand::RemoteCandidate { transport, .. }) => {
+                        Some(*transport)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                landed,
+                expected.into_iter().collect::<Vec<_>>(),
+                "target {target:?} with single_pc={single_pc}"
+            );
+            assert!(
+                signals_to(&effects, &joined.sid).is_empty(),
+                "an accepted candidate is never answered; only a parse failure is"
+            );
+        }
+    }
+}
+
 impl Room {
     /// Test helper: an SDP media section followed by its first RTP. Fixed Go makes a publication
     /// visible from pion OnTrack — after DTLS for a declared-SSRC section, after the first RTP for
