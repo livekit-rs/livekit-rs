@@ -1,0 +1,195 @@
+//! AddTrack admission at the pending-slot cap.
+//!
+//! Four faces of `ParticipantImpl.addPendingTrack` (pinned Go v1.13.10, `pkg/rtc/participant.go`):
+//! the cap-time reclaim (`:3094-3100`), the cap being decided *before* the same-cid queue branch
+//! (`:3102-3113` before `:3282`), the queue cap counting the pending declaration itself with the
+//! source's message (`:3294-3305`, `setTrackID` at `:3890-3921`), and the SID branch's message-less
+//! NOT_FOUND (`:3076-3086`).
+//!
+//! `tests/interop/addtrack-pending-slot-reclaim/` measures all four on the wire against a launched
+//! node; these legs hold them in-process, where the branch order is pinned even when a response body
+//! is what the pair grades. `reconnect_on_publication_error` is false here exactly as it is on a
+//! stock node, which is what makes the reclaim the only way out of a full pending set.
+
+use super::*;
+
+/// Verbatim from the source's refusals: `participant.go:3106` and `:3298`.
+const PENDING_MSG: &str = "too many pending tracks, rejecting new track, numPendingTracks: 20";
+const QUEUE_MSG: &str =
+    "too many pending queued tracks, rejecting new track, numPendingTracksQueued: 3";
+
+fn connected_publisher() -> (Room, ParticipantSid, SessionGeneration) {
+    let (mut room, at) = room();
+    let joined = room.join(params("alice", 16, true), at).unwrap();
+    let sid = joined.sid.clone();
+    let transport = transport_of(&room.take_effects(), &sid, PcRole::Single);
+    // The publication monitor only arms once the publisher peer connection is connected
+    // (onPublisherInitialConnected -> SetPublisherPeerConnectionConnected).
+    room.handle_media_event(
+        MediaEvent::TransportConnected {
+            participant: sid.clone(),
+            transport,
+        },
+        at,
+    );
+    room.take_effects();
+    let generation = room.participant_generation(&sid).unwrap();
+    (room, sid, generation)
+}
+
+fn declare(
+    room: &mut Room,
+    sid: &ParticipantSid,
+    generation: SessionGeneration,
+    cid: &str,
+    now: Instant,
+) -> Vec<SignalEvent> {
+    room.handle_request(
+        sid,
+        generation,
+        SessionRequest::AddTrack(add_track(cid, TrackKind::Video, TrackSource::Camera)),
+        now,
+    );
+    signals_to(&room.take_effects(), sid)
+}
+
+fn refusal(events: &[SignalEvent]) -> Vec<(RequestOutcome, String, u32)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SignalEvent::RequestResponse {
+                outcome,
+                message,
+                request_id,
+                ..
+            } => Some((*outcome, message.clone(), *request_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn accepted(events: &[SignalEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SignalEvent::TrackPublished { cid, .. } => Some(cid.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn withdrawn(events: &[SignalEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SignalEvent::TrackUnpublished { track_sid } => Some(track_sid.0.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn abandoned_pending_slots_are_reclaimed_before_the_next_declaration_is_refused() {
+    let (mut room, sid, generation) = connected_publisher();
+    let now = Instant::now();
+    for i in 0..MAX_PENDING_TRACKS {
+        let events = declare(&mut room, &sid, generation, &format!("abandoned-{i}"), now);
+        assert_eq!(accepted(&events).len(), 1, "declaration {i} takes a slot");
+        assert!(refusal(&events).is_empty());
+    }
+    let probe_early = declare(&mut room, &sid, generation, "probe-inside-wait", now);
+    assert_eq!(
+        refusal(&probe_early),
+        vec![(RequestOutcome::LimitExceeded, PENDING_MSG.to_string(), 0)],
+        "nothing has crossed the publish wait yet, so the cap still refuses"
+    );
+
+    // The source's publishWaitDuration is 30s and the supervisor refreshes each monitor's error on a
+    // 1s tick; past both, the declarations are what TimedOutPublications reports.
+    let later = now + Duration::from_secs(31);
+    room.supervise_errors(later);
+    let events = declare(&mut room, &sid, generation, "probe-after-wait", later);
+    let withdrawn = withdrawn(&events);
+    assert_eq!(
+        withdrawn.len(),
+        MAX_PENDING_TRACKS,
+        "every abandoned declaration is released, as the baseline's releasePendingTrackLocked does"
+    );
+    assert_eq!(
+        accepted(&events),
+        vec!["probe-after-wait".to_string()],
+        "the freed slot admits the declaration instead of refusing it"
+    );
+    assert!(
+        refusal(&events).is_empty(),
+        "no refusal once slots were freed"
+    );
+
+    // The live publication of the group is untouched: only the released declarations went away, and a
+    // second declaration of a reclaimed cid starts a fresh slot rather than queueing behind a ghost.
+    let again = declare(&mut room, &sid, generation, "abandoned-0", later);
+    assert_eq!(accepted(&again).len(), 1);
+    assert!(refusal(&again).is_empty());
+}
+
+#[test]
+fn pending_cap_is_decided_before_the_same_cid_queue() {
+    let (mut room, sid, generation) = connected_publisher();
+    let now = Instant::now();
+    for i in 0..MAX_PENDING_TRACKS {
+        declare(&mut room, &sid, generation, &format!("fill-{i}"), now);
+    }
+    // A cid that already holds a declaration *and* a full queue. The source reports the pending-slot
+    // cap here, because that branch runs first; answering the queue cap instead would tell a client
+    // to wait for a slot that will never free up.
+    let events = declare(&mut room, &sid, generation, "fill-0", now);
+    assert_eq!(
+        refusal(&events),
+        vec![(RequestOutcome::LimitExceeded, PENDING_MSG.to_string(), 0)],
+        "the cap is graded before the cid-busy branch, as in addPendingTrack"
+    );
+}
+
+#[test]
+fn same_cid_queue_holds_three_track_infos_and_names_the_count() {
+    let (mut room, sid, generation) = connected_publisher();
+    let now = Instant::now();
+    let host = declare(&mut room, &sid, generation, "shared-cid", now);
+    assert_eq!(accepted(&host), vec!["shared-cid".to_string()]);
+    for queued in 1..MAX_QUEUED_PER_CID {
+        let events = declare(&mut room, &sid, generation, "shared-cid", now);
+        assert_eq!(
+            refusal(&events),
+            vec![(RequestOutcome::Queued, String::new(), 0)],
+            "queued entry {queued} is accepted with a bare QUEUED, which carries no message"
+        );
+    }
+    // The declaration itself is the group's first trackInfo, so the third queued entry is the one
+    // that trips cMaxPendingQueuedTracks = 3.
+    let over = declare(&mut room, &sid, generation, "shared-cid", now);
+    assert_eq!(
+        refusal(&over),
+        vec![(RequestOutcome::LimitExceeded, QUEUE_MSG.to_string(), 0)],
+        "the queue cap counts the pending declaration, not just the entries behind it"
+    );
+    assert_eq!(accepted(&over), Vec::<String>::new());
+}
+
+#[test]
+fn unknown_sid_is_refused_without_inventing_message_text() {
+    let (mut room, sid, generation) = connected_publisher();
+    let now = Instant::now();
+    let mut req = add_track("multi-codec", TrackKind::Video, TrackSource::Camera);
+    req.sid = Some("TR_nonexistent".into());
+    room.handle_request(&sid, generation, SessionRequest::AddTrack(req), now);
+    let events = signals_to(&room.take_effects(), &sid);
+    assert_eq!(
+        refusal(&events),
+        vec![(RequestOutcome::NotFound, String::new(), 0)],
+        "the source sends the reason alone for this branch"
+    );
+    assert_eq!(accepted(&events), Vec::<String>::new());
+    // The AddTrack echo that accompanies this refusal is attached where the signal is encoded
+    // (`lk-compat/src/signal/encode.rs` caches the raw request), so the pair test is what grades it;
+    // the legs here hold the reason, the empty message and the request id.
+}

@@ -95,27 +95,51 @@ impl Room {
                         },
                     );
                 }
-                None => reject(self, RequestOutcome::NotFound, "track not found".into()),
+                // The source answers this branch with a bare reason: no message text
+                // (participant.go:3076-3086).
+                None => reject(self, RequestOutcome::NotFound, String::new()),
             }
             return;
         }
 
-        let (pending_count, cid_busy, queued_for_cid) = {
+        // The source decides the pending-slot cap first, and frees the slots a stalled publisher is
+        // holding before it refuses (`addPendingTrack`, participant.go:3094-3100). A client can abandon
+        // a publish without any signal the server acts on; both engines default
+        // `reconnect_on_publication_error` to false, so without the reclaim a participant that reaches
+        // the cap is locked out of publishing for the rest of the peer connection.
+        let pending_count = self.reclaim_at_pending_cap(sid, now);
+        if pending_count >= MAX_PENDING_TRACKS {
+            return reject(
+                self,
+                RequestOutcome::LimitExceeded,
+                format!(
+                    "too many pending tracks, rejecting new track, numPendingTracks: {pending_count}"
+                ),
+            );
+        }
+
+        let (pending_for_cid, cid_busy, queued_for_cid) = {
             let p = self.participants.get(sid).expect("checked");
-            let busy = p.pending.iter().any(|t| t.request.cid == req.cid)
-                || p.info.tracks.iter().any(|t| track_has_cid(t, &req.cid));
+            let owned = p.pending.iter().any(|t| t.request.cid == req.cid);
             (
-                p.pending.len(),
-                busy,
+                owned,
+                owned || p.info.tracks.iter().any(|t| track_has_cid(t, &req.cid)),
                 p.queued.get(&req.cid).map_or(0, |q| q.len()),
             )
         };
         if cid_busy {
-            if queued_for_cid >= MAX_QUEUED_PER_CID {
+            // `setTrackID` (participant.go:3890-3921) gives every AddTrack for one cid the same SID, so
+            // the pending declaration counts as the group's first entry and the source rejects at
+            // cMaxPendingQueuedTracks = 3, i.e. after two queued entries. A cid held only by a
+            // published track starts a fresh group and is never refused here.
+            let group = queued_for_cid + usize::from(pending_for_cid);
+            if pending_for_cid && group >= MAX_QUEUED_PER_CID {
                 return reject(
                     self,
                     RequestOutcome::LimitExceeded,
-                    "too many queued tracks with the same cid".into(),
+                    format!(
+                        "too many pending queued tracks, rejecting new track, numPendingTracksQueued: {group}"
+                    ),
                 );
             }
             if count_attempt {
@@ -128,15 +152,6 @@ impl Room {
                     .push_back(req.clone());
             }
             return reject(self, RequestOutcome::Queued, String::new());
-        }
-        if pending_count >= MAX_PENDING_TRACKS {
-            return reject(
-                self,
-                RequestOutcome::LimitExceeded,
-                format!(
-                    "too many pending tracks, rejecting new track, numPendingTracks: {pending_count}"
-                ),
-            );
         }
 
         // A newly authorized AddTrack starts a fresh publication lifecycle. Its
@@ -625,6 +640,44 @@ impl Room {
         };
         self.release_pending_track(sid, pending, now);
         true
+    }
+
+    /// The cap-time reclaim of `addPendingTrack` (participant.go:3094-3100): when the pending slots
+    /// are full, every declaration whose publication the supervisor reports as timed out is released
+    /// first, so an abandoned publish costs the participant its slot for 30s rather than forever.
+    /// Returns the pending count afterwards, which is what the refusal's message reports.
+    fn reclaim_at_pending_cap(&mut self, sid: &ParticipantSid, now: Instant) -> usize {
+        let pending_count = self.participants.get(sid).map_or(0, |p| p.pending.len());
+        if pending_count < MAX_PENDING_TRACKS {
+            return pending_count;
+        }
+        let timed_out = self.timed_out_publications(sid, now);
+        if timed_out.is_empty() {
+            return pending_count;
+        }
+        let released = match self.participants.get_mut(sid) {
+            Some(p) => {
+                let mut held = Vec::with_capacity(p.pending.len());
+                let mut released = Vec::new();
+                for pending in std::mem::take(&mut p.pending) {
+                    if timed_out.contains(&pending.info.sid) {
+                        // The queued siblings of a released cid carry the same SID in the source, so
+                        // releasing the group drops them with it and none of them is ever answered.
+                        p.queued.remove(&pending.request.cid);
+                        released.push(pending);
+                    } else {
+                        held.push(pending);
+                    }
+                }
+                p.pending = held;
+                released
+            }
+            None => return 0,
+        };
+        for pending in released {
+            self.release_pending_track(sid, pending, now);
+        }
+        self.participants.get(sid).map_or(0, |p| p.pending.len())
     }
 
     /// Cancel an acknowledged publication whose media has not arrived yet.

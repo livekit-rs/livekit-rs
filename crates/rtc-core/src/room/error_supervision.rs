@@ -139,6 +139,20 @@ impl Room {
             self.publication_monitors.remove(&key);
         }
     }
+    /// Mirrors `ParticipantSupervisor.TimedOutPublications` (participant_supervisor.go:132-144): the
+    /// monitor must already have reported the timeout on its own tick *and* still report it on a
+    /// fresh check, so a track that published in between is skipped.
+    pub(super) fn timed_out_publications(
+        &self,
+        sid: &ParticipantSid,
+        now: Instant,
+    ) -> Vec<TrackSid> {
+        self.publication_monitors
+            .iter()
+            .filter(|((owner, _), watch)| owner == sid && watch.errored && watch.timed_out(now))
+            .map(|((_, track), _)| track.clone())
+            .collect()
+    }
     pub(super) fn supervise_errors(&mut self, now: Instant) {
         if now < self.next_error_supervision {
             return;
