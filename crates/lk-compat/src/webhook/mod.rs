@@ -25,9 +25,13 @@
 //! validity and hostname verification, and negotiates ALPN `h2` before
 //! `http/1.1` the way upstream's `ForceAttemptHTTP2` transport does, so an
 //! HTTP/2-only endpoint gets the event instead of a request line it cannot parse.
-//! Per-attempt requests are bounded (30 s connect, 30 s total),
-//! unlike upstream's unbounded client. A chain the verifier rejects is terminal,
-//! so one event costs one connection instead of five identical rejections.
+//! Like that transport it also bounds the TLS handshake on every hop at 10 s
+//! (`cleanhttp.go:33`), so a listener that accepts and never answers costs one
+//! handshake expiry rather than the request total. Per-attempt requests stay bounded
+//! at the documented 30 s connect / 30 s total, unlike upstream's unbounded client.
+//! A chain the verifier rejects is terminal, so one event costs one connection
+//! instead of five identical rejections; a handshake expiry is not, because an
+//! endpoint that was slow to negotiate may answer the next attempt.
 
 pub mod analytics;
 pub mod delivery;

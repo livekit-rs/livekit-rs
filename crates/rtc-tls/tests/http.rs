@@ -565,13 +565,16 @@ impl Drop for PoolEcho {
 #[tokio::test]
 async fn a_burst_larger_than_the_idle_cap_closes_its_surplus_sockets() {
     let server = PoolEcho::start().await;
-    let client = rtc_tls::http::HttpsClient::with_pool(
+    let client = rtc_tls::http::HttpsClient::with_limits(
         None,
         Duration::from_secs(2),
         Duration::from_secs(10),
-        rtc_tls::http::PoolLimits {
-            max_idle_per_host: 2,
-            idle_timeout: Duration::from_secs(60),
+        rtc_tls::http::TransportLimits {
+            pool: rtc_tls::http::PoolLimits {
+                max_idle_per_host: 2,
+                idle_timeout: Duration::from_secs(60),
+            },
+            ..Default::default()
         },
     );
     let mut calls = Vec::new();
@@ -605,13 +608,16 @@ async fn a_burst_larger_than_the_idle_cap_closes_its_surplus_sockets() {
 #[tokio::test]
 async fn an_idle_socket_is_closed_without_another_request() {
     let server = PoolEcho::start().await;
-    let client = rtc_tls::http::HttpsClient::with_pool(
+    let client = rtc_tls::http::HttpsClient::with_limits(
         None,
         Duration::from_secs(2),
         Duration::from_secs(10),
-        rtc_tls::http::PoolLimits {
-            max_idle_per_host: 4,
-            idle_timeout: Duration::from_millis(200),
+        rtc_tls::http::TransportLimits {
+            pool: rtc_tls::http::PoolLimits {
+                max_idle_per_host: 4,
+                idle_timeout: Duration::from_millis(200),
+            },
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -644,4 +650,183 @@ async fn an_idle_socket_is_closed_without_another_request() {
         "the next delivery still works after the reap"
     );
     assert_eq!(server.accepted(), 2);
+}
+
+/// A TLS endpoint that either never enters the handshake, the way a wedged customer
+/// listener does, or completes it and withholds the response. `accepted`/`open` are how a
+/// leg sees whether a timed-out handshake abandoned its socket.
+struct StalledTls {
+    url: String,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    open: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StalledTls {
+    async fn start(stalled: bool, thinking: Duration) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut config = rtc_tls::server_config_from_pem(
+            include_bytes!("fixtures/server.pem"),
+            include_bytes!("fixtures/server-key.pem"),
+        )
+        .unwrap();
+        // The legs are about where the deadline sits, not about which protocol the
+        // negotiation picks, so the server settles on the protocol this fixture speaks.
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let task = tokio::spawn({
+            let (accepted, open) = (accepted.clone(), open.clone());
+            async move {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _held = Held(open.clone());
+                if stalled {
+                    let mut tcp = tcp;
+                    let mut buffer = [0; 256];
+                    loop {
+                        match tcp.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                    }
+                }
+                let Ok(mut tls) = TlsAcceptor::from(Arc::new(config)).accept(tcp).await else {
+                    return;
+                };
+                tokio::time::sleep(thinking).await;
+                let _ = tls
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        Self {
+            url,
+            accepted,
+            open,
+            task,
+        }
+    }
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn open(&self) -> usize {
+        self.open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for StalledTls {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn verified(handshake: Duration, timeout: Duration) -> rtc_tls::http::HttpsClient {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/root.pem");
+    rtc_tls::http::HttpsClient::with_limits(
+        Some(rtc_tls::client_config_with_ca_file(&path).unwrap()),
+        Duration::from_secs(2),
+        timeout,
+        rtc_tls::http::TransportLimits {
+            handshake_timeout: handshake,
+            ..Default::default()
+        },
+    )
+}
+
+/// go-cleanhttp gives every webhook transport a 10 s `TLSHandshakeTimeout`
+/// (`cleanhttp.go:33`), and net/http puts it on the handshake alone: the socket is already
+/// dialed (`transport.go:1723-1724`), only the handshake races the timer (`:1726-1731`),
+/// and an expiry closes that socket instead of pooling it (`:1742-1747`). hyper-rustls
+/// offers no such bound, so a listener that accepts and then says nothing held the
+/// delivery until the caller's overall timeout.
+#[tokio::test]
+async fn a_stalled_tls_handshake_ends_on_the_handshake_bound() {
+    let server = StalledTls::start(true, Duration::from_secs(0)).await;
+    let client = verified(Duration::from_millis(300), Duration::from_secs(5));
+    let started = Instant::now();
+    let error = client
+        .post(&server.url, HeaderMap::new(), Bytes::new())
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    eprintln!(
+        "handshake witness {{\"verdict\":\"{error}\",\"elapsed_ms\":{}}}",
+        elapsed.as_millis()
+    );
+    assert!(
+        matches!(error, rtc_tls::http::HttpsError::Handshake(_)),
+        "an expired handshake is its own verdict, unlike the request total: {error}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the handshake bound must fire long before the 5 s total: {elapsed:?}"
+    );
+    assert_eq!(
+        server.accepted(),
+        1,
+        "one handshake-bound attempt is one connection"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.open() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        server.open(),
+        0,
+        "the timed-out socket is closed, not carried into the pool"
+    );
+}
+
+/// The other half of the same line of Go: the timer is stopped once the handshake has
+/// completed (`transport.go:1737-1739`), so an endpoint that is slow to *answer* is not a
+/// handshake failure. A deadline placed around the whole connect would turn every patient
+/// customer into a transport fault.
+#[tokio::test]
+async fn a_slow_response_is_not_reported_as_a_handshake_timeout() {
+    let server = StalledTls::start(false, Duration::from_millis(1_200)).await;
+    let client = verified(Duration::from_millis(300), Duration::from_secs(5));
+    let started = Instant::now();
+    let status = client
+        .post(&server.url, HeaderMap::new(), Bytes::new())
+        .await
+        .map(|(status, _)| status);
+    eprintln!(
+        "slow response witness {{\"verdict\":{:?},\"elapsed_ms\":{}}}",
+        status.as_ref().err(),
+        started.elapsed().as_millis()
+    );
+    assert_eq!(
+        status.unwrap(),
+        200,
+        "four handshake bounds' worth of thinking is still inside the request total"
+    );
+}
+
+/// The retained deviation: `webhook::ATTEMPT_TIMEOUT` is still the outer bound, so a
+/// handshake bound longer than it cannot stretch the attempt.
+#[tokio::test]
+async fn the_request_total_still_bounds_a_handshake_longer_than_it() {
+    let server = StalledTls::start(true, Duration::from_secs(0)).await;
+    let client = verified(Duration::from_secs(30), Duration::from_millis(400));
+    let started = Instant::now();
+    let error = client
+        .post(&server.url, HeaderMap::new(), Bytes::new())
+        .await
+        .unwrap_err();
+    eprintln!(
+        "request total witness {{\"verdict\":\"{error}\",\"elapsed_ms\":{}}}",
+        started.elapsed().as_millis()
+    );
+    assert!(
+        matches!(error, rtc_tls::http::HttpsError::Timeout),
+        "the request total must win that race: {error}"
+    );
 }

@@ -3379,6 +3379,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tower-service",
  "url",
  "webpki-roots",
  "x25519-dalek 3.0.0",

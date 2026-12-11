@@ -3,27 +3,40 @@
 //!
 //! TLS hops negotiate ALPN `["h2", "http/1.1"]` in that preference order, which is
 //! what go-cleanhttp's `ForceAttemptHTTP2` transport offers; a hop that selects
-//! `h2` is spoken to in HTTP/2, every other hop in HTTP/1.1.
+//! `h2` is spoken to in HTTP/2, every other hop in HTTP/1.1. Each handshake carries the
+//! baseline's 10 s `TLSHandshakeTimeout`, disarmed the moment the handshake completes, so
+//! an endpoint that stalls the negotiation costs one bound rather than the request total.
 use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
     sync::{Arc, OnceLock},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::http::{HeaderMap, Method, Request, header};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper::http::{HeaderMap, Method, Request, Uri, header};
+use hyper_rustls::MaybeHttpsStream;
 use hyper_util::client::legacy::{Builder, Client, connect::HttpConnector};
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls_pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
-type VerifiedClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+/// What the verified connector hands hyper: a TLS stream, or the plain socket for a hop
+/// that did not ask for one.
+type VerifiedStream = MaybeHttpsStream<TokioIo<TcpStream>>;
+type VerifiedClient = Client<Verified, Full<Bytes>>;
 #[derive(Clone)]
 pub struct HttpsClient {
     plain: Client<HttpConnector, Full<Bytes>>,
     tls: Arc<OnceLock<Result<VerifiedClient, String>>>,
     connect_timeout: Duration,
     timeout: Duration,
-    pool: PoolLimits,
+    limits: TransportLimits,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -32,22 +45,26 @@ pub enum HttpsError {
     Request(String),
     #[error("HTTPS request timed out")]
     Timeout,
+    #[error("TLS handshake timeout: {0}")]
+    Handshake(String),
     #[error("HTTPS certificate verification failed: {0}")]
     Tls(String),
     #[error("HTTPS request failed: {0}")]
     Transport(String),
 }
 
-/// The `rustls` error anywhere in a hyper failure chain.
+/// Any `T` in a hyper failure chain.
 ///
 /// The verifier's verdict arrives two `io::Error` boxes below
 /// `client error (Connect)`, and `io::Error::source` stops at the first box, so
 /// the custom payloads are walked too.
-fn rustls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+fn chained<'a, T: std::error::Error + 'static>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a T> {
     let mut pending: Vec<&'a (dyn std::error::Error + 'static)> = vec![error];
     while let Some(current) = pending.pop() {
-        if let Some(tls) = current.downcast_ref::<rustls::Error>() {
-            return Some(tls);
+        if let Some(found) = current.downcast_ref::<T>() {
+            return Some(found);
         }
         if let Some(io) = current.downcast_ref::<std::io::Error>()
             && let Some(payload) = io.get_ref()
@@ -65,9 +82,36 @@ fn rustls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a 
 /// while an alert or a truncated handshake is an ordinary transport failure.
 fn rejects_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
     matches!(
-        rustls_error(error),
+        chained::<rustls::Error>(error),
         Some(rustls::Error::InvalidCertificate(_))
     )
+}
+
+/// `cleanhttp.DefaultPooledTransport`'s `TLSHandshakeTimeout: 10 * time.Second`
+/// (`cleanhttp.go:33`).
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The expiry net/http raises for that bound: `tlsHandshakeTimeoutError`
+/// (`transport.go:3207-3211`) reports `Timeout() == true` with the text
+/// `net/http: TLS handshake timeout`, so `baseRetryPolicy` falls through to its
+/// "likely recoverable" branch (`client.go:522-524`) instead of ending the sequence the
+/// way a rejected chain does.
+#[derive(Debug)]
+struct HandshakeTimeout;
+
+impl fmt::Display for HandshakeTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TLS handshake timed out")
+    }
+}
+
+impl std::error::Error for HandshakeTimeout {}
+
+/// The connect service's own handshake deadline, which is the only way this reaches a
+/// hyper failure chain as a distinct verdict: the payload survives the `io::Error` boxes
+/// the same way the rustls verdict does.
+fn handshake_expired(error: &(dyn std::error::Error + 'static)) -> bool {
+    chained::<HandshakeTimeout>(error).is_some()
 }
 
 /// Idle-socket policy of the pooled transports. `cleanhttp.DefaultPooledTransport`
@@ -92,13 +136,92 @@ impl Default for PoolLimits {
     }
 }
 
+/// Every time and size bound the baseline transport puts on its own sockets, which is how
+/// one `http.Transport` is configured: the idle policy of `PoolLimits` plus the handshake
+/// deadline of `HANDSHAKE_TIMEOUT` (`cleanhttp.go:32`, `:33`, `:36`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportLimits {
+    pub pool: PoolLimits,
+    pub handshake_timeout: Duration,
+}
+
+impl Default for TransportLimits {
+    fn default() -> Self {
+        Self {
+            pool: PoolLimits::default(),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        }
+    }
+}
+
+/// The verified client's connect service.
+///
+/// hyper-rustls cannot express the handshake bound: its `call` awaits
+/// `TlsConnector::connect` to completion (`connector.rs:117-119`) and exposes no timer
+/// knob, and wrapping that whole future would also cap the dial, which the baseline gives
+/// its own 30 s (`cleanhttp.go:27`). So the sequence is restated here with the deadline
+/// where net/http puts it: the dialed socket is already in hand (`transport.go:1723-1724`),
+/// only `HandshakeContext` races the timer (`:1726-1731`), the timer is disarmed once the
+/// handshake completes (`:1737-1739`), and an expiry closes the plain socket instead of
+/// pooling it (`:1742-1747`).
+#[derive(Clone)]
+struct Verified {
+    tcp: HttpConnector,
+    tls: Arc<rustls::ClientConfig>,
+    handshake: Duration,
+}
+
+impl tower_service::Service<Uri> for Verified {
+    type Response = VerifiedStream;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<VerifiedStream, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.tcp.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        // The same name hyper-rustls' default resolver derives: the URI host, with the
+        // brackets an IPv6 URL carries removed (`connector.rs:157-167`).
+        let host = dst.host().unwrap_or_default();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        let name = match ServerName::try_from(host.to_owned()) {
+            Ok(name) => name,
+            Err(error) => return Box::pin(async move { Err(Box::new(error) as BoxError) }),
+        };
+        let https = dst
+            .scheme()
+            .is_some_and(|scheme| scheme == &hyper::http::uri::Scheme::HTTPS);
+        let tls = self.tls.clone();
+        let handshake = self.handshake;
+        let connecting = self.tcp.call(dst);
+        Box::pin(async move {
+            let tcp = connecting.await?;
+            if !https {
+                return Ok(MaybeHttpsStream::Http(tcp));
+            }
+            let stream = tokio::time::timeout(
+                handshake,
+                TlsConnector::from(tls).connect(name, TokioIo::new(tcp)),
+            )
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, HandshakeTimeout))?
+            .map_err(std::io::Error::other)?;
+            Ok(MaybeHttpsStream::from(stream))
+        })
+    }
+}
+
 impl HttpsClient {
     pub fn new(connect_timeout: Duration, timeout: Duration) -> Result<Self, super::TlsError> {
-        Ok(Self::with_pool(
+        Ok(Self::with_limits(
             None,
             connect_timeout,
             timeout,
-            PoolLimits::default(),
+            TransportLimits::default(),
         ))
     }
 
@@ -107,35 +230,38 @@ impl HttpsClient {
         connect_timeout: Duration,
         timeout: Duration,
     ) -> Self {
-        Self::with_pool(
+        Self::with_limits(
             Some(config),
             connect_timeout,
             timeout,
-            PoolLimits::default(),
+            TransportLimits::default(),
         )
     }
 
     /// `config` is `None` for Go's lazy trust initialization: plain HTTP works on hosts
     /// without a CA store; only an actual HTTPS hop needs trust anchors.
-    pub fn with_pool(
+    pub fn with_limits(
         config: Option<rustls::ClientConfig>,
         connect_timeout: Duration,
         timeout: Duration,
-        pool: PoolLimits,
+        limits: TransportLimits,
     ) -> Self {
         let mut tcp = HttpConnector::new();
         tcp.set_connect_timeout(Some(connect_timeout));
         let client = Self {
-            plain: Self::pooled(Client::builder(TokioExecutor::new()), pool).build(tcp),
+            plain: Self::pooled(Client::builder(TokioExecutor::new()), limits.pool).build(tcp),
             tls: Arc::new(OnceLock::new()),
             connect_timeout,
             timeout,
-            pool,
+            limits,
         };
         if let Some(config) = config {
-            let _ = client
-                .tls
-                .set(Ok(Self::tls_client(config, connect_timeout, pool)));
+            let _ = client.tls.set(Ok(Self::tls_client(
+                config,
+                connect_timeout,
+                limits.pool,
+                limits.handshake_timeout,
+            )));
         }
         client
     }
@@ -158,6 +284,7 @@ impl HttpsClient {
         config: rustls::ClientConfig,
         connect_timeout: Duration,
         pool: PoolLimits,
+        handshake_timeout: Duration,
     ) -> VerifiedClient {
         let mut tcp = HttpConnector::new();
         tcp.enforce_http(false);
@@ -166,20 +293,32 @@ impl HttpsClient {
         // ["h2", "http/1.1"] (h2_bundle.go:7539-7543) and switch transports on a
         // negotiated h2 (transport.go:1953-1965). Without `h2` first, an
         // HTTP/2-only endpoint rejects the request line as an invalid version.
-        let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(config)
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(tcp);
+        // hyper-rustls' `enable_http2` writes that same pair onto the config it is handed
+        // (`connector/builder.rs:346`); the connector owns the config now, so it is set
+        // here.
+        let mut tls = config;
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let connector = Verified {
+            tcp,
+            tls: Arc::new(tls),
+            handshake: handshake_timeout,
+        };
         Self::pooled(Client::builder(TokioExecutor::new()), pool).build(connector)
     }
 
     fn verified_client(&self) -> Result<&VerifiedClient, HttpsError> {
+        let limits = self.limits;
         self.tls
             .get_or_init(|| {
                 super::client_config()
-                    .map(|config| Self::tls_client(config, self.connect_timeout, self.pool))
+                    .map(|config| {
+                        Self::tls_client(
+                            config,
+                            self.connect_timeout,
+                            limits.pool,
+                            limits.handshake_timeout,
+                        )
+                    })
                     .map_err(|error| error.to_string())
             })
             .as_ref()
@@ -227,6 +366,8 @@ impl HttpsClient {
                     );
                     if rejects_certificate(&e) {
                         HttpsError::Tls(detail)
+                    } else if handshake_expired(&e) {
+                        HttpsError::Handshake(detail)
                     } else {
                         HttpsError::Transport(detail)
                     }
@@ -288,10 +429,17 @@ mod tests {
         assert_eq!(limits.idle_timeout, Duration::from_secs(90));
         assert_eq!(
             limits.max_idle_per_host,
-            std::thread::available_parallelism()
-                .map_or(1, |cpus| cpus.get())
-                + 1,
+            std::thread::available_parallelism().map_or(1, |cpus| cpus.get()) + 1,
             "the idle ceiling is bounded per host, not unbounded"
+        );
+        // `TLSHandshakeTimeout: 10 * time.Second` (`cleanhttp.go:33`) rides the same
+        // transport, so the client every notifier builds has all three bounds.
+        assert_eq!(
+            TransportLimits::default(),
+            TransportLimits {
+                pool: limits,
+                handshake_timeout: Duration::from_secs(10),
+            }
         );
     }
     #[tokio::test]

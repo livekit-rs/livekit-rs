@@ -102,7 +102,11 @@ async fn deliver_impl(
             https.post(url, headers, body.clone()).await.map_err(|e| {
                 // A rejected chain is terminal: `DefaultRetryPolicy` stops the
                 // sequence on `*tls.CertificateVerificationError` rather than
-                // running the same verification four more times.
+                // running the same verification four more times. An expired
+                // handshake is the opposite case — `tlsHandshakeTimeoutError`
+                // reports `Timeout() == true` (`transport.go:3207-3211`), so the
+                // policy falls through to "likely recoverable" and the next
+                // attempt dials again (`client.go:522-524`).
                 let terminal = matches!(
                     e,
                     rtc_tls::http::HttpsError::Request(_) | rtc_tls::http::HttpsError::Tls(_)
@@ -586,6 +590,83 @@ mod tests {
         assert!(
             connects.load(Ordering::SeqCst) >= 2,
             "the first attempt must not be the last one"
+        );
+        delivery.abort();
+    }
+
+    /// A listener that takes the connection and never answers the ClientHello, which is
+    /// what a saturated customer endpoint looks like from the notifier's side.
+    async fn stalled_tls_endpoint() -> (String, Arc<AtomicUsize>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "https://localhost:{}/hook",
+            listener.local_addr().unwrap().port()
+        );
+        let connects = Arc::new(AtomicUsize::new(0));
+        let counted = connects.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0; 256];
+                loop {
+                    match tcp.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+        (url, connects)
+    }
+
+    /// A handshake expiry is the retryable half of that split, and the 10 s
+    /// `TLSHandshakeTimeout` is what keeps it a per-attempt cost: with only the 30 s
+    /// request total the first attempt would still be stalling when this leg looks, so it
+    /// would see one connection instead of the retry the baseline performs.
+    #[tokio::test]
+    async fn a_stalled_handshake_is_a_bounded_retryable_attempt() {
+        use rtc_tls::rustls::pki_types::{CertificateDer, pem::PemObject};
+
+        let (url, connects) = stalled_tls_endpoint().await;
+        let mut roots = rtc_tls::rustls::RootCertStore::empty();
+        roots
+            .add(
+                CertificateDer::from_pem_slice(include_bytes!(
+                    "../../../rtc-tls/tests/fixtures/root.pem"
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let https = rtc_tls::http::HttpsClient::with_limits(
+            Some(rtc_tls::client_config_with_roots(roots).unwrap()),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            rtc_tls::http::TransportLimits {
+                handshake_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+        );
+        let delivery = tokio::spawn(async move {
+            let plain = reqwest::Client::new();
+            deliver_with_https(
+                &plain,
+                &https,
+                &url,
+                "eyJhbGciOiJIUzI1NiJ9.e30.signature",
+                Bytes::from_static(br#"{"event":"room_finished"}"#),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let seen = connects.load(Ordering::SeqCst);
+        eprintln!("webhook handshake witness {{\"connects\":{seen}}}");
+        assert!(
+            seen >= 2,
+            "a handshake expiry is recoverable, so it must be retried: {seen} connections"
         );
         delivery.abort();
     }
