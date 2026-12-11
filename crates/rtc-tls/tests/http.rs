@@ -159,3 +159,69 @@ async fn http_upgrade_redirect_uses_verified_https_and_preserves_307_body() {
     assert!(requests[0].ends_with("event-body"));
     assert!(!requests[0].contains("authorization:"));
 }
+
+/// The retry policy reads the variant, so the verdict is pinned where it is
+/// made: a chain the verifier rejected is not a transport failure, while a
+/// handshake that dies on the wire still is.
+#[tokio::test]
+async fn a_rejected_certificate_is_reported_apart_from_a_transport_failure() {
+    let rejecting = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rejecting_addr = rejecting.local_addr().unwrap();
+    let config = Arc::new(
+        rtc_tls::server_config_from_pem(
+            include_bytes!("fixtures/server.pem"),
+            include_bytes!("fixtures/server-key.pem"),
+        )
+        .unwrap(),
+    );
+    let handshake = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = rejecting.accept().await else {
+                return;
+            };
+            let _ = TlsAcceptor::from(config.clone()).accept(tcp).await;
+        }
+    });
+    let abrupt = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let abrupt_addr = abrupt.local_addr().unwrap();
+    let drop_connections = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = abrupt.accept().await else {
+                return;
+            };
+            drop(tcp);
+        }
+    });
+    let untrusted = rtc_tls::http::HttpsClient::with_config(
+        rtc_tls::client_config_with_roots(rustls::RootCertStore::empty()).unwrap(),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let error = untrusted
+        .post(
+            &format!("https://localhost:{}/", rejecting_addr.port()),
+            headers(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, rtc_tls::http::HttpsError::Tls(_)),
+        "an unknown issuer must not look recoverable: {error:?}"
+    );
+    assert!(error.to_string().contains("UnknownIssuer"), "{error}");
+    let error = untrusted
+        .post(
+            &format!("https://localhost:{}/", abrupt_addr.port()),
+            headers(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, rtc_tls::http::HttpsError::Transport(_)),
+        "a socket closed under the handshake stays retryable: {error:?}"
+    );
+    handshake.abort();
+    drop_connections.abort();
+}

@@ -27,8 +27,42 @@ pub enum HttpsError {
     Request(String),
     #[error("HTTPS request timed out")]
     Timeout,
+    #[error("HTTPS certificate verification failed: {0}")]
+    Tls(String),
     #[error("HTTPS request failed: {0}")]
     Transport(String),
+}
+
+/// The `rustls` error anywhere in a hyper failure chain.
+///
+/// The verifier's verdict arrives two `io::Error` boxes below
+/// `client error (Connect)`, and `io::Error::source` stops at the first box, so
+/// the custom payloads are walked too.
+fn rustls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+    let mut pending: Vec<&'a (dyn std::error::Error + 'static)> = vec![error];
+    while let Some(current) = pending.pop() {
+        if let Some(tls) = current.downcast_ref::<rustls::Error>() {
+            return Some(tls);
+        }
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
+            && let Some(payload) = io.get_ref()
+        {
+            let payload: &(dyn std::error::Error + 'static) = payload;
+            pending.push(payload);
+        }
+        pending.extend(current.source());
+    }
+    None
+}
+
+/// The chain the verifier rejected, in Go's terms: `*tls.CertificateVerificationError`
+/// is terminal for the retry policy (`client.go:513-519`, `cert_error_go120.go:11-14`),
+/// while an alert or a truncated handshake is an ordinary transport failure.
+fn rejects_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        rustls_error(error),
+        Some(rustls::Error::InvalidCertificate(_))
+    )
 }
 
 impl HttpsClient {
@@ -113,12 +147,17 @@ impl HttpsClient {
                     self.plain.request(request).await
                 }
                 .map_err(|e| {
-                    HttpsError::Transport(format!(
+                    let detail = format!(
                         "{e}: {}",
                         std::error::Error::source(&e)
                             .map(ToString::to_string)
                             .unwrap_or_default()
-                    ))
+                    );
+                    if rejects_certificate(&e) {
+                        HttpsError::Tls(detail)
+                    } else {
+                        HttpsError::Transport(detail)
+                    }
                 })?;
                 let status = response.status().as_u16();
                 if !matches!(status, 301 | 302 | 303 | 307 | 308) {

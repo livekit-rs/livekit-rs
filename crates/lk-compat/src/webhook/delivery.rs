@@ -1,8 +1,8 @@
 //! One webhook POST with go-retryablehttp v0.7.8 default semantics
 //! (impl-notes/api-auth-webhook.md §4.3-4.4): `RetryMax = 4` (5 attempts),
 //! exponential backoff `1s·2^n` capped at 30 s, explicit `Retry-After` delays
-//! honored on 429/503, retry on
-//! transport errors, 429 and 5xx except 501, never on other statuses. The same
+//! honored on 429/503, retry on transport errors, 429 and 5xx except 501, never
+//! on other statuses and never on a certificate the verifier rejected. The same
 //! body and JWT are reused for every attempt.
 
 use std::time::{Duration, SystemTime};
@@ -100,7 +100,13 @@ async fn deliver_impl(
             // Go's http.Transport advertises gzip on every request it sends.
             headers.insert(ACCEPT_ENCODING, "gzip".parse().expect("static header"));
             https.post(url, headers, body.clone()).await.map_err(|e| {
-                let terminal = matches!(e, rtc_tls::http::HttpsError::Request(_));
+                // A rejected chain is terminal: `DefaultRetryPolicy` stops the
+                // sequence on `*tls.CertificateVerificationError` rather than
+                // running the same verification four more times.
+                let terminal = matches!(
+                    e,
+                    rtc_tls::http::HttpsError::Request(_) | rtc_tls::http::HttpsError::Tls(_)
+                );
                 (e.to_string(), terminal)
             })
         } else {
@@ -152,6 +158,8 @@ async fn deliver_impl(
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn retry_policy() {
@@ -213,7 +221,6 @@ mod tests {
     #[tokio::test]
     async fn https_delivery_preserves_signed_headers_and_retries_503() {
         use rtc_tls::rustls::pki_types::{CertificateDer, pem::PemObject};
-        use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let cert = include_bytes!("../../../rtc-tls/tests/fixtures/server.pem");
         let key = include_bytes!("../../../rtc-tls/tests/fixtures/server-key.pem");
@@ -296,5 +303,106 @@ mod tests {
             DeliveryOutcome::Delivered(200)
         );
         server.await.unwrap();
+    }
+
+    /// An endpoint that counts the TCP connections a delivery opens.
+    ///
+    /// `close_immediately` drops the socket before the handshake so the client
+    /// sees a transport failure instead of a certificate verdict.
+    async fn counted_endpoint(close_immediately: bool) -> (String, Arc<AtomicUsize>) {
+        use rtc_tls::tokio_rustls::TlsAcceptor;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "https://localhost:{}/hook",
+            listener.local_addr().unwrap().port()
+        );
+        let connects = Arc::new(AtomicUsize::new(0));
+        let counted = connects.clone();
+        tokio::spawn(async move {
+            let config = Arc::new(
+                rtc_tls::server_config_from_pem(
+                    include_bytes!("../../../rtc-tls/tests/fixtures/server.pem"),
+                    include_bytes!("../../../rtc-tls/tests/fixtures/server-key.pem"),
+                )
+                .unwrap(),
+            );
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                if close_immediately {
+                    drop(tcp);
+                    continue;
+                }
+                let _ = TlsAcceptor::from(config.clone()).accept(tcp).await;
+            }
+        });
+        (url, connects)
+    }
+
+    fn untrusted_https() -> rtc_tls::http::HttpsClient {
+        rtc_tls::http::HttpsClient::with_config(
+            rtc_tls::client_config_with_roots(rtc_tls::rustls::RootCertStore::empty()).unwrap(),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+    }
+
+    /// A certificate the verifier rejected can never become acceptable, so
+    /// go-retryablehttp ends the sequence on the first attempt
+    /// (`client.go:513-519`, `cert_error_go120.go:11-14`): no backoff sleep and
+    /// one connection to the customer's endpoint per event.
+    #[tokio::test]
+    async fn rejected_certificate_ends_the_attempt_sequence() {
+        let (url, connects) = counted_endpoint(false).await;
+        let plain = reqwest::Client::new();
+        let https = untrusted_https();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(900),
+            deliver_with_https(
+                &plain,
+                &https,
+                &url,
+                "eyJhbGciOiJIUzI1NiJ9.e30.signature",
+                Bytes::from_static(br#"{"event":"room_finished"}"#),
+            ),
+        )
+        .await
+        .expect("a rejected certificate must not sit through the 1 s backoff");
+        let DeliveryOutcome::Failed(reason) = outcome else {
+            panic!("an untrusted chain never delivers: {outcome:?}")
+        };
+        assert!(reason.contains("certificate"), "reason was {reason}");
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            1,
+            "retrying a verification failure only re-runs the same rejection"
+        );
+    }
+
+    /// The other half of `baseRetryPolicy`: a connection that dies during the
+    /// handshake is "likely recoverable" and keeps the retry budget
+    /// (`client.go:522-523`).
+    #[tokio::test]
+    async fn a_connection_closed_mid_handshake_is_retried() {
+        let (url, connects) = counted_endpoint(true).await;
+        let delivery = tokio::spawn(async move {
+            let plain = reqwest::Client::new();
+            deliver_with_https(
+                &plain,
+                &untrusted_https(),
+                &url,
+                "eyJhbGciOiJIUzI1NiJ9.e30.signature",
+                Bytes::from_static(br#"{"event":"room_finished"}"#),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(
+            connects.load(Ordering::SeqCst) >= 2,
+            "the first attempt must not be the last one"
+        );
+        delivery.abort();
     }
 }
