@@ -5,10 +5,10 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use base64::Engine as _;
 use lk_compat::webhook::stats::{QUEUE_LENGTH_BUCKETS, WebhookSnapshot, WebhookStats};
 use prometheus_client::encoding::text::encode;
@@ -30,14 +30,38 @@ pub fn router(
     node_id: String,
     webhook: Arc<WebhookStats>,
 ) -> Router {
-    Router::new()
-        .route("/metrics", get(metrics))
-        .with_state(MetricsState {
-            manager,
-            basic_auth,
-            node_id,
-            webhook,
-        })
+    // `pkg/service/server.go:153-168` hands the exposition handler (`:154`) straight to
+    // `&http.Server{Handler: promHandler}` (`:165-167`), with the optional negroni BasicAuth stack
+    // wrapped around that same object (`:156-159`). There is no mux on this listener, so the handler
+    // *is* the whole routing table. A `.route("/metrics", get(metrics))` table would answer 404 for
+    // `/`, for a proxy-forwarded prefix and for a trailing slash, and 405 for every method but GET —
+    // measured on the pinned oracle in `tests/interop/prom-listener-route-policy/run-pair.py`.
+    Router::new().fallback(listener).with_state(MetricsState {
+        manager,
+        basic_auth,
+        node_id,
+        webhook,
+    })
+}
+
+/// `net/http` answers `OPTIONS *` in `serverHandler.ServeHTTP`, ahead of the wrapped handler and
+/// therefore ahead of the BasicAuth wrapper: the general-form target never reaches the exposition,
+/// and the answer is an implicit 200 carrying `Content-Length: 0` and no content type
+/// (`globalOptionsHandler.ServeHTTP` sets that header and writes nothing else).
+async fn listener(
+    method: Method,
+    uri: Uri,
+    State(st): State<MetricsState>,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::OPTIONS && uri.path() == "*" {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, 0)
+            .body(Body::empty())
+            .expect("valid general-form OPTIONS answer");
+    }
+    metrics(State(st), headers).await
 }
 
 // Go Request.BasicAuth uses a case-insensitive ASCII scheme and the
@@ -828,6 +852,10 @@ mod basic_auth_byte_decoder_tests {
 #[cfg(test)]
 #[path = "metrics_auth_handler_tests.rs"]
 mod metrics_auth_handler_tests;
+
+#[cfg(test)]
+#[path = "metrics_route_tests.rs"]
+mod metrics_route_tests;
 
 #[cfg(test)]
 mod forward_histogram_tests {
