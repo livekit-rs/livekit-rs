@@ -250,6 +250,7 @@ impl RoutingEvents {
                         deadline.into(),
                         actual.reconcile_projection(
                             &snapshot.projection,
+                            snapshot.revision == 1,
                             || {
                                 shared
                                     .ledger

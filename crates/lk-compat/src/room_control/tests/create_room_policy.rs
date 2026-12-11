@@ -605,6 +605,9 @@ async fn public_create_room_does_not_invent_a_millisecond_creation_time() {
                 terminal: false,
             },
             &node,
+            // A change-driven store, not the generation's first snapshot: this is the row that
+            // follows `OnRoomUpdated`, so the object does reach the record here.
+            false,
             || true,
             |_| Some(vec![]),
         )
@@ -653,6 +656,170 @@ async fn public_create_room_does_not_invent_a_millisecond_creation_time() {
     }
     control.shutdown().await.unwrap();
     assert!(control.generations.lock().await.is_empty());
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
+
+/// The allocator's merge stores what the request gave it and invents no config
+/// (`roomallocator.go:95-131`), so a create for a record written by another deployment
+/// leaves the stored zero timeouts in the hash. Upstream then keeps that repair on the
+/// *room object*: `NewProtoProxy` seeds its cache with the first `performUpdate(true, ..)`
+/// (`protoproxy.go:55`), which notifies only when the computed message differs
+/// (`protoproxy.go:123-134`), so `roommanager.go:714-718`'s `StoreRoom` runs at the first
+/// actual room change rather than at room start. `ListRooms` is served from that record
+/// (`roomservice.go:110-129`), so the window is publicly readable. Rust's routing authority
+/// marks a generation unresolved the moment it starts (`RoomStarted` -> `Ledger::start`),
+/// which reconciles the repaired object into the hash before anything changed.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; first durable write after a rehydrate"]
+async fn public_create_room_defers_the_repaired_record_to_a_room_change() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut cfg = loaded(1, "10s", &node);
+    cfg.room.empty_timeout = Duration::from_secs(300);
+    cfg.room.departure_timeout = Duration::from_secs(20);
+    let mut app =
+        crate::state::CompatServices::new(Arc::new(cfg)).assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let name = rtc_core::ids::new_sid("deferred-");
+    let sid = rtc_core::ids::new_sid("RM_");
+    let now = rtc_core::util::unix_ms();
+    control
+        .allocator
+        .catalog
+        .store(&catalog::SharedRoom {
+            room: WireValue::from_message(pb::Room {
+                sid: sid.clone(),
+                name: name.clone(),
+                creation_time: now / 1000,
+                creation_time_ms: now,
+                turn_password: "persisted-secret".into(),
+                metadata: "persisted".into(),
+                ..Default::default()
+            }),
+            internal: Some(WireValue::from_message(pb::RoomInternal {
+                participant_egress: Some(leg("persisted-participant.mp4")),
+                track_egress: Some(pb::AutoTrackEgress {
+                    filepath: "persisted-track".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+
+    let room: pb::Room = control
+        .create_room(pb::CreateRoomRequest {
+            name: name.clone(),
+            node_id: node.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (room.empty_timeout, room.departure_timeout),
+        (300, 20),
+        "the reply is the repaired object (`roommanager.go:283`)"
+    );
+
+    // Nothing has changed about the room yet, so the record keeps the stored zeros for as
+    // long as the owner holds it idle. The recording policy lives in `RoomInternal` and is
+    // not what this window moves either way.
+    for _ in 0..20 {
+        let stored = control.allocator.catalog.load(&name).await.unwrap();
+        assert_eq!(
+            (
+                stored.room.message.empty_timeout,
+                stored.room.message.departure_timeout
+            ),
+            (0, 0),
+            "the repaired timeouts reach the record at the first room change, not at startup"
+        );
+        assert_eq!(stored.room.message.metadata, "persisted");
+        assert_eq!(
+            stored
+                .internal
+                .as_ref()
+                .unwrap()
+                .message
+                .participant_egress
+                .as_ref()
+                .unwrap()
+                .file_outputs[0]
+                .filepath,
+            "persisted-participant.mp4"
+        );
+        assert_eq!(
+            stored
+                .internal
+                .as_ref()
+                .unwrap()
+                .message
+                .track_egress
+                .as_ref()
+                .unwrap()
+                .filepath,
+            "persisted-track"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The same record is what the public list read returns (`roomservice.go:110-129`).
+    let listed = control
+        .list_rooms(pb::ListRoomsRequest {
+            names: vec![name.clone()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.rooms.len(), 1);
+    assert_eq!(
+        (
+            listed.rooms[0].empty_timeout,
+            listed.rooms[0].departure_timeout
+        ),
+        (0, 0),
+        "a reader of the record sees the stored zeros while the room is unchanged"
+    );
+
+    // An actual room change is what carries the object across, and then the whole object
+    // arrives -- `room.SetMetadata` marks the proxy dirty immediately (`room.go:851`), the
+    // computed message differs, and `StoreRoom` writes it.
+    control
+        .update_metadata(pb::UpdateRoomMetadataRequest {
+            room: name.clone(),
+            metadata: "changed".into(),
+        })
+        .await
+        .unwrap();
+    let mut caught_up = None;
+    for _ in 0..100 {
+        let stored = control.allocator.catalog.load(&name).await.unwrap();
+        if stored.room.message.metadata == "changed" && stored.room.message.empty_timeout != 0 {
+            caught_up = Some(stored.room.message);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let caught_up = caught_up.expect("the first room change stores the owner's object");
+    assert_eq!(
+        (caught_up.empty_timeout, caught_up.departure_timeout),
+        (300, 20),
+        "the deferred repair reaches the record with the change that triggers the write"
+    );
+    assert_eq!(caught_up.sid, sid);
+    assert_eq!(caught_up.turn_password, "persisted-secret");
+    assert_eq!(control.client.pending_count(), 0);
+    control
+        .delete_room(pb::DeleteRoomRequest { room: name })
+        .await
+        .unwrap();
+    control.shutdown().await.unwrap();
     app.manager.close_all().await;
     app.shutdown_workers().await;
     net.shutdown_and_wait().await;

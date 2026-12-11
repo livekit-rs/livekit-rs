@@ -1150,6 +1150,7 @@ impl RoomControl {
     pub(super) async fn reconcile_projection(
         self: &Arc<Self>,
         projection: &rtc_core::events::RoomProjection,
+        first_snapshot: bool,
         is_current: impl Fn() -> bool + Send + Sync,
         prepare_cache: impl FnOnce(&catalog::CachedParticipantIds) -> Option<Vec<String>> + Send,
     ) -> Result<(), RpcError> {
@@ -1231,7 +1232,7 @@ impl RoomControl {
             let store_attempt = self
                 .allocator
                 .catalog
-                .reconcile_generation(projection, &own, &is_current, prepare_cache)
+                .reconcile_generation(projection, &own, first_snapshot, &is_current, prepare_cache)
                 .await;
             // Go StartSession logs StoreParticipant errors and still starts
             // rtcSessionWorker. Signal input waits for this actual attempt,

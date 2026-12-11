@@ -307,10 +307,15 @@ impl RoomCatalog {
     /// Reconcile the cached owner projection with source per-key write granularity.
     /// Room SID/bytes and participant inventory each have a single-key CAS; no
     /// cross-slot atomic snapshot or multi-key Redis transaction is assumed.
+    ///
+    /// `first_snapshot` marks the generation's initial projection, which carries no change
+    /// since the room was reserved. It fences the owner and commits participant rows while
+    /// leaving the room field exactly as stored; see the branch below.
     pub async fn reconcile_generation(
         &self,
         projection: &rtc_core::events::RoomProjection,
         owner: &str,
+        first_snapshot: bool,
         is_current: impl Fn() -> bool,
         prepare_cache: impl FnOnce(&CachedParticipantIds) -> Option<Vec<String>>,
     ) -> Result<bool, CatalogError> {
@@ -347,11 +352,25 @@ impl RoomCatalog {
         {
             return Err(CatalogError::ReconcileConflict);
         }
-        let mut updated = convert::room_info_to_proto(&projection.room);
-        updated.turn_password = current.message.turn_password.clone();
-        // The catalog's own reconcile ordering; API/wire rooms omit it.
-        updated.version = Some(convert::timed_version_to_proto(&projection.room.version));
-        let updated = current.with_message(updated).encode();
+        // Upstream persists a room only when the object changes: `NewProtoProxy` seeds its
+        // cache from the repaired object without notifying (`protoproxy.go:55`) and
+        // `notifyChanged` fires on a computed difference (`protoproxy.go:123-134`), so the
+        // defaults a restored record was missing reach Redis through
+        // `OnRoomUpdated -> StoreRoom` (`roommanager.go:714-718`) at the first real room
+        // change, not when the generation starts. `Ledger::reserve` stamps revision 1 with the
+        // object as constructed and only bumps it when the projection differs, so this is
+        // exactly that seeding snapshot: fence the generation and commit participant rows, but
+        // keep the stored room bytes so a `ListRooms` reader (`roomservice.go:110-129`) of the
+        // untouched record sees what the record holds.
+        let updated = if first_snapshot {
+            raw.clone()
+        } else {
+            let mut updated = convert::room_info_to_proto(&projection.room);
+            updated.turn_password = current.message.turn_password.clone();
+            // The catalog's own reconcile ordering; API/wire rooms omit it.
+            updated.version = Some(convert::timed_version_to_proto(&projection.room.version));
+            current.with_message(updated).encode()
+        };
         if updated.len() > self.max_bytes {
             return Err(CatalogError::Size(self.max_bytes));
         }
