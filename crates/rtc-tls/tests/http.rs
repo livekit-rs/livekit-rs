@@ -2,7 +2,7 @@ use bytes::Bytes;
 use hyper::http::{HeaderMap, header};
 use rtc_tls::tokio_rustls::TlsAcceptor;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn endpoint(responses: Vec<String>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -451,4 +451,197 @@ async fn a_plaintext_hop_stays_on_http1() {
         request.starts_with("POST /hook HTTP/1.1"),
         "prior-knowledge HTTP/2 on plaintext is not the baseline: {request}"
     );
+}
+
+/// A keep-alive HTTP/1 endpoint that counts the sockets it holds, which is how a
+/// test observes what the client's connection pool does after a delivery settles.
+struct PoolEcho {
+    url: String,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    open: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct Held(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl PoolEcho {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/hook",
+            listener.local_addr().unwrap().port()
+        );
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn({
+            let (accepted, open) = (accepted.clone(), open.clone());
+            async move {
+                loop {
+                    let Ok((mut tcp, _)) = listener.accept().await else {
+                        return;
+                    };
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let held = Held(open.clone());
+                    tokio::spawn(async move {
+                        let _held = held;
+                        let mut request = Vec::new();
+                        loop {
+                            let mut buffer = [0; 1024];
+                            let Ok(count) = tcp.read(&mut buffer).await else {
+                                return;
+                            };
+                            if count == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&buffer[..count]);
+                            if request.windows(4).any(|part| part == b"\r\n\r\n") {
+                                request.clear();
+                                if tcp
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        Self {
+            url,
+            accepted,
+            open,
+            task,
+        }
+    }
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn open(&self) -> usize {
+        self.open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Wait until the held-socket count stops moving, so a verdict is taken after the
+    /// pool has finished returning (or dropping) every connection from the burst.
+    async fn settled(&self) -> usize {
+        let mut stable = self.open();
+        let mut unchanged = 0;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = self.open();
+            if now == stable {
+                unchanged += 1;
+                if unchanged >= 6 {
+                    return now;
+                }
+            } else {
+                unchanged = 0;
+                stable = now;
+            }
+        }
+        stable
+    }
+}
+
+impl Drop for PoolEcho {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// `cleanhttp.DefaultPooledTransport` (the transport `retryablehttp.NewClient` installs
+/// for every webhook POST, go-retryablehttp v0.7.8 `client.go:440-450`) caps idle
+/// sockets per host at `runtime.GOMAXPROCS(0) + 1` (`cleanhttp.go:36`), and net/http
+/// closes a socket that cannot enter the idle list instead of keeping it
+/// (`transport.go:1044-1048`, `:1141-1143`). A burst larger than the cap therefore
+/// settles back down rather than pinning one socket per concurrent delivery.
+#[tokio::test]
+async fn a_burst_larger_than_the_idle_cap_closes_its_surplus_sockets() {
+    let server = PoolEcho::start().await;
+    let client = rtc_tls::http::HttpsClient::with_pool(
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(10),
+        rtc_tls::http::PoolLimits {
+            max_idle_per_host: 2,
+            idle_timeout: Duration::from_secs(60),
+        },
+    );
+    let mut calls = Vec::new();
+    for _ in 0..6 {
+        let client = client.clone();
+        let url = server.url.clone();
+        calls.push(tokio::spawn(async move {
+            client
+                .post(&url, HeaderMap::new(), Bytes::new())
+                .await
+                .map(|(status, _)| status)
+        }));
+    }
+    for call in calls {
+        assert_eq!(call.await.unwrap().unwrap(), 200);
+    }
+    let accepted = server.accepted();
+    let open = server.settled().await;
+    eprintln!("pool surplus witness {{\"accepted\":{accepted},\"open\":{open}}}");
+    assert!(
+        accepted > 2,
+        "six concurrent deliveries must exceed the injected cap to exercise it: {accepted}"
+    );
+    assert_eq!(open, 2, "the surplus sockets are closed, not parked");
+}
+
+/// The same transport also arms a per-socket idle timer when a connection returns to
+/// the pool (`transport.go:1160-1166`, with h2 following `h2_bundle.go:9388-9391` and
+/// `:10644-10655`), so an endpoint that goes quiet loses its sockets without waiting for
+/// another request.
+#[tokio::test]
+async fn an_idle_socket_is_closed_without_another_request() {
+    let server = PoolEcho::start().await;
+    let client = rtc_tls::http::HttpsClient::with_pool(
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(10),
+        rtc_tls::http::PoolLimits {
+            max_idle_per_host: 4,
+            idle_timeout: Duration::from_millis(200),
+        },
+    );
+    assert_eq!(
+        client
+            .post(&server.url, HeaderMap::new(), Bytes::new())
+            .await
+            .unwrap()
+            .0,
+        200
+    );
+    assert_eq!(
+        server.accepted(),
+        1,
+        "a keep-alive delivery opens one socket"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.open() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let open = server.open();
+    eprintln!("pool idle witness {{\"accepted\":1,\"open\":{open}}}");
+    assert_eq!(open, 0, "an idle socket is reaped with no further request");
+    assert_eq!(
+        client
+            .post(&server.url, HeaderMap::new(), Bytes::new())
+            .await
+            .unwrap()
+            .0,
+        200,
+        "the next delivery still works after the reap"
+    );
+    assert_eq!(server.accepted(), 2);
 }

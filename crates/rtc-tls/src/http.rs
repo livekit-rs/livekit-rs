@@ -13,8 +13,8 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::http::{HeaderMap, Method, Request, header};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::TokioExecutor;
+use hyper_util::client::legacy::{Builder, Client, connect::HttpConnector};
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 type VerifiedClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 #[derive(Clone)]
@@ -23,6 +23,7 @@ pub struct HttpsClient {
     tls: Arc<OnceLock<Result<VerifiedClient, String>>>,
     connect_timeout: Duration,
     timeout: Duration,
+    pool: PoolLimits,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,18 +70,36 @@ fn rejects_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
     )
 }
 
+/// Idle-socket policy of the pooled transports. `cleanhttp.DefaultPooledTransport`
+/// (`cleanhttp.go:23-39`), the transport every webhook POST runs on, is the pinned
+/// source of both fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolLimits {
+    pub max_idle_per_host: usize,
+    pub idle_timeout: Duration,
+}
+
+impl Default for PoolLimits {
+    fn default() -> Self {
+        Self {
+            // `runtime.GOMAXPROCS(0) + 1` (`cleanhttp.go:36`), whose Go default is the
+            // number of logical CPUs the process may use.
+            max_idle_per_host: std::thread::available_parallelism().map_or(1, |cpus| cpus.get())
+                + 1,
+            // `IdleConnTimeout: 90 * time.Second` (`cleanhttp.go:32`).
+            idle_timeout: Duration::from_secs(90),
+        }
+    }
+}
+
 impl HttpsClient {
     pub fn new(connect_timeout: Duration, timeout: Duration) -> Result<Self, super::TlsError> {
-        // Match Go's lazy trust initialization: plain HTTP works on hosts
-        // without a CA store; only an actual HTTPS hop needs trust anchors.
-        let mut tcp = HttpConnector::new();
-        tcp.set_connect_timeout(Some(connect_timeout));
-        Ok(Self {
-            plain: Client::builder(TokioExecutor::new()).build(tcp),
-            tls: Arc::new(OnceLock::new()),
+        Ok(Self::with_pool(
+            None,
             connect_timeout,
             timeout,
-        })
+            PoolLimits::default(),
+        ))
     }
 
     pub fn with_config(
@@ -88,15 +107,58 @@ impl HttpsClient {
         connect_timeout: Duration,
         timeout: Duration,
     ) -> Self {
-        let client =
-            Self::new(connect_timeout, timeout).expect("plain client construction is infallible");
-        let _ = client
-            .tls
-            .set(Ok(Self::tls_client(config, connect_timeout)));
+        Self::with_pool(
+            Some(config),
+            connect_timeout,
+            timeout,
+            PoolLimits::default(),
+        )
+    }
+
+    /// `config` is `None` for Go's lazy trust initialization: plain HTTP works on hosts
+    /// without a CA store; only an actual HTTPS hop needs trust anchors.
+    pub fn with_pool(
+        config: Option<rustls::ClientConfig>,
+        connect_timeout: Duration,
+        timeout: Duration,
+        pool: PoolLimits,
+    ) -> Self {
+        let mut tcp = HttpConnector::new();
+        tcp.set_connect_timeout(Some(connect_timeout));
+        let client = Self {
+            plain: Self::pooled(Client::builder(TokioExecutor::new()), pool).build(tcp),
+            tls: Arc::new(OnceLock::new()),
+            connect_timeout,
+            timeout,
+            pool,
+        };
+        if let Some(config) = config {
+            let _ = client
+                .tls
+                .set(Ok(Self::tls_client(config, connect_timeout, pool)));
+        }
         client
     }
 
-    fn tls_client(config: rustls::ClientConfig, connect_timeout: Duration) -> VerifiedClient {
+    /// hyper keeps an idle connection until a checkout finds it expired, so without a
+    /// pool timer its 90 s default never reclaims a socket from a quiet endpoint, and
+    /// its default per-host ceiling is unbounded. The baseline closes a socket that
+    /// cannot enter the idle list (`transport.go:1044-1048`, `:1141-1143`) and arms a
+    /// per-socket idle timer for both protocols (`transport.go:1160-1166`,
+    /// `h2_bundle.go:9388-9391`, `:10644-10655`).
+    fn pooled(mut builder: Builder, pool: PoolLimits) -> Builder {
+        builder
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(pool.idle_timeout)
+            .pool_max_idle_per_host(pool.max_idle_per_host);
+        builder
+    }
+
+    fn tls_client(
+        config: rustls::ClientConfig,
+        connect_timeout: Duration,
+        pool: PoolLimits,
+    ) -> VerifiedClient {
         let mut tcp = HttpConnector::new();
         tcp.enforce_http(false);
         tcp.set_connect_timeout(Some(connect_timeout));
@@ -110,14 +172,14 @@ impl HttpsClient {
             .enable_http1()
             .enable_http2()
             .wrap_connector(tcp);
-        Client::builder(TokioExecutor::new()).build(connector)
+        Self::pooled(Client::builder(TokioExecutor::new()), pool).build(connector)
     }
 
     fn verified_client(&self) -> Result<&VerifiedClient, HttpsError> {
         self.tls
             .get_or_init(|| {
                 super::client_config()
-                    .map(|config| Self::tls_client(config, self.connect_timeout))
+                    .map(|config| Self::tls_client(config, self.connect_timeout, self.pool))
                     .map_err(|error| error.to_string())
             })
             .as_ref()
@@ -214,6 +276,24 @@ impl HttpsClient {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The production policy of `PoolLimits::default()`, which every notifier
+    /// transport gets: `IdleConnTimeout: 90 * time.Second` and
+    /// `MaxIdleConnsPerHost: runtime.GOMAXPROCS(0) + 1` from go-cleanhttp's pooled
+    /// transport (`cleanhttp.go:32`, `:36`). Go's `GOMAXPROCS` default is the number of
+    /// logical CPUs the process may use, which is what `available_parallelism` reports.
+    #[test]
+    fn the_default_idle_policy_is_cleanhttp_s_pooled_transport() {
+        let limits = PoolLimits::default();
+        assert_eq!(limits.idle_timeout, Duration::from_secs(90));
+        assert_eq!(
+            limits.max_idle_per_host,
+            std::thread::available_parallelism()
+                .map_or(1, |cpus| cpus.get())
+                + 1,
+            "the idle ceiling is bounded per host, not unbounded"
+        );
+    }
     #[tokio::test]
     async fn empty_trust_store_does_not_disable_plain_http_or_fail_until_https_hop() {
         let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(2)).unwrap();
