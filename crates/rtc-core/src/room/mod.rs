@@ -175,7 +175,7 @@ impl Room {
     ) -> Room {
         let d = &policy;
         let pick = |v: Option<u32>, default: u32| v.filter(|v| *v > 0).unwrap_or(default);
-        let info = bootstrap.unwrap_or_else(|| RoomInfo {
+        let mut info = bootstrap.unwrap_or_else(|| RoomInfo {
             sid: RoomSid::generate(),
             name: key.name.clone(),
             empty_timeout_s: pick(overrides.empty_timeout_s, d.empty_timeout.as_secs() as u32),
@@ -193,6 +193,15 @@ impl Room {
             version: TimedVersion::now(),
             turn_password: crate::util::random_secret(),
         });
+        // Upstream repairs the room object rather than the stored record, and for
+        // timeouts only: a persisted 0 means the writer left it unset, not "retire
+        // at once" (`rtc.NewRoom`).
+        if info.empty_timeout_s == 0 {
+            info.empty_timeout_s = d.empty_timeout.as_secs() as u32;
+        }
+        if info.departure_timeout_s == 0 {
+            info.departure_timeout_s = d.departure_timeout.as_secs() as u32;
+        }
         let sync_streams = overrides.sync_streams.unwrap_or(d.sync_streams);
         // Upstream replaces the entire pair if either request endpoint is set.
         let min = overrides.min_playout_delay.unwrap_or(0);

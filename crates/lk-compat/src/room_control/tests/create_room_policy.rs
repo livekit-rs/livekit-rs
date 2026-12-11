@@ -350,3 +350,174 @@ async fn public_create_room_timeout_applies_to_each_real_rpc_attempt_and_release
     app.shutdown_workers().await;
     net.shutdown_and_wait().await;
 }
+
+fn leg(files: &str) -> pb::AutoParticipantEgress {
+    pb::AutoParticipantEgress {
+        file_outputs: vec![pb::EncodedFileOutput {
+            filepath: files.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// A record written elsewhere can carry timeouts this node's config does not.
+/// The allocator merge (`roomallocator.go:95-127`) only replaces a stored value
+/// when the request sets one, so the merged record still says 0, and upstream
+/// then repairs the *room object*: `rtc.NewRoom` substitutes the server config
+/// for a zero `EmptyTimeout`/`DepartureTimeout` (`pkg/rtc/room.go:295-300`),
+/// which the CreateRoom reply returns (`roommanager.go:283`) and the idle-close
+/// worker measures against (`room.go:789-807`). `MaxParticipants` has no such
+/// fallback upstream, so a stored 0 stays unlimited.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; real persisted-not-live record and owner rehydrate"]
+async fn public_create_room_rehydration_falls_back_to_the_configured_timeouts() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut cfg = loaded(1, "10s", &node);
+    cfg.room.empty_timeout = Duration::from_secs(300);
+    cfg.room.departure_timeout = Duration::from_secs(20);
+    cfg.room.max_participants = 9;
+    let mut app =
+        crate::state::CompatServices::new(Arc::new(cfg)).assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let name = rtc_core::ids::new_sid("persisted-");
+    let key = app.room_key(&name);
+    let sid = rtc_core::ids::new_sid("RM_");
+    let now = rtc_core::util::unix_ms();
+    control
+        .allocator
+        .catalog
+        .store(&catalog::SharedRoom {
+            room: WireValue::from_message(pb::Room {
+                sid: sid.clone(),
+                name: name.clone(),
+                creation_time: now / 1000,
+                creation_time_ms: now,
+                turn_password: "persisted-secret".into(),
+                enabled_codecs: vec![pb::Codec {
+                    mime: "audio/opus".into(),
+                    ..Default::default()
+                }],
+                metadata: "persisted".into(),
+                ..Default::default()
+            }),
+            internal: Some(WireValue::from_message(pb::RoomInternal {
+                participant_egress: Some(leg("persisted-participant.mp4")),
+                track_egress: Some(pb::AutoTrackEgress {
+                    filepath: "persisted-track".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(!app.manager.room_exists(&key));
+
+    // The merge is the allocator's and it invents nothing: `roomallocator.go:95-131`
+    // replaces a stored value only when the request sets one, so the record written
+    // for this very create still carries the stored zeros.
+    control
+        .allocator
+        .create_for_owner(
+            pb::CreateRoomRequest {
+                name: name.clone(),
+                ..Default::default()
+            },
+            &node,
+        )
+        .await
+        .unwrap();
+    let merged = control.allocator.catalog.load(&name).await.unwrap();
+    assert_eq!(merged.room.message.empty_timeout, 0);
+    assert_eq!(merged.room.message.departure_timeout, 0);
+    assert_eq!(merged.room.message.sid, sid);
+
+    let room: pb::Room = control
+        .create_room(pb::CreateRoomRequest {
+            name: name.clone(),
+            node_id: node.clone(),
+            egress: Some(pb::RoomEgress {
+                participant: Some(leg("request-participant.mp4")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // The generation, TURN secret and codec list come from the record.
+    assert_eq!(room.sid, sid);
+    assert_eq!(room.turn_password, "persisted-secret");
+    assert_eq!(room.enabled_codecs.len(), 1);
+    assert_eq!(room.metadata, "persisted");
+    assert_eq!(
+        room.empty_timeout, 300,
+        "a zero stored timeout takes this node's configured empty timeout"
+    );
+    assert_eq!(
+        room.departure_timeout, 20,
+        "a zero stored timeout takes this node's configured departure timeout"
+    );
+    assert_eq!(
+        room.max_participants, 0,
+        "upstream falls back for timeouts only, never for max_participants"
+    );
+
+    // The recording legs follow the merge rules in the durable record. The room
+    // hash is not re-checked for timeouts here: the owner republishes its own
+    // projection, and upstream defers that write to the first room change
+    // (`roommanager.go:714-718` behind `protoproxy.go:55`'s silent first update).
+    let stored = control.allocator.catalog.load(&name).await.unwrap();
+    assert_eq!(stored.room.message.sid, sid);
+    assert_eq!(stored.room.message.metadata, "persisted");
+    assert_eq!(
+        stored
+            .internal
+            .as_ref()
+            .unwrap()
+            .message
+            .participant_egress
+            .as_ref()
+            .unwrap()
+            .file_outputs[0]
+            .filepath,
+        "request-participant.mp4",
+        "the request replaces the leg it sends"
+    );
+    assert_eq!(
+        stored
+            .internal
+            .as_ref()
+            .unwrap()
+            .message
+            .track_egress
+            .as_ref()
+            .unwrap()
+            .filepath,
+        "persisted-track",
+        "an omitted leg keeps the stored policy"
+    );
+
+    // Consequence: the idle worker compares against the room object's timeout,
+    // so a rehydrated empty room keeps its grace instead of retiring at once.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(
+        app.manager.room_exists(&key),
+        "the rehydrated room must keep the configured empty grace"
+    );
+    assert_eq!(control.client.pending_count(), 0);
+    control
+        .delete_room(pb::DeleteRoomRequest { room: name })
+        .await
+        .unwrap();
+    control.shutdown().await.unwrap();
+    assert!(control.generations.lock().await.is_empty());
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
