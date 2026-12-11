@@ -622,6 +622,50 @@ async fn egress_connect_auth_register_without_backend_connection_is_typed_intern
         "nothing may be announced without a store"
     );
 
+    // Every call refused above carries the default status, which no branch of the
+    // switch announces, so that assertion alone would hold even if the guard moved
+    // behind the switch. In the pinned source the guard returns before the switch
+    // (`ioservice.go:113-115` ahead of `:119-129`), so a report that names a real
+    // transition must stay unannounced too: an `egress_ended` for a record no
+    // store ever held has no baseline counterpart. The one announcement the
+    // pinned source does make without a stored record is the room-side launch
+    // failure, which carries no EgressID and reaches only the webhook leg
+    // (`pkg/rtc/egress.go:35-56`, `:97-117`) - a different surface, pinned by its
+    // own rows.
+    for status in 1..=6 {
+        let error = io
+            .update_egress(pb::EgressInfo {
+                egress_id: "EG_any".into(),
+                status,
+                ..Default::default()
+            })
+            .await
+            .expect_err("a nil egress store is not connected");
+        assert_eq!(error.code, "internal");
+        assert_eq!(error.message, "egress not connected (redis required)");
+    }
+
+    // The ingress family guards ahead of its own transition table as well
+    // (`ioservice_ingress.go:29,53,68`), so a PUBLISHING report cannot announce
+    // `ingress_started` off a record it never loaded.
+    let ingress = io
+        .update_ingress_state(internal::UpdateIngressStateRequest {
+            ingress_id: "IN_any".into(),
+            state: Some(pb::IngressState {
+                status: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a nil ingress store is not connected");
+    assert_eq!(ingress.code, "internal");
+    assert_eq!(ingress.message, "ingress not connected (redis required)");
+    assert!(
+        events.kinds().is_empty(),
+        "a status report may not announce a transition for a record no store holds"
+    );
+
     // The public stop leg refuses the same way, before touching a handler topic.
     let stop = gateway
         .stop(
