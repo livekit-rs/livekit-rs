@@ -821,10 +821,14 @@ impl RoomControl {
                                     result.version =
                                         Some(convert::timed_version_to_proto(&updated.version));
                                     result.turn_password = stored.room.message.turn_password;
+                                    // The reply is the live object and so is the durable value:
+                                    // upstream stores `room.ToProto()` whole
+                                    // (`roommanager.go:715`, `redisstore.go:134-140`), so the
+                                    // version above is what the guard compares against.
                                     control
                                         .allocator
                                         .catalog
-                                        .publish_owner_metadata(
+                                        .publish_owner_change(
                                             &result,
                                             &control.node.lock().await.message.id,
                                         )

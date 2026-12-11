@@ -513,7 +513,8 @@ impl RoomCatalog {
     ) -> Result<(), crate::service_bus::rpc::RpcError> {
         self.publish_owner_fields(room, owner, false).await
     }
-    pub async fn publish_owner_metadata(
+    /// A real room change is what carries the owner's whole object into the record.
+    pub async fn publish_owner_change(
         &self,
         room: &pb::Room,
         owner: &str,
@@ -524,7 +525,7 @@ impl RoomCatalog {
         &self,
         room: &pb::Room,
         owner: &str,
-        metadata_only: bool,
+        advance: bool,
     ) -> Result<(), crate::service_bus::rpc::RpcError> {
         use crate::service_bus::rpc::RpcError;
         let mut c = self.lease();
@@ -555,26 +556,23 @@ impl RoomCatalog {
                     "room assignment changed during catalog publication",
                 ));
             }
-            // A retried CreateRoom snapshot must not roll back a newer actor
-            // projection. Metadata updates change only their actual field;
-            // participant counts/recording/unknown wire fields remain current.
-            let next = if metadata_only {
-                let mut next = current.message.clone();
-                let version = |room: &pb::Room| {
-                    room.version
-                        .as_ref()
-                        .map(|v| (v.unix_micro, v.ticks))
-                        .unwrap_or_default()
-                };
-                if version(room) >= version(&current.message) {
-                    next.metadata = room.metadata.clone();
-                    next.version = room.version;
-                }
-                next
+            // Upstream writes one whole object per durable value: `StoreRoom` marshals the
+            // `Room` it was handed into a single `HSET` (`redisstore.go:127-140`), and all three
+            // call sites pass a complete object (`roomallocator.go:129`, `roommanager.go:601`,
+            // `roommanager.go:715`). A reader on another node may therefore lag the owner, but it
+            // never pairs fields from two objects. The owner's own newer object moves the field;
+            // an older publication keeps the stored bytes, and a retried CreateRoom snapshot only
+            // fences the generation whose policy the allocator already stored. Unknown wire fields
+            // survive either way through the overlay.
+            let version = |room: &pb::Room| {
+                room.version
+                    .as_ref()
+                    .map(|v| (v.unix_micro, v.ticks))
+                    .unwrap_or_default()
+            };
+            let next = if advance && version(room) >= version(&current.message) {
+                room.clone()
             } else {
-                // Creation already stores its policy before actor startup.
-                // Re-publication only fences that exact generation; the live
-                // projection is newer than the creation response snapshot.
                 current.message.clone()
             };
             let updated = current.with_message(next).encode();

@@ -824,3 +824,141 @@ async fn public_create_room_defers_the_repaired_record_to_a_room_change() {
     app.shutdown_workers().await;
     net.shutdown_and_wait().await;
 }
+
+/// A second node's `ListRooms` answers from the shared hash, so it reads whatever durable value
+/// the owner last wrote. Upstream only ever writes a whole live object: `StoreRoom` marshals the
+/// one `Room` it was handed into a single `HSET` (`redisstore.go:127-140`) and all three call
+/// sites pass a complete object (`roomallocator.go:129`, `roommanager.go:601`,
+/// `roommanager.go:715`). A cross-node reader may lag the owner, but it cannot pair the owner's
+/// metadata change with record bytes that the same object had already replaced. Rust patched
+/// metadata into the stored record synchronously inside the RPC handler and wrote the ledger's
+/// whole projection afterwards, which made that impossible mix the first read of every change.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; cross-node read of the shared record"]
+async fn public_create_room_cross_node_reads_are_whole_snapshots() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let owner_node = rtc_core::ids::new_sid("NDA_");
+    let reader_node = rtc_core::ids::new_sid("NDB_");
+
+    let (_, net_a) = state(&owner_node).await;
+    let mut cfg_a = loaded(1, "10s", &owner_node);
+    cfg_a.room.empty_timeout = Duration::from_secs(300);
+    cfg_a.room.departure_timeout = Duration::from_secs(20);
+    let mut app_a = crate::state::CompatServices::new(Arc::new(cfg_a))
+        .assemble(net_a.clone(), Arc::new(NullSink));
+    let owner = app_a
+        .enable_room_control_component(actual_bus(&url).await, config(&owner_node, &url))
+        .await
+        .unwrap();
+
+    let (_, net_b) = state(&reader_node).await;
+    let mut cfg_b = loaded(1, "10s", &reader_node);
+    cfg_b.room.empty_timeout = Duration::from_secs(300);
+    cfg_b.room.departure_timeout = Duration::from_secs(20);
+    let mut app_b = crate::state::CompatServices::new(Arc::new(cfg_b))
+        .assemble(net_b.clone(), Arc::new(NullSink));
+    let reader = app_b
+        .enable_room_control_component(actual_bus(&url).await, config(&reader_node, &url))
+        .await
+        .unwrap();
+
+    let now = rtc_core::util::unix_ms();
+    for round in 0..20 {
+        let name = rtc_core::ids::new_sid(&format!("whole-{round}-"));
+        let sid = rtc_core::ids::new_sid("RM_");
+        owner
+            .allocator
+            .catalog
+            .store(&catalog::SharedRoom {
+                room: WireValue::from_message(pb::Room {
+                    sid: sid.clone(),
+                    name: name.clone(),
+                    creation_time: now / 1000,
+                    creation_time_ms: now,
+                    turn_password: "persisted-secret".into(),
+                    metadata: "persisted".into(),
+                    ..Default::default()
+                }),
+                internal: None,
+            })
+            .await
+            .unwrap();
+        owner
+            .create_room(pb::CreateRoomRequest {
+                name: name.clone(),
+                node_id: owner_node.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let metadata = format!("changed-{round}");
+        let reply = owner
+            .update_metadata(pb::UpdateRoomMetadataRequest {
+                room: name.clone(),
+                metadata: metadata.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (reply.empty_timeout, reply.departure_timeout),
+            (300, 20),
+            "the caller gets the owner's object (`roommanager.go:1010`)"
+        );
+
+        // Every read the second node can make between the change and the catch-up has to be some
+        // whole snapshot of the object, so the stored zeros may only travel with the stored
+        // metadata. A snapshot that carries the new metadata without the object's timeouts mixes
+        // two objects in one durable value.
+        let mut caught_up = None;
+        for _ in 0..200 {
+            let listed = reader
+                .list_rooms(pb::ListRoomsRequest {
+                    names: vec![name.clone()],
+                })
+                .await
+                .unwrap();
+            let room = listed.rooms.into_iter().next().unwrap();
+            let shape = (
+                room.metadata.as_str(),
+                room.empty_timeout,
+                room.departure_timeout,
+            );
+            match shape {
+                ("persisted", 0, 0) | ("persisted", 300, 20) => {}
+                (m, 300, 20) if m == metadata.as_str() => {
+                    caught_up = Some(room);
+                    break;
+                }
+                (m, 0, 0) if m == metadata.as_str() => panic!(
+                    "{shape:?} pairs the owner's metadata change with the record's zero timeouts; \
+                     upstream stores one whole object per write (`redisstore.go:134-140`)"
+                ),
+                seen => panic!("unexpected cross-node shape {seen:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let caught_up = caught_up.expect("the owner's change reaches the shared record");
+        assert_eq!(caught_up.sid, sid, "the write is the same generation");
+        assert_eq!(
+            caught_up.turn_password, "persisted-secret",
+            "the whole-object write keeps what only the record holds"
+        );
+        assert_eq!(
+            (caught_up.creation_time, caught_up.creation_time_ms),
+            (now / 1000, now)
+        );
+        owner
+            .delete_room(pb::DeleteRoomRequest { room: name })
+            .await
+            .unwrap();
+    }
+
+    owner.shutdown().await.unwrap();
+    reader.shutdown().await.unwrap();
+    app_a.manager.close_all().await;
+    app_b.manager.close_all().await;
+    app_a.shutdown_workers().await;
+    app_b.shutdown_workers().await;
+    net_a.shutdown_and_wait().await;
+    net_b.shutdown_and_wait().await;
+}
