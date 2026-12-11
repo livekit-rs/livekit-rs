@@ -95,12 +95,17 @@ def http_connection(port: int):
     return http.client.HTTPConnection("127.0.0.1", port, timeout=CALL_TIMEOUT_S)
 
 
-def boot(side: str, binary: Path, ports: dict, outdir: Path, redis: str | None):
+def boot(side: str, binary: Path, ports: dict, outdir: Path, redis: str | None,
+         extra: dict | None = None):
+    """Launch one leg. `extra` merges top-level config sections (e.g. "webhook") for harnesses that
+    need a deployment shape the plain sweep does not boot with."""
     side_dir = outdir / side
     side_dir.mkdir(parents=True, exist_ok=True)
     cfg = json.loads(base.build_config(ports["http"], ports["tcp"], ports["udp"], ports["debug"]))
     if redis:
         cfg["redis"] = {"address": redis}
+    if extra:
+        cfg.update(extra)
     text = json.dumps(cfg, indent=2)
     config_path = side_dir / "config.json"
     config_path.write_text(text)
