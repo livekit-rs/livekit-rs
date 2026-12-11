@@ -6,6 +6,27 @@ use super::*;
 use crate::media_api::{MediaCommand, PcRole};
 use crate::session::{RequestOutcome, SdpType, SessionRequest, SignalTarget, Simulate, SyncState};
 
+/// The `UpdateParticipantMetadata` fields, in the order the fixed chain applies them
+/// (participant.go:757-765). Each accepted setter emits its own participant broadcast and its own
+/// claims refresh, so the fan-out is per field rather than per request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdentityField {
+    Name,
+    Metadata,
+    Attributes,
+}
+
+impl IdentityField {
+    pub(super) const ORDER: [Self; 3] = [Self::Name, Self::Metadata, Self::Attributes];
+}
+
+/// The requested values, borrowed so every setter pass touches only its own field.
+pub(super) struct IdentityPatch<'a> {
+    pub name: &'a str,
+    pub metadata: &'a str,
+    pub attributes: &'a std::collections::BTreeMap<String, String>,
+}
+
 impl Room {
     pub fn handle_request(
         &mut self,
@@ -114,13 +135,9 @@ impl Room {
                 muted,
             } => {
                 if self.set_track_muted(sid, &track, muted, now).is_none() {
-                    self.request_response(
-                        sid,
-                        token,
-                        0,
-                        RequestOutcome::NotFound,
-                        "track not found",
-                    );
+                    // The fixed handler builds the NOT_FOUND reply with only `Reason` and the cloned
+                    // request set, so the answer carries no `Message` text.
+                    self.request_response(sid, token, 0, RequestOutcome::NotFound, "");
                 }
             }
             SessionRequest::Subscription {
@@ -315,8 +332,17 @@ impl Room {
                 "exceeds attributes size limit",
             );
         }
-        let changed = self.apply_identity_update(sid, &name, &metadata, &attributes);
-        if changed {
+        let patch = IdentityPatch {
+            name: &name,
+            metadata: &metadata,
+            attributes: &attributes,
+        };
+        for field in IdentityField::ORDER {
+            if !self.apply_identity_field(sid, field, &patch) {
+                continue;
+            }
+            // `OnParticipantUpdate` → room.onParticipantUpdate broadcasts with immediate=true, and
+            // `onClaimsChanged` mints the refreshed token for exactly the state applied so far.
             self.broadcast_participant(sid, true, now);
             if let Some(p) = self.participants.get_mut(sid) {
                 let claims =
@@ -327,8 +353,54 @@ impl Room {
         self.request_response(sid, token, request_id, RequestOutcome::Ok, "");
     }
 
-    /// Apply name/metadata/attributes: empty name/metadata = unchanged, empty
-    /// attribute value deletes the key. Returns whether anything changed.
+    /// One setter of the fixed chain: apply just this field and report whether it fired its
+    /// `OnParticipantUpdate` + `onClaimsChanged` pair. An empty name/metadata never reaches the
+    /// setter (the guard is in `UpdateMetadata`), and `SetAttributes` early-returns only on an empty
+    /// map, so same-value writes and deletes of absent keys still count as accepted.
+    pub(super) fn apply_identity_field(
+        &mut self,
+        sid: &ParticipantSid,
+        field: IdentityField,
+        patch: &IdentityPatch,
+    ) -> bool {
+        let Some(p) = self.participants.get_mut(sid) else {
+            return false;
+        };
+        let accepted = match field {
+            IdentityField::Name => {
+                if patch.name.is_empty() || p.info.name == patch.name {
+                    false
+                } else {
+                    p.info.name = patch.name.to_string();
+                    true
+                }
+            }
+            IdentityField::Metadata => {
+                if patch.metadata.is_empty() || p.info.metadata == patch.metadata {
+                    false
+                } else {
+                    p.info.metadata = patch.metadata.to_string();
+                    true
+                }
+            }
+            IdentityField::Attributes => {
+                for (k, v) in patch.attributes {
+                    if v.is_empty() {
+                        p.info.attributes.remove(k);
+                    } else {
+                        p.info.attributes.insert(k.clone(), v.clone());
+                    }
+                }
+                !patch.attributes.is_empty()
+            }
+        };
+        if accepted {
+            p.mark_dirty();
+        }
+        accepted
+    }
+
+    /// The three setters collapsed into one accept/dirty pass, for entrypoints that broadcast once.
     pub(super) fn apply_identity_update(
         &mut self,
         sid: &ParticipantSid,
@@ -336,31 +408,14 @@ impl Room {
         metadata: &str,
         attributes: &std::collections::BTreeMap<String, String>,
     ) -> bool {
-        let Some(p) = self.participants.get_mut(sid) else {
-            return false;
+        let patch = IdentityPatch {
+            name,
+            metadata,
+            attributes,
         };
-        // Fixed ParticipantImpl.SetAttributes treats every nonempty map as
-        // an accepted update, including same-value writes and absent-key deletes.
-        // It always dirties claims and emits the participant/claims callbacks.
-        let mut changed = !attributes.is_empty();
-        if !name.is_empty() && p.info.name != name {
-            p.info.name = name.to_string();
-            changed = true;
-        }
-        if !metadata.is_empty() && p.info.metadata != metadata {
-            p.info.metadata = metadata.to_string();
-            changed = true;
-        }
-        for (k, v) in attributes {
-            if v.is_empty() {
-                changed |= p.info.attributes.remove(k).is_some();
-            } else if p.info.attributes.get(k) != Some(v) {
-                p.info.attributes.insert(k.clone(), v.clone());
-                changed = true;
-            }
-        }
-        if changed {
-            p.mark_dirty();
+        let mut changed = false;
+        for field in IdentityField::ORDER {
+            changed |= self.apply_identity_field(sid, field, &patch);
         }
         changed
     }

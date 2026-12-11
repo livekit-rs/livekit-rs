@@ -156,6 +156,37 @@ fn signals_to(effects: &[Effect], sid: &ParticipantSid) -> Vec<SignalEvent> {
         .collect()
 }
 
+/// The identity fan-out as an ordered projection: which signal, of whom, and the fields the
+/// participant carried at that point. `ClaimsChanged` is the engine-side refresh_token frame.
+fn identity_signals(
+    effects: &[Effect],
+    to: &ParticipantSid,
+    subject: &ParticipantSid,
+) -> Vec<(&'static str, u32, String, String, Vec<String>)> {
+    let mut out = Vec::new();
+    for event in signals_to(effects, to) {
+        let infos: &[ParticipantInfo] = match &event {
+            SignalEvent::ParticipantUpdate(infos) => infos,
+            SignalEvent::ClaimsChanged(claims) => std::slice::from_ref(&claims.participant),
+            _ => continue,
+        };
+        for info in infos.iter().filter(|p| &p.sid == subject) {
+            out.push((
+                if matches!(event, SignalEvent::ClaimsChanged(_)) {
+                    "claims"
+                } else {
+                    "update"
+                },
+                info.version,
+                info.name.clone(),
+                info.metadata.clone(),
+                info.attributes.keys().cloned().collect(),
+            ));
+        }
+    }
+    out
+}
+
 fn add_track(cid: &str, kind: TrackKind, source: TrackSource) -> AddTrack {
     AddTrack {
         token: 1,
@@ -2746,6 +2777,291 @@ fn policy_remote_unmute_controls_actual_server_api_operation() {
             assert!(room.take_effects().is_empty());
         }
     }
+}
+
+/// `SIGNAL_REQUEST:mute` through the real dispatch, paired to the fixed baseline: the client path
+/// is `SetTrackMuted(mute, fromAdmin=false)` (signalling/signalhandler.go:73-74), so no `TrackMuted`
+/// is echoed to the publisher itself (participant.go:3378-3384) and a NOT_FOUND reply is only made
+/// when neither a published nor a pending track carried the sid (participant.go:3425-3433). A
+/// published mute that does not change the flag leaves `changed` false, so UpTrackManager skips the
+/// update callback (uptrackmanager.go:120-137) and the room sees no broadcast (room.go:1955-1960).
+#[test]
+fn signal_request_mute_answers_pending_published_and_unknown_tracks_like_the_baseline() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("mute-pub", 17, true), now).unwrap();
+    let watcher = room.join(params("mute-watch", 17, true), now).unwrap();
+    let transport = transport_of(&room.take_effects(), &publisher.sid, PcRole::Single);
+    room.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::AddTrack(add_track("mic", TrackKind::Audio, TrackSource::Microphone)),
+        now,
+    );
+    let declared = signals_to(&room.take_effects(), &publisher.sid)
+        .into_iter()
+        .find_map(|signal| match signal {
+            SignalEvent::TrackPublished { track, .. } => Some(track.sid),
+            _ => None,
+        })
+        .expect("pending publication announced");
+    room.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::Mute {
+            token: 7,
+            sid: declared.clone(),
+            muted: true,
+        },
+        now,
+    );
+    let effects = room.take_effects();
+    assert!(
+        room.participants[&publisher.sid]
+            .pending
+            .iter()
+            .any(|t| t.info.sid == declared && t.info.muted),
+        "the mute lands on the pending declaration"
+    );
+    assert!(
+        !signals_to(&effects, &publisher.sid)
+            .iter()
+            .any(|s| matches!(
+                s,
+                SignalEvent::RequestResponse { .. } | SignalEvent::Mute { .. }
+            )),
+        "a pending track is an answer, so neither NOT_FOUND nor a self TrackMuted is due"
+    );
+    assert!(
+        signals_to(&effects, &watcher.sid).is_empty(),
+        "pending state is not in the room view"
+    );
+
+    room.media_arrives(
+        RemoteMedia {
+            receiver_ssrc: None,
+            registration: crate::media_api::PublicationRegistration::Pending,
+            participant: publisher.sid.clone(),
+            transport,
+            mid: "0".into(),
+            kind: TrackKind::Audio,
+            msid_track_id: "mic".into(),
+            rids: vec![],
+            mime_type: "audio/opus".into(),
+        },
+        now,
+    );
+    room.take_effects();
+    let published = room.participants[&publisher.sid].info.tracks[0].sid.clone();
+    assert_eq!(published, declared, "the pending mute rides into the track");
+    assert!(room.participants[&publisher.sid].info.tracks[0].muted);
+
+    room.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::Mute {
+            token: 8,
+            sid: published.clone(),
+            muted: true,
+        },
+        now,
+    );
+    let effects = room.take_effects();
+    assert!(
+        signals_to(&effects, &watcher.sid).is_empty(),
+        "a repeat mute is not a change, so the baseline broadcasts nothing"
+    );
+
+    room.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::Mute {
+            token: 9,
+            sid: published.clone(),
+            muted: false,
+        },
+        now,
+    );
+    let effects = room.take_effects();
+    for sid in [&publisher.sid, &watcher.sid] {
+        assert!(
+            signals_to(&effects, sid).iter().any(|s| matches!(
+                s,
+                SignalEvent::ParticipantUpdate(infos)
+                    if infos.iter().any(|p| p.sid == publisher.sid
+                        && p.tracks.iter().any(|t| t.sid == published && !t.muted))
+            )),
+            "the published mute reaches every participant as state, {sid:?}"
+        );
+    }
+    assert!(
+        !signals_to(&effects, &publisher.sid)
+            .iter()
+            .any(|s| matches!(s, SignalEvent::Mute { .. })),
+        "only the admin entrypoint unicasts TrackMuted to the publisher"
+    );
+
+    room.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::Mute {
+            token: 10,
+            sid: TrackSid("TR_never_declared".into()),
+            muted: true,
+        },
+        now,
+    );
+    let effects = room.take_effects();
+    assert!(
+        matches!(
+            signals_to(&effects, &publisher.sid).as_slice(),
+            [SignalEvent::RequestResponse {
+                request_id: 0,
+                outcome: RequestOutcome::NotFound,
+                message,
+                ..
+            }] if message.is_empty()
+        ),
+        "the fixed setTrackMuted leaves RequestResponse.Message unset (participant.go:3426-3432)"
+    );
+    assert!(
+        signals_to(&effects, &watcher.sid).is_empty(),
+        "an unknown sid is private to the caller"
+    );
+}
+
+#[test]
+fn signal_request_update_metadata_fans_out_one_broadcast_per_accepted_field() {
+    // The fixed `UpdateMetadata` runs the three setters in order and every setter that accepts does
+    // its own `OnParticipantUpdate` + `onClaimsChanged` (participant.go:757-765 with :770-860), so one
+    // request that changes name, metadata and attributes reaches the wire as three
+    // (participant_update, refresh_token) pairs carrying progressively newer state, then a single OK.
+    let (mut room, now) = room();
+    let mut join = params("fan-out", 17, true);
+    join.grants.video.can_update_own_metadata = Some(true);
+    let joined = room.join(join, now).unwrap();
+    let watcher = room.join(params("fan-watch", 17, true), now).unwrap();
+    room.take_effects();
+    let before = room.get_participant(&"fan-out".into()).unwrap();
+    let version = |step: u32| before.version.wrapping_add(step);
+
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::UpdateMetadata {
+            token: 31,
+            request_id: 32,
+            name: "renamed".into(),
+            metadata: "meta-1".into(),
+            attributes: BTreeMap::from([("plan".into(), "pro".into())]),
+        },
+        now,
+    );
+    let effects = room.take_effects();
+    assert_eq!(
+        identity_signals(&effects, &joined.sid, &joined.sid),
+        [
+            (
+                "update",
+                version(1),
+                "renamed".into(),
+                String::new(),
+                vec![]
+            ),
+            (
+                "claims",
+                version(1),
+                "renamed".into(),
+                String::new(),
+                vec![]
+            ),
+            (
+                "update",
+                version(2),
+                "renamed".into(),
+                "meta-1".into(),
+                vec![]
+            ),
+            (
+                "claims",
+                version(2),
+                "renamed".into(),
+                "meta-1".into(),
+                vec![]
+            ),
+            (
+                "update",
+                version(3),
+                "renamed".into(),
+                "meta-1".into(),
+                vec!["plan".into()]
+            ),
+            (
+                "claims",
+                version(3),
+                "renamed".into(),
+                "meta-1".into(),
+                vec!["plan".into()]
+            ),
+        ],
+        "each accepted setter broadcasts the state it applied and refreshes the token for it"
+    );
+    assert_eq!(
+        identity_signals(&effects, &watcher.sid, &joined.sid)
+            .iter()
+            .map(|(_, v, ..)| *v)
+            .collect::<Vec<_>>(),
+        [version(1), version(2), version(3)],
+        "the immediate broadcast reaches others once per setter too"
+    );
+    assert!(
+        matches!(
+            signals_to(&effects, &joined.sid).last(),
+            Some(SignalEvent::RequestResponse {
+                token: 31,
+                request_id: 32,
+                outcome: RequestOutcome::Ok,
+                message,
+                ..
+            }) if message.is_empty()
+        ),
+        "the single OK answer comes after the fan-out"
+    );
+
+    // Repeating name and metadata changes nothing, so neither setter runs; an absent `attributes` key
+    // is not even a setter call (`update.Attributes != nil`).
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::UpdateMetadata {
+            token: 33,
+            request_id: 34,
+            name: "renamed".into(),
+            metadata: "meta-1".into(),
+            attributes: BTreeMap::new(),
+        },
+        now,
+    );
+    let effects = room.take_effects();
+    assert_eq!(
+        identity_signals(&effects, &joined.sid, &joined.sid),
+        [],
+        "SetName/SetMetadata early-return on unchanged values"
+    );
+    assert!(
+        matches!(
+            signals_to(&effects, &joined.sid).as_slice(),
+            [SignalEvent::RequestResponse {
+                outcome: RequestOutcome::Ok,
+                ..
+            }]
+        ),
+        "the accepted-but-nothing-changed request still answers once"
+    );
+    assert_eq!(
+        room.get_participant(&"fan-out".into()).unwrap().version,
+        version(3),
+        "no broadcast means no version bump"
+    );
 }
 
 #[test]
