@@ -97,7 +97,6 @@ impl Room {
                 }
             }
             SessionRequest::Trickle {
-                token: _,
                 candidate,
                 target,
                 last: _,

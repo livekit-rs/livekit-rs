@@ -546,7 +546,6 @@ impl Owner {
         }
         for candidate in fragment.media.candidates {
             let request = SessionRequest::Trickle {
-                token: 0,
                 candidate: CandidateInit {
                     candidate: format!("candidate:{candidate}"),
                     sdp_mid: Some(fragment.media.mid.clone()),

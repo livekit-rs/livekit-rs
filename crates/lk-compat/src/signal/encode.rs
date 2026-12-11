@@ -164,20 +164,19 @@ pub fn decode_request(req: pb::SignalRequest, cache: &mut RequestCache) -> Inbou
             id: sd.id,
         }),
         Req::Trickle(t) => match serde_json::from_str::<CandidateJson>(&t.candidate_init) {
-            Ok(c) => {
-                let token = cache.store(Echo::Trickle(t.clone()));
-                Inbound::Forward(SessionRequest::Trickle {
-                    token,
-                    candidate: CandidateInit {
-                        candidate: c.candidate,
-                        sdp_mid: c.sdp_mid,
-                        sdp_mline_index: c.sdp_mline_index,
-                        username_fragment: c.username_fragment,
-                    },
-                    target: target_from_proto(t.target),
-                    last: t.r#final,
-                })
-            }
+            // Only the refusal echoes a trickle. Caching the original of an accepted one would put
+            // an entry that is never taken into the bounded echo cache, displacing the pending
+            // originals of unrelated requests (participant.go:1201-1216).
+            Ok(c) => Inbound::Forward(SessionRequest::Trickle {
+                candidate: CandidateInit {
+                    candidate: c.candidate,
+                    sdp_mid: c.sdp_mid,
+                    sdp_mline_index: c.sdp_mline_index,
+                    username_fragment: c.username_fragment,
+                },
+                target: target_from_proto(t.target),
+                last: t.r#final,
+            }),
             Err(e) => Inbound::ForwardAndReply(
                 Box::new(SessionRequest::SignalActivity),
                 response(Resp::RequestResponse(pb::RequestResponse {

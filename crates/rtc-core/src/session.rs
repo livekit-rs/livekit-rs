@@ -218,8 +218,9 @@ pub enum SessionRequest {
         sdp: String,
         id: u32,
     },
+    /// `HandleICETrickle` for a candidate that parses: the transport is the only consumer, so the
+    /// request has no answer and therefore no cached echo (participant.go:1201-1216).
     Trickle {
-        token: u32,
         candidate: CandidateInit,
         target: SignalTarget,
         last: bool,

@@ -220,7 +220,6 @@ async fn probe(use_mdns: bool) -> (usize, bool) {
     assert!(
         session
             .apply(SessionRequest::Trickle {
-                token: 1,
                 candidate: CandidateInit {
                     candidate: format!(
                         "candidate:1 1 udp 2130706431 {MDNS_NAME} {} typ host",
@@ -396,7 +395,6 @@ async fn disabled_policy_issues_no_query_through_the_real_task() {
         sid: handle.participant_sid.clone(),
         generation: handle.generation,
         request: SessionRequest::Trickle {
-            token: 2,
             candidate: CandidateInit {
                 candidate: format!("candidate:2 1 udp 2130706431 {MDNS_NAME} 9 typ host"),
                 sdp_mid: Some("0".into()),

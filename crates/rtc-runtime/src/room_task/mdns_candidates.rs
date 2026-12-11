@@ -167,7 +167,6 @@ async fn disabled_policy_drops_mdns_candidates_and_sends_no_query() {
             sid: handle.participant_sid.clone(),
             generation: handle.generation,
             request: SessionRequest::Trickle {
-                token: 0,
                 candidate: candidate(
                     &format!("candidate:2 1 udp 2130706431 {address} 5001 typ host"),
                     Some("0"),
@@ -202,7 +201,6 @@ async fn accept_policy_resolves_and_reinjects_trickled_mdns_candidate() {
         sid: handle.participant_sid.clone(),
         generation: handle.generation,
         request: SessionRequest::Trickle {
-            token: 0,
             candidate: candidate(
                 "candidate:2 1 udp 2130706431 abcd-1234.local 5001 typ host",
                 Some("0"),
@@ -252,7 +250,6 @@ async fn accept_policy_never_queries_dot_invalid_candidates() {
         sid: handle.participant_sid.clone(),
         generation: handle.generation,
         request: SessionRequest::Trickle {
-            token: 0,
             candidate: candidate(
                 "candidate:3 1 udp 2130706431 abcd-1234.invalid 5002 typ host",
                 Some("0"),
@@ -380,22 +377,17 @@ async fn ordinary_candidates_and_uppercase_suffixes_stay_on_the_direct_path() {
             &handle.participant_sid,
             handle.generation,
             SessionRequest::Trickle {
-                token: 9,
                 candidate: candidate(line, Some("0"), Some(0)),
                 target: SignalTarget::Publisher,
                 last: false,
             },
         );
         let Some(SessionRequest::Trickle {
-            token,
-            candidate,
-            target,
-            ..
+            candidate, target, ..
         }) = filtered
         else {
             panic!("non-mDNS candidates reach the room directly")
         };
-        assert_eq!(token, 9);
         assert_eq!(candidate.candidate, line);
         assert_eq!(target, SignalTarget::Publisher);
     }

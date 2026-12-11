@@ -76,6 +76,123 @@ fn original(cid: &str, kind: i32) -> pb::AddTrackRequest {
     }
 }
 
+// Go refuses with `proto.CloneOf(req)` written inline at the handler, so nothing a client sends in
+// between can cost the refusal its original request. The adapter keeps originals in a bounded echo
+// cache instead, which only holds a request that can actually be answered. `HandleICETrickle`
+// answers a trickle the transport manager accepts with nothing at all
+// (`participant.go:1201-1216`), so an accepted trickle must not consume an echo slot.
+async fn echo_survives_an_accepted_trickle_flood() -> pb::RequestResponse {
+    let (state, net) = crate::test_support::state().await;
+    let key = RoomKey::new(ProjectId::local(), "trickle-echo-cache-pressure");
+    let grants = Grants {
+        identity: "echo-under-pressure".into(),
+        video: VideoGrant {
+            room_join: true,
+            room: key.name.0.clone(),
+            can_publish: Some(false),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut handle = state
+        .manager
+        .join(params(&key, grants.clone()))
+        .await
+        .unwrap();
+    let mut ctx = SessionCtx {
+        state: state.clone(),
+        grants,
+        client: ClientMeta {
+            sdk: SdkKind::Rust,
+            protocol: 10,
+            ..Default::default()
+        },
+        cache: Default::default(),
+    };
+    let input = original("cache-pressure", pb::TrackType::Audio as i32);
+    let wire = pb::SignalRequest {
+        message: Some(pb::signal_request::Message::AddTrack(input.clone())),
+    };
+    let wire = pb::SignalRequest::decode(wire.encode_to_vec().as_slice()).unwrap();
+    let Inbound::Forward(request @ SessionRequest::AddTrack(_)) =
+        decode_request(wire, &mut ctx.cache)
+    else {
+        panic!("actual adapter must forward AddTrack")
+    };
+    let expected_token = match &request {
+        SessionRequest::AddTrack(add) => add.token,
+        _ => unreachable!(),
+    };
+    for index in 0..1024 {
+        let trickle = pb::SignalRequest {
+            message: Some(pb::signal_request::Message::Trickle(pb::TrickleRequest {
+                candidate_init: format!(
+                    "{{\"candidate\":\"candidate:{index} 1 udp 2130706431 1.2.3.4 {} typ host\"}}",
+                    7000 + index
+                ),
+                target: 0,
+                r#final: false,
+            })),
+        };
+        let trickle = pb::SignalRequest::decode(trickle.encode_to_vec().as_slice()).unwrap();
+        let Inbound::Forward(SessionRequest::Trickle { .. }) =
+            decode_request(trickle, &mut ctx.cache)
+        else {
+            panic!("a parsable trickle must reach the owner, not be answered while decoding")
+        };
+    }
+    assert!(handle.apply(request).await);
+    let event = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match handle
+                .output
+                .recv()
+                .await
+                .expect("actual owner remains open")
+            {
+                SessionOutput::Signal(event @ SignalEvent::RequestResponse { token, .. }) => {
+                    assert_eq!(
+                        token, expected_token,
+                        "response must correlate original cache entry"
+                    );
+                    return event;
+                }
+                SessionOutput::Close => panic!("owner closed before rejection"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("actual owner rejection deadline");
+    let response = ctx.compose(event, &handle.participant_sid).unwrap();
+    let response = pb::SignalResponse::decode(response.encode_to_vec().as_slice()).unwrap();
+    state.manager.close_all().await;
+    state.agents.shutdown().await;
+    net.shutdown_and_wait().await;
+    let Some(Resp::RequestResponse(response)) = response.message else {
+        panic!("actual encoded RequestResponse")
+    };
+    assert_eq!(response.request_id, 0, "AddTrack has no request_id field");
+    assert_eq!(
+        response.reason,
+        pb::request_response::Reason::NotAllowed as i32
+    );
+    response
+}
+
+#[tokio::test]
+async fn accepted_trickle_flood_keeps_the_pending_add_track_echo() {
+    let response = echo_survives_an_accepted_trickle_flood().await;
+    assert_eq!(
+        response.request,
+        Some(pb::request_response::Request::AddTrack(original(
+            "cache-pressure",
+            pb::TrackType::Audio as i32
+        ))),
+        "an accepted trickle may not displace the original request of an unrelated refusal"
+    );
+}
+
 async fn rejected_response(
     handle: &mut SessionHandle,
     ctx: &mut SessionCtx,

@@ -407,7 +407,6 @@ impl RoomTask {
                 Some(SessionRequest::PrepareOneShotOffer { sdp, id })
             }
             SessionRequest::Trickle {
-                token,
                 candidate,
                 target,
                 last,
@@ -424,7 +423,6 @@ impl RoomTask {
                     None
                 } else {
                     Some(SessionRequest::Trickle {
-                        token,
                         candidate,
                         target,
                         last,
@@ -489,7 +487,6 @@ impl RoomTask {
                 return;
             };
             let request = SessionRequest::Trickle {
-                token: 0,
                 candidate: CandidateInit {
                     candidate: rewritten,
                     sdp_mid: candidate.mid,
