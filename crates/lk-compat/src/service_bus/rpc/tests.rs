@@ -191,7 +191,14 @@ fn local_lifecycle_and_transport_origins_preserve_existing_wire_codes_and_text()
         assert_eq!(error.is_transport(), origin == RpcErrorOrigin::Transport);
         assert_eq!(error.details, remote.details);
     }
-    assert!(RpcError::malformed_response("invalid response envelope").is_transport());
+    // psrpc `MalformedResponse` (errors.go:285-287) is a coded application fault:
+    // its code is neither DeadlineExceeded nor Unavailable, so
+    // middleware.isTimeout (pkg/middleware/retry.go:79-86) ends the attempt loop
+    // and the transport classifiers must not claim it either.
+    let malformed = RpcError::malformed_response("invalid response envelope");
+    assert_eq!(malformed.code, "malformed_result");
+    assert_eq!(malformed.origin, RpcErrorOrigin::Application);
+    assert!(!malformed.is_transport());
 }
 
 #[test]

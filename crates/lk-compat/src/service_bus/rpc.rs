@@ -162,8 +162,13 @@ impl RpcError {
         self.details[index] = value;
         Ok(())
     }
+    /// psrpc calls an undecodable peer reply `MalformedResponse`, whose wire code
+    /// is `malformed_result` (`errors.go:285-287`). Because the error carries a
+    /// code, `isTimeout` (`pkg/middleware/retry.go:79-86`) refuses it and the
+    /// request is never re-sent, so this stays an application fault rather than a
+    /// transport one.
     fn malformed_response(message: impl Into<String>) -> Self {
-        Self::new("malformed_response", message).with_origin(RpcErrorOrigin::Transport)
+        Self::new("malformed_result", message)
     }
 }
 impl From<TransportError> for RpcError {

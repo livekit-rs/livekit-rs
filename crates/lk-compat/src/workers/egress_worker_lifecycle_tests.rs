@@ -40,8 +40,11 @@
 //! - cancel/terminate/disconnect — StopEgress/UpdateStream send on the
 //!   `EgressHandler|<egressID>` topic and, on error, re-read the stored status,
 //!   forwarding the worker error only while the record is still STARTING/ACTIONABLE
-//!   and otherwise reporting the invalid status. The pinned tree has **no**
-//!   server-side disconnect sweep that synthesises a terminal status for a
+//!   and otherwise reporting the invalid status. Only a timeout or an unavailable
+//!   verdict is re-sent: a reply the client cannot project is psrpc
+//!   `MalformedResponse`, which `isTimeout` (`pkg/middleware/retry.go:79-86`)
+//!   refuses to retry, so the handler topic sees the request once. The pinned tree
+//!   has **no** server-side disconnect sweep that synthesises a terminal status for a
 //!   vanished backend, so these legs assert the observed-error passthrough
 //!   instead of inventing cleanup.
 //! - restart/drain recovery — the worker side recovers by re-registering the
@@ -54,23 +57,26 @@ use crate::workers::{
     error::IoError,
     io_service::{IoEvent, IoEvents, IoInfo, IoRunning},
     preserved::WireValue,
-    retry::{RpcPolicy, egress_recoverable},
+    retry::{RpcPolicy, egress_recoverable, generic_recoverable},
     sip_callbacks::CatalogSipCallbacks,
     store::IoStore,
 };
 use crate::{
     auth::VerifiedToken,
     service_bus::{
+        channels,
         local_transport::LocalTransport,
         redis_transport::TransportLimits,
         rpc::{
             CallOptions, MethodSpec, RawRequest, RpcClient, RpcError, RpcServer, SelectionOptions,
             ServerLimits,
         },
+        rpc_transport::RpcBus,
         wire::{CompressionPolicy, WireLimits},
     },
+    twirp::{error::Code, worker_error::failure},
 };
-use lk_protocol::{livekit as pb, rpc as internal};
+use lk_protocol::{livekit as pb, psrpc::internal as psrpc, rpc as internal};
 use std::{
     sync::{
         Arc, Mutex,
@@ -1319,6 +1325,140 @@ async fn egress_cancel_terminate_disconnect_midjob_backend_goes_silent() {
     assert_eq!(after.code, "deadline_exceeded");
     assert_eq!(after.message, "request timed out");
     client.close();
+}
+
+/// A handler that answers every request on its own topic with a payload that is
+/// not a `livekit.EgressInfo`: `internal.Response.raw_response` (field 7 of the
+/// pinned `internal.proto`) carries bytes no projection can read, which is what
+/// a peer built against a different protocol revision puts on the wire. It never
+/// claims, because on a queue rpc the sole responder's answer is final
+/// (`pkg/client/rpc.go:289-296`).
+fn poison_handler(
+    bus: RpcBus,
+    spec: &MethodSpec,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let channel = spec.request_channel();
+    let service = spec.service.clone();
+    let task = tokio::spawn(async move {
+        let Ok(mut requests) = bus.subscribe::<psrpc::Request>(&channel, true).await else {
+            return;
+        };
+        loop {
+            let Ok(bytes) = requests.recv().await else {
+                return;
+            };
+            let Ok(decoded) = bus.decode::<psrpc::Request>(&bytes) else {
+                continue;
+            };
+            let request = decoded.message;
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = bus
+                .publish(
+                    &channels::response(&service, &request.client_id),
+                    &psrpc::Response {
+                        request_id: request.request_id,
+                        server_id: "poison-egress-handler".into(),
+                        raw_response: vec![0xff],
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+    });
+    (seen, task)
+}
+
+fn update_stream_spec(id: &str) -> MethodSpec {
+    MethodSpec {
+        service: "EgressHandler".into(),
+        method: "UpdateStream".into(),
+        topics: vec![id.into()],
+        require_claim: true,
+        queue: true,
+    }
+}
+
+/// An undecodable `UpdateStream` reply is psrpc `MalformedResponse`, wrapped
+/// where the client deserializes the peer payload (`pkg/client/rpc.go:189-196`),
+/// and the handler client's retry middleware is the generic one
+/// (`egress_client.go:52-60,88-90` → `Options()` at `typed_api.go:106-112` with no
+/// custom `IsRecoverable`), so `isTimeout` (`pkg/middleware/retry.go:79-86`) sees
+/// a code that is neither DeadlineExceeded nor Unavailable and sends the request
+/// **once**. Re-sending it would hand the same `add_output_urls` to a live egress
+/// worker up to `MaxAttempts` times.
+#[tokio::test]
+async fn egress_update_stream_undecodable_reply_reaches_the_handler_once() {
+    let harness = Harness::new(None, false).await;
+    let spec = update_stream_spec("EG_poison_once");
+    let (seen, poison) = poison_handler(harness.client.message_bus(), &spec);
+    let error = harness
+        .gateway
+        .update_stream_wire(
+            Some(&record_token()),
+            WireValue::from_message(pb::UpdateStreamRequest {
+                egress_id: "EG_poison_once".into(),
+                add_output_urls: vec!["rtmp://ingest/added-once".into()],
+                ..Default::default()
+            }),
+            options(Duration::from_secs(3)),
+        )
+        .await
+        .expect_err("the store gate still runs after the handler leg fails");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "an undecodable reply must not re-send the signed UpdateStream"
+    );
+    // The re-read wins over the worker verdict, so the stored status decides
+    // what the caller sees (egress.go:344-349).
+    assert_eq!(error.code, "internal");
+    assert_eq!(error.message, "egress not connected (redis required)");
+    poison.abort();
+    harness.teardown().await;
+}
+
+/// The same verdict on the wire carries the pinned psrpc code string
+/// `malformed_result` (`errors.go:285-287`) and stays an application fault, so
+/// `generic_recoverable` refuses a retry and the public twirp body is `internal`
+/// with gRPC 13, exactly as the executed Go oracle reports for that code
+/// (`tests/fixtures/upstream/evidence/2026-10-25/f07-worker-error-go-expanded-actual.jsonl`
+/// row `code-malformed_result`; xtwirp does not use `ErrorCode.ToTwirp`, which
+/// would say "malformed").
+#[tokio::test]
+async fn egress_update_stream_undecodable_reply_is_malformed_result_not_a_transport_fault() {
+    let harness = Harness::new(None, false).await;
+    let spec = update_stream_spec("EG_poison_verdict");
+    let (seen, poison) = poison_handler(harness.client.message_bus(), &spec);
+    let request = WireValue::from_message(pb::UpdateStreamRequest {
+        egress_id: "EG_poison_verdict".into(),
+        add_output_urls: vec!["rtmp://ingest/added-once".into()],
+        ..Default::default()
+    });
+    let raw = RawRequest {
+        message: request.message.clone(),
+        raw: Arc::from(request.encode()),
+    };
+    let error = harness
+        .client
+        .unary_raw_request::<pb::UpdateStreamRequest, pb::EgressInfo>(
+            &spec,
+            &raw,
+            options(Duration::from_secs(3)),
+        )
+        .await
+        .expect_err("a payload that cannot be an EgressInfo is not a success");
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert_eq!(error.code, "malformed_result", "{error:?}");
+    assert!(
+        !generic_recoverable(&error) && !egress_recoverable(&error),
+        "the pinned retry predicates must not treat it as recoverable: {error:?}"
+    );
+    let twirp = failure(error);
+    assert_eq!(twirp.code, Code::Internal);
+    poison.abort();
+    harness.teardown().await;
 }
 
 // ---------------------------------------------------------------------------
