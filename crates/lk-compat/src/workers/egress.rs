@@ -550,12 +550,16 @@ mod tests {
         );
     }
 
+    /// `results.json` is the actual `encoding/json` output for `cases.json`, produced by
+    /// `tests/oracles/workers-layout/main.go` against the pinned server source and committed with its
+    /// provenance in that directory's `SOURCE.json`. Regenerate it from a fresh build with
+    /// `tests/oracles/workers-layout/prepare.py` plus the run recorded there.
     #[test]
-    #[ignore = "requires actual Go encoding/json oracle output"]
     fn layout_metadata_matches_actual_go_marshal_rows() {
-        let path = std::env::var("WORKERS_LAYOUT_GO_RESULTS").expect("actual Go results path");
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../tests/oracles/workers-layout/results.json"
+        ))
+        .unwrap();
         assert_eq!(rows.len(), 7);
         for row in rows {
             let input = row["layout"].as_str().unwrap();

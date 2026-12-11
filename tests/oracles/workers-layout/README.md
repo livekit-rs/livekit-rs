@@ -4,11 +4,13 @@
 > checkout for `/Users/zoujiaqing/projects/livekit-rs` and any writable directory for the
 > `/private/tmp/...` staging paths; every driver takes them as flags.
 
-Consumer: `crates/lk-compat/src/workers/egress.rs:543`
-(`layout_metadata_matches_actual_go_marshal_rows`, `#[ignore]`), which reads
-`WORKERS_LAYOUT_GO_RESULTS` as a JSON **array** of exactly 7 rows
-`{name, layout, metadata}` and compares `metadata` byte-for-byte against the
-Rust `layout_metadata(layout)` (`egress.rs:508-523`).
+Consumer: `crates/lk-compat/src/workers/egress.rs`
+(`layout_metadata_matches_actual_go_marshal_rows`), which reads the committed `results.json` as a JSON
+**array** of exactly 7 rows `{name, layout, metadata}` and compares `metadata` byte-for-byte against
+the Rust `layout_metadata(layout)`. The test ran the oracle on 2026-12-12 (`SOURCE.json`
+`status: ACTUAL_FIXED_GO_EXECUTION_PASS`), the port agreed on all seven rows, and the `#[ignore]` was
+removed once the actual output was in the tree — no external path or environment variable is needed
+anymore.
 
 ## What is actually executed
 
@@ -60,8 +62,14 @@ GOTOOLCHAIN=local GOPROXY=off GOWORK=off \
 ./workers-layout-oracle cases.json > /private/tmp/b22e-workers-layout/results.json
 ```
 
-Then run the real Cargo ignored test with
-`WORKERS_LAYOUT_GO_RESULTS=/private/tmp/b22e-workers-layout/results.json`.
+Then commit `results.json` here and run `cargo test -p lk-compat --lib layout_metadata`; the consumer
+reads the committed file through `include_str!`, so no environment variable is part of the contract.
+
+The C368-BH run (2026-12-12, `go version go1.26.3 darwin/arm64` from the pinned toolchain, staged into
+`/private/tmp/c368bh-probe/workers-layout`) produced the `results.json` now committed here, and
+`cargo test -p lk-compat --lib layout_metadata` passes on all 7 rows without `--ignored`. Re-run the
+recipe above and replace `results.json` only if `SOURCE.json`'s `source_sha256` for
+`references/livekit-stable/pkg/service/egress.go` changes; `prepare.py` refuses on drift.
 
 ## Scope
 
