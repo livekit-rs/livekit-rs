@@ -811,6 +811,39 @@ mod extra_tests {
             task,
         }
     }
+    /// A sink that records the arrival and then withholds its reply, which is what a customer
+    /// endpoint doing synchronous work inside the handler looks like from the notifier's side.
+    async fn slow_server(hold: Duration) -> Server {
+        async fn slow_receive(
+            State((tx, hold)): State<(mpsc::UnboundedSender<Captured>, Duration)>,
+            uri: Uri,
+            headers: HeaderMap,
+            body: AxumBytes,
+        ) -> StatusCode {
+            tx.send(Captured {
+                path: uri.path().into(),
+                headers,
+                body,
+            })
+            .unwrap();
+            tokio::time::sleep(hold).await;
+            StatusCode::OK
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .fallback(any(slow_receive))
+            .with_state((tx, hold));
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Server {
+            url: format!("http://{addr}"),
+            rx,
+            task,
+        }
+    }
     fn keys() -> Arc<KeyStore> {
         Arc::new(KeyStore::new(vec![
             ("key".into(), "secret".into()),
@@ -1167,6 +1200,102 @@ mod extra_tests {
         );
         assert_eq!(n.delivered_count(), 9);
         assert_eq!(n.dropped_count(), 0);
+    }
+
+    /// Oracle run behind this row (scenario `isolation-slow` of the probe in `/tmp/c368z-go`):
+    /// five events for one room, `urls = [slow5, fast]`. Every `fast` hook came back at
+    /// 0.003/0.022/0.043/0.064/0.085 s with `send_duration_s: 0`, while `slow5` held its worker
+    /// from 0.003 s to 5.003 s and only then dequeued the next item. One `ResourceURLNotifier`
+    /// per configured URL (`notifier.go:86-96`), each with its own per-key queue and worker
+    /// (`resource_url_notifier.go:236-247`, `resource_queue.go:64`), is what keeps a slow
+    /// endpoint inside its own endpoint, and the retries live in that same worker
+    /// (`resource_url_notifier.go:124-132`, `:330`, `:388`).
+    #[tokio::test]
+    async fn one_slow_endpoint_cannot_hold_the_other_configured_endpoints() {
+        let mut fast = server().await;
+        let slow = slow_server(Duration::from_secs(5)).await;
+        let n = WebhookNotifier::new(
+            &config(
+                vec![format!("{}/slow", slow.url), format!("{}/fast", fast.url)],
+                "key",
+            ),
+            keys(),
+            false,
+        )
+        .unwrap();
+        let started = Instant::now();
+        for _ in 0..5 {
+            n.notify_webhook(event("room_started"));
+        }
+        let mut seen = 0;
+        while seen < 5 {
+            match fast.rx.try_recv() {
+                Ok(capture) => {
+                    assert_eq!(capture.path, "/fast");
+                    seen += 1;
+                }
+                Err(_) if started.elapsed() < Duration::from_secs(4) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(_) => panic!("the fast endpoint stalled behind the slow one after {seen}"),
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "all five cleared while the slow endpoint was still inside its 5 s hold"
+        );
+        assert_eq!(n.delivered_count(), 5);
+        assert_eq!(n.dropped_count(), 0);
+        n.stop(true).await;
+    }
+
+    /// The one route by which one endpoint reaches another is the fan-out's own error path, and
+    /// it belongs to the baseline: `DefaultNotifier.QueueNotify` returns on the first notifier
+    /// error (`notifier.go:128-132`) and `ResourceURLNotifier.QueueNotify` propagates `Enqueue`
+    /// verbatim (`resource_url_notifier.go:276`), so an overfull first queue ends that event for
+    /// every later destination. Oracle scenario `saturation` of the probe in `/tmp/c368z-go`
+    /// (`max_depth: 1`, `urls = [slow5, fast]`, three events for one resource at 300 ms spacing):
+    /// the third `QueueNotify` returned `queue is full` at 0.6017 s, `slow5` recorded a drop hook
+    /// at 0.6016 s with `queue_duration_s: 0` and `sent_at_zero: true`, and `fast` never saw that
+    /// event -- its only two posts arrived at 0.001 s and 0.301 s. A slow endpoint costs a later
+    /// endpoint nothing but the events the slow endpoint's own queue had to reject.
+    #[tokio::test]
+    async fn a_full_first_endpoint_ends_the_fanout_before_the_later_endpoints() {
+        let mut fast = server().await;
+        let slow = slow_server(Duration::from_secs(5)).await;
+        let mut c = config(
+            vec![format!("{}/slow", slow.url), format!("{}/fast", fast.url)],
+            "key",
+        );
+        c.max_depth = 1;
+        let n = WebhookNotifier::new(&c, keys(), false).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            // The held first attempt keeps the `slow` worker busy, so the second item is the one
+            // that fills the depth-1 queue and the third has nowhere to go.
+            seen.push(
+                n.notify_webhook_with_extras(event("room_started"), &[])
+                    .err()
+                    .map(|e| e.to_string()),
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(
+            seen,
+            [None, None, Some("queue is full".into())],
+            "the third event is rejected by the first endpoint's queue"
+        );
+        let mut paths = Vec::new();
+        while let Ok(capture) = fast.rx.try_recv() {
+            paths.push(capture.path);
+        }
+        assert_eq!(
+            paths,
+            ["/fast", "/fast"],
+            "a later endpoint loses only the events the earlier queue rejected"
+        );
+        assert_eq!(n.dropped_count(), 1);
+        n.stop(false).await;
     }
 
     #[tokio::test]
