@@ -1694,6 +1694,137 @@ async fn egress_restart_drain_recovery_sweeper_is_idempotent_and_rejects_torn_va
     harness.teardown().await;
 }
 
+/// The index leg through the ordinary writers only, for the two room names that the ended
+/// value's own separator makes interesting. `egressEndedValue` is `fmt.Sprintf("%s|%d")`
+/// (`redisstore.go:517-519`) and `parseEgressEnded` splits on **every** `|` and requires
+/// exactly two parts (`:521-531`), so an empty name round-trips as the leading empty field -
+/// `egress:room:` is a real key that the sweep does clean - while a name that contains the
+/// separator cannot be parsed back and poisons the whole tick: the record, its ended marker
+/// and the index member all survive, and they survive every later tick too.
+///
+/// Both halves were replayed against the pinned tree over a live Redis
+/// (`BD-WROTE`/`BD-SWEEP`/`BD-after-sweep` rows): name `""` wrote `|1796837599333490000`,
+/// swept with `err=<nil>` and left `keys=[]`; name `a|b` wrote `a|b|1796837599338479000`,
+/// swept with `err=invalid egressEnded value` and left
+/// `keys=[egress egress:room:a|b ended_egress]` untouched.
+///
+/// One record per sweep, deliberately: Go walks `HGetAll`'s map in randomised order and Rust
+/// the reply order, so with a poison record sharing the hash, *which* of the other records the
+/// aborted tick already deleted is unspecified on both sides and pins nothing.
+#[tokio::test]
+#[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis database"]
+async fn egress_state_update_persistence_sweeps_empty_names_and_aborts_on_separated_ones() {
+    let (store, mut redis) = owned_store().await;
+    // `ended_at` below the expiry that `now_ns = DAY_NS + 60` computes, exactly as the
+    // sibling row measures it.
+    let now_ns = DAY_NS + 60;
+
+    for (name, swept) in [("", true), ("plain-room", true), ("a|b", false)] {
+        let id = format!("EG_shape_{name}");
+        let room_index = format!("egress:room:{name}");
+        store
+            .store_egress(&pb::EgressInfo {
+                egress_id: id.clone(),
+                room_name: name.into(),
+                status: pb::EgressStatus::EgressActive as i32,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .update_egress(&pb::EgressInfo {
+                egress_id: id.clone(),
+                room_name: name.into(),
+                status: pb::EgressStatus::EgressComplete as i32,
+                ended_at: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // The writer shape, before any sweep reads it back.
+        assert_eq!(
+            redis::cmd("HGET")
+                .arg("ended_egress")
+                .arg(&id)
+                .query_async::<String>(&mut redis)
+                .await
+                .unwrap(),
+            format!("{name}|1")
+        );
+        assert_eq!(
+            redis::cmd("SISMEMBER")
+                .arg(&room_index)
+                .arg(&id)
+                .query_async::<i64>(&mut redis)
+                .await
+                .unwrap(),
+            1,
+            "`StoreEgress` indexes the name verbatim, empty or not"
+        );
+
+        if swept {
+            store.clean_ended_egress(now_ns).await.unwrap();
+            assert_eq!(
+                store.load_egress(&id).await.unwrap_err().code,
+                "not_found",
+                "a swept record is gone from `egress`"
+            );
+        } else {
+            let error: IoError = store.clean_ended_egress(now_ns).await.unwrap_err();
+            assert_eq!(error.message, "invalid egressEnded value");
+            assert!(
+                store.load_egress(&id).await.is_ok(),
+                "the unparseable name leaves its record for a tick that never comes"
+            );
+        }
+        for key in ["egress", "ended_egress"] {
+            assert_eq!(
+                redis::cmd("HEXISTS")
+                    .arg(key)
+                    .arg(&id)
+                    .query_async::<i64>(&mut redis)
+                    .await
+                    .unwrap(),
+                i64::from(!swept),
+                "the sweep leaves nothing behind when it succeeds: {key} for {name}"
+            );
+        }
+        assert_eq!(
+            redis::cmd("SMEMBERS")
+                .arg(&room_index)
+                .query_async::<Vec<String>>(&mut redis)
+                .await
+                .unwrap(),
+            if swept { Vec::new() } else { vec![id.clone()] },
+            "and so does the room index entry"
+        );
+        // The index stays *readable* for the poisoned name (`BD-LIST name="a|b" list_room=1`):
+        // the leak is permanent retention, not a record the room branch can no longer reach.
+        assert_eq!(
+            store.list_egress(name, false).await.unwrap().len(),
+            usize::from(!swept)
+        );
+
+        // Reset the owned database so the next shape starts from the same emptiness the
+        // fixture demands. The poisoned shape is the only one that leaves anything.
+        redis::cmd("DEL")
+            .arg("egress")
+            .arg("ended_egress")
+            .arg(&room_index)
+            .query_async::<i64>(&mut redis)
+            .await
+            .unwrap();
+        assert_eq!(
+            redis::cmd("DBSIZE")
+                .query_async::<i64>(&mut redis)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
 /// An owned, empty Redis database: never the user's broker.
 async fn owned_store() -> (Arc<IoStore>, redis::aio::MultiplexedConnection) {
     assert!(

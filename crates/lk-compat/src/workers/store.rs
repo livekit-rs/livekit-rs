@@ -609,6 +609,19 @@ mod tests {
         assert_eq!(state_order(&old, &old), StateOrder::Write);
         assert_eq!(parse_ended("room|123").unwrap(), ("room", 123));
         assert!(parse_ended("room|a|123").is_err());
+        // The two name shapes the writer actually produces for them: an empty room name keeps
+        // its leading field empty and stays parseable (`egressEndedValue("", 123)` is `|123`),
+        // while a name that carries the separator yields three parts and aborts the sweep with
+        // Go's text. `redisstore.go:517-531`.
+        assert_eq!(parse_ended("|123").unwrap(), ("", 123));
+        assert_eq!(
+            parse_ended("a|b|123").unwrap_err().message,
+            "invalid egressEnded value"
+        );
+        // A non-numeric tail aborts too; only the message is Rust's own, because the store's
+        // writer can never produce one (`{}` of an int64) and Go would surface `strconv`'s.
+        assert!(parse_ended("room|a").is_err());
+        assert!(parse_ended("").is_err());
     }
 }
 
