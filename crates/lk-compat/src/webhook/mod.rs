@@ -1078,6 +1078,97 @@ mod extra_tests {
         assert_eq!(n.delivered_count(), 4);
         assert_eq!(n.dropped_count(), 0);
     }
+
+    #[tokio::test]
+    async fn room_events_of_a_recording_chain_keep_their_order_across_egress_events() {
+        // The automatic-recording normal chain posts six room events and three egress
+        // events to one URL, and the egress payload names the room too. `EventKey`
+        // returns `EgressInfo.EgressId` before it reaches `Room.Name`
+        // (`notifier.go:207-225`), so these are two queues and never one. Each queue is
+        // one worker doing PopFront then a blocking send (`resource_queue.go:64-120`),
+        // which is the only ordering the baseline pins: a key keeps its own enqueue
+        // order however the other key interleaves.
+        let mut server = server().await;
+        let n =
+            WebhookNotifier::new(&config(vec![server.url.clone()], "key"), keys(), false).unwrap();
+        let room = |event: &str| pb::WebhookEvent {
+            event: event.into(),
+            room: Some(pb::Room {
+                name: "chain-room".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let egress = |event: &str| pb::WebhookEvent {
+            event: event.into(),
+            room: room("chain-room").room,
+            egress_info: Some(pb::EgressInfo {
+                egress_id: "EG_order".into(),
+                room_name: "chain-room".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let chain = [
+            room("room_started"),
+            egress("egress_started"),
+            egress("egress_updated"),
+            room("participant_joined"),
+            room("track_published"),
+            egress("egress_ended"),
+            room("track_unpublished"),
+            room("participant_left"),
+            room("room_finished"),
+        ];
+        for ev in chain {
+            n.notify_webhook(ev);
+        }
+        let mut queue_keys: Vec<_> = n.inner.urls[0]
+            .queues
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        queue_keys.sort();
+        assert_eq!(
+            queue_keys,
+            ["EG_order", "chain-room"],
+            "an egress id takes its own queue even though the payload names the room"
+        );
+        n.stop(true).await;
+        let mut delivered = Vec::new();
+        while let Ok(captured) = server.rx.try_recv() {
+            delivered.push(
+                verify(&captured, "key", "secret")["event"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        let (room_seq, egress_seq): (Vec<_>, Vec<_>) = delivered
+            .into_iter()
+            .partition(|event| !event.starts_with("egress_"));
+        assert_eq!(
+            room_seq,
+            [
+                "room_started",
+                "participant_joined",
+                "track_published",
+                "track_unpublished",
+                "participant_left",
+                "room_finished"
+            ],
+            "the room's queue keeps the chain order whatever the egress queue delivered between"
+        );
+        assert_eq!(
+            egress_seq,
+            ["egress_started", "egress_updated", "egress_ended"]
+        );
+        assert_eq!(n.delivered_count(), 9);
+        assert_eq!(n.dropped_count(), 0);
+    }
+
     #[tokio::test]
     async fn global_filter_is_independent_and_fixed_source_does_not_consume_extra_filter_params() {
         let mut server = server().await;
