@@ -2,6 +2,9 @@
 //! `pkg/rtc/room.go:485-490`, the rescan in `pkg/rtc/room.go:1441-1455`, and the
 //! predicate `pkg/rtc/participant.go:603-606`. The flag is sticky on the way up and
 //! is only ever re-read when a recorder departs, so a grant downgrade leaves it set.
+//! A restored room starts from the stored value instead of from the derivation, because
+//! nothing on the recovery path reads it back (`room.go:295-305` repairs the timeouts and
+//! the creation pair only) — see [`a_restored_generation_reports_the_stored_flag`].
 
 use super::*;
 
@@ -250,4 +253,99 @@ fn a_hidden_recorder_still_counts_as_recording() {
         "hidden changes the participant count, never the recorder predicate"
     );
     assert_eq!(r.participant_count(), 1);
+}
+
+/// A room object rebuilt from the persisted `rooms` hash entry — the path a restarted or
+/// drained-and-recovered process takes once the previous generation retired without
+/// deleting its record. Go inherits the stored flag: `LoadRoom` hands the whole proto to
+/// the allocator, whose merge never assigns `ActiveRecording` (`roomallocator.go:106-131`),
+/// and `rtc.NewRoom` repairs only the timeouts and the creation pair (`room.go:295-305`).
+/// `updateProto` then recomputes the participant counts alone (`room.go:1610-1640`), so the
+/// counts are the new owner's while the flag is still the record's. Witnessed on the pinned
+/// tree: `C368BC-RESTORED activeRecording=true numParticipants=0 numPublishers=0`.
+#[test]
+fn a_restored_generation_reports_the_stored_flag() {
+    let at = Instant::now();
+    let key = RoomKey::new(ProjectId::local(), "r1");
+    let mut room = Room::from_bootstrap(
+        key,
+        Arc::new(test_policy()),
+        Arc::new(EchoData),
+        &Default::default(),
+        at,
+        RoomInfo {
+            sid: RoomSid("RM_restored".into()),
+            name: RoomName("r1".into()),
+            empty_timeout_s: 300,
+            departure_timeout_s: 20,
+            max_participants: 0,
+            creation_time_s: 1_700_000_000,
+            creation_time_ms: 1_700_000_000_000,
+            metadata: String::new(),
+            num_participants: 7,
+            num_publishers: 5,
+            active_recording: true,
+            enabled_codecs: vec![],
+            version: TimedVersion::default(),
+            turn_password: "restored".into(),
+        },
+    )
+    .unwrap();
+
+    // Recovery itself changes nothing but the counts.
+    let info = room.info();
+    assert!(
+        info.active_recording,
+        "the recorder of the retired generation never departed, so its flag survives"
+    );
+    assert_eq!(info.num_participants, 0);
+    assert_eq!(info.num_publishers, 0);
+    assert_eq!(room.participant_count(), 0);
+
+    let started = room.take_effects();
+    let reported = started
+        .iter()
+        .find_map(|e| match e {
+            Effect::Event(crate::events::EngineEvent::RoomStarted { room }) => Some(room.clone()),
+            _ => None,
+        })
+        .expect("the restored generation reports its room");
+    assert!(
+        reported.active_recording,
+        "the object a `room_started` webhook payload is built from (`webhook/events.rs:36`) \
+         carries it too"
+    );
+
+    // The first status report to a joiner is the same stored value, not a re-derivation:
+    // `room.go:485-490` only ever sets the flag, and a plain participant triggers nothing.
+    let viewer = room.join(params("viewer", 17, true), at).unwrap();
+    let effects = room.take_effects();
+    assert!(joined_room(&effects, &viewer.sid).active_recording);
+    room.remove_participant(&viewer.sid, DisconnectReason::ClientInitiated, true, at);
+    let effects = room.take_effects();
+    assert!(
+        room.info().active_recording,
+        "a plain departure never re-reads the flag, so an empty restored room keeps it"
+    );
+    assert!(left_room(&effects).active_recording);
+
+    // It clears on the first recorder departure, exactly like a locally-derived flag:
+    // `room.go:1441-1455` rescans the participants left after the removal and finds none.
+    let rec = room
+        .join(with_recorder(params("recorder", 17, true)), at)
+        .unwrap();
+    room.take_effects();
+    room.remove_participant(&rec.sid, DisconnectReason::ClientInitiated, true, at);
+    let effects = room.take_effects();
+    assert!(
+        !room.info().active_recording,
+        "the departing recorder is the first read of the flag since the record was restored"
+    );
+    assert!(
+        room_updates(&effects, &rec.sid)
+            .iter()
+            .all(|room| !room.active_recording),
+        "and no report on the way out still claims the room is recording"
+    );
+    assert!(!left_room(&effects).active_recording);
 }

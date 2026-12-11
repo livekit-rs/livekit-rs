@@ -139,8 +139,9 @@ impl Room {
         Self::construct(key, policy, data, overrides, now, None)
     }
 
-    /// Instantiate the sole local owner using a catalog-allocated identity.
-    /// Live participant and recording counts are always computed by this owner.
+    /// Instantiate the sole local owner using a catalog-allocated identity. Live
+    /// participant counts are always computed by this owner, while the recording flag
+    /// belongs to the record and is restored with it.
     pub fn from_bootstrap(
         key: RoomKey,
         policy: Arc<RoomPolicy>,
@@ -154,7 +155,6 @@ impl Room {
         }
         info.num_participants = 0;
         info.num_publishers = 0;
-        info.active_recording = false;
         Ok(Self::construct(
             key,
             policy,

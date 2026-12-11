@@ -3717,7 +3717,12 @@ mod shared_catalog_generation_tests {
         assert_eq!(actual.metadata, "catalog-metadata");
         assert_eq!(actual.num_participants, 0);
         assert_eq!(actual.num_publishers, 0);
-        assert!(!actual.active_recording);
+        // The counts are the owner's, the recording flag is the record's. Go restores the
+        // persisted flag through `LoadRoom` -> `CreateRoom` -> `rtc.NewRoom`
+        // (`roomallocator.go:106-131`, `room.go:295-305`) and only re-reads it when a
+        // recorder departs (`room.go:1441-1455`), so a generation that starts from a record
+        // whose recorder never left reports it as stored.
+        assert!(actual.active_recording);
         let dispatches = manager.list_agent_dispatches(&key, None).await.unwrap();
         assert_eq!(dispatches.len(), 1);
         assert_eq!(dispatches[0].agent_name, "catalog-agent");
