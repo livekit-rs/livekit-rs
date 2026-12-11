@@ -1825,6 +1825,408 @@ async fn egress_state_update_persistence_sweeps_empty_names_and_aborts_on_separa
     }
 }
 
+/// The pinned `EgressInfo` field names, in the order the response dialect lists them. Measured
+/// from the fixed tree: `BE-READ-JSON-TWIRP keys=` came back with exactly these eighteen for
+/// every one of the accepted payloads below, and no numeric key.
+const EGRESS_INFO_JSON_FIELDS: [&str; 18] = [
+    "backup_storage_used",
+    "details",
+    "egress_id",
+    "ended_at",
+    "error",
+    "error_code",
+    "file_results",
+    "image_results",
+    "manifest_location",
+    "retry_count",
+    "room_id",
+    "room_name",
+    "segment_results",
+    "source_type",
+    "started_at",
+    "status",
+    "stream_results",
+    "updated_at",
+];
+
+/// `FileInfo` declares 1-6 and stops there, so field 7 is out of pin and a varint under 5 is the
+/// wrong wire kind for `location`.
+const FILE_INFO_JSON_FIELDS: [&str; 6] = [
+    "duration",
+    "ended_at",
+    "filename",
+    "location",
+    "size",
+    "started_at",
+];
+
+const PRODUCTS_STARTED_NS: i64 = 1_700_000_000_000_000_000;
+const PRODUCTS_ENDED_NS: i64 = 1_700_000_180_000_000_000;
+
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 128 {
+        out.push((value as u8 & 127) | 128);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn push_varint_field(out: &mut Vec<u8>, number: u32, value: u64) {
+    put_varint(out, (u64::from(number) << 3) | 0);
+    put_varint(out, value);
+}
+
+fn push_bytes_field(out: &mut Vec<u8>, number: u32, payload: &[u8]) {
+    put_varint(out, (u64::from(number) << 3) | 2);
+    put_varint(out, payload.len() as u64);
+    out.extend_from_slice(payload);
+}
+
+fn push_str_field(out: &mut Vec<u8>, number: u32, value: &str) {
+    push_bytes_field(out, number, value.as_bytes());
+}
+
+/// The wire bytes of an ended `EG_be` whose recording products carry fields the pinned protocol
+/// does not declare, mirroring `crafted()` of the Go witness case for case.
+fn products_outside_the_pin(case: &str) -> Vec<u8> {
+    use prost::Message;
+    let mut out = pb::EgressInfo {
+        egress_id: "EG_be".into(),
+        room_id: "RM_be".into(),
+        room_name: "be-room".into(),
+        status: pb::EgressStatus::EgressComplete as i32,
+        started_at: PRODUCTS_STARTED_NS,
+        ended_at: PRODUCTS_ENDED_NS,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    match case {
+        "plain" => {}
+        // 28 is free in the pin: a plain scalar a newer worker would add.
+        "scalar-new" => push_varint_field(&mut out, 28, 42),
+        // two occurrences of one free repeated product message, the shape of a new `*_results`
+        "flat-new" => {
+            let mut first = Vec::new();
+            push_str_field(&mut first, 1, "rec-1.webm");
+            push_varint_field(&mut first, 2, 4096);
+            push_bytes_field(&mut out, 31, &first);
+            let mut second = Vec::new();
+            push_str_field(&mut second, 1, "rec-2.webm");
+            push_bytes_field(&mut out, 31, &second);
+        }
+        // a container that itself carries a repeated sub-message
+        "nested-results" => {
+            let mut composite = Vec::new();
+            push_str_field(&mut composite, 1, "composite.mp4");
+            push_varint_field(&mut composite, 5, 1_048_576);
+            let mut inner = Vec::new();
+            push_str_field(&mut inner, 1, "EG_be");
+            push_bytes_field(&mut inner, 2, &composite);
+            push_bytes_field(&mut out, 24, &inner);
+        }
+        // an unknown *inside* a known product entry
+        "inside-file" => {
+            let mut file = Vec::new();
+            push_str_field(&mut file, 1, "audio.webm");
+            push_varint_field(&mut file, 2, PRODUCTS_STARTED_NS as u64);
+            push_varint_field(&mut file, 4, 4096);
+            push_str_field(&mut file, 7, "nested-unknown");
+            push_bytes_field(&mut out, 16, &file);
+        }
+        // and the harder nested shape: a known number carrying another wire kind
+        "inside-file-collision" => {
+            let mut file = Vec::new();
+            push_str_field(&mut file, 1, "audio.webm");
+            push_varint_field(&mut file, 2, PRODUCTS_STARTED_NS as u64);
+            push_varint_field(&mut file, 5, 4096);
+            push_bytes_field(&mut out, 16, &file);
+        }
+        // a free payload under `started_at`'s number, which is a known varint
+        "kind-collision" => push_str_field(&mut out, 10, "not-a-timestamp"),
+        // the range a schema may not declare, which a worker can still put on the wire
+        "reserved-range" => push_str_field(&mut out, 19_000, "reserved"),
+        other => panic!("unknown product case {other}"),
+    }
+    out
+}
+
+/// A tag above `MaxFieldNumber`, which the pinned descriptor could not hold and whose framing the
+/// Go decoder refuses outright (`BE-SKIP case=huge-number decode rejected the payload`).
+fn huge_number_payload() -> Vec<u8> {
+    use prost::Message;
+    let mut out = pb::EgressInfo {
+        egress_id: "EG_be".into(),
+        room_name: "be-room".into(),
+        status: pb::EgressStatus::EgressComplete as i32,
+        started_at: PRODUCTS_STARTED_NS,
+        ended_at: PRODUCTS_ENDED_NS,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    push_varint_field(&mut out, 1 << 29, 1);
+    out
+}
+
+const PRODUCT_CASES: [&str; 8] = [
+    "plain",
+    "scalar-new",
+    "flat-new",
+    "nested-results",
+    "inside-file",
+    "inside-file-collision",
+    "kind-collision",
+    "reserved-range",
+];
+
+fn json_keys(value: &serde_json::Value, path: &[&str]) -> Vec<String> {
+    let mut node = value;
+    for step in path {
+        node = match *step {
+            "0" => node
+                .as_array()
+                .and_then(|a| a.first())
+                .unwrap_or(&serde_json::Value::Null),
+            key => node.get(key).unwrap_or(&serde_json::Value::Null),
+        };
+    }
+    let mut keys: Vec<_> = node
+        .as_object()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+/// The `egress_ended` body keys the witness measured (`BE-WEBHOOK ... idx=1 egress_keys=`): the
+/// declared fields that carry a value, plus `fileResults` only for the two shapes that put an entry
+/// under the known field 16.
+fn webhook_egress_keys(nested: bool) -> Vec<&'static str> {
+    let mut keys = vec![
+        "egressId",
+        "endedAt",
+        "roomId",
+        "roomName",
+        "startedAt",
+        "status",
+    ];
+    if nested {
+        keys.push("fileResults");
+    }
+    keys.sort();
+    keys
+}
+
+/// What the server does with a recording product it has no field for, on the two legs that need
+/// no Redis: the decode itself and the re-encode the store writes and the protobuf reply returns.
+///
+/// Every claim is the fixed tree's measured answer (`BE-DECODE`, `BE-INPUT`/`BE-STORED`,
+/// `BE-READ-JSON`, `BE-READ-JSON-TWIRP`, `BE-SKIP` of the round's witness table): the decode
+/// accepts every in-range shape - including the wire-kind collision, where Go's decoder keeps the
+/// foreign occurrence as an unknown instead of failing - the bytes that come back out are the
+/// bytes that went in, and neither JSON dialect shows an out-of-pin key. The unknowns also stay
+/// *where Go puts them*: at the message level for 28/31/24/10/19000, and inside the
+/// `file_results` child for 7 and for the wrong-kind 5. The one shape Go does refuse is a tag
+/// above `MaxFieldNumber`, and this engine refuses it with the same verdict.
+#[test]
+fn egress_products_outside_the_pin_keep_their_bytes_and_leave_their_json() {
+    for case in PRODUCT_CASES {
+        let wire = products_outside_the_pin(case);
+        let value = WireValue::<pb::EgressInfo>::decode(&wire)
+            .unwrap_or_else(|e| panic!("{case}: the decode rejected a legal unknown: {e:?}"));
+        assert_eq!(
+            value.encode(),
+            wire,
+            "{case}: stored and replied bytes must be the worker's own"
+        );
+        let nested = case == "inside-file" || case == "inside-file-collision";
+        assert_eq!(
+            value.wire.unknown_wire().is_empty(),
+            nested || case == "plain",
+            "{case}: a product-level unknown belongs to the child tree, not the root"
+        );
+        // the typed view, which is what the webhook body and the engine events carry
+        let files = &value.message.file_results;
+        assert_eq!(
+            files.len(),
+            usize::from(nested),
+            "{case}: file_results entries"
+        );
+        if nested {
+            assert_eq!(files[0].filename, "audio.webm");
+            assert_eq!(files[0].started_at, PRODUCTS_STARTED_NS);
+            assert_eq!(files[0].size, i64::from(case == "inside-file") * 4096);
+            assert_eq!(
+                files[0].location, "",
+                "the wrong kind never lands in `location`"
+            );
+        }
+        // the response dialect: every declared field, and nothing the pin does not declare
+        let twirp = lk_protocol::json::encode_twirp_dynamic(value.wire.as_dynamic()).unwrap();
+        let twirp: serde_json::Value = serde_json::from_slice(&twirp).unwrap();
+        assert_eq!(
+            json_keys(&twirp, &[]),
+            EGRESS_INFO_JSON_FIELDS,
+            "{case}: twirp JSON keys"
+        );
+        if nested {
+            assert_eq!(
+                json_keys(&twirp, &["file_results", "0"]),
+                FILE_INFO_JSON_FIELDS,
+                "{case}: nested twirp JSON keys"
+            );
+        }
+        // the webhook dialect: camelCase, defaults omitted
+        let hook = lk_protocol::json::encode_default(&value.message).unwrap();
+        let hook: serde_json::Value = serde_json::from_slice(&hook).unwrap();
+        assert_eq!(
+            json_keys(&hook, &[]),
+            webhook_egress_keys(nested),
+            "{case}: webhook JSON keys"
+        );
+        if case == "inside-file" {
+            assert_eq!(
+                json_keys(&hook, &["fileResults", "0"]),
+                ["filename", "size", "startedAt"],
+                "the entry keeps its declared fields and loses 7"
+            );
+        }
+        if case == "inside-file-collision" {
+            assert_eq!(
+                json_keys(&hook, &["fileResults", "0"]),
+                ["filename", "startedAt"],
+                "and a wrong-kind known number is dropped like Go's unknown"
+            );
+        }
+    }
+    // Above `MaxFieldNumber` the two engines agree on refusal, and on the text of the refusal.
+    // Go's own literal carries a non-breaking space (`proto:\u{a0}cannot parse invalid
+    // wire-format data`); the two forms are one pinned family, accepted on both sides by
+    // `tests/oracles/io-info/run-cross.py:86` and tested by its `test_error_comparison.py`.
+    let error = WireValue::<pb::EgressInfo>::decode(&huge_number_payload()).unwrap_err();
+    assert_eq!(
+        error.message, "proto: cannot parse invalid wire-format data",
+        "an out-of-range tag is corrupt framing, not an unknown to keep"
+    );
+}
+
+/// The same payloads through the ordinary production writers and readers on a live Redis, so the
+/// four public answers are pinned where they are actually produced: the bytes `HSET egress`
+/// receives, the `GetEgress` reply, the room branch of `ListEgress`, and the `egress_ended` payload
+/// the terminal event hands the notifier.
+#[tokio::test]
+#[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis database"]
+async fn egress_products_outside_the_pin_survive_the_store_and_both_reads() {
+    let (store, mut redis) = owned_store().await;
+    let events = Arc::new(Recorder::default());
+    let io = IoInfo::new(
+        Some(store),
+        events.clone(),
+        Arc::new(CatalogSipCallbacks::new(None)),
+    );
+    for case in PRODUCT_CASES {
+        use prost::Message;
+        let wire = products_outside_the_pin(case);
+        let active = pb::EgressInfo {
+            egress_id: "EG_be".into(),
+            room_id: "RM_be".into(),
+            room_name: "be-room".into(),
+            status: pb::EgressStatus::EgressActive as i32,
+            started_at: PRODUCTS_STARTED_NS,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        io.create_egress_wire(WireValue::<pb::EgressInfo>::decode(&active).unwrap())
+            .await
+            .unwrap();
+        events.0.lock().unwrap().clear();
+        io.update_egress_wire(WireValue::<pb::EgressInfo>::decode(&wire).unwrap())
+            .await
+            .unwrap();
+
+        let stored = redis::cmd("HGET")
+            .arg("egress")
+            .arg("EG_be")
+            .query_async::<Vec<u8>>(&mut redis)
+            .await
+            .unwrap();
+        assert_eq!(stored, wire, "{case}: the persisted bytes");
+        assert_eq!(
+            redis::cmd("HGET")
+                .arg("ended_egress")
+                .arg("EG_be")
+                .query_async::<String>(&mut redis)
+                .await
+                .unwrap(),
+            format!("be-room|{PRODUCTS_ENDED_NS}"),
+            "{case}: the ended marker is the same for every product shape"
+        );
+
+        let got = io.get_egress_wire("EG_be").await.unwrap();
+        assert_eq!(got.encode(), wire, "{case}: the protobuf read-back");
+        let list = io
+            .list_egress_wire(pb::ListEgressRequest {
+                room_name: "be-room".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let items = list.wire.repeated("items");
+        assert_eq!(items.len(), 1, "{case}: the room branch sees the record");
+        assert_eq!(
+            items[0].encode_to_vec(),
+            wire,
+            "{case}: the list item keeps its own unknowns"
+        );
+        let json = lk_protocol::json::encode_twirp_dynamic(list.wire.as_dynamic()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            json_keys(&json, &["items", "0"]),
+            EGRESS_INFO_JSON_FIELDS,
+            "{case}: the list JSON sees no out-of-pin field"
+        );
+
+        let ended = events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                IoEvent::EgressEnded(info) => Some(info.as_ref().clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{case}: the terminal event never fired"));
+        let body = lk_protocol::json::encode_default(&pb::WebhookEvent {
+            event: "egress_ended".into(),
+            egress_info: Some(ended),
+            ..Default::default()
+        })
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let nested = case == "inside-file" || case == "inside-file-collision";
+        assert_eq!(
+            json_keys(&body, &["egressInfo"]),
+            webhook_egress_keys(nested),
+            "{case}: the webhook body is built from the typed view"
+        );
+
+        redis::cmd("DEL")
+            .arg("egress")
+            .arg("ended_egress")
+            .arg("egress:room:be-room")
+            .query_async::<i64>(&mut redis)
+            .await
+            .unwrap();
+        assert_eq!(
+            redis::cmd("DBSIZE")
+                .query_async::<i64>(&mut redis)
+                .await
+                .unwrap(),
+            0,
+            "{case}: the owned database is empty again"
+        );
+    }
+}
+
 /// An owned, empty Redis database: never the user's broker.
 async fn owned_store() -> (Arc<IoStore>, redis::aio::MultiplexedConnection) {
     assert!(
