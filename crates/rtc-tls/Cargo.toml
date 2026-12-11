@@ -29,9 +29,9 @@ sha2.workspace = true
 getrandom.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1"] }
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { version = "=0.1.21", features = ["client", "client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "http2"] }
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-util = { version = "=0.1.21", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
 http-body-util = "=0.1.5"
 bytes.workspace = true
 url = "=2.5.9"
@@ -55,6 +55,11 @@ zeroize = { version = "=1.9.1", features = ["alloc"] }
 p521 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 
 rustls-native-certs = "=0.8.5"
+
+[dev-dependencies]
+# The ALPN regressions stand up a real HTTP/2 endpoint, which needs hyper's
+# server-side h2 connection rather than a new dependency.
+hyper = { workspace = true, features = ["http2", "server"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "=3.7.0"

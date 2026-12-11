@@ -305,6 +305,190 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// One HTTP/2 stream as the customer endpoint saw it.
+    #[derive(Clone, Debug)]
+    struct Seen {
+        version: hyper::Version,
+        method: hyper::Method,
+        uri: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    /// A customer endpoint whose TLS listener only offers ALPN `h2`.
+    ///
+    /// go-cleanhttp sets `ForceAttemptHTTP2` (`cleanhttp.go:35`), so upstream
+    /// dials it with ALPN `["h2","http/1.1"]` (`h2_bundle.go:7539-7543`) and hands
+    /// the connection to the h2 round tripper once the handshake selects h2
+    /// (`transport.go:1953-1965`).
+    async fn h2_endpoint(
+        statuses: Vec<u16>,
+    ) -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<Seen>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use http_body_util::BodyExt;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use rtc_tls::tokio_rustls::TlsAcceptor;
+
+        let mut config = rtc_tls::server_config_from_pem(
+            include_bytes!("../../../rtc-tls/tests/fixtures/server.pem"),
+            include_bytes!("../../../rtc-tls/tests/fixtures/server-key.pem"),
+        )
+        .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let config = Arc::new(config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "HTTPS://localhost:{}/hook",
+            listener.local_addr().unwrap().port()
+        );
+        let statuses = Arc::new(statuses);
+        let streams = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(tls) = TlsAcceptor::from(config.clone()).accept(tcp).await else {
+                    continue;
+                };
+                let sender = sender.clone();
+                let statuses = statuses.clone();
+                let streams = streams.clone();
+                let connection = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(tls),
+                        service_fn(move |request| {
+                            let sender = sender.clone();
+                            let statuses = statuses.clone();
+                            let streams = streams.clone();
+                            async move {
+                                let mut observed = Seen {
+                                    version: request.version().clone(),
+                                    method: request.method().clone(),
+                                    uri: request.uri().to_string(),
+                                    headers: request
+                                        .headers()
+                                        .iter()
+                                        .map(|(name, value)| {
+                                            (
+                                                name.as_str().to_string(),
+                                                String::from_utf8_lossy(value.as_bytes())
+                                                    .to_string(),
+                                            )
+                                        })
+                                        .collect(),
+                                    body: String::new(),
+                                };
+                                observed.body = BodyExt::collect(request.into_body())
+                                    .await
+                                    .map(|collected| {
+                                        String::from_utf8_lossy(&collected.to_bytes()).to_string()
+                                    })
+                                    .unwrap_or_default();
+                                let index = streams
+                                    .fetch_add(1, Ordering::SeqCst)
+                                    .min(statuses.len() - 1);
+                                let status = statuses[index];
+                                let _ = sender.send(observed);
+                                let mut response =
+                                    hyper::Response::new(http_body_util::Full::new(Bytes::new()));
+                                *response.status_mut() =
+                                    hyper::http::StatusCode::from_u16(status).unwrap();
+                                if status == 503 {
+                                    response
+                                        .headers_mut()
+                                        .insert(RETRY_AFTER, HeaderValue::from_static("0"));
+                                }
+                                Ok::<_, std::convert::Infallible>(response)
+                            }
+                        }),
+                    );
+                let _ = connection.await;
+            }
+        });
+        (url, receiver, task)
+    }
+
+    /// An endpoint that only negotiates HTTP/2 is a normal LiveKit customer
+    /// topology, and upstream delivers to it. Before this fix the signed body was
+    /// framed as HTTP/1.1 against an h2 stream, so the event burned all five
+    /// attempts on `invalid HTTP version parsed` and was logged as failed.
+    #[tokio::test]
+    async fn https_delivery_reaches_an_http2_only_endpoint_and_retries_there() {
+        use rtc_tls::rustls::pki_types::{CertificateDer, pem::PemObject};
+
+        let (url, mut receiver, endpoint) = h2_endpoint(vec![503, 200]).await;
+        let keys = Arc::new(crate::auth::KeyStore::new(vec![(
+            "key".into(),
+            "secret".into(),
+        )]));
+        let body = Bytes::from_static(br#"{"event":"room_started"}"#);
+        let jwt = crate::auth::TokenMinter::new(keys.clone())
+            .webhook_token("key", &body, rtc_core::util::unix_s())
+            .unwrap();
+        let mut roots = rtc_tls::rustls::RootCertStore::empty();
+        roots
+            .add(
+                CertificateDer::from_pem_slice(include_bytes!(
+                    "../../../rtc-tls/tests/fixtures/root.pem"
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let https = rtc_tls::http::HttpsClient::with_config(
+            rtc_tls::client_config_with_roots(roots).unwrap(),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            deliver_with_https(&reqwest::Client::new(), &https, &url, &jwt, body.clone()).await,
+            DeliveryOutcome::Delivered(200)
+        );
+        let mut seen = vec![receiver.recv().await.unwrap()];
+        seen.push(receiver.recv().await.unwrap());
+        endpoint.abort();
+
+        for (attempt, observed) in seen.iter().enumerate() {
+            assert_eq!(
+                observed.version,
+                hyper::Version::HTTP_2,
+                "attempt {attempt} was framed as HTTP/1.1: {observed:?}"
+            );
+            assert_eq!(observed.method, hyper::Method::POST);
+            assert!(observed.uri.ends_with("/hook"), "{observed:?}");
+            assert_eq!(observed.body, std::str::from_utf8(&body).unwrap());
+            for (name, value) in [
+                ("authorization", jwt.as_str()),
+                ("content-type", CONTENT_TYPE_WEBHOOK),
+                ("user-agent", USER_AGENT_LIVEKIT),
+                ("accept-encoding", "gzip"),
+            ] {
+                assert_eq!(
+                    observed
+                        .headers
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.as_str()),
+                    Some(value),
+                    "attempt {attempt} lost {name}: {:?}",
+                    observed.headers
+                );
+            }
+        }
+        let token =
+            crate::auth::verify_token(&keys, &jwt, rtc_core::util::unix_s() as f64).unwrap();
+        assert_eq!(
+            token.grants.sha256,
+            crate::auth::minter::body_sha256(&body),
+            "the reused JWT must bind the bytes the h2 endpoint received"
+        );
+    }
+
     /// An endpoint that counts the TCP connections a delivery opens.
     ///
     /// `close_immediately` drops the socket before the handshake so the client

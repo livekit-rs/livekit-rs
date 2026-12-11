@@ -51,6 +51,9 @@ opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = 
 libc.workspace = true
 
 [dev-dependencies]
+# ALPN HTTP/2 delivery regressions stand up a real h2 webhook endpoint.
+hyper = { workspace = true, features = ["http2", "server"] }
+http-body-util = "=0.1.5"
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace", "testing"] }
 futures-util = { workspace = true, features = ["async-await"] }
 # Paused-time control for the WebTransport agent control-plane handshake deadline.

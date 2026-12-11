@@ -1,5 +1,9 @@
 //! HTTPS transport with an explicit verified rustls configuration. No platform
 //! verifier, native crypto backend or global default provider is involved.
+//!
+//! TLS hops negotiate ALPN `["h2", "http/1.1"]` in that preference order, which is
+//! what go-cleanhttp's `ForceAttemptHTTP2` transport offers; a hop that selects
+//! `h2` is spoken to in HTTP/2, every other hop in HTTP/1.1.
 use std::{
     sync::{Arc, OnceLock},
     time::Duration,
@@ -96,10 +100,15 @@ impl HttpsClient {
         let mut tcp = HttpConnector::new();
         tcp.enforce_http(false);
         tcp.set_connect_timeout(Some(connect_timeout));
+        // `ForceAttemptHTTP2` (cleanhttp.go:35) makes the oracle offer ALPN
+        // ["h2", "http/1.1"] (h2_bundle.go:7539-7543) and switch transports on a
+        // negotiated h2 (transport.go:1953-1965). Without `h2` first, an
+        // HTTP/2-only endpoint rejects the request line as an invalid version.
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(config)
             .https_or_http()
             .enable_http1()
+            .enable_http2()
             .wrap_connector(tcp);
         Client::builder(TokioExecutor::new()).build(connector)
     }
@@ -117,7 +126,8 @@ impl HttpsClient {
 
     /// Follow at most ten requests using net/http's 301/302/303 GET conversion
     /// and 307/308 replay semantics. Across origins, authorization/cookies are
-    /// removed permanently. Every HTTPS hop verifies the new host/chain.
+    /// removed permanently. Every HTTPS hop verifies the new host/chain and
+    /// re-negotiates ALPN, so a hop to an HTTP/2 endpoint is spoken to in HTTP/2.
     pub async fn post(
         &self,
         url: &str,

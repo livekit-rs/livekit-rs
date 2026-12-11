@@ -1937,6 +1937,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hmac 0.12.1",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "jsonwebtoken",

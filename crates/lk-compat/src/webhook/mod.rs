@@ -22,7 +22,10 @@
 //!   of the body) is minted when the event is dequeued and reused across retries.
 //!
 //! HTTPS uses the explicit RustCrypto TLS 1.3 provider with WebPKI chain,
-//! validity and hostname verification. Per-attempt requests are bounded (30 s connect, 30 s total),
+//! validity and hostname verification, and negotiates ALPN `h2` before
+//! `http/1.1` the way upstream's `ForceAttemptHTTP2` transport does, so an
+//! HTTP/2-only endpoint gets the event instead of a request line it cannot parse.
+//! Per-attempt requests are bounded (30 s connect, 30 s total),
 //! unlike upstream's unbounded client. A chain the verifier rejects is terminal,
 //! so one event costs one connection instead of five identical rejections.
 
