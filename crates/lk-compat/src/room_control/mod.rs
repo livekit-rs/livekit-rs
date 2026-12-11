@@ -628,6 +628,23 @@ impl RoomControl {
         expiry_ns: Option<i64>,
     ) -> Result<pb::Room, RpcError> {
         let node_id = self.node.lock().await.message.id.clone();
+        // Fixed upstream answers a create for a running room from the held
+        // generation before the allocator runs (`roommanager.go:654-656` precedes
+        // `:661`), so neither the preset lookup (`roomallocator.go:207-214`) nor the
+        // durable merge and `StoreRoom` (`:95-131`) ever sees that request: the
+        // running room keeps the recording policy and state it started with. Only a
+        // fresh generation below allocates, and only a fresh allocation can start the
+        // create-only RoomComposite.
+        let name = request.name.clone();
+        if let Some(lease) = self
+            .state
+            .manager
+            .hold_live_room(&self.state.room_key(&name))
+            .await
+        {
+            self.ensure_generation(&name, &lease.snapshot().sid).await?;
+            return Ok(convert::room_info_to_proto(&lease.current_snapshot().await));
+        }
         let (shared, effective, catalog_created) =
             self.allocator.create_for_owner(request, &node_id).await?;
         let mut policy = catalog::runtime_config(&shared);

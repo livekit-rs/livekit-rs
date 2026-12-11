@@ -138,6 +138,151 @@ async fn public_create_room_zero_and_negative_attempts_reach_real_fifth_owner_ca
     request_profile(-1, 4).await;
 }
 
+fn auto_recording(files: &str, tracks: &str) -> pb::RoomEgress {
+    pb::RoomEgress {
+        participant: Some(pb::AutoParticipantEgress {
+            file_outputs: vec![pb::EncodedFileOutput {
+                filepath: files.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        tracks: Some(pb::AutoTrackEgress {
+            filepath: tracks.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Go's `getOrCreateRoom` returns the held generation at `roommanager.go:654-656`,
+/// which precedes the allocator call at `:661`. Everything the allocator does sits
+/// behind that early return: the preset lookup that rejects an unknown name
+/// (`roomallocator.go:207-214`), the durable merge of metadata/timeouts and the
+/// per-field `ParticipantEgress`/`TrackEgress` copy, and the `StoreRoom` write
+/// (`:95-131`). So a create for a running room answers from the live room and moves
+/// no recording state, whether or not the request is well-formed.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; real live owner, preset authority and durable record"]
+async fn public_create_room_on_a_live_room_never_reaches_the_allocator() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut app = crate::state::CompatServices::new(Arc::new(loaded(1, "10s", &node)))
+        .assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let room = rtc_core::ids::new_sid("live-alloc-");
+    let key = app.room_key(&room);
+    let create = |metadata: &str, egress: Option<pb::RoomEgress>, preset: &str| {
+        let metadata = metadata.to_owned();
+        let preset = preset.to_owned();
+        let room = room.clone();
+        let node = node.clone();
+        pb::CreateRoomRequest {
+            name: room,
+            node_id: node,
+            metadata,
+            room_preset: preset,
+            egress,
+            ..Default::default()
+        }
+    };
+    let started = auto_recording("first.mp4", "first-track");
+    let first = control
+        .create_room(create("first", Some(started), ""))
+        .await
+        .unwrap();
+    assert!(app.manager.room_exists(&key));
+    let stored = control.allocator.catalog.load(&room).await.unwrap();
+    assert_eq!(stored.room.message.metadata, "first");
+    assert_eq!(
+        stored
+            .internal
+            .as_ref()
+            .unwrap()
+            .message
+            .participant_egress
+            .as_ref()
+            .unwrap()
+            .file_outputs[0]
+            .filepath,
+        "first.mp4"
+    );
+    assert_eq!(
+        stored
+            .internal
+            .as_ref()
+            .unwrap()
+            .message
+            .track_egress
+            .as_ref()
+            .unwrap()
+            .filepath,
+        "first-track"
+    );
+
+    let preset = control
+        .create_room(create("preset", None, "preset-absent-from-this-config"))
+        .await
+        .expect("a live room is returned before any preset validation");
+    assert_eq!(preset.sid, first.sid);
+
+    // The same request shape without the preset is the second half of the same
+    // divergence: it still answers from the live room and stores nothing.
+    let replaced = auto_recording("second.mp4", "second-track");
+    let again = control
+        .create_room(create("second", Some(replaced), ""))
+        .await
+        .unwrap();
+    assert_eq!(again.sid, first.sid);
+    assert_eq!(again.metadata, "first", "the reply is the live room");
+    let stored = control.allocator.catalog.load(&room).await.unwrap();
+    assert_eq!(
+        stored.room.message.metadata, "first",
+        "a create for a live room rewrites no durable state"
+    );
+    assert_eq!(
+        stored
+            .internal
+            .as_ref()
+            .unwrap()
+            .message
+            .participant_egress
+            .as_ref()
+            .unwrap()
+            .file_outputs[0]
+            .filepath,
+        "first.mp4",
+        "the running room keeps the recording policy it started with"
+    );
+    assert_eq!(
+        stored
+            .internal
+            .as_ref()
+            .unwrap()
+            .message
+            .track_egress
+            .as_ref()
+            .unwrap()
+            .filepath,
+        "first-track",
+        "the running room keeps the recording policy it started with"
+    );
+    assert_eq!(control.client.pending_count(), 0);
+    control
+        .delete_room(pb::DeleteRoomRequest { room })
+        .await
+        .unwrap();
+    control.shutdown().await.unwrap();
+    assert!(control.generations.lock().await.is_empty());
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; actual request expiry, no synthetic timeout error"]
 async fn public_create_room_timeout_applies_to_each_real_rpc_attempt_and_releases_handlers() {

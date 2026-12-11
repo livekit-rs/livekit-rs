@@ -934,6 +934,34 @@ impl RoomManager {
         Ok(lease)
     }
 
+    /// Hold a running generation without creating one: fixed upstream's
+    /// `lastSeenRoom != nil && lastSeenRoom.Hold()` branch returns the room before
+    /// any allocator work (`roommanager.go:654-656` precedes `:661`). A generation
+    /// that received `Close` is unholdable, as `Room.Hold` refuses once `IsClosed`
+    /// (`room.go:426-436`). The idle hold spans the caller's awaits.
+    pub async fn hold_live_room(&self, key: &RoomKey) -> Option<RoomCreationLease> {
+        let mut lease = {
+            let rooms = self.rooms();
+            let entry = rooms.get(key)?;
+            if entry.inbox.is_closed() {
+                return None;
+            }
+            let hold = entry.idle_hold.acquire()?;
+            RoomCreationLease {
+                inbox: entry.inbox.clone(),
+                snapshot: entry.snapshot.clone(),
+                created: false,
+                composite: None,
+                _hold: hold,
+                owner_ready: entry.owner_ready.clone(),
+            }
+        };
+        // A generation whose actor task never started is not a live room either;
+        // the create path reports the same outcome for it.
+        lease.wait_owner_ready().await.ok()?;
+        Some(lease)
+    }
+
     /// Hold the actual generation across adapter initialization (including real
     /// worker RPC). Empty/departure idle timeout cannot retire it while held.
     /// Instantiate a preallocated shared catalog generation without replacing a
