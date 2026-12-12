@@ -85,6 +85,8 @@ pub struct RoomCatalog {
     connection: SharedConnection,
     max_bytes: usize,
     command_timeout: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) finish_cas_gate: std::sync::Mutex<Option<Arc<super::ProjectionGate>>>,
 }
 impl RoomCatalog {
     pub async fn connect(
@@ -109,6 +111,8 @@ impl RoomCatalog {
             connection: endpoint.connect(&config).await?,
             max_bytes,
             command_timeout: None,
+            #[cfg(test)]
+            finish_cas_gate: std::sync::Mutex::new(None),
         })
     }
     /// Ride the shared bus command connection (the server's single pooled
@@ -128,6 +132,8 @@ impl RoomCatalog {
             connection,
             max_bytes,
             command_timeout: Some(timeout),
+            #[cfg(test)]
+            finish_cas_gate: std::sync::Mutex::new(None),
         })
     }
     fn lease(&self) -> ManagedLease<'_> {
@@ -674,21 +680,39 @@ impl RoomCatalog {
         owner: &str,
     ) -> Result<bool, CatalogError> {
         let mut c = self.lease();
-        let raw: Option<Vec<u8>> = redis::cmd("HGET")
-            .arg("rooms")
-            .arg(name)
-            .query_async(&mut c)
-            .await?;
-        let Some(raw) = raw else {
-            return Ok(false);
-        };
-        let current: WireValue<pb::Room> = self.decode(&raw)?;
-        if current.message.sid != sid {
-            return Ok(false);
+        for _attempt in 0..32 {
+            let raw: Option<Vec<u8>> = redis::cmd("HGET")
+                .arg("rooms")
+                .arg(name)
+                .query_async(&mut c)
+                .await?;
+            let Some(raw) = raw else {
+                return Ok(false);
+            };
+            let current: WireValue<pb::Room> = self.decode(&raw)?;
+            if current.message.sid != sid {
+                return Ok(false);
+            }
+            match self
+                .finish_observed_generation(&mut c, name, &raw, owner)
+                .await
+            {
+                Ok(removed) => return Ok(removed),
+                // Losing the compare-and-delete to a store of the same generation is byte-level
+                // contention, not a foreign owner: re-read and delete the moved value. Giving up
+                // on the first loss leaves the finished room in `rooms`, and the reconciliation
+                // pump treats the error as a routing-authority failure that refuses every
+                // CreateRoom until it retries.
+                Err(CatalogError::ReconcileConflict) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(other) => return Err(other),
+            }
         }
-        Self::finish_observed_generation(&mut c, name, &raw, owner).await
+        Err(CatalogError::ReconcileConflict)
     }
     async fn finish_observed_generation(
+        &self,
         c: &mut ManagedLease<'_>,
         name: &str,
         raw: &[u8],
@@ -701,6 +725,22 @@ impl RoomCatalog {
             .await?;
         if assigned.as_deref() != Some(owner) {
             return Ok(false);
+        }
+        #[cfg(test)]
+        let gate = self
+            .finish_cas_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            let permit = gate
+                .release
+                .acquire()
+                .await
+                .map_err(|_| CatalogError::Invalid("finish barrier closed".into()))?;
+            permit.forget();
         }
         const REMOVE_ROOM: &str = "if redis.call('HGET',KEYS[1],ARGV[1])~=ARGV[2] then return 0 end; redis.call('HDEL',KEYS[1],ARGV[1]); return 1";
         let removed: i64 = redis::cmd("EVAL")
@@ -1051,6 +1091,10 @@ impl From<CatalogError> for crate::service_bus::rpc::RpcError {
             CatalogError::NotFound | CatalogError::ParticipantNotFound => "not_found",
             CatalogError::PresetUnknown => "invalid_argument",
             CatalogError::PresetNil => "internal",
+            // Contention is retryable and must never read as an authority failure: the
+            // reconciliation pump only marks the node's routing authority failed for a
+            // non-`aborted` error, which refuses every CreateRoom until it recovers.
+            CatalogError::ReconcileConflict => "aborted",
             _ => "unknown",
         };
         let message = match &error {

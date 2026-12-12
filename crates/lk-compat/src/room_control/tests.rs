@@ -1245,6 +1245,8 @@ mod agent_dispatch_store;
 
 mod agent_job_store;
 
+mod finish_generation_contention;
+
 #[tokio::test]
 #[ignore = "requires coordinator-owned CLUSTER_CONTROL_REDIS_URL; real initial store conflict and request-pump admission"]
 async fn actual_superseded_initial_catalog_projection_does_not_admit_rtc_requests() {
