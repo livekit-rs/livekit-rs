@@ -30,6 +30,10 @@ pub(super) struct ReconcileConfig {
 #[path = "events/ledger.rs"]
 mod ledger;
 struct Shared {
+    downstream: Arc<dyn EventSink>,
+    /// True while a reconciliation pump exists to release held notices. A notice cannot wait on a
+    /// pump that is gone, so `emit` only holds while this is set.
+    reconciling: AtomicBool,
     quarantine: Mutex<Option<&'static str>>,
     ledger: Mutex<Option<ledger::Ledger>>,
     changed: Notify,
@@ -38,6 +42,29 @@ struct Shared {
     drain_budget: Mutex<Duration>,
     completion: tokio::sync::watch::Sender<Option<Result<(), RpcError>>>,
     drainer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+impl Shared {
+    /// The pump is over, so no generation it was holding will ever be acknowledged: everything still
+    /// waiting on one goes straight downstream. Clearing the flag *before* the flush is what makes the
+    /// re-check in [`RoutingEvents::emit`] sound: an emit that parks after this point sees the flag
+    /// down and flushes its own notice rather than leaving it where nobody will read it.
+    fn finish_pump(&self) {
+        self.reconciling.store(false, Ordering::Release);
+        self.flush_stranded();
+    }
+    /// Publish every notice still parked. Only correct once `reconciling` is down, which holds at both
+    /// call sites: delaying a notice until its room is retired narrows a window, it must never be the
+    /// reason the notice is missing.
+    fn flush_stranded(&self) {
+        let stranded = {
+            let mut slot = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_mut()
+                .map_or_else(Vec::new, |ledger| ledger.drain_notices())
+        };
+        for event in stranded {
+            self.downstream.emit(event);
+        }
+    }
 }
 pub struct RoutingEvents {
     downstream: Arc<dyn EventSink>,
@@ -48,9 +75,12 @@ pub struct RoutingEvents {
 impl RoutingEvents {
     pub fn new(downstream: Arc<dyn EventSink>) -> Self {
         let completion = tokio::sync::watch::channel(None).0;
+        let shared_downstream = downstream.clone();
         Self {
             downstream,
             shared: Arc::new(Shared {
+                downstream: shared_downstream,
+                reconciling: AtomicBool::new(false),
                 quarantine: Mutex::new(None),
                 ledger: Mutex::new(None),
                 changed: Notify::new(),
@@ -180,6 +210,7 @@ impl RoutingEvents {
             .unwrap_or_else(|p| p.into_inner()) = cfg.retry_timeout;
         drop(slot);
         let shared = self.shared.clone();
+        shared.reconciling.store(true, Ordering::Release);
         let worker = tokio::spawn(async move {
             let mut backoff = cfg.min_retry;
             loop {
@@ -192,9 +223,11 @@ impl RoutingEvents {
                 let stopping = *shared.stop.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(deadline) = stopping {
                     if retained == 0 && !fatal {
+                        shared.finish_pump();
                         return Ok(());
                     }
                     if Instant::now() >= deadline {
+                        shared.finish_pump();
                         return Err(RpcError::new(
                             "unavailable",
                             format!(
@@ -207,6 +240,7 @@ impl RoutingEvents {
                     if let Some(actual) = router.upgrade() {
                         let _ = actual.reconciliation_blocked(true).await;
                     }
+                    shared.finish_pump();
                     return Err(RpcError::new(
                         "internal",
                         "routing authority invariant failed; no revisions acknowledged",
@@ -217,6 +251,7 @@ impl RoutingEvents {
                     continue;
                 }
                 let Some(actual) = router.upgrade() else {
+                    shared.finish_pump();
                     return Err(RpcError::new(
                         "unavailable",
                         "routing owner dropped before authority drained",
@@ -273,25 +308,36 @@ impl RoutingEvents {
                     )
                     .await
                     .unwrap_or_else(|_| Err(timed_out()));
-                    let mut slot = shared.ledger.lock().unwrap_or_else(|p| p.into_inner());
-                    let l = slot.as_mut().expect("attached ledger");
-                    match result {
-                        Ok(()) => l.acknowledge(&snapshot),
-                        Err(error) => {
-                            failed = true;
-                            if error.code != "aborted" {
-                                l.failed = true;
-                                // Includes outer reconciliation timeout: no
-                                // request-pump waiter may outlive failed initial
-                                // topic admission. Completed store attempts are
-                                // already admitted and retain Go's log/continue.
-                                l.participant_topics_failed(&snapshot.projection, &error);
-                                shared
-                                    .publication
-                                    .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                    let released = {
+                        let mut slot = shared.ledger.lock().unwrap_or_else(|p| p.into_inner());
+                        let l = slot.as_mut().expect("attached ledger");
+                        match result {
+                            Ok(()) => l.acknowledge(&snapshot),
+                            Err(error) => {
+                                failed = true;
+                                if error.code != "aborted" {
+                                    l.failed = true;
+                                    // Includes outer reconciliation timeout: no
+                                    // request-pump waiter may outlive failed initial
+                                    // topic admission. Completed store attempts are
+                                    // already admitted and retain Go's log/continue.
+                                    l.participant_topics_failed(&snapshot.projection, &error);
+                                    shared
+                                        .publication
+                                        .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                                }
+                                tracing::warn!(code=%error.code,"routing generation remains dirty; retrying");
+                                Vec::new()
                             }
-                            tracing::warn!(code=%error.code,"routing generation remains dirty; retrying");
                         }
+                    };
+                    // A finished room's `room_finished` is published here and nowhere earlier: reaching
+                    // `acknowledge` for a terminal snapshot means `reconcile_projection` ran that
+                    // generation's `catalog.finish_generation` to completion, so the record the notice
+                    // says is over is already out of `ListRooms`. A failed attempt leaves the notice held
+                    // for the retry instead.
+                    for event in released {
+                        shared.downstream.emit(event);
                     }
                 }
                 let healthy = {
@@ -358,6 +404,10 @@ impl RoutingEvents {
                         ))
                     }
                 };
+                // Covers the two ways this can end without the pump's own exit paths running:
+                // an aborted task and a panicked one. A notice parked behind either would be lost,
+                // and the hold is only ever meant to cost milliseconds.
+                shared.finish_pump();
                 if result.is_ok() {
                     enabled.store(false, Ordering::Release);
                 }
@@ -460,18 +510,42 @@ impl RoutingEvents {
 }
 impl EventSink for RoutingEvents {
     fn emit(&self, event: EngineEvent) {
-        self.downstream.emit(event.clone());
+        // `room_finished` is the one notice that describes a room the API is about to stop answering
+        // for. While a pump is running it waits in the ledger for that generation's catalog retirement
+        // instead of being published at the instant the actor closes, which is the order the oracle's
+        // close callback produces (`roommanager.go:700-712` queues the notice, then deletes the record
+        // synchronously in the same goroutine). Everything else — and every notice with no pump to
+        // release it — goes downstream here as it always did.
+        let holding = self.enabled.load(Ordering::Acquire)
+            && self.shared.reconciling.load(Ordering::Acquire)
+            && matches!(event, EngineEvent::RoomFinished { .. });
+        if !holding {
+            self.downstream.emit(event.clone());
+        }
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        {
+        let publish = {
             let mut slot = self.shared.ledger.lock().unwrap_or_else(|p| p.into_inner());
             let l = slot.as_mut().expect("enabled ledger");
             match event {
-                EngineEvent::RoomStarted { room } => l.start(&room),
-                EngineEvent::RoomFinished { room, .. } => l.finish(&room),
-                _ => {}
+                EngineEvent::RoomStarted { ref room } => {
+                    l.start(room);
+                    None
+                }
+                EngineEvent::RoomFinished { ref room, .. } => {
+                    l.finish(room, holding.then(|| event.clone()))
+                }
+                _ => None,
             }
+        };
+        if let Some(event) = publish {
+            self.downstream.emit(event);
+        }
+        if holding && !self.shared.reconciling.load(Ordering::Acquire) {
+            // The pump ended between the decision to hold and the park, so its own flush ran before
+            // this notice got there. Nothing else is left to release it.
+            self.shared.flush_stranded();
         }
         self.shared.changed.notify_one();
         self.shared

@@ -1,6 +1,14 @@
 //! Bounded per-generation authority, never a best-effort event history.
+//!
+//! The one event a record may carry is its own generation's `room_finished` notice, held between the
+//! owner closing the room and the pump retiring the public record. It is authority state in the same
+//! sense as `started`: bounded by `capacity`, one generation's own notices, dropped with the record,
+//! and handed back to the caller on every path that removes the record without retiring it.
 use super::super::catalog::CachedParticipantIds;
-use rtc_core::{events::RoomProjection, model::RoomInfo};
+use rtc_core::{
+    events::{EngineEvent, RoomProjection},
+    model::RoomInfo,
+};
 use std::{collections::BTreeMap, sync::Arc};
 pub(super) type Key = (String, String);
 struct Record {
@@ -11,6 +19,8 @@ struct Record {
     admitted: std::collections::BTreeSet<(String, String)>,
     admission_errors: BTreeMap<(String, String), crate::service_bus::rpc::RpcError>,
     possibly_cached: CachedParticipantIds,
+    /// `room_finished` notices waiting for this generation's retirement.
+    notices: Vec<EngineEvent>,
 }
 #[derive(Clone)]
 pub(super) struct Snapshot {
@@ -64,6 +74,7 @@ impl Ledger {
                 admitted: Default::default(),
                 admission_errors: Default::default(),
                 possibly_cached: Default::default(),
+                notices: Vec::new(),
             },
         );
         Ok(())
@@ -110,12 +121,32 @@ impl Ledger {
             }
         }
     }
-    pub fn finish(&mut self, room: &RoomInfo) {
+    /// Mark the generation terminal. `notice` is that generation's own `room_finished`: while a live
+    /// record exists it is held here for [`Ledger::acknowledge`] to hand back once the pump has
+    /// retired the public record, so the notice can never describe a room `ListRooms` still answers
+    /// for. Any other case gives the notice straight back to the caller — a generation with no record
+    /// has nothing that would ever release it.
+    pub fn finish(&mut self, room: &RoomInfo, notice: Option<EngineEvent>) -> Option<EngineEvent> {
         self.project(RoomProjection {
             room: room.clone(),
             participants: vec![],
             terminal: true,
         });
+        let notice = notice?;
+        let key = Self::key(room);
+        if !self
+            .records
+            .get(&key)
+            .is_some_and(|record| record.started && record.projection.terminal)
+        {
+            return Some(notice);
+        }
+        self.records
+            .get_mut(&key)
+            .expect("checked above")
+            .notices
+            .push(notice);
+        None
     }
     /// Topics are actually registered before this notification. A completed
     /// store attempt, including an I/O error, permits Go's RTC request worker.
@@ -234,25 +265,40 @@ impl Ledger {
         );
         Some(retired)
     }
-    pub fn acknowledge(&mut self, snapshot: &Snapshot) {
+    /// Returns the notices that retire with the generation, which the caller publishes after the
+    /// public record is gone.
+    pub fn acknowledge(&mut self, snapshot: &Snapshot) -> Vec<EngineEvent> {
         if self.fatal {
-            return;
+            return Vec::new();
         }
         if let Some(record) = self.records.get_mut(&snapshot.key)
             && record.revision == snapshot.revision
         {
             if record.projection.terminal {
-                self.records.remove(&snapshot.key);
-            } else {
-                record.acknowledged = snapshot.revision;
-                record.possibly_cached = snapshot
-                    .projection
-                    .participants
-                    .iter()
-                    .map(|p| (p.identity.0.clone(), p.sid.0.clone()))
-                    .collect();
+                return self
+                    .records
+                    .remove(&snapshot.key)
+                    .map(|record| record.notices)
+                    .unwrap_or_default();
             }
+            record.acknowledged = snapshot.revision;
+            record.possibly_cached = snapshot
+                .projection
+                .participants
+                .iter()
+                .map(|p| (p.identity.0.clone(), p.sid.0.clone()))
+                .collect();
         }
+        Vec::new()
+    }
+    /// Notices belonging to generations this pump will no longer acknowledge. Delaying a notice until
+    /// its room is retired is a window, not a gamble: a pump that fails, times out or loses its owner
+    /// still delivers what it was holding.
+    pub fn drain_notices(&mut self) -> Vec<EngineEvent> {
+        self.records
+            .values_mut()
+            .flat_map(|record| record.notices.drain(..))
+            .collect()
     }
     pub fn unresolved(&self) -> usize {
         self.records
@@ -295,6 +341,12 @@ mod tests {
             },
         }
     }
+    fn finished(room: &RoomInfo) -> EngineEvent {
+        EngineEvent::RoomFinished {
+            room: room.clone(),
+            reason: rtc_core::events::RoomEndReason::IdleTimeout,
+        }
+    }
     #[test]
     fn terminal_old_and_new_same_name_coexist_bounded_without_eviction() {
         let mut l = Ledger::new(2).unwrap();
@@ -302,7 +354,10 @@ mod tests {
         let new = room("same", "RM_new");
         l.reserve(&old).unwrap();
         l.start(&old);
-        l.finish(&old);
+        assert!(
+            l.finish(&old, Some(finished(&old))).is_none(),
+            "the finished generation's own notice waits for its retirement"
+        );
         l.reserve(&new).unwrap();
         l.start(&new);
         assert_eq!(l.len(), 2);
@@ -313,7 +368,11 @@ mod tests {
             .into_iter()
             .find(|s| s.key.1 == "RM_old")
             .unwrap();
-        l.acknowledge(&old_snapshot);
+        assert_eq!(
+            l.acknowledge(&old_snapshot).len(),
+            1,
+            "retiring the old generation is what publishes its notice"
+        );
         assert_eq!(l.len(), 1);
         assert_eq!(l.pending()[0].key.1, "RM_new");
     }
@@ -348,11 +407,15 @@ mod tests {
         }
         assert_eq!(l.len(), 1);
         assert_eq!(l.pending()[0].revision, first.revision);
-        l.finish(&r);
+        assert!(l.finish(&r, Some(finished(&r))).is_none());
         let terminal = l.pending()[0].clone();
         l.project((*first.projection).clone());
         assert!(l.pending()[0].projection.terminal);
-        l.acknowledge(&terminal);
+        assert_eq!(
+            l.acknowledge(&terminal).len(),
+            1,
+            "and the held notice leaves with the generation, never twice"
+        );
         assert_eq!(l.len(), 0);
     }
     #[test]
