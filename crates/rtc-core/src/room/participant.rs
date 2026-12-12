@@ -150,8 +150,10 @@ impl Participant {
         self.info.permission.hidden
     }
 
-    /// Agents, egress and recorders neither count towards `max_participants` nor
-    /// keep a room alive.
+    /// Rust-only capacity accounting: a fixed-source session gets its media from an ingest
+    /// rather than from a two-way room membership, so it is not turned away by
+    /// `max_participants` and it does not consume a slot. Room lifecycle decisions do not use
+    /// this, they use [`Participant::is_grant_dependent`], which is what Go's single predicate is.
     pub fn is_dependent(&self) -> bool {
         matches!(
             self.info.kind,
@@ -164,9 +166,11 @@ impl Participant {
     /// Go `ParticipantImpl.IsDependent` (`pkg/rtc/participant.go:613-621`) verbatim:
     /// participant kind AGENT/EGRESS, or the `agent`/`recorder` token grant. Unlike
     /// [`Participant::is_dependent`] this omits one-shot, which is a Rust-only transport
-    /// capability with no Go counterpart -- Go counts a one-shot-signalling participant
-    /// in `Room.NumParticipants` (`pkg/rtc/room.go:1596-1599`), so the exported count
-    /// must not treat it as dependent.
+    /// capability with no Go counterpart -- one-shot is `transport.Params.UseOneShotSignallingMode`
+    /// in Go (`pkg/rtc/transport.go:324`) and never reaches a room decision, so Go counts a
+    /// one-shot-signalling participant in `Room.NumParticipants` (`pkg/rtc/room.go:1596-1599`),
+    /// stamps `firstJoinedAt` for it (`:470`) and lets it hold the room open in `CloseIfEmpty`
+    /// (`:773-807`).
     pub fn is_grant_dependent(&self) -> bool {
         matches!(
             self.info.kind,

@@ -168,7 +168,11 @@ impl Room {
             last_quality: None,
         };
 
-        if !participant.is_dependent() && self.joined_at_s == 0 {
+        // Go `room.go:470`: `firstJoinedAt` is gated on the grant rule only, so the first
+        // fixed-source publisher puts the room on its `departure_timeout` clock just like an SDK
+        // publisher. Treating a one-shot session as dependent here left the room on the
+        // `empty_timeout` clock instead, which retires it far later (or never).
+        if !participant.is_grant_dependent() && self.joined_at_s == 0 {
             self.joined_at_s = crate::util::unix_s();
         }
         // Go `room.go:485-490`: the first recorder to arrive flips the room's

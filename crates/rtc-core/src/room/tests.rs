@@ -7013,6 +7013,8 @@ mod num_participants_visibility;
 
 mod creation_time_restore;
 
+mod one_shot_room_lifecycle;
+
 #[test]
 fn resolved_room_stream_sync_and_firefox_capability_reach_actual_pc_creation() {
     for sync in [false, true] {

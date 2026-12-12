@@ -438,11 +438,14 @@ impl Room {
     }
 
     /// Idle rules (api-auth-webhook.md §3), evaluated by the runtime every second.
+    ///
+    /// The emptiness test is Go's `IsDependent`, so a fixed-source (WHIP) publisher holds the
+    /// room open exactly like an SDK publisher does; only agents and recorders are exempt.
     pub fn should_close(&self) -> bool {
         if self.closed {
             return false;
         }
-        if self.participants.values().any(|p| !p.is_dependent()) {
+        if self.participants.values().any(|p| !p.is_grant_dependent()) {
             return false;
         }
         let now_s = crate::util::unix_s();

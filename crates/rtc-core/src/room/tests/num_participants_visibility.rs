@@ -233,7 +233,7 @@ fn a_one_shot_participant_is_still_counted() {
     r.take_effects();
     assert!(
         r.participants[&one.sid].is_dependent(),
-        "one-shot is dependent for the Rust-only idle/admission rules"
+        "one-shot is dependent for the Rust-only `max_participants` accounting"
     );
     assert!(
         !r.participants[&one.sid].is_grant_dependent(),
