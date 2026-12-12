@@ -86,6 +86,15 @@ async fn exists(c: &mut MultiplexedConnection, key: &str) -> i64 {
         .unwrap()
 }
 
+async fn hexists(c: &mut MultiplexedConnection, key: &str, field: &str) -> i64 {
+    redis::cmd("HEXISTS")
+        .arg(key)
+        .arg(field)
+        .query_async(&mut *c)
+        .await
+        .unwrap()
+}
+
 /// Sorted (field, value) rows, so no assertion depends on Redis' unordered reply.
 async fn rows(c: &mut MultiplexedConnection, key: &str) -> Vec<(String, Vec<u8>)> {
     let mut pairs: Vec<(String, Vec<u8>)> = redis::cmd("HGETALL")
@@ -435,6 +444,198 @@ async fn a_real_accepted_assignment_writes_the_agent_job_hash() {
         exists(&mut probe, &key).await,
         0,
         "retiring the room is what removes the assignment the worker accepted"
+    );
+
+    app.manager.close_all().await;
+    control.shutdown().await.unwrap();
+    net.shutdown();
+}
+
+/// The write is asynchronous with the retirement on both engines, and the cost is
+/// shared rather than invented here. `room.go:1792-1806` runs `handleNewJobs` on a
+/// goroutine of its own and `roommanager.go:202-211` issues the store deletion from
+/// another, so an availability answer that resolves after the pipeline re-creates
+/// `agent_job:<room>` for a room that no longer exists: the oracle did it 4.79 s after
+/// the release, the candidate 53 ms (`logs/race/race3-go-delete.json`,
+/// `logs/race/race3-rust-delete.json`). Nothing cleans that row afterwards:
+/// `redisstore.go:245-248` returns before the pipeline when the room row is already
+/// gone, so a second `DeleteRoom` is refused with `not_found` on both engines and the
+/// orphan survives (`logs/race/race3-*-deletetwice.json`); only a room of the same name,
+/// retiring, takes a row it never assigned (`logs/race/race3-*-recreate.json`). This leg
+/// pins all three outcomes through the production bridge, with the answer withheld until
+/// the retirement is witnessed.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; real bridge acceptance across a retirement"]
+async fn an_acceptance_that_lands_after_the_retirement_orphans_the_hash() {
+    use crate::agent::registry::{Outbound, Registration};
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (mut app, net) = state(&node).await;
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    app.agents().bind_job_store(control.catalog());
+    let mut probe = probe(&url).await;
+
+    let mut registration = Registration::from_request(
+        "AW_late".into(),
+        1,
+        &pb::RegisterWorkerRequest {
+            agent_name: "late-agent".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    registration.api_key = app.keys.single_api_key().expect("devkey").to_owned();
+    let (tx, mut outgoing) = tokio::sync::mpsc::channel::<Outbound>(4);
+    app.agents().registry.register(registration, tx).unwrap();
+
+    let room = rtc_core::ids::new_sid("late-");
+    let first = control
+        .create_room(pb::CreateRoomRequest {
+            name: room.clone(),
+            node_id: node.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    control
+        .create_dispatch(pb::AgentDispatch {
+            id: rtc_core::ids::new_sid("AD_"),
+            room: room.clone(),
+            agent_name: "late-agent".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = format!("{AGENT_JOB_PREFIX}{room}");
+
+    let offer = tokio::time::timeout(std::time::Duration::from_secs(5), outgoing.recv())
+        .await
+        .expect("the bridge offers the dispatch to the registered worker")
+        .unwrap();
+    let Some(pb::server_message::Message::Availability(availability)) =
+        offer.message.message.clone()
+    else {
+        panic!("expected an availability offer, got {:?}", offer.message)
+    };
+    let job_id = availability
+        .job
+        .as_ref()
+        .expect("offer carries a job")
+        .id
+        .clone();
+    let _ = offer.written.send(Ok(()));
+
+    // A live worker keeps draining its socket, and the bridge only reaches the
+    // store once the assignment that follows the acceptance has been written
+    // back, so this leg reads like one. The pairing shows both engines still
+    // deliver that assignment for the retired room (`assignment_seen` is true on
+    // both sides of `logs/race/race3-*-delete.json`); nothing here depends on
+    // that.
+    tokio::spawn(async move {
+        while let Some(message) = outgoing.recv().await {
+            let _ = message.written.send(Ok(()));
+        }
+    });
+
+    // Retire first, and prove the keyspace saw it before any answer exists. The
+    // worker holds the offer, so the ordering is constructed rather than raced.
+    control
+        .delete_room(pb::DeleteRoomRequest { room: room.clone() })
+        .await
+        .unwrap();
+    assert_eq!(
+        exists(&mut probe, &key).await,
+        0,
+        "nothing was assigned while the room lived"
+    );
+    assert_eq!(
+        hexists(&mut probe, "rooms", &room).await,
+        0,
+        "the room row is gone"
+    );
+
+    app.agents()
+        .registry
+        .availability(
+            "AW_late",
+            pb::AvailabilityResponse {
+                job_id: job_id.clone(),
+                available: true,
+                participant_identity: "late-identity".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let stored = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let rows = rows(&mut probe, &key).await;
+            if !rows.is_empty() {
+                return rows;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an acceptance that arrives after the retirement is written anyway, as on the oracle");
+    assert_eq!(type_of(&mut probe, &key).await, "hash");
+    assert_eq!(
+        pttl_ms(&mut probe, &key).await,
+        -1,
+        "the re-created key carries no expiry, because the writer never set one"
+    );
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].0, job_id);
+    let record = pb::Job::decode(stored[0].1.as_slice()).unwrap();
+    assert!(
+        record.room.is_none(),
+        "the projection is the same for a room that no longer exists"
+    );
+    assert_eq!(
+        record.state.as_ref().expect("state").status,
+        pb::JobStatus::JsRunning as i32
+    );
+    assert_eq!(
+        hexists(&mut probe, "rooms", &room).await,
+        0,
+        "the write does not resurrect the room, only its job hash"
+    );
+
+    let error = control
+        .delete_room(pb::DeleteRoomRequest { room: room.clone() })
+        .await
+        .expect_err("a room the store has forgotten cannot be deleted again");
+    assert_eq!(error.code, "not_found");
+    assert_eq!(
+        exists(&mut probe, &key).await,
+        1,
+        "the refusal happens before the pipeline, so the orphan survives the retry"
+    );
+
+    let again = control
+        .create_room(pb::CreateRoomRequest {
+            name: room.clone(),
+            node_id: node.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_ne!(again.sid, first.sid, "the same name is a new incarnation");
+    assert_eq!(
+        exists(&mut probe, &key).await,
+        1,
+        "opening a room of that name does not erase what the previous one left"
+    );
+    control
+        .delete_room(pb::DeleteRoomRequest { room: room.clone() })
+        .await
+        .unwrap();
+    assert_eq!(
+        exists(&mut probe, &key).await,
+        0,
+        "the retirement is keyed by name, so the new incarnation clears the old row"
     );
 
     app.manager.close_all().await;
