@@ -581,6 +581,53 @@ impl Room {
         }
     }
 
+    /// Make the deferred publications whose fixed Go OnTrack moment has come visible in the
+    /// participant record, without announcing them. The caller emitting its own notice between the
+    /// two halves — the join event at transport-connected, whose payload Go builds from the same
+    /// published set — gets the offer-declared sections while their `track_published` notices still
+    /// follow. Returns what became visible, in declaration order, for
+    /// `announce_promoted_publications`.
+    pub(super) fn promote_ready_deferred_publications(
+        &mut self,
+        sid: &ParticipantSid,
+    ) -> Vec<crate::room::participant::DeferredPublication> {
+        let connected = self.publisher_connected.contains(sid);
+        let ready = {
+            let Some(p) = self.participants.get_mut(sid) else {
+                return Vec::new();
+            };
+            if p.is_disconnected() {
+                return Vec::new();
+            }
+            let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut p.deferred_publications)
+                .into_iter()
+                .partition(|d| connected && !d.needs_rtp);
+            p.deferred_publications = waiting;
+            ready
+        };
+        ready
+            .into_iter()
+            .filter(|d| self.record_publication(sid, &d.info))
+            .collect()
+    }
+
+    /// The notices for `promote_ready_deferred_publications`, held apart from the promotion so the
+    /// caller can place them after its own event.
+    pub(super) fn announce_promoted_publications(
+        &mut self,
+        sid: &ParticipantSid,
+        promoted: Vec<crate::room::participant::DeferredPublication>,
+        now: Instant,
+    ) {
+        for d in promoted {
+            let track_sid = d.info.sid.clone();
+            self.announce_publication(sid, d.info, now);
+            if d.sdp_registered {
+                self.publication_observed(sid, &track_sid, now);
+            }
+        }
+    }
+
     /// Publish deferred publications whose fixed Go OnTrack moment has come: all SDP receivers once
     /// the publisher transport is connected (`first_rtp: None`), or the one track whose first RTP
     /// arrived (`first_rtp: Some(track)`).
@@ -737,24 +784,40 @@ impl Room {
     }
 
     fn publish(&mut self, sid: &ParticipantSid, track: TrackInfo, now: Instant) {
-        let muted = track.muted;
-        let track_sid = track.sid.clone();
+        if !self.record_publication(sid, &track) {
+            return;
+        }
+        self.announce_publication(sid, track, now);
+    }
+
+    /// The synchronous half of a publication in fixed Go: `UpTrackManager.AddPublishedTrack`
+    /// (`participant.go:3730`) makes the track part of the participant, and the publisher flag
+    /// follows it. Returns false when the participant is gone and nothing was recorded.
+    fn record_publication(&mut self, sid: &ParticipantSid, track: &TrackInfo) -> bool {
         {
             let Some(p) = self.participants.get_mut(sid) else {
-                return;
+                return false;
             };
             p.info.tracks.push(track.clone());
             p.info.is_publisher = true;
             p.mark_dirty();
         }
-        if muted {
+        if track.muted {
             self.media(MediaCommand::SetPublisherMuted {
-                track_sid: track_sid.clone(),
+                track_sid: track.sid.clone(),
                 muted: true,
             });
         }
+        self.track_owner.insert(track.sid.clone(), sid.clone());
+        true
+    }
+
+    /// The notice half, which fixed Go runs from the goroutine it spawns at the same moment
+    /// (`participant.go:3574-3605`): the room update, the `track_published` engine event, and the
+    /// subscriptions this track makes possible.
+    fn announce_publication(&mut self, sid: &ParticipantSid, track: TrackInfo, now: Instant) {
+        let track_sid = track.sid.clone();
         self.lifecycle.track_publish_success += 1;
-        self.track_owner.insert(track_sid.clone(), sid.clone());
         // Publisher gets no update for its own publication; others do, now.
         self.broadcast_to_others(sid);
         self.schedule_room_update(now);

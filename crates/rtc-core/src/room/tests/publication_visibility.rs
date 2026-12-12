@@ -287,6 +287,230 @@ fn section_stopped_before_visibility_is_released_without_a_publication() {
     );
 }
 
+/// The WHIP-shaped session the pairing measures: a fixed-source publisher whose offer declared an
+/// audio and a video section, each with the receiver the SDP names, added while the transport has
+/// still not connected. `derive/whip-hold.mjs` holds `replaceTrack(null)` through negotiation, so the
+/// oracle and the candidate both see the sections declared with `outbound-rtp.packetsSent` at zero.
+fn fixed_source_sections() -> (Room, Instant, Joined, TransportId, Vec<TrackInfo>) {
+    let (mut room, now) = room();
+    let mut join = params("whip", 16, true);
+    join.capabilities.one_shot = true;
+    let alice = room.join(join, now).unwrap();
+    let transport = transport_of(&room.take_effects(), &alice.sid, PcRole::Single);
+    for (cid, kind, source) in [
+        ("a0", TrackKind::Audio, TrackSource::Microphone),
+        ("v0", TrackKind::Video, TrackSource::Camera),
+    ] {
+        room.handle_request(
+            &alice.sid,
+            alice.generation,
+            SessionRequest::AddTrack(add_track(cid, kind, source)),
+            now,
+        );
+    }
+    let declared = signals_to(&room.take_effects(), &alice.sid)
+        .into_iter()
+        .filter_map(|event| match event {
+            SignalEvent::TrackPublished { track, .. } => Some(track),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(declared.len(), 2, "both sections were declared");
+    assert_eq!(room.published_track_count(), 0, "neither is visible yet");
+    (room, now, alice, transport, declared)
+}
+
+fn section(
+    alice: &Joined,
+    transport: TransportId,
+    cid: &str,
+    kind: TrackKind,
+    mid: &str,
+    mime: &str,
+    registration: crate::media_api::PublicationRegistration,
+) -> RemoteMedia {
+    RemoteMedia {
+        registration,
+        receiver_ssrc: None,
+        participant: alice.sid.clone(),
+        transport,
+        mid: mid.into(),
+        kind,
+        msid_track_id: cid.into(),
+        rids: vec![],
+        mime_type: mime.into(),
+    }
+}
+
+/// The track list the join notice carried (`media_events.rs:transport_connected` -> `snapshot()`),
+/// which is the body `webhook/events.rs:43-47` marshals into `participant_joined` without stripping.
+fn join_payload(effects: &[Effect]) -> Option<Vec<TrackInfo>> {
+    effects.iter().find_map(|e| match e {
+        Effect::Event(crate::events::EngineEvent::ParticipantJoined { participant, .. }) => {
+            Some(participant.tracks.clone())
+        }
+        _ => None,
+    })
+}
+
+/// The join and the publication notices of one turn, in emission order — the sequence the webhook
+/// queue preserves per event key (`notifier.go:207-225`).
+fn join_notice_order(effects: &[Effect]) -> Vec<&'static str> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Event(crate::events::EngineEvent::ParticipantJoined { .. }) => Some("joined"),
+            Effect::Event(crate::events::EngineEvent::TrackPublished { .. }) => Some("published"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_join_notice_carries_sections_the_offer_declared_before_any_rtp() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    let (mut room, now, alice, transport, declared) = fixed_source_sections();
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(section(
+            &alice,
+            transport,
+            "a0",
+            TrackKind::Audio,
+            "0",
+            "audio/opus",
+            SdpReceiver,
+        )),
+        now,
+    );
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(section(
+            &alice,
+            transport,
+            "v0",
+            TrackKind::Video,
+            "1",
+            "video/VP8",
+            SdpReceiver,
+        )),
+        now,
+    );
+    room.take_effects();
+    connected(&mut room, &alice.sid, transport, now);
+    let effects = room.take_effects();
+    let tracks = join_payload(&effects).expect("the connected primary transport emits the join");
+    let sids = |tracks: &[TrackInfo]| tracks.iter().map(|t| t.sid.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        sids(&tracks),
+        sids(&declared),
+        "fixed Go marshals the join over ToProtoWithVersion (`participant.go:948-1014`), whose track \
+         list is UpTrackManager's published set, and AddPublishedTrack ran synchronously at each \
+         OnTrack moment (`:3730`) — which for these sections is this same transport-connected turn"
+    );
+    assert_eq!(
+        join_notice_order(&effects),
+        vec!["joined", "published", "published"],
+        "only the notice moved relative to the join: Go sends it from the goroutine spawned at the \
+         same moment (`:3574-3605`), so it still lands after it"
+    );
+    assert_eq!(room.published_track_count(), 2);
+}
+
+#[test]
+fn the_join_notice_excludes_sections_whose_publication_waits_for_its_first_rtp() {
+    use crate::media_api::PublicationRegistration::Pending;
+    let (mut room, now, alice, transport, declared) = fixed_source_sections();
+    for (cid, kind, mid, mime) in [
+        ("a0", TrackKind::Audio, "0", "audio/opus"),
+        ("v0", TrackKind::Video, "1", "video/VP8"),
+    ] {
+        room.handle_media_event(
+            MediaEvent::RemoteMediaAdded(section(&alice, transport, cid, kind, mid, mime, Pending)),
+            now,
+        );
+    }
+    room.take_effects();
+    connected(&mut room, &alice.sid, transport, now);
+    let effects = room.take_effects();
+    assert!(
+        join_payload(&effects)
+            .expect("the join still fires")
+            .is_empty(),
+        "pion has not fired OnTrack for an RID or undeclared section, so Go's published set is empty \
+         at the join whatever the offer declared"
+    );
+    assert_eq!(
+        join_notice_order(&effects),
+        vec!["joined"],
+        "and no notice went out either"
+    );
+    for t in &declared {
+        let sid = t.sid.clone();
+        room.handle_media_event(
+            MediaEvent::TrackMediaStarted {
+                track_sid: sid,
+                mime_type: String::new(),
+                layers: vec![],
+            },
+            now,
+        );
+    }
+    let effects = room.take_effects();
+    assert_eq!(
+        join_notice_order(&effects),
+        vec!["published", "published"],
+        "the gate is a delay, not a loss: each section is announced once its RTP arrives"
+    );
+    assert_eq!(room.published_track_count(), 2);
+}
+
+#[test]
+fn the_join_notice_carries_only_the_declared_section_of_a_mixed_offer() {
+    use crate::media_api::PublicationRegistration::{Pending, SdpReceiver};
+    let (mut room, now, alice, transport, _declared) = fixed_source_sections();
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(section(
+            &alice,
+            transport,
+            "a0",
+            TrackKind::Audio,
+            "0",
+            "audio/opus",
+            SdpReceiver,
+        )),
+        now,
+    );
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(section(
+            &alice,
+            transport,
+            "v0",
+            TrackKind::Video,
+            "1",
+            "video/VP8",
+            Pending,
+        )),
+        now,
+    );
+    room.take_effects();
+    connected(&mut room, &alice.sid, transport, now);
+    let effects = room.take_effects();
+    assert_eq!(
+        join_payload(&effects)
+            .expect("the join still fires")
+            .iter()
+            .map(|t| t.kind)
+            .collect::<Vec<_>>(),
+        vec![TrackKind::Audio],
+        "the promotion partitions on the same predicate the release does, section by section"
+    );
+    assert_eq!(join_notice_order(&effects), vec!["joined", "published"]);
+    assert_eq!(
+        room.participants[&alice.sid].deferred_publications.len(),
+        1,
+        "the RTP-gated section stays deferred rather than being published early"
+    );
+}
+
 fn video_metadata_setup(
     rid: &str,
     ssrc: u32,
