@@ -232,17 +232,40 @@ fn a_one_shot_participant_is_still_counted() {
         .unwrap();
     r.take_effects();
     assert!(
-        r.participants[&one.sid].is_dependent(),
-        "one-shot is dependent for the Rust-only `max_participants` accounting"
-    );
-    assert!(
         !r.participants[&one.sid].is_grant_dependent(),
-        "but Go has no one-shot term in IsDependent"
+        "Go has no one-shot term in IsDependent, so this is the only predicate the room has"
     );
     assert_eq!(
         r.info().num_participants,
         1,
         "so a one-shot participant is exported in num_participants"
+    );
+}
+
+/// The exemption half of `IsDependent` is the grants, and only the grants: a publisher whose token
+/// says `agent` holds no slot, so a capped room keeps admitting ordinary members until a
+/// non-dependent one arrives. Measured against the oracle in `logs/pair` (cell E).
+#[test]
+fn a_grant_dependent_publisher_holds_no_capacity_slot() {
+    let (mut r, at) = room();
+    r.info.max_participants = 1;
+    r.join(
+        with_agent_kind(with_one_shot(params("agent", 17, true))),
+        at,
+    )
+    .unwrap();
+    assert_eq!(
+        r.info().num_participants,
+        0,
+        "the agent kind is dependent, so it is outside the count"
+    );
+    r.join(with_one_shot(params("fixed-source", 17, true)), at)
+        .expect("the free slot goes to the next publisher, whoever it is");
+    assert_eq!(r.info().num_participants, 1);
+    assert_eq!(
+        r.join(params("late", 17, true), at).unwrap_err(),
+        JoinError::MaxParticipants,
+        "and once it is taken the room is full for good members, fixed-source ones included"
     );
 }
 

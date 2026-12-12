@@ -3961,25 +3961,41 @@ fn one_shot_named_subscription_waits_for_actual_prepared_media_not_just_request_
 }
 
 #[test]
-fn one_shot_dependent_accounting_does_not_change_sdk_participant_kind_or_capacity() {
-    let (mut room, now) = room();
-    room.info.max_participants = 1;
-    room.join(params("regular", 17, true), now).unwrap();
-    let mut one_shot = params("whip", 17, true);
-    one_shot.capabilities.one_shot = true;
-    let joined = room
-        .join(one_shot, now)
-        .expect("fixed source one-shot is dependent");
+fn one_shot_publishers_are_capacity_members_not_a_different_kind() {
+    let (mut full, now) = room();
+    full.info.max_participants = 1;
+    full.join(params("regular", 17, true), now).unwrap();
+    let mut whip = params("whip", 17, true);
+    whip.capabilities.one_shot = true;
     assert_eq!(
-        room.participants[&joined.sid].info.kind,
-        ParticipantKind::Standard
+        full.join(whip, now).unwrap_err(),
+        JoinError::MaxParticipants,
+        "Go's gate (`room.go:458-468`) asks `IsDependent`, which reads the grants only, so a fixed-source publisher is not excused from a full room"
     );
-    assert!(room.participants[&joined.sid].is_dependent());
-    assert!(matches!(
-        room.join(params("other-regular", 17, true), now),
-        Err(JoinError::MaxParticipants)
-    ));
+
+    let (mut free, now) = room();
+    free.info.max_participants = 1;
+    let mut whip = params("whip", 17, true);
+    whip.capabilities.one_shot = true;
+    let joined = free.join(whip, now).unwrap();
+    assert_eq!(
+        free.participants[&joined.sid].info.kind,
+        ParticipantKind::Standard,
+        "one-shot is a transport capability, never a participant kind"
+    );
+    assert!(
+        !free.participants[&joined.sid].is_grant_dependent(),
+        "and Go's single predicate has no one-shot term"
+    );
+    assert_eq!(free.info().num_participants, 1);
+    assert_eq!(
+        free.join(params("other-regular", 17, true), now)
+            .unwrap_err(),
+        JoinError::MaxParticipants,
+        "the fixed-source publisher is the member that fills the room"
+    );
 }
+
 #[test]
 fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_touching_sdk_metadata()
  {

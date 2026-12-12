@@ -150,27 +150,15 @@ impl Participant {
         self.info.permission.hidden
     }
 
-    /// Rust-only capacity accounting: a fixed-source session gets its media from an ingest
-    /// rather than from a two-way room membership, so it is not turned away by
-    /// `max_participants` and it does not consume a slot. Room lifecycle decisions do not use
-    /// this, they use [`Participant::is_grant_dependent`], which is what Go's single predicate is.
-    pub fn is_dependent(&self) -> bool {
-        matches!(
-            self.info.kind,
-            ParticipantKind::Agent | ParticipantKind::Egress
-        ) || self.info.permission.agent
-            || self.info.permission.recorder
-            || self.capabilities.one_shot
-    }
-
-    /// Go `ParticipantImpl.IsDependent` (`pkg/rtc/participant.go:613-621`) verbatim:
-    /// participant kind AGENT/EGRESS, or the `agent`/`recorder` token grant. Unlike
-    /// [`Participant::is_dependent`] this omits one-shot, which is a Rust-only transport
-    /// capability with no Go counterpart -- one-shot is `transport.Params.UseOneShotSignallingMode`
-    /// in Go (`pkg/rtc/transport.go:324`) and never reaches a room decision, so Go counts a
-    /// one-shot-signalling participant in `Room.NumParticipants` (`pkg/rtc/room.go:1596-1599`),
-    /// stamps `firstJoinedAt` for it (`:470`) and lets it hold the room open in `CloseIfEmpty`
-    /// (`:773-807`).
+    /// Go `ParticipantImpl.IsDependent` (`pkg/rtc/participant.go:613-621`) verbatim, and the only
+    /// dependency predicate the room has: participant kind AGENT/EGRESS, or the `agent`/`recorder`
+    /// token grant. One-shot signalling is a Rust-only transport capability with no Go counterpart
+    /// -- one-shot is `transport.Params.UseOneShotSignallingMode` in Go
+    /// (`pkg/rtc/transport.go:324`), where it gates negotiation, ICE, migration and subscription
+    /// mechanics and never a room decision -- so it neither excuses a join from
+    /// `max_participants` (`pkg/rtc/room.go:458-468`) nor hides a member from
+    /// `Room.NumParticipants` (`pkg/rtc/room.go:1596-1599`), `firstJoinedAt` (`:470`) or
+    /// `CloseIfEmpty` (`:773-807`).
     pub fn is_grant_dependent(&self) -> bool {
         matches!(
             self.info.kind,

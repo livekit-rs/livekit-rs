@@ -44,18 +44,19 @@ impl Room {
         }
 
         let permission = params.grants.video.to_permission();
-        let dependent = params.capabilities.one_shot
-            || matches!(
-                params.grants.kind,
-                ParticipantKind::Agent | ParticipantKind::Egress
-            )
-            || permission.agent
+        // Go gates capacity on the same grants-only `IsDependent` it uses everywhere else
+        // (`pkg/rtc/room.go:458-468`, `pkg/rtc/participant.go:613-621`): a one-shot-signalling
+        // publisher is neither excused from the check nor invisible to the count.
+        let dependent = matches!(
+            params.grants.kind,
+            ParticipantKind::Agent | ParticipantKind::Egress
+        ) || permission.agent
             || permission.recorder;
         if !dependent && self.info.max_participants > 0 {
             let count = self
                 .participants
                 .values()
-                .filter(|p| !p.is_dependent())
+                .filter(|p| !p.is_grant_dependent())
                 .count();
             if count >= self.info.max_participants as usize {
                 return Err(JoinError::MaxParticipants);
