@@ -1,7 +1,7 @@
 //! Fixed service/redisstore.go IO state consumer. Dedicated connection:
 //! WATCH may not share its connection with unrelated command users.
 use super::{error::IoError, preserved::WireValue};
-use crate::redis_endpoint::{RedisEndpoint, SharedConnection};
+use crate::redis_endpoint::{RedisEndpoint, SharedConnection, go_dial_error_text};
 use lk_protocol::livekit as pb;
 use prost::Message;
 use redis::aio::MultiplexedConnection;
@@ -16,6 +16,22 @@ const INGRESS_STATE: &str = "{ingress}_state:";
 const ROOM_INGRESS: &str = "room_{ingress}:";
 const ROOM_EGRESS: &str = "egress:room:";
 
+/// A store command issued while the broker is gone fails the way every go-redis
+/// command does: the client redials and returns that dial's `*net.OpError`, so the
+/// answer reads `dial tcp <addr>: connect: connection refused` — what the pinned
+/// oracle's `ListEgress` returns over a dead store (round c368bi `store_down`).
+/// redis-rs' own text for the same failure is the bare errno (`Connection refused
+/// (os error 61)`), a different string for a caller that branches on it; the same
+/// class as the C43 fix on the server-start ping. A failure that carries a Redis
+/// reply keeps `IoError::redis`'s `CODE detail` shape, and so does a Sentinel
+/// endpoint, which resolves its master per dial and has no static address to name.
+fn redis_store_error(endpoint: &RedisEndpoint, error: redis::RedisError) -> IoError {
+    match (error.is_connection_refusal(), endpoint.dial_address()) {
+        (true, Some(address)) => IoError::ordinary(go_dial_error_text(&error, &address)),
+        _ => IoError::redis(error),
+    }
+}
+
 pub struct IoStore {
     connection: Mutex<SharedConnection>,
     endpoint: RedisEndpoint,
@@ -27,7 +43,10 @@ impl IoStore {
         let config = redis::AsyncConnectionConfig::new()
             .set_connection_timeout(Some(timeout))
             .set_response_timeout(Some(timeout));
-        let connection = endpoint.connect(&config).await.map_err(IoError::redis)?;
+        let connection = endpoint
+            .connect(&config)
+            .await
+            .map_err(|error| redis_store_error(&endpoint, error))?;
         Ok(Self {
             connection: Mutex::new(connection),
             endpoint,
@@ -50,6 +69,11 @@ impl IoStore {
             started: Mutex::new(false),
         }
     }
+    /// Redis failures on this store surface, rendered for the caller that
+    /// branches on the text rather than the code.
+    fn store_error(&self, error: redis::RedisError) -> IoError {
+        redis_store_error(&self.endpoint, error)
+    }
     // Each WATCH transaction owns a fresh connection. Cancelling its future
     // drops that connection rather than leaking WATCH state into another call.
     // A Sentinel endpoint resolves the current master for every transaction.
@@ -60,7 +84,7 @@ impl IoStore {
         self.endpoint
             .watch_connection(&config, key)
             .await
-            .map_err(IoError::redis)
+            .map_err(|error| self.store_error(error))
     }
     /// Run before starting the source sweeper. Only a newer actual server
     /// version overwrites the shared version marker; an existing newer marker
@@ -77,7 +101,7 @@ impl IoStore {
             .arg("livekit_version")
             .query_async(&mut *c)
             .await
-            .map_err(IoError::redis)?;
+            .map_err(|error| self.store_error(error))?;
         if super::version::should_update(existing.as_deref().unwrap_or(""), current_version)
             .map_err(IoError::ordinary)?
         {
@@ -86,7 +110,7 @@ impl IoStore {
                 .arg(current_version)
                 .query_async::<()>(&mut *c)
                 .await
-                .map_err(IoError::redis)?;
+                .map_err(|error| self.store_error(error))?;
         }
         Ok(())
     }
@@ -111,7 +135,7 @@ impl IoStore {
             .arg(&info.egress_id);
         c.ordinary_pipeline(&pipe)
             .await
-            .map_err(|e| IoError::redis(e).context("could not store egress info"))?;
+            .map_err(|e| self.store_error(e).context("could not store egress info"))?;
         Ok(())
     }
     pub async fn load_egress(&self, id: &str) -> Result<pb::EgressInfo, IoError> {
@@ -124,7 +148,7 @@ impl IoStore {
             .arg(id)
             .query_async(&mut *c)
             .await
-            .map_err(IoError::redis)?;
+            .map_err(|error| self.store_error(error))?;
         WireValue::decode(&raw.ok_or_else(IoError::egress_not_found)?)
     }
     pub async fn list_egress(
@@ -148,14 +172,14 @@ impl IoStore {
                 .arg(EGRESS)
                 .query_async(&mut *c)
                 .await
-                .map_err(IoError::redis)?;
+                .map_err(|error| self.store_error(error))?;
             values.into_iter().map(Some).collect()
         } else {
             let ids: Vec<String> = redis::cmd("SMEMBERS")
                 .arg(format!("{ROOM_EGRESS}{room}"))
                 .query_async(&mut *c)
                 .await
-                .map_err(IoError::redis)?;
+                .map_err(|error| self.store_error(error))?;
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
@@ -198,7 +222,7 @@ impl IoStore {
                 .arg(format!("{}|{}", info.room_name, info.ended_at));
             c.ordinary_pipeline(&pipe)
                 .await
-                .map_err(|e| IoError::redis(e).context("could not update egress info"))?;
+                .map_err(|e| self.store_error(e).context("could not update egress info"))?;
         } else {
             redis::cmd("HSET")
                 .arg(EGRESS)
@@ -206,7 +230,7 @@ impl IoStore {
                 .arg(value.encode())
                 .query_async::<i64>(&mut *c)
                 .await
-                .map_err(|e| IoError::redis(e).context("could not update egress info"))?;
+                .map_err(|e| self.store_error(e).context("could not update egress info"))?;
         }
         Ok(())
     }
@@ -217,7 +241,7 @@ impl IoStore {
             .arg(ENDED)
             .query_async(&mut *c)
             .await
-            .map_err(IoError::redis)?;
+            .map_err(|error| self.store_error(error))?;
         let expiry = now_ns.saturating_sub(24 * 60 * 60 * 1_000_000_000);
         for (id, value) in values {
             let (room, ended) = parse_ended(&value)?;
@@ -228,7 +252,9 @@ impl IoStore {
                     .arg(&id);
                 pipe.cmd("HDEL").arg(EGRESS).arg(&id);
                 pipe.cmd("HDEL").arg(ENDED).arg(&id);
-                c.ordinary_pipeline(&pipe).await.map_err(IoError::redis)?;
+                c.ordinary_pipeline(&pipe)
+                    .await
+                    .map_err(|error| self.store_error(error))?;
             }
         }
         Ok(())
@@ -243,14 +269,14 @@ impl IoStore {
             .arg(id)
             .query_async(&mut *c)
             .await
-            .map_err(IoError::redis)?;
+            .map_err(|error| self.store_error(error))?;
         let mut value =
             WireValue::<pb::IngressInfo>::decode(&raw.ok_or_else(IoError::ingress_not_found)?)?;
         let state: Option<Vec<u8>> = redis::cmd("GET")
             .arg(format!("{INGRESS_STATE}{id}"))
             .query_async(&mut *c)
             .await
-            .map_err(IoError::redis)?;
+            .map_err(|error| self.store_error(error))?;
         if let Some(raw) = state {
             let state = WireValue::<pb::IngressState>::decode(&raw)?;
             value.message.state = Some(state.message);
@@ -278,7 +304,7 @@ impl IoStore {
                 .arg(key)
                 .query_async(&mut *c)
                 .await
-                .map_err(IoError::redis)?
+                .map_err(|error| self.store_error(error))?
         };
         self.load_ingress_wire(&id.ok_or_else(IoError::ingress_not_found)?)
             .await
@@ -298,14 +324,14 @@ impl IoStore {
                 .arg(INGRESS)
                 .query_async(&mut *c)
                 .await
-                .map_err(IoError::redis)?;
+                .map_err(|error| self.store_error(error))?;
             values.into_iter().map(|(_, v)| Some(v)).collect()
         } else {
             let ids: Vec<String> = redis::cmd("SMEMBERS")
                 .arg(format!("{ROOM_INGRESS}{room}"))
                 .query_async(&mut *c)
                 .await
-                .map_err(IoError::redis)?;
+                .map_err(|error| self.store_error(error))?;
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
@@ -324,7 +350,7 @@ impl IoStore {
                 .arg(format!("{INGRESS_STATE}{}", value.message.ingress_id))
                 .query_async(&mut *c)
                 .await
-                .map_err(IoError::redis)?;
+                .map_err(|error| self.store_error(error))?;
             if let Some(raw) = state {
                 let state = WireValue::<pb::IngressState>::decode(&raw)?;
                 value.message.state = Some(state.message);
@@ -367,7 +393,7 @@ impl IoStore {
         let raw = value.wire.overlay(&copy).encode_to_vec();
         for _ in 0..5 {
             let mut c = self.transaction_connection(INGRESS).await?;
-            let old = match load_info(&mut c, &info.ingress_id).await {
+            let old = match load_info(&self.endpoint, &mut c, &info.ingress_id).await {
                 Ok(v) => v,
                 Err(e) if e.is_ingress_not_found() => pb::IngressInfo::default(),
                 Err(e) => {
@@ -399,8 +425,10 @@ impl IoStore {
                         .arg(&info.ingress_id);
                 }
             }
-            let result: Option<Vec<redis::Value>> =
-                pipe.query_async(&mut c).await.map_err(IoError::redis)?;
+            let result: Option<Vec<redis::Value>> = pipe
+                .query_async(&mut c)
+                .await
+                .map_err(|error| self.store_error(error))?;
             if result.is_some() {
                 return Ok(());
             }
@@ -428,7 +456,7 @@ impl IoStore {
         let key = format!("{INGRESS_STATE}{id}");
         for _ in 0..5 {
             let mut c = self.transaction_connection(&key).await?;
-            let old = match load_state_optional(&mut c, id).await {
+            let old = match load_state_optional(&self.endpoint, &mut c, id).await {
                 Ok(v) => v.unwrap_or_default(),
                 Err(e) => {
                     unwatch(&mut c).await;
@@ -453,7 +481,7 @@ impl IoStore {
                 .arg(value.encode())
                 .query_async(&mut c)
                 .await
-                .map_err(IoError::redis)?;
+                .map_err(|error| self.store_error(error))?;
             if result.is_some() {
                 return Ok(());
             }
@@ -477,23 +505,28 @@ impl IoStore {
             .arg(format!("{INGRESS_STATE}{}", info.ingress_id));
         pipe.query_async::<Vec<redis::Value>>(&mut *c)
             .await
-            .map_err(|e| IoError::redis(e).context("could not delete ingress info"))?;
+            .map_err(|e| self.store_error(e).context("could not delete ingress info"))?;
         Ok(())
     }
 }
 async fn unwatch(c: &mut MultiplexedConnection) {
     let _ = redis::cmd("UNWATCH").query_async::<()>(c).await;
 }
-async fn load_info(c: &mut MultiplexedConnection, id: &str) -> Result<pb::IngressInfo, IoError> {
+async fn load_info(
+    endpoint: &RedisEndpoint,
+    c: &mut MultiplexedConnection,
+    id: &str,
+) -> Result<pb::IngressInfo, IoError> {
     let raw: Option<Vec<u8>> = redis::cmd("HGET")
         .arg(INGRESS)
         .arg(id)
         .query_async(c)
         .await
-        .map_err(IoError::redis)?;
+        .map_err(|error| redis_store_error(endpoint, error))?;
     decode(raw.ok_or_else(IoError::ingress_not_found)?)
 }
 async fn load_state_optional(
+    endpoint: &RedisEndpoint,
     c: &mut MultiplexedConnection,
     id: &str,
 ) -> Result<Option<pb::IngressState>, IoError> {
@@ -501,7 +534,7 @@ async fn load_state_optional(
         .arg(format!("{INGRESS_STATE}{id}"))
         .query_async(c)
         .await
-        .map_err(IoError::redis)?;
+        .map_err(|error| redis_store_error(endpoint, error))?;
     raw.map(decode).transpose()
 }
 fn decode<T: Message + Default + prost::Name>(raw: Vec<u8>) -> Result<T, IoError> {
@@ -622,6 +655,48 @@ mod tests {
         // writer can never produce one (`{}` of an int64) and Go would surface `strconv`'s.
         assert!(parse_ended("room|a").is_err());
         assert!(parse_ended("").is_err());
+    }
+
+    /// Round c368bi's `store_down` cell: the broker dies while a job is live, so every
+    /// store command fails on its redial, and the pinned oracle's `ListEgress` answers
+    /// `500 unknown` with go-redis' dial line rather than redis-rs' bare errno. No broker
+    /// is needed to hold that shape — the port is bound then dropped, so every dial to it
+    /// is refused — and the two failures that are not a refusal must render exactly as
+    /// before, because callers of this store branch on more than its code.
+    #[tokio::test]
+    async fn a_refused_store_renders_the_go_net_operror() {
+        let refused = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let endpoint = RedisEndpoint::simple(
+            redis::IntoConnectionInfo::into_connection_info(format!("redis://{refused}/")).unwrap(),
+        );
+        let Err(error) = IoStore::connect(endpoint.clone(), Duration::from_secs(2)).await else {
+            panic!("a refused store must not connect");
+        };
+        assert_eq!(error.code, "unknown");
+        assert_eq!(
+            error.message,
+            format!("dial tcp {refused}: connect: connection refused"),
+            "the store surface names the dialled address, as Go's net.OpError does"
+        );
+        // Only the refusal changes shape: a failure with a Redis reply, and a timeout,
+        // keep the rendering the store's own families are written against.
+        for error in [
+            redis::RedisError::from((
+                redis::ErrorKind::UnexpectedReturnType,
+                "WRONGTYPE",
+                "bad".to_owned(),
+            )),
+            redis::RedisError::from((redis::ErrorKind::Io, "timed out")),
+        ] {
+            assert_eq!(
+                redis_store_error(&endpoint, error.clone()).message,
+                IoError::redis(error).message,
+                "the new branch is keyed on the refusal alone"
+            );
+        }
     }
 }
 

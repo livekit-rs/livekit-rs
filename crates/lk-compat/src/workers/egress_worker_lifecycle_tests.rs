@@ -2227,6 +2227,350 @@ async fn egress_products_outside_the_pin_survive_the_store_and_both_reads() {
     }
 }
 
+/// One webhook delivery, sampled from inside the server's own notify path.
+#[derive(Clone)]
+struct Delivery {
+    event: &'static str,
+    facts: Vec<redis::Value>,
+}
+
+/// A recorder that reads the store *while* it is handed the event. This is the figure
+/// round c368bi took from the oracle's webhook sink, and the only shape that can say
+/// whether a server stores before it notifies or notifies before it stores: a read issued
+/// after the call returns only sees the final state. The read blocks because
+/// `IoEvents::notify` is synchronous — it runs on a throwaway thread with its own runtime,
+/// so the delivery path is never re-entered — and on a fresh connection, so nothing the
+/// store has in flight can reorder underneath it.
+struct Probing {
+    url: String,
+    seen: Mutex<Vec<Delivery>>,
+}
+
+impl Probing {
+    fn new(url: String) -> Arc<Self> {
+        Arc::new(Self {
+            url,
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn deliveries(&self) -> Vec<Delivery> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn kinds(&self) -> Vec<&'static str> {
+        self.deliveries().iter().map(|row| row.event).collect()
+    }
+
+    fn read(&self, argv: &[&[&str]]) -> Vec<redis::Value> {
+        let url = self.url.clone();
+        let argv: Vec<Vec<String>> = argv
+            .iter()
+            .map(|command| command.iter().map(|arg| (*arg).to_owned()).collect())
+            .collect();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the probe owns a runtime");
+            runtime.block_on(async move {
+                let client = redis::Client::open(url.as_str()).expect("the owned url parses");
+                let mut c = client
+                    .get_multiplexed_async_connection()
+                    .await
+                    .expect("the owned broker answers the probe");
+                let mut out = Vec::with_capacity(argv.len());
+                for command in &argv {
+                    let mut cmd = redis::cmd(command[0].as_str());
+                    for arg in &command[1..] {
+                        cmd.arg(arg);
+                    }
+                    out.push(cmd.query_async(&mut c).await.unwrap_or(redis::Value::Nil));
+                }
+                out
+            })
+        })
+        .join()
+        .expect("the probe thread")
+    }
+}
+
+impl IoEvents for Probing {
+    fn notify(&self, event: IoEvent) {
+        let (kind, info) = match &event {
+            IoEvent::EgressStarted(info) => ("started", info),
+            IoEvent::EgressUpdated(info) => ("updated", info),
+            IoEvent::EgressEnded(info) => ("ended", info),
+            IoEvent::EgressEndedWithoutAnalytics(info) => ("ended_without_analytics", info),
+            _ => return,
+        };
+        let id = info.egress_id.as_str();
+        let index = format!("egress:room:{}", info.room_name);
+        let facts = self.read(&[
+            &["HLEN", "egress"],
+            &["HLEN", "ended_egress"],
+            &["SCARD", index.as_str()],
+            &["HGET", "egress", id],
+            &["HGET", "ended_egress", id],
+        ]);
+        self.seen
+            .lock()
+            .unwrap()
+            .push(Delivery { event: kind, facts });
+    }
+}
+
+fn as_int(value: &redis::Value) -> i64 {
+    match value {
+        redis::Value::Int(number) => *number,
+        redis::Value::BulkString(bytes) => String::from_utf8_lossy(bytes).parse().unwrap_or(-1),
+        _ => -1,
+    }
+}
+
+fn as_bytes(value: &redis::Value) -> Vec<u8> {
+    match value {
+        redis::Value::BulkString(bytes) => bytes.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Return the owned database to the empty state `owned_store` insists on entering with.
+async fn drain_owned_store(redis: &mut redis::aio::MultiplexedConnection, room: &str) {
+    redis::cmd("DEL")
+        .arg("egress")
+        .arg("ended_egress")
+        .arg(format!("egress:room:{room}"))
+        .query_async::<i64>(redis)
+        .await
+        .unwrap();
+    assert_eq!(
+        redis::cmd("DBSIZE")
+            .query_async::<i64>(redis)
+            .await
+            .unwrap(),
+        0,
+        "the owned database is empty again"
+    );
+}
+
+/// Round c368bi paired the automatic-recording chain's webhook stream against the store as
+/// it stood at each delivery, and every race-free cell agreed: no notification ever
+/// described a record the broker did not already hold. On the candidate that is the shape
+/// of `io_service.rs:83-85` (store, then notify) and `:96-101` (store, then notify), which
+/// mirror `ioservice.go:101` then `:107`, and the telemetry call that runs after the HSET
+/// at `redisstore.go:360-374`. This row is that claim sampled from inside the delivery
+/// path rather than after it: for the create and for each update status the hash entry, the
+/// room index and the ended marker are already in place when `notify` runs, and the stored
+/// bytes are the bytes of the projection the event carries.
+#[tokio::test]
+#[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis database"]
+async fn no_egress_notification_describes_a_record_the_store_does_not_hold_yet() {
+    let (store, mut redis) = owned_store().await;
+    let events = Probing::new(std::env::var("WORKERS_REDIS_URL").unwrap());
+    let io = IoInfo::new(
+        Some(store),
+        events.clone(),
+        Arc::new(CatalogSipCallbacks::new(None)),
+    );
+    let legs = [
+        (true, pb::EgressStatus::EgressStarting, "started", 0_i64),
+        (false, pb::EgressStatus::EgressActive, "updated", 0),
+        (false, pb::EgressStatus::EgressEnding, "updated", 0),
+        (
+            false,
+            pb::EgressStatus::EgressComplete,
+            "ended",
+            1_700_000_009_000_000_000,
+        ),
+    ];
+    for (is_create, status, want, ended_at) in legs {
+        let value = WireValue::from_message(pb::EgressInfo {
+            egress_id: "EG_bi_pair".into(),
+            room_id: "RM_bi_pair".into(),
+            room_name: "bi-pair".into(),
+            status: status as i32,
+            started_at: 1_700_000_000_000_000_000,
+            ended_at,
+            ..Default::default()
+        });
+        let sent = value.encode();
+        if is_create {
+            io.create_egress_wire(value).await.unwrap();
+        } else {
+            io.update_egress_wire(value).await.unwrap();
+        }
+        let last = events
+            .deliveries()
+            .last()
+            .expect("the notification reached the delivery path")
+            .clone();
+        assert_eq!(last.event, want, "{status:?}: which event fired");
+        assert_eq!(
+            as_int(&last.facts[0]),
+            1,
+            "{status:?}: the record is in the hash"
+        );
+        assert_eq!(
+            as_int(&last.facts[1]),
+            i64::from(ended_at != 0),
+            "{status:?}: the ended marker arrives with the terminal write and never before"
+        );
+        assert_eq!(
+            as_int(&last.facts[2]),
+            1,
+            "{status:?}: the room index already resolves the job"
+        );
+        assert_eq!(
+            as_bytes(&last.facts[3]),
+            sent,
+            "{status:?}: the bytes on disk are the bytes the event carries"
+        );
+        assert_eq!(
+            if ended_at == 0 {
+                Vec::new()
+            } else {
+                format!("bi-pair|{ended_at}").into_bytes()
+            },
+            as_bytes(&last.facts[4]),
+            "{status:?}: the ended value is `roomName|endedAt`"
+        );
+    }
+    assert_eq!(
+        events.kinds(),
+        ["started", "updated", "updated", "ended"],
+        "exactly one notification per store write, in the order the writes were issued"
+    );
+    drain_owned_store(&mut redis, "bi-pair").await;
+}
+
+/// The other half of what round c368bi found, and the reason a whole oracle leg can show no
+/// `egress_started` at all: when a status report reaches the store before the launcher's own
+/// `CreateEgress`, that create finds the record through `IOInfo|GetEgress` and returns
+/// without writing *and without notifying* (`ioservice.go:96-99`; `io_service.rs:80-82`).
+/// `redisstore.go:360-374` is the only writer of `egress:room:<name>`, so the job keeps the
+/// projection the report wrote, stays outside the room index, and is invisible to the room
+/// branch of `ListEgress` — which reads `SMEMBERS` — for the whole retention day even after
+/// the terminal write has added its `ended_egress` marker, while the id branch still
+/// resolves it. Measured identically on both engines (`worker_create_off`, `update_none`).
+#[tokio::test]
+#[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis database"]
+async fn a_status_report_ahead_of_the_create_is_never_replayed_and_stays_unindexed() {
+    let (store, mut redis) = owned_store().await;
+    let events = Probing::new(std::env::var("WORKERS_REDIS_URL").unwrap());
+    let io = IoInfo::new(
+        Some(store),
+        events.clone(),
+        Arc::new(CatalogSipCallbacks::new(None)),
+    );
+    let reported = WireValue::from_message(pb::EgressInfo {
+        egress_id: "EG_bi_orphan".into(),
+        room_id: "RM_bi_orphan".into(),
+        room_name: "bi-orphan".into(),
+        status: pb::EgressStatus::EgressActive as i32,
+        started_at: 1_700_000_000_000_000_000,
+        ..Default::default()
+    });
+    let reported_bytes = reported.encode();
+    io.update_egress_wire(reported).await.unwrap();
+    // The launcher's create arrives late, carrying its own earlier projection.
+    io.create_egress_wire(WireValue::from_message(pb::EgressInfo {
+        egress_id: "EG_bi_orphan".into(),
+        room_name: "bi-orphan".into(),
+        status: pb::EgressStatus::EgressStarting as i32,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        events.kinds(),
+        ["updated"],
+        "the suppressed create emits no egress_started at all"
+    );
+    assert_eq!(
+        redis::cmd("HGET")
+            .arg("egress")
+            .arg("EG_bi_orphan")
+            .query_async::<Vec<u8>>(&mut redis)
+            .await
+            .unwrap(),
+        reported_bytes,
+        "the late create does not clobber the projection the report wrote"
+    );
+    assert_eq!(
+        redis::cmd("SCARD")
+            .arg("egress:room:bi-orphan")
+            .query_async::<i64>(&mut redis)
+            .await
+            .unwrap(),
+        0,
+        "the record stays unindexed: only the create writes that set"
+    );
+    assert_eq!(
+        io.list_egress_wire(pb::ListEgressRequest {
+            room_name: "bi-orphan".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .wire
+        .repeated("items")
+        .len(),
+        0,
+        "the room branch reads the index, so it cannot see the job"
+    );
+    assert_eq!(
+        io.get_egress_wire("EG_bi_orphan").await.unwrap().encode(),
+        reported_bytes,
+        "the id branch reads the hash, and does"
+    );
+    io.update_egress_wire(WireValue::from_message(pb::EgressInfo {
+        egress_id: "EG_bi_orphan".into(),
+        room_name: "bi-orphan".into(),
+        status: pb::EgressStatus::EgressComplete as i32,
+        started_at: 1_700_000_000_000_000_000,
+        ended_at: 1_700_000_009_000_000_000,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        events.kinds(),
+        ["updated", "ended"],
+        "the terminal report is delivered on its own; the suppressed start is never made up"
+    );
+    assert_eq!(
+        redis::cmd("HLEN")
+            .arg("ended_egress")
+            .query_async::<i64>(&mut redis)
+            .await
+            .unwrap(),
+        1,
+        "the terminal write adds the ended marker"
+    );
+    assert_eq!(
+        redis::cmd("SCARD")
+            .arg("egress:room:bi-orphan")
+            .query_async::<i64>(&mut redis)
+            .await
+            .unwrap(),
+        0,
+        "and never repairs the room index"
+    );
+    assert_eq!(
+        as_int(
+            &events
+                .deliveries()
+                .last()
+                .expect("the terminal delivery was sampled")
+                .facts[2]
+        ),
+        0,
+        "even the terminal webhook is handed a job the room index does not hold"
+    );
+    drain_owned_store(&mut redis, "bi-orphan").await;
+}
+
 /// An owned, empty Redis database: never the user's broker.
 async fn owned_store() -> (Arc<IoStore>, redis::aio::MultiplexedConnection) {
     assert!(
