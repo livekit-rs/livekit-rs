@@ -1202,6 +1202,284 @@ mod extra_tests {
         assert_eq!(n.dropped_count(), 0);
     }
 
+    #[tokio::test]
+    async fn a_signed_body_carries_exactly_the_key_inventory_the_oracle_legs_signed() {
+        // BN filed 46 `closeev` bodies and BP filed the key inventories of 62 auto-egress legs,
+        // and the two engines agree on them leaf for leaf. That agreement is Google's seen-field
+        // rule rather than any list either engine keeps, so the rule belongs on the sink that
+        // signs: over the shapes those legs recorded, an audio `track_published` body carries no
+        // `type`/`width`/`height`/`layers` and no `isPublisher`, the same event for a video track
+        // carries them, and an `egress_ended` info keeps exactly the eight keys BP's
+        // `egress_keys` column names.
+        let mut server = server().await;
+        let n =
+            WebhookNotifier::new(&config(vec![server.url.clone()], "key"), keys(), false).unwrap();
+        let audio_track = pb::TrackInfo {
+            sid: "TR_audio".into(),
+            r#type: lk_protocol::livekit::TrackType::Audio as i32,
+            name: "synthesized-microphone".into(),
+            source: lk_protocol::livekit::TrackSource::Microphone as i32,
+            stream: "camera".into(),
+            mime_type: "audio/opus".into(),
+            mid: "1".into(),
+            disable_dtx: true,
+            audio_features: vec![lk_protocol::livekit::AudioTrackFeature::TfNoDtx as i32],
+            backup_codec_policy: lk_protocol::livekit::BackupCodecPolicy::Simulcast as i32,
+            codecs: vec![pb::SimulcastCodecInfo {
+                cid: "cid-audio".into(),
+                mid: "1".into(),
+                mime_type: "audio/opus".into(),
+                video_layer_mode: lk_protocol::livekit::video_layer::Mode::OneSpatialLayerPerStream
+                    as i32,
+                ..Default::default()
+            }],
+            version: Some(lk_protocol::livekit::TimedVersion {
+                unix_micro: 1_797_069_253_050_110,
+                ticks: 0,
+            }),
+            ..Default::default()
+        };
+        n.notify_webhook(pb::WebhookEvent {
+            event: "track_published".into(),
+            room: Some(pb::Room {
+                name: "cls-del".into(),
+                sid: "RM_del".into(),
+                ..Default::default()
+            }),
+            participant: Some(pb::ParticipantInfo {
+                identity: "pub-del".into(),
+                sid: "PA_del".into(),
+                ..Default::default()
+            }),
+            track: Some(audio_track.clone()),
+            ..Default::default()
+        });
+        let mut video = audio_track.clone();
+        video.sid = "TR_video".into();
+        video.r#type = lk_protocol::livekit::TrackType::Video as i32;
+        video.name = "synthesized-camera".into();
+        video.source = lk_protocol::livekit::TrackSource::Camera as i32;
+        video.mime_type = "video/VP8".into();
+        video.mid = "0".into();
+        video.width = 640;
+        video.height = 360;
+        // The oracle's layer entry is a message, so it is written; inside it only the ssrc has
+        // a value, and the quality/width/height/bitrate that ride along are not.
+        let layer = lk_protocol::livekit::VideoLayer {
+            ssrc: 1_719_911_188,
+            ..Default::default()
+        };
+        video.layers = vec![layer.clone()];
+        video.codecs = vec![pb::SimulcastCodecInfo {
+            cid: "cid-video".into(),
+            mid: "0".into(),
+            mime_type: "video/VP8".into(),
+            video_layer_mode: lk_protocol::livekit::video_layer::Mode::OneSpatialLayerPerStream
+                as i32,
+            layers: vec![layer],
+            ..Default::default()
+        }];
+        video.backup_codec_policy =
+            lk_protocol::livekit::BackupCodecPolicy::PreferRegression as i32;
+        n.notify_webhook(pb::WebhookEvent {
+            event: "track_published".into(),
+            room: Some(pb::Room {
+                name: "cls-del".into(),
+                sid: "RM_del".into(),
+                ..Default::default()
+            }),
+            participant: Some(pb::ParticipantInfo {
+                identity: "pub-del".into(),
+                sid: "PA_del".into(),
+                state: lk_protocol::livekit::participant_info::State::Active as i32,
+                is_publisher: true,
+                joined_at: 1_797_069_252,
+                permission: Some(pb::ParticipantPermission::default()),
+                ..Default::default()
+            }),
+            track: Some(video),
+            ..Default::default()
+        });
+        n.notify_webhook(pb::WebhookEvent {
+            event: "egress_ended".into(),
+            room: Some(pb::Room {
+                name: "cls-del".into(),
+                sid: "RM_del".into(),
+                ..Default::default()
+            }),
+            egress_info: Some(pb::EgressInfo {
+                egress_id: "EG_inv".into(),
+                room_id: "RM_del".into(),
+                room_name: "cls-del".into(),
+                status: lk_protocol::livekit::EgressStatus::EgressComplete as i32,
+                source_type: lk_protocol::livekit::EgressSourceType::Web as i32,
+                started_at: 1_797_036_619_109_253_000,
+                ended_at: 1_797_036_619_363_362_000,
+                file_results: vec![pb::FileInfo {
+                    filename: "room_composite-EG_inv-12665772879.mp4".into(),
+                    started_at: 1_797_036_619_109_253_000,
+                    ended_at: 1_797_036_619_363_362_000,
+                    duration: 254_140_000,
+                    size: 91_744,
+                    ..Default::default()
+                }],
+                request: Some(pb::egress_info::Request::RoomComposite(
+                    pb::RoomCompositeEgressRequest {
+                        room_name: "cls-del".into(),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        n.stop(true).await;
+        let mut bodies = Vec::new();
+        while let Ok(capture) = server.rx.try_recv() {
+            bodies.push(verify(&capture, "key", "secret"));
+        }
+        assert_eq!(bodies.len(), 3, "one body per notify_webhook");
+        // The two track bodies ride the room's queue under one `EventKey` and the egress body
+        // another (`notifier.go:207-225`), so the rows are read by what they describe rather
+        // than by the order they arrived in.
+        let pick = |want: &dyn Fn(&serde_json::Value) -> bool| -> serde_json::Value {
+            bodies
+                .iter()
+                .find(|b| want(b))
+                .cloned()
+                .unwrap_or_else(|| panic!("no body of the expected shape in {bodies:?}"))
+        };
+        let audio = pick(&|b| b["track"]["sid"] == "TR_audio");
+        let video = pick(&|b| b["track"]["sid"] == "TR_video");
+        let egress = pick(&|b| b["event"] == "egress_ended");
+        let inventory = |value: &serde_json::Value| -> Vec<String> {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let field = |value: &serde_json::Value, path: &str| -> Vec<String> {
+            let mut node = value;
+            for part in path.split('.') {
+                node = match part.parse::<usize>() {
+                    Ok(i) => &node[i],
+                    Err(_) => &node[part],
+                };
+            }
+            inventory(node)
+        };
+        assert_eq!(
+            inventory(&audio),
+            ["createdAt", "event", "id", "participant", "room", "track"]
+        );
+        assert_eq!(field(&audio, "room"), ["name", "sid"]);
+        assert_eq!(
+            field(&audio, "participant"),
+            ["identity", "sid"],
+            "JOINING, a false `is_publisher` and an unset `permission` are all implicit, which is
+             why BN's audio legs show the identity and the sid and nothing else"
+        );
+        assert_eq!(
+            field(&audio, "track"),
+            [
+                "audioFeatures",
+                "backupCodecPolicy",
+                "codecs",
+                "disableDtx",
+                "mid",
+                "mimeType",
+                "name",
+                "sid",
+                "source",
+                "stream",
+                "version"
+            ],
+            "no type/width/height/layers: an audio track has nothing to say about them"
+        );
+        assert_eq!(
+            field(&audio, "track.codecs.0"),
+            ["cid", "mid", "mimeType", "videoLayerMode"]
+        );
+        assert_eq!(audio["track"]["backupCodecPolicy"], "SIMULCAST");
+        assert_eq!(
+            audio["track"]["version"],
+            serde_json::json!({"unixMicro": "1797069253050110"}),
+            "64-bit clocks ride as strings, which is why a clock kept as a string stays one"
+        );
+        assert_eq!(
+            field(&video, "participant"),
+            [
+                "identity",
+                "isPublisher",
+                "joinedAt",
+                "permission",
+                "sid",
+                "state"
+            ],
+        );
+        assert_eq!(
+            video["participant"]["permission"],
+            serde_json::json!({}),
+            "a present message is an active case, so an all-default permission is still `{{}}`"
+        );
+        assert_eq!(
+            field(&video, "track"),
+            [
+                "audioFeatures",
+                "codecs",
+                "disableDtx",
+                "height",
+                "layers",
+                "mid",
+                "mimeType",
+                "name",
+                "sid",
+                "source",
+                "stream",
+                "type",
+                "version",
+                "width"
+            ],
+            "the same message one notch away from the default spells its fields by name and drops
+             `backupCodecPolicy`, which has fallen back to `PREFER_REGRESSION`"
+        );
+        assert_eq!(video["track"]["type"], "VIDEO");
+        assert_eq!(video["track"]["width"], 640);
+        assert_eq!(video["track"]["layers"][0]["ssrc"], 1_719_911_188);
+        assert_eq!(inventory(&video["track"]["layers"][0]), ["ssrc"]);
+        assert_eq!(
+            inventory(&egress),
+            ["createdAt", "egressInfo", "event", "id", "room"]
+        );
+        assert_eq!(
+            field(&egress, "egressInfo"),
+            [
+                "egressId",
+                "endedAt",
+                "fileResults",
+                "roomComposite",
+                "roomId",
+                "roomName",
+                "startedAt",
+                "status"
+            ],
+            "a web source, an empty `details`, a zero retry budget and an untouched deprecated
+             `result` are absent, while the active `request` case is written even so"
+        );
+        assert_eq!(field(&egress, "egressInfo.roomComposite"), ["roomName"]);
+        assert_eq!(
+            field(&egress, "egressInfo.fileResults.0"),
+            ["duration", "endedAt", "filename", "size", "startedAt"]
+        );
+        assert_eq!(egress["egressInfo"]["status"], "EGRESS_COMPLETE");
+        assert_eq!(egress["egressInfo"]["startedAt"], "1797036619109253000");
+        assert_eq!(
+            egress["room"],
+            serde_json::json!({"name": "cls-del", "sid": "RM_del"})
+        );
+        assert_eq!(n.delivered_count(), 3);
+        assert_eq!(n.dropped_count(), 0);
+    }
+
     /// Oracle run behind this row (scenario `isolation-slow` of the probe in `/tmp/c368z-go`):
     /// five events for one room, `urls = [slow5, fast]`. Every `fast` hook came back at
     /// 0.003/0.022/0.043/0.064/0.085 s with `send_duration_s: 0`, while `slow5` held its worker
