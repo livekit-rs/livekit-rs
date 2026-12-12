@@ -74,7 +74,7 @@ impl Room {
         }
         self.signal(sid, SignalEvent::DataTrackPublished(info.clone()));
         self.broadcast_participant(sid, false, now);
-        self.schedule_room_update(now);
+        self.mark_room_dirty(false, now);
         let subscribers: Vec<_> = self
             .participants
             .iter()
@@ -148,7 +148,7 @@ impl Room {
             self.send_data_handles(&subscriber);
         }
         self.broadcast_participant(sid, false, now);
-        self.schedule_room_update(now);
+        self.mark_room_dirty(false, now);
     }
 
     pub(super) fn remove_published_data_tracks(&mut self, sid: &ParticipantSid, now: Instant) {

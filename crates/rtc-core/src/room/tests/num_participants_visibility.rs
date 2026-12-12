@@ -286,7 +286,7 @@ fn the_room_update_reaching_a_client_carries_the_filtered_count() {
 
     // Debounced push: an agent arrival leaves ActiveRecording alone, so Go would refresh
     // the proxy on its interval (`room.go:68`, `protoproxy.go:151-157`) and Rust waits out
-    // ROOM_UPDATE_DEBOUNCE.
+    // ROOM_UPDATE_INTERVAL.
     let (mut r, at) = room();
     let alice = r.join(params("alice", 17, true), at).unwrap();
     r.join(with_agent_kind(params("agent", 17, true)), at)

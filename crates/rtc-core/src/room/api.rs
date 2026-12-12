@@ -430,12 +430,14 @@ impl Room {
     }
 
     /// Empty metadata is allowed and clears it.
-    pub fn api_update_metadata(&mut self, metadata: String) -> RoomInfo {
+    pub fn api_update_metadata(&mut self, metadata: String, now: Instant) -> RoomInfo {
         if self.info.metadata != metadata {
             self.info.metadata = metadata;
             self.info.version.advance();
         }
-        self.broadcast_room_update();
+        // Go `Room.SetMetadata` marks the proxy dirty with immediate=true (`room.go:845-852`),
+        // which is the refresh itself rather than a wait for the next tick.
+        self.mark_room_dirty(true, now);
         self.info()
     }
 

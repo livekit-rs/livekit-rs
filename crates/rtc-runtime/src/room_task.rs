@@ -928,7 +928,7 @@ impl RoomTask {
                 self.project_directory();
             }
             ApiCall::UpdateMetadata(metadata, reply) => {
-                let result = self.room.api_update_metadata(metadata);
+                let result = self.room.api_update_metadata(metadata, now);
                 self.project_directory();
                 let _ = reply.send(result);
             }

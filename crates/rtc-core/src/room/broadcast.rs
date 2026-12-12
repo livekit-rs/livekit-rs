@@ -144,8 +144,9 @@ impl Room {
         }
     }
 
-    pub(super) fn broadcast_room_update(&mut self) {
-        let room = self.info();
+    /// Go `Room.sendRoomUpdate` (`room.go:854-867`): the one object the proxy just rebuilt, to
+    /// every participant that is ready and not disconnected.
+    pub(super) fn send_room_update(&mut self, room: RoomInfo) {
         let ready: Vec<ParticipantSid> = self
             .participants
             .iter()

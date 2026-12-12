@@ -49,8 +49,9 @@ pub const PING_INTERVAL_S: i32 = 5;
 pub const PING_TIMEOUT_S: i32 = 15;
 /// Non-publisher participant updates are batched and flushed at this interval.
 const UPDATE_BATCH_INTERVAL: Duration = Duration::from_secs(3);
-/// RoomUpdate for participant count changes is debounced.
-const ROOM_UPDATE_DEBOUNCE: Duration = Duration::from_secs(5);
+/// Go `roomUpdateInterval` (`pkg/rtc/room.go:68`): the shortest spacing between two room
+/// publishes, measured from the publish that last changed the object.
+const ROOM_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 /// A participant must reach ACTIVE within this time.
 const JOIN_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a transport failure the participant is closed unless it resumes.
@@ -109,7 +110,13 @@ pub struct Room {
     batch_pending: Vec<ParticipantSid>,
     participant_update_sizer: Option<Arc<dyn ParticipantUpdateSizer>>,
     next_batch_flush: Instant,
-    room_update_due: Option<Instant>,
+    /// Go `protoProxy.dirty` (`protoproxy.go:37`): a change is waiting for the window to run out.
+    room_update_dirty: bool,
+    /// Go `protoProxy.refreshedAt` (`:38`): when the room object last changed under a push.
+    room_refreshed_at: Instant,
+    /// Go `protoProxy.message` (`:30`): what that push carried, so a rebuild that equals it
+    /// notifies nobody (`:123-131`).
+    room_proto_cache: Option<RoomInfo>,
     /// Last quantized level sent per active speaker.
     speakers: BTreeMap<ParticipantSid, f32>,
     /// `simulate speaker_update`: inactive speaker updates due at the given time.
@@ -245,7 +252,9 @@ impl Room {
             data_packets_in: 0,
             participant_update_sizer: None,
             next_batch_flush: now + UPDATE_BATCH_INTERVAL,
-            room_update_due: None,
+            room_update_dirty: false,
+            room_refreshed_at: now,
+            room_proto_cache: None,
             speakers: BTreeMap::new(),
             simulated_speaker_clears: Vec::new(),
             publication_monitors: BTreeMap::new(),
@@ -257,7 +266,11 @@ impl Room {
             sync_streams,
             playout_delay,
         };
+        // Go seeds the proxy cache and its clock without notifying: `performUpdate(true,
+        // time.Now())` runs inside `NewProtoProxy` (`protoproxy.go:55`), so the window that the
+        // first change is measured against opens with the room.
         let snapshot = room.info();
+        room.room_proto_cache = Some(snapshot.clone());
         room.effects
             .push(Effect::Event(EngineEvent::RoomStarted { room: snapshot }));
         room
@@ -355,9 +368,10 @@ impl Room {
             self.flush_batched_updates();
             self.next_batch_flush = now + UPDATE_BATCH_INTERVAL;
         }
-        if self.room_update_due.is_some_and(|t| now >= t) {
-            self.room_update_due = None;
-            self.broadcast_room_update();
+        // Go's ticker branch (`protoproxy.go:151-157`): the tick only refreshes while something
+        // is dirty and the window since the last changed push has run out.
+        if self.room_update_dirty && now - self.room_refreshed_at >= ROOM_UPDATE_INTERVAL {
+            self.refresh_room_update(now);
         }
         let due: Vec<ParticipantSid> = {
             let (due, pending): (Vec<_>, Vec<_>) =
@@ -411,8 +425,8 @@ impl Room {
         if !self.publication_monitors.is_empty() || !self.subscription_monitors.is_empty() {
             next = next.min(self.next_error_supervision);
         }
-        if let Some(t) = self.room_update_due {
-            next = next.min(t);
+        if self.room_update_dirty {
+            next = next.min(self.room_refreshed_at + ROOM_UPDATE_INTERVAL);
         }
         for (at, _) in &self.simulated_speaker_clears {
             next = next.min(*at);
@@ -505,24 +519,32 @@ impl Room {
         self.signal(sid, SignalEvent::Leave { reason, action });
     }
 
-    fn schedule_room_update(&mut self, now: Instant) {
-        if self.room_update_due.is_none() {
-            self.room_update_due = Some(now + ROOM_UPDATE_DEBOUNCE);
+    /// Go `protoProxy.MarkDirty(immediate)` (`protoproxy.go:62-80`): the mark always sets `dirty`,
+    /// and the refresh runs at once only when the change is immediate or the window since the last
+    /// changed push has already elapsed. Otherwise the next tick past the window picks it up, so
+    /// when a change arrives does not move the cadence, only whether there is one pending.
+    fn mark_room_dirty(&mut self, immediate: bool, now: Instant) {
+        self.room_update_dirty = true;
+        if immediate || now - self.room_refreshed_at > ROOM_UPDATE_INTERVAL {
+            // Go hands this to the proxy worker through `queueUpdate`; the handoff is a channel
+            // send, so treating it as synchronous is what `room.go:1618-1622` observes anyway.
+            self.refresh_room_update(now);
         }
     }
 
-    /// Go `protoProxy.MarkDirty(immediate)`: `false` waits out the refresh interval,
-    /// `true` pushes the room to every ready subscriber now (`protoproxy.go:62-80`,
-    /// `room.go:1618-1622`). Consuming the pending refresh is what keeps the immediate
-    /// push from being sent twice, because Go drops the notification when the rebuilt
-    /// proto equals the cached one (`protoproxy.go:123-127`).
-    fn mark_room_dirty(&mut self, immediate: bool, now: Instant) {
-        if !immediate {
-            self.schedule_room_update(now);
+    /// Go `protoProxy.performUpdate(false, now)` (`protoproxy.go:108-140`): `dirty` is cleared
+    /// before the rebuild, and an object that equals the cached one skips both the notification
+    /// and the `refreshedAt` move. `room.go:1618-1622` is what turns the notification into the
+    /// store and the push, so a suppressed rebuild is silent on both sides.
+    fn refresh_room_update(&mut self, now: Instant) {
+        self.room_update_dirty = false;
+        let room = self.info();
+        if self.room_proto_cache.as_ref() == Some(&room) {
             return;
         }
-        self.room_update_due = None;
-        self.broadcast_room_update();
+        self.room_proto_cache = Some(room.clone());
+        self.room_refreshed_at = now;
+        self.send_room_update(room);
     }
 
     fn expire_nonces(&mut self, now: Instant) {
