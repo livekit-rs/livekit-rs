@@ -6,7 +6,7 @@ use crate::room_control::catalog::RoomCatalog;
 use crate::service_bus::rpc_transport::RpcBus;
 use crate::service_bus::{
     redis_transport::RedisTransport,
-    rpc::{MethodSpec, RpcError, RpcRetirement, RpcServer, ServerLimits},
+    rpc::{MethodSpec, RpcError, RpcRetirement, RpcServer, ServerGroup, ServerLimits},
 };
 use lk_protocol::livekit as pb;
 use rtc_core::ids::{RoomKey, RoomSid};
@@ -81,6 +81,7 @@ impl AgentDispatchTopics {
             Arc::new(crate::room_control::accepted::Accepted::default()),
             true,
             dispatch_store,
+            None,
         )
         .await
     }
@@ -90,8 +91,9 @@ impl AgentDispatchTopics {
         limits: ServerLimits,
         accepted: Arc<crate::room_control::accepted::Accepted>,
         dispatch_store: Option<Arc<RoomCatalog>>,
+        group: Option<&mut ServerGroup>,
     ) -> Result<Self, RpcError> {
-        Self::register_inner(owner, bus, limits, accepted, false, dispatch_store).await
+        Self::register_inner(owner, bus, limits, accepted, false, dispatch_store, group).await
     }
     async fn register_inner(
         owner: RoomOwnerHandle,
@@ -100,7 +102,10 @@ impl AgentDispatchTopics {
         accepted: Arc<crate::room_control::accepted::Accepted>,
         owns_accepted: bool,
         dispatch_store: Option<Arc<RoomCatalog>>,
+        group: Option<&mut ServerGroup>,
     ) -> Result<Self, RpcError> {
+        let mut ungrouped = ServerGroup::sequential(bus.clone());
+        let group = group.unwrap_or(&mut ungrouped);
         let key = owner.key().clone();
         let sid = owner.sid().clone();
         let mut servers = Vec::new();
@@ -109,8 +114,7 @@ impl AgentDispatchTopics {
             let operations = accepted.clone();
             let store = dispatch_store;
             servers.push(
-                RpcServer::register_with_raw::<pb::AgentDispatch, pb::AgentDispatch, _, _>(
-                    bus.clone(),
+                RpcServer::register_with_raw_in_group::<pb::AgentDispatch, pb::AgentDispatch, _, _>(
                     method(&key.name.0, "CreateDispatch"),
                     limits,
                     move |_, request| {
@@ -129,19 +133,19 @@ impl AgentDispatchTopics {
                         }
                     },
                     None,
+                    group,
                 )
                 .await?,
             );
             let captured = owner.clone();
             let operations = accepted.clone();
             servers.push(
-                RpcServer::register_with_raw::<
+                RpcServer::register_with_raw_in_group::<
                     pb::DeleteAgentDispatchRequest,
                     pb::AgentDispatch,
                     _,
                     _,
                 >(
-                    bus.clone(),
                     method(&key.name.0, "DeleteDispatch"),
                     limits,
                     move |_, request| {
@@ -157,19 +161,19 @@ impl AgentDispatchTopics {
                         }
                     },
                     None,
+                    group,
                 )
                 .await?,
             );
             let captured = owner.clone();
             let operations = accepted.clone();
             servers.push(
-                RpcServer::register_with_raw::<
+                RpcServer::register_with_raw_in_group::<
                     pb::ListAgentDispatchRequest,
                     pb::ListAgentDispatchResponse,
                     _,
                     _,
                 >(
-                    bus,
                     method(&key.name.0, "ListDispatch"),
                     limits,
                     move |_, request| {
@@ -185,6 +189,7 @@ impl AgentDispatchTopics {
                         }
                     },
                     None,
+                    group,
                 )
                 .await?,
             );

@@ -174,10 +174,12 @@ pub(super) async fn register_send_data(
     owner: &RoomOwnerHandle,
     limits: ServerLimits,
     accepted: Arc<Accepted>,
+    group: Option<&mut ServerGroup>,
 ) -> Result<RpcServer, RpcError> {
     let captured = owner.clone();
-    RpcServer::register_with_raw::<pb::SendDataRequest, pb::SendDataResponse, _, _>(
-        bus,
+    let mut ungrouped = ServerGroup::sequential(bus.clone());
+    let group = group.unwrap_or(&mut ungrouped);
+    RpcServer::register_with_raw_in_group::<pb::SendDataRequest, pb::SendDataResponse, _, _>(
         super::room_spec(&owner.key().name.0, "SendData"),
         limits,
         move |_, raw| {
@@ -215,6 +217,7 @@ pub(super) async fn register_send_data(
             }
         },
         None,
+        group,
     )
     .await
 }

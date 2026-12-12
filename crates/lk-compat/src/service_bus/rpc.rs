@@ -5,12 +5,14 @@
 #[cfg(test)]
 use super::redis_transport::RedisTransport;
 use super::redis_transport::TransportError;
-use super::rpc_transport::{RpcBus, RpcSubscription as Subscription};
+use super::rpc_transport::{
+    RpcBus, RpcSubscription as Subscription, ServerChannelKind, ServerGroupMember,
+};
 use super::{channels, wire};
 use futures_util::future::BoxFuture;
 use lk_protocol::psrpc::internal as pb;
 use prost::Message;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -968,6 +970,152 @@ pub struct RpcServer {
     task: Option<JoinHandle<()>>,
     claims: Claims,
 }
+/// One awaited SUBSCRIBE round trip for a whole set of server methods.
+///
+/// A room's RPC registrations are known together — eight methods, each with a request
+/// and a claim channel — but per-method registration waits for its own acks, so the
+/// create path paid sixteen round trips for channels the caller could name up front.
+/// This issues them as one batched command, which is the shape the oracle's bus already
+/// has: psrpc marks channels dirty and its reconciler subscribes the batch
+/// (`psrpc/pkg/bus/redisbus/redisbus.go:262`).
+///
+/// What it deliberately does not change: a subscription is still acknowledged before
+/// `take` returns it, so a server never answers before its channels are live; each
+/// member still owns its own inbox and `queue` admission; the claim channel stays a
+/// separate subscription decoded as `ClaimResponse`; a group that fails leaves no route
+/// behind; and an unconsumed group drops like any other registration.
+pub struct ServerGroup {
+    bus: RpcBus,
+    state: GroupState,
+}
+
+enum GroupState {
+    Batched {
+        subscriptions: VecDeque<Subscription>,
+        expected: VecDeque<Vec<u8>>,
+    },
+    Sequential,
+}
+
+impl ServerGroup {
+    /// One SUBSCRIBE per method, as an ungrouped registration does. Callers that
+    /// register a method at a time, or over the process-local bus, keep this.
+    pub(crate) fn sequential(bus: impl Into<RpcBus>) -> Self {
+        Self {
+            bus: bus.into(),
+            state: GroupState::Sequential,
+        }
+    }
+
+    /// Subscribe every request and claim channel `specs` needs, in spec order, with one
+    /// acknowledged command. `register_in_group` consumes the result in the same order.
+    pub(crate) async fn batched(
+        bus: impl Into<RpcBus>,
+        specs: &[MethodSpec],
+    ) -> Result<Self, RpcError> {
+        let bus = bus.into();
+        let mut channels = Vec::with_capacity(specs.len() * 2);
+        for spec in specs {
+            channels.push((
+                spec.request_channel(),
+                spec.queue,
+                ServerChannelKind::Request,
+            ));
+            if spec.require_claim {
+                channels.push((spec.claim_channel(), false, ServerChannelKind::Claim));
+            }
+        }
+        let members: Vec<ServerGroupMember> = channels
+            .iter()
+            .map(|(channel, queue, kind)| ServerGroupMember {
+                channel,
+                kind: *kind,
+                queue: *queue,
+            })
+            .collect();
+        let expected: VecDeque<Vec<u8>> = channels
+            .iter()
+            .map(|channel| channel.0.legacy.clone().into_bytes())
+            .collect();
+        let subscriptions = bus
+            .subscribe_server_group(&members)
+            .await?
+            .into_iter()
+            .collect::<VecDeque<_>>();
+        Ok(Self {
+            bus,
+            state: GroupState::Batched {
+                subscriptions,
+                expected,
+            },
+        })
+    }
+
+    /// Claim this method's subscriptions. A batched group must be consumed in the order
+    /// it was built: a mismatch is a caller bug that would silently route a method onto
+    /// another method's channel, so it fails closed and drops the group member.
+    async fn take(
+        &mut self,
+        spec: &MethodSpec,
+    ) -> Result<(Subscription, Option<Subscription>), RpcError> {
+        match &mut self.state {
+            GroupState::Sequential => {
+                let requests = self
+                    .bus
+                    .subscribe_server::<pb::Request>(&spec.request_channel(), spec.queue)
+                    .await?;
+                let grants = if spec.require_claim {
+                    Some(
+                        self.bus
+                            .subscribe_server::<pb::ClaimResponse>(&spec.claim_channel(), false)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                Ok((requests, grants))
+            }
+            GroupState::Batched {
+                subscriptions,
+                expected,
+            } => {
+                let requests = take_member(subscriptions, expected, &spec.request_channel())
+                    .ok_or_else(|| group_mismatch(spec))?;
+                let grants = if spec.require_claim {
+                    Some(
+                        take_member(subscriptions, expected, &spec.claim_channel())
+                            .ok_or_else(|| group_mismatch(spec))?,
+                    )
+                } else {
+                    None
+                };
+                Ok((requests, grants))
+            }
+        }
+    }
+}
+
+fn group_mismatch(spec: &MethodSpec) -> RpcError {
+    RpcError::new(
+        "invalid_argument",
+        format!("{}: server group does not match this method", spec.method),
+    )
+}
+
+fn take_member(
+    subscriptions: &mut VecDeque<Subscription>,
+    expected: &mut VecDeque<Vec<u8>>,
+    channel: &channels::Channel,
+) -> Option<Subscription> {
+    match (expected.front(), subscriptions.front()) {
+        (Some(want), Some(_)) if *want == channel.legacy.as_bytes() => {
+            expected.pop_front();
+            subscriptions.pop_front()
+        }
+        _ => None,
+    }
+}
+
 impl RpcServer {
     /// Registration returns only after both real Redis subscriptions are ready.
     /// Existing callers retain the original generated-prost decode contract.
@@ -1082,6 +1230,41 @@ impl RpcServer {
         .await
     }
 
+    /// `register_with_raw` for one method of a batched group: identical wire-preserving
+    /// decode and reply contract, but its request and claim channels were subscribed by
+    /// the group's single SUBSCRIBE rather than by two awaited commands of its own.
+    pub(crate) async fn register_with_raw_in_group<Request, Response, F, Fut>(
+        spec: MethodSpec,
+        limits: ServerLimits,
+        handler: F,
+        affinity: Option<RequestAffinity<Request>>,
+        group: &mut ServerGroup,
+    ) -> Result<Self, RpcError>
+    where
+        Request: Message + prost::Name + Default + Send + 'static,
+        Response: Message + Send + 'static,
+        F: Fn(RequestContext, RawRequest<Request>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Response, RpcError>> + Send + 'static,
+    {
+        let decode: RequestDecoder<Request> = Arc::new(|raw| {
+            lk_protocol::wire::decode(raw)
+                .map_err(|error| RpcError::new("malformed_request", error.to_string()))
+        });
+        Self::register_in_group(
+            spec,
+            limits,
+            false,
+            DecodedMethodServer {
+                handler,
+                affinity,
+                decode,
+                encode: Arc::new(|response: Response| Ok(response.encode_to_vec())),
+            },
+            group,
+        )
+        .await
+    }
+
     /// Preserve both request and reply wire. A handler must supply the typed
     /// projection of the same raw reply; disagreement is an application error,
     /// never silent forwarding of stale known fields.
@@ -1131,6 +1314,27 @@ impl RpcServer {
         F: Fn(RequestContext, RawRequest<Request>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Response, RpcError>> + Send + 'static,
     {
+        let mut group = ServerGroup::sequential(bus);
+        Self::register_in_group(spec, limits, multi, server, &mut group).await
+    }
+
+    /// Register one method out of a `ServerGroup`, consuming the subscriptions that
+    /// group already had acknowledged. The bus is the group's, so a caller cannot
+    /// pair a method with subscriptions taken from another transport.
+    async fn register_in_group<Request, Response, F, Fut>(
+        spec: MethodSpec,
+        limits: ServerLimits,
+        multi: bool,
+        server: DecodedMethodServer<Request, Response, F>,
+        group: &mut ServerGroup,
+    ) -> Result<Self, RpcError>
+    where
+        Request: Message + Default + Send + 'static,
+        Response: Send + 'static,
+        F: Fn(RequestContext, RawRequest<Request>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Response, RpcError>> + Send + 'static,
+    {
+        let bus = group.bus.clone();
         let DecodedMethodServer {
             handler,
             affinity,
@@ -1155,17 +1359,7 @@ impl RpcServer {
                 ),
             ));
         }
-        let requests = bus
-            .subscribe_server::<pb::Request>(&spec.request_channel(), spec.queue)
-            .await?;
-        let grants = if spec.require_claim {
-            Some(
-                bus.subscribe_server::<pb::ClaimResponse>(&spec.claim_channel(), false)
-                    .await?,
-            )
-        } else {
-            None
-        };
+        let (requests, grants) = group.take(&spec).await?;
         #[cfg(test)]
         let local_acceptance = requests
             .local_retirement()
@@ -1590,6 +1784,9 @@ fn unix_ns() -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod group_tests;
 
 #[cfg(test)]
 mod provenance_tests;

@@ -382,12 +382,14 @@ impl RoomControl {
     pub(super) async fn register_room_send_data(
         &self,
         owner: &RoomOwnerHandle,
+        group: &mut ServerGroup,
     ) -> Result<RpcServer, RpcError> {
         super::accepted::register_send_data(
             self.bus.clone().into(),
             owner,
             self.limits,
             self.accepted.clone(),
+            Some(group),
         )
         .await
     }

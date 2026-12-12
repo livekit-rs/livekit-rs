@@ -196,3 +196,83 @@ async fn shared_disconnect_recovers_through_one_replacement_connection() {
     sub.unsubscribe(&ch).await.unwrap();
     assert_eq!(bus.shared.live_connection_count(), 0);
 }
+
+/// `INFO commandstats` on the broker the transport is attached to. Counting the
+/// broker's own `subscribe` calls is what prices a registration's round trips;
+/// a client-side timer cannot tell one batched command from sixteen.
+async fn subscribe_calls(bus: &RedisTransport) -> u64 {
+    let info: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(&mut bus.command.begin())
+        .await
+        .unwrap();
+    info.lines()
+        .find(|line| line.starts_with("cmdstat_subscribe:"))
+        .and_then(|line| line.split("calls=").nth(1))
+        .and_then(|field| field.split(',').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A group of channels is one SUBSCRIBE command, and a channel-by-channel
+/// registration of the same width is one command each. This is the round-trip
+/// regression for the room registration batch: the create path used to issue two
+/// awaited acks per method, which is where its server-side milliseconds came from.
+#[tokio::test]
+#[ignore = "requires dedicated coordinator-owned IO_RPC_TEST_REDIS_URL broker"]
+async fn group_subscription_costs_one_command_and_every_member_receives() {
+    let bus = broker().await;
+    let width = 16;
+    let grouped: Vec<(Channel, bool)> = (0..width)
+        .map(|_| {
+            (
+                fanout_channel(&rtc_core::ids::new_sid("shared_group_")),
+                false,
+            )
+        })
+        .collect();
+    let serial: Vec<Channel> = (0..width)
+        .map(|_| fanout_channel(&rtc_core::ids::new_sid("shared_serial_")))
+        .collect();
+
+    let before = subscribe_calls(&bus).await;
+    let mut subs = bus.subscribe_many(&grouped).await.unwrap();
+    let batched = subscribe_calls(&bus).await - before;
+    assert_eq!(
+        batched, 1,
+        "{width} channels of one group must be acknowledged by one SUBSCRIBE command"
+    );
+    assert_eq!(subs.len(), width);
+    assert_eq!(bus.shared.live_connection_count(), 1);
+
+    for sub in subs.iter_mut() {
+        let payload = format!("grouped-{}", sub.channel.legacy).into_bytes();
+        bus.publish_encoded(&sub.channel, &payload).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            payload,
+            "every member of the batch is really subscribed and keeps its own inbox"
+        );
+    }
+
+    let before = subscribe_calls(&bus).await;
+    let mut each = Vec::new();
+    for ch in &serial {
+        each.push(bus.subscribe(ch, false).await.unwrap());
+    }
+    let ungrouped = subscribe_calls(&bus).await - before;
+    assert_eq!(
+        ungrouped, width as u64,
+        "the ungrouped path still costs one command per channel, so the comparison is honest"
+    );
+
+    // Dropping the group releases each route; the last departure closes the socket.
+    drop(subs);
+    for (sub, ch) in each.into_iter().zip(serial.iter()) {
+        sub.unsubscribe(ch).await.unwrap();
+    }
+    assert_eq!(bus.shared.live_connection_count(), 0);
+}

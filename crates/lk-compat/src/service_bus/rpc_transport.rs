@@ -86,6 +86,54 @@ impl RpcBus {
             )),
         }
     }
+    pub(crate) async fn subscribe_server_group(
+        &self,
+        members: &[ServerGroupMember<'_>],
+    ) -> Result<Vec<RpcSubscription>, TransportError> {
+        use lk_protocol::psrpc::internal as pb;
+        match self {
+            Self::Redis(bus) => Ok(bus
+                .subscribe_many(
+                    &members
+                        .iter()
+                        .map(|member| (Channel::clone(member.channel), member.queue))
+                        .collect::<Vec<_>>(),
+                )
+                .await?
+                .into_iter()
+                .map(RpcSubscription::Redis)
+                .collect()),
+            // The process-local bus has no pub/sub round trip to share, so each
+            // member keeps the per-channel typed forwarding it has always had.
+            Self::Local(bus) => {
+                let mut subscriptions = Vec::with_capacity(members.len());
+                for member in members {
+                    let local = match member.kind {
+                        ServerChannelKind::Request => {
+                            DecodedLocalSubscription::new::<pb::Request>(
+                                bus,
+                                member.channel,
+                                member.queue,
+                                100,
+                            )
+                            .await
+                        }
+                        ServerChannelKind::Claim => {
+                            DecodedLocalSubscription::new::<pb::ClaimResponse>(
+                                bus,
+                                member.channel,
+                                member.queue,
+                                100,
+                            )
+                            .await
+                        }
+                    };
+                    subscriptions.push(RpcSubscription::Local(local));
+                }
+                Ok(subscriptions)
+            }
+        }
+    }
     pub async fn publish<T: BusMessage>(
         &self,
         channel: &Channel,
@@ -119,6 +167,23 @@ impl RpcBus {
         }
     }
 }
+/// Which of a server method's two channels a group member is. A server always decodes
+/// the request envelope on the first and the claim envelope on the second, so a group
+/// needs no per-method type parameter.
+#[derive(Clone, Copy)]
+pub(crate) enum ServerChannelKind {
+    Request,
+    Claim,
+}
+
+/// One member of a server registration group: the channel to subscribe, the inbox
+/// `queue` flag it is admitted with, and which envelope it carries.
+pub(crate) struct ServerGroupMember<'a> {
+    pub channel: &'a Channel,
+    pub kind: ServerChannelKind,
+    pub queue: bool,
+}
+
 pub enum RpcSubscription {
     Redis(Subscription),
     Local(DecodedLocalSubscription),

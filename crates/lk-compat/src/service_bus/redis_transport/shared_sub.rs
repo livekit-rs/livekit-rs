@@ -26,6 +26,21 @@ pub(super) struct SubHandle {
     pub channel: Vec<u8>,
 }
 
+/// One channel of a group subscription: the bytes subscribed, plus the bounded
+/// inbox and payload cap that registration owns.
+pub(super) struct SubRequest<'a> {
+    pub channel: &'a [u8],
+    pub inbox: usize,
+    pub cap: usize,
+}
+
+/// A registration whose channel is acknowledged on the shared connection.
+pub(super) struct SubRegistration {
+    pub handle: SubHandle,
+    pub receiver: mpsc::Receiver<Vec<u8>>,
+    pub failure: watch::Receiver<Option<TransportError>>,
+}
+
 struct Route {
     id: u64,
     sender: mpsc::Sender<Vec<u8>>,
@@ -236,7 +251,57 @@ impl SharedSubscriptions {
         ))
     }
 
+    /// Register a bounded inbox for every channel of a group and await **one**
+    /// acknowledged SUBSCRIBE for the whole set, so a caller that knows all of its
+    /// channels at once pays a single pub/sub round trip. Each registration still
+    /// owns its inbox and fault watch, and nothing is returned until the ack lands;
+    /// on failure every route added here is removed.
+    pub async fn subscribe_many(
+        &self,
+        items: &[SubRequest<'_>],
+    ) -> Result<Vec<SubRegistration>, TransportError> {
+        let mut added = Vec::with_capacity(items.len());
+        let mut ready = Vec::with_capacity(items.len());
+        {
+            let mut st = lock(&self.state);
+            for item in items {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let (sender, receiver) = mpsc::channel(item.inbox);
+                let (fault, failure) = watch::channel(None);
+                let channel = item.channel.to_vec();
+                st.routes.entry(channel.clone()).or_default().push(Route {
+                    id,
+                    sender,
+                    fault,
+                    cap: item.cap,
+                });
+                added.push((id, channel.clone()));
+                ready.push(SubRegistration {
+                    handle: SubHandle { id, channel },
+                    receiver,
+                    failure,
+                });
+            }
+        }
+        let channels: Vec<Vec<u8>> = items.iter().map(|item| item.channel.to_vec()).collect();
+        if let Err(error) = self.ensure_many(&channels).await {
+            for (id, channel) in &added {
+                self.remove_route(*id, channel);
+            }
+            return Err(error);
+        }
+        Ok(ready)
+    }
+
     async fn ensure(&self, channel: &[u8]) -> Result<u64, TransportError> {
+        self.ensure_many(&[channel.to_vec()]).await
+    }
+
+    /// Bring the shared connection to a state where every channel of `want` is
+    /// acknowledged on the current generation. A live connection subscribes the
+    /// unacknowledged subset with one command; a fresh dial already carries the
+    /// union of registered routes, which is why the routes go in first.
+    async fn ensure_many(&self, want: &[Vec<u8>]) -> Result<u64, TransportError> {
         let _gate = self.dial_gate.lock().await;
         loop {
             let epoch = self.endpoint.current_master_epoch();
@@ -290,15 +355,22 @@ impl SharedSubscriptions {
                 st.subscribed.extend(desired);
                 return Ok(epoch);
             }
-            // Connection live: flush any deferred unsubscribes, then subscribe this
-            // channel only if it is not already acknowledged on this generation.
+            // Connection live: flush any deferred unsubscribes, then subscribe the
+            // members of this group that are not acknowledged on this generation yet.
             let pending: Vec<Vec<u8>> = {
                 let mut st = lock(&self.state);
                 st.pending_unsubscribe.drain().collect()
             };
-            let already = {
+            let need: Vec<Vec<u8>> = {
                 let st = lock(&self.state);
-                st.subscribed.contains(channel)
+                let mut seen: HashSet<&[u8]> = HashSet::new();
+                want.iter()
+                    .filter(|channel| {
+                        !st.subscribed.contains(channel.as_slice())
+                            && seen.insert(channel.as_slice())
+                    })
+                    .cloned()
+                    .collect()
             };
             let conn = {
                 let st = lock(&self.state);
@@ -311,8 +383,8 @@ impl SharedSubscriptions {
             if !pending.is_empty() {
                 let _ = tokio::time::timeout(self.io_timeout, conn.unsubscribe(&pending)).await;
             }
-            if !already {
-                tokio::time::timeout(self.io_timeout, conn.subscribe(&[channel.to_vec()]))
+            if !need.is_empty() {
+                tokio::time::timeout(self.io_timeout, conn.subscribe(&need))
                     .await
                     .map_err(|_| TransportError::Timeout)?
                     .map_err(|_| TransportError::Redis)?;
@@ -320,7 +392,7 @@ impl SharedSubscriptions {
                 if st.connection.is_none() {
                     continue;
                 }
-                st.subscribed.insert(channel.to_vec());
+                st.subscribed.extend(need);
             }
             return Ok(self.endpoint.current_master_epoch().max(epoch));
         }

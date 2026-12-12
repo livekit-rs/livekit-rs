@@ -395,7 +395,7 @@ async fn campaign(bus: RpcBus, rpc: bool) {
         .await
         .unwrap()
     } else {
-        super::accepted::register_send_data(bus.clone(), &owner, sl, accepted.clone())
+        super::accepted::register_send_data(bus.clone(), &owner, sl, accepted.clone(), None)
             .await
             .unwrap()
     };

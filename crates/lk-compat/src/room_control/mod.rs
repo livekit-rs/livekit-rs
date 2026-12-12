@@ -12,7 +12,7 @@ pub mod selector;
 
 use crate::service_bus::{
     redis_transport::RedisTransport,
-    rpc::{CallOptions, MethodSpec, RpcClient, RpcError, RpcServer, ServerLimits},
+    rpc::{CallOptions, MethodSpec, RpcClient, RpcError, RpcServer, ServerGroup, ServerLimits},
 };
 use crate::workers::{
     preserved::WireValue,
@@ -753,6 +753,26 @@ impl RoomControl {
             .capture_room_owner(&key, sid)
             .map_err(api)?;
         let mut servers = Vec::new();
+        // This generation owns eight methods, each with a request and a claim channel,
+        // and all sixteen names are known before the first registration is issued.
+        // Registering them one at a time waited for sixteen SUBSCRIBE acks; one group
+        // waits for a single batched command, which is the shape the oracle's bus already
+        // has (psrpc `redisbus.go:262`). The ack-before-reply property each method needs
+        // is unchanged — `take` only hands out a subscription the broker acknowledged.
+        let mut group = ServerGroup::batched(
+            self.bus.clone(),
+            &[
+                room_spec(name, "DeleteRoom"),
+                room_spec(name, "UpdateRoomMetadata"),
+                room_spec(name, "ListParticipants"),
+                room_spec(name, "GetParticipant"),
+                room_spec(&owner.key().name.0, "SendData"),
+                crate::owner_dispatch::method(&key.name.0, "CreateDispatch"),
+                crate::owner_dispatch::method(&key.name.0, "DeleteDispatch"),
+                crate::owner_dispatch::method(&key.name.0, "ListDispatch"),
+            ],
+        )
+        .await?;
         let result: Result<AgentDispatchTopics, RpcError> = async {
             let captured = owner.clone();
             let weak = Arc::downgrade(self);
@@ -760,45 +780,51 @@ impl RoomControl {
             let room = name.to_owned();
             let generation = sid.clone();
             servers.push(
-                    RpcServer::register_with_raw::<
-                        pb::DeleteRoomRequest,
-                        pb::DeleteRoomResponse,
-                        _,
-                        _,
-                    >(
-                        self.bus.clone(),
-                        room_spec(name, "DeleteRoom"),
-                        self.limits,
-                        move |_, request| {
-                            let owner = captured.clone();
-                            let weak = weak.clone();
-                            let room = room.clone();
-                            let generation = generation.clone();
-                            let accepted=accepted.clone();
-                            async move {
-                                let sid=owner.sid().clone();
-                                accepted.run(&sid,async move {
-                                check(&owner, &request.message.room)?;
-                                let control = weak.upgrade().ok_or_else(|| {
-                                    RpcError::new("unavailable", "room control stopped")
-                                })?;
-                                control.close_generation(&owner).await?;
-                                control.retire_generation(&room, &generation).await?;
-                                Ok(pb::DeleteRoomResponse {})
-                            }).await
-                            }
-                        },
-                        None,
-                    )
-                    .await?,
-                );
+                RpcServer::register_with_raw_in_group::<
+                    pb::DeleteRoomRequest,
+                    pb::DeleteRoomResponse,
+                    _,
+                    _,
+                >(
+                    room_spec(name, "DeleteRoom"),
+                    self.limits,
+                    move |_, request| {
+                        let owner = captured.clone();
+                        let weak = weak.clone();
+                        let room = room.clone();
+                        let generation = generation.clone();
+                        let accepted = accepted.clone();
+                        async move {
+                            let sid = owner.sid().clone();
+                            accepted
+                                .run(&sid, async move {
+                                    check(&owner, &request.message.room)?;
+                                    let control = weak.upgrade().ok_or_else(|| {
+                                        RpcError::new("unavailable", "room control stopped")
+                                    })?;
+                                    control.close_generation(&owner).await?;
+                                    control.retire_generation(&room, &generation).await?;
+                                    Ok(pb::DeleteRoomResponse {})
+                                })
+                                .await
+                        }
+                    },
+                    None,
+                    &mut group,
+                )
+                .await?,
+            );
             current()?;
             let captured = owner.clone();
             let weak = Arc::downgrade(self);
             let accepted = self.accepted.clone();
             servers.push(
-                RpcServer::register_with_raw::<pb::UpdateRoomMetadataRequest, pb::Room, _, _>(
-                    self.bus.clone(),
+                RpcServer::register_with_raw_in_group::<
+                    pb::UpdateRoomMetadataRequest,
+                    pb::Room,
+                    _,
+                    _,
+                >(
                     room_spec(name, "UpdateRoomMetadata"),
                     self.limits,
                     move |_, request| {
@@ -846,19 +872,19 @@ impl RoomControl {
                         }
                     },
                     None,
+                    &mut group,
                 )
                 .await?,
             );
             current()?;
             let captured = owner.clone();
             servers.push(
-                RpcServer::register_with_raw::<
+                RpcServer::register_with_raw_in_group::<
                     pb::ListParticipantsRequest,
                     pb::ListParticipantsResponse,
                     _,
                     _,
                 >(
-                    self.bus.clone(),
                     room_spec(name, "ListParticipants"),
                     self.limits,
                     move |_, request| {
@@ -877,19 +903,19 @@ impl RoomControl {
                         }
                     },
                     None,
+                    &mut group,
                 )
                 .await?,
             );
             current()?;
             let captured = owner.clone();
             servers.push(
-                RpcServer::register_with_raw::<
+                RpcServer::register_with_raw_in_group::<
                     pb::RoomParticipantIdentity,
                     pb::ParticipantInfo,
                     _,
                     _,
                 >(
-                    self.bus.clone(),
                     room_spec(name, "GetParticipant"),
                     self.limits,
                     move |_, request| {
@@ -904,18 +930,20 @@ impl RoomControl {
                         }
                     },
                     None,
+                    &mut group,
                 )
                 .await?,
             );
             current()?;
             current()?;
-            servers.push(self.register_room_send_data(&owner).await?);
+            servers.push(self.register_room_send_data(&owner, &mut group).await?);
             let agents = AgentDispatchTopics::register_with_accepted(
                 owner.clone(),
                 self.bus.clone().into(),
                 self.limits,
                 self.accepted.clone(),
                 Some(self.allocator.catalog.clone()),
+                Some(&mut group),
             )
             .await?;
             // Go's NewRoom stores the dispatch set it materialized from the room's

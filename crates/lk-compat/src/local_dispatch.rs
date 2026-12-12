@@ -223,6 +223,8 @@ impl RoomOwnerLifecycle for LocalDispatch {
                 // Standalone ownership has no RedisStore to mirror: Go runs a
                 // LocalStore here, which keeps dispatches in memory only.
                 None,
+                // The local bus has no pub/sub round trip to share.
+                None,
             )
             .await
             .map_err(|e| e.to_string())?;

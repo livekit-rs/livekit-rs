@@ -326,6 +326,76 @@ impl RedisTransport {
         })
     }
 
+    /// The returned subscriptions are ready only after Redis acknowledges SUBSCRIBE for
+    /// the whole group with one command. Used by a room's RPC registrations, which know
+    /// every channel they need up front; the ack-before-reply contract each caller
+    /// depends on is unchanged, only its round trips are shared.
+    pub(crate) async fn subscribe_many(
+        self: &Arc<Self>,
+        channels: &[(Channel, bool)],
+    ) -> Result<Vec<Subscription>, TransportError> {
+        loop {
+            let subscriptions = self.subscribe_many_generation(channels).await?;
+            if subscriptions.iter().all(|subscription| {
+                subscription
+                    .master_epoch
+                    .as_ref()
+                    .is_none_or(|epoch| *epoch.borrow() == subscription.subscribed_master_epoch)
+            }) {
+                return Ok(subscriptions);
+            }
+            // A Sentinel switch during the group SUBSCRIBE cannot make the former
+            // master's acknowledgements the current generation's readiness.
+            drop(subscriptions);
+        }
+    }
+
+    async fn subscribe_many_generation(
+        self: &Arc<Self>,
+        channels: &[(Channel, bool)],
+    ) -> Result<Vec<Subscription>, TransportError> {
+        let master_epoch = self.endpoint.master_epoch();
+        let subscribed_master_epoch = master_epoch.as_ref().map_or(0, |epoch| *epoch.borrow());
+        let mut permits = Vec::with_capacity(channels.len());
+        for _ in channels {
+            permits.push(
+                self.subscriptions
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| TransportError::Capacity)?,
+            );
+        }
+        let cap = self.limits.wire.encoded_bytes;
+        let items: Vec<shared_sub::SubRequest> = channels
+            .iter()
+            .map(|(channel, _)| shared_sub::SubRequest {
+                channel: channel.legacy.as_bytes(),
+                inbox: self.limits.inbox_messages,
+                cap,
+            })
+            .collect();
+        let registrations = self.shared.subscribe_many(&items).await?;
+        Ok(registrations
+            .into_iter()
+            .zip(channels.iter().zip(permits))
+            .map(|(registration, ((channel, queue), permit))| Subscription {
+                handle: Some(registration.handle),
+                channel: channel.clone(),
+                master_epoch: master_epoch.clone(),
+                subscribed_master_epoch,
+                recovery_delay: Duration::ZERO,
+                admission: QueueAdmission::default(),
+                #[cfg(test)]
+                admission_pause: None,
+                receiver: registration.receiver,
+                failure: registration.failure,
+                queue: *queue,
+                bus: self.clone(),
+                _permit: Some(permit),
+            })
+            .collect())
+    }
+
     /// Waits for the real PUBLISH command reply; subscriber count is not proof
     /// that a handler accepted or completed the business operation.
     pub async fn publish<T: BusMessage>(
