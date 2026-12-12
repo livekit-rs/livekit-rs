@@ -17,6 +17,21 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 mod shared_sub;
 use shared_sub::{SharedSubscriptions, SubHandle};
 
+/// Resubscribe backoff, mirroring the reference bus's read-retry ladder: the first retry after a
+/// failure is attempted immediately, then the wait doubles from 100ms up to a 1s ceiling, and the
+/// ladder restarts once a message is received. The ceiling bounds how long a publish can go
+/// unreceived after the broker answers again, so a longer one silently costs the caller messages
+/// rather than only delaying them.
+const MIN_RESUBSCRIBE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_RESUBSCRIBE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+fn next_resubscribe_delay(current: Duration) -> Duration {
+    match current.checked_mul(2) {
+        Some(doubled) if !doubled.is_zero() => doubled.min(MAX_RESUBSCRIBE_RETRY_INTERVAL),
+        _ => MIN_RESUBSCRIBE_RETRY_INTERVAL,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
     #[error("invalid Redis transport limits or connection configuration")]
@@ -299,7 +314,7 @@ impl RedisTransport {
             channel: channel.clone(),
             master_epoch,
             subscribed_master_epoch,
-            recovery_delay: Duration::from_millis(100),
+            recovery_delay: Duration::ZERO,
             admission: QueueAdmission::default(),
             #[cfg(test)]
             admission_pause: None,
@@ -504,7 +519,9 @@ impl Subscription {
     pub(crate) async fn recv_recovering(&mut self) -> Result<SubscriptionEvent, TransportError> {
         if self.handle.is_none() {
             loop {
-                tokio::time::sleep(self.recovery_delay).await;
+                if !self.recovery_delay.is_zero() {
+                    tokio::time::sleep(self.recovery_delay).await;
+                }
                 let bus = self.bus.clone();
                 let recovered = tokio::time::timeout(
                     bus.limits.io_timeout,
@@ -522,7 +539,7 @@ impl Subscription {
                         | TransportError::Codec,
                     )) => return Err(TransportError::Configuration),
                     _ => {
-                        self.recovery_delay = (self.recovery_delay * 2).min(Duration::from_secs(2));
+                        self.recovery_delay = next_resubscribe_delay(self.recovery_delay);
                     }
                 }
             }
@@ -538,7 +555,7 @@ impl Subscription {
                 self.admission.pending = None;
                 self._permit.take();
                 self.receiver.close();
-                self.recovery_delay = Duration::from_millis(100);
+                self.recovery_delay = Duration::ZERO;
                 Ok(SubscriptionEvent::Disconnected)
             }
             Err(error) => Err(error),
@@ -607,3 +624,37 @@ mod cancellation_tests;
 #[cfg(test)]
 #[path = "redis_transport/shared_sub_tests.rs"]
 mod shared_sub_tests;
+
+#[cfg(test)]
+mod recovery_ladder_tests {
+    use super::{
+        MAX_RESUBSCRIBE_RETRY_INTERVAL, MIN_RESUBSCRIBE_RETRY_INTERVAL, next_resubscribe_delay,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn resubscribe_backoff_starts_immediate_and_caps_at_one_second() {
+        let mut delay = Duration::ZERO;
+        let mut ladder = Vec::new();
+        for _ in 0..8 {
+            ladder.push(delay);
+            delay = next_resubscribe_delay(delay);
+        }
+        assert_eq!(
+            ladder,
+            vec![
+                Duration::ZERO,
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+                Duration::from_millis(400),
+                Duration::from_millis(800),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            ],
+            "a broker that answers again must be observable within one second of the last failure"
+        );
+        assert_eq!(MIN_RESUBSCRIBE_RETRY_INTERVAL, Duration::from_millis(100));
+        assert_eq!(MAX_RESUBSCRIBE_RETRY_INTERVAL, Duration::from_secs(1));
+    }
+}
