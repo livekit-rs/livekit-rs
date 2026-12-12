@@ -207,6 +207,12 @@ impl RoomControl {
     ) -> Result<Arc<Self>, RpcError> {
         Self::start_inner(state, bus, config, None).await
     }
+    /// The durable catalog this control writes through. The agent bridge stores
+    /// assigned jobs through the same handle so `agent_job:<room>` shares the
+    /// room records' connection, sizing guard and retirement path.
+    pub(crate) fn catalog(&self) -> Arc<RoomCatalog> {
+        self.allocator.catalog.clone()
+    }
     /// Production assembly uses the NodeRouter-owned record. RoomControl owns
     /// room routing/topics only; it cannot independently register/delete nodes.
     pub async fn start_managed(

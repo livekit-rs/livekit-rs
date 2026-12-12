@@ -35,6 +35,7 @@ async fn real_task_error_panic_abort_and_discovery_drop_release_accepted_receipt
             workers,
             stopped,
             super::super::service::ServiceConfig::default(),
+            Arc::new(Mutex::new(None)),
         );
         let receipt = Arc::new(());
         let weak = Arc::downgrade(&receipt);
@@ -91,6 +92,7 @@ async fn room_sid_scoped_receipts_and_queued_fanout_do_not_cross_same_name_repla
         workers,
         stopped,
         super::super::service::ServiceConfig::default(),
+        Arc::new(Mutex::new(None)),
     );
     let old = Arc::new(());
     let new = Arc::new(());

@@ -47,6 +47,9 @@ pub struct AgentService {
     tokens: Arc<TokenMinter>,
     server_info: pb::ServerInfo,
     config: ServiceConfig,
+    /// Installed when the room-control component starts; nil until then, and nil
+    /// forever for a graph with no Redis.
+    job_store: Arc<Mutex<Option<Arc<crate::room_control::catalog::RoomCatalog>>>>,
     events: mpsc::Sender<super::websocket::WorkerEvent>,
     shutdown: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -85,6 +88,8 @@ impl AgentService {
         let (runtime_sender, runtime_receiver) =
             mpsc::channel(launch_queue_capacity.clamp(1, 1024));
         let (shutdown, shutdown_receiver) = watch::channel(false);
+        let job_store: Arc<Mutex<Option<Arc<crate::room_control::catalog::RoomCatalog>>>> =
+            Arc::new(Mutex::new(None));
         manager.attach_agent_events(runtime_sender)?;
         let mut bridge = Bridge::new(
             manager,
@@ -94,6 +99,7 @@ impl AgentService {
             worker_receiver,
             shutdown_receiver,
             config,
+            job_store.clone(),
         );
         bridge.launch_queue_limit = launch_queue_capacity.max(1);
         let task = tokio::spawn(bridge.run());
@@ -103,6 +109,7 @@ impl AgentService {
             tokens,
             server_info,
             config,
+            job_store,
             events,
             shutdown,
             task: Mutex::new(Some(task)),
@@ -111,6 +118,16 @@ impl AgentService {
             cluster: Mutex::new(None),
             cluster_started: AtomicBool::new(false),
         }))
+    }
+    /// Hand the bridge the durable catalog so an assigned job is stored the way
+    /// `redisstore.go:910-935` stores it. A graph without a Redis agent store keeps
+    /// the handle nil, which is upstream's `LocalStore` shape: its `StoreAgentJob`
+    /// records the job in memory only (`localstore.go:267-287`).
+    pub(crate) fn bind_job_store(&self, store: Arc<crate::room_control::catalog::RoomCatalog>) {
+        *self
+            .job_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
     }
     /// Activate the actual AgentInternal graph over the node's existing bus.
     /// All initial subscriptions acknowledge readiness before HTTP serving.

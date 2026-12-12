@@ -23,6 +23,23 @@ pub(super) fn stored_dispatch_value(dispatch: &pb::AgentDispatch) -> Vec<u8> {
     }
     WireValue::from_message(stored).encode()
 }
+/// `redisstore.go:66` AgentJobPrefix: one permanent hash per room holding every
+/// job one of its dispatches actually assigned to a worker, keyed by job id.
+pub const AGENT_JOB_PREFIX: &str = "agent_job:";
+/// The durable value of one job: `redisstore.go:917-927` clones the job, drops its
+/// `Room` and reduces `Participant` to the identity alone, so neither the room
+/// record nor the participant's other fields reach Redis.
+pub(super) fn stored_job_value(job: &pb::Job) -> Vec<u8> {
+    let mut stored = job.clone();
+    stored.room = None;
+    if let Some(participant) = stored.participant.as_ref() {
+        stored.participant = Some(pb::ParticipantInfo {
+            identity: participant.identity.clone(),
+            ..Default::default()
+        });
+    }
+    WireValue::from_message(stored).encode()
+}
 /// The room-identity inputs of one projection commit: which room, its owning
 /// node, and the encoded room hash. Bundling them fixes clippy's
 /// `too_many_arguments` on `commit_projection`.
@@ -213,6 +230,29 @@ impl RoomCatalog {
         let _: i64 = redis::cmd("HSET")
             .arg(format!("{AGENT_DISPATCH_PREFIX}{}", dispatch.room))
             .arg(&dispatch.id)
+            .arg(raw)
+            .query_async(&mut c)
+            .await?;
+        Ok(())
+    }
+    /// `redisstore.go:910-935` StoreAgentJob: one HSET of the marshalled job under
+    /// `agent_job:<room>`, keyed by job id, with the room cleared and the
+    /// participant reduced to its identity. Upstream never removes the field
+    /// (`DeleteAgentJob`, `redisstore.go:937-944`, has no production caller), so
+    /// this plus the room's retirement `DEL` is the whole key's lifecycle.
+    pub async fn store_agent_job(&self, job: &pb::Job) -> Result<(), CatalogError> {
+        let room = job.room.as_ref().ok_or(CatalogError::Invalid(
+            "job has no room to key the row under".into(),
+        ))?;
+        let key = format!("{AGENT_JOB_PREFIX}{}", room.name);
+        let raw = stored_job_value(job);
+        if raw.len() > self.max_bytes {
+            return Err(CatalogError::Size(self.max_bytes));
+        }
+        let mut c = self.lease();
+        let _: i64 = redis::cmd("HSET")
+            .arg(key)
+            .arg(&job.id)
             .arg(raw)
             .query_async(&mut c)
             .await?;
@@ -681,7 +721,7 @@ impl RoomCatalog {
             "room_internal".to_owned(),
             format!("room_participants:{name}"),
             format!("{AGENT_DISPATCH_PREFIX}{name}"),
-            format!("agent_job:{name}"),
+            format!("{AGENT_JOB_PREFIX}{name}"),
         ] {
             let replacement: bool = redis::cmd("HEXISTS")
                 .arg("rooms")

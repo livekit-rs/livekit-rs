@@ -5,6 +5,7 @@ use super::{
     websocket::WorkerEvent,
 };
 use crate::auth::TokenMinter;
+use crate::room_control::catalog::RoomCatalog;
 use lk_protocol::livekit as pb;
 use rtc_core::ids::{Identity, RoomKey, RoomSid};
 use rtc_runtime::{
@@ -13,7 +14,7 @@ use rtc_runtime::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -77,8 +78,11 @@ pub(super) struct Bridge {
     deleted: HashSet<(RoomSid, String)>,
     closed: HashSet<RoomSid>,
     ended_before_assignment: HashSet<String>,
+    /// The durable catalog, installed late by `AgentService::bind_job_store`.
+    job_store: Arc<Mutex<Option<Arc<RoomCatalog>>>>,
 }
 impl Bridge {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         manager: RoomManager,
         registry: Registry,
@@ -87,6 +91,7 @@ impl Bridge {
         workers: mpsc::Receiver<WorkerEvent>,
         shutdown: watch::Receiver<bool>,
         config: super::service::ServiceConfig,
+        job_store: Arc<Mutex<Option<Arc<RoomCatalog>>>>,
     ) -> Self {
         let (discovered_tx, discovered) = mpsc::channel(128);
         Self {
@@ -117,6 +122,7 @@ impl Bridge {
             deleted: HashSet::new(),
             closed: HashSet::new(),
             ended_before_assignment: HashSet::new(),
+            job_store,
         }
     }
     pub(super) async fn run(mut self) {
@@ -339,7 +345,21 @@ impl Bridge {
         let cancelled = self.cancelled(&assigned.context);
         let id = assigned.job.id.clone();
         self.committing.insert(id.clone(), assigned.clone());
+        let job_store = self.job_store.clone();
         let task = self.commits.spawn(async move {
+            // Upstream stores the job the launch returned *before* it appends the
+            // job to the room's in-memory dispatch record, and it discards the
+            // store outcome (`room.go:1834-1843`): a broker failure neither drops
+            // the assignment nor fails the caller.
+            let catalog = job_store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(catalog) = catalog
+                && let Err(error) = catalog.store_agent_job(&assigned.job).await
+            {
+                tracing::warn!(job_id=%assigned.job.id,%error,"agent job store failed");
+            }
             let stored = if cancelled { false } else {
                 match manager.commit_agent_job(
                     &assigned.context.key,

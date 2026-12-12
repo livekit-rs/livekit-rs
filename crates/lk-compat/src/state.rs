@@ -280,6 +280,7 @@ impl AppState {
         if let Some(workers) = &self.worker_services {
             workers.bind_room_control(&control)?;
         }
+        self.agents.bind_job_store(control.catalog());
         self.room_control = Some(control.clone());
         Ok(control)
     }
@@ -302,6 +303,7 @@ impl AppState {
         if let Some(workers) = &self.worker_services {
             workers.bind_room_control(&control)?;
         }
+        self.agents.bind_job_store(control.catalog());
         self.room_control = Some(control.clone());
         Ok(control)
     }
