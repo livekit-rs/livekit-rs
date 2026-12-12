@@ -2,6 +2,7 @@
 //!
 //! Public authentication/limits/auto-create stay in the public adapter. This is
 //! trusted PSRPC control, not an HTTP loopback or a second dispatch store.
+use crate::room_control::catalog::RoomCatalog;
 use crate::service_bus::rpc_transport::RpcBus;
 use crate::service_bus::{
     redis_transport::RedisTransport,
@@ -20,6 +21,28 @@ pub fn method(room: &str, method: &str) -> MethodSpec {
         topics: vec![room.into()],
         require_claim: true,
         queue: true,
+    }
+}
+
+/// Persist the dispatch records a room generation already holds, mirroring the
+/// per-record `StoreAgentDispatch` that Go's `NewRoom` performs through
+/// `createAgentDispatchesFromRoomAgent` (`room.go:308`, `:1897-1913`).
+///
+/// A write failure is logged and dropped, exactly like the oracle: the room is
+/// created and answers regardless, because the records were inserted in memory
+/// before the store was attempted.
+pub(crate) async fn persist_materialized(store: &RoomCatalog, owner: &RoomOwnerHandle) {
+    let dispatches = match owner.list_agent_dispatches(None).await {
+        Ok(dispatches) => dispatches,
+        Err(error) => {
+            tracing::warn!(?error, "could not read materialized room dispatches");
+            return;
+        }
+    };
+    for dispatch in dispatches {
+        if let Err(error) = store.store_agent_dispatch(&to_proto(dispatch)).await {
+            tracing::warn!(?error, "could not store materialized room dispatch");
+        }
     }
 }
 
@@ -43,12 +66,13 @@ impl AgentDispatchTopics {
         limits: ServerLimits,
     ) -> Result<Self, RpcError> {
         let owner = manager.capture_room_owner(key, sid).map_err(api_error)?;
-        Self::register_captured(owner, bus.into(), limits).await
+        Self::register_captured(owner, bus.into(), limits, None).await
     }
     pub(crate) async fn register_captured(
         owner: RoomOwnerHandle,
         bus: RpcBus,
         limits: ServerLimits,
+        dispatch_store: Option<Arc<RoomCatalog>>,
     ) -> Result<Self, RpcError> {
         Self::register_inner(
             owner,
@@ -56,6 +80,7 @@ impl AgentDispatchTopics {
             limits,
             Arc::new(crate::room_control::accepted::Accepted::default()),
             true,
+            dispatch_store,
         )
         .await
     }
@@ -64,8 +89,9 @@ impl AgentDispatchTopics {
         bus: RpcBus,
         limits: ServerLimits,
         accepted: Arc<crate::room_control::accepted::Accepted>,
+        dispatch_store: Option<Arc<RoomCatalog>>,
     ) -> Result<Self, RpcError> {
-        Self::register_inner(owner, bus, limits, accepted, false).await
+        Self::register_inner(owner, bus, limits, accepted, false, dispatch_store).await
     }
     async fn register_inner(
         owner: RoomOwnerHandle,
@@ -73,6 +99,7 @@ impl AgentDispatchTopics {
         limits: ServerLimits,
         accepted: Arc<crate::room_control::accepted::Accepted>,
         owns_accepted: bool,
+        dispatch_store: Option<Arc<RoomCatalog>>,
     ) -> Result<Self, RpcError> {
         let key = owner.key().clone();
         let sid = owner.sid().clone();
@@ -80,6 +107,7 @@ impl AgentDispatchTopics {
         let result: Result<(), RpcError> = async {
             let captured = owner.clone();
             let operations = accepted.clone();
+            let store = dispatch_store;
             servers.push(
                 RpcServer::register_with_raw::<pb::AgentDispatch, pb::AgentDispatch, _, _>(
                     bus.clone(),
@@ -87,12 +115,15 @@ impl AgentDispatchTopics {
                     limits,
                     move |_, request| {
                         let owner = captured.clone();
+                        let store = store.clone();
                         {
                             let operations = operations.clone();
                             async move {
                                 let sid = owner.sid().clone();
                                 operations
-                                    .run(&sid, async move { create(&owner, request.message).await })
+                                    .run(&sid, async move {
+                                        create(&owner, store.as_deref(), request.message).await
+                                    })
                                     .await
                             }
                         }
@@ -218,10 +249,11 @@ fn check_room(owner: &RoomOwnerHandle, room: &str) -> Result<(), RpcError> {
 }
 async fn create(
     owner: &RoomOwnerHandle,
+    dispatch_store: Option<&RoomCatalog>,
     request: pb::AgentDispatch,
 ) -> Result<pb::AgentDispatch, RpcError> {
     check_room(owner, &request.room)?;
-    owner
+    let record = owner
         .create_agent_dispatch(AgentDispatchOptions {
             id: request.id,
             agent_name: request.agent_name,
@@ -232,7 +264,17 @@ async fn create(
         })
         .await
         .map(to_proto)
-        .map_err(api_error)
+        .map_err(api_error)?;
+    // Upstream inserts the dispatch before it stores it and only then reports a
+    // store failure (`room.go:1869-1877`), so the room keeps the record even when
+    // the create answers as an error.
+    if let Some(store) = dispatch_store {
+        store
+            .store_agent_dispatch(&record)
+            .await
+            .map_err(RpcError::from)?;
+    }
+    Ok(record)
 }
 async fn delete(
     owner: &RoomOwnerHandle,

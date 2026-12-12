@@ -909,8 +909,14 @@ impl RoomControl {
                 self.bus.clone().into(),
                 self.limits,
                 self.accepted.clone(),
+                Some(self.allocator.catalog.clone()),
             )
             .await?;
+            // Go's NewRoom stores the dispatch set it materialized from the room's
+            // internal record (`room.go:308`, `:1897-1913`) before the generation is
+            // usable, so the durable `agent_dispatch:<room>` hash opens with the
+            // owner topics rather than with any API call.
+            crate::owner_dispatch::persist_materialized(&self.allocator.catalog, &owner).await;
             if let Err(stale) = current() {
                 let _ = agents.retire().await;
                 return Err(stale);

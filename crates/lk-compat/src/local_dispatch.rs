@@ -220,6 +220,9 @@ impl RoomOwnerLifecycle for LocalDispatch {
                     allow_skip_claim: false,
                 },
                 self.mutations.accepted_operations(),
+                // Standalone ownership has no RedisStore to mirror: Go runs a
+                // LocalStore here, which keeps dispatches in memory only.
+                None,
             )
             .await
             .map_err(|e| e.to_string())?;

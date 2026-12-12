@@ -10,6 +10,19 @@ type CachedParticipantRows = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
 pub(super) type CachedParticipantIds = std::collections::BTreeSet<(String, String)>;
 /// One cached participant row. (identity, encoded ParticipantInfo bytes)
 type ParticipantRow = (String, Vec<u8>);
+/// `redisstore.go:65` AgentDispatchPrefix: one permanent hash per room holding
+/// every dispatch record that room materialized, keyed by dispatch id.
+pub const AGENT_DISPATCH_PREFIX: &str = "agent_dispatch:";
+/// The durable value of one dispatch: `redisstore.go:854-859` clones the record
+/// and clears `State.Jobs` before marshalling, so a job list that only the owning
+/// room keeps never reaches Redis.
+pub(super) fn stored_dispatch_value(dispatch: &pb::AgentDispatch) -> Vec<u8> {
+    let mut stored = dispatch.clone();
+    if let Some(state) = stored.state.as_mut() {
+        state.jobs.clear();
+    }
+    WireValue::from_message(stored).encode()
+}
 /// The room-identity inputs of one projection commit: which room, its owning
 /// node, and the encoded room hash. Bundling them fixes clippy's
 /// `too_many_arguments` on `commit_projection`.
@@ -182,6 +195,28 @@ impl RoomCatalog {
                 context: "could not create room",
                 source,
             })
+    }
+    /// `redisstore.go:853-869` StoreAgentDispatch: one HSET of the marshalled
+    /// dispatch under `agent_dispatch:<room>`, keyed by dispatch id, with the job
+    /// list stripped and no expiry. Upstream DeleteDispatch never removes the
+    /// field (`room.go:905-914`), so this plus the room's retirement `DEL` is the
+    /// whole key's lifecycle.
+    pub async fn store_agent_dispatch(
+        &self,
+        dispatch: &pb::AgentDispatch,
+    ) -> Result<(), CatalogError> {
+        let raw = stored_dispatch_value(dispatch);
+        if raw.len() > self.max_bytes {
+            return Err(CatalogError::Size(self.max_bytes));
+        }
+        let mut c = self.lease();
+        let _: i64 = redis::cmd("HSET")
+            .arg(format!("{AGENT_DISPATCH_PREFIX}{}", dispatch.room))
+            .arg(&dispatch.id)
+            .arg(raw)
+            .query_async(&mut c)
+            .await?;
+        Ok(())
     }
     pub async fn list(
         &self,
@@ -645,7 +680,7 @@ impl RoomCatalog {
         for key in [
             "room_internal".to_owned(),
             format!("room_participants:{name}"),
-            format!("agent_dispatch:{name}"),
+            format!("{AGENT_DISPATCH_PREFIX}{name}"),
             format!("agent_job:{name}"),
         ] {
             let replacement: bool = redis::cmd("HEXISTS")
