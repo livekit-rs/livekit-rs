@@ -544,7 +544,16 @@ impl Room {
             Some(p) => p.snapshot(),
             None => return,
         };
-        let room = self.info();
+        // Go announces a join from the room it has *published*, not the room it reads: the ACTIVE branch
+        // of `Room.onStateChange` hands `r.ToProto()` to `Telemetry.ParticipantActive`
+        // (`room.go:1264-1266`), and that call is the only producer of the `participant_joined` webhook
+        // (`pkg/telemetry/events.go:120-127`) -- the `Telemetry.ParticipantJoined` that runs beside the
+        // join request (`roommanager.go:612`, read at `:315`) builds an analytics event instead
+        // (`events.go:101-106`). `ToProto()` is the proxy's cached message (`room.go:324-326`,
+        // `protoproxy.go:86-90`), and `Join` marks it dirty without `immediate` for anyone who is not a
+        // recorder (`room.go:485-489`, `protoproxy.go:62-80`), so a member reaching ACTIVE inside the
+        // interval is announced against a snapshot that predates them.
+        let room = self.published_room();
         self.event(EngineEvent::ParticipantJoined {
             room,
             participant: info,

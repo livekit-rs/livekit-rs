@@ -5,10 +5,10 @@
 //! Rust computes the same two fields in `Room::info()`, and every publish of the room is rebuilt from
 //! it. What a reader is handed is the publish rather than a fresh derive at the join (`join.rs:226`),
 //! the resume (`join.rs:441`), the durable record (`room_task.rs:1398`), the close notice
-//! (`mod.rs:527`) and either departure notice (`join.rs:653`, pinned by
-//! [`aborted_notice_published_snapshot`]) -- which is why the departure rows here carry a published
-//! count rather than the membership at the instant of the close. Only `participant_joined`
-//! (`media_events.rs:547`) is still read live, and the join row below is graded on that.
+//! (`mod.rs:527`), either departure notice (`join.rs:653`, pinned by
+//! [`aborted_notice_published_snapshot`]) and the join notice (`media_events.rs:556`, pinned by
+//! [`joined_notice_published_snapshot`]) -- which is why the departure rows carry the last publish
+//! rather than the membership at the close, and the join row below the seed rather than the map.
 use super::*;
 
 fn with_hidden(mut p: JoinParams) -> JoinParams {
@@ -326,12 +326,22 @@ fn webhook_room_projections_exclude_dependents_on_join_and_leave() {
         .join(with_agent_kind(params("agent", 17, true)), at)
         .unwrap();
 
-    // The agent's own arrival: the room object the `participant_joined` webhook carries.
+    // The agent's own arrival: the room object the `participant_joined` webhook carries is the last
+    // publish, and both joins inside this window marked it without `immediate` (`room.go:485-489`,
+    // `protoproxy.go:62-80`), so it is still the creation seed -- a message predating the joiner
+    // excludes the dependent either way, so this row grades the grid, not the filter.
     let joined = event_room(&connect_capture(&mut r, &agent, at))
         .expect("an active participant's arrival reaches the engine");
     assert_eq!(
-        joined.num_participants, 1,
-        "participant_joined reports the visible population, not the membership"
+        joined.num_participants, 0,
+        "participant_joined carries the published snapshot rather than a fresh count of the map: two \
+         members are in the map and neither mark has reached the interval"
+    );
+    assert_eq!(
+        r.info().num_participants,
+        1,
+        "the dependent filter is not being traded away for that: the live read still drops the agent \
+         from a two-member map, which is the number the notice used to carry"
     );
 
     // Publish the room while both members are present, so the two departure rows below stand on a
