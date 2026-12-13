@@ -433,7 +433,12 @@ impl Room {
             }
         }
         self.send_participant_updates(sid, all);
-        let room = self.info();
+        // `Room.ResumeParticipant` sends `p.SendRoomUpdate(r.ToProto())` (`room.go:599`), which is
+        // the proxy's published message (`room.go:324-326`, `protoproxy.go:86-90`), not a fresh
+        // derive: nothing in the resume path marks the proxy dirty, so a change that only queued
+        // since the last changed push is absent. The peer list just above is live (`:594-597`),
+        // which is the same asymmetry the join response has (`:1051-1057`).
+        let room = self.published_room();
         self.signal(sid, SignalEvent::RoomUpdate(room));
 
         let restore_changed = {

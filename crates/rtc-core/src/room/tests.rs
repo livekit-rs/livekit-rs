@@ -7031,6 +7031,8 @@ mod room_update_interval;
 
 mod join_published_room;
 
+mod resume_published_room;
+
 mod creation_time_restore;
 
 mod one_shot_room_lifecycle;
