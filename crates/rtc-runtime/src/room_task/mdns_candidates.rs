@@ -89,6 +89,7 @@ async fn task(use_mdns: bool) -> (RoomTask, NetRouter) {
     );
     let snapshot = Arc::new(Mutex::new(RoomSnapshot {
         info: room.info(),
+        stored: room.published_room(),
         participants: 0,
         tracks_in: 0,
         tracks_out: 0,

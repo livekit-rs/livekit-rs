@@ -147,6 +147,10 @@ pub(crate) enum RoomInput {
 #[derive(Clone, Debug)]
 pub(crate) struct RoomSnapshot {
     pub info: RoomInfo,
+    /// The room object the durable record holds: the last publication, which is what every upstream
+    /// `StoreRoom` was handed (`roommanager.go:608`, `:621`, `:715-717` via `room.go:324-326`). Written
+    /// from `Room::published_room`, never from a derive, so `ListRooms` moves with a publication.
+    pub stored: RoomInfo,
     pub participants: u32,
     pub tracks_in: u32,
     pub tracks_out: u32,
@@ -1390,9 +1394,14 @@ impl RoomTask {
         // from that read, because every `StoreRoom` of a live room passes `room.ToProto()`
         // (`roommanager.go:608`, `:621`, `:714-717`): a count that changed after the last room
         // publication reaches `ListRooms` with the next publication rather than with the next
-        // round here. Only the manager's own view stays live, and only Info is updated here;
-        // traffic/statistics retain their sampling hook.
-        self.snapshot.lock().unwrap_or_else(|p| p.into_inner()).info = self.room.info();
+        // round here. Only the manager's own view stays live; traffic/statistics keep their
+        // sampling hook.
+        let mut snapshot = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        snapshot.info = self.room.info();
+        // And the same object the durable projection below is written from, so the profile with no
+        // control plane answers `ListRooms` the way the profile with one does -- and the way the
+        // baseline's `LocalStore` does without a broker (`localstore.go:100-110`).
+        snapshot.stored = self.room.published_room();
         if self.events.wants_room_projection() {
             self.events.project_room(rtc_core::events::RoomProjection {
                 room: self.room.published_room(),
@@ -1409,6 +1418,7 @@ impl RoomTask {
         let snapshot = RoomSnapshot {
             participants: self.room.participant_count() as u32,
             info,
+            stored: self.room.published_room(),
             tracks_in: self.room.published_track_count() as u32,
             tracks_out: stats.subscribed_tracks as u32,
             bytes_in: stats.bytes_in.wrapping_add(data_bytes_in),
@@ -1739,6 +1749,7 @@ mod tests {
         );
         let snapshot = Arc::new(Mutex::new(RoomSnapshot {
             info: room.info(),
+            stored: room.published_room(),
             participants: 0,
             tracks_in: 0,
             tracks_out: 0,
@@ -2130,6 +2141,7 @@ mod room_playout_consumer_tests {
             prior_sid = Some(sid);
             let snapshot = Arc::new(Mutex::new(RoomSnapshot {
                 info: room.info(),
+                stored: room.published_room(),
                 participants: 0,
                 tracks_in: 0,
                 tracks_out: 0,
@@ -2903,6 +2915,7 @@ mod automatic_recording_owner_tests {
         );
         let snapshot = Arc::new(Mutex::new(RoomSnapshot {
             info: room.info(),
+            stored: room.published_room(),
             participants: 0,
             tracks_in: 0,
             tracks_out: 0,
@@ -3150,6 +3163,7 @@ mod automatic_recording_owner_tests {
         );
         let snapshot = Arc::new(Mutex::new(RoomSnapshot {
             info: room.info(),
+            stored: room.published_room(),
             participants: 0,
             tracks_in: 0,
             tracks_out: 0,

@@ -84,6 +84,16 @@ fn params(identity: &str, recorder: bool) -> JoinParams {
     }
 }
 
+/// The object `RoomService::ListRooms` answers from when no control plane is configured, which is the
+/// same field `project_directory` maintains beside the projection this capture holds.
+fn stored(task: &RoomTask) -> RoomInfo {
+    task.snapshot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .stored
+        .clone()
+}
+
 /// The room object of every projection round, which is what the catalog's `replace_room` stores.
 #[derive(Default)]
 struct ProjectionCapture(Mutex<Vec<RoomInfo>>);
@@ -124,6 +134,7 @@ async fn capture_owner() -> (RoomTask, Arc<ProjectionCapture>, NetRouter) {
     );
     let snapshot = Arc::new(Mutex::new(RoomSnapshot {
         info: room.info(),
+        stored: room.published_room(),
         participants: 0,
         tracks_in: 0,
         tracks_out: 0,
@@ -174,6 +185,11 @@ async fn stored_room_lags_a_count_that_changed_after_the_last_publication() {
     task.project_directory();
     let at_join = capture.last();
     assert_eq!(
+        stored(&task),
+        at_join,
+        "the record the API read serves and the object the catalog is written from are the same one"
+    );
+    assert_eq!(
         (
             at_join.num_participants,
             at_join.num_publishers,
@@ -212,6 +228,11 @@ async fn stored_room_lags_a_count_that_changed_after_the_last_publication() {
         0,
         "a count that changed between publications must not reach the stored room"
     );
+    assert_eq!(
+        stored(&task),
+        capture.last(),
+        "the API read answers from that record, so the publisher a live derive already counts stays out"
+    );
 
     // Once a ticker boundary that has outlived the window runs the rebuild (`room_update_interval.rs`
     // owns that cadence), the record moves with the push because both read the same publication. The
@@ -238,6 +259,11 @@ async fn stored_room_lags_a_count_that_changed_after_the_last_publication() {
         capture.last().num_publishers,
         1,
         "the publication lands in the record once the window has run"
+    );
+    assert_eq!(
+        stored(&task),
+        capture.last(),
+        "and it lands in both readers together, which is what makes the two profiles agree"
     );
 
     task.shutdown().await;

@@ -116,6 +116,7 @@ async fn running_task(
     );
     let snapshot = Arc::new(Mutex::new(RoomSnapshot {
         info: room.info(),
+        stored: room.published_room(),
         participants: 0,
         tracks_in: 0,
         tracks_out: 0,
@@ -351,6 +352,7 @@ async fn disabled_policy_issues_no_query_through_the_real_task() {
     );
     let snapshot = Arc::new(Mutex::new(RoomSnapshot {
         info: room.info(),
+        stored: room.published_room(),
         participants: 0,
         tracks_in: 0,
         tracks_out: 0,

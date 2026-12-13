@@ -442,7 +442,10 @@ async fn list_rooms(
             .map_err(crate::twirp::worker_error::failure);
     }
     let names: Vec<RoomName> = req.names.into_iter().map(RoomName).collect();
-    let rooms = state.manager.list_rooms(&ProjectId::local(), &names);
+    // The branch above is the durable catalog, which `project_directory` writes from the published room.
+    // With no control plane the answer is still the record rather than a live derive: the baseline has a
+    // room store either way (`localstore.go:100-110`), and `roomservice.go:123` reads nothing else.
+    let rooms = state.manager.list_rooms_stored(&ProjectId::local(), &names);
     Ok(pb::ListRoomsResponse {
         rooms: rooms.iter().map(room_info_to_proto).collect(),
     })
@@ -2008,3 +2011,7 @@ mod room_service_api_method_tests {
 #[cfg(test)]
 #[path = "room_service_future_size_tests.rs"]
 mod future_size_tests;
+
+#[cfg(test)]
+#[path = "room_service_record_read_tests.rs"]
+mod record_read_tests;

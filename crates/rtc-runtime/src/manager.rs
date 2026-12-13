@@ -704,6 +704,7 @@ impl RoomManager {
             .map_err(ApiError::Unavailable)?;
         let snapshot: SharedSnapshot = Arc::new(Mutex::new(RoomSnapshot {
             info: room.info(),
+            stored: room.published_room(),
             participants: 0,
             tracks_in: 0,
             tracks_out: 0,
@@ -990,7 +991,12 @@ impl RoomManager {
         Ok(lease)
     }
 
-    pub fn list_rooms(&self, project: &ProjectId, names: &[RoomName]) -> Vec<RoomInfo> {
+    fn list_rooms_with(
+        &self,
+        project: &ProjectId,
+        names: &[RoomName],
+        read: impl Fn(&RoomSnapshot) -> &RoomInfo,
+    ) -> Vec<RoomInfo> {
         self.rooms()
             .iter()
             .filter(|(k, e)| {
@@ -998,14 +1004,23 @@ impl RoomManager {
                     && !e.inbox.is_closed()
                     && (names.is_empty() || names.contains(&k.name))
             })
-            .map(|(_, e)| {
-                e.snapshot
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .info
-                    .clone()
-            })
+            .map(|(_, e)| read(&e.snapshot.lock().unwrap_or_else(|p| p.into_inner())).clone())
             .collect()
+    }
+
+    pub fn list_rooms(&self, project: &ProjectId, names: &[RoomName]) -> Vec<RoomInfo> {
+        self.list_rooms_with(project, names, |s| &s.info)
+    }
+
+    /// The room record, which is what `livekit.RoomService.ListRooms` answers from on the baseline: its
+    /// handler reads only `roomStore` (`pkg/service/roomservice.go:110-133`), and with no broker that store
+    /// is `LocalStore` (`pkg/service/localstore.go:100-110`), whose rows every `StoreRoom` writes from
+    /// `room.ToProto()` (`pkg/service/roommanager.go:601`, `:608-609`, `:715-717`). So a count that changed
+    /// after the last publication is absent here and arrives with the next one. `list_rooms` stays the live
+    /// view this engine's own lease/owner callers read, just as Go keeps `/debug/rooms` on the fresh
+    /// `room.DebugInfo()` (`pkg/service/server.go:427-432`).
+    pub fn list_rooms_stored(&self, project: &ProjectId, names: &[RoomName]) -> Vec<RoomInfo> {
+        self.list_rooms_with(project, names, |s| &s.stored)
     }
 
     /// SPEC-0074 C14: every live room generation across all projects, exactly
