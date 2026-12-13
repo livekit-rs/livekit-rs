@@ -335,11 +335,11 @@ impl Room {
     /// (`protoproxy.go:86-90`) and never a fresh derive, so this is both what a joiner is served
     /// (`room.go:1051`) and what every write of the durable room record carries -- `StoreRoom` is
     /// handed `room.ToProto()` on the join (`roommanager.go:608`), on a participant's close
-    /// (`:621`) and from the `OnRoomUpdated` hook (`:714-717`), and it is the object the room's own
-    /// `room_finished` notice is built from (`:704-705`). The cache is seeded when the proxy
-    /// is constructed (`protoproxy.go:55`, mirrored at the room's own construction), so a snapshot
-    /// always exists by the time either reader runs; the fallback is only here because the field is
-    /// an `Option`.
+    /// (`:621`) and from the `OnRoomUpdated` hook (`:714-717`); the close callback hands that same
+    /// message to `Telemetry.ParticipantLeft` (`:623`), which picks between `participant_leave`
+    /// and `participant_connection_aborted` (`events.go:214-220`), and `:704-705` builds the room's
+    /// own `room_finished` notice from it. Seeded at proxy construction (`protoproxy.go:55`),
+    /// mirrored here, so a snapshot exists for every reader; the fallback is an `Option` guard.
     pub fn published_room(&self) -> RoomInfo {
         self.room_proto_cache.clone().unwrap_or_else(|| self.info())
     }

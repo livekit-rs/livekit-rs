@@ -641,7 +641,16 @@ impl Room {
             }
         }
 
-        let room = self.info();
+        // Go builds both departure notices from one read: the participant's close callback takes
+        // `proto := room.ToProto()` (`roommanager.go:621`) and hands that same object to
+        // `Telemetry.ParticipantLeft` (`:623`), which picks `participant_connection_aborted` or
+        // `participant_leave` from the telemetry worker beside it (`pkg/telemetry/events.go:214-220`).
+        // `ToProto()` is the proxy's published message (`room.go:324-326`, `protoproxy.go:86-90`), and
+        // the removal that would change the counts is the `go r.RemoveParticipant` scheduled by the
+        // DISCONNECTED branch (`room.go:1288`), so it has not run yet when the notice is built. The
+        // mark below is therefore the Rust equivalent of that deferred work: it belongs to the removal,
+        // not to the notice, and it cannot reach the object the notice carries.
+        let room = self.published_room();
         let event = if p.ever_active {
             EngineEvent::ParticipantLeft {
                 room,

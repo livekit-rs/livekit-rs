@@ -4,9 +4,11 @@
 //! `grants.Video.Hidden`, `pkg/rtc/participant.go:1922-1924`) and stays counted.
 //! Rust computes the same two fields in `Room::info()`, and every publish of the room is rebuilt from
 //! it. What a reader is handed is the publish rather than a fresh derive at the join (`join.rs:226`),
-//! the resume (`join.rs:441`), the durable record (`room_task.rs:1398`) and the close notice
-//! (`mod.rs:527`); it is still a fresh derive inside the engine events the `event_room` helper reads
-//! (`join.rs:644`, `media_events.rs:547`), which is why the webhook rows here carry the live count.
+//! the resume (`join.rs:441`), the durable record (`room_task.rs:1398`), the close notice
+//! (`mod.rs:527`) and either departure notice (`join.rs:653`, pinned by
+//! [`aborted_notice_published_snapshot`]) -- which is why the departure rows here carry a published
+//! count rather than the membership at the instant of the close. Only `participant_joined`
+//! (`media_events.rs:547`) is still read live, and the join row below is graded on that.
 use super::*;
 
 fn with_hidden(mut p: JoinParams) -> JoinParams {
@@ -332,18 +334,40 @@ fn webhook_room_projections_exclude_dependents_on_join_and_leave() {
         "participant_joined reports the visible population, not the membership"
     );
 
-    // Its departure: already excluded on both sides of the event.
-    let left = event_room(&leave(&mut r, &agent, at)).expect("departure reaches the engine");
+    // Publish the room while both members are present, so the two departure rows below stand on a
+    // message that has run the filter rather than on the creation seed.
+    r.take_effects();
+    r.tick(at + Duration::from_secs(6));
+    assert_eq!(
+        r.published_room().num_participants,
+        1,
+        "the interval publish is filtered too: two in the map, one exported"
+    );
+    r.take_effects();
+
+    // Its departure: excluded from the publish the notice carries, and from the notice with it.
+    let left = event_room(&leave(&mut r, &agent, at + Duration::from_secs(7)))
+        .expect("departure reaches the engine");
     assert_eq!(
         left.num_participants, 1,
         "an agent leaving changes nothing in the exported count"
     );
 
-    // An ordinary departure does move it, so the filter is not simply pinning the value.
-    let left = event_room(&leave(&mut r, &alice, at)).expect("departure reaches the engine");
+    // An ordinary departure does not move it either, because the notice is the room as last published
+    // and neither removal republished inside the window (`protoproxy.go:62-80`): what shows the filter
+    // is not pinning the value is the publish after them, where the count has emptied.
+    let left = event_room(&leave(&mut r, &alice, at + Duration::from_secs(8)))
+        .expect("departure reaches the engine");
     assert_eq!(
-        left.num_participants, 0,
-        "the visible population empties once the ordinary participant is gone"
+        left.num_participants, 1,
+        "alice is counted by the notice that announces her, exactly as the baseline's close callback \
+         counts her from `room.ToProto()` while `room.go:1288`'s removal has not run"
+    );
+    r.tick(at + Duration::from_secs(14));
+    assert_eq!(
+        r.published_room().num_participants,
+        0,
+        "the visible population does empty, on the flush the deferred marks reach"
     );
 }
 

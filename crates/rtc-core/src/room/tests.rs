@@ -7039,6 +7039,8 @@ mod creation_time_restore;
 
 mod one_shot_room_lifecycle;
 
+mod aborted_notice_published_snapshot;
+
 #[test]
 fn resolved_room_stream_sync_and_firefox_capability_reach_actual_pc_creation() {
     for sync in [false, true] {

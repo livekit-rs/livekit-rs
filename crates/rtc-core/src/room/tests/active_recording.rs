@@ -156,14 +156,19 @@ fn the_last_recorder_leaving_clears_the_flag_and_pushes_at_once() {
     let effects = r.take_effects();
     assert!(!r.info().active_recording);
     assert!(
-        !left_room(&effects).active_recording,
-        "the departure event carries the cleared room, not the old value"
+        left_room(&effects).active_recording,
+        "the departure event carries the room as last published, and the publish that stands is the \
+         recorder's own immediate arrival push -- the clearing rescan lives in `RemoveParticipant`, \
+         which Go reaches from the goroutine scheduled at `room.go:1288` and Rust from the mark at \
+         `join.rs:666`, both of which run after `roommanager.go:621` read the message. The live count \
+         is the value this row used to expect, which is the read the round replaced."
     );
     assert!(
         room_updates(&effects, &viewer.sid)
             .iter()
             .any(|room| !room.active_recording),
-        "a flip on the way out is immediateChange=true in Go"
+        "a flip on the way out is immediateChange=true in Go, so the *client* report on that same \
+         departure already says the flag is gone; only the engine notice stands behind it"
     );
 }
 
@@ -354,5 +359,10 @@ fn a_restored_generation_reports_the_stored_flag() {
             .all(|room| !room.active_recording),
         "and no report on the way out still claims the room is recording"
     );
-    assert!(!left_room(&effects).active_recording);
+    assert!(
+        left_room(&effects).active_recording,
+        "the engine notice is the exception, and on purpose: it reads the last published message, \
+         which for a restored room is the seed carrying the stored flag (`protoproxy.go:55`), because \
+         a recorder arriving while the flag is already set publishes nothing (`room.go:485-490`)"
+    );
 }

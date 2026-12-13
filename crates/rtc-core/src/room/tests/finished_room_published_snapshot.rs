@@ -17,8 +17,9 @@
 //!
 //! This is the fourth reader of the same snapshot, after the join response (`join.rs:226`), the resume
 //! (`join.rs:441`) and the durable room record (`room_task.rs:1398`); `Room::published_room` lists the
-//! close among the sites Go reaches it from. The `participant_left` bodies emitted by that same close
-//! still read live at `join.rs:644`, which is a separate question this module deliberately does not pin.
+//! close among the sites Go reaches it from. The two departure notices that same close emits were still
+//! read live at `join.rs:644` when this module was filed; they are pinned by
+//! [`aborted_notice_published_snapshot`], which is the round that settled that open question.
 
 use super::*;
 
