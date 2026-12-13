@@ -8,6 +8,7 @@ RoomService/Egress Twirp reads and the captured webhooks; nothing is inferred.
 import argparse
 import base64
 import hashlib
+import hmac
 import http.client
 import http.server
 import json
@@ -129,6 +130,8 @@ def reserve_ports(kinds):
     """
     ports, held = {}, {}
     try:
+        # Every number handed out here is a per-run figure, whether it reaches a URL, a config file
+        # or a Redis address; `norm` needs to know them all to keep a run-scoped value out of parity.
         for name, kind in kinds.items():
             sock = socket.socket(socket.AF_INET,
                                  socket.SOCK_DGRAM if kind == "udp" else socket.SOCK_STREAM)
@@ -136,6 +139,7 @@ def reserve_ports(kinds):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", 0))
             ports[name], held[name] = sock.getsockname()[1], sock
+            RUN_PORTS.add(ports[name])
     except OSError:
         release_ports(held)
         raise
@@ -164,6 +168,12 @@ REDIS_DBS = 16
 # here cannot arrive without a Redis claim filed for it.
 WORKER_LEGS = ("rust", "go")
 LEG_NAMES = WORKER_LEGS + ("rust-no-worker", "go-no-worker")
+
+# What one full battery files per engine kind, and what the selftest fixtures mirror: fourteen legs on an
+# engine with a worker, three on one without (`create-without-worker`, `reattach-worker` and
+# `auto-egress-no-launcher`). `auto-egress-launch-failure` is a fifteenth that registers only when its
+# worker was started to refuse, so it sits above this floor rather than inside it.
+BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 14, 3
 
 
 def leg_ports(owns_redis):
@@ -344,6 +354,7 @@ class SharedRedis:
         self.databases = databases
         self.ports, self.held = reserve_ports(BROKER_PORTS)
         self.port = self.ports["redis"]
+        RUN_PORTS.add(self.port)
         self.proc = None
         self.log = None
         self.samples = []
@@ -474,10 +485,115 @@ def port_open(port, udp=False):
         sock.bind(("127.0.0.1", port))
 
 
+RUN_PORTS = set()
+
+
+def mask_run_ports(text):
+    """Replace this execution's own ephemeral port numbers, wherever a value carries one.
+
+    Not any `:digits`: only the numbers `reserve_ports` handed to this run, so a port a server
+    invented or one from the config still compares whole.
+    """
+    for port in sorted(RUN_PORTS):
+        text = text.replace(":%d" % port, ":<runport>")
+    return text
+
+
+def header_names(headers):
+    """The fields a delivery carried, as a receiver reads them: sorted and case-folded.
+
+    RFC 9110 §8.3.1 makes field-name comparison case-insensitive, and the two engines differ in exactly
+    that non-semantic way: Go's net/http canonicalises what it writes (`Authorization`), the http crate
+    stores what the sender handed it (lowercase). diag14 measured both on the wire against the same
+    receiver code, which accepted and graded each. Folding the case keeps the *set* of fields graded -
+    the part a receiver can act on - without calling a casing difference a divergence.
+    """
+    return sorted(str(h).lower() for h in (headers or []))
+
+
+def event_id_shape(body):
+    """The delivery's own id as a receiver sees it: its prefix and its length, never its value.
+
+    Both engines stamp a fresh random id on every delivery - the server at `pkg/telemetry/events.go:38`
+    (`guid.New("EV_")`), this engine at `crates/lk-compat/src/webhook/mod.rs:613` (`new_sid("EV_")`) - so
+    the value belongs to the run the same way a room sid does. What two engines can be asked to agree on
+    is that the field is present, carries the protocol's prefix, and has the protocol's length; that is
+    what this files, and it is graded rather than merely masked away.
+    """
+    value = (body or {}).get("id")
+    return [value[:3], len(value)] if isinstance(value, str) and value else ["absent", 0]
+
+
+def store_figures(engine, rooms):
+    """What the broker itself holds for the rooms this run created, as three named figures.
+
+    Straight off the broker, on a throwaway connection so the sampler's held client - and therefore this
+    leg's connection series - is untouched. `HKEYS` over `HVALS` because the field names are room names,
+    which two engines can be asked to agree on; the values are marshalled protobuf carrying per-run sids.
+
+    Sorted, and that is a measured choice rather than a convenience: with three rooms the broker reports
+    this key as a `hashtable`, and the pinned oracle's own sequence moved between two runs of one leg
+    (C368-hh diag9/diag10 read `ae-body` first, diag12 read it last), so the reply order belongs to Redis's
+    layout and not to either engine. A room appearing or vanishing from the store still differs; a
+    reshuffle does not, and the two figures that say whether a read is honest - the encoding that makes the
+    order unowned and whether any room changed sid - are graded as filed. `row` sorts the entries too, so
+    what is claimed is this run's store contents and nothing about Redis's layout.
+    """
+    replies = redis_commands(engine.redis_port, [
+        ["SELECT", engine.redis_db], ["HKEYS", "rooms"],
+        ["OBJECT", "ENCODING", "rooms"]])
+    text = lambda v: v.decode() if isinstance(v, bytes) else v
+    return [
+        ["hkeys-rooms", 200, sorted(text(k) for k in replies[1])],
+        ["encoding-rooms", 200, text(replies[2])],
+        # Names whose sid moved since the run created them. Empty on a faithful read.
+        ["sid-churn", 200, sorted(
+            r.get("name") for r in rooms
+            if engine.room_sids.get(r.get("name"), r.get("sid")) != r.get("sid"))]]
+
+
+def jwt_facts(raw, auth):
+    """The delivery as a receiver would decide it, in figures that do not move between two engines.
+
+    `raw` is the body exactly as it arrived on the socket: the signature is computed over what was
+    *sent*, so a sender that hashed a re-marshalled copy of the event fails here rather than passing
+    by accident.
+    """
+    if auth is None:
+        return ["no-authorization-header"]
+    if " " in auth:
+        # `Authorization: <jwt>` with no scheme is the protocol's shape; a `Bearer ` prefix is a
+        # difference a receiver has to special-case, so it is filed as its own figure.
+        return ["scheme-prefix", auth.split(" ", 1)[0]]
+    parts = auth.split(".")
+    if len(parts) != 3:
+        return ["not-a-jwt", auth[:12]]
+
+    def b64url(text):
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+    try:
+        header = json.loads(b64url(parts[0]))
+        claims = json.loads(b64url(parts[1]))
+    except Exception as error:
+        return ["undecodable", type(error).__name__]
+    signature = hmac.new(SECRET.encode(), (parts[0] + "." + parts[1]).encode(),
+                         hashlib.sha256).digest()
+    digest = base64.b64encode(hashlib.sha256(raw).digest()).decode()
+    lifetime = (claims.get("exp") - claims.get("iat")
+                if isinstance(claims.get("exp"), int) and isinstance(claims.get("iat"), int) else None)
+    return ["jwt", sorted(header), sorted(claims), claims.get("iss") == KEY,
+            claims.get("sha256") == digest, b64url(parts[2]) == signature, lifetime]
+
+
 def norm(value, keys=VOLATILE):
     import re
     if isinstance(value, str):
-        return re.sub(r"(EG_|RM_|TR_|PA_)[A-Za-z0-9]+", r"\1<id>", value)
+        # Ids this run generated, masked by the prefix each engine's own generator writes: `EG_`/`RM_`/
+        # `TR_`/`PA_` for egress/room/track/participant, and `EV_` for the per-delivery webhook id
+        # (server `pkg/telemetry/events.go:38`, engine `webhook/mod.rs:613`). The prefix survives, so a
+        # delivery that stops carrying one, or switches family, still reads as a difference.
+        return mask_run_ports(re.sub(r"(EG_|RM_|TR_|PA_|EV_)[A-Za-z0-9]+", r"\1<id>", value))
     if isinstance(value, list):
         return [norm(v, keys) for v in value]
     if isinstance(value, dict):
@@ -903,6 +1019,82 @@ def divergence_explained(field, oracle, divergent, decl, launches):
     return False
 
 
+EGRESS_ARMS = ("egress", "replay", "roomComposite", "web", "participant",
+               "trackComposite", "track")
+EGRESS_VALUE_KEYS = ("startedAt", "endedAt", "updatedAt", "createdAt", "details", "location",
+                     "manifestLocation", "backupStorageUsed", "scheduleInfo", "traceId", "nodeId",
+                     "error", "errorCode", "sourceType", "retryCount", "roomId", "roomName",
+                     "status")
+
+
+def present(value):
+    return value not in (None, "", 0, "0", [], {}, False)
+
+
+def retain_row(row):
+    """One stored/carried EgressInfo reduced to what it keeps and the class of each value.
+
+    The graded listing columns mask per-run values by key name, so a field whose value one
+    engine rebuilds and the other preserves, or whose unit one side changes, compares `same`
+    there. This keeps the key set, which fields carry a value at all, and a magnitude class
+    (digit count for an int64-like value, else the literal type) instead of the value itself.
+    """
+    if not isinstance(row, dict):
+        return None
+    out = {"keys": sorted(row), "arms": [a for a in EGRESS_ARMS if a in row],
+           "present": sorted(k for k in EGRESS_VALUE_KEYS if present(row.get(k)))}
+    digits = {}
+    for k in EGRESS_VALUE_KEYS:
+        v = row.get(k)
+        if isinstance(v, bool):
+            digits[k] = "bool"
+        elif isinstance(v, (int,)) or (isinstance(v, str) and v.isdigit()):
+            digits[k] = len(str(v))
+        elif v is None:
+            pass
+        else:
+            digits[k] = type(v).__name__
+    out["classes"] = digits
+    files = row.get("fileResults") or []
+    out["files"] = [sorted(f) if isinstance(f, dict) else None for f in files]
+    out["file_classes"] = [{k: (len(str(v)) if str(v).isdigit() else type(v).__name__)
+                            for k, v in sorted((f or {}).items())
+                            if k in ("filename", "startedAt", "endedAt", "duration", "size",
+                                     "location", "tracks", "sid", "uploader")}
+                           for f in files]
+    for arm in out["arms"]:
+        body = row.get(arm)
+        out["arm_keys"] = sorted(body) if isinstance(body, dict) else None
+    return out
+
+
+def retain_facts(ids, rows, mid_raw, end_raw, events):
+    """Per egress: what the store keeps at each stage, and what each event carries."""
+    out = []
+    for ordinal in range(len(ids)):
+        mid = (mid_raw[ordinal] or {}).get("items") if ordinal < len(mid_raw) else None
+        end = (end_raw[ordinal] or {}).get("items") if ordinal < len(end_raw) else None
+        mine = [e for e in events if e.get("egress_id") == ids[ordinal]]
+        carried = [{"event": str(e.get("event")), "status": str(e.get("status")),
+                    "info": retain_row(e.get("info"))} for e in mine]
+        carried.sort(key=lambda x: (x["event"], str(x["status"])))
+        m, r = retain_row((mid or [None])[0]), retain_row((end or [None])[0])
+        entry = {"mid": m, "end": r, "events": carried}
+        if r and m:
+            # The launch-time identity must survive the worker's terminal whole-record replace.
+            entry["identity_held"] = all(m["classes"].get(k) == r["classes"].get(k)
+                                         for k in ("startedAt", "status")) and m["arms"] == r["arms"]
+            entry["keys_kept"] = sorted(set(m["keys"]) & set(r["keys"]))
+            entry["keys_gained"] = sorted(set(r["keys"]) - set(m["keys"]))
+            entry["keys_lost"] = sorted(set(m["keys"]) - set(r["keys"]))
+        if r:
+            # What the store holds and what the event announces are the same object upstream.
+            entry["store_vs_event_keys"] = [sorted(set(r["keys"]) ^ set(c["info"]["keys"]))
+                                            for c in entry["events"] if c["info"]]
+        out.append(entry)
+    return out
+
+
 class Engine:
     """One server process plus its worker, webhook sink and witness, and its Redis either owned
     (`isolated`, the default every graded receipt so far used) or shared with the run (`shared`)."""
@@ -926,6 +1118,10 @@ class Engine:
          self.sink_port) = ((shared.port if shared else self.ports["redis"]),
                             *(self.ports[n] for n in ("http", "tcp", "udp", "sink")))
         self.redis_db = shared.take_db() if shared else 0
+        # Room name to the sid this run's CreateRoom handed back. `list_rooms` compares against it
+        # because a Redis hash only moves a field by deleting and re-adding it, and a re-added room
+        # could be a rewritten record rather than the same one.
+        self.room_sids = {}
         # The keyspace this leg's processes must agree on: the server through `redis.db`, the worker
         # through `WORKER_REDIS_DB`. Both come from `redis_layout`, never from the leg.
         self.redis_conn = None
@@ -955,7 +1151,14 @@ class Engine:
         self.config_path = self.dir / "main.json"
         self.config_path.write_text(json.dumps(config))
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("LIVEKIT_")}
-        self.env.update(WORKER_UPDATE="complete", WORKER_CREATE="1",
+        # The worker's own knobs. `WORKER_UPDATE`/`WORKER_CREATE` default to the figures every sealed
+        # receipt in this programme ran on; `WORKER_FAIL` defaults to nothing because a worker that
+        # refuses is what the `auto-egress-launch-failure` leg needs, and a run-level refusal would stop
+        # the normal legs from launching anything. That leg registers only when the knob is set, and the
+        # receipt records it as not run otherwise (see `run_engine`).
+        self.env.update(WORKER_UPDATE=os.environ.get("WORKER_UPDATE", "complete"),
+                        WORKER_CREATE=os.environ.get("WORKER_CREATE", "1"),
+                        WORKER_FAIL=os.environ.get("WORKER_FAIL", ""),
                         WORKER_HOLD_FILE=str(self.dir / "hold"),
                         WORKER_REDIS_DB=str(self.redis_db))
         # The recording worker writes its artifacts under this directory and reports the same paths in
@@ -1033,7 +1236,13 @@ class Engine:
                     event = {"unparsed": body[:120].decode("utf8", "replace")}
                 info = event.get("egressInfo") or {}
                 with sink.lock:
-                    sink.events.append({"event": event.get("event"),
+                    sink.events.append({"path": self2.path,
+                                        "headers": sorted(self2.headers.keys()),
+                                        "auth": self2.headers.get("authorization"),
+                                        "agent": self2.headers.get("user-agent"),
+                                        "ctype": self2.headers.get("content-type"),
+                                        "jwt": jwt_facts(body, self2.headers.get("authorization")),
+                                        "event": event.get("event"),
                                         "egress_id": info.get("egressID") or info.get("egressId")
                                         or info.get("egress_id"),
                                         "status": info.get("status"),
@@ -1042,7 +1251,8 @@ class Engine:
                                         # needs to know whether the file survived the event builder.
                                         "files": webhook_files_shape(
                                             info.get("fileResults")
-                                            or info.get("file_results"))})
+                                            or info.get("file_results")),
+                                        "body": event, "info": info})
                 self2.send_response(200)
                 self2.end_headers()
                 self2.wfile.write(b"{}")
@@ -1120,6 +1330,16 @@ class Engine:
     def entered(self, kind=None):
         rows = [r for r in self.rows("entered") if kind is None or r["kind"] == kind]
         return rows
+
+    def refusals(self):
+        """Which launches this run's worker was actually told to refuse, from its own `ready` row.
+
+        Read off the child process rather than out of the parent's environment: the leg below grades what
+        happens when a launch is refused, so a knob the worker ignored would turn it into a leg that
+        compares two ordinary successes and still reads `same`.
+        """
+        return sorted({kind.strip() for row in self.rows("ready")
+                       for kind in str(row.get("fail") or "").split(",") if kind.strip()})
 
     def twirp(self, service, method, body, tok=None, timeout=45):
         conn = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=timeout)
@@ -1442,6 +1662,7 @@ class Engine:
         room_names = sorted({r.get("room_name") for k in fresh for r in fresh[k]
                              if r.get("room_name")})
         mid = None
+        mid_raw = []
         recording = False
         if hold:
             active = self.wait_updates(ids, "EGRESS_ACTIVE", seconds=60)
@@ -1455,6 +1676,10 @@ class Engine:
                    "all": self.listing("Egress", "ListEgress", {"active": True},
                                        drop=baseline)}
             mid["all"]["global_items"] = (mid["all"]["count"] or 0) + mid["all"].pop("baseline_rows")
+            for i in ids:
+                st, pl = self.twirp("Egress", "ListEgress", {"egressId": i})
+                mid_raw.append({"status": st, "items": (pl or {}).get("items")
+                                if isinstance(pl, dict) else None})
             for room_name in room_names:
                 mid["room-active:" + room_name] = self.listing(
                     "Egress", "ListEgress", {"roomName": room_name, "active": True},
@@ -1494,6 +1719,21 @@ class Engine:
                                   + listings["all"].pop("baseline_rows")}
         by_id = [self.listing("Egress", "ListEgress", {"egressId": i}, volatile=volatile)
                  for i in ids]
+        end_raw = []
+        for i in ids:
+            st, pl = self.twirp("Egress", "ListEgress", {"egressId": i})
+            end_raw.append({"status": st, "items": (pl or {}).get("items")
+                            if isinstance(pl, dict) else None})
+        retain = retain_facts(ids, [], mid_raw, end_raw,
+                              [e for e in seen if e.get("egress_id") in set(ids)])
+        (self.dir / ("retain-%s.json" % name)).write_text(json.dumps(
+            {"ids": ids, "mid": mid_raw, "end": end_raw, "by_id": by_id,
+             "events": [e for e in seen if e.get("egress_id") in set(ids)],
+             "leg_events": [[e.get("event"), e.get("status"), e.get("egress_id"),
+                            e.get("body"), e.get("path")] for e in seen],
+             "io_create": [r for r in self.rows("io_create") if r["egress_id"] in set(ids)],
+             "io_update": [r for r in self.rows("io_update") if r["egress_id"] in set(ids)]},
+            indent=1, sort_keys=True, default=str))
         # What the server actually holds for each publisher: the track kinds it received
         # RTP for. A launch count can only be judged against this, never against what the
         # client asked to publish.
@@ -1528,7 +1768,12 @@ class Engine:
                                          sum(1 for x in v if x.startswith("egress_updated")),
                                          sum(1 for x in v if x.startswith("egress_ended"))]
                                         for v in webhooks.values()]),
+               "retain": retain,
                "listings": listings, "mid": mid, "tracks": tracks,
+               # A sorted multiset of the store's own figures, keyed by name inside each entry: neither
+               # the order Redis happens to answer `HKEYS` in nor the order this leg assembled the
+               # entries is a figure either engine owns (see the leg). Content still differs.
+               "store_order": jsort(detail.pop("store_order", [])),
                "neg": jsort(detail.pop("neg", [])),
                "answer_order": jsort(detail.pop("answer_order", [])),
                "list_by_id": jsort([[v["status"], v["count"], v["items"]] for v in by_id])}
@@ -1574,6 +1819,8 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                 def action():
                     status, payload = engine.twirp("RoomService", "CreateRoom",
                                                    {"name": name, **body})
+                    if status == 200 and isinstance(payload, dict) and payload.get("sid"):
+                        engine.room_sids[name] = payload["sid"]
                     return {"api": [["CreateRoom", status, payload]]}
                 engine.leg(leg, expect, action)
 
@@ -1664,7 +1911,135 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                                                "tracks": RECORDING["tracks"]}},
                                            publish_seconds=22),
                        hold=True, volatile=RECORD_VOLATILE)
+            # --- C368-hh diag9. The worker refuses the job (`WORKER_FAIL`), which is the only way the
+            # normal chain reaches Go's auto-launch failure branch: the composite refusal must fail
+            # CreateRoom itself (roommanager.go:745-753, which also releases the room) while the
+            # participant/track refusals must produce an `egress_ended` webhook carrying an
+            # EGRESS_FAILED info with the launch error and no analytics record, no stored row and
+            # no `egress_started` (pkg/rtc/egress.go:44-58, :104-116).
+            def fail_launch():
+                out = {"api": [], "fail_events": []}
+                T = engine.twirp
+                out["api"].append(["CreateRoom-refused", *T("RoomService", "CreateRoom",
+                                                            {"name": "ae-refused",
+                                                             "egress": {"room": RECORDING["room"]}})])
+                pub = leg_publish(engine, "ae-failw", join="sdk",
+                                  room_config={"egress": {
+                                      "participant": RECORDING["participant"],
+                                      "tracks": RECORDING["tracks"]}})
+                out["api"] = pub.get("api", []) + out["api"]
+                engine.settle({"participant": 1, "track": 1}, seconds=20)
+                # Both replies are collections a client has no way to order, so their arrays enter
+                # `api` sorted by normalised content and the sequence stops being an unowned figure;
+                # `listings`/`list_by_id` already grade the same rows as multisets, and the figures
+                # that *are* name-comparable are filed in `store_order` below.
+                status, payload = T("Egress", "ListEgress", {})
+                items = (payload.get("items") or []) if isinstance(payload, dict) else []
+                out["api"].append(["ListEgress-all", status,
+                                   {"items": sorted(items, key=lambda r: json.dumps(
+                                       norm(r, VOLATILE_ITEMS), sort_keys=True))}])
+                status, payload = T("RoomService", "ListRooms", {})
+                rooms = (payload.get("rooms") or []) if isinstance(payload, dict) else []
+                out["api"].append(["ListRooms", status,
+                                   {"rooms": sorted(rooms, key=lambda r: json.dumps(
+                                       norm(r, VOLATILE_ITEMS), sort_keys=True))}])
+                out["store_order"] = store_figures(engine, rooms)
+                # Graded rather than merely filed: the delivery headers, the receiver's JWT verdict, the
+                # shape of its event id, and the normalised body of every egress event this leg provoked,
+                # as a sorted multiset. The failure webhooks have no promised order among the ordinary ones.
+                out["stats"] = [[e.get("event"), e.get("path"), e.get("ctype"), e.get("agent"),
+                                 header_names(e.get("headers")), e.get("jwt"),
+                                 event_id_shape(e.get("body")), norm(e.get("body"), VOLATILE_ITEMS)]
+                                for e in engine.events
+                                if str(e.get("event") or "").startswith("egress")]
+                return out
+            # A leg that grades the refusal branch needs a worker that refuses. Registered against what the
+            # child actually advertised (`refusals`), never against the parent's environment: with the knob
+            # unset both engines answer two ordinary successes, the leg reads `same`, and the receipt would
+            # claim coverage it never produced. Not running is allowed; not saying so is not.
+            if {"participant", "track"} <= set(engine.refusals()):
+                engine.leg("auto-egress-launch-failure",
+                           {"room_composite": 1, "participant": 1, "track": 1}, fail_launch)
+            else:
+                engine.report.setdefault("legs_not_run", []).append({
+                    "leg": "auto-egress-launch-failure",
+                    "worker_refuses": engine.refusals(),
+                    "reason": "the worker for this engine refuses none of the kinds the leg launches; "
+                              "run it with WORKER_FAIL=participant,track"})
+            # --- C368-hh diag5. No committed leg ever calls the egress control API: the battery reads
+            # ListEgress only. Three surfaces are therefore ungraded -- the response body a public
+            # Start*Egress returns, the per-request `webhooks` fan-out (AutoParticipantEgress and
+            # AutoTrackEgress have no such field, so an extra URL is reachable *only* here), and the
+            # answers Stop/UpdateLayout give a record that already ended.
+            def api_extra():
+                out = {"api": [], "paths": []}
+                room = "ae-extra"
+                cr_status, cr_payload = engine.twirp("RoomService", "CreateRoom", {"name": room})
+                out["api"].append(["CreateRoom", cr_status, cr_payload])
+                # `sid-churn` can only be judged against the sid this run was given, and this leg calls
+                # the API directly rather than going through `create`, which is where the map is usually
+                # filled.
+                if cr_status == 200 and isinstance(cr_payload, dict) and cr_payload.get("sid"):
+                    engine.room_sids[room] = cr_payload["sid"]
+                st, pl = engine.twirp("Egress", "StartRoomCompositeEgress", {
+                    "roomName": room, "preset": "H264_720P_30",
+                    "fileOutputs": [{"filepath": "api/extra.ogg"}],
+                    "webhooks": [{"name": "probe",
+                                  "url": "http://127.0.0.1:%d/extra" % engine.sink_port}]})
+                out["api"].append(["StartRoomCompositeEgress", st, pl])
+                eid = (pl.get("egress_id") or pl.get("egressId")) if isinstance(pl, dict) else None
+                if eid:
+                    engine.wait_updates([eid], "EGRESS_COMPLETE", 45)
+                    out["api"].append(["ListEgress-terminal", *engine.twirp(
+                        "Egress", "ListEgress", {"egressId": eid})])
+                    out["api"].append(["StopEgress-terminal", *engine.twirp(
+                        "Egress", "StopEgress", {"egressId": eid})])
+                    out["api"].append(["UpdateLayout-terminal", *engine.twirp(
+                        "Egress", "UpdateLayout", {"egressId": eid,
+                                                   "layout": "focus-speaker"})])
+                    out["api"].append(["StopEgress-unknown", *engine.twirp(
+                        "Egress", "StopEgress", {"egressId": "EG_doesnotexist"})])
+                    # The room read that closes the retention question from the other side: the egress is
+                    # finished, the record refuses to stop twice, and the public listing and the broker are
+                    # asked what is left. The array is sorted for the reason `store_figures` gives - the
+                    # sequence of a `hashtable` reply is Redis's, not either engine's.
+                    lr_status, lr_payload = engine.twirp("RoomService", "ListRooms", {})
+                    rooms = (lr_payload.get("rooms") or []) if isinstance(lr_payload, dict) else []
+                    out["api"].append(["ListRooms-after-egress", lr_status, {"rooms": sorted(
+                        rooms, key=lambda r: json.dumps(norm(r, VOLATILE_ITEMS), sort_keys=True))}])
+                    out["store_order"] = store_figures(engine, rooms)
+                # Graded rather than merely filed: the path the delivery arrived on, the event it
+                # announces, the sink's answer, what the sender said the body was, the user agent the
+                # protocol pins, which header fields it carried (`header_names`), what a receiver would
+                # decide about its token (`jwt_facts`), and the shape of its own event id
+                # (`event_id_shape`). Sorted multiset: this leg's listener has no promised delivery order.
+                out["stats"] = [[e.get("path"), e.get("event"), e.get("status"), e.get("ctype"),
+                                 e.get("agent"), header_names(e.get("headers")), e.get("jwt"),
+                                 event_id_shape(e.get("body"))]
+                                for e in engine.events if e.get("egress_id") == eid]
+                return out
+            engine.leg("api-extra-webhooks",
+                       {"room_composite": 1, "participant": 0, "track": 0}, api_extra)
         else:
+            # --- C368-hh diag8. Go's auto launch failure is a webhook of its own: when the composite/
+            # participant/track request cannot reach a worker, `rtc.StartParticipantEgress` and
+            # `StartTrackEgress` synthesise an EGRESS_FAILED info (room id/name + the request arm,
+            # no egress id, no started_at) and send `egress_ended` with `error` set to the launch
+            # error, with no analytics record and nothing stored. pkg/rtc/egress.go:44-58, :104-116.
+            # Every committed leg runs with a worker, so nothing grades this branch.
+            def no_worker_auto():
+                out = leg_publish(engine, "ae-fail", join="sdk",
+                                  room_config={"egress": {
+                                      "participant": RECORDING["participant"],
+                                      "tracks": RECORDING["tracks"]}})
+                out["api"].append(["ListEgress-all", *engine.twirp("Egress", "ListEgress", {})])
+                seen = [e for e in engine.events
+                        if str(e.get("event") or "").startswith("egress")]
+                out["fail_events"] = [[e.get("event"), e.get("path"),
+                                       json.dumps(e.get("body"), sort_keys=True)] for e in seen]
+                return out
+            engine.leg("auto-egress-no-launcher", {"room_composite": 0, "participant": 0,
+                                                   "track": 0}, no_worker_auto)
             leg_no_worker(engine)
     except Exception as error:
         engine.report["error"] = type(error).__name__ + ": " + str(error)
@@ -2255,6 +2630,7 @@ def compare(receipt):
             for field in ("entered", "io_create", "io_update", "api", "listings",
                           "list_by_id", "webhook_per_egress", "webhook_counts", "stats",
                           "wire", "neg", "answer_order", "mid", "tracks", "tracks_live",
+                          "retain", "store_order",
                           "expect", "delta", "record"):
                 key = "%s/%s" % (leg, field)
                 if json.dumps(la.get(field), sort_keys=True) == json.dumps(lb.get(field),
@@ -2290,6 +2666,9 @@ def compare(receipt):
         "answer_legs": sum(1 for l in e["legs"] if l.get("answer_order")),
         "mid_active_rows": sum((l["mid"] or {}).get("all", {}).get("count") or 0
                                for l in e["legs"]),
+        "retain_rows": sum(len(l.get("retain") or []) for l in e["legs"]),
+        "retain_event_rows": sum(len(x["events"]) for l in e["legs"]
+                                 for x in (l.get("retain") or [])),
     } for name, e in engines.items()}
     # A green parity matrix over an empty run would grade nothing, so the sighting totals are
     # asserted before the verdict.
@@ -2299,8 +2678,21 @@ def compare(receipt):
            if (l.get("detail") or {}).get("recorder_series")]
     artifacts = [(n, l) for n, e in engines.items() for l in e["legs"] if l.get("record")]
     receipt["vacuity"] = {
-        "leg_sets_present": all(c["legs"] >= 12 for c in worker_runs) and all(
-            len(engines[n]["legs"]) == 2 for n in engines if "no-worker" in n),
+        # The counts are the battery's own shape, named in one place (`BATTERY_*`) and mirrored by the
+        # fixtures the guards mutate: fourteen legs on each engine that has a worker, three on each engine
+        # that has none. An engine that lost a leg silently would otherwise hand the matrix empty columns
+        # to agree about. The worker side is a floor rather than an equality because the refusal leg is a
+        # fifteenth on the runs that start a worker which refuses; a run narrowed with `--legs` fails here
+        # on purpose, since the figure this gate owes is the whole battery and not a selected subset.
+        "leg_sets_present": all(c["legs"] >= BATTERY_WORKER_LEGS for c in worker_runs) and all(
+            len(engines[n]["legs"]) == BATTERY_NO_WORKER_LEGS for n in engines if "no-worker" in n),
+        # Two legs read the broker, and both of them run on every engine that owns a worker, so a battery
+        # where the figures are empty everywhere is a battery whose `store_order` column - one cell per leg
+        # per side - agrees about nothing. That is the reading this gate refuses: the column was added to
+        # grade what the store holds, and an empty list matching an empty list is not that.
+        "store_figures_observed": any(l.get("store_order")
+                                      for n, e in engines.items() if "no-worker" not in n
+                                      for l in e["legs"]),
         "witnesses_observed": all(c["entered"] >= 20 and c["io_create"] >= 20
                                   and c["webhook_rows"] >= 10 and c["list_by_id"] >= 20
                                   and c["tracks_rows"] >= 8
@@ -2503,6 +2895,7 @@ def selftest():
                 "entered": {"room_composite": ['{"a":%d}' % i for i in range(3)]},
                 "io_create": ['{"b":%d}' % i for i in range(3)],
                 "io_update": [], "api": [], "stats": [], "mid": None, "record": None,
+                "store_order": [["hkeys-rooms", 200, ["ae-a", "ae-b"]]],
                 "wire": [jsort([{"kind": "audio", "codecs": ["audio/opus"]}])],
                 # The offer figure a WHIP-shaped leg files: one row per publishing session, holding
                 # the codec names in the order the publisher's own m=audio line listed them.
@@ -2524,7 +2917,12 @@ def selftest():
                 # A row shaped like a publish leg: `live_publication_observed` is graded against
                 # the same fields the real legs fill, so the fixture has to carry them.
                 "detail": {"publish": [{}]}}
-        return {**base, **over}
+        out = {**base, **over}
+        # The real row assembly sorts this column before it is filed, so the fixture has to apply the
+        # same rule: otherwise the guards below would grade the fixture's own literal instead of the
+        # harness, and the reshuffle guard would fail for a reason that does not exist in a live run.
+        out["store_order"] = jsort(out["store_order"])
+        return out
 
     def held_row(**over):
         mid = {"active_rows": 2, "all_reached_active": True, "hold_rows": 2,
@@ -2548,6 +2946,15 @@ def selftest():
 
     def engine(legs=(), **over):
         return {"legs": list(legs), "ports_released": True, "exits": {"main": 0}, **over}
+
+    def file_store(one, figure):
+        """Set a fixture row's store figures the way the row assembly files them: through the sort.
+
+        Writing the literal straight onto the row would grade the order the guard happened to type it
+        in, not the rule the harness applies to a leg's output.
+        """
+        one["store_order"] = jsort(figure)
+        return one
 
     def rejoin_row(**over):
         """A row shaped like the same-identity rejoin leg: two SDK sessions under one identity, each
@@ -2615,8 +3022,8 @@ def selftest():
     HELD = next(i for i, l in enumerate(twin) if l["leg"] == "held")
     REC = next(i for i, l in enumerate(twin) if l["leg"] == "recorder-active-recording")
     RECORD = next(i for i, l in enumerate(twin) if l["leg"] == "record-actual-egress")
-    pair = [row(leg="nw%d" % i) for i in range(2)]
-    # These fixtures carry the three named legs they grade plus ten numbered ones, so an exemption
+    pair = [row(leg="nw%d" % i) for i in range(BATTERY_NO_WORKER_LEGS)]
+    # These fixtures carry the four named legs they grade plus ten numbered ones, so an exemption
     # filed for a real leg no fixture contains would read `uncompared_exemptions` and every status
     # assertion below would fail for the wrong reason. Prune to the legs the fixtures actually contain
     # and put the rest back on return; the rule itself is graded by `unexercised_exemption_is_not_pass`,
@@ -3602,6 +4009,108 @@ def selftest():
     results["a_handed_keyspace_that_stayed_empty_is_a_finding"] = (
         keyspace_isolation(EMPTY_HANDED)["keyspaces_match_layout"] is False
         and redis_verdict(redis_run("shared", SHARED, EMPTY_HANDED)) == "FAIL")
+    # What the column *does* claim: which rooms the store exposes, the encoding that makes their order
+    # unowned, and whether any room still carries the sid its own CreateRoom returned. Altering any of
+    # those three has to read DIFF while the payload beside it stays equal - a battery that only proved
+    # the reshuffle half would happily carry a column that files nothing.
+    for label, figure in (
+            ("a_room_missing_from_the_store_reads_as_diff",
+             [["hkeys-rooms", 200, ["ae-b"]]]),
+            ("a_room_sid_that_moved_reads_as_diff",
+             [["hkeys-rooms", 200, ["ae-a", "ae-b"]], ["sid-churn", 200, ["ae-b"]]]),
+            ("a_store_encoding_that_changed_reads_as_diff",
+             [["hkeys-rooms", 200, ["ae-a", "ae-b"]], ["encoding-rooms", 200, "listpack"]])):
+        mutated = copy.deepcopy(twin)
+        file_store(mutated[0], figure)
+        receipt = {"engines": {"rust": engine(twin), "go": engine(mutated),
+                               "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+        compare(receipt)
+        results[label] = (receipt["parity"]["leg0/store_order"] == "DIFF"
+                          and receipt["parity"]["leg1/store_order"] == "same"
+                          and receipt["parity"]["leg0/api"] == "same"
+                          and receipt["status"] == "PASS_WITH_DIFF")
+
+    # ... and the one figure it refuses to claim: a reshuffled reply must read equal, because the
+    # pinned oracle reshuffles its own between runs of the same leg (C368-hh diag9/diag12).
+    reshuffle = copy.deepcopy(twin)
+    file_store(reshuffle[0], [["hkeys-rooms", 200, ["ae-a", "ae-b"]],
+                         ["sid-churn", 200, []], ["encoding-rooms", 200, "hashtable"]])
+    restacked = copy.deepcopy(twin)
+    file_store(restacked[0], [["encoding-rooms", 200, "hashtable"],
+                              ["hkeys-rooms", 200, ["ae-a", "ae-b"]], ["sid-churn", 200, []]])
+    receipt = {"engines": {"rust": engine(restacked), "go": engine(reshuffle),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_reshuffled_store_reply_is_not_a_difference"] = (
+        receipt["parity"]["leg0/store_order"] == "same" and receipt["status"] == "PASS")
+
+    # The tenth gate, from the side that hurts: a run whose store column is empty on every leg is a run
+    # where the column cannot discriminate anything, and the matrix is *equal*, so only the gate stands
+    # between it and a PASS.
+    no_store = copy.deepcopy(twin)
+    for one in no_store:
+        one["store_order"] = []
+    receipt = {"engines": {"rust": engine(no_store), "go": engine(no_store),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["an_empty_store_column_is_not_pass"] = (
+        receipt["parity"]["leg0/store_order"] == "same"
+        and receipt["vacuity"]["store_figures_observed"] is False
+        and receipt["status"] != "PASS")
+
+    # The run-port mask, narrow from both sides.
+    probe = set(RUN_PORTS)
+    RUN_PORTS.update({61234, 61235})
+    masked = norm({"url": "http://127.0.0.1:61234/x"}) == norm({"url": "http://127.0.0.1:61235/x"})
+    RUN_PORTS.discard(61235)
+    narrow = norm({"url": "http://127.0.0.1:61234/x"}) != norm({"url": "http://127.0.0.1:61235/x"})
+    host = norm({"url": "http://127.0.0.1:61234/x"}) != norm({"url": "http://10.0.0.9:61234/x"})
+    RUN_PORTS.clear()
+    RUN_PORTS.update(probe)
+    results["per_run_port_mask_is_narrow"] = masked and narrow and host
+
+    # Same discipline for the header-name fold: casing is folded away, presence is not. A fold that
+    # quietly became "ignore the headers column" would pass the first half and fail this one.
+    results["folding_header_case_keeps_the_set_it_grades"] = (
+        header_names(["Authorization", "Content-Type"]) == header_names(["authorization", "CONTENT-TYPE"])
+        and header_names(["Authorization", "Host"]) != header_names(["Authorization"])
+        and header_names([]) == [] and header_names(None) == [])
+
+    # The `EV_` family joins the id mask because the value is this delivery's, not either engine's; the
+    # mask keeps the prefix, and the shape column is what says the field was there at all. Checked from
+    # both ends: a value outside every family the run generates must still compare whole, or the mask is
+    # a regex swallowing anything that looks like an id.
+    results["an_event_id_folds_by_prefix_and_is_graded_by_shape"] = (
+        norm({"id": "EV_aaaaaaaaaaaa"}) == norm({"id": "EV_bbbbbbbbbbbb"})
+        and norm({"id": "EV_aaaaaaaaaaaa"})["id"] == "EV_<id>"
+        and norm({"id": "XX_aaaaaaaaaaaa"}) != norm({"id": "XX_bbbbbbbbbbbb"})
+        and event_id_shape({"id": "EV_aaaaaaaaaaaa"}) == ["EV_", 15]
+        and event_id_shape({"id": "XX_aaaaaaaaaaaa"}) == ["XX_", 15]
+        and event_id_shape({"id": ""}) == ["absent", 0] and event_id_shape(None) == ["absent", 0])
+
+    # A webhook token signed the protocol's way, and every way it could be wrong instead.
+    def b64url(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    wire = b'{"event":"egress_ended","egressInfo":{"status":"EGRESS_FAILED"}}'
+    head = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload = b64url(json.dumps({"iss": KEY, "iat": 1000, "nbf": 1000, "exp": 1300,
+                                 "sha256": base64.b64encode(
+                                     hashlib.sha256(wire).digest()).decode()},
+                                separators=(",", ":")).encode())
+    good = head + "." + payload + "." + b64url(hmac.new(
+        SECRET.encode(), (head + "." + payload).encode(), hashlib.sha256).digest())
+    facts = jwt_facts(wire, good)
+    results["a_protocol_signed_token_verifies_through_the_column"] = (
+        facts[0] == "jwt" and facts[1] == ["alg", "typ"] and facts[3] and facts[4]
+        and facts[5] and facts[6] == 300)
+    forged = head + "." + payload + "." + b64url(b"\x00" * 32)
+    results["a_webhook_delivery_that_is_not_what_it_claims_is_a_different_figure"] = (
+        jwt_facts(wire + b" ", good)[4] is False
+        and jwt_facts(wire, forged)[5] is False
+        and jwt_facts(wire, "Bearer " + good)[0] == "scheme-prefix"
+        and jwt_facts(wire, None)[0] == "no-authorization-header"
+        and jwt_facts(wire, head + "." + payload) == ["not-a-jwt", good[:12]])
     NON_COMPARABLE.clear()
     NON_COMPARABLE.update(filed_exemptions)
     return results

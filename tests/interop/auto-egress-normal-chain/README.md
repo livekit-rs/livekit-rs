@@ -56,7 +56,7 @@ Grade the grader first — it starts nothing:
 python3 -I -B run-owned.py --selftest-parity
 ```
 
-Ninety-three guards must print `"status": "PASS"`. They prove the parity matrix rejects
+One hundred and three guards must print `"status": "PASS"`. They prove the parity matrix rejects
 a mutated witness, a missed expectation, an empty run, a missing leg set, an
 absent leg name, an ACTIVE window that never held anything and a recorder series
 that never sighted a recorder, that `Engine.listing` really is
@@ -100,7 +100,14 @@ total being refused instead of exempted; and the two clock terms replayed throug
 recording filed — 485 packets, 465,600 samples across a 21.7 s window — so a term quietly rewritten to
 stop looking at them fails a guard on the spot. Three grade the mode verdict itself: filed beside a
 clean audit, filed together with the claim that broke for a mutated one, and absent rather than
-invented for a run that never audited a broker. So the delivered tree carries ninety-three.
+invented for a run that never audited a broker. So the tree that round delivered carries ninety-three.
+Ten guards joined them this round and none left, and that is the check worth naming: the two trees'
+guard-name sets differ by exactly the ten additions, so no existing assertion was relaxed to make the
+suite green. Three of the ten are for the masks below (this run's ports, the `EV_` id family, HTTP
+field-name case), five for the `store_order` column (a vanished room, a moved sid, a changed encoding, a
+column no leg filled, and the reorder that must *not* read as a difference), and two for what a webhook
+receiver decides for itself (a token signed the protocol's way verifying through the graded column, and a
+delivery whose body is not what its headers announce being a different figure).
 The thirteen before them belong to the published-identity figure rather than to the launch
 counts, because that figure is what the round's Rust fix moves: the wire codec list the
 browser's own `outbound-rtp` stats name, the payload order of the publisher's `m=audio`
@@ -228,8 +235,18 @@ binaries must be rebuilt from the recipes below.
 | `recorder-active-recording` | WHIP with `video.recorder` grant, no egress policy | `ListRooms` sampled across the session: `active_recording` true then false, and when each engine lets a count reach the stored room |
 | `recorder-publish-policy` | WHIP with `video.recorder` grant into a room holding both policies | the recorder is still a publisher: participant 1, track 2 |
 | `record-actual-egress` | SDK publication; the worker joins the same room as an EGRESS participant and records | participant 1, track 1, plus a real Ogg artifact on disk that reaches the store and the webhook (see the recording leg) |
+| `api-extra-webhooks` | public `StartRoomCompositeEgress` carrying a per-request `webhooks` URL | the body of every public egress call the battery never made — `Start`, the terminal `List`, `Stop`/`UpdateLayout` on a record that already ended, `Stop` on a record that never existed, `ListRooms` once the record is done — each delivery the extra URL received graded as a receiver reads it, and the store figures `store_figures` reads off the broker |
+| `auto-egress-launch-failure` | SDK publish into a room holding participant+track policies, worker started with `WORKER_FAIL=participant,track` | Go's synthesized `EGRESS_FAILED` `egress_ended`: the same two events, the same `error` strings, no `egressId`, nothing stored, no `egress_started` — plus the answer a refused automatic composite `CreateRoom` gives |
 | `create-without-worker` | `CreateRoom` with no worker on the bus | no launch, no hang |
 | `reattach-worker` | worker joins after the create | retained generation does not relaunch |
+
+`auto-egress-launch-failure` registers against what the worker process itself advertised in its
+`ready` row (`Engine.refusals`), not against the parent's environment: with the knob unset both
+engines answer two ordinary successes, the leg reads `same` about nothing, and the
+receipt would claim coverage it never produced. A battery run that starts a worker which refuses
+nothing therefore files the leg under `legs_not_run`, with the refuse set the worker reported and
+the command that would exercise it. The knob is run-wide, so a run that sets it grades this leg and
+no other: `--legs auto-egress-launch-failure,create-body-composite,api-extra-webhooks`.
 
 Every leg carries the same witness bundle: `entered` (worker `StartEgress`
 payloads), `io_create`/`io_update` (the replayed `IOInfo` calls),
@@ -239,7 +256,12 @@ payloads), `io_create`/`io_update` (the replayed `IOInfo` calls),
 rows that were already in the store when the leg started removed), `tracks`
 (`RoomService.ListParticipants` — what the server really holds), `mid`
 (`active:true` listings taken while the worker holds the recording ACTIVE), `stats` (the browser's
-own `outbound-rtp` counters) and — on the recording leg only — `record`, the artifact witnesses
+own `outbound-rtp` counters, and on the two legs below what the webhook sink actually received —
+path, event, the sink's answer, `Content-Type`, `User-Agent`, the field names it carried, the
+receiver's verdict on the token, the delivery's event-id shape, and the normalised body), `retain`
+(for each id this leg launched: the key set and value classes the store held mid-flight and at the
+end, which fields the record gained or lost across the worker's terminal replace, and the same
+figures for every event that carried it) and — on the recording leg only — `record`, the artifact witnesses
 described above. Every other leg files `record: null`, which is also what makes an accidental
 second recording leg visible. Row collections are
 compared as sorted multisets with the count kept beside them, so ordering noise
@@ -436,6 +458,57 @@ it is already answering (`participant.go:1059-1109`, reached from the one-shot b
 `:1235`), so no TrackInfo exists while the preferences run. Two legs of this harness publish
 exactly that pair, and both columns must agree on both engines: `neg`/`answer_order` for what
 was negotiated, `tracks`/`tracks_live` for what the room then reports.
+
+Three run-scoped figures are masked by *shape* rather than by key name, and each carries the guard
+that proves the mask stayed narrow — a widening that only ever makes cells agree is how a parity
+matrix turns into a PASS machine:
+
+- **Ports this run allocated.** `reserve_ports` records every number it hands out, and `norm`
+  replaces `:<port>` for exactly that set, so a `webhooks[].url` carrying the sink's ephemeral port
+  compares equal while a port the server invented, or the same number on another host, does not.
+  Before the mask, `api-extra-webhooks` moved three columns — `api`, `listings`, `list_by_id` — on
+  one cause, which was this run's port embedded in a URL neither engine chose.
+  `per_run_port_mask_is_narrow` asserts both directions: two allocated ports agree, a port that was
+  not allocated does not, and `127.0.0.1:61234` is not `10.0.0.9:61234`.
+- **Ids the run generated.** The `(EG_|RM_|TR_|PA_|EV_)[A-Za-z0-9]+` mask covers the egress, room,
+  track and participant families it always did, and `EV_` joined this round. A webhook body's `id`
+  is stamped fresh per delivery by each engine's own generator — the server at
+  `pkg/telemetry/events.go:38` (`guid.New("EV_")`), this engine at
+  `crates/lk-compat/src/webhook/mod.rs:613` (`new_sid("EV_")`) — so the value is nobody's contract.
+  It is still not simply dropped: the prefix survives the mask, and `event_id_shape` files the
+  prefix and the length of every delivery as its own graded figure.
+  `an_event_id_folds_by_prefix_and_is_graded_by_shape` refuses a mask that would also fold a string
+  outside every family.
+- **HTTP field-name case.** `header_names` files the fields a delivery carried, sorted and
+  case-folded. Go's `net/http` canonicalises what it writes (`Authorization`), the `http` crate
+  stores what the sender handed it (lowercase), and RFC 9110 §8.3.1 makes field-name comparison
+  case-insensitive, so the casing is not a behavioural difference; the *set* is, and it is identical
+  on both engines (`accept-encoding, authorization, content-length, content-type, host,
+  user-agent` — measured on the wire, `spec0077-368hh-*/logs`, run `diag14`).
+  `folding_header_case_keeps_the_set_it_grades` fails if the fold ever swallows a missing field.
+
+Two response arrays a client has no way to order enter the `api` column as multisets: `ListRooms`'s
+`rooms` and `ListEgress`'s `items` are sorted by their normalised content, because the same three
+room names came back in two different sequences from the **pinned oracle** across runs of one leg —
+`diag9`/`diag10` read `ae-body` first, `diag12` read it last, with `OBJECT ENCODING rooms` reporting
+`hashtable` in both. Declaring that a Rust-side divergence would be a claim the evidence contradicts,
+and grading it positionally would make the battery red on a figure the baseline itself refuses to
+repeat. A room that is missing, extra or altered still reads `DIFF`; a reshuffle does not read at all.
+
+What the store's layout *is* good for is filed beside it, in the graded `store_order` column, which
+`store_figures` builds for two legs — `api-extra-webhooks` after its terminal egress reads, and
+`auto-egress-launch-failure` after the refusals: the `HKEYS rooms` set, the key's encoding, and
+`sid-churn` — the rooms whose sid is no longer the one this run's own `CreateRoom` returned. That last
+figure is the one that separates an incidental rewrite from a room record that changed identity, because a
+Redis hash moves a field only by deleting and re-adding it.
+
+Five guards hold the column honest, four of them in the direction that *refuses* agreement: a room that
+vanished from the store, a sid that moved, and an encoding that changed each read `DIFF` while the payload
+columns beside them stay `same`; `an_empty_store_column_is_not_pass` refuses a run where no leg filled the
+column at all, which is the shape the first unfiltered battery came back with — fourteen `store_order:
+same` cells per side, all of them an empty list matching an empty list, because only the refusal leg read
+the broker. That is why the read moved into the leg every engine runs and why the tenth vacuity gate,
+`store_figures_observed`, is graded from the recorded rows. Only the fifth guard permits a reorder.
 
 One column is declared non-comparable, in code, with its reason:
 `("recorder-active-recording", "api")`. Those rows are `ListRooms`
