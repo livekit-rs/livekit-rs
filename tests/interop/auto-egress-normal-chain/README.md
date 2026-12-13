@@ -439,12 +439,21 @@ was negotiated, `tracks`/`tracks_live` for what the room then reports.
 
 One column is declared non-comparable, in code, with its reason:
 `("recorder-active-recording", "api")`. Those rows are `ListRooms`
-samples taken on a wall-clock schedule, and Go refreshes the stored room doc every
-5 s (`room.go`, `roomUpdateInterval`) where Rust writes the flag when the grant lands,
-so the sample series differs in *timing*, not in outcome. Naming a pair is not a way to
-look away: the run records it as `excluded` (never silently
-`same`), files the columns graded in its place, and still
-compares the derived figures: the whole `detail.recorder_series` timeline is filed for
+samples taken on a wall-clock schedule, and both engines let the publisher count reach the stored
+room doc at the same nominal instant -- the first room-construction-anchored 5 s boundary at least a
+window after the recorder's flip, `CreateRoom+10000 ms` in the filed `detail.recorder_timeline`, and
+the only `creation+5k` instant either engine's 0-to-1 interval can be attributed to once the hop from
+that boundary to the durable write is allowed for -- while the samples are offset from the *first
+observed publication*, so the nearest sample lands a few milliseconds on either side of it. Two runs
+of one engine image disagree in that single cell and agree with nothing else. The rounds before this
+one described that column as carrying Go's 5 s refresh against a Rust side that writes the count as it
+derives it; the slot
+`server/evidence/2026-12-13/spec0077-368ca-stored-room-published-snapshot` measured the difference
+out of the Rust read and the ticker's phase and put the sampling figure in the string instead.
+Naming a pair is not a way to
+look away: equality is tried first, so a declared column whose rows agree reads `same` and only falls
+to `excluded` when they differ (never a silent pass), the run files the columns graded in its place, and
+still compares the derived figures: the whole `detail.recorder_series` timeline is filed for
 each engine and `detail.recorder_converged` — the sample where both engines agree the
 publisher count reached the stored doc — is a graded column of its own.
 

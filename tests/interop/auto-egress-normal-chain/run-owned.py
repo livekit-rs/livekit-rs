@@ -783,13 +783,24 @@ def file_results_shape(payload, artifacts):
 
 
 # Columns that cannot be compared as published, named exactly once with the reason and the figure
-# that is graded instead. An entry here is never "same": the run records it as `excluded`, the
-# status rule allows only listed pairs, and the substitute figures stay in the matrix.
+# that is graded instead. Equality is still tried first: a named pair reads `same` when its rows
+# agree and only falls to `excluded` when they do not, so a declaration can never turn a difference
+# into a pass silently -- the status rule allows no other column to be set aside, the pairs that
+# needed the exemption are filed with the columns graded in their place, and an entry that stops
+# being present in the matrix at all fails the run.
 NON_COMPARABLE = {
     ("recorder-active-recording", "api"):
-        "the ListRooms samples in this leg's api rows carry Go's 5 s room-store refresh "
-        "(room.go roomUpdateInterval), which Rust does not have; the graded substitutes are the "
-        "filed `detail.recorder_series` timeline and the compared `detail.recorder_converged`",
+        "both engines carry NumPublishers into the stored room doc at the same nominal instant -- the "
+        "first construction-anchored 5 s boundary at least a window after the flip, which is "
+        "CreateRoom+10000 ms in the filed `detail.recorder_timeline` and the only creation+5k instant "
+        "either engine's 0-to-1 sample interval can be attributed to once the hop from that boundary "
+        "to the durable write is allowed for -- while these rows are sampled at offsets from the first "
+        "observed publication, so the sample nearest the boundary lands a few milliseconds on either "
+        "side of it and may read either value: two runs of one engine image, filed in "
+        "server/evidence/2026-12-13/spec0077-368ca-stored-room-published-snapshot, put it 45 ms past "
+        "the boundary reading 1 and 3 ms past reading 0. The graded substitutes are the filed "
+        "`detail.recorder_series` with that boundary arithmetic and the compared "
+        "`detail.recorder_converged`",
 }
 
 # A known functional difference between the two engines, named per side and per leg: the figure the
@@ -2256,9 +2267,9 @@ def compare(receipt):
                 else:
                     checks[key] = "DIFF"
             # A leg may publish a derived figure that is comparable even when its raw read series
-            # is not. The recorder leg's `api` column is exempted (see NON_COMPARABLE) because each
-            # engine refreshes the stored room doc on a different cadence, so the converged outcome
-            # is graded here as its own column instead of the sample times.
+            # is not. The recorder leg's `api` column is exempted (see NON_COMPARABLE) because its
+            # samples straddle the one boundary both engines publish the count on, so the converged
+            # outcome is graded here as its own column instead of the sample times.
             for field in ("recorder_converged",):
                 va, vb = (la.get("detail") or {}).get(field), (lb.get("detail") or {}).get(field)
                 if va is None and vb is None:

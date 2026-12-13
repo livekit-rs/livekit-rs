@@ -1386,14 +1386,16 @@ impl RoomTask {
     /// Publish completed local cached state; this only replaces an in-memory
     /// generation revision, never waits for Redis or consumes a lossy event queue.
     fn project_directory(&self) {
-        // Go Room.ToProto is a cached proxy read, not an actor request. Publish
-        // this exact generation's RoomInfo before completed API replies and
-        // before an asynchronous lifecycle ACK can hold the owner again. Only
-        // Info is updated here; traffic/statistics retain their sampling hook.
+        // Go `Room.ToProto` is a cached proxy read, not an actor request. The record is written
+        // from that read, because every `StoreRoom` of a live room passes `room.ToProto()`
+        // (`roommanager.go:608`, `:621`, `:714-717`): a count that changed after the last room
+        // publication reaches `ListRooms` with the next publication rather than with the next
+        // round here. Only the manager's own view stays live, and only Info is updated here;
+        // traffic/statistics retain their sampling hook.
         self.snapshot.lock().unwrap_or_else(|p| p.into_inner()).info = self.room.info();
         if self.events.wants_room_projection() {
             self.events.project_room(rtc_core::events::RoomProjection {
-                room: self.room.info(),
+                room: self.room.published_room(),
                 participants: self.room.list_participants_stored(),
                 terminal: self.room.is_closed(),
             });
@@ -3931,3 +3933,6 @@ mod permission_restore_epoch;
 #[cfg(test)]
 #[path = "room_task/subscription_settings_lifetime.rs"]
 mod subscription_settings_lifetime;
+
+#[cfg(test)]
+mod stored_room_projection;

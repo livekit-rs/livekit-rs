@@ -182,3 +182,55 @@ fn an_immediate_mark_carries_a_change_that_was_waiting_on_the_ticker() {
         "the deferred mark was satisfied by that refresh, not left over for the ticker"
     );
 }
+
+/// The ticker belongs to the proxy, not to the window: `NewProtoProxy` starts `worker()`
+/// (`protoproxy.go:55-57`) and the tick branch is therefore evaluated on boundaries counted from the
+/// room's construction (`:142-157`), while `refreshedAt` only moves when a rebuild changes the object
+/// (`:129-131`). A change that arrives just after an immediate push is thus deferred to the *second*
+/// boundary past the push rather than to the remainder of one interval. This is what the auto-egress
+/// chain's recorder leg measures: the WHIP publisher flips `NumPublishers`
+/// (`room.go:1589-1606`) about a second into the room and the oracle's `ListRooms` still reports zero
+/// at six and nine seconds and one at twelve.
+#[test]
+fn a_deferred_rebuild_waits_for_the_next_boundary_rather_than_the_rest_of_the_window() {
+    let (mut r, at) = room();
+    let viewer = r.join(params("viewer", 17, true), at).unwrap();
+    r.tick(at + Duration::from_secs(5));
+    assert_eq!(counts(&r.take_effects(), &viewer.sid), vec![1]);
+
+    // The recorder's join is immediate, so it pushes at once and re-anchors the window a second
+    // past the boundary the ticker is running on.
+    let mut grant = params("recorder", 17, true);
+    grant.grants.video.recorder = true;
+    let rec = r.join(grant, at + Duration::from_secs(6)).unwrap();
+    r.take_effects();
+
+    r.handle_request(
+        &rec.sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(1, "position")),
+        at + Duration::from_secs(7),
+    );
+    assert_eq!(
+        r.info().num_publishers,
+        1,
+        "the count itself is there the moment the publication lands"
+    );
+    r.take_effects();
+
+    r.tick(at + Duration::from_secs(11));
+    assert!(
+        room_updates(&r.take_effects(), &viewer.sid).is_empty(),
+        "the window ran out at eleven seconds, but the next boundary is at fifteen, so the count \
+         stays unpublished"
+    );
+    r.tick(at + Duration::from_secs(15));
+    assert_eq!(
+        room_updates(&r.take_effects(), &viewer.sid)
+            .iter()
+            .map(|room| room.num_publishers)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "and the boundary is what carries it"
+    );
+}

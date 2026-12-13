@@ -114,6 +114,11 @@ pub struct Room {
     room_update_dirty: bool,
     /// Go `protoProxy.refreshedAt` (`:38`): when the room object last changed under a push.
     room_refreshed_at: Instant,
+    /// Go `worker()`'s ticker (`protoproxy.go:57`, `:143-157`): the next instant at which a deferred
+    /// rebuild is attempted at all. It is a property of the proxy rather than of the pending change,
+    /// which is why it keeps stepping by the interval from the room's construction even on a tick
+    /// that finds nothing to do.
+    room_next_publish: Instant,
     /// Go `protoProxy.message` (`:30`): what that push carried, so a rebuild that equals it
     /// notifies nobody (`:123-131`).
     room_proto_cache: Option<RoomInfo>,
@@ -254,6 +259,7 @@ impl Room {
             next_batch_flush: now + UPDATE_BATCH_INTERVAL,
             room_update_dirty: false,
             room_refreshed_at: now,
+            room_next_publish: now + ROOM_UPDATE_INTERVAL,
             room_proto_cache: None,
             speakers: BTreeMap::new(),
             simulated_speaker_clears: Vec::new(),
@@ -324,13 +330,16 @@ impl Room {
         self.participants.len()
     }
 
-    /// The room object as last published, which is what Go serves a joiner from: `Room.ToProto()`
-    /// returns `protoProxy.Get()` (`pkg/rtc/room.go:324-326`), a clone of the cached message
-    /// (`protoproxy.go:86-90`) and never a fresh derive. The cache is seeded when the proxy is
-    /// constructed (`protoproxy.go:55`, mirrored at the room's own construction), so a snapshot
-    /// always exists by the time a join is served; the fallback is only here because the field is
+    /// The room object as last published. Go reads nothing else: `Room.ToProto()` returns
+    /// `protoProxy.Get()` (`pkg/rtc/room.go:324-326`), a clone of the cached message
+    /// (`protoproxy.go:86-90`) and never a fresh derive, so this is both what a joiner is served
+    /// (`room.go:1051`) and what every write of the durable room record carries -- `StoreRoom` is
+    /// handed `room.ToProto()` on the join (`roommanager.go:608`), on a participant's close
+    /// (`:621`) and from the `OnRoomUpdated` hook (`:714-717`). The cache is seeded when the proxy
+    /// is constructed (`protoproxy.go:55`, mirrored at the room's own construction), so a snapshot
+    /// always exists by the time either reader runs; the fallback is only here because the field is
     /// an `Option`.
-    fn published_room(&self) -> RoomInfo {
+    pub fn published_room(&self) -> RoomInfo {
         self.room_proto_cache.clone().unwrap_or_else(|| self.info())
     }
 
@@ -378,10 +387,24 @@ impl Room {
             self.flush_batched_updates();
             self.next_batch_flush = now + UPDATE_BATCH_INTERVAL;
         }
-        // Go's ticker branch (`protoproxy.go:151-157`): the tick only refreshes while something
-        // is dirty and the window since the last changed push has run out.
-        if self.room_update_dirty && now - self.room_refreshed_at >= ROOM_UPDATE_INTERVAL {
-            self.refresh_room_update(now);
+        // Go's ticker branch (`protoproxy.go:143-157`): the rebuild is attempted only when the
+        // ticker fires, and only while something is dirty and the window since the last changed push
+        // has run out. The ticker belongs to the proxy, so its phase is the construction's, and the
+        // value it hands out is the scheduled boundary rather than the moment the loop got to it --
+        // both the test and the `refreshedAt` stamp are the boundary's. A late tick therefore runs
+        // the boundaries it overtook, each at its own nominal time, and no others.
+        while now >= self.room_next_publish {
+            let boundary = self.room_next_publish;
+            self.room_next_publish += ROOM_UPDATE_INTERVAL;
+            // `checked_duration_since` because an immediate push can land between the boundary and
+            // this tick, in which case the window had plainly not run out when the boundary went past.
+            if self.room_update_dirty
+                && boundary
+                    .checked_duration_since(self.room_refreshed_at)
+                    .is_some_and(|age| age >= ROOM_UPDATE_INTERVAL)
+            {
+                self.refresh_room_update(boundary);
+            }
         }
         let due: Vec<ParticipantSid> = {
             let (due, pending): (Vec<_>, Vec<_>) =
@@ -436,7 +459,7 @@ impl Room {
             next = next.min(self.next_error_supervision);
         }
         if self.room_update_dirty {
-            next = next.min(self.room_refreshed_at + ROOM_UPDATE_INTERVAL);
+            next = next.min(self.room_next_publish);
         }
         for (at, _) in &self.simulated_speaker_clears {
             next = next.min(*at);
@@ -531,8 +554,8 @@ impl Room {
 
     /// Go `protoProxy.MarkDirty(immediate)` (`protoproxy.go:62-80`): the mark always sets `dirty`,
     /// and the refresh runs at once only when the change is immediate or the window since the last
-    /// changed push has already elapsed. Otherwise the next tick past the window picks it up, so
-    /// when a change arrives does not move the cadence, only whether there is one pending.
+    /// changed push has already elapsed. Otherwise the next ticker boundary past the window picks it
+    /// up, so when a change arrives does not move the cadence, only whether there is one pending.
     fn mark_room_dirty(&mut self, immediate: bool, now: Instant) {
         self.room_update_dirty = true;
         if immediate || now - self.room_refreshed_at > ROOM_UPDATE_INTERVAL {
