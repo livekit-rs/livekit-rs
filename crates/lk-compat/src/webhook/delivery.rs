@@ -372,7 +372,7 @@ mod tests {
                             let streams = streams.clone();
                             async move {
                                 let mut observed = Seen {
-                                    version: request.version().clone(),
+                                    version: request.version(),
                                     method: request.method().clone(),
                                     uri: request.uri().to_string(),
                                     headers: request
@@ -669,5 +669,64 @@ mod tests {
             "a handshake expiry is recoverable, so it must be retried: {seen} connections"
         );
         delivery.abort();
+    }
+
+    /// An endpoint that is slow rather than broken must be waited out, and it must be handed the event
+    /// once. The oracle cannot do otherwise: `cleanhttp.DefaultPooledClient()` gives its client a
+    /// transport and no `http.Client.Timeout` (`cleanhttp.go:54-58`), and the notifier applies a total
+    /// only when `ClientTimeout > 0` (`webhook/resource_url_notifier.go:134-135`), which no caller in
+    /// the server sets. The clients come from `WebhookNotifier::attempt_clients`, the constructor the
+    /// notifier itself uses, so this grades the wiring rather than a locally built client that happens
+    /// to be patient: re-introduce a total below the endpoint's patience and the attempt is cut, retried
+    /// against the same event, and the receiver processes it twice — which is what the arrival count
+    /// below counts.
+    #[tokio::test]
+    async fn a_patient_endpoint_is_waited_out_and_takes_the_event_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/egress",
+            listener.local_addr().unwrap().port()
+        );
+        let took = Arc::new(AtomicUsize::new(0));
+        let served = took.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                served.fetch_add(1, Ordering::SeqCst);
+                let mut request = Vec::new();
+                let mut bytes = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tcp.read(&mut bytes).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&bytes[..n]),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1_200)).await;
+                let _ = tcp
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+        let (plain, https) = crate::webhook::WebhookNotifier::attempt_clients().unwrap();
+        let outcome = deliver_with_https(
+            &plain,
+            &https,
+            &url,
+            "eyJhbGciOiJIUzI1NiJ9.e30.signature",
+            Bytes::from_static(br#"{"event":"egress_ended"}"#),
+        )
+        .await;
+        let requests = took.load(Ordering::SeqCst);
+        eprintln!(
+            "webhook patience witness {{\"outcome\":\"{outcome:?}\",\"requests\":{requests}}}"
+        );
+        assert_eq!(outcome, DeliveryOutcome::Delivered(200));
+        assert_eq!(
+            requests, 1,
+            "one event reached the endpoint {requests} times"
+        );
     }
 }

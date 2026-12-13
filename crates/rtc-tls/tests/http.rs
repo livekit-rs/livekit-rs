@@ -293,7 +293,7 @@ async fn h2_endpoint(
                     let statuses = statuses.clone();
                     async move {
                         let observed = H2Request {
-                            version: request.version().clone(),
+                            version: request.version(),
                             method: request.method().clone(),
                             uri: request.uri().to_string(),
                             headers: request
@@ -810,8 +810,11 @@ async fn a_slow_response_is_not_reported_as_a_handshake_timeout() {
     );
 }
 
-/// The retained deviation: `webhook::ATTEMPT_TIMEOUT` is still the outer bound, so a
-/// handshake bound longer than it cannot stretch the attempt.
+/// What a request total still does when a caller asks for one: it is the outer bound, so a handshake
+/// bound longer than it cannot stretch the attempt. The webhook notifier no longer asks for one
+/// (`webhook::REQUEST_TOTAL` is `None`, matching an `http.Client` with no `Timeout`), which is the
+/// deviation this line used to retain; the constructor below still honours a total for the callers that
+/// pass one, and this is what that means.
 #[tokio::test]
 async fn the_request_total_still_bounds_a_handshake_longer_than_it() {
     let server = StalledTls::start(true, Duration::from_secs(0)).await;
@@ -828,5 +831,88 @@ async fn the_request_total_still_bounds_a_handshake_longer_than_it() {
     assert!(
         matches!(error, rtc_tls::http::HttpsError::Timeout),
         "the request total must win that race: {error}"
+    );
+}
+
+/// A plain-HTTP endpoint that answers 200 for every request it has finished reading, `thinking` later,
+/// and counts how many requests it took. Plain because that is the scheme a configured webhook URL
+/// carries, and counted because the finding this file's last two tests make is about a duplicate
+/// delivery rather than about a latency figure.
+async fn stalling_http(thinking: Duration) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/egress",
+        listener.local_addr().unwrap().port()
+    );
+    let took = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served = took.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut request = Vec::new();
+            let mut bytes = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match tcp.read(&mut bytes).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&bytes[..n]),
+                }
+            }
+            tokio::time::sleep(thinking).await;
+            let _ = tcp
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        }
+    });
+    (url, took)
+}
+
+/// The control half: a caller that *asks* for a request total still gets one, so the witness below
+/// cannot pass because a timer quietly stopped working.
+#[tokio::test]
+async fn a_request_total_still_cuts_an_exchange_the_endpoint_has_not_answered() {
+    let (url, took) = stalling_http(Duration::from_millis(1_200)).await;
+    let client =
+        rtc_tls::http::HttpsClient::new(Duration::from_secs(2), Duration::from_millis(400))
+            .unwrap();
+    let error = client
+        .post(&url, HeaderMap::new(), Bytes::from_static(b"body"))
+        .await
+        .unwrap_err();
+    eprintln!(
+        "total cut witness {{\"verdict\":\"{error}\",\"requests\":{}}}",
+        took.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(
+        matches!(error, rtc_tls::http::HttpsError::Timeout),
+        "a total of 400ms must cut an exchange the endpoint is still thinking about: {error}"
+    );
+}
+
+/// The shape the oracle's webhook client has: the dial bound stays, the exchange does not get a timer,
+/// and an endpoint that answers late is therefore answered once. With a total in front of it the same
+/// endpoint is asked twice for the same event - the customer's receiver sees a duplicate, not a delay.
+#[tokio::test]
+async fn without_a_request_total_a_patient_endpoint_is_answered_and_asks_once() {
+    let (url, took) = stalling_http(Duration::from_millis(1_200)).await;
+    let client =
+        rtc_tls::http::HttpsClient::with_optional_request_total(Duration::from_secs(2), None)
+            .unwrap();
+    let started = Instant::now();
+    let (status, _) = client
+        .post(&url, HeaderMap::new(), Bytes::from_static(b"body"))
+        .await
+        .expect("the endpoint answers, just not at once");
+    let requests = took.load(std::sync::atomic::Ordering::SeqCst);
+    eprintln!(
+        "no total witness {{\"status\":{status},\"requests\":{requests},\"elapsed_ms\":{}}}",
+        started.elapsed().as_millis()
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        requests, 1,
+        "one event reached the endpoint {requests} times"
     );
 }

@@ -169,11 +169,30 @@ REDIS_DBS = 16
 WORKER_LEGS = ("rust", "go")
 LEG_NAMES = WORKER_LEGS + ("rust-no-worker", "go-no-worker")
 
-# What one full battery files per engine kind, and what the selftest fixtures mirror: fourteen legs on an
+# What one full battery files per engine kind, and what the selftest fixtures mirror: fifteen legs on an
 # engine with a worker, three on one without (`create-without-worker`, `reattach-worker` and
-# `auto-egress-no-launcher`). `auto-egress-launch-failure` is a fifteenth that registers only when its
+# `auto-egress-no-launcher`). `auto-egress-launch-failure` is a sixteenth that registers only when its
 # worker was started to refuse, so it sits above this floor rather than inside it.
-BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 14, 3
+BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 15, 3
+
+# The stalled-sink leg. One webhook for one room is held this long before the sink answers 200, so the
+# figure the leg grades is how many POSTs the endpoint received for a single event, which is a count the
+# receiver takes rather than a clock the harness reads.
+#
+# 45 s is not an arbitrary patience: the oracle's webhook client sets no `http.Client.Timeout` at all
+# (`protocol-stable/webhook/resource_url_notifier.go:134-135` applies one only when `ClientTimeout > 0`,
+# and no caller in the pinned server ever sets it; `go-cleanhttp@v0.5.2/cleanhttp.go:54-58` builds the
+# client with a transport and no total), so one attempt outlives any endpoint that merely answers late.
+# Anything above the engine's own per-attempt bound is enough to separate the two readings, and 45 clears
+# 30 by more than one backoff step so the second attempt lands while the first is still being held.
+#
+# Held on `egress_ended` rather than on the launch event because it is the last webhook one egress
+# produces: nothing queues behind a stall on the terminal event, so the `MaxAge` drops both engines take
+# while a delivery is held stay out of what the leg compares and the figure left is the arrival count.
+STALL_SECONDS = 45
+STALL_ROOM = "ae-stall"
+STALL_EVENT = "egress_ended"
+STALL_LEG = "stalled-sink-webhook"
 
 
 def leg_ports(owns_redis):
@@ -497,6 +516,28 @@ def mask_run_ports(text):
     for port in sorted(RUN_PORTS):
         text = text.replace(":%d" % port, ":<runport>")
     return text
+
+
+def webhook_room(info, event):
+    """The room a delivery speaks about, from whichever of the two shapes its body carries.
+
+    Egress events name it inside `egressInfo.roomName`; room events name it as `room.name`. The stall's
+    arming decision and the leg's arrival count both go through here, because if they read different fields
+    the leg would compare a count that never filled against a stall that never armed and call the pair
+    parity.
+    """
+    return (info or {}).get("roomName") or ((event or {}).get("room") or {}).get("name")
+
+
+def was_held(row):
+    """Whether the sink's own wall time for a request matches the patience it was armed with.
+
+    `[room, event, armed_seconds, slept_seconds]`, and two seconds of slack: the handler `time.sleep`s the
+    armed figure, so a row that slept a fraction of it is a stall that never happened, and the leg would be
+    grading two engines answering a fast endpoint. The slack is for the scheduler, not for the server: this
+    is a fact about this harness's own thread, and no engine behaviour can move it.
+    """
+    return len(row) == 4 and row[3] >= row[2] - 2
 
 
 def header_names(headers):
@@ -1129,6 +1170,11 @@ class Engine:
         self.leg_time = None
         self.procs = []
         self.events = []
+        # The stall the armed leg is owed, as [room, event, seconds], and what the sink actually held:
+        # one row per consumed stall, filed by the handler thread with the wall time it slept. Kept out
+        # of `events` so no graded column changes shape for the legs that never arm one.
+        self.stall = None
+        self.stall_log = []
         self.with_worker = with_worker
         self.sink = None
         self.lock = threading.Lock()
@@ -1236,6 +1282,17 @@ class Engine:
                     event = {"unparsed": body[:120].decode("utf8", "replace")}
                 info = event.get("egressInfo") or {}
                 with sink.lock:
+                    # Decided and recorded under the lock, slept outside it: the row has to exist the
+                    # moment the POST arrives (a count of requests received is only honest if it does
+                    # not wait for the answer), and holding the lock across the sleep would stall the
+                    # sink for every other leg's deliveries too.
+                    owed = None
+                    armed = sink.stall
+                    room = webhook_room(info, event)
+                    if armed and room == armed[0] and event.get("event") == armed[1]:
+                        sink.stall = None
+                        owed = armed[2]
+                    began = time.monotonic()
                     sink.events.append({"path": self2.path,
                                         "headers": sorted(self2.headers.keys()),
                                         "auth": self2.headers.get("authorization"),
@@ -1253,6 +1310,12 @@ class Engine:
                                             info.get("fileResults")
                                             or info.get("file_results")),
                                         "body": event, "info": info})
+                if owed:
+                    # The endpoint is slow, not broken: it answers 200 once it has thought about it.
+                    time.sleep(owed)
+                    with sink.lock:
+                        sink.stall_log.append([room, event.get("event"), owed,
+                                               round(time.monotonic() - began, 1)])
                 self2.send_response(200)
                 self2.end_headers()
                 self2.wfile.write(b"{}")
@@ -1340,6 +1403,41 @@ class Engine:
         """
         return sorted({kind.strip() for row in self.rows("ready")
                        for kind in str(row.get("fail") or "").split(",") if kind.strip()})
+
+    def arm_stall(self, room, event, seconds=STALL_SECONDS):
+        """Tell the sink to hold the next POST that carries this room and event kind.
+
+        One stall per arming, consumed under the lock by whichever matching request arrives first, so the
+        retry a timed-out attempt provokes is answered immediately: what the leg then grades is how many
+        arrivals the endpoint took for one event, and not how the two engines happened to interleave.
+        """
+        with self.lock:
+            self.stall = [room, event, seconds]
+            self.stall_log = []
+
+    def stall_facts(self, room=STALL_ROOM):
+        """The stall's two witnesses: that the sink really held the request, and the arrival count.
+
+        Counted by room rather than by egress id because the id is only known once the worker has answered,
+        while this leg's action starts the egress itself: the arrival count has to be taken from what the
+        endpoint saw, which is exactly the receiver-side figure the leg exists to grade. Scoping by room is
+        also what keeps the duplicate visible — a second POST for the same event carries the same id, so a
+        count is the only shape in which the two are one number rather than two rows.
+
+        The handler's own wall time is the second witness: a knob that quietly stopped applying would leave
+        `log` empty rather than filing a fast answer as a held one. It is the harness's behaviour and not
+        either server's, which is why it gates instead of comparing.
+        """
+        with self.lock:
+            counts = {}
+            for row in self.events:
+                if webhook_room(row.get("info"), row.get("body")) != room:
+                    continue
+                key = str(row.get("event"))
+                counts[key] = counts.get(key, 0) + 1
+            return {"log": [list(x) for x in self.stall_log],
+                    "held": [x for x in self.stall_log if was_held(x)],
+                    "attempts": jsort([[k, v] for k, v in counts.items()])}
 
     def twirp(self, service, method, body, tok=None, timeout=45):
         conn = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=timeout)
@@ -2020,6 +2118,49 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                 return out
             engine.leg("api-extra-webhooks",
                        {"room_composite": 1, "participant": 0, "track": 0}, api_extra)
+            def stalled_sink():
+                """One event, one endpoint that is slow rather than broken, and a count of what it took.
+
+                The room is created here rather than inherited from a publisher leg: the leg's whole figure
+                is an arrival count for one room, and a dedicated room is what makes the number mean one
+                event. Nothing is injected — `CreateRoom` and `StartRoomCompositeEgress` are the public
+                Twirp path, and the sink is the same listener every other leg's webhooks arrive on.
+                """
+                out = {"api": []}
+                cr_status, cr_payload = engine.twirp("RoomService", "CreateRoom",
+                                                    {"name": STALL_ROOM})
+                out["api"].append(["CreateRoom", cr_status, cr_payload])
+                if cr_status == 200 and isinstance(cr_payload, dict) and cr_payload.get("sid"):
+                    engine.room_sids[STALL_ROOM] = cr_payload["sid"]
+                engine.arm_stall(STALL_ROOM, STALL_EVENT)
+                st, pl = engine.twirp("Egress", "StartRoomCompositeEgress", {
+                    "roomName": STALL_ROOM, "preset": "H264_720P_30",
+                    "fileOutputs": [{"filepath": "api/stall.ogg"}]})
+                out["api"].append(["StartRoomCompositeEgress", st, pl])
+                eid = (pl.get("egress_id") or pl.get("egressId")) if isinstance(pl, dict) else None
+                if not eid:
+                    # No record means no terminal webhook, and an arrival count of nothing is the reading
+                    # the eleventh gate exists to refuse. Say so in the column instead of filing silence:
+                    # red1 booted this leg before the room existed and came back 404, and the gate is what
+                    # turned that into a FAIL rather than a green matrix about nothing.
+                    out["api"].append(["stall-no-egress", st,
+                                       pl if isinstance(pl, dict) else {}])
+                    return out
+                engine.wait_updates([eid], "EGRESS_COMPLETE", 45)
+                # Past the held answer on the oracle's side (which only lands when the endpoint stops
+                # thinking) and past one backoff step on a side that timed the attempt out, so both
+                # readings have arrived before the snapshot is taken.
+                time.sleep(STALL_SECONDS + 15)
+                out["stall"] = engine.stall_facts()
+                # Graded as its own derived figure, the way the recorder leg's converged read is: the
+                # arrival count is the finding, and naming it keeps a green matrix from resting on a
+                # column that happens to notice the duplicate.
+                out["stall_attempts"] = out["stall"]["attempts"]
+                out["api"].append(["ListEgress-stalled", *engine.twirp(
+                    "Egress", "ListEgress", {"egressId": eid})])
+                return out
+            engine.leg("stalled-sink-webhook",
+                       {"room_composite": 1, "participant": 0, "track": 0}, stalled_sink)
         else:
             # --- C368-hh diag8. Go's auto launch failure is a webhook of its own: when the composite/
             # participant/track request cannot reach a worker, `rtc.StartParticipantEgress` and
@@ -2645,8 +2786,10 @@ def compare(receipt):
             # A leg may publish a derived figure that is comparable even when its raw read series
             # is not. The recorder leg's `api` column is exempted (see NON_COMPARABLE) because its
             # samples straddle the one boundary both engines publish the count on, so the converged
-            # outcome is graded here as its own column instead of the sample times.
-            for field in ("recorder_converged",):
+            # outcome is graded here as its own column instead of the sample times; the stall leg's
+            # arrival count is graded here too because it is the finding itself, named, rather than
+            # left for another column to happen to notice.
+            for field in ("recorder_converged", "stall_attempts"):
                 va, vb = (la.get("detail") or {}).get(field), (lb.get("detail") or {}).get(field)
                 if va is None and vb is None:
                     continue
@@ -2677,12 +2820,13 @@ def compare(receipt):
     rec = [(n, l) for n, e in engines.items() for l in e["legs"]
            if (l.get("detail") or {}).get("recorder_series")]
     artifacts = [(n, l) for n, e in engines.items() for l in e["legs"] if l.get("record")]
+    stalled = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STALL_LEG]
     receipt["vacuity"] = {
         # The counts are the battery's own shape, named in one place (`BATTERY_*`) and mirrored by the
-        # fixtures the guards mutate: fourteen legs on each engine that has a worker, three on each engine
+        # fixtures the guards mutate: fifteen legs on each engine that has a worker, three on each engine
         # that has none. An engine that lost a leg silently would otherwise hand the matrix empty columns
         # to agree about. The worker side is a floor rather than an equality because the refusal leg is a
-        # fifteenth on the runs that start a worker which refuses; a run narrowed with `--legs` fails here
+        # sixteenth on the runs that start a worker which refuses; a run narrowed with `--legs` fails here
         # on purpose, since the figure this gate owes is the whole battery and not a selected subset.
         "leg_sets_present": all(c["legs"] >= BATTERY_WORKER_LEGS for c in worker_runs) and all(
             len(engines[n]["legs"]) == BATTERY_NO_WORKER_LEGS for n in engines if "no-worker" in n),
@@ -2693,6 +2837,14 @@ def compare(receipt):
         "store_figures_observed": any(l.get("store_order")
                                       for n, e in engines.items() if "no-worker" not in n
                                       for l in e["legs"]),
+        # The stall leg is the only place the battery asks a webhook endpoint to be slow, and an arm that
+        # never fired leaves both engines having received one POST for one event - a `same` about nothing,
+        # which is exactly the reading a product fix would like to be told about. So the gate is the
+        # sink's own wall time for the held request (`stall_facts`), a figure that belongs to this harness
+        # and to neither server: no engine behaviour can satisfy it, and no engine behaviour can defeat it.
+        "stall_witnessed": len(stalled) == 2 and all(
+            (l["detail"].get("stall") or {}).get("held")
+            and (l["detail"].get("stall_attempts") or []) for _, l in stalled),
         "witnesses_observed": all(c["entered"] >= 20 and c["io_create"] >= 20
                                   and c["webhook_rows"] >= 10 and c["list_by_id"] >= 20
                                   and c["tracks_rows"] >= 8
@@ -3015,13 +3167,25 @@ def selftest():
                                         "all": {"status": 200, "count": 1, "rest": {},
                                                 "items": ['{"i":1}']}}), **over)
 
+    def stalled_row(**over):
+        """A row shaped like the stall leg: one held webhook, answered once, counted as one arrival.
+
+        `stall.held` is the figure `stall_witnessed` reads, so a fixture that reports the honest shape
+        without having held anything must be built by clearing it, not by leaving it absent.
+        """
+        held = [[STALL_ROOM, STALL_EVENT, STALL_SECONDS, STALL_SECONDS]]
+        detail = {"stall": {"log": held, "held": held, "attempts": ['["egress_ended", 1]']},
+                  "stall_attempts": ['["egress_ended", 1]']}
+        return row(leg=STALL_LEG, detail=over.pop("detail", detail), **over)
+
     twin = ([row(leg="leg%d" % i) for i in range(10)]
-            + [held_row(), recorder_row(), rejoin_row(), record_row()])
+            + [held_row(), recorder_row(), rejoin_row(), record_row(), stalled_row()])
     # Named by leg, not by offset: the mutations below must keep targeting the leg they grade however
     # many fixtures are added.
     HELD = next(i for i, l in enumerate(twin) if l["leg"] == "held")
     REC = next(i for i, l in enumerate(twin) if l["leg"] == "recorder-active-recording")
     RECORD = next(i for i, l in enumerate(twin) if l["leg"] == "record-actual-egress")
+    STALL = next(i for i, l in enumerate(twin) if l["leg"] == STALL_LEG)
     pair = [row(leg="nw%d" % i) for i in range(BATTERY_NO_WORKER_LEGS)]
     # These fixtures carry the four named legs they grade plus ten numbered ones, so an exemption
     # filed for a real leg no fixture contains would read `uncompared_exemptions` and every status
@@ -4057,6 +4221,82 @@ def selftest():
         receipt["parity"]["leg0/store_order"] == "same"
         and receipt["vacuity"]["store_figures_observed"] is False
         and receipt["status"] != "PASS")
+
+    # The eleventh gate, and the leg it exists for. A stall whose sink never held anything is a leg on
+    # which both engines received exactly one POST, so every column of it is *equal* and the matrix reads
+    # as though the slow-endpoint path had been graded. Only the witness separates that run from a PASS.
+    no_hold = copy.deepcopy(twin)
+    no_hold[STALL]["detail"]["stall"]["held"] = []
+    receipt = {"engines": {"rust": engine(no_hold), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_stall_that_never_held_is_not_pass"] = (
+        receipt["parity"].get("%s/stall_attempts" % STALL_LEG) == "same"
+        and receipt["vacuity"]["stall_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # The other half of the same gate: a held request that no arrival count was taken of. The witness is
+    # true, the column is empty on both sides, and an empty list agreeing with an empty list is the
+    # reading this gate refuses.
+    no_attempts = copy.deepcopy(twin)
+    for one in no_attempts:
+        if one["leg"] == STALL_LEG:
+            one["detail"]["stall_attempts"] = []
+            one["detail"]["stall"]["attempts"] = []
+    receipt = {"engines": {"rust": engine(no_attempts), "go": engine(no_attempts),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_held_request_never_counted_is_not_pass"] = (
+        receipt["parity"].get("%s/stall_attempts" % STALL_LEG) == "same"
+        and receipt["vacuity"]["stall_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # The criterion behind the witness, from both sides. A stall whose handler slept a fraction of what it
+    # was armed with proves nothing, and one that slept the armed time less scheduler slack proves the leg
+    # ran. Replace the comparison with `True` and this guard is the one that goes red.
+    results["a_hold_shorter_than_armed_is_not_a_witness"] = (
+        was_held([STALL_ROOM, STALL_EVENT, STALL_SECONDS, STALL_SECONDS])
+        and was_held([STALL_ROOM, STALL_EVENT, STALL_SECONDS, STALL_SECONDS - 1.5])
+        and not was_held([STALL_ROOM, STALL_EVENT, STALL_SECONDS, 1.0])
+        and not was_held([STALL_ROOM, STALL_EVENT, STALL_SECONDS, 0])
+        and not was_held([STALL_ROOM, STALL_EVENT, STALL_SECONDS]))
+
+    # And the one field-read the whole leg rests on: the arming decision and the arrival count have to name
+    # the same room out of the same body. Give them different rules and the leg grades a stall against a
+    # count of somebody else's deliveries, which is a `same` about nothing.
+    results["a_delivery_named_by_either_body_shape_counts_once"] = (
+        webhook_room({"roomName": STALL_ROOM}, None) == STALL_ROOM
+        and webhook_room({}, {"room": {"name": STALL_ROOM}}) == STALL_ROOM
+        and webhook_room({"roomName": "ae-other"}, {"room": {"name": STALL_ROOM}}) == "ae-other"
+        and webhook_room({}, {}) is None)
+
+    # The floor the leg moved, from the side that hurts: a battery that lost the stall leg entirely is a
+    # battery of fourteen, which is what the run before this one filed, and nothing else about it differs.
+    lost = copy.deepcopy(twin)[:-1]
+    receipt = {"engines": {"rust": engine(lost), "go": engine(lost),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_battery_without_the_stall_leg_is_not_pass"] = (
+        receipt["vacuity"]["leg_sets_present"] is False
+        and "%s/stall_attempts" % STALL_LEG not in receipt["parity"]
+        and receipt["status"] != "PASS")
+
+    # And the figure the leg was written to find: one event delivered twice has to read as a difference on
+    # the cell named for it and on the two columns that long predate it. A duplicate the grader cannot see
+    # would let the exact divergence this round chases file as parity.
+    doubled = copy.deepcopy(twin)
+    stalled = doubled[STALL]
+    stalled["webhook_per_egress"] = stalled["webhook_per_egress"] * 2
+    stalled["webhook_counts"] = ['[0,0,2]']
+    stalled["detail"]["stall_attempts"] = ['["egress_ended", 2]']
+    receipt = {"engines": {"rust": engine(doubled), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_webhook_delivered_twice_is_a_difference"] = (
+        receipt["parity"].get("%s/stall_attempts" % STALL_LEG) == "DIFF"
+        and receipt["parity"]["%s/webhook_per_egress" % STALL_LEG] == "DIFF"
+        and receipt["parity"]["%s/webhook_counts" % STALL_LEG] == "DIFF"
+        and receipt["status"] == "PASS_WITH_DIFF")
 
     # The run-port mask, narrow from both sides.
     probe = set(RUN_PORTS)

@@ -61,7 +61,13 @@ pub const QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Bound on distinct queues per URL (≈ concurrently active rooms).
 pub const MAX_QUEUES_PER_URL: usize = 10_000;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The oracle puts no total over a webhook attempt: the notifier's client comes from
+/// `cleanhttp.DefaultPooledClient()`, which carries a transport and no `http.Client.Timeout`
+/// (`cleanhttp.go:54-58`), and `resource_url_notifier.go:134-135` applies a total only when
+/// `ClientTimeout > 0` - a field no caller in the server sets. The dial bound above is the transport's
+/// own (`cleanhttp.go:26-30`), so an attempt is bounded by connectivity and not by patience, and an
+/// endpoint that takes a minute to answer is answered rather than retried five times.
+pub const REQUEST_TOTAL: Option<Duration> = None;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookError {
@@ -199,13 +205,7 @@ impl WebhookNotifier {
             runtime =
                 Some(tokio::runtime::Handle::try_current().map_err(|_| WebhookError::NoRuntime)?);
         }
-        let client = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(ATTEMPT_TIMEOUT)
-            .build()
-            .map_err(|e| WebhookError::Client(e.to_string()))?;
-        let https_client = rtc_tls::http::HttpsClient::new(CONNECT_TIMEOUT, ATTEMPT_TIMEOUT)
-            .map_err(|e| WebhookError::Client(e.to_string()))?;
+        let (client, https_client) = Self::attempt_clients()?;
         let urls = config
             .urls
             .iter()
@@ -256,6 +256,24 @@ impl WebhookNotifier {
                 analytics: Arc::new(analytics::AnalyticsSlot::default()),
             }),
         })
+    }
+
+    /// The two clients one delivery attempt uses, built from the two constants above and nowhere else,
+    /// so `REQUEST_TOTAL` decides what the notifier actually does rather than sitting beside it: a
+    /// `reqwest` client for the plain-HTTP leg and an `rtc_tls` client for HTTPS, each with the dial
+    /// bound and the exchange bounded only if the policy names a total.
+    fn attempt_clients() -> Result<(reqwest::Client, rtc_tls::http::HttpsClient), WebhookError> {
+        let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
+        if let Some(total) = REQUEST_TOTAL {
+            builder = builder.timeout(total);
+        }
+        let plain = builder
+            .build()
+            .map_err(|e| WebhookError::Client(e.to_string()))?;
+        let https =
+            rtc_tls::http::HttpsClient::with_optional_request_total(CONNECT_TIMEOUT, REQUEST_TOTAL)
+                .map_err(|e| WebhookError::Client(e.to_string()))?;
+        Ok((plain, https))
     }
 
     pub fn is_enabled(&self) -> bool {

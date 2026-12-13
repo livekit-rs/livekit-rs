@@ -35,7 +35,13 @@ pub struct HttpsClient {
     plain: Client<HttpConnector, Full<Bytes>>,
     tls: Arc<OnceLock<Result<VerifiedClient, String>>>,
     connect_timeout: Duration,
-    timeout: Duration,
+    /// A total over one exchange, which is what `http.Client.Timeout` is. `None` is the shape the
+    /// webhook notifier's client actually has: `cleanhttp.DefaultPooledClient()` builds a client with
+    /// a transport and no total (`cleanhttp.go:54-58`), and the notifier applies one only when
+    /// `ClientTimeout > 0` (`webhook/resource_url_notifier.go:134-135`) - a field no caller in the
+    /// server sets. Without a total an endpoint that answers late is answered rather than retried, so
+    /// one event reaches the customer once.
+    total: Option<Duration>,
     limits: TransportLimits,
 }
 
@@ -246,13 +252,38 @@ impl HttpsClient {
         timeout: Duration,
         limits: TransportLimits,
     ) -> Self {
+        Self::build(config, connect_timeout, Some(timeout), limits)
+    }
+
+    /// A client that bounds the exchange by `total`, or by nothing at all when it is `None` — which is
+    /// the shape of the oracle's webhook transport: `cleanhttp.DefaultPooledClient()` carries a
+    /// transport and no `http.Client.Timeout` (`cleanhttp.go:54-58`). A patient endpoint is then waited
+    /// out and one event is delivered once, instead of once per timed-out attempt.
+    pub fn with_optional_request_total(
+        connect_timeout: Duration,
+        total: Option<Duration>,
+    ) -> Result<Self, super::TlsError> {
+        Ok(Self::build(
+            None,
+            connect_timeout,
+            total,
+            TransportLimits::default(),
+        ))
+    }
+
+    fn build(
+        config: Option<rustls::ClientConfig>,
+        connect_timeout: Duration,
+        total: Option<Duration>,
+        limits: TransportLimits,
+    ) -> Self {
         let mut tcp = HttpConnector::new();
         tcp.set_connect_timeout(Some(connect_timeout));
         let client = Self {
             plain: Self::pooled(Client::builder(TokioExecutor::new()), limits.pool).build(tcp),
             tls: Arc::new(OnceLock::new()),
             connect_timeout,
-            timeout,
+            total,
             limits,
         };
         if let Some(config) = config {
@@ -341,7 +372,9 @@ impl HttpsClient {
                 "initial endpoint must use http or https".into(),
             ));
         }
-        tokio::time::timeout(self.timeout, async {
+        // Boxed so the two arms below await the same future: with no total there is no timer to
+        // wrap it in, and `async` blocks cannot be named at this position.
+        let exchange = Box::pin(async {
             let mut method = Method::POST;
             let mut body = body;
             let mut headers = headers;
@@ -407,9 +440,16 @@ impl HttpsClient {
                 url = next;
             }
             unreachable!("loop returns on its last hop")
-        })
-        .await
-        .map_err(|_| HttpsError::Timeout)?
+        });
+        match self.total {
+            Some(total) => tokio::time::timeout(total, exchange)
+                .await
+                .map_err(|_| HttpsError::Timeout)?,
+            // `http.Client.Timeout` is zero, so net/http arms no timer over the round trip at all:
+            // the exchange runs to whatever the transport's own dial and handshake bounds allow
+            // (`transport.go:1546-1560`), which is why a patient endpoint gets one request.
+            None => exchange.await,
+        }
     }
 }
 

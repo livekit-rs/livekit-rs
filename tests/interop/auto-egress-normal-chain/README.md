@@ -33,8 +33,8 @@ the real handler guards against), `UpdateEgress(EGRESS_ACTIVE)`, then
 JSONL witness to stdout.
 
 That worker is the only recorder in these runs, and it opens **no connection to any storage
-service**. Thirteen of the fourteen legs report a file name it invented, because what those legs
-grade is the server's request/store/webhook behaviour, not media. The fourteenth
+service**. Fourteen of the fifteen legs report a file name it invented, because what those legs
+grade is the server's request/store/webhook behaviour, not media. The one that does not
 (`record-actual-egress`) is different: there the worker joins the room as an EGRESS-kind
 participant, reads the Opus the server forwards, and writes a real Ogg file whose name, size and
 duration it then reports. A PASS on the other legs is still not evidence that anything was encoded
@@ -56,7 +56,7 @@ Grade the grader first — it starts nothing:
 python3 -I -B run-owned.py --selftest-parity
 ```
 
-One hundred and three guards must print `"status": "PASS"`. They prove the parity matrix rejects
+One hundred and nine guards must print `"status": "PASS"`. They prove the parity matrix rejects
 a mutated witness, a missed expectation, an empty run, a missing leg set, an
 absent leg name, an ACTIVE window that never held anything and a recorder series
 that never sighted a recorder, that `Engine.listing` really is
@@ -108,6 +108,13 @@ field-name case), five for the `store_order` column (a vanished room, a moved si
 column no leg filled, and the reorder that must *not* read as a difference), and two for what a webhook
 receiver decides for itself (a token signed the protocol's way verifying through the graded column, and a
 delivery whose body is not what its headers announce being a different figure).
+Six guards joined them this round and none left, and the set difference is again the check that no
+existing assertion was relaxed: five of the six belong to the `stalled-sink-webhook` leg below (a stall
+that never held anything, a held request that was never counted, a hold shorter than what the sink was
+armed with, a delivery named out of either body shape, a battery that lost the leg outright) and the
+sixth grades the figure the leg was written to find — one event arriving twice reads `DIFF` on the cell
+named for it. The eleventh vacuity gate, `stall_witnessed`, is filled from the sink's own wall time and
+its own arrival count, so a leg that armed a stall and never saw one cannot read green.
 The thirteen before them belong to the published-identity figure rather than to the launch
 counts, because that figure is what the round's Rust fix moves: the wire codec list the
 browser's own `outbound-rtp` stats name, the payload order of the publisher's `m=audio`
@@ -236,6 +243,7 @@ binaries must be rebuilt from the recipes below.
 | `recorder-publish-policy` | WHIP with `video.recorder` grant into a room holding both policies | the recorder is still a publisher: participant 1, track 2 |
 | `record-actual-egress` | SDK publication; the worker joins the same room as an EGRESS participant and records | participant 1, track 1, plus a real Ogg artifact on disk that reaches the store and the webhook (see the recording leg) |
 | `api-extra-webhooks` | public `StartRoomCompositeEgress` carrying a per-request `webhooks` URL | the body of every public egress call the battery never made — `Start`, the terminal `List`, `Stop`/`UpdateLayout` on a record that already ended, `Stop` on a record that never existed, `ListRooms` once the record is done — each delivery the extra URL received graded as a receiver reads it, and the store figures `store_figures` reads off the broker |
+| `stalled-sink-webhook` | `CreateRoom` for a dedicated room, then public `StartRoomCompositeEgress` into it, with the sink holding that room's terminal `egress_ended` for 45 s before answering 200 | how many POSTs one event took to deliver, counted where the delivery lands: the oracle waits a patient endpoint out and sends once, an engine that bounds the attempt cuts it, retries, and delivers the same event twice |
 | `auto-egress-launch-failure` | SDK publish into a room holding participant+track policies, worker started with `WORKER_FAIL=participant,track` | Go's synthesized `EGRESS_FAILED` `egress_ended`: the same two events, the same `error` strings, no `egressId`, nothing stored, no `egress_started` — plus the answer a refused automatic composite `CreateRoom` gives |
 | `create-without-worker` | `CreateRoom` with no worker on the bus | no launch, no hang |
 | `reattach-worker` | worker joins after the create | retained generation does not relaunch |
@@ -266,6 +274,14 @@ described above. Every other leg files `record: null`, which is also what makes 
 second recording leg visible. Row collections are
 compared as sorted multisets with the count kept beside them, so ordering noise
 cannot fake a difference and a dropped or duplicated row cannot hide one.
+
+The stalled-sink leg files two figures of its own beside that bundle. `detail.stall` is the sink's own
+witness: the rows it held (`[room, event, owed, slept]`), the subset of those that cleared `was_held`,
+and the per-event arrival counts for the leg's room. `detail.stall_attempts` lifts the arrival count out
+of it and grades it as a named column, the way the recorder leg's `recorder_converged` is graded, so a
+duplicate does not have to depend on some other column happening to notice. Nothing is injected:
+`CreateRoom`, `StartRoomCompositeEgress` and the sink are the same public path and the same listener every
+other leg uses, and the only unusual thing about the leg is that the handler sleeps.
 
 The global `ListEgress` read is graded **leg-locally** on purpose: unfiltered, a
 later leg's column reports every earlier leg's rows, so one leg's behaviour would be
