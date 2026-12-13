@@ -22,6 +22,21 @@ fn audio(
     }
 }
 
+/// The same announcement carrying the identity its producer read off the receiver, which for an
+/// SDK-chain audio publication is the RFC 2198 chain type
+/// (`rtc-media/src/signaling.rs:610-630`).
+fn audio_named(
+    sid: &ParticipantSid,
+    transport: TransportId,
+    registration: crate::media_api::PublicationRegistration,
+    mime_type: &str,
+) -> RemoteMedia {
+    RemoteMedia {
+        mime_type: mime_type.into(),
+        ..audio(sid, transport, registration, vec![])
+    }
+}
+
 fn setup() -> (Room, Instant, Joined, TransportId) {
     let (mut room, now) = room();
     let alice = room.join(params("alice", 16, true), now).unwrap();
@@ -139,7 +154,8 @@ fn wire_chain_type_stamps_the_audio_identity_and_later_frames_cannot_revert_it()
     let sid = room.participants[&alice.sid].info.tracks[0].sid.clone();
     assert_eq!(
         room.participants[&alice.sid].info.tracks[0].mime_type, "audio/opus",
-        "the declared section announces its negotiated primary codec first"
+        "an announcement that names the primary codec - the one-shot shape, and the pre-fix shape for a \
+         chain publication - is listed as it arrived, and only the observed chain type revises it"
     );
     room.handle_media_event(
         MediaEvent::PublicationRtpRegistered {
@@ -226,6 +242,101 @@ fn wire_chain_type_stamps_the_audio_identity_and_later_frames_cannot_revert_it()
     let info = room.participants[&bob.sid].info.tracks[0].clone();
     assert_eq!(info.mime_type, "audio/opus");
     assert_eq!(info.codecs[0].mime_type, "audio/opus");
+}
+
+/// The reader half of the SPEC-0077 C368-ff `tracks_live` gap: a publication is listed in the state Go
+/// stamps it, never in an intermediate one. Go writes `ti.MimeType` and the `ti.Codecs[0].MimeType` its
+/// AddTrack-shaped pending record left unnamed inside `onMediaTrack` (`participant.go:3525-3529`) and the
+/// track joins the published set only afterwards (`:3541` -> `:3730`), so a read landing between
+/// negotiation and the first packet already names the receiver's codec. `rtc-media` announces that codec
+/// for a publication whose receiver prefers the RFC 2198 chain type
+/// (`signaling.rs:610-630`, graded by the rtc-media sibling
+/// `audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_preference`); what the room owes
+/// the announcement is a single stamp reaching both readers - the participant record a snapshot lists and
+/// the published-track record the media plane keeps - and no revision on registration. The arms are the
+/// two chains the oracle shows: the livekit-client one, whose receiver was configured for the chain type,
+/// and the one-shot (WHIP) one, whose receiver kept the offer's order.
+#[test]
+fn audio_publication_is_listed_stamped_at_the_announcement_not_after_the_first_packet() {
+    use crate::media_api::{MediaCommand, PublicationRegistration::SdpReceiver};
+    for (chain, announced, pt) in [(true, "audio/red", 63u8), (false, "audio/opus", 111u8)] {
+        let (mut room, now, alice, transport) = setup();
+        connected(&mut room, &alice.sid, transport, now);
+        room.handle_media_event(
+            MediaEvent::RemoteMediaAdded(audio_named(
+                &alice.sid,
+                transport,
+                SdpReceiver,
+                announced,
+            )),
+            now,
+        );
+        let effects = room.take_effects();
+        let listed = room.participants[&alice.sid]
+            .info
+            .tracks
+            .first()
+            .cloned()
+            .expect("a connected publisher's declared section is listed at the announcement");
+        assert_eq!(
+            (
+                listed.mime_type.as_str(),
+                listed.codecs[0].mime_type.as_str()
+            ),
+            (announced, announced),
+            "chain={chain}: both mime fields are written before the row is visible at all, so a read with \
+             no packet yet cannot name a codec its receiver never preferred"
+        );
+        let spec = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Media(MediaCommand::UpdatePublishedTrack { track })
+                    if track.sid == listed.sid =>
+                {
+                    Some(track.clone())
+                }
+                _ => None,
+            })
+            .expect("the announcement updates the published-track record too");
+        assert_eq!(
+            spec.codecs.first().map(|codec| codec.mime_type.as_str()),
+            Some(announced),
+            "chain={chain}: the identity the second reader keeps moves in the same step"
+        );
+        eprintln!(
+            "witness announcement_stamp: chain={chain} announced={announced} listed_mime={} \
+             listed_codecs={:?} spec_codecs={:?} version_ticks={}",
+            listed.mime_type,
+            listed
+                .codecs
+                .iter()
+                .map(|codec| codec.mime_type.clone())
+                .collect::<Vec<_>>(),
+            spec.codecs
+                .iter()
+                .map(|codec| codec.mime_type.clone())
+                .collect::<Vec<_>>(),
+            listed.version.ticks,
+        );
+        room.handle_media_event(
+            MediaEvent::PublicationRtpRegistered {
+                participant: alice.sid.clone(),
+                transport,
+                track_sid: listed.sid.clone(),
+                mime_type: announced.into(),
+                payload_type: pt,
+                receiver_layers: None,
+            },
+            now,
+        );
+        let after = room.participants[&alice.sid].info.tracks[0].clone();
+        assert_eq!(
+            (after.mime_type.as_str(), after.codecs[0].mime_type.as_str()),
+            (announced, announced),
+            "chain={chain}: registration of the first packet finds an identity already stamped, so there \
+             is no second sighting of this row for a reader to catch"
+        );
+    }
 }
 
 #[test]

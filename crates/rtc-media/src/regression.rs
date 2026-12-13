@@ -4469,6 +4469,15 @@ fn publication_sdp_receiver_identity_is_available_before_rtp() {
 /// derive the preference from its own answer text instead, which promoted the chain payload type in
 /// the answer and stamped `audio/red` on both entries - the divergence this test pins, on the answer
 /// order and on the bound identity, for both entries.
+///
+/// The stamping moment is what the SPEC-0077 C368-ff `tracks_live` column diverged on. Go writes both
+/// mime fields inside `onMediaTrack` (`participant.go:3525-3529`) and the track joins the published set
+/// only afterwards (`:3541` -> `UpTrackManager.AddPublishedTrack`, reached from `:3730`), so a reader
+/// listing the participant between negotiation and the first packet already sees the receiver's codec:
+/// there is no unstamped sighting to observe. livecloud announced the m-line's primary codec and renamed
+/// the row on RTP registration, which exposed a value the oracle never reports. The announcement now
+/// carries the same figure the bind produces, which these arms pin three ways: the announced identity,
+/// the bound identity, and their equality.
 #[test]
 fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_preference() {
     use rtc_core::media_api::{MediaCommand, PublishedTrackSpec};
@@ -4542,8 +4551,11 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             "{entry}: the publisher must actually negotiate the RED payload type"
         );
         assert_eq!(
-            media.mime_type, "audio/opus",
-            "{entry}: the announced codec is the negotiated stream codec of the m-line"
+            media.mime_type, want,
+            "{entry}: the identity the engine announces is the identity the receiver keeps, because Go \
+             stamps both mime fields before the track is visible at all (participant.go:3525-3529 -> \
+             :3541 -> :3730) - announcing the m-line's primary codec and renaming later shows a reader \
+             a value the oracle never lists"
         );
         let answer = events
             .iter()
@@ -4600,6 +4612,12 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             Some(want),
             "{entry}: a publication Go could not name while it read the offer keeps its negotiated \
              identity through bind, and one it knew about takes the chain type"
+        );
+        assert_eq!(
+            bound.as_deref(),
+            Some(media.mime_type.as_str()),
+            "{entry}: the row is stamped once - whatever RTP registration decides, it renames nothing \
+             a reader could have seen in between"
         );
         eprintln!(
             "witness audio_identity: entry={entry} one_shot={one_shot} published_mime={} \

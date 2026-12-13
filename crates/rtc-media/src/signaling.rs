@@ -608,13 +608,26 @@ impl MediaEngine {
                         },
                     };
                     if t.remote_mids.insert(s.mid) {
-                        // Go stamps the published identity from the receiver, never
-                        // from the server's own answer preference: `ti.MimeType =
-                        // track.Codec().MimeType` (participant.go:3525-3529) while
-                        // RED only reaches the receiver's codec configuration
-                        // (`configureReceiverCodecs(transceiver, "audio/red", true)`,
-                        // participant_sdp.go:317, gated by `IsRedEnabled(ti)` at :311).
-                        let mime_type = mime_of_media(&t.rtc, m).to_string();
+                        // The identity announced here is the identity Go stamps, read the same way:
+                        // `ti.MimeType = track.Codec().MimeType` (participant.go:3525, :3528) where the
+                        // track's codec is `rtpReceiver.GetParameters().Codecs[0]` (:2405-2417) handed
+                        // to `sfu.NewTrackRemoteFromSdp` at :2425, and `configureReceiverCodecs(
+                        // transceiver, "audio/red", true)` (participant_sdp.go:317, gated by
+                        // `IsRedEnabled(ti)` at :311) writes into exactly that preference list. What the
+                        // answer text keeps in the publisher's own order is a different question - only
+                        // the receiver moves - so the announced codec is the receiver's first
+                        // preference, which is `audio/red` wherever the promotion ran, and not the
+                        // m-line's primary codec. Go's row enters the published set only after both
+                        // mime fields are written (:3541 -> :3730), so a reader can never see the
+                        // unstamped value; stamping it on RTP registration instead does. The figure is
+                        // the one `Transport::audio_receiver_codec` reports when registration arrives,
+                        // taken from the local preference because `remote_info` for this mid is only
+                        // written below.
+                        let mime_type = if kind == MediaKind::Audio && receiver_prefers_red {
+                            "audio/red".to_string()
+                        } else {
+                            mime_of_media(&t.rtc, m).to_string()
+                        };
                         let receiver_ssrc = if s.sdp_registration {
                             t.rtc
                                 .direct_api()
