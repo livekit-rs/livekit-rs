@@ -31,11 +31,13 @@ EXPECT={
   'clear_class':'immediate','list_rooms_p1':True,'list_rooms_p2':False,'peer_b_membership':True},
  'plain-control':{'peer_b_join':True,'flip_class':'none',
   'list_rooms_p1':False,'peer_b_membership':True}}
-# The JoinResponse flag is the one leg the two servers must NOT share: fixed Go serves it
-# from the asynchronously refreshed protoProxy cache (room.go:324-326), so the joiner still
-# sees false, while Rust publishes the value it has already committed. Both must then push
-# the flip immediately as a room_update, which is what flip_class measures.
-JOIN_PATH={'recorder-grant':[False,True],'egress-kind':[False,True],'plain-control':[False,False]}
+# The join frame is now an agreement leg rather than a documented difference. Fixed Go reads
+# JoinResponse.room through the proxy cache (room.go:324-326, protoproxy.go:86-90), and that cache
+# provably cannot have been refreshed by this join: MarkDirty only enqueues (:73-78) and the worker's
+# rebuild needs the room lock Join holds from :449 through :506. So the recorder's own response says
+# false on both servers, and the flip reaches it on the immediate RoomUpdate, which is what
+# flip_class measures.
+JOIN_PATH={'recorder-grant':[False,False],'egress-kind':[False,False],'plain-control':[False,False]}
 def cfg_yaml(port,mt,mu):
  # One fixed block document, byte-identical apart from the three ports.
  return (f"port: {port}\nbind_addresses:\n- 127.0.0.1\nrtc:\n  tcp_port: {mt}\n  udp_port: {mu}\n"

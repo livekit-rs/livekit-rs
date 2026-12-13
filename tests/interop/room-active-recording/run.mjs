@@ -106,10 +106,12 @@ async function scenario(server,profile){
  const observer=connect(server,room,'observer',{});
  await observer.ready;
  assert.equal(observer.joined,true,profile+': observer must join over real WS signaling');
- // `peer_b_join_flag` is deliberately outside this object: fixed Go hands the joiner
- // the *cached* proto (room.go:324-326 ToProto -> protoProxy.Get, refreshed by another
- // goroutine), so its JoinResponse still reports false, while Rust publishes the value
- // it has already committed. Both deliver the flip as an immediate room_update.
+ // Recorded outside `obs` because it belongs to the joining peer, not the watching one.
+ // This is the leg that used to differ: fixed Go hands the joiner the *published* proto
+ // (room.go:324-326 ToProto -> protoProxy.Get), which its own arrival cannot have
+ // refreshed yet because Join holds the room lock through createJoinResponseLocked
+ // (:449, :506), so the joiner sees false and learns the flip on the immediate
+ // room_update instead. Rust now reads the same cache for the same reason.
  const obs={observer_join_flag:observer.join_flag,room_flags:{p1:[],p2:[]},
    peer_b_join:false,peer_b_parse_errors:0,observer_parse_errors:0,
    peer_b_transport_error:false,peer_b_close_clean:null,peer_b_membership:false,
@@ -155,9 +157,9 @@ async function scenario(server,profile){
    frames:observer.frames.map(f=>({kind:f.kind,flag:f.flag,ms:Math.round(f.at)}))}};
 }
 try{
- // The join-frame read paths differ by design (see scenario); every other observation
- // must be byte-equal between fixed Go and Rust.
- const JOIN_PATH={'recorder-grant':[false,true],'egress-kind':[false,true],'plain-control':[false,false]};
+ // Every observation must be equal between fixed Go and Rust, the join frame included:
+ // neither engine can have published the joiner into its own JoinResponse.
+ const JOIN_PATH={'recorder-grant':[false,false],'egress-kind':[false,false],'plain-control':[false,false]};
  for(const profile of Object.keys(PROFILES)){
   const reference=await scenario(0,profile);
   const rust=await scenario(1,profile);
@@ -165,7 +167,7 @@ try{
   const seen=[reference.joinFlag,rust.joinFlag];
   assert.deepEqual(seen,JOIN_PATH[profile],profile+': join-frame flag path changed: '+JSON.stringify(seen));
   report.profiles[profile]={reference:reference.obs,rust:rust.obs,equal:true,
-   join_flag:{reference:seen[0],rust:seen[1],note:'documented read-path difference (Go serves the async proxy cache, Rust the committed value)'}};
+   join_flag:{reference:seen[0],rust:seen[1],note:'both engines serve the last published snapshot, which their own arrival cannot be in (room.go:449, :506, :1051; protoproxy.go:73-78)'}};
   report.timings.reference[profile]=reference.timings;
   report.timings.rust[profile]=rust.timings;
  }
@@ -205,7 +207,7 @@ try{
  report.controls={
   go_recorder_vs_plain_flip:[go('recorder-grant').flip_class,go('plain-control').flip_class],
   rust_recorder_vs_plain_flip:[rs('recorder-grant').flip_class,rs('plain-control').flip_class],
-  join_flag_path:'Go JoinResponse reads the async protoProxy cache (room.go:324-326), Rust reads committed state',
+  join_flag_path:'both engines serve JoinResponse.room from the last published snapshot (room.go:1051 -> ToProto -> protoproxy.go:86-90), which excludes the joiner',
   immediate_bound_ms:IMMEDIATE_BOUND_MS,go_room_update_interval_ms:5000};
  report.status='PASS_ACTIVE_RECORDING_PAIR';
 }catch(error){

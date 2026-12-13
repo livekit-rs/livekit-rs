@@ -324,6 +324,16 @@ impl Room {
         self.participants.len()
     }
 
+    /// The room object as last published, which is what Go serves a joiner from: `Room.ToProto()`
+    /// returns `protoProxy.Get()` (`pkg/rtc/room.go:324-326`), a clone of the cached message
+    /// (`protoproxy.go:86-90`) and never a fresh derive. The cache is seeded when the proxy is
+    /// constructed (`protoproxy.go:55`, mirrored at the room's own construction), so a snapshot
+    /// always exists by the time a join is served; the fallback is only here because the field is
+    /// an `Option`.
+    fn published_room(&self) -> RoomInfo {
+        self.room_proto_cache.clone().unwrap_or_else(|| self.info())
+    }
+
     /// Room-lifetime data-channel bytes and message count, including malformed
     /// accepted messages. Transport/SCTP framing and denied senders are excluded.
     pub fn data_traffic_in(&self) -> (u64, u64) {

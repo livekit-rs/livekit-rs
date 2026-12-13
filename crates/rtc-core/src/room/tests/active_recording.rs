@@ -58,7 +58,7 @@ fn left_room(effects: &[Effect]) -> RoomInfo {
 }
 
 #[test]
-fn a_recorder_flips_the_flag_and_reaches_both_the_joiner_and_the_room_at_once() {
+fn a_recorder_flips_the_flag_and_reaches_the_room_at_once_but_not_its_own_join() {
     for shape in [with_recorder, with_egress_kind] {
         let (mut r, at) = room();
         let viewer = r.join(params("viewer", 17, true), at).unwrap();
@@ -69,16 +69,23 @@ fn a_recorder_flips_the_flag_and_reaches_both_the_joiner_and_the_room_at_once() 
         let effects = r.take_effects();
         assert!(r.info().active_recording);
         assert!(
-            joined_room(&effects, &rec.sid).active_recording,
-            "Rust has no protoProxy cache, so the joiner's own JoinResponse already \
-             carries the committed flag; fixed Go serves the cached proto here and \
-             delivers the flip only through the immediate RoomUpdate"
+            !joined_room(&effects, &rec.sid).active_recording,
+            "the response reads the published snapshot, which the immediate mark cannot have \
+             refreshed yet while the join is still in progress — [`join_published_room`] pins \
+             the ordering, and this is the shape the oracle serves"
         );
         let pushed = room_updates(&effects, &viewer.sid);
         assert!(
             pushed.iter().any(|room| room.active_recording),
             "Go marks the proxy dirty with immediate=true, so a ready subscriber is \
              told now rather than after the 5 s refresh interval"
+        );
+        assert!(
+            room_updates(&effects, &rec.sid)
+                .iter()
+                .any(|room| room.active_recording),
+            "the recorder was ready before the mark, so the push that carries the flip reaches it \
+             too — a moment after the join response that could not"
         );
         r.tick(at + Duration::from_secs(20));
         assert!(

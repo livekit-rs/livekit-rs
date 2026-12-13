@@ -345,7 +345,20 @@ fn webhook_room_projections_exclude_dependents_on_join_and_leave() {
 }
 
 #[test]
-fn a_joiner_sees_the_filtered_count_in_its_own_join_response() {
+fn the_filtered_count_reaches_a_joiner_on_the_next_publish_not_in_its_own_join() {
+    fn pushed(r: &mut Room, to: &ParticipantSid) -> Vec<u32> {
+        r.take_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                Effect::Signal {
+                    to: t,
+                    event: SignalEvent::RoomUpdate(info),
+                } if t == *to => Some(info.num_participants),
+                _ => None,
+            })
+            .collect()
+    }
+
     let (mut r, at) = room();
     r.join(with_agent_kind(params("agent", 17, true)), at)
         .unwrap();
@@ -362,7 +375,16 @@ fn a_joiner_sees_the_filtered_count_in_its_own_join_response() {
         })
         .expect("the joiner gets a JoinResponse carrying the room");
     assert_eq!(
-        seen, 1,
-        "JoinResponse.room.num_participants already excludes the resident agent"
+        seen, 0,
+        "the join is served the last published snapshot, so nothing about this arrival — filtered \
+         or not — is in it yet; [`join_published_room`] owns that ordering"
+    );
+
+    r.tick(at + Duration::from_secs(5));
+    assert_eq!(
+        pushed(&mut r, &late.sid),
+        vec![1],
+        "the window publishes the visible population: the joiner is counted, the resident agent is \
+         not, so the filter is what differentiates 1 from the 2 who are really present"
     );
 }

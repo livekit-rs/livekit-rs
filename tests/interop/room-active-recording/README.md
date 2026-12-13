@@ -50,13 +50,19 @@ Placing it correctly is what makes the `egress-kind` profile flip.
   (`pkg/service/roommanager.go:714-718`) and `ListRooms` reads only that store
   (`pkg/service/roomservice.go:123`).
 
-## The one leg the two servers must NOT share
+## The join frame, which used to be the one leg the two servers did not share
 
-`peer_b_join_flag` is deliberately excluded from the equalized object. Rust has
-no proxy cache: it commits the flag before building the response, so its
-`JoinResponse` already says `true`. That is asserted as a named pair —
-`JOIN_PATH` in both files — so the difference is a documented read-path fact, not
-a hole. Every other observed field must be equal.
+`run.mjs` keeps `joinFlag` outside `obs` because it belongs to the joining peer
+rather than the watcher, but it is no longer a difference: `JOIN_PATH` in both
+files names `[false, false]` for every profile, so the recorder's own
+`JoinResponse` says `false` on both servers and the flip arrives on the immediate
+`RoomUpdate`. Rust reached that answer on 2026-12-13 by reading the published
+room snapshot at the join site, the same object `ToProto()` returns; before that
+it published the value it had just committed, so its joiner saw `true` and this
+gate recorded the mismatch as a documented read-path difference. The stale read
+is not a scheduling race — see `crates/rtc-core/src/room/tests/join_published_room.rs`
+for why `Join` holds the room lock across the read. Every other observed field
+must be equal, as before.
 
 ## Judgement
 

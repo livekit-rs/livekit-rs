@@ -178,11 +178,13 @@ impl Room {
         }
         // Go `room.go:485-490`: the first recorder to arrive flips the room's
         // `active_recording` sticky-on flag. Go reads the value it serves back through
-        // `protoProxy.Get()` (`room.go:324-326`), whose cache another goroutine
-        // refreshes, so a Go joiner's own JoinResponse still carries the pre-flip value
-        // and learns the flip from the immediate RoomUpdate. Rust has no proxy cache:
-        // the flag is committed before the response is built, so the joiner sees it at
-        // once and still receives the immediate update like every other subscriber.
+        // `protoProxy.Get()` (`room.go:324-326`), and that cache is refreshed by the proxy's own
+        // worker (`protoproxy.go:158-159`), whose `updateProto` needs the room lock that `Join`
+        // holds all the way through `createJoinResponseLocked` (`room.go:449`, `:506`). So the
+        // joiner's own response carries the pre-flip value by construction, and the flip reaches
+        // it on the immediate RoomUpdate that every other subscriber gets. Rust lands the same
+        // answer for the same reason: the flag is written to the record here, but the snapshot the
+        // response reads below is only rebuilt at `mark_room_dirty` after it has been sent.
         let recorder_flipped = participant.is_recorder() && !self.info.active_recording;
         if recorder_flipped {
             self.info.active_recording = true;
@@ -218,7 +220,10 @@ impl Room {
         // JoinResponse is the first message; it shows our own state as JOINING.
         let others = self.visible_others(&sid);
         let enabled_publish_codecs = self.enabled_publish_codecs();
-        let room = self.info();
+        // Go's `Room: r.ToProto()` (`room.go:1051`) is the proxy's published message, so the
+        // joiner is counted only once the room has actually been published with it in. The
+        // participant list beside it is live (`:1052-1057`): the asymmetry is the oracle's.
+        let room = self.published_room();
         let sif_trailer = self.sif_trailer.clone();
         let (me, can_publish) = {
             let p = self.participants.get_mut(&sid).expect("just inserted");
