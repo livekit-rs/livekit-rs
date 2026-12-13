@@ -163,6 +163,46 @@ RESERVED_PORTS = {**BROKER_PORTS, **LEG_PORTS}
 # `redis.db` exists on both engines (`protocol-stable/redis/redis.go:37`,
 # `crates/lk-config/src/official.rs:557`), so one broker can carry one keyspace per leg.
 REDIS_DBS = 16
+# How long a `hold` leg waits for the terminal webhooks its own launches still owe before it snapshots
+# the sink. The poll that releases the hold reads the *worker's* jsonl, while each engine posts
+# `egress_ended` only after it has processed that update, so the two land inside one 0.25 s poll tick of
+# each other and a snapshot taken at that tick can fall either side of the delivery. This cap is a
+# patience bound on a figure that arrives in tens of milliseconds, not a phase of the run: 20 s is what
+# `wait_updates` already grants the same event, and a leg that needs the whole of it did not converge.
+TAIL_WAIT_SECONDS = 20
+# How a leg whose target is a retry ladder is counted. The oracle's egress client retries a
+# `resource_exhausted` refusal (`protocol-stable/rpc/egress_client.go:44-52`) up to `retries = 3` attempts
+# (:29-32, :74-76) with a wait of `1s * 2^(attempt-1) * rand[1,2)` between them (:78-79), so the widest
+# gap between two witnessed launches is seconds rather than milliseconds. `settle` stops the moment a
+# count reaches its target, which for a ladder grades whatever depth had landed at that instant instead of
+# the depth the ladder has. The ladder leg therefore waits for the *stream* to stop moving: `LADDER_IDLE`
+# is three times the widest gap above (a run that stopped growing for 12 s has finished climbing), and
+# `LADDER_CAP` bounds how long a leg waits for a stream that never stops.
+LADDER_IDLE = 12.0
+LADDER_CAP = 240.0
+
+
+def refusal_leg_modes(refusals, codes):
+    """Which refusal leg the worker's own report entitles this run to grade.
+
+    Two legs read the same refused launches and they cannot both read them: a plain error is unrecoverable,
+    so the server gives up after one attempt, while `resource_exhausted` sits on the retryable list and the
+    same launch is then witnessed once per attempt. Registering both against one worker would grade the
+    one-attempt leg against a count the ladder inflates.
+
+    The names come from the child's advertised `fail` and `fail_code` rather than from the parent's
+    environment, and an advertisement that matches neither shape earns neither leg: a worker that ignored
+    the status knob would otherwise be recorded as having graded the ladder.
+    """
+    if not {"participant", "track"} <= set(refusals):
+        return ()
+    if codes == [""]:
+        return ("auto-egress-launch-failure",)
+    if codes == ["resource_exhausted"]:
+        return ("auto-egress-worker-exhausted",)
+    return ()
+
+
 # The legs a full run consists of, in the order `main` runs them. `main` derives both the binaries and the
 # keyspace layout from this, and the selftest grades the layout against the same names, so a leg added
 # here cannot arrive without a Redis claim filed for it.
@@ -171,8 +211,8 @@ LEG_NAMES = WORKER_LEGS + ("rust-no-worker", "go-no-worker")
 
 # What one full battery files per engine kind, and what the selftest fixtures mirror: fifteen legs on an
 # engine with a worker, three on one without (`create-without-worker`, `reattach-worker` and
-# `auto-egress-no-launcher`). `auto-egress-launch-failure` is a sixteenth that registers only when its
-# worker was started to refuse, so it sits above this floor rather than inside it.
+# `auto-egress-no-launcher`). Either refusal leg is a sixteenth, and `refusal_leg_modes` lets exactly one
+# of them register, so they sit above this floor rather than inside it.
 BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 15, 3
 
 # The stalled-sink leg. One webhook for one room is held this long before the sink answers 200, so the
@@ -1201,10 +1241,15 @@ class Engine:
         # receipt in this programme ran on; `WORKER_FAIL` defaults to nothing because a worker that
         # refuses is what the `auto-egress-launch-failure` leg needs, and a run-level refusal would stop
         # the normal legs from launching anything. That leg registers only when the knob is set, and the
-        # receipt records it as not run otherwise (see `run_engine`).
+        # receipt records it as not run otherwise (see `run_engine`). `WORKER_FAIL_CODE` names the status
+        # a refusing worker answers with, which decides *which* of the two refusal legs the run is
+        # entitled to grade: an unset one is a plain error the server gives up on after a single attempt,
+        # `resource_exhausted` is the retryable answer that makes it walk its ladder. Both are read back
+        # off the child's `ready` row rather than trusted from here.
         self.env.update(WORKER_UPDATE=os.environ.get("WORKER_UPDATE", "complete"),
                         WORKER_CREATE=os.environ.get("WORKER_CREATE", "1"),
                         WORKER_FAIL=os.environ.get("WORKER_FAIL", ""),
+                        WORKER_FAIL_CODE=os.environ.get("WORKER_FAIL_CODE", ""),
                         WORKER_HOLD_FILE=str(self.dir / "hold"),
                         WORKER_REDIS_DB=str(self.redis_db))
         # The recording worker writes its artifacts under this directory and reports the same paths in
@@ -1403,6 +1448,15 @@ class Engine:
         """
         return sorted({kind.strip() for row in self.rows("ready")
                        for kind in str(row.get("fail") or "").split(",") if kind.strip()})
+
+    def refusal_codes(self):
+        """The psrpc status each refusing worker answers with, from its own `ready` row.
+
+        `[""]` is the plain unclassified error every sealed refusal receipt ran on; `["resource_exhausted"]`
+        is the retryable one, which is a different product question and so gets a different leg. Same rule
+        as `refusals`: the child's own report, never the parent's environment.
+        """
+        return sorted({str(row.get("fail_code") or "") for row in self.rows("ready")})
 
     def arm_stall(self, room, event, seconds=STALL_SECONDS):
         """Tell the sink to hold the next POST that carries this room and event kind.
@@ -1679,6 +1733,43 @@ class Engine:
             time.sleep(.25)
         return False
 
+    def wait_tail(self, ids, seconds=TAIL_WAIT_SECONDS):
+        """Wait out the terminal webhooks these launches still owe, and file where the boundary fell.
+
+        Returns `{"expected", "visible_at", "boundary_t", "missing", "converged", "cap"}`. `visible_at`
+        is the instant *this harness* could first see each `egress_ended` - the poll's own clock, so a
+        figure accurate to the 50 ms poll step rather than a stamp taken off the socket - and
+        `boundary_t` is the instant the event snapshot below is going to be taken. Their difference is the
+        margin the snapshot grades with: the shipped `wait_updates` reads the worker's jsonl, and each
+        engine posts the terminal webhook only after it has processed that update, so the old boundary sat
+        within one 0.25 s poll tick of the delivery it was counting.
+
+        This is a wait, not a waiver. Nothing here decides what a leg expects: a leg that owes one terminal
+        webhook per launch gets one, and a leg whose launch never reaches the store owes nothing and waits
+        for nothing. A webhook that does not arrive inside `seconds` files `converged: false` and
+        `missing: n`, which fails the run on `vacuity.tail_converged` - so a delivery that genuinely never
+        happens reads as a failure rather than as one engine's column disagreeing with the other's.
+        """
+        t0 = self.leg_time[0]
+        want = set(ids)
+        out = {"expected": len(want), "visible_at": {}, "boundary_t": None,
+               "missing": len(want), "converged": False, "cap": seconds}
+        until = time.monotonic() + seconds
+        while True:
+            with self.lock:
+                rows = list(self.events)
+            for r in rows:
+                i = r.get("egress_id")
+                if i in want and r.get("event") == "egress_ended" and i not in out["visible_at"]:
+                    out["visible_at"][i] = round(time.monotonic() - t0, 3)
+            out["missing"] = len(want) - len(out["visible_at"])
+            if not out["missing"] or time.monotonic() >= until:
+                break
+            time.sleep(.05)
+        out["converged"] = not out["missing"]
+        out["boundary_t"] = round(time.monotonic() - t0, 3)
+        return out
+
     def listing(self, service, method, body, list_key="items", volatile=VOLATILE_ITEMS,
                 deep=None, drop=None):
         """One public read reduced to status + an order-independent item multiset.
@@ -1728,12 +1819,24 @@ class Engine:
             time.sleep(.25)
         return sum(len(self.entered(k)) for k in kinds)
 
-    def leg(self, name, expect, action, hold=False, volatile=VOLATILE_ITEMS):
+    def leg(self, name, expect, action, hold=False, volatile=VOLATILE_ITEMS, settle_seconds=25,
+            until_quiet=False):
         """Run one leg and file its witnesses.
 
         `volatile` is the key set the store reads mask: a leg that records media carries per-run byte
         totals in its rows, and masking those is what lets the same column compare two engines. Every
         leg that does not record keeps the default set.
+
+        `settle_seconds` is how long the leg waits for its own launch count to reach `expect` before it
+        counts. One leg asks for more than the default because its `expect` is a whole retry ladder: the
+        client's backoff between attempts is part of what that leg measures, so the ordinary window would
+        grade a ladder that had not finished climbing.
+
+        `until_quiet` extends that to waiting for the launch stream to *stop* rather than to reach a
+        figure. It matters for the ladder leg even though the ladder has a target, because the target only
+        bounds the side that climbs that far: an engine that answers one attempt and stops would otherwise
+        have its depth set by how long the harness happened to wait, and a depth decided by the deadline is
+        a timing figure rather than a behaviour one.
         """
         kinds = ("room_composite", "participant", "track")
         decl = divergence(self.name, name)
@@ -1748,15 +1851,48 @@ class Engine:
             # the mid-flight ACTIVE listing below has rows to find instead of an empty set.
             (self.dir / "hold").write_text("held")
         detail = dict(action() or {})
-        self.settle({k: v + before[k] for k, v in expect_self.items()})
+        self.settle({k: v + before[k] for k, v in expect_self.items()}, seconds=settle_seconds)
         if decl:
             # A leg with a declared divergence is quiesced before it is counted: `divergence_explained`
             # compares whole row multisets, so it has to grade the settled launch total rather than
             # whatever had landed inside a trailing sleep.
             self.quiesce(kinds)
+        if until_quiet:
+            # Same reasoning, for a leg whose total is a retry ladder rather than one whose engines differ:
+            # the gaps between attempts are seconds wide (see LADDER_IDLE), so the ordinary idle window is
+            # shorter than the wait between two rungs and would read a ladder mid-climb as a settled count.
+            quiet_total = self.quiesce(kinds, idle=LADDER_IDLE, cap=LADDER_CAP)
+
         delta = {k: len(self.entered(k)) - before[k] for k in kinds}
         fresh = {k: self.entered(k)[before[k]:] for k in kinds}
         ids = [r["egress_id"] for k in fresh for r in fresh[k]]
+        if until_quiet:
+            # Filed per launch rather than as one number: what the ladder leg claims is the *shape* of the
+            # climb, so the record keeps each attempt's own growing request budget alongside the instant it
+            # was sent relative to the first rung. Both are jitter or wall-clock figures no engine owns,
+            # which is why they live under `detail` while the depth is graded by `delta`. The series are
+            # keyed by nothing either: an egress id is minted per run, so the comparable object is the
+            # multiset of shapes rather than a map from ids.
+            rungs = {}
+            for k in kinds:
+                for row in fresh[k]:
+                    rungs.setdefault(row["egress_id"], []).append((k, row))
+            offsets, budgets = [], []
+            for rows in rungs.values():
+                if not all(r.get("sent_at_unix_ns") for _, r in rows):
+                    continue
+                rows.sort(key=lambda kr: int(kr[1]["sent_at_unix_ns"]))
+                stamps = [int(r["sent_at_unix_ns"]) for _, r in rows]
+                offsets.append([rows[0][0], len(rows),
+                                [round((s - stamps[0]) / 1e9, 3) for s in stamps]])
+                budgets.append([rows[0][0], len(rows),
+                                sorted(str(r.get("wire_budget_ns")) for _, r in rows)])
+            detail["ladder"] = {
+                "quiet_total": quiet_total,
+                "depths": jsort([[k, len(v)] for k, v in fresh.items()]),
+                "attempt_offsets": jsort(offsets),
+                "wire_budgets": jsort(budgets),
+            }
         room_names = sorted({r.get("room_name") for k in fresh for r in fresh[k]
                              if r.get("room_name")})
         mid = None
@@ -1793,8 +1929,15 @@ class Engine:
                 mid["active_recording"] = self.active_recording(room_names)
             (self.dir / "hold").unlink(missing_ok=True)
             mid["all_completed"] = self.wait_updates(ids, "EGRESS_COMPLETE", seconds=60)
-        # Captured after the hold releases: the terminal webhook arrives then, and taking
-        # the snapshot earlier would grade an intentionally truncated event stream.
+            tail = self.wait_tail(ids)
+            # Only scalars go inside `mid`, which `compare()` grades as one blob across engines: the
+            # per-egress offsets in the witness name ids each engine minted for itself, so they are filed
+            # under `detail`, where the record keeps them without the matrix having to agree about them.
+            mid["tail_converged"], mid["tail_missing"] = tail["converged"], tail["missing"]
+            detail["tail"] = tail
+        # Captured after the hold releases *and* after `wait_tail` has settled the terminal deliveries:
+        # the webhooks arrive when the hold lifts, and taking the snapshot on the poll tick that noticed
+        # the worker's own row is what used to grade an intentionally truncated event stream.
         with self.lock:
             seen = list(self.events)
         webhooks = {}
@@ -1901,9 +2044,11 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
     if ONLY:
         real_leg = engine.leg
 
-        def leg(leg_name, expect, action, hold=False, volatile=VOLATILE_ITEMS):
-            return (real_leg(leg_name, expect, action, hold, volatile)
-                    if wanted(leg_name) else None)
+        def leg(leg_name, expect, action, **kw):
+            # Pass the whole keyword set through rather than a copy of `Engine.leg`'s defaults: a narrow
+            # run that quietly dropped `settle_seconds` or `until_quiet` would time its legs differently
+            # from the battery the receipt is supposed to describe.
+            return real_leg(leg_name, expect, action, **kw) if wanted(leg_name) else None
         engine.leg = leg
     try:
         engine.start()
@@ -2052,18 +2197,60 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                                 if str(e.get("event") or "").startswith("egress")]
                 return out
             # A leg that grades the refusal branch needs a worker that refuses. Registered against what the
-            # child actually advertised (`refusals`), never against the parent's environment: with the knob
-            # unset both engines answer two ordinary successes, the leg reads `same`, and the receipt would
-            # claim coverage it never produced. Not running is allowed; not saying so is not.
-            if {"participant", "track"} <= set(engine.refusals()):
+            # child actually advertised (`refusals`, `refusal_codes`), never against the parent's
+            # environment: with the knob unset both engines answer two ordinary successes, the leg reads
+            # `same`, and the receipt would claim coverage it never produced. Not running is allowed; not
+            # saying so is not.
+            modes = refusal_leg_modes(engine.refusals(), engine.refusal_codes())
+            if "auto-egress-launch-failure" in modes:
                 engine.leg("auto-egress-launch-failure",
                            {"room_composite": 1, "participant": 1, "track": 1}, fail_launch)
             else:
                 engine.report.setdefault("legs_not_run", []).append({
                     "leg": "auto-egress-launch-failure",
                     "worker_refuses": engine.refusals(),
-                    "reason": "the worker for this engine refuses none of the kinds the leg launches; "
-                              "run it with WORKER_FAIL=participant,track"})
+                    "worker_refusal_codes": engine.refusal_codes(),
+                    "reason": "the leg grades one refused launch, which needs a worker that refuses "
+                              "participant and track with no retryable status; run it with "
+                              "WORKER_FAIL=participant,track and WORKER_FAIL_CODE unset"})
+            if "auto-egress-worker-exhausted" in modes:
+                def exhausted_launch():
+                    out = {"api": []}
+                    # One participant launch and two track launches, each of which the worker answers with
+                    # `resource_exhausted`. The claim this leg exists for is the depth each engine walks
+                    # before it gives up, so the room carries no composite policy: `CreateRoom` would then
+                    # sit inside the ladder and its own reply time would become a figure the leg owns.
+                    pub = leg_publish(engine, "ae-exhaust", join="whip",
+                                      room_config={"egress": {
+                                          "participant": RECORDING["participant"],
+                                          "tracks": RECORDING["tracks"]}})
+                    out["api"] = pub.get("api", [])
+                    out["worker"] = {"refusals": engine.refusals(),
+                                     "codes": engine.refusal_codes()}
+                    # The worker's own `refused` rows are the witness that the status it answered with was
+                    # the retryable one, per attempt rather than per process; a run whose child silently
+                    # ignored `WORKER_FAIL_CODE` would have no rows here at all.
+                    out["refused"] = jsort([[r.get("kind"), r.get("code")]
+                                            for r in engine.rows("refused")])
+                    return out
+                # The oracle walks three attempts per launch (`retries = 3` at
+                # `protocol-stable/rpc/egress_client.go:29-32`, stopped at :74-76), which is what the
+                # measurement leg filed: one participant and two track launches, each witnessed three times
+                # with its request budget doubling 10 s / 20 s / 40 s and the waits landing at
+                # `1s * 2^(attempt-1) * rand[1,2)`. The candidate reached the same depth, the same budget
+                # series and the same one-terminal-webhook-per-launch (rather than per-attempt) count, so
+                # this leg is coverage of a path rather than a divergence claim.
+                engine.leg("auto-egress-worker-exhausted",
+                           {"participant": 3, "track": 6}, exhausted_launch,
+                           settle_seconds=90, until_quiet=True)
+            else:
+                engine.report.setdefault("legs_not_run", []).append({
+                    "leg": "auto-egress-worker-exhausted",
+                    "worker_refuses": engine.refusals(),
+                    "worker_refusal_codes": engine.refusal_codes(),
+                    "reason": "the leg grades the retry ladder a refused launch enters, which needs a "
+                              "worker that refuses participant and track with the retryable status; run "
+                              "it with WORKER_FAIL=participant,track WORKER_FAIL_CODE=resource_exhausted"})
             # --- C368-hh diag5. No committed leg ever calls the egress control API: the battery reads
             # ListEgress only. Three surfaces are therefore ungraded -- the response body a public
             # Start*Egress returns, the per-request `webhooks` fan-out (AutoParticipantEgress and
@@ -2857,6 +3044,18 @@ def compare(receipt):
             l["mid"]["hold_rows"] >= 1 and l["mid"]["all_reached_active"]
             and l["mid"]["all_completed"] and (l["mid"]["all"]["count"] or 0) >= 1
             for _, l in held),
+        # A `hold` leg grades its terminal webhook from the snapshot `wait_tail` precedes. Two engines whose
+        # webhooks both landed *after* that boundary agree perfectly about a lifecycle neither of them was
+        # observed to finish, and until this gate a battery could read green on exactly that. The margin is
+        # the harness's own clock, not a server's, so no engine behaviour can satisfy it and none can defeat
+        # it; the witness it reads is filed per leg under `detail.tail`.
+        "tail_converged": len(held) >= 2 and len({n for n, _ in held}) == 2 and all(
+            (l["mid"] or {}).get("tail_converged") and not (l["mid"] or {}).get("tail_missing")
+            and ((l["detail"].get("tail") or {}).get("visible_at") or {})
+            and (l["detail"].get("tail") or {}).get("boundary_t") is not None
+            and max(l["detail"]["tail"]["visible_at"].values())
+            <= l["detail"]["tail"]["boundary_t"]
+            for _, l in held),
         # The recording leg only grades anything if a real subscribe session really ran on both sides:
         # the worker joined, the server forwarded a track, and the file it wrote parses as an Ogg stream
         # of more than two seconds whose `file_results` reached the store. Two empty `record` columns
@@ -3076,12 +3275,22 @@ def selftest():
         out["store_order"] = jsort(out["store_order"])
         return out
 
+    def tail_fixture(ids, offset=3.1, margin=0.05):
+        """The witness `wait_tail` files for a leg that converged: every terminal webhook visible at
+        `offset`, and the snapshot boundary `margin` seconds after the last of them."""
+        return {"expected": len(ids), "missing": 0, "converged": True, "cap": TAIL_WAIT_SECONDS,
+                "visible_at": {i: round(offset + .1 * n, 3) for n, i in enumerate(ids)},
+                "boundary_t": round(offset + .1 * (len(ids) - 1) + margin, 3)}
+
     def held_row(**over):
         mid = {"active_rows": 2, "all_reached_active": True, "hold_rows": 2,
-               "all_completed": True,
+               "all_completed": True, "tail_converged": True, "tail_missing": 0,
                "all": {"status": 200, "count": 2, "rest": {},
                        "items": ['{"i":1}', '{"i":2}']}}
-        return row(leg="held", mid=over.pop("mid", mid), **over)
+        return row(leg="held", mid=over.pop("mid", mid),
+                   detail=over.pop("detail", {"publish": [{}],
+                                              "tail": tail_fixture(["EG_fixture_a",
+                                                                    "EG_fixture_b"])}), **over)
 
     def recorder_row(**over):
         # Mirrors leg_recorder's published figures: the recorder arrives, publishes, is counted
@@ -3164,8 +3373,11 @@ def selftest():
         return row(leg="record-actual-egress", record=over.pop("record", record_column()),
                    mid=over.pop("mid", {"active_rows": 1, "all_reached_active": True,
                                         "hold_rows": 1, "all_completed": True,
+                                        "tail_converged": True, "tail_missing": 0,
                                         "all": {"status": 200, "count": 1, "rest": {},
-                                                "items": ['{"i":1}']}}), **over)
+                                                "items": ['{"i":1}']}}),
+                   detail=over.pop("detail", {"publish": [{}], "tail": tail_fixture(["EG_fixture_r"])}),
+                   **over)
 
     def stalled_row(**over):
         """A row shaped like the stall leg: one held webhook, answered once, counted as one arrival.
@@ -3436,6 +3648,37 @@ def selftest():
     compare(receipt)
     results["empty_active_window_is_not_pass"] = (
         receipt["status"] != "PASS" and not receipt["vacuity"]["active_window_observed"])
+
+    import copy
+    lost_tail = copy.deepcopy(twin)
+    losing = lost_tail[HELD]
+    losing["mid"]["tail_converged"] = False
+    losing["mid"]["tail_missing"] = 1
+    losing["detail"]["tail"]["converged"] = False
+    losing["detail"]["tail"]["missing"] = 1
+    losing["detail"]["tail"]["visible_at"].pop(max(losing["detail"]["tail"]["visible_at"]))
+    receipt = {"engines": {"rust": engine(lost_tail), "go": engine(lost_tail),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    # Identical on both engines, so the parity matrix has nothing to complain about and every column of
+    # the leg still reads `same`: a battery whose terminal webhook was never seen has to be refused by the
+    # gate, because the alternative is two equal truncations passing as parity.
+    results["tail_never_landed_is_not_pass"] = (
+        receipt["parity"]["held/mid"] == "same"
+        and receipt["status"] != "PASS" and not receipt["vacuity"]["tail_converged"])
+
+    import copy
+    early_tail = copy.deepcopy(twin)
+    # The mid figures still claim convergence; only the witness's own arithmetic says the snapshot was
+    # taken before the delivery it graded. Grading the claim rather than the witness would let a driver
+    # that reordered the wait back in front of the poll keep reading green.
+    early_tail[HELD]["detail"]["tail"]["boundary_t"] = (
+        min(early_tail[HELD]["detail"]["tail"]["visible_at"].values()) - 1.0)
+    receipt = {"engines": {"rust": engine(early_tail), "go": engine(early_tail),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["boundary_ahead_of_arrival_is_not_pass"] = (
+        receipt["status"] != "PASS" and not receipt["vacuity"]["tail_converged"])
 
     import copy
     silent_rec = copy.deepcopy(twin)
@@ -4280,6 +4523,21 @@ def selftest():
         receipt["vacuity"]["leg_sets_present"] is False
         and "%s/stall_attempts" % STALL_LEG not in receipt["parity"]
         and receipt["status"] != "PASS")
+
+    # The two refusal legs read the *same* refused launches, so exactly one of them may run per worker:
+    # a plain answer is one attempt, a retryable answer is a ladder, and a leg of one shape graded against
+    # a worker of the other reports a launch count that its own run never produced. Graded as a predicate
+    # rather than left to a battery, because the wrong answer here is silent.
+    results["one_refusal_leg_per_worker"] = (
+        refusal_leg_modes(["participant", "track"], [""]) == ("auto-egress-launch-failure",)
+        and refusal_leg_modes(["participant", "track"], ["resource_exhausted"])
+        == ("auto-egress-worker-exhausted",)
+        # A worker that refuses only one of the kinds, advertises a status this harness cannot ask for, or
+        # advertises two different statuses across its legs, grades neither claim.
+        and refusal_leg_modes(["participant"], ["resource_exhausted"]) == ()
+        and refusal_leg_modes([], [""]) == ()
+        and refusal_leg_modes(["participant", "track"], ["aborted"]) == ()
+        and refusal_leg_modes(["participant", "track"], ["", "resource_exhausted"]) == ())
 
     # And the figure the leg was written to find: one event delivered twice has to read as a difference on
     # the cell named for it and on the two columns that long predate it. A duplicate the grader cannot see

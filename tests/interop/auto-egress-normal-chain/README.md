@@ -115,6 +115,16 @@ armed with, a delivery named out of either body shape, a battery that lost the l
 sixth grades the figure the leg was written to find — one event arriving twice reads `DIFF` on the cell
 named for it. The eleventh vacuity gate, `stall_witnessed`, is filled from the sink's own wall time and
 its own arrival count, so a leg that armed a stall and never saw one cannot read green.
+Three guards and one gate joined them the following round, and the set difference against the tree that
+round delivered — 109 to 112, none removed — is again the check that no existing assertion was relaxed.
+`tail_never_landed_is_not_pass` is the one the matrix cannot supply: it mutates a held leg until its
+terminal webhook was never seen at all, and asserts that the leg still reads `parity["held/mid"] == "same"`
+while the run is refused, because two equal truncations agreeing is exactly what a green battery used to be
+able to mean. `boundary_ahead_of_arrival_is_not_pass` leaves the leg's claim of convergence intact and moves
+only the witness's own arithmetic, so a driver that put the wait back in front of the poll is caught by the
+figure it filed rather than by the figure it asserted. `one_refusal_leg_per_worker` grades the predicate
+that decides which of the two refusal legs a worker's advertisement entitles the run to, over all six
+shapes. And the twelfth gate, `tail_converged`, is what the `wait_tail` above exists for.
 The thirteen before them belong to the published-identity figure rather than to the launch
 counts, because that figure is what the round's Rust fix moves: the wire codec list the
 browser's own `outbound-rtp` stats name, the payload order of the publisher's `m=audio`
@@ -245,16 +255,24 @@ binaries must be rebuilt from the recipes below.
 | `api-extra-webhooks` | public `StartRoomCompositeEgress` carrying a per-request `webhooks` URL | the body of every public egress call the battery never made — `Start`, the terminal `List`, `Stop`/`UpdateLayout` on a record that already ended, `Stop` on a record that never existed, `ListRooms` once the record is done — each delivery the extra URL received graded as a receiver reads it, and the store figures `store_figures` reads off the broker |
 | `stalled-sink-webhook` | `CreateRoom` for a dedicated room, then public `StartRoomCompositeEgress` into it, with the sink holding that room's terminal `egress_ended` for 45 s before answering 200 | how many POSTs one event took to deliver, counted where the delivery lands: the oracle waits a patient endpoint out and sends once, an engine that bounds the attempt cuts it, retries, and delivers the same event twice |
 | `auto-egress-launch-failure` | SDK publish into a room holding participant+track policies, worker started with `WORKER_FAIL=participant,track` | Go's synthesized `EGRESS_FAILED` `egress_ended`: the same two events, the same `error` strings, no `egressId`, nothing stored, no `egress_started` — plus the answer a refused automatic composite `CreateRoom` gives |
+| `auto-egress-worker-exhausted` | WHIP publish into the same two policies, worker started with `WORKER_FAIL=participant,track WORKER_FAIL_CODE=resource_exhausted` | the ladder a refused launch enters instead of being abandoned: attempts witnessed per launch, the request budget each attempt carries, the waits between them, and the terminal `EGRESS_FAILED` count per launch rather than per attempt |
 | `create-without-worker` | `CreateRoom` with no worker on the bus | no launch, no hang |
 | `reattach-worker` | worker joins after the create | retained generation does not relaunch |
 
-`auto-egress-launch-failure` registers against what the worker process itself advertised in its
-`ready` row (`Engine.refusals`), not against the parent's environment: with the knob unset both
-engines answer two ordinary successes, the leg reads `same` about nothing, and the
-receipt would claim coverage it never produced. A battery run that starts a worker which refuses
-nothing therefore files the leg under `legs_not_run`, with the refuse set the worker reported and
-the command that would exercise it. The knob is run-wide, so a run that sets it grades this leg and
-no other: `--legs auto-egress-launch-failure,create-body-composite,api-extra-webhooks`.
+The two refusal legs register against what the worker process itself advertised in its `ready` row
+(`Engine.refusals`, `Engine.refusal_codes`), not against the parent's environment: with the knob unset both
+engines answer two ordinary successes, a refusal leg reads `same` about nothing, and the receipt would
+claim coverage it never produced. A battery run that starts a worker which refuses nothing therefore files
+each leg under `legs_not_run`, with the refuse set and the status the worker reported plus the command that
+would exercise it. Which of the two runs is decided by `refusal_leg_modes`, and only one of them can: a
+plain error is not on the oracle's recoverable list, so the server gives up after a single attempt, while
+`resource_exhausted` is (`protocol-stable/rpc/egress_client.go:44-52`), so the same launch is witnessed
+once per rung. Registering both against one worker would grade the one-attempt leg against a count the
+ladder inflates; a worker advertising any other status, or two different ones, earns neither. The guard
+`one_refusal_leg_per_worker` grades that predicate over all six shapes. The knob is run-wide, so a run that
+sets it grades its refusal leg and no other:
+`--legs auto-egress-launch-failure,create-body-composite,api-extra-webhooks` for the plain error,
+`--legs auto-egress-worker-exhausted,api-extra-webhooks` for the retryable one.
 
 Every leg carries the same witness bundle: `entered` (worker `StartEgress`
 payloads), `io_create`/`io_update` (the replayed `IOInfo` calls),
@@ -282,6 +300,26 @@ of it and grades it as a named column, the way the recorder leg's `recorder_conv
 duplicate does not have to depend on some other column happening to notice. Nothing is injected:
 `CreateRoom`, `StartRoomCompositeEgress` and the sink are the same public path and the same listener every
 other leg uses, and the only unusual thing about the leg is that the handler sleeps.
+
+A leg that holds (`hold=True`) settles its own tail before it snapshots the sink. `wait_updates` polls the
+*worker's* jsonl, and each engine posts `egress_ended` only after it has processed the update that poll
+read, so the two land within one 0.25 s tick of each other and a boundary taken on that tick can fall
+either side of the delivery. `Engine.wait_tail` waits the owed terminal webhooks out instead —
+`TAIL_WAIT_SECONDS`, 20 s, which is what `wait_updates` already grants the same event — and files where the
+boundary fell: `detail.tail` carries each launch's visibility offset and the snapshot instant, while the
+two scalars `tail_converged` and `tail_missing` go inside the compared `mid`. A terminal webhook that
+genuinely never arrives now fails the run on `vacuity.tail_converged` rather than surfacing as one engine's
+column disagreeing with the other's, and the plants `tail_never_landed_is_not_pass` and
+`boundary_ahead_of_arrival_is_not_pass` grade both halves of that rule. The wait is not a waiver: a leg
+whose launch never reaches the store owes nothing and waits for nothing.
+
+The ordering that makes the boundary one engine's reading rather than two engines' behaviour is on both
+sides of the trace: each commits the terminal row and only then queues the delivery (Go
+`pkg/service/ioservice.go:117-128` ahead of `pkg/telemetry/events.go:500-506`, which wraps the notification
+in `enqueue`; Rust `crates/lk-compat/src/workers/io_service.rs:95-101` ahead of
+`crates/lk-compat/src/worker_notifications.rs:34-43`). So a `ListEgress` that answers `EGRESS_COMPLETE` can
+precede the webhook, and never the reverse — which is why a leg's `store_terminal` and its arrival instants
+are filed as separate figures rather than collapsed into a lag.
 
 The global `ListEgress` read is graded **leg-locally** on purpose: unfiltered, a
 later leg's column reports every earlier leg's rows, so one leg's behaviour would be
@@ -681,10 +719,16 @@ GOCACHE=/tmp/auto-egress-chain/gocache /opt/homebrew/bin/go build -o /private/tm
 #
 # The worker grows its behaviour from environment, and every knob is filed in its own `ready` row so
 # a receipt says which build ran with what: `WORKER_UPDATE` (`complete`/`active`/`none`),
-# `WORKER_CREATE`, `WORKER_FAIL`, `WORKER_HOLD_FILE`, `WORKER_REDIS_DB`, and the recording mode's
-# `WORKER_RECORD_ROOM` / `WORKER_URL` / `WORKER_KEY` / `WORKER_SECRET` / `WORKER_OUTPUT_DIR` /
-# `WORKER_RECORD_SECONDS` / `WORKER_RECORD_KIND`. `WORKER_RECORD_ROOM` with no `WORKER_URL` or
-# `WORKER_OUTPUT_DIR` is a fatal configuration error rather than a silently inert leg.
+# `WORKER_CREATE`, `WORKER_FAIL`, `WORKER_FAIL_CODE`, `WORKER_HOLD_FILE`, `WORKER_REDIS_DB`, and the
+# recording mode's `WORKER_RECORD_ROOM` / `WORKER_URL` / `WORKER_KEY` / `WORKER_SECRET` /
+# `WORKER_OUTPUT_DIR` / `WORKER_RECORD_SECONDS` / `WORKER_RECORD_KIND`. `WORKER_RECORD_ROOM` with no
+# `WORKER_URL` or `WORKER_OUTPUT_DIR` is a fatal configuration error rather than a silently inert leg.
+# `WORKER_FAIL_CODE` names the status a refusing worker answers with and takes the same kind of treatment:
+# anything but empty or `resource_exhausted`, or a status with no `WORKER_FAIL` kinds to apply it to, is a
+# fatal error at startup, because the refusal legs are graded on how many retries the status provokes and
+# a worker that invented one would quietly change what every refusing leg measures. The leg reads the
+# figure back from the child's `ready` row (`fail_code`) rather than trusting the environment it was
+# handed.
 #
 # Two of those knobs are what the graded columns depend on. `WORKER_HOLD_FILE` is read inside
 # `UpdateEgress` while the marker exists, which is what gives the `mid` (`active:true`) listings rows
@@ -744,7 +788,17 @@ requested through Chromium flags, so no real camera or microphone is used.
   是 0。OpusHead 的声道数取订阅编解码器报的值,门控只禁止“声明少于帧里实际带的声道”
   这一种错法（`channels_hold_frames`）,并用 `timed_by_toc`/`framing` 把“长度来自 TOC 还是
   RTP 时钟”区分出来。
-- 跨节点、分片 Redis、`egress.io` 超时与并发限流未覆盖；单节点、单 worker。
+- 跨节点、分片 Redis 未覆盖；单节点、单 worker。
+  这一条原来写作「`egress.io` 超时与并发限流未覆盖」，两处都不成立，本轮读回源文件后改掉：
+  固定基线里**没有 `egress.io` 这个配置段**——启动 RPC 的超时来自顶层 `psrpc:` 段
+  （`protocol-stable/rpc/typed_api.go:33-57`，缺省 `timeout: 3s`），再由
+  `protocol-stable/rpc/egress_client.go:59-63` 把 worker 侧的下限硬抬到 10 s，两侧都照抄了同一个
+  下限。也**没有服务端 egress 并发上限**：`pkg/service`、`pkg/rtc` 里没有任何按 active 录制数拒绝
+  启动的计数，Rust 侧同样没有，所以「并发限流」从来不是 Go 基线上可对照的行为面。真正存在的那一半
+  是**worker 自己**用 `resource_exhausted` 拒绝时服务端会做什么，而它有腿可查了：
+  `auto-egress-worker-exhausted` 量的是被拒启动进入的重试阶梯——两侧都走满
+  `retries = 3` 次尝试、每次的请求预算按 10 s/20 s/40 s 翻倍（`egress_client.go:74-82`），
+  最终仍只发一条 `EGRESS_FAILED` 终态 webhook 而不是每次尝试一条。
 - SDK 侧的 video 轨道在这台主机上从不产生 RTP（`stats` 与 `tracks` 两个 witness
   在原版与候选两侧都一样记录它没到），因此 SDK legs 只有一条 track 录制；
   两轨道路径由 WHIP legs 覆盖。

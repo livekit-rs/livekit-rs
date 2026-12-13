@@ -15,6 +15,7 @@ import (
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/rpc"
+	"github.com/livekit/psrpc"
 	"github.com/livekit/psrpc/pkg/bus/redisbus"
 	"github.com/livekit/psrpc/pkg/metadata"
 	"github.com/redis/go-redis/v9"
@@ -29,6 +30,12 @@ type worker struct {
 	create bool
 	hold   string
 	fail   map[string]bool
+	// `WORKER_FAIL_CODE` names the psrpc status a refusing worker answers with. Empty keeps the
+	// unclassified error the sealed batteries graded with; `resource_exhausted` is the retryable
+	// "every slot is busy" answer. The `ready` row reports which one this process serves, so a leg
+	// registers against the child's own claim rather than against the parent's environment.
+	failCode string
+	full     bool
 
 	// The real-recording mode. `recordRoom` and `recKind` gate it to one leg's room and egress kind
 	// so every other leg keeps the invented-file behaviour it was graded with before this mode
@@ -129,6 +136,15 @@ func (w *worker) StartEgress(ctx context.Context, req *rpc.StartEgressRequest) (
 	}
 	w.event(event)
 	if w.fail[kind] {
+		if w.full {
+			// The status a real recorder returns when every slot is busy. Unlike the plain error
+			// below it is *retryable* (`rpc/egress_client.go:44-52` on the oracle,
+			// `workers/retry.rs:91-93` here), so answering with it is the only way the harness can
+			// watch a server walk its own retry ladder instead of accepting one refusal.
+			w.event(map[string]any{"phase": "refused", "kind": kind, "egress_id": req.GetEgressId(),
+				"code": w.failCode})
+			return nil, psrpc.NewErrorf(psrpc.ErrorCode(w.failCode), "worker at capacity: %s", kind)
+		}
 		return nil, fmt.Errorf("worker refuses %s", kind)
 	}
 	if header == nil || req.GetEgressId() == "" {
@@ -319,6 +335,17 @@ func main() {
 			w.fail[kind] = true
 		}
 	}
+	w.failCode = os.Getenv("WORKER_FAIL_CODE")
+	w.full = psrpc.ErrorCode(w.failCode) == psrpc.ResourceExhausted
+	if w.failCode != "" && !w.full {
+		// Only the two answers this harness can interpret. A worker that invented a status would
+		// quietly change what every refusing leg measures, and the legs are graded on the count of
+		// retries that status provokes.
+		log.Fatal("WORKER_FAIL_CODE must be empty or resource_exhausted")
+	}
+	if w.full && len(w.fail) == 0 {
+		log.Fatal("WORKER_FAIL_CODE=resource_exhausted needs WORKER_FAIL to name the kinds to refuse")
+	}
 	server, err := rpc.NewEgressInternalServer(w, bus)
 	if err != nil {
 		log.Fatal(err)
@@ -328,7 +355,8 @@ func main() {
 		log.Fatal(err)
 	}
 	w.event(map[string]any{"phase": "ready", "update": w.upd, "fail": os.Getenv("WORKER_FAIL"),
-		"create": w.create, "redis_db": redisDB(), "record_room": w.recordRoom,
+		"fail_code": w.failCode, "create": w.create, "redis_db": redisDB(),
+		"record_room":    w.recordRoom,
 		"record_seconds": w.recSeconds, "record_url": w.recURL != "",
 		"record_dir": w.recDir, "record_kind": w.recKind})
 	<-ctx.Done()
