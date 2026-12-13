@@ -2,8 +2,11 @@
 //! (`pkg/rtc/room.go:1589-1606`) sums `!IsDependent()` into `NumParticipants` and applies
 //! no filter at all to `NumPublishers`. Hidden is a different axis (`Hidden()` is
 //! `grants.Video.Hidden`, `pkg/rtc/participant.go:1922-1924`) and stays counted.
-//! Rust computes the same two fields in `Room::info()`, which is the only source for
-//! `JoinResponse.room`, the debounced `RoomUpdate` and every `RoomInfo` converted to proto.
+//! Rust computes the same two fields in `Room::info()`, and every publish of the room is rebuilt from
+//! it. What a reader is handed is the publish rather than a fresh derive at the join (`join.rs:226`),
+//! the resume (`join.rs:441`), the durable record (`room_task.rs:1398`) and the close notice
+//! (`mod.rs:527`); it is still a fresh derive inside the engine events the `event_room` helper reads
+//! (`join.rs:644`, `media_events.rs:547`), which is why the webhook rows here carry the live count.
 use super::*;
 
 fn with_hidden(mut p: JoinParams) -> JoinParams {

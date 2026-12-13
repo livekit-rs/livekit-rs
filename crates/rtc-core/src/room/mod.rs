@@ -335,7 +335,8 @@ impl Room {
     /// (`protoproxy.go:86-90`) and never a fresh derive, so this is both what a joiner is served
     /// (`room.go:1051`) and what every write of the durable room record carries -- `StoreRoom` is
     /// handed `room.ToProto()` on the join (`roommanager.go:608`), on a participant's close
-    /// (`:621`) and from the `OnRoomUpdated` hook (`:714-717`). The cache is seeded when the proxy
+    /// (`:621`) and from the `OnRoomUpdated` hook (`:714-717`), and it is the object the room's own
+    /// `room_finished` notice is built from (`:704-705`). The cache is seeded when the proxy
     /// is constructed (`protoproxy.go:55`, mirrored at the room's own construction), so a snapshot
     /// always exists by the time either reader runs; the fallback is only here because the field is
     /// an `Option`.
@@ -518,7 +519,12 @@ impl Room {
             self.remove_participant(&sid, participant_reason, true, now);
         }
         self.closed = true;
-        let room = self.info();
+        // `RoomManager`'s closer reads `roomInfo := newRoom.ToProto()` (`roommanager.go:704`) and
+        // gives that object to `RoomEnded` (`:705`, `events.go:60-66`), so the finished notice carries
+        // the published snapshot rather than the room the removals above just emptied: each removal
+        // marked the proxy dirty with `immediateChange` (`room.go:1437-1457`), which an ordinary exit
+        // leaves false, and `protoProxy.Stop` (`room.go:828`) publishes nothing new.
+        let room = self.published_room();
         self.effects
             .push(Effect::Event(EngineEvent::RoomFinished { room, reason }));
     }

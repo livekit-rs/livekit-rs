@@ -7033,6 +7033,8 @@ mod join_published_room;
 
 mod resume_published_room;
 
+mod finished_room_published_snapshot;
+
 mod creation_time_restore;
 
 mod one_shot_room_lifecycle;
