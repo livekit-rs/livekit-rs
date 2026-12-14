@@ -763,6 +763,18 @@ impl RpcClient {
             };
             let response = received_response_for_bus(&self.bus, &bytes)?;
             if response.message.request_id == id {
+                // A `Sleep` only reports readiness once the timer driver has ticked, so
+                // the `biased` ordering above establishes which branch the driver has
+                // noticed, not which bound was reached first. Measured on this host, that
+                // tick lands 0.595-1.633 ms after the deadline under a loaded runtime, and
+                // a recorder answering at the expiry it was handed arrives inside the same
+                // band: the reply won the select up to 662 us past the caller's own bound.
+                // Adopting it ends the retry ladder with the handler's expiry error
+                // (`unknown`) instead of the caller's timeout (`deadline_exceeded`). Test
+                // the bound at receipt so an answer counts only while it is still owed.
+                if Instant::now() >= deadline {
+                    return Err(RpcError::timed_out());
+                }
                 return Ok(response);
             }
         }

@@ -533,6 +533,151 @@ async fn closing_real_pending_call_releases_a_dispatcher_blocked_on_late_duplica
     );
 }
 
+/// Round V measured this interleaving on live legs: a recorder answering at the expiry it was
+/// handed reached the client up to 662 us after the caller's own post-publish bound, and the
+/// `biased` select took the reply anyway, because a `Sleep` reports readiness only when the timer
+/// driver ticks and that tick lands after the bound rather than at it. Adopting the answer ended
+/// the UpdateStream ladder on the recorder's `unknown` instead of the caller's
+/// `deadline_exceeded`, which is a terminal verdict for `GenericRetry`.
+///
+/// A current-thread runtime advances its timer driver only on a scheduler turn, and a turn taken
+/// while a bound still lies ahead is harmless, so the lag is reproducible without load: the answer is
+/// published 250 ms early and handed to the call by the client's own forwarding task during a few
+/// cooperative yields, then real time passes the bound by *blocking*, which gives the scheduler no
+/// turn at all. `Sleep` readiness is a flag the driver sets on a tick, so at the next manual poll the
+/// bound is genuinely past while its branch is genuinely still Pending -- the interleaving the live
+/// legs hit by accident. Arming an already-past bound would instead fire synchronously inside
+/// `sleep_until` and settle the attempt before any answer existed, which is why the deadline is armed
+/// ahead of the first poll.
+#[tokio::test]
+async fn a_reply_adopted_past_the_callers_bound_ends_as_the_callers_timeout() {
+    let local = transport(8);
+    let bus = RpcBus::from(local.clone());
+    let mut spec = method("LateReplyPastBound");
+    spec.require_claim = false;
+    let mut requests = local
+        .subscribe_sized(&spec.request_channel(), true, 8)
+        .await;
+    let client = RpcClient::new_for_service(local.clone(), 4, &spec.service).unwrap();
+    client.ready_for_service(&spec.service).await.unwrap();
+    let body = AgentDispatch {
+        id: "answered-one-tick-too-late".into(),
+        ..Default::default()
+    };
+    let mut late = options();
+    let bound = Instant::now() + Duration::from_millis(250);
+    late.deadline = Some(bound);
+    let mut call = Box::pin(client.unary::<_, AgentDispatch>(&spec, &body, late));
+    assert!(
+        matches!(poll!(call.as_mut()), Poll::Pending),
+        "the attempt must be on the wire and waiting on its bound, not settled"
+    );
+    let mut recv = Box::pin(requests.recv());
+    let raw = match poll!(recv.as_mut()) {
+        Poll::Ready(Ok(bytes)) => bytes,
+        Poll::Ready(Err(error)) => panic!("request subscription failed: {error:?}"),
+        Poll::Pending => panic!("the published request never reached its subscriber"),
+    };
+    let request = wire::decode::<pb::Request>(&raw, local.limits().wire)
+        .unwrap()
+        .message;
+    drop(recv);
+    let ch = channels::response(&spec.service, &request.client_id);
+    let response = pb::Response {
+        request_id: request.request_id,
+        raw_response: request.raw_request,
+        ..Default::default()
+    };
+    let mut publish = Box::pin(bus.publish(&ch, &response));
+    assert!(
+        matches!(poll!(publish.as_mut()), Poll::Ready(Ok(_))),
+        "the answer must reach the client's own response subscription"
+    );
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(Instant::now() > bound, "the caller's own bound must be past");
+    let outcome = match poll!(call.as_mut()) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => panic!(
+            "the answer never reached the call's own channel, so this proves nothing about the bound"
+        ),
+    };
+    let error = match outcome {
+        Err(error) => error,
+        Ok(answer) => panic!(
+            "a reply {} us past the bound was adopted as the answer ({})",
+            bound.elapsed().as_micros(),
+            answer.id
+        ),
+    };
+    assert_eq!(
+        (error.code.as_str(), error.message.as_str()),
+        ("deadline_exceeded", "request timed out"),
+        "the caller's bound, not the recorder's expiry error, is what an out-of-bound answer yields"
+    );
+    assert_eq!(error.origin, RpcErrorOrigin::Deadline);
+    client.close_and_wait().await;
+    requests.unsubscribe(&spec.request_channel()).await.unwrap();
+    assert_eq!(client.pending_count(), 0);
+}
+
+/// The converse, because a guard that always refuses would fix the reported code by breaking every
+/// call: an answer that arrives while the bound is still ahead stays the answer.
+#[tokio::test]
+async fn a_reply_inside_the_callers_bound_is_still_adopted() {
+    let local = transport(8);
+    let bus = RpcBus::from(local.clone());
+    let mut spec = method("TimelyReplyInsideBound");
+    spec.require_claim = false;
+    let mut requests = local
+        .subscribe_sized(&spec.request_channel(), true, 8)
+        .await;
+    let client = RpcClient::new_for_service(local.clone(), 4, &spec.service).unwrap();
+    client.ready_for_service(&spec.service).await.unwrap();
+    let body = AgentDispatch {
+        id: "answered-in-time".into(),
+        ..Default::default()
+    };
+    let mut prompt = options();
+    prompt.deadline = Some(Instant::now() + Duration::from_secs(3));
+    let mut call = Box::pin(client.unary::<_, AgentDispatch>(&spec, &body, prompt));
+    assert!(matches!(poll!(call.as_mut()), Poll::Pending));
+    let mut recv = Box::pin(requests.recv());
+    let raw = match poll!(recv.as_mut()) {
+        Poll::Ready(Ok(bytes)) => bytes,
+        Poll::Ready(Err(error)) => panic!("request subscription failed: {error:?}"),
+        Poll::Pending => panic!("the published request never reached its subscriber"),
+    };
+    let request = wire::decode::<pb::Request>(&raw, local.limits().wire)
+        .unwrap()
+        .message;
+    drop(recv);
+    let ch = channels::response(&spec.service, &request.client_id);
+    let response = pb::Response {
+        request_id: request.request_id,
+        raw_response: request.raw_request,
+        ..Default::default()
+    };
+    let mut publish = Box::pin(bus.publish(&ch, &response));
+    assert!(matches!(poll!(publish.as_mut()), Poll::Ready(Ok(_))));
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let outcome = match poll!(call.as_mut()) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => panic!("a reply inside the bound must settle the wait"),
+    };
+    assert_eq!(
+        outcome.expect("an in-bound answer is not a timeout").id,
+        body.id
+    );
+    client.close_and_wait().await;
+    requests.unsubscribe(&spec.request_channel()).await.unwrap();
+    assert_eq!(client.pending_count(), 0);
+}
+
 #[tokio::test]
 async fn configured_source_buffer_profiles_consume_real_claim_grant_and_response() {
     for (configured, effective) in [(1000, 1000), (0, 100), (3, 3)] {
