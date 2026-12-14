@@ -84,7 +84,8 @@ def identity(path):
     return {"path": str(path), "sha256": digest.hexdigest()}
 
 
-def token(identity_name, room, preset=None, room_config=None, recorder=False, room_list=False):
+def token(identity_name, room, preset=None, room_config=None, recorder=False, room_list=False,
+          top=None, subscriber=False):
     def enc(value):
         return base64.urlsafe_b64encode(
             json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=")
@@ -92,6 +93,10 @@ def token(identity_name, room, preset=None, room_config=None, recorder=False, ro
               "video": {"room": room, "roomAdmin": True, "roomCreate": True,
                         "roomRecord": True, "roomJoin": True, "canPublish": True,
                         "canSubscribe": True}}
+    if subscriber:
+        # A seat that only ever receives. The observing subscriber of the kind-details leg must not be
+        # the kind of peer whose own media changes what the server finds worth announcing beside it.
+        claims["video"]["canPublish"] = False
     if room_list:
         # Go's EnsureListPermission (pkg/service/auth.go:208-214) rejects ListRooms without it.
         claims["video"]["roomList"] = True
@@ -99,6 +104,11 @@ def token(identity_name, room, preset=None, room_config=None, recorder=False, ro
         # Go room.go:485 flips RoomInfo.ActiveRecording for a joining participant whose
         # grant carries `recorder`; the grant alone must do it, with no real recorder present.
         claims["video"]["recorder"] = True
+    if top:
+        # Grant keys that sit beside `video` rather than inside it. `kindDetails`
+        # (protocol-stable/auth/grants.go:165) is one, and no earlier leg had a reason to mint it, so
+        # the shape lives here rather than as another flag on every call.
+        claims.update(top)
     if preset:
         claims["roomPreset"] = preset
     if room_config:
@@ -336,17 +346,18 @@ def race_leg_modes(race_rooms, modes):
 WORKER_LEGS = ("rust", "go")
 LEG_NAMES = WORKER_LEGS + ("rust-no-worker", "go-no-worker")
 
-# What one full battery files per engine kind, and what the selftest fixtures mirror: nineteen legs on an
+# What one full battery files per engine kind, and what the selftest fixtures mirror: twenty legs on an
 # engine with a worker, three on one without (`create-without-worker`, `reattach-worker` and
-# `auto-egress-no-launcher`). Either refusal leg is a twentieth, and `refusal_leg_modes` lets exactly one
+# `auto-egress-no-launcher`). Either refusal leg is a twenty-first, and `refusal_leg_modes` lets exactly one
 # of them register, so they sit above this floor rather than inside it. The sixteenth is
 # `stop-live-egress`, which `stop_leg_modes` registers only for a worker that arms its handler service, the
 # seventeenth is `update-before-create`, which `race_leg_modes` registers only for a worker that serves
 # both write orderings, the eighteenth is `update-stream-on-live-egress`, which `stream_leg_modes`
-# registers only for a worker that arms its update topic and serves all six shapes, and the nineteenth is
+# registers only for a worker that arms its update topic and serves all six shapes, the nineteenth is
 # `layout-live-egress`, which needs nothing beyond a worker that answers a launch because the method it
-# pairs dispatches no RPC to the recorder at all.
-BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 19, 3
+# pairs dispatches no RPC to the recorder at all, and the twentieth is `subscriber-participant-update`,
+# which needs no worker either: it reads frames a signaling join is handed, and launches nothing.
+BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 20, 3
 
 # The stalled-sink leg. One webhook for one room is held this long before the sink answers 200, so the
 # figure the leg grades is how many POSTs the endpoint received for a single event, which is a count the
@@ -414,6 +425,36 @@ LAYOUT_CALLS = (
     ("escaped-oversize", "<" * (200 * 1024)),
 )
 LAYOUT_TAGS = tuple(tag for tag, _ in LAYOUT_CALLS)
+
+# The live-subscriber leg. Round VI established what `UpdateLayout` does on both engines -- it hands the
+# wrapped layout to the *public* `RoomService.UpdateParticipant` for the recorder's own seat, and that
+# service fans the change out to every participant in the room -- but every read the battery made of the
+# result was a server-side one: the stored `ParticipantInfo` bytes, the Twirp reply, the egress record.
+# What a subscriber is *told* was never on the wire in this harness, so the claim "the update reaches a
+# live subscriber the same way on both engines" was carried by inference from the fan-out code path.
+#
+# The witness below puts an ordinary observing WebSocket connection in the room and reads the frames it
+# is handed, decoded from the protobuf rather than through an SDK so that nothing between the server and
+# the record is a client's interpretation. It grades `ParticipantInfo.kind_details` (field 18) because
+# that is the field whose whole lifecycle is a claim and a token: Go reads it from the grant
+# (`participant.go:974 KindDetails: grants.GetKindDetails()`) and puts it on every row it emits, while
+# the engine decodes the claim key for type checking and drops it (`lk-compat/src/auth/claims.rs`). A
+# field no leg has ever asked for is also the cheapest way to find out whether the frames agree at all.
+SUB_LEG = "subscriber-participant-update"
+SUB_ROOM = "ae-subscriber"
+SUB_SUBJECT = "ae-subject"
+SUB_WATCHER = "ae-watcher"
+# Mixed spellings on purpose. Go's mapping (`protocol-stable/auth/grants.go:835-843`) upper-cases each
+# entry and looks it up in the generated enum table, so `cloud_agent` and `SIMULATION` both land, an
+# unknown name is dropped without an error, and duplicates and order survive. `CLOUD_AGENT` is 0, which
+# a port that treated the enum's zero value as unset would lose -- and `6` is `NEXT_ID`, the value the
+# pinned enum does not have.
+SUB_KIND_DETAILS = ("cloud_agent", "SIMULATION", "connector_twilio", "not_a_real_detail",
+                    "forwarded", "6", "cloud_agent", "")
+# The surfaces the witness reads, in the order a consumer meets them. `subscriber_witnessed` requires
+# each one to have produced a row, so a leg that silently read nothing cannot file an agreement.
+SUB_SURFACES = ("self-join", "watcher-join-list", "participant-update", "update-reply",
+                "get-reply", "list-row")
 
 
 def leg_ports(owns_redis):
@@ -2404,6 +2445,11 @@ class Engine:
                # the order Redis happens to answer `HKEYS` in nor the order this leg assembled the
                # entries is a figure either engine owns (see the leg). Content still differs.
                "store_order": jsort(detail.pop("store_order", [])),
+               # Only the live-subscriber leg fills this: the values a signaling peer was handed, one row
+               # per surface it could read them from. A multiset for the same reason `store_order` is one --
+               # neither the order the frames arrived in nor the order the leg assembled them in is a
+               # figure either engine owns, while the contents still differ.
+               "subscribe": jsort(detail.pop("subscribe", [])),
                # Only the stop leg populates these; an empty column on both sides reads `same`.
                "stops": detail.pop("stops", []),
                "stop_register": detail.pop("stop_register", []),
@@ -2954,6 +3000,81 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                 pub.join(LAYOUT_PUBLISH_SECONDS + 30)
                 return out
             engine.leg(LAYOUT_LEG, {"room_composite": 1, "participant": 0, "track": 0}, layout_live)
+
+            def subscriber_live():
+                """Put a real subscriber in the room and read what it is handed.
+
+                The battery had never opened a signaling socket of its own: every publisher it seats runs
+                through the SDK in a browser, which turns the server's frames into `Room` objects before
+                anything can be recorded, so the closest the harness came to a wire read was the SDP and
+                stats a page reported back. This leg joins two peers over the ordinary `/rtc` path with
+                hand-rolled protobuf decoding -- the same bounded field reader the signalling-limit legs
+                use -- and files, for each surface a consumer can read, the values of
+                `ParticipantInfo.kind_details` (field 18) that came through.
+
+                Six surfaces rather than one because a field can go missing at any of three places and
+                they are different findings: the claim may never be read off the token, the value may be
+                held but not copied into the model, or the model may hold it and the encoder leave it out.
+                A subscriber that sees nothing while `ListParticipants` answers the same on both engines is
+                a signaling-port gap; the reverse is a store-grant gap. If only the wire surfaces differ,
+                the mutation reached the room and the frame that carried it did not.
+
+                Nothing here is timed. Frame *counts* are filed as witnesses that the accepted path ran --
+                `update-landed` says the subscriber was told the new metadata -- while the graded rows are
+                the distinct value sets, which cannot disagree because one engine announced a change twice.
+                """
+                out = {"api": [], "subscribe": [], "subscriber": {}}
+                rc, rows, script = engine.run_node("subscriber.mjs", {
+                    "LIVEKIT_URL": "http://127.0.0.1:%d" % engine.http_port,
+                    "SUB_ROOM": SUB_ROOM, "SUB_SUBJECT_IDENTITY": SUB_SUBJECT,
+                    "SUB_WATCHER_IDENTITY": SUB_WATCHER,
+                    "SUB_KIND_DETAILS": json.dumps(list(SUB_KIND_DETAILS)),
+                    "SUB_ADMIN_TOKEN": token("api", SUB_ROOM, room_list=True),
+                    "SUB_SUBJECT_TOKEN": token(SUB_SUBJECT, SUB_ROOM, subscriber=True,
+                                               top={"kindDetails": list(SUB_KIND_DETAILS)}),
+                    "SUB_WATCHER_TOKEN": token(SUB_WATCHER, SUB_ROOM, subscriber=True)}, timeout=180)
+                report = next((r for r in reversed(rows) if r.get("phase") == "report"), None)
+                out["subscriber"] = {"exit": rc, "script": script, "report": report}
+                if report is None:
+                    # Filed as its own row rather than as six absent surfaces: a script that died before
+                    # it asked anything would otherwise agree with the other engine having read nothing.
+                    out["api"].append(["subscriber-script", "no-report", {}])
+                    out["subscribe"].append(["report-absent", str(rc)])
+                    return out
+                for label, status in report["detail"]["calls"]:
+                    # The bodies stay in `out["subscriber"]` (the record) and only the reply codes are
+                    # graded here, because a reply body carries a `state` whose value belongs to how far
+                    # the join had got when the call landed -- a figure of scheduling, not of the port.
+                    out["api"].append([label, status, {}])
+                surfaces = report["surfaces"]
+                facts = report["facts"]
+                out["subscribe"] = [["claim-minted", list(SUB_KIND_DETAILS)]] + [
+                    ["kind-details-" + name, surfaces[name]["kind_details"]]
+                    for name in SUB_SURFACES] + [
+                    # Whether the surface produced a row at all, for the five reads whose answer is a
+                    # fact about the room rather than a count of announcements.
+                    ["row-present-" + name, surfaces[name]["rows"] > 0]
+                    for name in SUB_SURFACES if name != "participant-update"] + [
+                    ["both-joined", bool(facts["subject_joined"] and facts["watcher_joined"])],
+                    # The witness the `absent` rows depend on: the subscriber was told the mutation, so a
+                    # surface that carries no kind details was shown a row that had none.
+                    ["update-landed", bool(facts["update_landed"])],
+                    ["name-landed", bool(facts["name_landed"])],
+                    ["parse-errors", facts["parse_errors"]],
+                    ["close-clean", [report["detail"]["subject"]["close_code"],
+                                     report["detail"]["watcher"]["close_code"]]]]
+                # Filed, not graded: how long the room took to stop listing the two seats after both
+                # sockets closed is a teardown figure, and the two engines are not required to agree on
+                # when a departed participant leaves the listing.
+                def seats():
+                    _, pl = engine.twirp("RoomService", "ListParticipants", {"room": SUB_ROOM})
+                    rows = (pl.get("participants") or []) if isinstance(pl, dict) else []
+                    return [p for p in rows if p.get("identity") in (SUB_SUBJECT, SUB_WATCHER)]
+
+                out["subscriber"]["seats_released"] = engine.poll_until(lambda: not seats(), 15)
+                return out
+            engine.leg(SUB_LEG, {"room_composite": 0, "participant": 0, "track": 0},
+                       subscriber_live)
 
             def stalled_sink():
                 """One event, one endpoint that is slow rather than broken, and a count of what it took.
@@ -3789,7 +3910,8 @@ def main():
               "runner": identity(Path(__file__).resolve()),
               "harness": {p: identity(HERE / p)
                           for p in ("worker.go", "record.go", "record_test.go", "go.mod", "go.sum",
-                                    "publisher.mjs", "whip-publisher.mjs", "README.md")
+                                    "publisher.mjs", "whip-publisher.mjs", "subscriber.mjs",
+                                    "README.md")
                           if (HERE / p).exists()}}
     receipt = {"status": "RUNNING", "inputs": inputs,
                "config_template": {"room": {"room_configurations": {"record": RECORDING}}},
@@ -3901,7 +4023,7 @@ def compare(receipt):
             for field in ("entered", "io_create", "io_update", "api", "listings",
                           "list_by_id", "webhook_per_egress", "webhook_counts", "stats",
                           "wire", "neg", "answer_order", "mid", "tracks", "tracks_live",
-                          "retain", "store_order", "stops", "stop_register",
+                          "retain", "store_order", "subscribe", "stops", "stop_register",
                           "streams", "stream_register", "stream_urls", "stream_status",
                           "race", "egress_keys",
                           "expect", "delta", "record"):
@@ -3957,20 +4079,22 @@ def compare(receipt):
     racers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == RACE_LEG]
     streamers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STREAM_LEG]
     layouts = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == LAYOUT_LEG]
+    subscribers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == SUB_LEG]
 
-    def store_row(l, prefix):
+    def store_row(l, prefix, column="store_order"):
         """The layout leg's store rows under `prefix`, keyed by the tag each one was filed for."""
         return {str(json.loads(r)[0])[len(prefix):]: json.loads(r)[1]
-                for r in (l.get("store_order") or [])
+                for r in (l.get(column) or [])
                 if str(json.loads(r)[0]).startswith(prefix)}
 
     receipt["vacuity"] = {
         # The counts are the battery's own shape, named in one place (`BATTERY_*`) and mirrored by the
-        # fixtures the guards mutate: sixteen legs on each engine that has a worker, three on each engine
-        # that has none. An engine that lost a leg silently would otherwise hand the matrix empty columns
-        # to agree about. The worker side is a floor rather than an equality because the refusal leg is a
-        # seventeenth on the runs that start a worker which refuses; a run narrowed with `--legs` fails here
-        # on purpose, since the figure this gate owes is the whole battery and not a selected subset.
+        # fixtures the guards mutate: `BATTERY_WORKER_LEGS` legs on each engine that has a worker, three on
+        # each engine that has none. An engine that lost a leg silently would otherwise hand the matrix
+        # empty columns to agree about. The worker side is a floor rather than an equality because the
+        # refusal leg is one above it on the runs that start a worker which refuses; a run narrowed with
+        # `--legs` fails here on purpose, since the figure this gate owes is the whole battery and not a
+        # selected subset.
         "leg_sets_present": all(c["legs"] >= BATTERY_WORKER_LEGS for c in worker_runs) and all(
             len(engines[n]["legs"]) == BATTERY_NO_WORKER_LEGS for n in engines if "no-worker" in n),
         # Two legs read the broker, and both of them run on every engine that owns a worker, so a battery
@@ -4072,6 +4196,22 @@ def compare(receipt):
             and any(r[1] == 200 for r in (l.get("api") or [])
                     if isinstance(r, list) and str(r[0]).startswith("UpdateLayout-"))
             for _, l in layouts),
+        # The subscriber leg is the only place the battery reads a frame the server chose to send rather
+        # than a body it was asked for, so the gate is that the frames arrived: both seats joined, the
+        # watcher was told the mutation, every surface produced a row, and nothing failed to parse. With
+        # those four true, an engine whose rows carry no kind details is a port that drops them; without
+        # them, `absent` on both sides would be an agreement about nothing. Whether the *values* agree
+        # stays out of here on purpose - a port that never emits the field is the finding this leg was
+        # written to make, and a gate that required it would refuse the very run that measures the gap.
+        "subscriber_witnessed": len(subscribers) == 2 and all(
+            (l.get("detail") or {}).get("subscriber", {}).get("report")
+            and set(store_row(l, "kind-details-", "subscribe")) == set(SUB_SURFACES)
+            and all(store_row(l, "row-present-", "subscribe").values())
+            and store_row(l, "", "subscribe").get("claim-minted") == list(SUB_KIND_DETAILS)
+            and store_row(l, "", "subscribe").get("both-joined") is True
+            and store_row(l, "", "subscribe").get("update-landed") is True
+            and store_row(l, "", "subscribe").get("parse-errors") == 0
+            for _, l in subscribers),
         "witnesses_observed": all(c["entered"] >= 20 and c["io_create"] >= 20
                                   and c["webhook_rows"] >= 10 and c["list_by_id"] >= 20
                                   and c["tracks_rows"] >= 8
@@ -4604,9 +4744,44 @@ def selftest():
                    expect=over.pop("expect", {"room_composite": 1, "participant": 0, "track": 0}),
                    detail=over.pop("detail", {"publish": [{}]}), **over)
 
+    def subscribed_row(**over):
+        """A row shaped like the live-subscriber leg: one value set per surface, the reply codes, and the
+        witnesses that the frames arrived.
+
+        `subscriber_witnessed` reads the surface set, the row-presence flags and the four facts, so a fixture
+        that names the leg without having watched anything is built by emptying those columns rather than by
+        leaving them absent. The kind-details value is the claim under Go's own mapping -- upper-case each
+        entry, drop what the pinned enum has no name for, keep order and duplicates -- which the guard below
+        mutates as a figure; nothing here is a measurement of either engine.
+        """
+        emitted = "0,5,3,1,0"
+        api = [["CreateRoom", 200, {}], ["UpdateParticipant-both", 200, {}],
+               ["UpdateParticipant-repeat", 200, {}], ["UpdateParticipant-name-only", 200, {}],
+               ["GetParticipant", 200, {}], ["ListParticipants", 200, {}]]
+        figure = [["claim-minted", list(SUB_KIND_DETAILS)],
+                  ["both-joined", True], ["update-landed", True], ["name-landed", True],
+                  ["parse-errors", 0], ["close-clean", [1000, 1000]]]
+        figure += [["row-present-" + name, True] for name in SUB_SURFACES
+                   if name != "participant-update"]
+        figure += [["kind-details-" + name, [emitted]] for name in SUB_SURFACES]
+        report = {"status": "OBSERVED", "surfaces": {
+            name: {"rows": 1, "kind_details": [emitted], "nums": [2, 5, 9, 11, 14, 18]}
+            for name in SUB_SURFACES}, "facts": {"subject_joined": True, "watcher_joined": True,
+                                                 "update_landed": True, "name_landed": True,
+                                                 "parse_errors": 0}}
+        return row(leg=SUB_LEG, api=over.pop("api", api),
+                   subscribe=over.pop("subscribe", jsort(figure)),
+                   expect=over.pop("expect", {"room_composite": 0, "participant": 0, "track": 0}),
+                   delta=over.pop("delta", {}), expect_self=over.pop("expect_self", {}),
+                   entered=over.pop("entered", {k: [] for k in COUNT_KINDS}),
+                   io_create=over.pop("io_create", []),
+                   detail=over.pop("detail", {"subscriber": {"exit": 0, "script": "out-x.jsonl",
+                                                             "report": report,
+                                                             "seats_released": True}}), **over)
+
     twin = ([row(leg="leg%d" % i) for i in range(10)]
             + [held_row(), recorder_row(), rejoin_row(), record_row(), stalled_row(),
-               stopped_row(), streamed_row(), raced_row(), layouted_row()])
+               stopped_row(), streamed_row(), raced_row(), layouted_row(), subscribed_row()])
     # Named by leg, not by offset: the mutations below must keep targeting the leg they grade however
     # many fixtures are added.
     HELD = next(i for i, l in enumerate(twin) if l["leg"] == "held")
@@ -4617,6 +4792,7 @@ def selftest():
     STOP = next(i for i, l in enumerate(twin) if l["leg"] == STOP_LEG)
     RACE = next(i for i, l in enumerate(twin) if l["leg"] == RACE_LEG)
     LAYOUT = next(i for i, l in enumerate(twin) if l["leg"] == LAYOUT_LEG)
+    SUB = next(i for i, l in enumerate(twin) if l["leg"] == SUB_LEG)
     pair = [row(leg="nw%d" % i) for i in range(BATTERY_NO_WORKER_LEGS)]
     # These fixtures carry the named legs they grade plus eleven numbered ones, which is
     # `BATTERY_WORKER_LEGS` -- the floor `leg_sets_present` enforces -- so an exemption
@@ -6178,6 +6354,73 @@ def selftest():
         receipt["parity"]["%s/store_order" % LAYOUT_LEG] == "DIFF"
         and receipt["vacuity"]["layout_witnessed"] is True
         and receipt["status"] == "PASS_WITH_DIFF")
+
+    # ---------- the live-subscriber leg -----------------------------------
+    # The same four instruments the layout leg is graded with, aimed at the column this round's finding
+    # lives in. The first is the plant that matters most: the claim the round will file is that one engine
+    # puts the token's kind details on every row it emits and the other puts them on none, so the grader
+    # has to be shown noticing exactly that -- a difference confined to `subscribe`, with the reply codes,
+    # the launch counts and the store reads still agreeing.
+    def resub(row_, **changes):
+        rows = [json.loads(r) for r in row_["subscribe"]]
+        row_["subscribe"] = jsort([[k, changes.get(k, v)] for k, v in rows])
+        return row_
+
+    dropped = copy.deepcopy(twin)
+    resub(dropped[SUB], **{"kind-details-" + name: ["absent"] for name in SUB_SURFACES})
+    receipt = {"engines": {"rust": engine(dropped), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["kind_details_dropped_on_one_engine_is_a_difference"] = (
+        receipt["parity"]["%s/subscribe" % SUB_LEG] == "DIFF"
+        and receipt["parity"]["%s/api" % SUB_LEG] == "same"
+        and receipt["vacuity"]["subscriber_witnessed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    # A leg whose subscriber never heard the mutation is not a leg that measured silence: both engines
+    # would file `absent` for the same reason, which is the reason this column exists to exclude.
+    deaf = copy.deepcopy(twin)
+    for one in deaf:
+        if one["leg"] == SUB_LEG:
+            resub(one, **{"update-landed": False})
+    receipt = {"engines": {"rust": engine(deaf), "go": engine(deaf),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_subscriber_never_told_the_mutation_is_not_pass"] = (
+        receipt["parity"]["%s/subscribe" % SUB_LEG] == "same"
+        and receipt["vacuity"]["subscriber_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # One surface unread on both sides. The leg files six; a reader that quietly returned nothing for one
+    # of them -- a wrong key in the reply, a join list the script never parsed -- leaves five to agree
+    # about, which is not the six-surface claim the receipt makes.
+    half = copy.deepcopy(twin)
+    for one in half:
+        if one["leg"] == SUB_LEG:
+            resub(one, **{"kind-details-list-row": [], "row-present-list-row": False})
+    receipt = {"engines": {"rust": engine(half), "go": engine(half),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_subscriber_surface_that_read_nothing_is_not_pass"] = (
+        receipt["parity"]["%s/subscribe" % SUB_LEG] == "same"
+        and receipt["vacuity"]["subscriber_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # And the leg that never ran at all: the script died before it emitted a report, so there are no rows
+    # to compare and no figures to be suspicious of. Filing an empty column on both engines is what a
+    # harness that lost its only wire-reading leg looks like from the matrix's side.
+    blind = copy.deepcopy(twin)
+    for one in blind:
+        if one["leg"] == SUB_LEG:
+            one["subscribe"] = []
+            one["detail"]["subscriber"]["report"] = None
+    receipt = {"engines": {"rust": engine(blind), "go": engine(blind),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_subscriber_leg_that_produced_no_report_is_not_pass"] = (
+        receipt["parity"]["%s/subscribe" % SUB_LEG] == "same"
+        and receipt["vacuity"]["subscriber_witnessed"] is False
+        and receipt["status"] != "PASS")
 
     # And the figure the leg was written to find: one event delivered twice has to read as a difference on
     # the cell named for it and on the two columns that long predate it. A duplicate the grader cannot see
