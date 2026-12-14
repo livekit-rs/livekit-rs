@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 
 type worker struct {
 	rpc.UnimplementedEgressInternalServer
+	rpc.UnimplementedEgressHandlerServer
 	out    *json.Encoder
 	mu     sync.Mutex
 	io     rpc.IOInfoClient
@@ -47,6 +49,31 @@ type worker struct {
 	recSecret  string
 	recDir     string
 	recSeconds int
+
+	// The stop-handler mode. `stopRoom` gates it to one leg's rooms so no other leg's record can be
+	// answered, and the answer shape is the rest of the room name, which lets one worker process serve
+	// every mode the leg asks about. `stopping` is what each accepted launch registered (the topic and
+	// the info to answer with), `stopTries` counts the requests that actually arrived per record.
+	stopRoom  string
+	handler   rpc.EgressHandlerServer
+	stopping  map[string]*stopTarget
+	stopTries map[string]int
+
+	// The write-ordering mode. Every other leg's witness is the update series a recorder sends *after*
+	// it has returned from StartEgress, which means the server's own create for the launch always
+	// lands first and no committed receipt has ever graded the opposite order. `raceRoom` gates the
+	// mode to one leg's rooms the same way `stopRoom` does, and the rest of the room name says which
+	// ordering to attempt.
+	raceRoom string
+}
+
+// stopTarget is the answer a registered record gives, snapshotted at registration: the update
+// goroutine keeps mutating the info it was handed, and a reply built from those live fields would
+// report a status the worker never sent at that instant.
+type stopTarget struct {
+	mode  string
+	base  *livekit.EgressInfo
+	reply *livekit.EgressInfo
 }
 
 func (w *worker) event(value map[string]any) {
@@ -93,9 +120,11 @@ func (w *worker) StartEgress(ctx context.Context, req *rpc.StartEgressRequest) (
 		}
 	}
 	var info *livekit.EgressInfo
+	roomName := ""
 	switch kind {
 	case "room_composite":
 		inner := req.GetRoomComposite()
+		roomName = inner.GetRoomName()
 		event["room_name"] = inner.GetRoomName()
 		event["layout"] = inner.GetLayout()
 		event["audio_only"] = inner.GetAudioOnly()
@@ -107,6 +136,7 @@ func (w *worker) StartEgress(ctx context.Context, req *rpc.StartEgressRequest) (
 		}
 	case "participant":
 		inner := req.GetParticipant()
+		roomName = inner.GetRoomName()
 		event["room_name"] = inner.GetRoomName()
 		event["identity"] = inner.GetIdentity()
 		event["preset"] = inner.GetPreset().String()
@@ -122,6 +152,7 @@ func (w *worker) StartEgress(ctx context.Context, req *rpc.StartEgressRequest) (
 		}
 	case "track":
 		inner := req.GetTrack()
+		roomName = inner.GetRoomName()
 		event["room_name"] = inner.GetRoomName()
 		event["track_id"] = inner.GetTrackId()
 		event["filepath"] = inner.GetFile().GetFilepath()
@@ -153,6 +184,47 @@ func (w *worker) StartEgress(ctx context.Context, req *rpc.StartEgressRequest) (
 	info.EgressId = req.GetEgressId()
 	info.Status = livekit.EgressStatus_EGRESS_STARTING
 	info.StartedAt = time.Now().UnixNano()
+	if mode := w.stopMode(roomName); mode != "" {
+		// The real recorder serves StopEgress on the `EgressHandler` service under a topic it
+		// registers for the job it accepted, so registering here is the only way the harness can
+		// ask the server what it publishes on that topic. A launch whose registration failed
+		// answers nothing, and the leg files that as its own witness rather than reading the
+		// stop as a timeout.
+		target := &stopTarget{mode: mode, base: &livekit.EgressInfo{
+			EgressId: info.EgressId, RoomId: info.RoomId, RoomName: info.RoomName,
+			StartedAt: info.StartedAt, Request: info.GetRequest(),
+		}}
+		target.reply = &livekit.EgressInfo{
+			EgressId: target.base.EgressId, RoomId: target.base.RoomId,
+			RoomName: target.base.RoomName, StartedAt: target.base.StartedAt,
+			Status: livekit.EgressStatus_EGRESS_ENDING, Request: target.base.GetRequest(),
+			UpdatedAt: time.Now().UnixNano(),
+		}
+		if err := w.handler.RegisterStopEgressTopic(info.EgressId); err != nil {
+			w.event(map[string]any{"phase": "stop_register_failed", "kind": kind,
+				"egress_id": info.EgressId, "mode": mode, "error": fmt.Sprint(err)})
+		} else {
+			w.mu.Lock()
+			w.stopping[info.EgressId] = target
+			w.mu.Unlock()
+			w.event(map[string]any{"phase": "stop_register", "kind": kind,
+				"egress_id": info.EgressId, "mode": mode, "room_name": roomName})
+		}
+	}
+	if mode := w.raceMode(roomName); mode != "" {
+		// The pinned servers both register the record *after* the launch is answered (Go's
+		// `egress.go` `startEgress` calls `s.io.CreateEgress` on the returned info; the port's
+		// `workers/egress.rs` issues its create after its ladder resolves), so a write issued here is
+		// guaranteed to reach the store first on either engine. That inverts the one assumption every
+		// other leg rests on -- that the record the updates land on was created by the server -- and
+		// the create path's answer to a record it already sees is what the leg grades.
+		w.raceSend(kind, mode, info)
+		if mode == "terminal" {
+			// The record's whole life is the one write above. Continuing into the normal create and
+			// update series would bury the ordering being graded under the flow every other leg runs.
+			return info, nil
+		}
+	}
 	if w.create {
 		// Real recorders report CreateEgress first; the source guards a replay so
 		// a duplicate must not emit a second EgressStarted.
@@ -173,6 +245,75 @@ func (w *worker) StartEgress(ctx context.Context, req *rpc.StartEgressRequest) (
 		go w.update(info, kind)
 	}
 	return info, nil
+}
+
+// stopModes are the answers this worker knows how to give a StopEgress. `answer` is what a recorder
+// that accepted does: it reports EGRESS_ENDING through IOInfo and returns the same info. `error` and
+// `exhaust` are the two refusals the pinned client classifies differently - an unclassified error and
+// a retryable status, the latter sitting on the *start* path's recoverable list only. `silent` takes
+// the announcement and never answers, which is the only way to watch a server walk its own
+// handler-path retry ladder rather than merely its selection timeout.
+var stopModes = map[string]bool{"answer": true, "error": true, "exhaust": true, "silent": true}
+
+func (w *worker) stopMode(roomName string) string {
+	if w.stopRoom == "" || !strings.HasPrefix(roomName, w.stopRoom) {
+		return ""
+	}
+	mode := strings.TrimPrefix(roomName, w.stopRoom)
+	if !stopModes[mode] {
+		return ""
+	}
+	return mode
+}
+
+func (w *worker) StopEgress(ctx context.Context, req *livekit.StopEgressRequest) (*livekit.EgressInfo, error) {
+	w.mu.Lock()
+	target := w.stopping[req.GetEgressId()]
+	w.stopTries[req.GetEgressId()]++
+	attempt := w.stopTries[req.GetEgressId()]
+	w.mu.Unlock()
+	deadline, ok := ctx.Deadline()
+	header := metadata.IncomingHeader(ctx)
+	event := map[string]any{"phase": "stop", "egress_id": req.GetEgressId(),
+		"attempt": attempt, "has_deadline": ok}
+	if target != nil {
+		event["mode"] = target.mode
+	}
+	if header != nil {
+		event["sent_at_unix_ns"] = header.SentAt.UnixNano()
+		if ok {
+			event["wire_budget_ns"] = deadline.Sub(header.SentAt).Nanoseconds()
+		}
+	}
+	w.event(event)
+	if target == nil {
+		// Only reachable if a stop arrives for a record this process never accepted. Answering it
+		// would invent a behaviour no leg claims to grade.
+		return nil, fmt.Errorf("no record registered as %s", req.GetEgressId())
+	}
+	switch target.mode {
+	case "answer":
+		// A recorder does not only answer the operator: it reports the new status first, so the
+		// store, the listing and the webhook each see EGRESS_ENDING rather than only the reply.
+		uc, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		_, err := w.io.UpdateEgress(uc, target.reply)
+		cancel()
+		w.event(map[string]any{"phase": "io_update", "kind": "stop",
+			"egress_id": target.reply.EgressId, "status": target.reply.Status.String(),
+			"error": fmt.Sprint(err)})
+		return target.reply, nil
+	case "error":
+		return nil, fmt.Errorf("worker refuses to stop %s", target.reply.EgressId)
+	case "exhaust":
+		return nil, psrpc.NewErrorf(psrpc.ResourceExhausted, "worker at capacity: %s",
+			target.reply.EgressId)
+	case "silent":
+		<-ctx.Done()
+		w.event(map[string]any{"phase": "stop_expired", "egress_id": target.reply.EgressId,
+			"attempt": attempt})
+		return nil, ctx.Err()
+	}
+	return nil, fmt.Errorf("unknown stop mode %q", target.mode)
 }
 
 func (w *worker) holdActive(kind string, info *livekit.EgressInfo) {
@@ -319,7 +460,10 @@ func main() {
 		recordRoom: os.Getenv("WORKER_RECORD_ROOM"), recURL: os.Getenv("WORKER_URL"),
 		recKey: envOr("WORKER_KEY", "devkey"), recSecret: os.Getenv("WORKER_SECRET"),
 		recDir: os.Getenv("WORKER_OUTPUT_DIR"), recSeconds: envInt("WORKER_RECORD_SECONDS", 6),
-		recKind: envOr("WORKER_RECORD_KIND", "participant")}
+		recKind:  envOr("WORKER_RECORD_KIND", "participant"),
+		stopRoom: envOr("WORKER_STOP_ROOM", "ae-stop-"),
+		raceRoom: envOr("WORKER_RACE_ROOM", "ae-race-"),
+		stopping: map[string]*stopTarget{}, stopTries: map[string]int{}}
 	if w.recSeconds < 0 {
 		log.Fatal("bad WORKER_RECORD_SECONDS")
 	}
@@ -354,12 +498,90 @@ func main() {
 	if err := server.RegisterStartEgressTopic(""); err != nil {
 		log.Fatal(err)
 	}
+	// The second half of one recorder's identity: the internal service is what it is asked to
+	// start a job over, the handler service is what it is asked to stop one over. Topics are
+	// registered per accepted launch (see StartEgress), so an unarmed run subscribes to nothing.
+	handler, err := rpc.NewEgressHandlerServer(w, bus)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Kill rather than Shutdown: `silent` parks a handler until its own request expires, and a
+	// shutdown that waits for pending RPCs would hold the process past the leg that ended it.
+	defer handler.Kill()
+	w.handler = handler
 	w.event(map[string]any{"phase": "ready", "update": w.upd, "fail": os.Getenv("WORKER_FAIL"),
 		"fail_code": w.failCode, "create": w.create, "redis_db": redisDB(),
 		"record_room":    w.recordRoom,
 		"record_seconds": w.recSeconds, "record_url": w.recURL != "",
-		"record_dir": w.recDir, "record_kind": w.recKind})
+		"record_dir": w.recDir, "record_kind": w.recKind,
+		"stop_room": w.stopRoom, "stop_modes": stopModeNames(),
+		"race_room": w.raceRoom, "race_modes": raceModeNames()})
 	<-ctx.Done()
+}
+
+// stopModeNames is the worker's own claim about which answers it can give, so the harness registers
+// its stop leg against what the child serves rather than against the parent's environment.
+func stopModeNames() []string {
+	out := make([]string, 0, len(stopModes))
+	for mode := range stopModes {
+		out = append(out, mode)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// raceModes are the two write orderings this worker can force for one launch, and they are the two
+// that are ordered by construction rather than by luck: a write issued before StartEgress returns is
+// certain to precede the server's own create on either engine. A third shape -- firing the report from
+// a goroutine at the moment of the reply, so the create and the update genuinely interleave -- was the
+// first draft and is deliberately absent: which way it lands is a clock reading, and a leg whose
+// witness depends on one cannot be graded as a parity claim.
+var raceModes = map[string]bool{"pre": true, "terminal": true}
+
+func (w *worker) raceMode(roomName string) string {
+	if w.raceRoom == "" || !strings.HasPrefix(roomName, w.raceRoom) {
+		return ""
+	}
+	mode := strings.TrimPrefix(roomName, w.raceRoom)
+	if !raceModes[mode] {
+		return ""
+	}
+	return mode
+}
+
+// raceSend reports a status for a record the server has not registered yet. `pre` is the recorder that
+// publishes its first frame and reports ACTIVE before it has answered the job it was handed; `terminal`
+// is the recorder that was already dead, reporting its final status on the way out. Both arrive over
+// the same IOInfo topic a normal update uses, so nothing about the write is invented for the leg.
+func (w *worker) raceSend(kind, mode string, info *livekit.EgressInfo) {
+	report := &livekit.EgressInfo{
+		EgressId: info.EgressId, RoomId: info.RoomId, RoomName: info.RoomName,
+		Status: livekit.EgressStatus_EGRESS_ACTIVE, Request: info.Request,
+		StartedAt: info.StartedAt,
+	}
+	if mode == "terminal" {
+		report.Status = livekit.EgressStatus_EGRESS_COMPLETE
+		report.EndedAt = time.Now().UnixNano()
+		report.FileResults = []*livekit.FileInfo{
+			{Filename: kind + "-" + info.EgressId + ".file"}}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	_, err := w.io.UpdateEgress(ctx, report)
+	cancel()
+	w.event(map[string]any{"phase": "io_race", "kind": kind, "mode": mode,
+		"egress_id": info.EgressId, "status": report.Status.String(),
+		"ended_at": report.EndedAt != 0, "error": fmt.Sprint(err)})
+}
+
+// raceModeNames is the worker's own claim about which orderings it can force, for the same reason
+// `stopModeNames` exists: the leg is registered against what the child serves.
+func raceModeNames() []string {
+	out := make([]string, 0, len(raceModes))
+	for mode := range raceModes {
+		out = append(out, mode)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func envOr(key, fallback string) string {

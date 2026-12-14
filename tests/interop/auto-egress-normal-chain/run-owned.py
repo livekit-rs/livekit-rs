@@ -203,17 +203,78 @@ def refusal_leg_modes(refusals, codes):
     return ()
 
 
+# The stop leg. The probe worker arms its `EgressHandler` service on any room whose name starts with
+# this prefix and takes its answer shape from the rest of the name, so one worker process serves all
+# four shapes and no other leg's record can be answered.
+STOP_PREFIX = "ae-stop-"
+STOP_MODES = ("answer", "error", "exhaust", "silent")
+STOP_ROOMS = {mode: STOP_PREFIX + mode for mode in STOP_MODES}
+STOP_LEG = "stop-live-egress"
+# Patience for one `StopEgress` over the public API. The widest handler ladder either engine can walk
+# is three attempts of 3 s / 5 s / 7 s (the pinned generic retry, `psrpc/pkg/middleware/retry.go`), and
+# the start path's 10 s floor would need three times that if a side ever applied it here; a socket bound
+# below both would file the harness's own giving-up as one engine's answer.
+STOP_TIMEOUT = 180
+
+
+def stop_leg_modes(stop_rooms, modes):
+    """Which stop leg the worker's own report entitles this run to grade.
+
+    Same rule as `refusal_leg_modes`: read the child, not the parent's environment. A worker that armed
+    no handler, armed a different prefix, or serves only some of the four shapes cannot grade the leg,
+    because the leg's claim is about what each server publishes on the handler topic for *every* answer
+    a recorder gives -- a partial table would be a leg about three answers filed under a name that says
+    four. `stop_rooms` is the set of distinct prefixes every `ready` row claims, so two workers of one
+    engine disagreeing about the arm is not a leg either.
+    """
+    if list(stop_rooms) != [STOP_PREFIX] or sorted(modes or []) != list(STOP_MODES):
+        return ()
+    return (STOP_LEG,)
+
+
+# The write-ordering leg. Both pinned servers register a record *after* their recorder has answered the
+# launch (Go `pkg/service/egress.go` `startEgress` calls `s.io.CreateEgress` on the returned info; the
+# port's `crates/lk-compat/src/workers/egress.rs` issues its create once its ladder resolves), and the
+# create path is the only writer that adds the record to its room's set. So the order those two writes
+# land in decides whether a recording is findable from the room it was started in -- and no committed
+# leg had a recorder that could report before it answered, because every other leg's update series
+# starts after the reply is on the wire. The probe worker arms the ordering on any room whose name
+# starts with this prefix and takes the shape from the rest of the name, same discipline as `STOP_PREFIX`.
+RACE_PREFIX = "ae-race-"
+RACE_MODES = ("pre", "terminal")
+RACE_ROOMS = {mode: RACE_PREFIX + mode for mode in RACE_MODES}
+RACE_LEG = "update-before-create"
+# The four figures the leg reads off the broker for each ordering. Named here so the gate below can
+# require all of them rather than merely requiring the column to be non-empty.
+RACE_FIGURES = ("hexists-egress", "smembers-room", "hexists-ended", "ended-value")
+
+
+def race_leg_modes(race_rooms, modes):
+    """Which ordering leg the worker's own report entitles this run to grade.
+
+    The rule is the one `stop_leg_modes` states: read the child. A worker that ignores the knob reports
+    no modes and cannot grade the leg, and a worker that serves one of the two orderings would file a
+    table about one shape under a name that says both.
+    """
+    if list(race_rooms) != [RACE_PREFIX] or sorted(modes or []) != list(RACE_MODES):
+        return ()
+    return (RACE_LEG,)
+
+
 # The legs a full run consists of, in the order `main` runs them. `main` derives both the binaries and the
 # keyspace layout from this, and the selftest grades the layout against the same names, so a leg added
 # here cannot arrive without a Redis claim filed for it.
 WORKER_LEGS = ("rust", "go")
 LEG_NAMES = WORKER_LEGS + ("rust-no-worker", "go-no-worker")
 
-# What one full battery files per engine kind, and what the selftest fixtures mirror: fifteen legs on an
+# What one full battery files per engine kind, and what the selftest fixtures mirror: seventeen legs on an
 # engine with a worker, three on one without (`create-without-worker`, `reattach-worker` and
-# `auto-egress-no-launcher`). Either refusal leg is a sixteenth, and `refusal_leg_modes` lets exactly one
-# of them register, so they sit above this floor rather than inside it.
-BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 15, 3
+# `auto-egress-no-launcher`). Either refusal leg is an eighteenth, and `refusal_leg_modes` lets exactly one
+# of them register, so they sit above this floor rather than inside it. The sixteenth is
+# `stop-live-egress`, which `stop_leg_modes` registers only for a worker that arms its handler service, and
+# the seventeenth is `update-before-create`, which `race_leg_modes` registers only for a worker that serves
+# both write orderings.
+BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 17, 3
 
 # The stalled-sink leg. One webhook for one room is held this long before the sink answers 200, so the
 # figure the leg grades is how many POSTs the endpoint received for a single event, which is a count the
@@ -1260,6 +1321,15 @@ class Engine:
                         WORKER_SECRET=SECRET, WORKER_OUTPUT_DIR=str(self.record_dir),
                         WORKER_RECORD_ROOM=RECORD_PREFIX, WORKER_RECORD_KIND="participant",
                         WORKER_RECORD_SECONDS=str(RECORD_SECONDS))
+        # The handler-service arming. On by default so the graded battery -- not just a special
+        # invocation -- is the one that stops a live record; a run that sets it to something else
+        # (or to empty) reports the leg as not run rather than grading it against a worker that
+        # answers nothing.
+        self.env.update(WORKER_STOP_ROOM=os.environ.get("WORKER_STOP_ROOM", STOP_PREFIX))
+        # Same discipline for the write ordering: armed by default so the graded battery is the one that
+        # races its own create, and a run that overrides it reports the leg as not run instead of grading
+        # the ordering against a worker that never forced it.
+        self.env.update(WORKER_RACE_ROOM=os.environ.get("WORKER_RACE_ROOM", RACE_PREFIX))
 
     # ---------- lifecycle -------------------------------------------------
     def launch(self, name, command, log_name, extra_env=None):
@@ -1457,6 +1527,32 @@ class Engine:
         as `refusals`: the child's own report, never the parent's environment.
         """
         return sorted({str(row.get("fail_code") or "") for row in self.rows("ready")})
+
+    def stop_room(self):
+        """The room prefix this worker armed its handler service on, from its own `ready` row."""
+        return sorted({str(row.get("stop_room") or "") for row in self.rows("ready")}) or [""]
+
+    def stop_modes(self):
+        """Which stop answers this worker says it can give, from its own `ready` row.
+
+        The leg below grades four answer shapes; a worker whose knob was ignored would otherwise be
+        filed as having graded them from the parent's environment alone.
+        """
+        out = set()
+        for row in self.rows("ready"):
+            out.update(str(m) for m in (row.get("stop_modes") or []))
+        return sorted(out)
+
+    def race_room(self):
+        """The room prefix this worker will race its create on, from its own `ready` row."""
+        return sorted({str(row.get("race_room") or "") for row in self.rows("ready")}) or [""]
+
+    def race_modes(self):
+        """Which write orderings this worker says it can force, from its own `ready` row."""
+        out = set()
+        for row in self.rows("ready"):
+            out.update(str(m) for m in (row.get("race_modes") or []))
+        return sorted(out)
 
     def arm_stall(self, room, event, seconds=STALL_SECONDS):
         """Tell the sink to hold the next POST that carries this room and event kind.
@@ -2015,6 +2111,13 @@ class Engine:
                # the order Redis happens to answer `HKEYS` in nor the order this leg assembled the
                # entries is a figure either engine owns (see the leg). Content still differs.
                "store_order": jsort(detail.pop("store_order", [])),
+               # Only the stop leg populates these; an empty column on both sides reads `same`.
+               "stops": detail.pop("stops", []),
+               "stop_register": detail.pop("stop_register", []),
+               # And only the ordering leg populates these: the worker's own witness that it raced the
+               # create, and what the broker holds for the record afterwards.
+               "race": jsort(detail.pop("race", [])),
+               "egress_keys": jsort(detail.pop("egress_keys", [])),
                "neg": jsort(detail.pop("neg", [])),
                "answer_order": jsort(detail.pop("answer_order", [])),
                "list_by_id": jsort([[v["status"], v["count"], v["items"]] for v in by_id])}
@@ -2154,6 +2257,45 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                                                "tracks": RECORDING["tracks"]}},
                                            publish_seconds=22),
                        hold=True, volatile=RECORD_VOLATILE)
+            # --- C368-kk. The first item of `advanceable_gaps`: no committed leg had a witness that
+            # implements `StopEgress`, so the battery never drove an operator-initiated stop against a
+            # record that was still running. The worker now serves the handler topic for the rooms
+            # below and answers in four shapes -- the reply a recorder gives, a plain refusal, a
+            # retryable status, and a claim it never answers -- which grades both what each server
+            # publishes on that topic and what the store, the listing and the webhook hold after a
+            # stop lands. Registered against the child's own claim, as the refusal legs are.
+            if STOP_LEG in stop_leg_modes(engine.stop_room(), engine.stop_modes()):
+                engine.leg(STOP_LEG, {"room_composite": 3, "participant": 1, "track": 0},
+                           lambda: leg_stop(engine), hold=True)
+            else:
+                engine.report.setdefault("legs_not_run", []).append({
+                    "leg": STOP_LEG,
+                    "worker_stop_room": engine.stop_room(),
+                    "worker_stop_modes": engine.stop_modes(),
+                    "reason": "the leg grades a stop against a live record in four answer shapes, which "
+                              "needs a worker that arms its handler service on %r and serves all of %s; "
+                              "run it with WORKER_STOP_ROOM unset (the default) rather than a prefix or "
+                              "a table the probe does not honour"
+                              % (STOP_PREFIX, ", ".join(STOP_MODES))})
+            # --- C368-kk. The second item of `advanceable_gaps`: the create and the update were only ever
+            # graded in the order the server chooses. The worker can now report a status for a launch
+            # before it answers it, which puts the update in front of the registration and leaves the
+            # create to deal with a record that already exists -- the one arrangement in which a
+            # recording can sit in the store, be readable by its id, and never appear in its room's
+            # listing, because only the create path writes that room's set.
+            if RACE_LEG in race_leg_modes(engine.race_room(), engine.race_modes()):
+                engine.leg(RACE_LEG, {"room_composite": 1, "participant": 1, "track": 0},
+                           lambda: leg_race(engine))
+            else:
+                engine.report.setdefault("legs_not_run", []).append({
+                    "leg": RACE_LEG,
+                    "worker_race_room": engine.race_room(),
+                    "worker_race_modes": engine.race_modes(),
+                    "reason": "the leg grades both write orderings ahead of the server's create, which "
+                              "needs a worker that forces them on %r and serves all of %s; run it with "
+                              "WORKER_RACE_ROOM unset (the default) rather than a prefix or a table the "
+                              "probe does not honour"
+                              % (RACE_PREFIX, ", ".join(RACE_MODES))})
             # --- C368-hh diag9. The worker refuses the job (`WORKER_FAIL`), which is the only way the
             # normal chain reaches Go's auto-launch failure branch: the composite refusal must fail
             # CreateRoom itself (roommanager.go:745-753, which also releases the room) while the
@@ -2462,6 +2604,178 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
             "wire": wire_codecs(publishes), "neg": sdp_negotiation(publishes),
             "answer_order": answer_orders(publishes), "tracks_live": live,
             "live_settled": live_settled}
+
+
+def leg_stop(engine):
+    """Stop a record that is still running, once per answer a recorder can give.
+
+    Every other leg either stops nothing or stops a record that had already ended, which leaves the
+    operator-initiated half of the egress API ungraded on a live record: what a server publishes on the
+    `EgressHandler` topic, how many times it publishes it when the answer is a refusal or a hang, and
+    what the store, the listing and the webhook each hold afterwards. The pinned server asks the handler
+    first and consults the record only to classify a failure (`egress.go:384-400`), so an answer shape
+    the worker never gave before is a path neither engine has been graded on.
+
+    Four rooms, four shapes. `answer` holds the record the room's own automatic policy launched, which
+    is the production shape the question is about; the other three run on records the public API started
+    directly, because what is under test there is the stop rather than a second copy of the launch path.
+    """
+    out = {"api": [], "stops": [], "stop_series": []}
+    T = engine.twirp
+
+    def launched(room):
+        return [r["egress_id"] for r in engine.entered() if r.get("room_name") == room]
+
+    pub = leg_publish(engine, STOP_ROOMS["answer"], join="sdk",
+                      room_config={"egress": {"participant": RECORDING["participant"]}})
+    # The publisher's own witnesses are kept, as in every other SDK leg: this leg's stop rides on a
+    # launch the room policy made for a real track, so the media behind it belongs in the matrix.
+    out.update({k: v for k, v in pub.items() if k != "api"})
+    out["api"] = list(pub.get("api", []))
+    for mode in ("error", "exhaust", "silent"):
+        room = STOP_ROOMS[mode]
+        out["api"].append(["CreateRoom-" + mode,
+                           *T("RoomService", "CreateRoom", {"name": room})])
+        out["api"].append(["StartRoomCompositeEgress-" + mode, *T(
+            "Egress", "StartRoomCompositeEgress", {
+                "roomName": room, "preset": "H264_720P_30",
+                "fileOutputs": [{"filepath": "stop/%s.ogg" % mode}]})])
+
+    egress_ids = []
+    for mode in STOP_MODES:
+        room = STOP_ROOMS[mode]
+        # Found by the room its launch named: these ids are minted per run, and the two launch paths
+        # hand back different bodies (a policy launch answers nothing to the caller at all).
+        engine.wait(lambda: bool(launched(room)), "record launched in " + room, 60)
+        eid = launched(room)[-1]
+        egress_ids.append(eid)
+        engine.wait(lambda: [r for r in engine.rows("io_update")
+                             if r["egress_id"] == eid
+                             and r.get("status") == "EGRESS_ACTIVE"],
+                    "record of %s reached EGRESS_ACTIVE" % room, 60)
+        started = time.monotonic()
+        status, payload = T("Egress", "StopEgress", {"egressId": eid}, timeout=STOP_TIMEOUT)
+        elapsed = round(time.monotonic() - started, 3)
+        out["api"].append(["StopEgress-" + mode, status, payload])
+        out["api"].append(["ListEgress-stopped-" + mode,
+                           *T("Egress", "ListEgress", {"egressId": eid})])
+        out["stop_series"].append([mode, elapsed, sorted(
+            str(r.get("wire_budget_ns")) for r in engine.rows("stop") if r.get("mode") == mode)])
+        if mode == "answer":
+            # A second operator on the same live record. The handler is still registered, so this is
+            # the one place the battery can see whether a server asks its recorder before it reads the
+            # status it already has.
+            again = time.monotonic()
+            out["api"].append(["StopEgress-answer-again",
+                               *T("Egress", "StopEgress", {"egressId": eid},
+                                  timeout=STOP_TIMEOUT)])
+            out["stop_series"].append(["answer-again", round(time.monotonic() - again, 3), ""])
+    # What each server actually put on the handler topic, as the recorder saw it: one row per request,
+    # keyed by the shape that answered and the ordinal the worker counted it at. The depth is the
+    # behaviour figure -- a retry that never happened cannot hide inside a multiset of nothing -- while
+    # the budget each attempt carried stays in `stop_series`, where a jitter figure cannot become a
+    # parity claim. `has_deadline` is graded too: an engine that published a stop with no expiry left
+    # the recorder free to hold the request open past any bound the caller meant to set.
+    mine = set(egress_ids)
+    out["stops"] = jsort([[r.get("mode"), r.get("attempt"), r.get("has_deadline")]
+                          for r in engine.rows("stop") if r.get("egress_id") in mine])
+    # Whether each of the four launches really armed its handler topic. A leg whose registrations failed
+    # would still file a plausible-looking `stops` column -- from the one shape that did arm -- so the
+    # arm itself is witnessed, per kind, rather than inferred from the reply the caller got.
+    out["stop_register"] = jsort([[r.get("kind"), r.get("mode"), r.get("phase")]
+                                  for r in engine.rows()
+                                  if r.get("phase") in ("stop_register", "stop_register_failed")])
+    return out
+
+
+def leg_race(engine):
+    """Report a status for a record the server has not registered yet.
+
+    Every other leg in the battery is a recorder that answers the launch first and updates afterwards, so
+    the server's own create is always the record's first write and the create path's room-set entry is
+    never questioned. That ordering is a product behaviour with a customer-visible consequence: the
+    keyspace only makes a recording findable from its room when it is *stored*, and the update path writes
+    the record without touching the room's set. A recorder that reports before it answers -- which is what
+    a recorder that publishes its first frame inside the StartEgress handler does, and what one that died
+    and reported its final status on the way out does -- inverts it, and then the create meets a record it
+    already has.
+
+    Two orderings, one per room. `pre` rides the room's own automatic policy launch, because that is the
+    scheduling path the round is about: the policy makes the launch, the recorder reports ACTIVE before it
+    returns, and the server's registration arrives second. `terminal` rides a public-API launch and reports
+    only `EGRESS_COMPLETE`, with an end stamp, before the caller's start has even been answered -- so the
+    record's whole life is one write that the server never created. The shape is fixed by construction
+    rather than by a sleep: a write issued before the handler returns cannot follow the reply.
+
+    The figures are the broker's own, taken straight off the keyspace rather than through either engine's
+    API, alongside the read each engine will give an operator for the same record. Whether the create was
+    treated as a duplicate is graded from the delivery series (`egress_started` is emitted by the create
+    path alone), which both witnesses the dedupe and keeps the claim out of the harness's hands.
+    """
+    out = {"api": [], "race": [], "egress_keys": []}
+    T = engine.twirp
+
+    def launched(room):
+        return [r["egress_id"] for r in engine.entered() if r.get("room_name") == room]
+
+    pub = leg_publish(engine, RACE_ROOMS["pre"], join="sdk",
+                      room_config={"egress": {"participant": RECORDING["participant"]}})
+    out.update({k: v for k, v in pub.items() if k != "api"})
+    out["api"] = list(pub.get("api", []))
+    terminal = RACE_ROOMS["terminal"]
+    out["api"].append(["CreateRoom-terminal", *T("RoomService", "CreateRoom", {"name": terminal})])
+    out["api"].append(["StartRoomCompositeEgress-terminal", *T(
+        "Egress", "StartRoomCompositeEgress", {
+            "roomName": terminal, "preset": "H264_720P_30",
+            "fileOutputs": [{"filepath": "race/terminal.ogg"}]})])
+
+    raced = {}
+    for mode in RACE_MODES:
+        room = RACE_ROOMS[mode]
+        engine.wait(lambda: bool(launched(room)), "race launch in " + room, 60)
+        raced[mode] = launched(room)[-1]
+    mine = set(raced.values())
+    # The `pre` record still runs its ordinary series after the early write, so the leg is only settled
+    # once that has ended; the `terminal` record ends with the one write and is settled by its presence.
+    engine.wait(lambda: len([r for r in engine.rows("io_race")
+                             if r.get("egress_id") in mine]) == len(RACE_MODES)
+                and [r for r in engine.rows("io_update") if r["egress_id"] == raced["pre"]
+                     and r.get("status") == "EGRESS_COMPLETE"],
+                "both orderings written and the pre record ended", 60)
+    for mode in RACE_MODES:
+        room, eid = RACE_ROOMS[mode], raced[mode]
+        # Read twice through the public API: the room-scoped listing is the surface the ordering decides,
+        # and the by-id read is what proves the record the listing cannot see is in the store at all.
+        out["api"].append(["ListEgress-room-" + mode, *T("Egress", "ListEgress",
+                                                         {"roomName": room})])
+        out["api"].append(["ListEgress-id-" + mode, *T("Egress", "ListEgress",
+                                                       {"egressId": eid})])
+        # And once off the broker, with neither engine's read layer in the way: does the record exist in
+        # the active hash, does its room name it, and did the end marker get written by a create or only
+        # by the update? `SMEMBERS` of the room set is the figure the leg was built for.
+        replies = redis_commands(engine.redis_port, [
+            ["SELECT", engine.redis_db], ["HEXISTS", "egress", eid],
+            ["SMEMBERS", "egress:room:" + room], ["HEXISTS", "ended_egress", eid],
+            ["HGET", "ended_egress", eid]])
+        text = lambda v: v.decode() if isinstance(v, bytes) else v
+        marker = text(replies[4])
+        # One flat row per figure, each naming the ordering it describes: the shapes are the same on both
+        # modes and only the values separate them, so an unlabelled multiset could not show which read
+        # came from which, and a missing figure is a leg that stopped looking.
+        out["egress_keys"].extend([
+            ["hexists-egress", mode, int(text(replies[1]))],
+            ["smembers-room", mode, sorted(norm(text(m)) for m in (replies[2] or []))],
+            ["hexists-ended", mode, int(text(replies[3]))],
+            # The value is `roomName|endedAt`; the stamp is wall clock, the room name is the figure.
+            ["ended-value", mode, marker.split("|")[0] if marker else None]])
+    # Raw rows, not jsort'ed text: the column assembly encodes this list with the same `jsort` every other
+    # `detail` column goes through, so encoding here would nest a JSON string inside a JSON string. The gate
+    # at `race_witnessed` parses one layer, so a double encoding made it read `[` where it expected the
+    # ordering name and it failed on every run, including the ones that had raced correctly.
+    out["race"] = [[r.get("mode"), r.get("status"), bool(r.get("ended_at")),
+                    str(r.get("error")) == "<nil>"]
+                   for r in engine.rows("io_race") if r.get("egress_id") in mine]
+    return out
 
 
 def browser_stats(publishes):
@@ -2958,7 +3272,8 @@ def compare(receipt):
             for field in ("entered", "io_create", "io_update", "api", "listings",
                           "list_by_id", "webhook_per_egress", "webhook_counts", "stats",
                           "wire", "neg", "answer_order", "mid", "tracks", "tracks_live",
-                          "retain", "store_order",
+                          "retain", "store_order", "stops", "stop_register",
+                          "race", "egress_keys",
                           "expect", "delta", "record"):
                 key = "%s/%s" % (leg, field)
                 if json.dumps(la.get(field), sort_keys=True) == json.dumps(lb.get(field),
@@ -3008,12 +3323,14 @@ def compare(receipt):
            if (l.get("detail") or {}).get("recorder_series")]
     artifacts = [(n, l) for n, e in engines.items() for l in e["legs"] if l.get("record")]
     stalled = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STALL_LEG]
+    stoppers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STOP_LEG]
+    racers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == RACE_LEG]
     receipt["vacuity"] = {
         # The counts are the battery's own shape, named in one place (`BATTERY_*`) and mirrored by the
-        # fixtures the guards mutate: fifteen legs on each engine that has a worker, three on each engine
+        # fixtures the guards mutate: sixteen legs on each engine that has a worker, three on each engine
         # that has none. An engine that lost a leg silently would otherwise hand the matrix empty columns
         # to agree about. The worker side is a floor rather than an equality because the refusal leg is a
-        # sixteenth on the runs that start a worker which refuses; a run narrowed with `--legs` fails here
+        # seventeenth on the runs that start a worker which refuses; a run narrowed with `--legs` fails here
         # on purpose, since the figure this gate owes is the whole battery and not a selected subset.
         "leg_sets_present": all(c["legs"] >= BATTERY_WORKER_LEGS for c in worker_runs) and all(
             len(engines[n]["legs"]) == BATTERY_NO_WORKER_LEGS for n in engines if "no-worker" in n),
@@ -3032,6 +3349,37 @@ def compare(receipt):
         "stall_witnessed": len(stalled) == 2 and all(
             (l["detail"].get("stall") or {}).get("held")
             and (l["detail"].get("stall_attempts") or []) for _, l in stalled),
+        # The stop leg is the only place the battery asks a server to stop a record that is still
+        # running. A worker whose handler service was never armed would file four empty columns and read
+        # `same` about nothing, so the gate reads what the recorder itself saw: one request for every
+        # answer shape it claims to serve, plus - for the shape that accepts - the ENDING write the
+        # recorder reported to the store. That second half is what the public reply cannot show, since a
+        # server can answer a stop from its handler alone while the record stays ACTIVE behind it.
+        "stop_witnessed": len(stoppers) == 2 and all(
+            sorted({str(json.loads(r)[0]) for r in (l.get("stops") or [])}) == list(STOP_MODES)
+            and all(json.loads(r)[1] >= 1 for r in l["stops"])
+            and sorted(json.loads(r)[1] for r in (l.get("stop_register") or []))
+            == sorted(STOP_MODES)
+            and all(json.loads(r)[2] == "stop_register" for r in l["stop_register"])
+            and any('"kind": "stop"' in r and '"status": "EGRESS_ENDING"' in r
+                    for r in (l.get("io_update") or []))
+            for _, l in stoppers),
+        # The ordering leg is the only place a recorder reports before its server has registered the
+        # record. Its instrument is the worker's own row for the write plus the broker read that follows:
+        # a leg in which the knob was ignored would file two empty columns and read `same` about nothing,
+        # and a leg whose writes landed *after* the create would grade the ordinary order while claiming
+        # the inverted one. So the gate requires one witnessed write per ordering, each answered by the
+        # server, and one complete set of four broker figures per ordering -- including the room set, whose
+        # contents are the finding and so are not asserted. That each write preceded the create is carried
+        # by the shape of the leg rather than by a column: the report is issued inside the handler, before
+        # the launch is answered, so it cannot follow a registration the server only makes on the reply.
+        "race_witnessed": len(racers) == 2 and all(
+            sorted(json.loads(r)[0] for r in (l.get("race") or [])) == list(RACE_MODES)
+            and all(json.loads(r)[1] in ("EGRESS_ACTIVE", "EGRESS_COMPLETE")
+                    and isinstance(json.loads(r)[3], bool) for r in l["race"])
+            and sorted({(f[0], f[1]) for f in (json.loads(r) for r in l["egress_keys"])})
+            == sorted((n, m) for m in RACE_MODES for n in RACE_FIGURES)
+            for _, l in racers),
         "witnesses_observed": all(c["entered"] >= 20 and c["io_create"] >= 20
                                   and c["webhook_rows"] >= 10 and c["list_by_id"] >= 20
                                   and c["tracks_rows"] >= 8
@@ -3246,6 +3594,7 @@ def selftest():
                 "entered": {"room_composite": ['{"a":%d}' % i for i in range(3)]},
                 "io_create": ['{"b":%d}' % i for i in range(3)],
                 "io_update": [], "api": [], "stats": [], "mid": None, "record": None,
+                "stops": [], "stop_register": [], "race": [], "egress_keys": [],
                 "store_order": [["hkeys-rooms", 200, ["ae-a", "ae-b"]]],
                 "wire": [jsort([{"kind": "audio", "codecs": ["audio/opus"]}])],
                 # The offer figure a WHIP-shaped leg files: one row per publishing session, holding
@@ -3390,14 +3739,74 @@ def selftest():
                   "stall_attempts": ['["egress_ended", 1]']}
         return row(leg=STALL_LEG, detail=over.pop("detail", detail), **over)
 
+    def stopped_row(**over):
+        """A row shaped like the stop leg: one handler request per answer shape, and the ENDING write
+        the accepting recorder reported to the store.
+
+        The attempts mirror the ladder the pinned handler client walks -- a plain error and a hang are
+        recoverable, a status the client does not classify is not -- and `io_update` carries the write
+        `stop_witnessed` reads, so a fixture that names the leg without having stopped anything has to
+        be built by emptying those, not by leaving them absent.
+        """
+        ids = ["EG_fixture_s", "EG_fixture_t", "EG_fixture_u", "EG_fixture_v"]
+        detail = {"publish": [{}], "tail": tail_fixture(ids),
+                  "stop_series": [["answer", 0.4, "['*']"], ["error", 11.2, "['*', '*', '*']"],
+                                  ["exhaust", 0.2, "['*']"], ["silent", 15.3, "['*', '*', '*']"],
+                                  ["answer-again", 0.3, ""]]}
+        io_update = ['{"egress_id": "EG_<id>", "kind": "stop", "status": "EGRESS_ENDING"}'] + [
+            '{"egress_id": "EG_%s", "kind": "%s", "status": "%s"}' % (n, k, s)
+            for n, k, s in zip(ids, ("participant", "room_composite", "room_composite",
+                                     "room_composite"), ("EGRESS_ACTIVE",) * 4)]
+        stops = jsort([["answer", 1, True], ["answer", 2, True], ["error", 1, True],
+                       ["error", 2, True], ["error", 3, True], ["exhaust", 1, True],
+                       ["silent", 1, True], ["silent", 2, True], ["silent", 3, True]])
+        stop_register = jsort([["participant", "answer", "stop_register"],
+                               ["room_composite", "error", "stop_register"],
+                               ["room_composite", "exhaust", "stop_register"],
+                               ["room_composite", "silent", "stop_register"]])
+        return row(leg=STOP_LEG, stops=over.pop("stops", stops),
+                   stop_register=over.pop("stop_register", stop_register),
+                   io_update=over.pop("io_update", io_update),
+                   mid=over.pop("mid", {"active_rows": 4, "all_reached_active": True,
+                                        "hold_rows": 4, "all_completed": True,
+                                        "tail_converged": True, "tail_missing": 0,
+                                        "all": {"status": 200, "count": 4, "rest": {},
+                                                "items": ['{"i":%d}' % i for i in range(4)]}}),
+                   detail=over.pop("detail", detail), **over)
+
+    def raced_row(**over):
+        """A row shaped like the ordering leg: one report per write ordering, and the four broker
+        figures read for each of them.
+
+        `race_witnessed` reads both columns, so a fixture that names the leg without having raced
+        anything is built by emptying them rather than by leaving them absent. The room set is filed
+        holding the record it was written to, which is the shape the leg has on a store that adds the
+        entry anyway -- the figure is graded by `egress_keys` comparing across engines, not asserted by
+        the gate.
+        """
+        race = jsort([["pre", "EGRESS_ACTIVE", False, True],
+                      ["terminal", "EGRESS_COMPLETE", True, True]])
+        keys = jsort([[name, mode, value] for mode in RACE_MODES for name, value in (
+            ["hexists-egress", 1],
+            ["smembers-room", ["EG_<id>"]],
+            ["hexists-ended", int(mode == "terminal")],
+            ["ended-value", RACE_ROOMS[mode] if mode == "terminal" else None])])
+        return row(leg=RACE_LEG, race=over.pop("race", race),
+                   egress_keys=over.pop("egress_keys", keys),
+                   expect=over.pop("expect", {"room_composite": 1, "participant": 1}),
+                   detail=over.pop("detail", {"publish": [{}]}), **over)
+
     twin = ([row(leg="leg%d" % i) for i in range(10)]
-            + [held_row(), recorder_row(), rejoin_row(), record_row(), stalled_row()])
+            + [held_row(), recorder_row(), rejoin_row(), record_row(), stalled_row(),
+               stopped_row(), raced_row()])
     # Named by leg, not by offset: the mutations below must keep targeting the leg they grade however
     # many fixtures are added.
     HELD = next(i for i, l in enumerate(twin) if l["leg"] == "held")
     REC = next(i for i, l in enumerate(twin) if l["leg"] == "recorder-active-recording")
     RECORD = next(i for i, l in enumerate(twin) if l["leg"] == "record-actual-egress")
     STALL = next(i for i, l in enumerate(twin) if l["leg"] == STALL_LEG)
+    STOP = next(i for i, l in enumerate(twin) if l["leg"] == STOP_LEG)
+    RACE = next(i for i, l in enumerate(twin) if l["leg"] == RACE_LEG)
     pair = [row(leg="nw%d" % i) for i in range(BATTERY_NO_WORKER_LEGS)]
     # These fixtures carry the four named legs they grade plus ten numbered ones, so an exemption
     # filed for a real leg no fixture contains would read `uncompared_exemptions` and every status
@@ -4514,8 +4923,9 @@ def selftest():
         and webhook_room({}, {}) is None)
 
     # The floor the leg moved, from the side that hurts: a battery that lost the stall leg entirely is a
-    # battery of fourteen, which is what the run before this one filed, and nothing else about it differs.
-    lost = copy.deepcopy(twin)[:-1]
+    # battery one leg shorter than the fixture, and nothing else about it differs. Removed by name rather
+    # than by position, since the battery has grown since this guard was written.
+    lost = [l for i, l in enumerate(copy.deepcopy(twin)) if i != STALL]
     receipt = {"engines": {"rust": engine(lost), "go": engine(lost),
                            "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
     compare(receipt)
@@ -4523,6 +4933,80 @@ def selftest():
         receipt["vacuity"]["leg_sets_present"] is False
         and "%s/stall_attempts" % STALL_LEG not in receipt["parity"]
         and receipt["status"] != "PASS")
+
+    # The stop leg's gate, from the side that hurts. A worker whose handler service was never armed leaves
+    # the recorder with nothing to report: the column is empty on both engines, every cell of the leg is
+    # *equal*, and only the witness separates that run from a PASS.
+    no_stops = copy.deepcopy(twin)
+    for one in no_stops:
+        if one["leg"] == STOP_LEG:
+            one["stops"] = []
+    receipt = {"engines": {"rust": engine(no_stops), "go": engine(no_stops),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_stop_leg_that_saw_nothing_is_not_pass"] = (
+        receipt["parity"]["%s/stops" % STOP_LEG] == "same"
+        and receipt["vacuity"]["stop_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # Half a table is the same failure wearing a better face: three of the four answer shapes witnessed
+    # means the leg files a claim about a recorder that never gave the fourth answer, and the remaining
+    # cells still agree.
+    short = copy.deepcopy(twin)
+    for one in short:
+        if one["leg"] == STOP_LEG:
+            one["stops"] = [r for r in one["stops"] if json.loads(r)[0] != "silent"]
+    receipt = {"engines": {"rust": engine(short), "go": engine(short),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_partial_stop_table_is_not_pass"] = (
+        receipt["parity"]["%s/stops" % STOP_LEG] == "same"
+        and receipt["vacuity"]["stop_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # And the half of a stop the public reply cannot show: a server whose recorder answered while the
+    # ENDING write never reached the store has graded the handler alone. The column stays whole and equal,
+    # so only the store witness can refuse it.
+    unstored = copy.deepcopy(twin)
+    for one in unstored:
+        if one["leg"] == STOP_LEG:
+            one["io_update"] = [r for r in one["io_update"] if '"kind": "stop"' not in r]
+    receipt = {"engines": {"rust": engine(unstored), "go": engine(unstored),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_stop_the_store_never_saw_is_not_pass"] = (
+        receipt["parity"]["%s/stops" % STOP_LEG] == "same"
+        and receipt["vacuity"]["stop_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # A launch whose handler topic never armed is what the register column exists for: the leg still sees
+    # requests for the shapes that did arm, the fourth is simply absent from every series, and the API
+    # reply for it is a timeout either server can produce for the wrong reason.
+    unarmed = copy.deepcopy(twin)
+    for one in unarmed:
+        if one["leg"] == STOP_LEG:
+            one["stop_register"] = [r for r in one["stop_register"]
+                                    if json.loads(r)[1] != "silent"]
+    receipt = {"engines": {"rust": engine(unarmed), "go": engine(unarmed),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["an_unarmed_handler_topic_is_not_pass"] = (
+        receipt["parity"]["%s/stop_register" % STOP_LEG] == "same"
+        and receipt["vacuity"]["stop_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # The one difference the leg was written to find: a server that retried a stop its recorder refused
+    # with a retryable status asked twice as often. Deep, not timing, so it is a column and not a figure.
+    deeper = copy.deepcopy(twin)
+    deeper[STOP]["stops"] = jsort([[json.loads(r)[0], json.loads(r)[1], json.loads(r)[2]]
+                                   for r in twin[STOP]["stops"]] + [["exhaust", 2, True]])
+    receipt = {"engines": {"rust": engine(deeper), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_second_stop_attempt_is_a_difference"] = (
+        receipt["parity"]["%s/stops" % STOP_LEG] == "DIFF"
+        and receipt["vacuity"]["stop_witnessed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
 
     # The two refusal legs read the *same* refused launches, so exactly one of them may run per worker:
     # a plain answer is one attempt, a retryable answer is a ladder, and a leg of one shape graded against
@@ -4538,6 +5022,115 @@ def selftest():
         and refusal_leg_modes([], [""]) == ()
         and refusal_leg_modes(["participant", "track"], ["aborted"]) == ()
         and refusal_leg_modes(["participant", "track"], ["", "resource_exhausted"]) == ())
+
+    # The stop leg is registered on the same rule, for the same reason: the claim it makes is about four
+    # answer shapes, so a worker that armed no handler, armed another prefix, or serves only part of the
+    # table has to be filed as a leg that did not run rather than a leg that agreed about nothing.
+    results["one_stop_leg_per_armed_worker"] = (
+        stop_leg_modes([STOP_PREFIX], list(STOP_MODES)) == (STOP_LEG,)
+        and stop_leg_modes([STOP_PREFIX], list(STOP_MODES)[::-1]) == (STOP_LEG,)
+        and stop_leg_modes([""], list(STOP_MODES)) == ()
+        and stop_leg_modes(["ae-other-"], list(STOP_MODES)) == ()
+        and stop_leg_modes([STOP_PREFIX], ["answer", "error", "exhaust"]) == ()
+        and stop_leg_modes([STOP_PREFIX], []) == ()
+        and stop_leg_modes([STOP_PREFIX, ""], list(STOP_MODES)) == ()
+        and stop_leg_modes([], list(STOP_MODES)) == ())
+
+    # The ordering leg is registered on the same rule for the same reason: it claims two write orderings, so
+    # a worker that ignores the knob, serves another prefix, or forces only one of them is a leg that did not
+    # run, never a leg that agreed about nothing.
+    results["one_race_leg_per_armed_worker"] = (
+        race_leg_modes([RACE_PREFIX], list(RACE_MODES)) == (RACE_LEG,)
+        and race_leg_modes([RACE_PREFIX], list(RACE_MODES)[::-1]) == (RACE_LEG,)
+        and race_leg_modes([""], list(RACE_MODES)) == ()
+        and race_leg_modes(["ae-other-"], list(RACE_MODES)) == ()
+        and race_leg_modes([RACE_PREFIX], ["pre"]) == ()
+        and race_leg_modes([RACE_PREFIX], []) == ()
+        and race_leg_modes([RACE_PREFIX, ""], list(RACE_MODES)) == ()
+        and race_leg_modes([], list(RACE_MODES)) == ())
+
+    # A battery that lost the ordering leg entirely is one leg shorter than the fixture and reads green about
+    # everything else, which is the shape of the receipt this round must not be able to file.
+    lost_race = [l for i, l in enumerate(copy.deepcopy(twin)) if i != RACE]
+    receipt = {"engines": {"rust": engine(lost_race), "go": engine(lost_race),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_battery_without_the_race_leg_is_not_pass"] = (
+        receipt["vacuity"]["leg_sets_present"] is False
+        and "%s/egress_keys" % RACE_LEG not in receipt["parity"]
+        and receipt["status"] != "PASS")
+
+    # The worker wrote nothing before it answered: both columns empty, every cell equal, and only its own
+    # witness separates the run from a PASS. This is the failure a stale probe binary produces, which is the
+    # one the round's own rebuild gate cannot catch on its own.
+    no_race = copy.deepcopy(twin)
+    for one in no_race:
+        if one["leg"] == RACE_LEG:
+            one["race"] = []
+    receipt = {"engines": {"rust": engine(no_race), "go": engine(no_race),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_race_leg_that_wrote_nothing_is_not_pass"] = (
+        receipt["parity"]["%s/race" % RACE_LEG] == "same"
+        and receipt["vacuity"]["race_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # One ordering instead of two: the leg's claim is about both, and the remaining cell still agrees.
+    short_race = copy.deepcopy(twin)
+    for one in short_race:
+        if one["leg"] == RACE_LEG:
+            one["race"] = [r for r in one["race"] if json.loads(r)[0] != "terminal"]
+    receipt = {"engines": {"rust": engine(short_race), "go": engine(short_race),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_partial_race_table_is_not_pass"] = (
+        receipt["parity"]["%s/race" % RACE_LEG] == "same"
+        and receipt["vacuity"]["race_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # The reads are the other half of the instrument. A leg whose broker figures were never taken -- and a
+    # run in which the room-set figure itself went missing, which is the figure the leg exists to grade --
+    # would still file an equal pair of columns built from nothing.
+    blind = copy.deepcopy(twin)
+    for one in blind:
+        if one["leg"] == RACE_LEG:
+            one["egress_keys"] = []
+    receipt = {"engines": {"rust": engine(blind), "go": engine(blind),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_race_leg_that_read_the_store_nothing_is_not_pass"] = (
+        receipt["parity"]["%s/egress_keys" % RACE_LEG] == "same"
+        and receipt["vacuity"]["race_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    truncated = copy.deepcopy(twin)
+    for one in truncated:
+        if one["leg"] == RACE_LEG:
+            one["egress_keys"] = [r for r in one["egress_keys"]
+                                  if json.loads(r)[0] != "smembers-room"]
+    receipt = {"engines": {"rust": engine(truncated), "go": engine(truncated),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_broker_read_missing_the_room_set_is_not_pass"] = (
+        receipt["parity"]["%s/egress_keys" % RACE_LEG] == "same"
+        and receipt["vacuity"]["race_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # And the finding itself: one engine leaves the record out of its room's set because its create met a
+    # duplicate, the other writes the entry anyway. The two readings differ on exactly one figure of one
+    # ordering, and the leg has to name it rather than average it away.
+    invisible = copy.deepcopy(twin)
+    invisible[RACE]["egress_keys"] = jsort(
+        [["smembers-room", "pre", ["EG_<id>", "EG_<id>"]]
+         if (f[0], f[1]) == ("smembers-room", "pre") else f
+         for f in (json.loads(r) for r in twin[RACE]["egress_keys"])])
+    receipt = {"engines": {"rust": engine(invisible), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_record_invisible_to_its_room_is_a_difference"] = (
+        receipt["parity"]["%s/egress_keys" % RACE_LEG] == "DIFF"
+        and receipt["vacuity"]["race_witnessed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
 
     # And the figure the leg was written to find: one event delivered twice has to read as a difference on
     # the cell named for it and on the two columns that long predate it. A duplicate the grader cannot see
