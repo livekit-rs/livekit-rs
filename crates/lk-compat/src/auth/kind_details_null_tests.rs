@@ -18,6 +18,38 @@ fn old_public_grants_kind_details_whole_null_matches_slice_admission() {
     }
 }
 #[test]
+fn claim_names_map_to_numbers_in_claim_order() {
+    // `kindDetailsToProto` (`grants.go:835-843`) upper-cases each entry, looks it up in the
+    // enum's name map, and drops the ones that are not names: no clamping to the zero value,
+    // no de-duplication, no reordering. `CLOUD_AGENT` is the zero value, so an entry that
+    // resolves to 0 proves the list is not "skip falsy".
+    let cases = [
+        (serde_json::json!({}), Vec::<i32>::new()),
+        (serde_json::json!({"kindDetails":null}), Vec::<i32>::new()),
+        (serde_json::json!({"kindDetails":[]}), Vec::<i32>::new()),
+        (serde_json::json!({"kindDetails":["cloud_agent"]}), vec![0]),
+        (
+            serde_json::json!({"kindDetails":["SIMULATION","connector_twilio"]}),
+            vec![5, 3],
+        ),
+        (
+            serde_json::json!({"kindDetails":["Bridge_Rtsp","FORWARDED","forwarded"]}),
+            vec![4, 1, 1],
+        ),
+        (
+            serde_json::json!({"kindDetails":["nope","6","","cloud_agent","forwarded"]}),
+            vec![0, 1],
+        ),
+    ];
+    for (mut claims, want) in cases {
+        let object = claims.as_object_mut().unwrap();
+        let decoded = crate::auth::claims::decode_grants(object)
+            .unwrap_or_else(|e| panic!("{claims}: {e}"));
+        assert_eq!(decoded.kind_details, want, "{claims}");
+    }
+}
+
+#[test]
 #[ignore = "requires actual original signed-token Go8 result; no source expected authored"]
 fn actual_go_kind_details_signed_jwt8() {
     use base64::Engine as _;

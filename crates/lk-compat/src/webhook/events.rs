@@ -157,6 +157,7 @@ mod tests {
             region: String::new(),
             is_publisher: false,
             kind: ParticipantKind::Standard,
+            kind_details: vec![],
             disconnect_reason: DisconnectReason::Unknown,
             client_protocol: 0,
             capabilities: vec![],
@@ -235,6 +236,34 @@ mod tests {
             (p.sid.as_str(), p.identity.as_str(), p.name.as_str()),
             ("PA_a", "alice", "")
         );
+    }
+
+    #[test]
+    fn participant_joined_row_keeps_token_kind_details_and_track_row_does_not() {
+        let mut joined = participant();
+        // Upstream serves the webhook the participant's own `ToProto()`
+        // (`pkg/telemetry/events.go:120-124` from `participant.go:974`), so the claim's
+        // details are on this row; the track row is a literal `{Sid, Identity}`
+        // (`events.go:267-276`) and never carries them.
+        joined.kind_details = vec![0, 5, 3, 1, 0];
+        let w = to_webhook_event(
+            &EngineEvent::ParticipantJoined {
+                room: room(),
+                participant: joined.clone(),
+            },
+            false,
+        );
+        assert_eq!(w.participant.unwrap().kind_details, vec![0, 5, 3, 1, 0]);
+
+        let w = to_webhook_event(
+            &EngineEvent::TrackPublished {
+                room: room(),
+                participant: joined,
+                track: track(),
+            },
+            false,
+        );
+        assert!(w.participant.unwrap().kind_details.is_empty());
     }
 
     #[test]

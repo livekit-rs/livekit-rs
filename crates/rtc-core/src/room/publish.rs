@@ -1127,6 +1127,7 @@ fn webhook_participant(p: &ParticipantInfo) -> ParticipantInfo {
         region: String::new(),
         is_publisher: false,
         kind: p.kind,
+        kind_details: Vec::new(),
         disconnect_reason: DisconnectReason::Unknown,
         client_protocol: 0,
         capabilities: Vec::new(),

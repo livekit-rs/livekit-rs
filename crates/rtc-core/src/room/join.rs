@@ -107,6 +107,7 @@ impl Room {
             region: self.policy.region.clone(),
             is_publisher: false,
             kind: params.grants.kind,
+            kind_details: params.grants.kind_details.clone(),
             disconnect_reason: DisconnectReason::Unknown,
             client_protocol: params.client.client_protocol,
             capabilities: params.client.capabilities.clone(),

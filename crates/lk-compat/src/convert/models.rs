@@ -2,8 +2,7 @@
 //!
 //! Every engine field has a protobuf counterpart, so engine → proto → engine is
 //! lossless. The reverse direction drops protobuf-only fields the engine does not
-//! model (`ParticipantInfo.kind_details`, `TrackInfo.packet_trailer_features`,
-//! `Room.turn_password`, ...).
+//! model (`TrackInfo.packet_trailer_features`, `Room.turn_password`, ...).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -225,11 +224,11 @@ pub fn participant_info_to_proto(p: &ParticipantInfo) -> pb::ParticipantInfo {
         region: p.region.clone(),
         is_publisher: p.is_publisher,
         kind: participant_kind_to_proto(p.kind),
+        kind_details: p.kind_details.clone(),
         attributes: attributes_to_proto(&p.attributes),
         disconnect_reason: disconnect_reason_to_proto(p.disconnect_reason),
         client_protocol: p.client_protocol,
         capabilities: p.capabilities.clone(),
-        ..Default::default()
     }
 }
 
@@ -262,6 +261,7 @@ pub fn participant_info_from_proto(p: &pb::ParticipantInfo) -> ParticipantInfo {
         region: p.region.clone(),
         is_publisher: p.is_publisher,
         kind: participant_kind_from_proto(p.kind),
+        kind_details: p.kind_details.clone(),
         disconnect_reason: disconnect_reason_from_proto(p.disconnect_reason),
         client_protocol: p.client_protocol,
         capabilities: p.capabilities.clone(),
@@ -729,6 +729,9 @@ mod tests {
             region: "r".into(),
             is_publisher: true,
             kind: ParticipantKind::Agent,
+            // Leading zero: a repeated field keeps an element that happens to hold the
+            // enum's default, which a scalar field would have dropped.
+            kind_details: vec![0, 5, 3, 1, 0],
             disconnect_reason: DisconnectReason::RoomDeleted,
             client_protocol: 1,
             capabilities: vec![pb::client_info::Capability::CapCompressionDeflateRaw as i32],
@@ -736,6 +739,7 @@ mod tests {
         let pb = participant_info_to_proto(&p);
         assert_eq!(pb.joined_at, 1_700_000_000);
         assert_eq!(pb.capabilities, p.capabilities);
+        assert_eq!(pb.kind_details, p.kind_details);
         assert_eq!(participant_info_from_proto(&pb), p);
     }
 
@@ -895,6 +899,7 @@ mod tests {
             region: String::new(),
             is_publisher: false,
             kind: ParticipantKind::Standard,
+            kind_details: Vec::new(),
             disconnect_reason: DisconnectReason::Unknown,
             client_protocol: 0,
             capabilities: vec![deflate],

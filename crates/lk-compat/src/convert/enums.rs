@@ -255,6 +255,23 @@ pub fn participant_kind_from_claim(s: &str) -> ParticipantKind {
     }
 }
 
+/// `ParticipantInfo.KindDetail` number as `kindDetailsToProto` (`grants.go:835-843`)
+/// resolves one claim entry: upper-case name lookup in the enum value map, and an
+/// entry that is not a name is dropped rather than clamped to a value. Unlike
+/// [`participant_kind_from_claim`], which falls back to STANDARD, because a repeated
+/// field has no default to fall back to.
+pub fn kind_detail_from_claim(s: &str) -> Option<i32> {
+    match s.to_ascii_uppercase().as_str() {
+        "CLOUD_AGENT" => Some(0),
+        "FORWARDED" => Some(1),
+        "CONNECTOR_WHATSAPP" => Some(2),
+        "CONNECTOR_TWILIO" => Some(3),
+        "BRIDGE_RTSP" => Some(4),
+        "SIMULATION" => Some(5),
+        _ => None,
+    }
+}
+
 /// Lowercase `TrackSource` name as used in `canPublishSources` (`grants.go:805-807`).
 pub fn track_source_to_claim(source: TrackSource) -> std::borrow::Cow<'static, str> {
     rtc_core::permission::canonical_source(source)

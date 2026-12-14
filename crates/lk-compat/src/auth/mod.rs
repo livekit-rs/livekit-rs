@@ -185,6 +185,7 @@ pub fn verify_token(
         attributes: decoded.attributes,
         video: decoded.video,
         kind: decoded.kind,
+        kind_details: decoded.kind_details,
         sha256: decoded.sha256,
         room_preset: decoded.room_preset,
         room_config: decoded.room_config,

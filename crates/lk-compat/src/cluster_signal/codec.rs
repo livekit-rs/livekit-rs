@@ -74,6 +74,7 @@ pub(crate) fn join_params(api_key: &str, start: &pb::StartSession) -> Result<Joi
         attributes: decoded.attributes.clone(),
         video: decoded.video,
         kind: decoded.kind,
+        kind_details: decoded.kind_details.clone(),
         sha256: decoded.sha256,
         room_preset: decoded.room_preset,
         room_config: decoded.room_config,

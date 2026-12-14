@@ -117,6 +117,10 @@ pub struct Grants {
     pub attributes: BTreeMap<String, String>,
     pub video: VideoGrant,
     pub kind: ParticipantKind,
+    /// Raw `ParticipantInfo.KindDetail` numbers resolved from the token's `kindDetails`
+    /// claim. Echoed on every served `ParticipantInfo`, like upstream
+    /// `participant.go:974` reading `grants.GetKindDetails()`.
+    pub kind_details: Vec<i32>,
     pub sha256: String,
     pub room_preset: String,
     /// Opaque room configuration carried by the token (adapter-specific encoding).

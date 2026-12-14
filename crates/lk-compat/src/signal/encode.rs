@@ -1495,6 +1495,7 @@ mod room_moved_tests {
             region: String::new(),
             is_publisher: false,
             kind: ParticipantKind::Standard,
+            kind_details: vec![],
             disconnect_reason: DisconnectReason::Unknown,
             client_protocol: 0,
             capabilities: vec![],

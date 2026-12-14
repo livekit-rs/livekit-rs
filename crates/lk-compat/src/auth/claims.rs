@@ -9,7 +9,7 @@ use rtc_core::permission::{
 use serde_json::{Map, Value};
 
 use super::gojson::{DecodeError, GoObject};
-use crate::convert::participant_kind_from_claim;
+use crate::convert::{kind_detail_from_claim, participant_kind_from_claim};
 
 /// `SIPGrant` (`grants.go:553-559`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,6 +50,9 @@ pub struct ExtraGrants {
 pub struct DecodedGrants {
     pub name: String,
     pub kind: rtc_core::model::ParticipantKind,
+    /// `kindDetails` resolved to `ParticipantInfo.KindDetail` numbers, in claim order
+    /// with duplicates kept (`grants.go:835-843`).
+    pub kind_details: Vec<i32>,
     pub metadata: String,
     pub attributes: BTreeMap<String, String>,
     pub video: VideoGrant,
@@ -219,10 +222,11 @@ pub fn decode_grants(claims: &Map<String, Value>) -> Result<DecodedGrants, Strin
 
 fn decode_inner(claims: &Map<String, Value>) -> Result<DecodedGrants, DecodeError> {
     let o = GoObject::new(claims, "tokenClaims");
-    // Decoded for type checking only (the verifier overwrites identity; kind
-    // details and cloud-only grants are not used by the OSS server).
+    // Decoded for type checking only (the verifier overwrites identity; the cloud-only
+    // grants are not used by the OSS server). `kindDetails` is kept: the fixed baseline
+    // echoes it back on every `ParticipantInfo` it serves for this participant.
     o.string("identity")?;
-    o.string_list("kindDetails")?;
+    let kind_details = o.string_list("kindDetails")?;
     for (tag, ty) in [
         ("agent", "auth.AgentGrant"),
         ("inference", "auth.InferenceGrant"),
@@ -236,6 +240,10 @@ fn decode_inner(claims: &Map<String, Value>) -> Result<DecodedGrants, DecodeErro
     let mut out = DecodedGrants {
         name: o.string("name")?,
         kind: participant_kind_from_claim(&o.string("kind")?),
+        kind_details: kind_details
+            .iter()
+            .filter_map(|s| kind_detail_from_claim(s))
+            .collect(),
         metadata: o.string("metadata")?,
         attributes: o.string_map("attributes")?.into_iter().collect(),
         sha256: o.string("sha256")?,

@@ -433,6 +433,10 @@ pub struct ParticipantInfo {
     pub region: String,
     pub is_publisher: bool,
     pub kind: ParticipantKind,
+    /// Raw `ParticipantInfo.KindDetail` numbers from the joiner's token, served back
+    /// unchanged on every row about this participant. Not a second `kind`: the two are
+    /// different protocol enums, and the list keeps claim order and duplicates.
+    pub kind_details: Vec<i32>,
     pub disconnect_reason: DisconnectReason,
     /// Protocol version the client announced; adapters gate behavior on it.
     pub client_protocol: i32,
