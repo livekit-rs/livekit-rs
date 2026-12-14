@@ -336,15 +336,17 @@ def race_leg_modes(race_rooms, modes):
 WORKER_LEGS = ("rust", "go")
 LEG_NAMES = WORKER_LEGS + ("rust-no-worker", "go-no-worker")
 
-# What one full battery files per engine kind, and what the selftest fixtures mirror: eighteen legs on an
+# What one full battery files per engine kind, and what the selftest fixtures mirror: nineteen legs on an
 # engine with a worker, three on one without (`create-without-worker`, `reattach-worker` and
-# `auto-egress-no-launcher`). Either refusal leg is a nineteenth, and `refusal_leg_modes` lets exactly one
+# `auto-egress-no-launcher`). Either refusal leg is a twentieth, and `refusal_leg_modes` lets exactly one
 # of them register, so they sit above this floor rather than inside it. The sixteenth is
 # `stop-live-egress`, which `stop_leg_modes` registers only for a worker that arms its handler service, the
 # seventeenth is `update-before-create`, which `race_leg_modes` registers only for a worker that serves
-# both write orderings, and the eighteenth is `update-stream-on-live-egress`, which `stream_leg_modes`
-# registers only for a worker that arms its update topic and serves all six shapes.
-BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 18, 3
+# both write orderings, the eighteenth is `update-stream-on-live-egress`, which `stream_leg_modes`
+# registers only for a worker that arms its update topic and serves all six shapes, and the nineteenth is
+# `layout-live-egress`, which needs nothing beyond a worker that answers a launch because the method it
+# pairs dispatches no RPC to the recorder at all.
+BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 19, 3
 
 # The stalled-sink leg. One webhook for one room is held this long before the sink answers 200, so the
 # figure the leg grades is how many POSTs the endpoint received for a single event, which is a count the
@@ -364,6 +366,54 @@ STALL_SECONDS = 45
 STALL_ROOM = "ae-stall"
 STALL_EVENT = "egress_ended"
 STALL_LEG = "stalled-sink-webhook"
+
+# The live-layout leg. `UpdateLayout` is the third control method on the egress service, and the only one
+# no committed leg ever asked of a running record: `api-extra-webhooks` calls it once, on a record it had
+# already watched reach EGRESS_COMPLETE in a room that was closing, so every body that leg files is the
+# answer to a dead id. The live call is what a producer actually makes -- change the layout of the stream
+# that is recording right now -- and it reaches four gates the terminal call never opens: the record read
+# succeeds, the Go-compatible JSON wrapper is built, the name/metadata limits are checked against the
+# *wrapped* size, and the participant is looked up before anything is dispatched.
+#
+# That last gate decides what the leg can grade. `pkg/service/egress.go:310-314` asks the room service to
+# update the participant whose identity is `info.EgressId` -- the recorder's own seat in the room -- and
+# `roomservice.go:281-288` refuses anything the store has never heard of. A probe worker that answers a
+# launch without joining leaves every shape this leg sends on the far side of that refusal, so the leg
+# seats the identity itself and grades the accepted path: what the caller is handed back, what the room
+# then holds byte for byte, and what a rejected layout leaves in place.
+LAYOUT_ROOM = "ae-layout"
+LAYOUT_LEG = "layout-live-egress"
+# The publisher this leg seats under the egress identity stays for the whole graded sequence. It is not a
+# margin: `UpdateLayout` has no status switch, so the accepted path stays open whether or not the launch
+# has already finished, and the seat only has to outlast the calls and the settled reads that follow them.
+LAYOUT_PUBLISH_SECONDS = 25
+# `pkg/config/config.go:621` leaves `limit.max_metadata_size` at 512 KiB on both engines (the harness
+# config template sets no limits block, so this is the figure in force), and the gate Go applies is on
+# `json.Marshal(&LayoutMetadata{Layout})` -- the wrapper, not the caller's string. `{"layout":""}` is the
+# wrapper at zero content, so a layout of exactly this length marshals to the limit and passes on `<=`
+# while one byte more fails.
+LAYOUT_METADATA_LIMIT = 512 * 1024
+LAYOUT_WRAPPER = len('{"layout":""}')
+# The call plan lives here rather than in the leg so that `layout_witnessed` can name the tags it expects
+# from the same list the leg drives: a gate that retyped them would grade the order the guard was written
+# in and go quiet the day the leg gained a shape. `escaped` is the value whose read-back is the finding --
+# six caller bytes become eighteen metadata bytes under Go's default EscapeHTML, and the row the room holds
+# afterwards is the only place that shows it. `oversize` is past the wrapper by far enough that a port
+# measuring the request body instead of the record it built differs for the wrong reason too, and
+# `escaped-oversize` is the shape that passes raw and fails wrapped: 200 KiB of `<` is 200 KiB of caller and
+# 1.2 MB of metadata. Both stay under the 10 MiB `limit.max_api_request_body_size` the harness config leaves
+# at its default on either engine, so they exercise the metadata gate rather than the transport one.
+LAYOUT_CALLS = (
+    ("apply", "focus-speaker"),
+    ("repeat", "focus-speaker"),
+    ("escaped", "<b>&x"),
+    ("empty", ""),
+    ("boundary-in", "f" * (LAYOUT_METADATA_LIMIT - LAYOUT_WRAPPER)),
+    ("boundary-out", "f" * (LAYOUT_METADATA_LIMIT - LAYOUT_WRAPPER + 1)),
+    ("oversize", "f" * (600 * 1024)),
+    ("escaped-oversize", "<" * (200 * 1024)),
+)
+LAYOUT_TAGS = tuple(tag for tag, _ in LAYOUT_CALLS)
 
 
 def leg_ports(owns_redis):
@@ -734,6 +784,165 @@ def event_id_shape(body):
     """
     value = (body or {}).get("id")
     return [value[:3], len(value)] if isinstance(value, str) and value else ["absent", 0]
+
+
+def store_record_read(port, db, field, key="egress", cap=0):
+    """The bytes a hash field holds, losslessly, and how many of them there are.
+
+    `_read_reply` hands bulk strings back as text decoded with `errors="replace"`, which is what every
+    existing caller wants for the figures it reads (`ended_egress` holds `roomName|endedAt`, a key list is
+    ASCII). A marshalled `EgressInfo` is neither: it is full of high bytes, each of which collapses to one
+    U+FFFD, so `len()` of that read is a character count of a mangled message rather than a byte count of
+    the record. This reads the length where Redis answers it as an integer (`HSTRLEN`) and the content as
+    hex, so the caller walks the bytes the broker actually holds.
+
+    `key` is a parameter because the same argument applies to the participant hash, whose field holds a
+    marshalled `ParticipantInfo` full of the same high bytes. `cap` keeps only the first `cap` bytes of the
+    content while still reporting the true length, for a field whose whole value is a megabyte of `f`.
+    """
+    replies = redis_commands(port, [
+        ["SELECT", db],
+        ["HSTRLEN", key, field],
+        ["EVAL", "local v = redis.call('HGET', KEYS[1], ARGV[1]); if not v then return '' end; "
+                 "local n = tonumber(ARGV[2]); if n == 0 or n > #v then n = #v end; "
+                 "local o = {}; for i = 1, n do o[i] = string.format('%02x', v:byte(i)) end; "
+                 "return table.concat(o)", 1, key, field, "%d" % cap]])
+    try:
+        raw = bytes.fromhex(replies[2] or "")
+    except ValueError:
+        raw = b""
+    return int(replies[1] or 0), raw
+
+
+def settle_hash_field(port, db, key, field, cap=0, tries=20, step=.1):
+    """The field's bytes once two consecutive reads agree, plus whether they ever did.
+
+    A participant update is applied by the room and persisted by the room, and nothing in either source
+    says the caller's reply and the store write are the same instant. One read after a successful
+    `UpdateLayout` therefore grades whichever engine happened to finish first. This waits for the value to
+    stop moving and files the value it settled on, so an engine that never applies a layout is recorded as
+    still holding the previous one rather than as disagreeing about timing. `False` says the bytes were
+    still moving when this leg stopped looking, which makes the value beside it unreadable as a behaviour
+    figure. The number of reads convergence took is deliberately not filed: it is this function's own poll
+    grid against each engine's write latency, and a graded column that restates the budget has to be kept
+    in step with it forever.
+    """
+    prev = None
+    for _ in range(tries):
+        now = store_record_read(port, db, field, key, cap)
+        if prev is not None and prev == now:
+            return now[0], now[1], True
+        prev = now
+        time.sleep(step)
+    return prev[0], prev[1], False
+
+
+def pb_fingerprint(raw):
+    """The top-level encoding of a protobuf message as (field number, wire type, size) triples.
+
+    Filed instead of values because the values of a stored record are what the harness masks everywhere
+    else -- ids, wall clocks, versions -- while the *encoding* is a decision each engine makes on its own.
+    prost omits a field it takes for a default and `proto.Marshal` writes one it takes for set, so two
+    records whose decoded bodies agree can still be different bytes; a caller that reads the store directly
+    (or a consumer on the other side of a transcode) sees that difference even when the API does not. Sizes
+    are the figure: a varint that grew a byte is a value that crossed an encoding boundary, and a field
+    present on one engine and absent on the other changes the inventory rather than just the length.
+
+    Unpaired fields are sorted, not sequenced: the order a message's fields were written is a property of
+    the encoder's struct layout, so grading the sequence would compare layout rather than content -- and
+    layout is exactly the thing a port is allowed to get differently.
+    """
+    out, i, n = [], 0, len(raw)
+    try:
+        while i < n:
+            key, shift = 0, 0
+            while True:
+                b = raw[i]
+                i += 1
+                key |= (b & 0x7F) << shift
+                shift += 7
+                if not b & 0x80:
+                    break
+            num, wt = key >> 3, key & 7
+            if wt == 0:
+                start = i
+                while True:
+                    b = raw[i]
+                    i += 1
+                    if not b & 0x80:
+                        break
+                out.append(["%d" % num, "varint", i - start])
+            elif wt == 2:
+                ln, shift = 0, 0
+                while True:
+                    b = raw[i]
+                    i += 1
+                    ln |= (b & 0x7F) << shift
+                    shift += 7
+                    if not b & 0x80:
+                        break
+                out.append(["%d" % num, "bytes", ln])
+                i += ln
+            elif wt == 5:
+                out.append(["%d" % num, "fixed32", 4])
+                i += 4
+            elif wt == 1:
+                out.append(["%d" % num, "fixed64", 8])
+                i += 8
+            else:
+                out.append(["%d" % num, "unsupported", 0])
+                break
+    except (IndexError, ValueError):
+        out.append(["truncated-at", str(len(out)), len(raw)])
+    return sorted(out)
+
+
+def pb_bytes_fields(raw):
+    """Top-level length-delimited fields of a protobuf message, as (number, declared, available).
+
+    `pb_fingerprint` files the encoding of a record; this hands back the *content* of the fields a caller
+    reads, so a layout string can be found inside the `ParticipantInfo` a room holds for its participant
+    without hardcoding the field number a later protocol version is free to move. `available` can be
+    shorter than `declared` when the read was capped, which is why both are returned: the declared length
+    is the figure a caller files, and silently filing a truncated value as the whole one would be worse
+    than filing no value at all.
+    """
+    out, i, n = [], 0, len(raw)
+    try:
+        while i < n:
+            key, shift = 0, 0
+            while True:
+                b = raw[i]
+                i += 1
+                key |= (b & 0x7F) << shift
+                shift += 7
+                if not b & 0x80:
+                    break
+            num, wt = key >> 3, key & 7
+            if wt == 0:
+                while raw[i] & 0x80:
+                    i += 1
+                i += 1
+            elif wt == 2:
+                ln, shift = 0, 0
+                while True:
+                    b = raw[i]
+                    i += 1
+                    ln |= (b & 0x7F) << shift
+                    shift += 7
+                    if not b & 0x80:
+                        break
+                out.append((num, ln, raw[i:i + ln]))
+                i += ln
+            elif wt == 5:
+                i += 4
+            elif wt == 1:
+                i += 8
+            else:
+                break
+    except (IndexError, ValueError):
+        out.append((-1, n, b"truncated"))
+    return out
 
 
 def store_figures(engine, rooms):
@@ -2559,6 +2768,193 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                 return out
             engine.leg("api-extra-webhooks",
                        {"room_composite": 1, "participant": 0, "track": 0}, api_extra)
+
+            def layout_live():
+                """Ask the third control method the question whose answer is not a refusal.
+
+                `api-extra-webhooks` is the only committed leg that calls `UpdateLayout`, and it calls it
+                after the record reached EGRESS_COMPLETE in a room that was closing, so the body it files
+                is the answer to a dead id: the record read itself is what fails there, and none of the work
+                the method does is reached. Asking on a live record is the next step and was the first
+                version of this leg; two attempts against the sealed oracle then showed it is not enough,
+                because the method's last gate is not the record at all. `pkg/service/egress.go:290-320`
+                reads the record, builds the metadata as `json.Marshal(&LayoutMetadata{Layout})`, and hands
+                the whole thing to the *public* `RoomService.UpdateParticipant` for the participant whose
+                identity is `info.EgressId` -- the recorder's own seat in the room. That service's preflight
+                is name length, metadata size, attributes size, admin, and only then a read of the room's
+                participant hash (`roomservice.go:265-288`). A probe worker that answers a launch without
+                joining leaves every shape on the far side of that lookup, so what those two attempts filed
+                was nine refusals in a row: the size boundary visible only as 404-versus-400, the five
+                layouts inside budget all answered by one `participant does not exist`, and none of the work
+                the method does actually reached.
+
+                So the leg seats the identity itself -- the harness's own publisher under a token whose
+                subject is the egress id, which is what a recorder is -- and grades the accepted path from
+                both ends. The caller sees a reply, and the source hands back the record it read *before*
+                dispatching (egress.go:296 then :319), so a port that re-reads after the update returns a
+                body the oracle never sends. The room sees bytes: the metadata the stored `ParticipantInfo`
+                carries is Go's marshalled wrapper with the default EscapeHTML applied to `<`, `>` and `&`,
+                which is a figure no decoded read can show, and it is the figure a *refused* layout must
+                leave alone.
+
+                Nothing here needs the egress worker's cooperation -- `UpdateLayout` dispatches no RPC to
+                the recorder -- and the launch is deliberately allowed to finish before the seat goes up.
+                The method has no status switch, so the answer belongs to the participant and size gates
+                rather than to the recording window; anchoring on the terminal store write is what stops the
+                leg grading which engine still had an open record, which is the difference two attempts of
+                the earlier shape filed.
+                """
+                out = {"api": [], "store_order": []}
+                T = engine.twirp
+                PK = "room_participants:" + LAYOUT_ROOM
+                text = lambda v: v.decode() if isinstance(v, bytes) else v
+                cr_status, cr_payload = T("RoomService", "CreateRoom", {"name": LAYOUT_ROOM})
+                out["api"].append(["CreateRoom", cr_status, cr_payload])
+                if cr_status == 200 and isinstance(cr_payload, dict) and cr_payload.get("sid"):
+                    engine.room_sids[LAYOUT_ROOM] = cr_payload["sid"]
+                st, pl = T("Egress", "StartRoomCompositeEgress", {
+                    "roomName": LAYOUT_ROOM, "preset": "H264_720P_30",
+                    "fileOutputs": [{"filepath": "layout/live.ogg"}]})
+                out["api"].append(["StartRoomCompositeEgress", st, pl])
+                eid = (pl.get("egress_id") or pl.get("egressId")) if isinstance(pl, dict) else None
+                if not eid:
+                    # Say so in the column rather than filing a leg that asked nothing: every shape below
+                    # is keyed to this id, so a launch that produced none would otherwise read as eight
+                    # absent read-backs on both sides and pass.
+                    out["api"].append(["layout-no-egress", st,
+                                       pl if isinstance(pl, dict) else {}])
+                    return out
+                engine.wait_updates([eid], "EGRESS_ACTIVE", 60)
+
+                def layout(tag, value):
+                    status, payload = T("Egress", "UpdateLayout",
+                                        {"egressId": eid, "layout": value})
+                    out["api"].append(["UpdateLayout-" + tag, status, payload])
+
+                # The answer the battery has always gotten, filed before the seat exists so the rows that
+                # follow are visibly the effect of seating rather than of the layout string: the identity
+                # `UpdateLayout` aims at is not in the room, so even a layout at the wrapped limit is
+                # refused and every shape below it is the same refusal.
+                layout("unseated", "focus-speaker")
+
+                # Then let the launch finish, on the *store's* clock. `wait_updates` reads the worker's own
+                # jsonl, and both engines persist the record before they notify, so a read keyed to the
+                # worker can still find an ACTIVE record on the engine that got there second -- which is
+                # exactly what two attempts of this leg filed as a difference. `ended_at` is field 11 of
+                # `EgressInfo`; once the store carries it the lifecycle is over and the bracket below
+                # brackets a value that cannot move again.
+                def ended():
+                    _, raw = store_record_read(engine.redis_port, engine.redis_db, eid)
+                    return any(f[0] == "11" for f in pb_fingerprint(raw))
+
+                engine.wait(ended, "terminal egress record written to the store", 60)
+
+                # Seat the recorder's identity. The source updates `Identity: info.EgressId` in the room the
+                # record belongs to, and the probe worker answers a launch without joining it, so the
+                # harness brings that identity up itself: the same publisher the join legs use, under a
+                # token whose subject is the egress id.
+                pub = threading.Thread(target=lambda: engine.run_node("publisher.mjs", {
+                    "LIVEKIT_URL": "http://127.0.0.1:%d" % engine.http_port,
+                    "LIVEKIT_TOKEN": token(eid, LAYOUT_ROOM),
+                    "PUBLISH_SECONDS": str(LAYOUT_PUBLISH_SECONDS)}), daemon=True)
+                pub.start()
+
+                def seated():
+                    st2, pl2 = T("RoomService", "ListParticipants", {"room": LAYOUT_ROOM})
+                    rows = (pl2.get("participants") or []) if isinstance(pl2, dict) else []
+                    return [p for p in rows
+                            if p.get("identity") == eid and p.get("state") == "ACTIVE"]
+
+                # Raised rather than filed. A seat that never arrives leaves every shape below on the
+                # refusal side of the participant gate, which is the cell this leg replaced, so the leg has
+                # to fail loudly instead of quietly re-measuring it.
+                engine.wait(seated, "publisher seated under the egress identity", 60)
+
+                def layout_seen(raw):
+                    """The metadata the stored participant carries, or how much of it this read could see.
+
+                    96 bytes is this reader's own ceiling for filing a body, not a figure about either
+                    engine: the longest value the accepted path produced measured 33, so anything longer is
+                    one of the over-budget shapes and its declared length is the figure -- 524288 wrapped is
+                    the limit itself, which is what turns "refused" into "the accepted value is still there".
+                    """
+                    for num, declared, payload in pb_bytes_fields(raw):
+                        if payload.startswith(b'{"layout"'):
+                            if declared == len(payload) and declared <= 96:
+                                return payload.decode()
+                            return "field=%d len=%d" % (num, declared)
+                    return "absent"
+
+                def after(tag):
+                    nbytes, raw, converged = settle_hash_field(
+                        engine.redis_port, engine.redis_db, PK, eid, cap=4096)
+                    out["store_order"].extend([
+                        ["participant-bytes-" + tag, nbytes],
+                        ["participant-settled-" + tag, converged],
+                        ["participant-layout-" + tag, layout_seen(raw)]])
+
+                # The record bracket: same key, same field, read the lossless way on both sides of the
+                # control calls. A layout is written to the room, never to the egress, so fingerprint rows
+                # that agree here and differ from the other engine's are a transcode finding, while rows
+                # that move across this bracket are a port writing a record the source leaves alone.
+                pre_len, pre = store_record_read(engine.redis_port, engine.redis_db, eid)
+                out["store_order"].extend([["record-bytes-before-layout", pre_len],
+                                           ["record-fields-before-layout", pb_fingerprint(pre)]])
+
+                # The shape of each call and what it is for lives on `LAYOUT_CALLS` above, so the witness
+                # gate can name the tags without restating them. Two of them are worth spelling out here.
+                # `repeat` is graded on the reply: the method has no status switch and no notion of "already
+                # applied", so a port that skipped the second dispatch would answer the same and leave the
+                # room holding the same metadata, and only the API column can show that it did not. The three
+                # refusals are graded on the read: the reply says the call was refused, and the row behind it
+                # says whether the refused value was written anyway, which is what the caller sees next frame.
+                for tag, value in LAYOUT_CALLS:
+                    layout(tag, value)
+                    after(tag)
+                # A record the read cannot find at all: the one shape whose answer comes from the record
+                # layer alone, which is the gate `api-extra-webhooks` already pins from the other side.
+                out["api"].append(["UpdateLayout-unknown", *T(
+                    "Egress", "UpdateLayout", {"egressId": "EG_doesnotexist",
+                                               "layout": "focus-speaker"})])
+                out["api"].append(["ListEgress-after-layout",
+                                   *T("Egress", "ListEgress", {"egressId": eid})])
+                post_len, post = store_record_read(engine.redis_port, engine.redis_db, eid)
+                out["store_order"].extend([
+                    ["record-bytes-after-layout", post_len],
+                    # A read that found nothing would agree with the other engine's read that found
+                    # nothing, so the fact that a record is there at all is filed rather than assumed.
+                    ["record-present", bool(post)],
+                    ["record-fields-after-layout", pb_fingerprint(post)],
+                    # The claim the bracket is for: the five accepted layouts and the three refusals in
+                    # `LAYOUT_CALLS` later, the record is the bytes it was (measured: 141 on both sides of
+                    # both engines). If it moves, `UpdateLayout` wrote to the egress on that engine, and the
+                    # two fingerprint rows above say which field grew.
+                    ["record-unchanged-by-layout",
+                     (pre_len, pb_fingerprint(pre)) == (post_len, pb_fingerprint(post))],
+                    ["record-carries-layout", b"focus-speaker" in post]])
+                # The gate this answer came through is a read of this very hash: `HasParticipant`
+                # (`roomservice.go:281-288`) goes to `RedisStore.LoadParticipant`
+                # (`redisstore.go:313-333`), an HGET whose value is decoded rather than presence-tested, and
+                # whose field name is the identity the call named. The set is filed as a count and a
+                # membership test rather than as the names, because this column is compared without the
+                # masking the API rows get and the one name in it is this run's egress id.
+                keys = [text(x) for x in (redis_commands(engine.redis_port, [
+                    ["SELECT", engine.redis_db], ["HKEYS", PK]])[1] or [])]
+                out["store_order"].extend([
+                    ["participant-store-rows", len(keys)],
+                    ["participant-store-holds-egress-id", eid in keys],
+                    # The live room's own answer for the same identity, so a store row the room does not
+                    # have -- or a seated participant the store forgot -- is a figure and not a guess.
+                    ["participant-live-rows", len(seated())]])
+                # Take the seat back down before the leg returns, and wait for the publisher to notice: a
+                # browser session still holding a connection when the engine is shut down is a port the
+                # release gate has to explain, and an identity still in the hash is a store figure the next
+                # leg would read.
+                T("RoomService", "RemoveParticipant", {"room": LAYOUT_ROOM, "identity": eid})
+                pub.join(LAYOUT_PUBLISH_SECONDS + 30)
+                return out
+            engine.leg(LAYOUT_LEG, {"room_composite": 1, "participant": 0, "track": 0}, layout_live)
+
             def stalled_sink():
                 """One event, one endpoint that is slow rather than broken, and a count of what it took.
 
@@ -3560,6 +3956,14 @@ def compare(receipt):
     stoppers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STOP_LEG]
     racers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == RACE_LEG]
     streamers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STREAM_LEG]
+    layouts = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == LAYOUT_LEG]
+
+    def store_row(l, prefix):
+        """The layout leg's store rows under `prefix`, keyed by the tag each one was filed for."""
+        return {str(json.loads(r)[0])[len(prefix):]: json.loads(r)[1]
+                for r in (l.get("store_order") or [])
+                if str(json.loads(r)[0]).startswith(prefix)}
+
     receipt["vacuity"] = {
         # The counts are the battery's own shape, named in one place (`BATTERY_*`) and mirrored by the
         # fixtures the guards mutate: sixteen legs on each engine that has a worker, three on each engine
@@ -3647,6 +4051,27 @@ def compare(receipt):
             and sorted({(f[0], f[1]) for f in (json.loads(r) for r in l["egress_keys"])})
             == sorted((n, m) for m in RACE_MODES for n in RACE_FIGURES)
             for _, l in racers),
+        # The layout leg's witness is the accepted path, and this leg had to be written twice before it had
+        # one. With nothing seated under the egress identity, every shape this leg sends lands on the far side
+        # of `roomservice.go:281-288`, so the first battery of this round filed ten refusals per engine behind
+        # a column that read `same` -- parity about a path neither engine was asked to take, which grades
+        # nothing. So the gate reads this leg's own instrument: a row filed for every tag in `LAYOUT_CALLS`,
+        # each of them over a participant that exists in the store, each settled rather than still moving when
+        # it was read, and at least one `UpdateLayout` answered 200. What the engines did with the accepted
+        # value and what they left alone for a refused one stay in the graded columns, because an engine that
+        # ignores layouts entirely is the finding this leg exists to make rather than a gate it can satisfy by
+        # being empty. Unlike `stream_witnessed` there is no pair-level clause here: a seat this harness failed
+        # to publish leaves `participant-bytes-*` at zero on the side that missed it, which the per-engine
+        # floor already sees, so a second clause could not fire.
+        "layout_witnessed": len(layouts) == 2 and all(
+            set(store_row(l, "participant-layout-")) == set(LAYOUT_TAGS)
+            and set(store_row(l, "participant-settled-")) == set(LAYOUT_TAGS)
+            and set(store_row(l, "participant-bytes-")) == set(LAYOUT_TAGS)
+            and all(v > 0 for v in store_row(l, "participant-bytes-").values())
+            and all(v is True for v in store_row(l, "participant-settled-").values())
+            and any(r[1] == 200 for r in (l.get("api") or [])
+                    if isinstance(r, list) and str(r[0]).startswith("UpdateLayout-"))
+            for _, l in layouts),
         "witnesses_observed": all(c["entered"] >= 20 and c["io_create"] >= 20
                                   and c["webhook_rows"] >= 10 and c["list_by_id"] >= 20
                                   and c["tracks_rows"] >= 8
@@ -4126,9 +4551,62 @@ def selftest():
                    expect=over.pop("expect", {"room_composite": 1, "participant": 1}),
                    detail=over.pop("detail", {"publish": [{}]}), **over)
 
+    def layouted_row(**over):
+        """A row shaped like the live-layout leg: one read-back per call in `LAYOUT_CALLS`, the record bracket
+        on either side of them, and the reply each call got.
+
+        `layout_witnessed` reads the tag set, the participant sizes and the settled flags, so a fixture that
+        names the leg without having seated anyone is built by emptying those columns rather than by leaving
+        them absent. The figures themselves are attempt 4's: the accepted values are what the room held, and
+        every over-budget shape files the length the row still carried *after* the refusal, which is the number
+        the leg exists to compare.
+        """
+        sizes = {"apply": 218, "repeat": 218, "escaped": 225, "empty": 205,
+                 "boundary-in": 524482, "boundary-out": 524482, "oversize": 524482,
+                 "escaped-oversize": 524482}
+        big = "field=5 len=524288"
+        bodies = {"apply": '{"layout":"focus-speaker"}',
+                  "repeat": '{"layout":"focus-speaker"}',
+                  "escaped": '{"layout":"\\u003cb\\u003e\\u0026x"}',
+                  "empty": '{"layout":""}',
+                  "boundary-in": big, "boundary-out": big, "oversize": big, "escaped-oversize": big}
+        fields = [["1", "bytes", 15], ["10", "varint", 9], ["11", "varint", 9]]
+        api = [["CreateRoom", 200, {"sid": "RM_aaaa", "name": LAYOUT_ROOM}],
+               ["StartRoomCompositeEgress", 200, {"egress_id": "EG_aaaa"}],
+               # The refusal this leg was written around: no seat, so the lookup in `roomservice.go:281-288`
+               # answers before either engine builds a wrapper or measures a limit.
+               ["UpdateLayout-unseated", 404, {"code": 5, "message": "participant not found"}]]
+        for tag in LAYOUT_TAGS:
+            api.append(["UpdateLayout-" + tag,
+                        200 if tag in ("apply", "repeat", "escaped", "empty", "boundary-in") else 400,
+                        {"egress_id": "EG_aaaa"} if tag == "boundary-in"
+                        else {"code": 3, "message": "layout exceeds metadata limit"}])
+        api += [["UpdateLayout-unknown", 404, {"code": 5, "message": "no such egress"}],
+                ["ListEgress-after-layout", 200, {"items": []}]]
+        figure = [["record-bytes-before-layout", 141],
+                  ["record-bytes-after-layout", 141],
+                  ["record-present", True],
+                  ["record-fields-before-layout", fields],
+                  ["record-fields-after-layout", fields],
+                  ["record-unchanged-by-layout", True],
+                  # A layout is metadata on the room's participant, never on the egress record, so the field
+                  # the caller sent is not findable in the record either engine read.
+                  ["record-carries-layout", False],
+                  ["participant-store-rows", 1],
+                  ["participant-store-holds-egress-id", True],
+                  ["participant-live-rows", 1]]
+        for tag in LAYOUT_TAGS:
+            figure += [["participant-bytes-" + tag, sizes[tag]],
+                       ["participant-settled-" + tag, True],
+                       ["participant-layout-" + tag, bodies[tag]]]
+        return row(leg=LAYOUT_LEG, api=over.pop("api", api),
+                   store_order=over.pop("store_order", figure),
+                   expect=over.pop("expect", {"room_composite": 1, "participant": 0, "track": 0}),
+                   detail=over.pop("detail", {"publish": [{}]}), **over)
+
     twin = ([row(leg="leg%d" % i) for i in range(10)]
             + [held_row(), recorder_row(), rejoin_row(), record_row(), stalled_row(),
-               stopped_row(), streamed_row(), raced_row()])
+               stopped_row(), streamed_row(), raced_row(), layouted_row()])
     # Named by leg, not by offset: the mutations below must keep targeting the leg they grade however
     # many fixtures are added.
     HELD = next(i for i, l in enumerate(twin) if l["leg"] == "held")
@@ -4138,8 +4616,10 @@ def selftest():
     STALL = next(i for i, l in enumerate(twin) if l["leg"] == STALL_LEG)
     STOP = next(i for i, l in enumerate(twin) if l["leg"] == STOP_LEG)
     RACE = next(i for i, l in enumerate(twin) if l["leg"] == RACE_LEG)
+    LAYOUT = next(i for i, l in enumerate(twin) if l["leg"] == LAYOUT_LEG)
     pair = [row(leg="nw%d" % i) for i in range(BATTERY_NO_WORKER_LEGS)]
-    # These fixtures carry the four named legs they grade plus ten numbered ones, so an exemption
+    # These fixtures carry the named legs they grade plus eleven numbered ones, which is
+    # `BATTERY_WORKER_LEGS` -- the floor `leg_sets_present` enforces -- so an exemption
     # filed for a real leg no fixture contains would read `uncompared_exemptions` and every status
     # assertion below would fail for the wrong reason. Prune to the legs the fixtures actually contain
     # and put the rest back on return; the rule itself is graded by `unexercised_exemption_is_not_pass`,
@@ -5596,6 +6076,107 @@ def selftest():
     results["a_record_invisible_to_its_room_is_a_difference"] = (
         receipt["parity"]["%s/egress_keys" % RACE_LEG] == "DIFF"
         and receipt["vacuity"]["race_witnessed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    # ---------------------------- the live-layout leg's instrument ----------------------------
+    # Round VI's leg, guarded the way round V guarded its two. The failure this section exists for is the one
+    # this round actually hit: with no participant seated under the egress identity, every call landed behind
+    # `roomservice.go:281-288`, and a battery of ten refusals per engine read `same` on both columns.
+    lost_layout = [l for i, l in enumerate(copy.deepcopy(twin)) if i != LAYOUT]
+    receipt = {"engines": {"rust": engine(lost_layout), "go": engine(lost_layout),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_battery_without_the_layout_leg_is_not_pass"] = (
+        receipt["vacuity"]["leg_sets_present"] is False
+        and "%s/store_order" % LAYOUT_LEG not in receipt["parity"]
+        and receipt["status"] != "PASS")
+
+    # Every reply refused: the leg ran, both engines agreed, and neither was ever asked to apply a layout. The
+    # API column keeps its shape -- same tags, same order, one code changed -- so only the witness separates
+    # this from a pass.
+    refused = copy.deepcopy(twin)
+    for one in refused:
+        if one["leg"] == LAYOUT_LEG:
+            one["api"] = [[r[0], 404, r[2]] if r[0].startswith("UpdateLayout-") and r[1] == 200 else r
+                          for r in one["api"]]
+    receipt = {"engines": {"rust": engine(refused), "go": engine(refused),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_layout_leg_that_never_reached_the_accepted_path_is_not_pass"] = (
+        receipt["parity"]["%s/api" % LAYOUT_LEG] == "same"
+        and receipt["vacuity"]["layout_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # One shape of eight missing from the read-backs. The leg's claim covers the whole plan, and the seven
+    # rows that survived it are equal on both sides.
+    short_layout = copy.deepcopy(twin)
+    for one in short_layout:
+        if one["leg"] == LAYOUT_LEG:
+            one["store_order"] = jsort(
+                [json.loads(r) for r in one["store_order"]
+                 if str(json.loads(r)[0]) not in ("participant-layout-escaped-oversize",
+                                                  "participant-bytes-escaped-oversize",
+                                                  "participant-settled-escaped-oversize")])
+    receipt = {"engines": {"rust": engine(short_layout), "go": engine(short_layout),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_layout_leg_that_skipped_a_shape_is_not_pass"] = (
+        receipt["parity"]["%s/store_order" % LAYOUT_LEG] == "same"
+        and receipt["vacuity"]["layout_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # A value that was still moving when it was read is not a behaviour figure. `settled` is filed precisely so
+    # this row cannot be graded as an engine disagreeing about timing, and the gate refuses to let a leg whose
+    # reads never stopped moving count as one that measured anything.
+    moving = copy.deepcopy(twin)
+    for one in moving:
+        if one["leg"] == LAYOUT_LEG:
+            one["store_order"] = jsort(
+                [[json.loads(r)[0], False] if str(json.loads(r)[0]).startswith("participant-settled-")
+                 else json.loads(r) for r in one["store_order"]])
+    receipt = {"engines": {"rust": engine(moving), "go": engine(moving),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_layout_read_that_never_settled_is_not_pass"] = (
+        receipt["parity"]["%s/store_order" % LAYOUT_LEG] == "same"
+        and receipt["vacuity"]["layout_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # The blindness plant, the analogue of the empty url column that passed on round V's first battery. Zero
+    # bytes for every tag is what a wrong key prefix, or a seat that never published, files -- and both engines
+    # are equally blind, so the column reads `same` and only this clause can see it.
+    unseen = copy.deepcopy(twin)
+    for one in unseen:
+        if one["leg"] == LAYOUT_LEG:
+            one["store_order"] = jsort(
+                [[json.loads(r)[0], 0] if str(json.loads(r)[0]).startswith("participant-bytes-")
+                 else json.loads(r) for r in one["store_order"]])
+    receipt = {"engines": {"rust": engine(unseen), "go": engine(unseen),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_layout_participant_that_was_never_in_the_store_is_not_pass"] = (
+        receipt["parity"]["%s/store_order" % LAYOUT_LEG] == "same"
+        and receipt["vacuity"]["layout_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # And the finding the leg is written for: a port that also writes the caller's layout onto the egress
+    # record. The room holds the same metadata on both sides, so the API and the participant rows agree, and the
+    # only thing that moves is the bracket this leg reads on either side of its own calls.
+    rewrote_record = copy.deepcopy(twin)
+    rewrote_record[LAYOUT]["store_order"] = jsort(
+        [["record-unchanged-by-layout", False], ["record-carries-layout", True],
+         ["record-bytes-after-layout", 158], ["record-fields-after-layout",
+                                              [["1", "bytes", 15], ["10", "varint", 9],
+                                               ["11", "varint", 9], ["18", "varint", 10]]]]
+        + [json.loads(r) for r in twin[LAYOUT]["store_order"]
+           if str(json.loads(r)[0]) not in ("record-unchanged-by-layout", "record-carries-layout",
+                                            "record-bytes-after-layout", "record-fields-after-layout")])
+    receipt = {"engines": {"rust": engine(rewrote_record), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_layout_written_to_the_egress_record_is_a_difference"] = (
+        receipt["parity"]["%s/store_order" % LAYOUT_LEG] == "DIFF"
+        and receipt["vacuity"]["layout_witnessed"] is True
         and receipt["status"] == "PASS_WITH_DIFF")
 
     # And the figure the leg was written to find: one event delivered twice has to read as a difference on
