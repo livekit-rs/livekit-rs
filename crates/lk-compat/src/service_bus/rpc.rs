@@ -265,7 +265,6 @@ impl CallOptions {
 
 #[derive(Clone, Copy)]
 struct CallTiming {
-    deadline: Instant,
     expiry_ns: i64,
     sent_at_ns: i64,
 }
@@ -277,6 +276,7 @@ struct CallSubscriptions {
 struct CallState<'a> {
     subscriptions: &'a mut CallSubscriptions,
     local_call: Option<&'a mut LocalCall>,
+    published: Option<oneshot::Sender<()>>,
 }
 pub struct RpcClient {
     bus: RpcBus,
@@ -576,6 +576,9 @@ impl RpcClient {
         let mut local_call = local
             .as_ref()
             .map(|client| client.request(&id, spec.require_claim));
+        // Lets the pre-publish bound below stand down once Publish returns, so the
+        // wait that follows is bounded by the later stamp `call` takes post-publish.
+        let (published, publishing) = oneshot::channel::<()>();
         // This state machine contains both local and Redis subscription/claim
         // branches. Heap-own it once, so tracing/typed callers and public HTTP
         // wrappers do not inline its maximum frame at every poll layer.
@@ -584,7 +587,6 @@ impl RpcClient {
             raw,
             &id,
             CallTiming {
-                deadline,
                 expiry_ns,
                 sent_at_ns,
             },
@@ -592,6 +594,7 @@ impl RpcClient {
             CallState {
                 subscriptions: &mut subscriptions,
                 local_call: local_call.as_mut(),
+                published: (!self.bus.is_local()).then_some(published),
             },
         ));
         let result = if self.bus.is_local() {
@@ -604,7 +607,7 @@ impl RpcClient {
                 biased;
                 _=options.cancel.cancelled()=>Err(RpcError::canceled()),
                 _=self.close.cancelled()=>Err(RpcError::closed()),
-                _=tokio::time::sleep_until(deadline.into())=>Err(RpcError::timed_out()),
+                _=setup_bound(deadline, publishing)=>Err(RpcError::timed_out()),
                 result=call=>result,
             }
         };
@@ -632,12 +635,9 @@ impl RpcClient {
         let CallState {
             subscriptions,
             mut local_call,
+            mut published,
         } = state;
-        let CallTiming {
-            deadline,
-            expiry_ns,
-            sent_at_ns,
-        } = timing;
+        let CallTiming { expiry_ns, sent_at_ns } = timing;
         // Redis preserves its original per-call registrations and codec path.
         // Local maps were installed into the already-ready persistent client.
         if local_call.is_none() {
@@ -662,18 +662,16 @@ impl RpcClient {
                 None
             };
         }
-        let sent_at = if self.bus.is_local() {
-            sent_at_ns
-        } else {
-            unix_ns()
-        };
-        if !self.bus.is_local() && expiry_ns <= sent_at {
+        // Source stamps SentAt and Expiry from the one time.Now() it takes before
+        // publishing (pkg/client/rpc.go:98-107), so a handler is given the requested
+        // timeout, not that timeout minus however long this client spent publishing.
+        if !self.bus.is_local() && expiry_ns <= sent_at_ns {
             return Err(RpcError::timed_out());
         }
         let request = pb::Request {
             request_id: id.into(),
             client_id: self.client_id.clone(),
-            sent_at,
+            sent_at: sent_at_ns,
             expiry: expiry_ns,
             multi: false,
             raw_request: raw,
@@ -682,19 +680,20 @@ impl RpcClient {
             ..Default::default()
         };
         self.bus.publish(&spec.request_channel(), &request).await?;
-        // Source creates its method timeout context after synchronous Publish.
-        // An inherited absolute caller deadline still wins. Advertised expiry
-        // above remains the original pre-publish value, never reminted.
-        let deadline = if self.bus.is_local() {
-            let timeout = Instant::now()
-                .checked_add(options.timeout)
-                .ok_or_else(|| RpcError::new("invalid_argument", "request timeout overflow"))?;
-            options
-                .deadline
-                .map_or(timeout, |parent| parent.min(timeout))
-        } else {
-            deadline
-        };
+        // Source creates its method timeout context after synchronous Publish, so the
+        // caller's own bound sits one publish past the expiry it just advertised and a
+        // handler answering at that expiry is adopted rather than losing the race to a
+        // locally fabricated timeout. An inherited absolute caller deadline still wins,
+        // and the advertised expiry above stays the original pre-publish value.
+        if let Some(published) = published.take() {
+            let _ = published.send(());
+        }
+        let timeout = Instant::now()
+            .checked_add(options.timeout)
+            .ok_or_else(|| RpcError::new("invalid_argument", "request timeout overflow"))?;
+        let deadline = options
+            .deadline
+            .map_or(timeout, |parent| parent.min(timeout));
         let (mut local_responses, mut local_claims) = match local_call.as_mut() {
             Some(call) => (Some(&mut call.responses), call.claims.as_mut()),
             None => (None, None),
@@ -732,15 +731,16 @@ impl RpcClient {
                 }
             };
             if !selected.handling {
-                self.bus
-                    .publish(
-                        &spec.claim_channel(),
-                        &pb::ClaimResponse {
-                            request_id: id.into(),
-                            server_id: selected.server,
-                        },
-                    )
-                    .await?;
+                let grant = pb::ClaimResponse {
+                    request_id: id.into(),
+                    server_id: selected.server,
+                };
+                let claim_channel = spec.claim_channel();
+                tokio::select! {
+                    biased;
+                    _=tokio::time::sleep_until(deadline.into())=>return Err(RpcError::timed_out()),
+                    granted=self.bus.publish(&claim_channel, &grant)=>granted?,
+                };
             }
         }
         loop {
@@ -753,12 +753,13 @@ impl RpcClient {
                     bytes=local_responses.as_mut().expect("local response map").recv()=>bytes.ok_or(TransportError::Disconnected)?,
                 }
             } else {
-                subscriptions
-                    .responses
-                    .as_mut()
-                    .expect("response registered")
-                    .recv()
-                    .await?
+                // Cancellation and client close stay with the caller; only the method
+                // bound stamped after Publish lives here.
+                tokio::select! {
+                    biased;
+                    _=tokio::time::sleep_until(deadline.into())=>return Err(RpcError::timed_out()),
+                    bytes=subscriptions.responses.as_mut().expect("response registered").recv()=>bytes?,
+                }
             };
             let response = received_response_for_bus(&self.bus, &bytes)?;
             if response.message.request_id == id {
@@ -1746,6 +1747,19 @@ fn received_response(bytes: &[u8], limits: wire::WireLimits) -> Result<ReceivedR
 pub(crate) fn capture_expiry_ns(deadline: Instant) -> i64 {
     let now = Instant::now();
     wire_expiry_ns(now, unix_ns(), deadline, None)
+}
+
+/// psrpc bounds the two halves of a call apart: subscribing and publishing run under
+/// the caller's context, and the method timer is only created once Publish returns
+/// (pkg/client/rpc.go:136-141). When the publish signal arrives this stops resolving,
+/// leaving the later post-publish bound to own the response wait.
+async fn setup_bound(deadline: Instant, published: oneshot::Receiver<()>) {
+    tokio::pin!(published);
+    tokio::select! {
+        biased;
+        _=published=>std::future::pending::<()>().await,
+        _=tokio::time::sleep_until(deadline.into())=>{},
+    }
 }
 
 fn call_expiry_ns(

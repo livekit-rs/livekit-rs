@@ -516,3 +516,104 @@ fn caller_monotonic_deadline_without_wire_cap_still_limits_published_expiry() {
     );
     assert_eq!(call_expiry_ns(now, wall, timeout, Some(now), None), wall);
 }
+
+/// Source keeps two different bounds on a unary call: the caller's context covers
+/// subscribing and publishing, and the method timer is only created once `Publish`
+/// returns (psrpc `pkg/client/rpc.go:136-141`). Standing the first one down at that
+/// instant is what stops the client's own timeout from landing on the expiry it
+/// advertised, which is the race a recorder answering at its deadline can win.
+#[tokio::test]
+async fn pre_publish_bound_stands_down_once_publish_returns() {
+    let (published, waiting) = oneshot::channel::<()>();
+    let bound = tokio::spawn(setup_bound(
+        Instant::now() + Duration::from_millis(20),
+        waiting,
+    ));
+    published.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), bound).await.is_err(),
+        "a bound taken before Publish must not fire once the request is on the wire"
+    );
+}
+
+#[tokio::test]
+async fn pre_publish_bound_holds_a_call_that_never_reaches_publish() {
+    let (published, waiting) = oneshot::channel::<()>();
+    let started = Instant::now();
+    let bound = tokio::spawn(setup_bound(started + Duration::from_millis(20), waiting));
+    tokio::time::timeout(Duration::from_secs(2), bound)
+        .await
+        .expect("a stuck subscription cannot leave the caller unbounded")
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(20));
+    drop(published);
+}
+
+/// The non-local branch dials a real broker, so this is a dedicated-fixture test like
+/// the one above it: `is_local()` is a variant tag on `RpcBus`, and no in-process
+/// transport reaches the stamping under test.
+#[tokio::test]
+#[ignore = "requires dedicated IO_RPC_TEST_REDIS_URL Redis broker"]
+async fn actual_redis_attempt_advertises_the_whole_configured_timeout() {
+    use super::super::redis_transport::TransportLimits;
+    let url = std::env::var("IO_RPC_TEST_REDIS_URL").expect("dedicated broker URL");
+    let limits = TransportLimits {
+        wire: wire::WireLimits {
+            encoded_bytes: 1024 * 1024,
+            decompressed_bytes: 1024 * 1024,
+        },
+        compression: wire::CompressionPolicy::default(),
+        inbox_messages: 64,
+        subscriptions: 32,
+        commands: 16,
+        io_timeout: Duration::from_secs(2),
+    };
+    let transport = RedisTransport::connect(&url, limits).await.unwrap();
+    let bus = RpcBus::from(transport.clone());
+    let spec = MethodSpec {
+        service: "AttemptStampingFixture".into(),
+        method: "Call".into(),
+        topics: vec![rtc_core::ids::new_sid("run_")],
+        require_claim: false,
+        queue: false,
+    };
+    let client = Arc::new(RpcClient::new(transport.clone(), 2).unwrap());
+    let timeout = Duration::from_millis(750);
+    let started = Instant::now();
+    let request_channel = spec.request_channel();
+    let call = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let options = CallOptions::new(timeout);
+            client
+                .unary::<String, String>(&spec, &"nobody answers".to_owned(), options)
+                .await
+        }
+    });
+    let mut observer = bus
+        .subscribe::<pb::Request>(&request_channel, false)
+        .await
+        .unwrap();
+    let raw = tokio::time::timeout(Duration::from_secs(2), observer.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = wire::decode::<pb::Request>(&raw, limits.wire).unwrap().message;
+    // One stamp feeds both fields, so the handler is given the timeout the policy
+    // asked for. Stamping SentAt again at publish shortens every attempt by however
+    // long the client's own publish took, and that deficit is the whole margin the
+    // caller had left between the expiry it advertised and its own timeout.
+    assert_eq!(
+        request.expiry - request.sent_at,
+        timeout.as_nanos() as i64,
+        "published wire pair must carry the configured timeout, not that timeout minus the publish"
+    );
+    let error = call.await.unwrap().unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.message.as_str()),
+        ("deadline_exceeded", "request timed out"),
+        "an unanswered attempt ends on the caller's own bound, which now sits past the advertised expiry"
+    );
+    assert!(started.elapsed() >= timeout);
+    client.close();
+}
