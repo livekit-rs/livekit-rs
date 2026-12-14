@@ -232,6 +232,75 @@ def stop_leg_modes(stop_rooms, modes):
     return (STOP_LEG,)
 
 
+# The stream-update leg. The same handler service, the other method on it: the probe arms an
+# `UpdateStream` topic on any room whose name starts with this prefix and takes its answer shape from the
+# rest of the name. `unregistered` is a shape the stop leg has no analogue for, because it is not an
+# answer the worker gives but a topic it never opens -- the state a recorder of an older build leaves a
+# server in, and the only one of the four whose body comes from the client rather than the handler.
+STREAM_PREFIX = "ae-stream-"
+STREAM_MODES = ("answer", "ended", "ended-error", "error", "silent", "unregistered")
+# The two whose record is finished before the update is asked about: same handler answers as the live
+# `answer`/`error` pair, opposite side of the pinned status switch.
+STREAM_TERMINAL_MODES = ("ended", "ended-error")
+# The shapes that arm the topic, which are exactly the ones whose handler can be reached. The leg's claim
+# covers all six, so a witness that shows five requests and six arms is the one that proves the sixth
+# shape was run rather than forgotten.
+STREAM_ARMED_MODES = tuple(m for m in STREAM_MODES if m != "unregistered")
+STREAM_ROOMS = {mode: STREAM_PREFIX + mode for mode in STREAM_MODES}
+STREAM_LEG = "update-stream-on-live-egress"
+# The output the leg adds and drops. One url, fixed text, so the `stream_urls` column is a figure about
+# what each server reports back rather than about a random host -- and it carries a stream key in the
+# position a real rtmp url puts one, which is what the oracle's own log redaction (`redactedStreamUrls`,
+# egress.go:323-329) is for. Nothing in the graded bodies may echo it redacted or rewritten.
+STREAM_URL = "rtmp://stream.example.invalid/app/ll-secret-0123456789"
+# Patience for one `UpdateStream`, for the reason STOP_TIMEOUT carries: the widest ladder either engine
+# can walk on a handler method is three attempts, and a bound below that files the harness's impatience as
+# one engine's answer. The public call itself carries a stream url, so nothing here can be confused with
+# the stop leg's records even when both run in one room block.
+STREAM_TIMEOUT = 180
+
+
+def stream_urls_of(payload):
+    """The stream outputs a body reports, as [url, status] pairs, from either wire shape.
+
+    This exists because the leg's first version read `payload["items"][*]["streamResults"]`, which is
+    structurally incapable of matching anything this harness records: a public `UpdateStream` answers a bare
+    `EgressInfo` with no `items` wrapper at all, and both engines' Twirp JSON spells the field
+    `stream_results` (measured on the first round V battery, where every one of the thirteen rows came back
+    `[]` on both sides -- a green column carrying no evidence, the same failure class as round IV's
+    `race_witnessed` gate). Reading both spellings and both wrappers is what makes the column a measurement;
+    the selftest grades this function directly so a future regression shows up as a failed guard rather than
+    as a quiet empty list.
+    """
+    if not isinstance(payload, dict):
+        return []
+    items = payload.get("items")
+    infos = items if isinstance(items, list) else [payload]
+    rows = []
+    for it in infos:
+        if not isinstance(it, dict):
+            continue
+        for s in it.get("stream_results") or it.get("streamResults") or []:
+            if isinstance(s, dict):
+                rows.append([s.get("url"), s.get("status")])
+    # Structured pairs, not pre-encoded strings: the leg files `[label, pairs]` rows and `compare` puts the
+    # whole column through `jsort`, so encoding here would double-wrap the value and make the filed receipt
+    # unreadable. Sorted so a recorder that reports its outputs in a different order is not a difference.
+    return sorted(rows, key=lambda r: (str(r[0]), str(r[1])))
+
+
+def stream_leg_modes(stream_rooms, modes):
+    """Which stream leg the worker's own report entitles this run to grade.
+
+    Same rule as `stop_leg_modes`, including the reason a partial table is not a leg: the claim is about
+    what each server publishes on the handler topic for *every* shape a recorder leaves it with, and three
+    shapes filed under a name that says four is a claim about the missing one that nobody tested.
+    """
+    if list(stream_rooms) != [STREAM_PREFIX] or sorted(modes or []) != list(STREAM_MODES):
+        return ()
+    return (STREAM_LEG,)
+
+
 # The write-ordering leg. Both pinned servers register a record *after* their recorder has answered the
 # launch (Go `pkg/service/egress.go` `startEgress` calls `s.io.CreateEgress` on the returned info; the
 # port's `crates/lk-compat/src/workers/egress.rs` issues its create once its ladder resolves), and the
@@ -267,14 +336,15 @@ def race_leg_modes(race_rooms, modes):
 WORKER_LEGS = ("rust", "go")
 LEG_NAMES = WORKER_LEGS + ("rust-no-worker", "go-no-worker")
 
-# What one full battery files per engine kind, and what the selftest fixtures mirror: seventeen legs on an
+# What one full battery files per engine kind, and what the selftest fixtures mirror: eighteen legs on an
 # engine with a worker, three on one without (`create-without-worker`, `reattach-worker` and
-# `auto-egress-no-launcher`). Either refusal leg is an eighteenth, and `refusal_leg_modes` lets exactly one
+# `auto-egress-no-launcher`). Either refusal leg is a nineteenth, and `refusal_leg_modes` lets exactly one
 # of them register, so they sit above this floor rather than inside it. The sixteenth is
-# `stop-live-egress`, which `stop_leg_modes` registers only for a worker that arms its handler service, and
-# the seventeenth is `update-before-create`, which `race_leg_modes` registers only for a worker that serves
-# both write orderings.
-BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 17, 3
+# `stop-live-egress`, which `stop_leg_modes` registers only for a worker that arms its handler service, the
+# seventeenth is `update-before-create`, which `race_leg_modes` registers only for a worker that serves
+# both write orderings, and the eighteenth is `update-stream-on-live-egress`, which `stream_leg_modes`
+# registers only for a worker that arms its update topic and serves all six shapes.
+BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 18, 3
 
 # The stalled-sink leg. One webhook for one room is held this long before the sink answers 200, so the
 # figure the leg grades is how many POSTs the endpoint received for a single event, which is a count the
@@ -1330,6 +1400,9 @@ class Engine:
         # races its own create, and a run that overrides it reports the leg as not run instead of grading
         # the ordering against a worker that never forced it.
         self.env.update(WORKER_RACE_ROOM=os.environ.get("WORKER_RACE_ROOM", RACE_PREFIX))
+        # And the same for the second handler method: armed by default so the graded battery is the one
+        # that drives an update against a live record, and an override reports the leg as not run.
+        self.env.update(WORKER_STREAM_ROOM=os.environ.get("WORKER_STREAM_ROOM", STREAM_PREFIX))
 
     # ---------- lifecycle -------------------------------------------------
     def launch(self, name, command, log_name, extra_env=None):
@@ -1541,6 +1614,17 @@ class Engine:
         out = set()
         for row in self.rows("ready"):
             out.update(str(m) for m in (row.get("stop_modes") or []))
+        return sorted(out)
+
+    def stream_room(self):
+        """The room prefix this worker armed its UpdateStream topic on, from its own `ready` row."""
+        return sorted({str(row.get("stream_room") or "") for row in self.rows("ready")}) or [""]
+
+    def stream_modes(self):
+        """Which stream answers this worker says it can give, from its own `ready` row."""
+        out = set()
+        for row in self.rows("ready"):
+            out.update(str(m) for m in (row.get("stream_modes") or []))
         return sorted(out)
 
     def race_room(self):
@@ -2114,6 +2198,13 @@ class Engine:
                # Only the stop leg populates these; an empty column on both sides reads `same`.
                "stops": detail.pop("stops", []),
                "stop_register": detail.pop("stop_register", []),
+               # The same three witnesses for the second handler method. `stream_series` is deliberately
+               # left in `detail`: it carries wall, which is a threshold figure the gates read, not a
+               # column two engines are asked to agree on.
+               "streams": detail.pop("streams", []),
+               "stream_register": detail.pop("stream_register", []),
+               "stream_urls": jsort(detail.pop("stream_urls", [])),
+               "stream_status": jsort(detail.pop("stream_status", [])),
                # And only the ordering leg populates these: the worker's own witness that it raced the
                # create, and what the broker holds for the record afterwards.
                "race": jsort(detail.pop("race", [])),
@@ -2277,6 +2368,27 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                               "run it with WORKER_STOP_ROOM unset (the default) rather than a prefix or "
                               "a table the probe does not honour"
                               % (STOP_PREFIX, ", ".join(STOP_MODES))})
+            # --- C368-ll. `API:Egress.UpdateStream` is the public method the ledger still carries as an
+            # open audit with every verification level NOT_RUN, and the reason is structural: the probe
+            # worker embedded `UnimplementedEgressHandlerServer`, so no battery in this programme has ever
+            # had a recorder that answered an update. The worker now serves the method in four shapes --
+            # the report-then-answer a recorder makes, a refusal, a claim nobody answers, and a launch that
+            # never armed the topic -- which grades the proxy's status switch on a second method, the
+            # ladder on a call that has no timeout remap, and whether a result update arriving through the
+            # API reaches the store and the listing the way the recorder's own series does.
+            if STREAM_LEG in stream_leg_modes(engine.stream_room(), engine.stream_modes()):
+                engine.leg(STREAM_LEG, {"room_composite": 6, "participant": 0, "track": 0},
+                           lambda: leg_stream(engine), hold=True)
+            else:
+                engine.report.setdefault("legs_not_run", []).append({
+                    "leg": STREAM_LEG,
+                    "worker_stream_room": engine.stream_room(),
+                    "worker_stream_modes": engine.stream_modes(),
+                    "reason": "the leg grades an update against a live record in four handler shapes plus "
+                              "two the record never sees, which needs a worker that arms its update topic "
+                              "on %r and serves all of %s; run it with WORKER_STREAM_ROOM unset (the "
+                              "default) rather than a prefix or a table the probe does not honour"
+                              % (STREAM_PREFIX, ", ".join(STREAM_MODES))})
             # --- C368-kk. The second item of `advanceable_gaps`: the create and the update were only ever
             # graded in the order the server chooses. The worker can now report a status for a launch
             # before it answers it, which puts the update in front of the registration and leaves the
@@ -2685,6 +2797,127 @@ def leg_stop(engine):
     out["stop_register"] = jsort([[r.get("kind"), r.get("mode"), r.get("phase")]
                                   for r in engine.rows()
                                   if r.get("phase") in ("stop_register", "stop_register_failed")])
+    return out
+
+
+def leg_stream(engine):
+    """Add or drop an output on a record that is still running, once per shape the handler leaves open.
+
+    The stop leg proved the server asks its recorder before it reads the status it already has. This leg
+    asks the same question of the *other* method on that service, for two reasons. The pinned proxy for it
+    shares Stop's status switch but not its timeout remap -- `egress.go:371-377` converts an unanswered
+    stop into a timeout in a deferred closure, and the update above it has no such defer -- so a port that
+    factors the two together gives one of them the wrong body. And the method is deprecated-but-mapped:
+    the ledger's `API:Egress.UpdateStream` row is open with every verification level NOT_RUN, because no
+    committed leg ever had a witness that answered it.
+
+    Four rooms, four shapes, none of them a repeat of the stop leg's. `answer` is a recorder that reports
+    the new output list through IOInfo before it replies, which is the only way this battery can see a
+    result update land in the store from the API side rather than from the recorder's own series. `error`
+    is a refusal, which the proxy re-reports verbatim while the record is live and replaces with its own
+    invalid-status verdict once the record has ended -- the pair of bodies the status switch decides.
+    `silent` is a claim nobody answers. `unregistered` is the one shape with no handler at all: the launch
+    accepted the job and never armed the update topic, so the request has nowhere to go and every body an
+    operator gets is the client's own complaint about it.
+
+    Nothing here validates the request against the record's outputs, because neither pinned proxy does:
+    the composite launches carry file outputs while the update adds stream urls, which is exactly the
+    unmolested pass-through the leg is about. An engine that refused a stream output on a file-only job
+    would be reporting a rule the oracle does not have, and the body it answers with would say so.
+    """
+    out = {"api": [], "streams": [], "stream_series": [], "stream_register": [],
+           "stream_urls": [], "stream_status": []}
+    T = engine.twirp
+
+    def launched(room):
+        return [r["egress_id"] for r in engine.entered() if r.get("room_name") == room]
+
+    egress_ids = {}
+    for mode in STREAM_MODES:
+        room = STREAM_ROOMS[mode]
+        out["api"].append(["CreateRoom-" + mode,
+                           *T("RoomService", "CreateRoom", {"name": room})])
+        out["api"].append(["StartRoomCompositeEgress-" + mode, *T(
+            "Egress", "StartRoomCompositeEgress", {
+                "roomName": room, "preset": "H264_720P_30",
+                "fileOutputs": [{"filepath": "stream/%s.ogg" % mode}]})])
+        engine.wait(lambda: bool(launched(room)), "record launched in " + room, 60)
+        egress_ids[mode] = launched(room)[-1]
+        if mode in STREAM_TERMINAL_MODES:
+            # The recorder reported this record finished, twice, before it answered the launch -- active
+            # and then terminal -- so the state the status switch is about to read is already in the store
+            # and the ordinary series will not undo it.
+            engine.wait(lambda: [r for r in engine.rows("io_update")
+                                 if r["egress_id"] == egress_ids[mode]
+                                 and r.get("kind") == "stream-end"
+                                 and r.get("status") == "EGRESS_COMPLETE"],
+                        "record of %s written terminal" % room, 60)
+        else:
+            engine.wait(lambda: [r for r in engine.rows("io_update")
+                                 if r["egress_id"] == egress_ids[mode]
+                                 and r.get("status") == "EGRESS_ACTIVE"],
+                        "record of %s reached EGRESS_ACTIVE" % room, 60)
+
+    for mode in STREAM_MODES:
+        eid = egress_ids[mode]
+        started = time.monotonic()
+        status, payload = T("Egress", "UpdateStream",
+                            {"egressId": eid, "addOutputUrls": [STREAM_URL]},
+                            timeout=STREAM_TIMEOUT)
+        out["api"].append(["UpdateStream-" + mode, status, payload])
+        out["stream_series"].append([mode, round(time.monotonic() - started, 3), sorted(
+            str(r.get("wire_budget_ns")) for r in engine.rows("stream")
+            if r.get("mode") == mode)])
+        out["stream_urls"].append([mode + "-after-add", stream_urls_of(payload)])
+        # Then what the record looks like to anyone who asks for it afterwards: the status the switch will
+        # read on the next call, and whether the update the caller just made is in the stored object at
+        # all. For `answer` this is the whole point -- a recorder reported a new output list through
+        # IOInfo, so the listing has to carry it -- and for the other shapes it witnesses that a call which
+        # never reached a handler changed nothing.
+        status2, listed = T("Egress", "ListEgress", {"egressId": eid})
+        out["api"].append(["ListEgress-streamed-" + mode, status2, listed])
+        out["stream_urls"].append([mode + "-listed", stream_urls_of(listed)])
+        out["stream_status"].append([mode, sorted(
+            str(it.get("status")) for it in (listed.get("items") or [])
+            if isinstance(it, dict))])
+        if mode == "answer":
+            # The same recorder, asked to drop what it just added: the second reply is the one that shows
+            # whether a server answers with what its recorder reported or with something it assembled from
+            # the request.
+            again = time.monotonic()
+            status, payload = T("Egress", "UpdateStream",
+                                {"egressId": eid, "removeOutputUrls": [STREAM_URL]},
+                                timeout=STREAM_TIMEOUT)
+            out["api"].append(["UpdateStream-answer-remove", status, payload])
+            out["stream_series"].append(["answer-remove", round(time.monotonic() - again, 3), sorted(
+                str(r.get("wire_budget_ns")) for r in engine.rows("stream")
+                if r.get("mode") == mode and r.get("attempt") == 2)])
+            out["stream_urls"].append(["answer-remove-after", stream_urls_of(payload)])
+
+    # Two records no launch ever made, which is the reload's own half of the switch: the first has a name
+    # the store has never heard, the second has no name at all, and the topic string a server builds for
+    # an empty id is the one part of this call neither engine was ever graded on.
+    for label, eid in (("unknown", "ae-stream-no-such-record"), ("empty", "")):
+        started = time.monotonic()
+        status, payload = T("Egress", "UpdateStream",
+                            {"egressId": eid, "addOutputUrls": [STREAM_URL]},
+                            timeout=STREAM_TIMEOUT)
+        out["api"].append(["UpdateStream-" + label, status, payload])
+        out["stream_series"].append([label, round(time.monotonic() - started, 3), ""])
+
+    # What each server actually put on the handler topic, per shape and per ordinal, with the deadline the
+    # request carried -- the same three figures the stop leg grades, on a method whose ladder nobody has
+    # watched before. `streams` stays empty for `unregistered` by construction, which is the witness.
+    mine = set(egress_ids.values())
+    out["streams"] = jsort([[r.get("mode"), r.get("attempt"), r.get("has_deadline"),
+                             r.get("add_urls"), r.get("remove_urls")]
+                            for r in engine.rows("stream") if r.get("egress_id") in mine])
+    # Whether each launch armed the update topic. A leg whose registrations all failed would still file a
+    # full `streams` column from the shapes that did arm, so the arm is witnessed per kind.
+    out["stream_register"] = jsort([[r.get("kind"), r.get("mode"), r.get("phase")]
+                                   for r in engine.rows()
+                                   if r.get("phase") in ("stream_register", "stream_register_failed",
+                                                          "stream_no_register")])
     return out
 
 
@@ -3273,6 +3506,7 @@ def compare(receipt):
                           "list_by_id", "webhook_per_egress", "webhook_counts", "stats",
                           "wire", "neg", "answer_order", "mid", "tracks", "tracks_live",
                           "retain", "store_order", "stops", "stop_register",
+                          "streams", "stream_register", "stream_urls", "stream_status",
                           "race", "egress_keys",
                           "expect", "delta", "record"):
                 key = "%s/%s" % (leg, field)
@@ -3325,6 +3559,7 @@ def compare(receipt):
     stalled = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STALL_LEG]
     stoppers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STOP_LEG]
     racers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == RACE_LEG]
+    streamers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STREAM_LEG]
     receipt["vacuity"] = {
         # The counts are the battery's own shape, named in one place (`BATTERY_*`) and mirrored by the
         # fixtures the guards mutate: sixteen legs on each engine that has a worker, three on each engine
@@ -3364,6 +3599,38 @@ def compare(receipt):
             and any('"kind": "stop"' in r and '"status": "EGRESS_ENDING"' in r
                     for r in (l.get("io_update") or []))
             for _, l in stoppers),
+        # The stream leg's own version of the same instrument, with one arm the stop leg has no use for:
+        # the shape whose witness is that the recorder saw *nothing*. `unregistered` arms no topic, so it
+        # must appear in the arm column and be absent from the request column, and if the leg forgot that
+        # distinction the whole four-shape claim would silently be a three-shape one. Everything else is
+        # read the way `stop_witnessed` reads it -- one request per armed shape at minimum, the arm itself
+        # witnessed per kind, and the store write the answering recorder owes.
+        "stream_witnessed": len(streamers) == 2 and all(
+            sorted({str(json.loads(r)[0]) for r in (l.get("streams") or [])})
+            == list(STREAM_ARMED_MODES)
+            and all(json.loads(r)[1] >= 1 for r in l["streams"])
+            and sorted(json.loads(r)[1] for r in (l.get("stream_register") or []))
+            == sorted(STREAM_MODES)
+            and all(json.loads(r)[2] == ("stream_no_register" if json.loads(r)[1] == "unregistered"
+                                         else "stream_register") for r in l["stream_register"])
+            # The thirteen read-back sites have to be filed. Whether they hold urls is the parity question --
+            # a port that lost its recorder's stream outputs differs on the column, and must not be graded
+            # here as "the leg never ran" -- so this asks only that the thirteen sites exist, which is what
+            # separates a measured empty answer from the reader that silently returned `[]` for all of them
+            # on the first round V battery.
+            and {str(json.loads(r)[0]) for r in (l.get("stream_urls") or [])} ==
+                {("%s-after-add" % m) for m in STREAM_MODES}
+                | {("%s-listed" % m) for m in STREAM_MODES} | {"answer-remove-after"}
+            and any('"kind": "stream"' in r and '"status": "EGRESS_ACTIVE"' in r
+                    for r in (l.get("io_update") or []))
+            and sum(1 for r in (l.get("io_update") or []) if '"kind": "stream-end"' in r) >= 4
+            for _, l in streamers)
+            # Pair-level, because the blindness this catches is identical on both sides: the witness answers
+            # `answer` with one ACTIVE stream output, so a battery in which *neither* engine reported a
+            # single url is the harness failing to read its own bodies, not two ports agreeing. That is
+            # precisely what the first round V battery filed -- thirteen empty rows per engine behind a
+            # green column -- and a per-engine clause cannot see it, since each side is equally empty.
+            and any(json.loads(r)[1] for _, l in streamers for r in (l.get("stream_urls") or [])),
         # The ordering leg is the only place a recorder reports before its server has registered the
         # record. Its instrument is the worker's own row for the write plus the broker read that follows:
         # a leg in which the knob was ignored would file two empty columns and read `same` about nothing,
@@ -3774,6 +4041,69 @@ def selftest():
                                                 "items": ['{"i":%d}' % i for i in range(4)]}}),
                    detail=over.pop("detail", detail), **over)
 
+    def streamed_row(**over):
+        """A row shaped like the stream leg: one handler request per armed shape, the arm witness for all
+        six, and the two writes each terminal record reported before its launch was answered.
+
+        Mirrors `stopped_row` for the second handler method, including the shape the stop fixture has no
+        equivalent for: `unregistered` appears in the arm column and not in the request column, which is
+        the distinction the leg's fourth claim rests on. The attempts mirror the same ladder, and the
+        remove-call's second ordinal is filed for `answer` because that is the only shape the leg asks
+        twice.
+        """
+        ids = ["EG_fixture_w", "EG_fixture_x", "EG_fixture_y", "EG_fixture_z",
+               "EG_fixture_a1", "EG_fixture_a2"]
+        detail = {"publish": [{}], "tail": tail_fixture(ids),
+                  "stream_series": [["answer", 0.4, "['*']"],
+                                    ["answer-remove", 0.3, "['*']"],
+                                    ["ended", 0.4, "['*']"], ["ended-error", 0.5, "['*']"],
+                                    ["error", 11.2, "['*', '*', '*']"],
+                                    ["silent", 15.3, "['*', '*', '*']"],
+                                    ["unregistered", 15.4, "[]"], ["unknown", 15.2, "[]"],
+                                    ["empty", 0.1, "[]"]]}
+        io_update = ['{"egress_id": "EG_fixture_w", "kind": "stream", "status": "EGRESS_ACTIVE"}']
+        io_update += ['{"egress_id": "EG_fixture_%s", "kind": "room_composite", "status": '
+                      '"EGRESS_ACTIVE"}' % n for n in ("x", "y", "z")]
+        # The two terminal records each wrote twice before their launch was answered, which is the shape
+        # the switch's other arm is graded on; a fixture that files one write per record would not be
+        # shaped like the leg.
+        io_update += ['{"egress_id": "EG_fixture_%s", "kind": "stream-end", "status": "%s"}'
+                      % (n, s) for n in ("a1", "a2")
+                      for s in ("EGRESS_ACTIVE", "EGRESS_COMPLETE")]
+        streams = jsort([["answer", 1, True, 1, 0], ["answer", 2, True, 0, 1],
+                         ["ended", 1, True, 1, 0], ["ended-error", 1, True, 1, 0],
+                         ["error", 1, True, 1, 0], ["error", 2, True, 1, 0],
+                         ["error", 3, True, 1, 0], ["silent", 1, True, 1, 0],
+                         ["silent", 2, True, 1, 0], ["silent", 3, True, 1, 0]])
+        stream_register = jsort([["room_composite", m, "stream_register"]
+                                 for m in STREAM_ARMED_MODES]
+                                + [["room_composite", "unregistered", "stream_no_register"]])
+        # Shaped like what the leg now records: the recorder's own reply is the only place a stream output
+        # exists, so `answer` carries the added url ACTIVE (both in the reply and in what the store then
+        # lists), FINISHED after the drop, and every shape whose call never reached a handler -- or whose
+        # record had already ended -- reads empty. A fixture that files thirteen empty rows would keep
+        # passing on the dead extractor this replaces.
+        stream_urls = jsort(
+            [[m + "-after-add",
+              [[STREAM_URL, "ACTIVE"]] if m == "answer" else []] for m in STREAM_MODES]
+            + [[m + "-listed",
+                [[STREAM_URL, "ACTIVE"]] if m == "answer" else []] for m in STREAM_MODES]
+            + [["answer-remove-after", [[STREAM_URL, "FINISHED"]]]])
+        stream_status = jsort([[m, ["EGRESS_COMPLETE"]] for m in STREAM_TERMINAL_MODES]
+                              + [[m, ["EGRESS_ACTIVE"]] for m in STREAM_MODES
+                                 if m not in STREAM_TERMINAL_MODES])
+        return row(leg=STREAM_LEG, streams=over.pop("streams", streams),
+                   stream_register=over.pop("stream_register", stream_register),
+                   stream_urls=over.pop("stream_urls", stream_urls),
+                   stream_status=over.pop("stream_status", stream_status),
+                   io_update=over.pop("io_update", io_update),
+                   mid=over.pop("mid", {"active_rows": 6, "all_reached_active": True,
+                                        "hold_rows": 4, "all_completed": True,
+                                        "tail_converged": True, "tail_missing": 0,
+                                        "all": {"status": 200, "count": 4, "rest": {},
+                                                "items": ['{"i":%d}' % i for i in range(4)]}}),
+                   detail=over.pop("detail", detail), **over)
+
     def raced_row(**over):
         """A row shaped like the ordering leg: one report per write ordering, and the four broker
         figures read for each of them.
@@ -3798,10 +4128,11 @@ def selftest():
 
     twin = ([row(leg="leg%d" % i) for i in range(10)]
             + [held_row(), recorder_row(), rejoin_row(), record_row(), stalled_row(),
-               stopped_row(), raced_row()])
+               stopped_row(), streamed_row(), raced_row()])
     # Named by leg, not by offset: the mutations below must keep targeting the leg they grade however
     # many fixtures are added.
     HELD = next(i for i, l in enumerate(twin) if l["leg"] == "held")
+    STREAM = next(i for i, l in enumerate(twin) if l["leg"] == STREAM_LEG)
     REC = next(i for i, l in enumerate(twin) if l["leg"] == "recorder-active-recording")
     RECORD = next(i for i, l in enumerate(twin) if l["leg"] == "record-actual-egress")
     STALL = next(i for i, l in enumerate(twin) if l["leg"] == STALL_LEG)
@@ -5007,6 +5338,141 @@ def selftest():
         receipt["parity"]["%s/stops" % STOP_LEG] == "DIFF"
         and receipt["vacuity"]["stop_witnessed"] is True
         and receipt["status"] == "PASS_WITH_DIFF")
+
+    # The stream leg's instrument, read the same four ways. A witness that armed its update topic and then
+    # saw no request is the failure mode this leg was built to avoid: the four shapes it claims would be
+    # graded from the API reply alone, and an API reply for a request nobody received looks exactly like an
+    # answer.
+    no_streams = copy.deepcopy(twin)
+    for one in no_streams:
+        if one["leg"] == STREAM_LEG:
+            one["streams"] = []
+    receipt = {"engines": {"rust": engine(no_streams), "go": engine(no_streams),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_stream_leg_that_saw_nothing_is_not_pass"] = (
+        receipt["parity"]["%s/streams" % STREAM_LEG] == "same"
+        and receipt["vacuity"]["stream_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # Half a table again: five of the six arms witnessed. The leg's claim is about the shape a recorder
+    # leaves open, and a run that forgot one still files five whole requests.
+    short_streams = copy.deepcopy(twin)
+    for one in short_streams:
+        if one["leg"] == STREAM_LEG:
+            one["stream_register"] = [r for r in one["stream_register"]
+                                     if json.loads(r)[1] != "ended-error"]
+    receipt = {"engines": {"rust": engine(short_streams), "go": engine(short_streams),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_partial_stream_table_is_not_pass"] = (
+        receipt["parity"]["%s/stream_register" % STREAM_LEG] == "same"
+        and receipt["vacuity"]["stream_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # The shape the stop leg has no analogue for. `unregistered` must be witnessed as an arm that did not
+    # happen; a fixture that files it as an ordinary registration is claiming a topic was armed that the
+    # launch refused to open, which is the one difference between the two bodies the leg exists to compare.
+    mislabeled = copy.deepcopy(twin)
+    for one in mislabeled:
+        if one["leg"] == STREAM_LEG:
+            one["stream_register"] = jsort([["room_composite", m, "stream_register"]
+                                            for m in STREAM_MODES])
+    receipt = {"engines": {"rust": engine(mislabeled), "go": engine(mislabeled),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["an_unregistered_shape_claimed_as_registered_is_not_pass"] = (
+        receipt["parity"]["%s/stream_register" % STREAM_LEG] == "same"
+        and receipt["vacuity"]["stream_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # The half the public reply cannot show: a recorder whose answer never reached the store graded the
+    # handler alone, and the terminal records' two-write life is what keeps the switch's other arm honest.
+    unstored_streams = copy.deepcopy(twin)
+    for one in unstored_streams:
+        if one["leg"] == STREAM_LEG:
+            one["io_update"] = [r for r in one["io_update"]
+                                if '"kind": "stream"' not in r and '"kind": "stream-end"' not in r]
+    receipt = {"engines": {"rust": engine(unstored_streams), "go": engine(unstored_streams),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_stream_update_the_store_never_saw_is_not_pass"] = (
+        receipt["parity"]["%s/streams" % STREAM_LEG] == "same"
+        and receipt["vacuity"]["stream_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # What the leg is written to find: a server that retried an update its recorder refused, or that asked
+    # a topic it never had, changes the request multiset rather than the clock.
+    deeper_streams = copy.deepcopy(twin)
+    deeper_streams[STREAM]["streams"] = jsort(
+        [json.loads(r) for r in twin[STREAM]["streams"]] + [["error", 4, True, 1, 0]])
+    receipt = {"engines": {"rust": engine(deeper_streams), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_second_stream_attempt_is_a_difference"] = (
+        receipt["parity"]["%s/streams" % STREAM_LEG] == "DIFF"
+        and receipt["vacuity"]["stream_witnessed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    # The reader itself, graded rather than trusted. Every guard above compares column values that this
+    # function produced, so on its own a reader that always returns [] passes them all -- which is what
+    # happened on the first round V battery, where thirteen rows per engine came back empty on both sides
+    # and the leg still read `same`. These are the shapes the leg actually hands it: a bare EgressInfo in
+    # either spelling, a ListEgress wrapper, an ended record whose field is null, and a refusal body.
+    snake = stream_urls_of({"stream_results": [{"url": STREAM_URL, "status": "ACTIVE"}]})
+    camel = stream_urls_of({"streamResults": [{"url": STREAM_URL, "status": "ACTIVE"}]})
+    wrapped = stream_urls_of({"items": [{"stream_results": [
+        {"url": STREAM_URL, "status": "FINISHED"}, {"url": STREAM_URL, "status": "ACTIVE"}]}],
+        "next_page_token": ""})
+    results["the_stream_url_reader_is_not_blind"] = (
+        snake == [["%s" % STREAM_URL, "ACTIVE"]] and camel == snake
+        and wrapped == [["%s" % STREAM_URL, "ACTIVE"], ["%s" % STREAM_URL, "FINISHED"]]
+        and stream_urls_of({"stream_results": None}) == []
+        and stream_urls_of({"status": "EGRESS_LIMIT_REACHED"}) == []
+        and stream_urls_of(None) == []
+        and stream_urls_of({"items": None}) == []
+        # And the column it feeds is populated in the clean fixture, so a battery that files only empty
+        # rows is the reader breaking again rather than the engines agreeing on nothing.
+        and any(json.loads(r)[1] for r in twin[STREAM]["stream_urls"]))
+
+    # A record whose outputs the server rewrote rather than reported: the url list is the finding, and a
+    # port that answered from the request instead of from its recorder would differ here and nowhere else.
+    rewrote = copy.deepcopy(twin)
+    rewrote[STREAM]["stream_urls"] = jsort(
+        [json.loads(r) for r in twin[STREAM]["stream_urls"]
+         if json.loads(r)[0] != "answer-remove-after"] + [["answer-remove-after", []]])
+    receipt = {"engines": {"rust": engine(rewrote), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_dropped_stream_list_is_a_difference"] = (
+        receipt["parity"]["%s/stream_urls" % STREAM_LEG] == "DIFF"
+        and receipt["vacuity"]["stream_witnessed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    # The blindness clause itself, planted. Two engines that file thirteen empty read-back rows each agree
+    # perfectly, so every other gate in the leg stays green and the run would be filed as parity -- which is
+    # what happened to the real first battery. This is the plant that says the harness would now notice.
+    blind = copy.deepcopy(twin)
+    blind[STREAM]["stream_urls"] = jsort(
+        [[json.loads(r)[0], []] for r in twin[STREAM]["stream_urls"]])
+    receipt = {"engines": {"rust": engine(blind), "go": engine(blind),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_stream_column_that_read_nothing_is_not_pass"] = (
+        receipt["parity"]["%s/stream_urls" % STREAM_LEG] == "same"
+        and receipt["vacuity"]["stream_witnessed"] is False
+        and receipt["status"] != "PASS")
+
+    # Which worker entitles a run to grade the stream leg, as a predicate rather than left to a battery:
+    # a probe that serves five of the six shapes, arms a different prefix, or disagrees with itself across
+    # its legs must not be filed as having graded all six.
+    results["one_stream_leg_per_worker"] = (
+        stream_leg_modes([STREAM_PREFIX], list(STREAM_MODES)) == (STREAM_LEG,)
+        and stream_leg_modes([STREAM_PREFIX], list(STREAM_ARMED_MODES)) == ()
+        and stream_leg_modes([STREAM_PREFIX], sorted(STREAM_MODES) + ["extra"]) == ()
+        and stream_leg_modes(["ae-other-"], list(STREAM_MODES)) == ()
+        and stream_leg_modes([STREAM_PREFIX, "ae-other-"], list(STREAM_MODES)) == ()
+        and stream_leg_modes([""], list(STREAM_MODES)) == ())
 
     # The two refusal legs read the *same* refused launches, so exactly one of them may run per worker:
     # a plain answer is one attempt, a retryable answer is a ladder, and a leg of one shape graded against

@@ -59,6 +59,14 @@ type worker struct {
 	stopping  map[string]*stopTarget
 	stopTries map[string]int
 
+	// The stream-update-handler mode. `streamRoom` gates it to one leg's rooms exactly the way
+	// `stopRoom` does, and the rest of the room name says which answer to give. This is a second
+	// handler method rather than a variant of the first: the pinned proxy for it (egress.go:330-358)
+	// shares Stop's status switch but not its timeout remap, so the two can only be paired apart.
+	streamRoom  string
+	streaming   map[string]*streamTarget
+	streamTries map[string]int
+
 	// The write-ordering mode. Every other leg's witness is the update series a recorder sends *after*
 	// it has returned from StartEgress, which means the server's own create for the launch always
 	// lands first and no committed receipt has ever graded the opposite order. `raceRoom` gates the
@@ -73,6 +81,14 @@ type worker struct {
 type stopTarget struct {
 	mode  string
 	base  *livekit.EgressInfo
+	reply *livekit.EgressInfo
+}
+
+// streamTarget is the answer a registered record gives an UpdateStream. Like stopTarget it is built at
+// registration from the launch it accepted: the update goroutine keeps mutating the info it was handed,
+// and a reply assembled from those live fields would carry a status the worker never had at that instant.
+type streamTarget struct {
+	mode  string
 	reply *livekit.EgressInfo
 }
 
@@ -211,6 +227,60 @@ func (w *worker) StartEgress(ctx context.Context, req *rpc.StartEgressRequest) (
 				"egress_id": info.EgressId, "mode": mode, "room_name": roomName})
 		}
 	}
+	if mode := w.streamMode(roomName); mode != "" {
+		// A recorder serves UpdateStream on the same handler service as StopEgress, under the job's own
+		// topic, and it registers it for the job it accepted. `unregistered` accepts the launch and then
+		// declines to register, which is the state a recorder of an older build leaves a server in: the
+		// request has no queue to reach, so the answer the operator gets is the client's own complaint
+		// rather than anything the worker ever said.
+		target := &streamTarget{mode: mode, reply: &livekit.EgressInfo{
+			EgressId: info.EgressId, RoomId: info.RoomId, RoomName: info.RoomName,
+			StartedAt: info.StartedAt, Status: livekit.EgressStatus_EGRESS_ACTIVE,
+			Request: info.GetRequest(),
+		}}
+		w.mu.Lock()
+		w.streaming[info.EgressId] = target
+		w.mu.Unlock()
+		if mode == "unregistered" {
+			w.event(map[string]any{"phase": "stream_no_register", "kind": kind,
+				"egress_id": info.EgressId, "mode": mode, "room_name": roomName})
+		} else if err := w.handler.RegisterUpdateStreamTopic(info.EgressId); err != nil {
+			w.event(map[string]any{"phase": "stream_register_failed", "kind": kind,
+				"egress_id": info.EgressId, "mode": mode, "error": fmt.Sprint(err)})
+		} else {
+			w.event(map[string]any{"phase": "stream_register", "kind": kind,
+				"egress_id": info.EgressId, "mode": mode, "room_name": roomName})
+		}
+		if streamTerminal(mode) {
+			// The record's whole life, reported before this handler answers the launch: ACTIVE then
+			// terminal, which is what a recorder that started and finished inside its own start does, and
+			// the only way the leg can put a finished record in front of an update without waiting on a
+			// clock. Both writes go through IOInfo like the ordinary series, so the harness's own waits see
+			// them. Falling through would report the record ACTIVE again the moment the launch returned and
+			// undo the state the status switch is asked about, so the mode ends the job here.
+			series := []*livekit.EgressInfo{
+				{EgressId: info.EgressId, RoomId: info.RoomId, RoomName: info.RoomName,
+					StartedAt: info.StartedAt, Request: info.GetRequest(),
+					Status: livekit.EgressStatus_EGRESS_ACTIVE},
+				{EgressId: info.EgressId, RoomId: info.RoomId, RoomName: info.RoomName,
+					StartedAt: info.StartedAt, Request: info.GetRequest(),
+					Status:    livekit.EgressStatus_EGRESS_COMPLETE,
+					UpdatedAt: time.Now().UnixNano(), EndedAt: time.Now().UnixNano(),
+					FileResults: []*livekit.FileInfo{
+						{Filename: "stream-" + info.EgressId + ".file"}}},
+			}
+			for _, report := range series {
+				uc, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				_, err := w.io.UpdateEgress(uc, report)
+				cancel()
+				w.event(map[string]any{"phase": "io_update", "kind": "stream-end", "mode": mode,
+					"egress_id": info.EgressId, "status": report.Status.String(),
+					"ended_at": report.EndedAt != 0, "error": fmt.Sprint(err)})
+			}
+			target.reply = series[len(series)-1]
+			return info, nil
+		}
+	}
 	if mode := w.raceMode(roomName); mode != "" {
 		// The pinned servers both register the record *after* the launch is answered (Go's
 		// `egress.go` `startEgress` calls `s.io.CreateEgress` on the returned info; the port's
@@ -314,6 +384,110 @@ func (w *worker) StopEgress(ctx context.Context, req *livekit.StopEgressRequest)
 		return nil, ctx.Err()
 	}
 	return nil, fmt.Errorf("unknown stop mode %q", target.mode)
+}
+
+// streamModes are the answers this worker knows how to give an UpdateStream. `answer` is what a
+// recorder that accepts the request does: it reports the new output list through IOInfo and returns the
+// same info, so the record an operator reads afterwards carries the outputs they asked for. `error` is
+// the refusal a recorder gives a job that cannot take another output. `silent` takes the request and
+// never answers, which is the only way to watch a server walk the handler ladder on this method.
+// `unregistered` never reaches a handler at all -- the launch declined to register the topic -- so the
+// body an operator gets is the client's own complaint about a topic nobody claimed. `ended` and
+// `ended-error` are the same two answers against a record that has already finished, which is the pair the
+// pinned status switch decides between (egress.go:344-357): while the record is live the server re-reports
+// whatever its recorder said, and once it is not, the recorder's own error is thrown away.
+var streamModes = map[string]bool{"answer": true, "ended": true, "ended-error": true,
+	"error": true, "silent": true, "unregistered": true}
+
+// streamTerminal is the mode set whose record is finished before the handler answers anything.
+func streamTerminal(mode string) bool {
+	return mode == "ended" || mode == "ended-error"
+}
+
+func (w *worker) streamMode(roomName string) string {
+	if w.streamRoom == "" || !strings.HasPrefix(roomName, w.streamRoom) {
+		return ""
+	}
+	mode := strings.TrimPrefix(roomName, w.streamRoom)
+	if !streamModes[mode] {
+		return ""
+	}
+	return mode
+}
+
+func (w *worker) UpdateStream(ctx context.Context, req *livekit.UpdateStreamRequest) (*livekit.EgressInfo, error) {
+	w.mu.Lock()
+	target := w.streaming[req.GetEgressId()]
+	w.streamTries[req.GetEgressId()]++
+	attempt := w.streamTries[req.GetEgressId()]
+	w.mu.Unlock()
+	deadline, ok := ctx.Deadline()
+	header := metadata.IncomingHeader(ctx)
+	event := map[string]any{"phase": "stream", "egress_id": req.GetEgressId(),
+		"attempt": attempt, "has_deadline": ok,
+		"add_urls": len(req.GetAddOutputUrls()), "remove_urls": len(req.GetRemoveOutputUrls())}
+	if target != nil {
+		event["mode"] = target.mode
+	}
+	if header != nil {
+		event["sent_at_unix_ns"] = header.SentAt.UnixNano()
+		if ok {
+			event["wire_budget_ns"] = deadline.Sub(header.SentAt).Nanoseconds()
+		}
+	}
+	w.event(event)
+	if target == nil {
+		// Only reachable if an update arrives for a record this process never accepted. Answering it
+		// would invent a behaviour no leg claims to grade.
+		return nil, fmt.Errorf("no record registered as %s", req.GetEgressId())
+	}
+	switch target.mode {
+	case "answer":
+		// The output list is the recorder's state, not the caller's: an added url is reported as it
+		// starts (ACTIVE, started now) and a removed one as it finished, both in the order the request
+		// named them, so the body the server hands back is a function of the request alone.
+		reply := &livekit.EgressInfo{
+			EgressId: target.reply.EgressId, RoomId: target.reply.RoomId,
+			RoomName: target.reply.RoomName, StartedAt: target.reply.StartedAt,
+			Status: livekit.EgressStatus_EGRESS_ACTIVE, Request: target.reply.GetRequest(),
+			UpdatedAt: time.Now().UnixNano(),
+		}
+		for _, url := range req.GetAddOutputUrls() {
+			reply.StreamResults = append(reply.StreamResults, &livekit.StreamInfo{
+				Url: url, StartedAt: time.Now().UnixNano(), Status: livekit.StreamInfo_ACTIVE})
+		}
+		for _, url := range req.GetRemoveOutputUrls() {
+			reply.StreamResults = append(reply.StreamResults, &livekit.StreamInfo{
+				Url: url, EndedAt: time.Now().UnixNano(), Status: livekit.StreamInfo_FINISHED})
+		}
+		w.mu.Lock()
+		target.reply = reply
+		w.mu.Unlock()
+		uc, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		_, err := w.io.UpdateEgress(uc, reply)
+		cancel()
+		w.event(map[string]any{"phase": "io_update", "kind": "stream",
+			"egress_id": reply.EgressId, "status": reply.Status.String(),
+			"stream_results": len(reply.StreamResults), "error": fmt.Sprint(err)})
+		return reply, nil
+	case "ended":
+		// A recorder that answers an update on a job it has already finished, with the state it finished
+		// in and nothing else: it reports nothing new, because there is nothing left to report. Whatever
+		// the server does with this, it does on the success path, where the pinned proxy hands the
+		// recorder's info straight back without consulting the record it has.
+		return target.reply, nil
+	case "ended-error":
+		return nil, fmt.Errorf("worker refuses to update a finished stream egress %s",
+			target.reply.EgressId)
+	case "error":
+		return nil, fmt.Errorf("worker refuses to update streams on %s", target.reply.EgressId)
+	case "silent":
+		<-ctx.Done()
+		w.event(map[string]any{"phase": "stream_expired", "egress_id": target.reply.EgressId,
+			"attempt": attempt})
+		return nil, ctx.Err()
+	}
+	return nil, fmt.Errorf("unknown stream mode %q", target.mode)
 }
 
 func (w *worker) holdActive(kind string, info *livekit.EgressInfo) {
@@ -460,10 +634,12 @@ func main() {
 		recordRoom: os.Getenv("WORKER_RECORD_ROOM"), recURL: os.Getenv("WORKER_URL"),
 		recKey: envOr("WORKER_KEY", "devkey"), recSecret: os.Getenv("WORKER_SECRET"),
 		recDir: os.Getenv("WORKER_OUTPUT_DIR"), recSeconds: envInt("WORKER_RECORD_SECONDS", 6),
-		recKind:  envOr("WORKER_RECORD_KIND", "participant"),
-		stopRoom: envOr("WORKER_STOP_ROOM", "ae-stop-"),
-		raceRoom: envOr("WORKER_RACE_ROOM", "ae-race-"),
-		stopping: map[string]*stopTarget{}, stopTries: map[string]int{}}
+		recKind:    envOr("WORKER_RECORD_KIND", "participant"),
+		stopRoom:   envOr("WORKER_STOP_ROOM", "ae-stop-"),
+		raceRoom:   envOr("WORKER_RACE_ROOM", "ae-race-"),
+		streamRoom: envOr("WORKER_STREAM_ROOM", "ae-stream-"),
+		stopping:   map[string]*stopTarget{}, stopTries: map[string]int{},
+		streaming: map[string]*streamTarget{}, streamTries: map[string]int{}}
 	if w.recSeconds < 0 {
 		log.Fatal("bad WORKER_RECORD_SECONDS")
 	}
@@ -515,6 +691,7 @@ func main() {
 		"record_seconds": w.recSeconds, "record_url": w.recURL != "",
 		"record_dir": w.recDir, "record_kind": w.recKind,
 		"stop_room": w.stopRoom, "stop_modes": stopModeNames(),
+		"stream_room": w.streamRoom, "stream_modes": streamModeNames(),
 		"race_room": w.raceRoom, "race_modes": raceModeNames()})
 	<-ctx.Done()
 }
@@ -524,6 +701,17 @@ func main() {
 func stopModeNames() []string {
 	out := make([]string, 0, len(stopModes))
 	for mode := range stopModes {
+		out = append(out, mode)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// streamModeNames is the worker's own claim about which stream answers it can give, for the same reason
+// stopModeNames exists: the harness registers its stream leg against what the child serves.
+func streamModeNames() []string {
+	out := make([]string, 0, len(streamModes))
+	for mode := range streamModes {
 		out = append(out, mode)
 	}
 	sort.Strings(out)
