@@ -504,7 +504,30 @@ WEB_EVENTS = ("room_started", "participant_joined", "track_published", "particip
 # announced a member it had just removed. Nine departure samples across publish-seconds 2-14, and write-free
 # presence probes showing that member ACTIVE with a live track on both arms at create+8.05 and create+11.07,
 # are the evidence; a masked row could not have recorded either of them as a failure.
-WEB_MIDFLIGHT = ("participant_joined", "track_published")
+#
+# Round IX made the tuple a function of one config leaf. With `room.enable_full_room_in_webhooks` off, a track
+# notice carries `Room{sid, name}` on both arms -- pinned Go `room.go:2045-2054` builds that message by hand, and
+# `crates/lk-compat/src/convert/models.rs:321-327` mirrors it -- so there is no occupancy value for the star to
+# cover. With the leaf on, Go answers the same notice from `ToProto()`, which is `protoProxy.Get()` and clones a
+# snapshot its worker only advances on a five-second cadence (`references/protocol-stable/utils/protoproxy.go:86-90`,
+# `:142-160`), while the Rust engine was deriving a live room at emit time. The pair then stops being a scheduling
+# figure the leg cannot pin and becomes the answer to "which room did this engine read for this notice" -- a fact
+# the cell has to grade, given a leg (`WEB_DWELL_SECONDS` below) that says which side of the cadence it ran on.
+# `participant_joined` keeps its star in both branches: both arms read the published snapshot there, so what
+# separates them is only when that snapshot last advanced.
+WEB_MIDFLIGHT_OFF = ("participant_joined", "track_published")
+WEB_MIDFLIGHT_ON = ("participant_joined",)
+# WEB_FULL_ROOM) is a server config leaf both arms parse (Go `pkg/config/config.go:275`, Rust
+# `crates/lk-config/src/official.rs:691`, both defaulting false), not per-room: the protocol carries no such field,
+# so the only way to arm it is the config file this harness already writes. It is armed for a whole run rather than
+# for one leg, because a leg that asked the engine to reload its config would be measuring the harness.
+WEB_FULL_ROOM = os.environ.get("WEB_FULL_ROOM", "0") == "1"
+WEB_MIDFLIGHT = WEB_MIDFLIGHT_ON if WEB_FULL_ROOM else WEB_MIDFLIGHT_OFF
+# The second arm of the provocation: how long the leg sits between CreateRoom and the browser joining, which decides
+# whether the oracle's snapshot has advanced past its creation seed by the time the track notice is answered. Zero
+# is the within-window case; the past-window case is armed above the five-second `roomUpdateInterval` the two engines
+# share, and the leg files the wall clock it actually spent rather than the figure it was asked for.
+WEB_DWELL_SECONDS = int(os.environ.get("WEB_DWELL_SECONDS", "0"))
 # A key set, because it is unioned into `VOLATILE_ITEMS` at the call site: the same spelling the other
 # volatile sets in this file use, and the reason the union below reads as one operation.
 WEB_ROOM_COUNTS = {"numParticipants", "numPublishers"}
@@ -1665,6 +1688,12 @@ class Engine:
         self.leg_time = None
         self.procs = []
         self.events = []
+        # The origin every sink row stamps itself against. A delivery's arrival time is not a graded column -- no
+        # leg compares two engines' clocks, and a monotonic figure from one process means nothing in the other -- but
+        # round IX's cell is defined by which side of the engines' shared five-second snapshot cadence a notice fell
+        # on, and a receipt that files the bodies without the clock cannot say whether it measured a difference or
+        # an interleaving.
+        self.t0 = time.monotonic()
         # The stall the armed leg is owed, as [room, event, seconds], and what the sink actually held:
         # one row per consumed stall, filed by the handler thread with the wall time it slept. Kept out
         # of `events` so no graded column changes shape for the legs that never arm one.
@@ -1685,7 +1714,11 @@ class Engine:
                     "node_ip": "127.0.0.1", "use_external_ip": False,
                     "enable_loopback_candidate": True, "ips": {"includes": ["127.0.0.1/32"]}},
             "turn": {"enabled": False},
-            "room": {"auto_create": True, "room_configurations": {"record": {"egress": RECORDING}}},
+            "room": {"auto_create": True, "room_configurations": {"record": {"egress": RECORDING}},
+                     # Written as a value rather than omitted, because this round's cell is defined by it: a receipt
+                     # that says "the track notice counted differently" has to be able to say which config the two
+                     # engines read, and one file both arms parse is the only place that leaf lives.
+                     "enable_full_room_in_webhooks": WEB_FULL_ROOM},
             "webhook": {"api_key": KEY, "urls": [f"http://127.0.0.1:{self.sink_port}/egress"]},
             "logging": {"level": "info"},
         }
@@ -1806,6 +1839,7 @@ class Engine:
                         owed = armed[2]
                     began = time.monotonic()
                     sink.events.append({"path": self2.path,
+                                        "t": round(began - sink.t0, 2),
                                         "headers": sorted(self2.headers.keys()),
                                         "auth": self2.headers.get("authorization"),
                                         "agent": self2.headers.get("user-agent"),
@@ -3195,12 +3229,15 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                 def view(row):
                     """One delivery, as the grader sees it.
 
-                    `WEB_ROOM_COUNTS` is masked only on the bodies written while a peer was arriving, so the
-                    compared figure is the one the server decided rather than the one its scheduler handed
-                    back. The departure notice is deliberately not among them: its count is the snapshot the
-                    removal ran against, which is the ordering fact this leg exists to compare. Masking a key
-                    `norm` would not have visited is a no-op, which is why the set is chosen per row instead of
-                    the dict being rewritten first.
+                    `WEB_ROOM_COUNTS` is masked only on the bodies whose count is a figure of the engines' snapshot
+                    cadence, so the compared value is the one the server decided rather than the one its scheduler
+                    handed back. Which rows those are depends on `room.enable_full_room_in_webhooks` -- see
+                    `WEB_MIDFLIGHT_OFF`/`WEB_MIDFLIGHT_ON` above: with the leaf off a track body carries no
+                    occupancy field to star, with it on the two arms read *different rooms* for that notice, which
+                    is the fact this round grades. The departure notice is in neither tuple: its count is the
+                    snapshot the removal ran against, which is the ordering fact the leg was written to compare.
+                    Masking a key `norm` would not have visited is a no-op, which is why the set is chosen per row
+                    instead of the dict being rewritten first.
 
                     `norm_participants` then runs over the whole body, which is the treatment the driver has
                     given the same fields on the API side since round II: a publication's codec `cid` is the
@@ -3223,6 +3260,20 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                 sid = payload.get("sid") if isinstance(payload, dict) else None
                 if str(status) == "200" and sid:
                     engine.room_sids[WEB_ROOM] = sid
+                # The dwell is the leg's other knob. It is measured rather than assumed -- the receipt files the
+                # seconds actually slept and, beside them, the sink's own clock for every delivery -- because what
+                # the leg claims is about *when the notice was answered*, and only the clock can say. Note what it
+                # is placed to move: the wait sits between the CreateRoom reply and the browser joining, so a long
+                # dwell delays the arrival as well as the publication. Round IX measured the consequence at
+                # `DWELL=6`: the publication notice landed at create+8.05s, which is 1.1s after that run's own join,
+                # so the oracle was still inside its interval and both arms served the seed. The past-window case is
+                # filed in these runs by the *withdrawal* notice instead (1/1 on both arms near create+35s), which is
+                # what shows a snapshot that advances rather than one frozen at construction.
+                create_t = round(time.monotonic() - engine.t0, 2)
+                dwb = time.monotonic()
+                if WEB_DWELL_SECONDS:
+                    time.sleep(WEB_DWELL_SECONDS)
+                dwell = round(time.monotonic() - dwb, 2)
                 # A browser join, two publications, and the page closing -- the same call the egress legs
                 # publish through, with no recording policy on the room, so nothing here launches a recorder.
                 pub = leg_publish(engine, WEB_ROOM, join="sdk")
@@ -3277,7 +3328,19 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                     # is absent because the engine counted nobody" is a different claim from "because the engine
                     # never fills the field" -- so the raw pair is filed beside the inventory rather than inside
                     # it. On the departure row the two agree, since that row is graded whole.
-                    "room_counts": [[r.get("event")] + raw_room_counts(r.get("body")) for r in rows]}
+                    "room_counts": [[r.get("event")] + raw_room_counts(r.get("body")) for r in rows],
+                    # What this leg was armed with, filed beside what it observed. The mask rule and the shape of a
+                    # track body are both functions of the config leaf, so a receipt that does not say which leaf it
+                    # ran under cannot be read against another round's; and the clock below only means something
+                    # next to the dwell the run actually slept.
+                    "full_room": WEB_FULL_ROOM, "dwell_armed": WEB_DWELL_SECONDS,
+                    "dwell_seconds": dwell, "create_t": create_t,
+                    # Each delivery's arrival, in seconds after this leg's CreateRoom, from the sink's own monotonic
+                    # clock. The figures are why an arm's occupancy is what it is: a track notice answered 1.4 s after
+                    # the create sits inside one snapshot interval on both engines, and one answered 8.9 s after it
+                    # does not. Not compared -- two engines' clocks are not a parity cell -- filed so that a reader of
+                    # the DIFF can see the interleaving the DIFF came out of.
+                    "clock": [[r.get("event"), round((r.get("t") or 0) - create_t, 2)] for r in rows]}
                 out["webhook_bodies"] = [[r.get("event"), r.get("path"), r.get("ctype"),
                                           r.get("agent"), header_names(r.get("headers")),
                                           r.get("jwt"), event_id_shape(r.get("body")), view(r)]
@@ -6903,12 +6966,60 @@ def selftest():
         and receipt["vacuity"]["webhook_bodies_observed"] is True
         and receipt["status"] == "PASS_WITH_DIFF")
 
-    # And the boundary that makes the gate above mean something, written against the constant rather than a
-    # copy of it: the mask still covers every row whose count tracks the refresh tick, and the departure is the
-    # non-terminal event it has stepped back from. A later round that widened the tuple back would silence this
-    # round's cell, so the narrowing has to be justified here to pass.
+    # And the boundary that makes the gate above mean something, written against the constants rather than a copy of
+    # them. The mask still covers every row whose count tracks the refresh tick, and the departure is the non-terminal
+    # event it has stepped back from. A later round that widened the tuple back would silence this cell, so the
+    # narrowing has to be justified here to pass. Read off `WEB_MIDFLIGHT_OFF` rather than the module alias: round IX
+    # made the alias a function of a config leaf, so a guard on the alias grades whichever branch the environment
+    # happened to export and goes quiet the other way.
     results["the_departure_row_is_the_one_this_leg_unmasked"] = (
-        set(WEB_MIDFLIGHT) == set(WEB_EVENTS) - {"room_started", "participant_left", "room_finished"})
+        set(WEB_MIDFLIGHT_OFF) == set(WEB_EVENTS) - {"room_started", "participant_left", "room_finished"})
+
+    # The leaf relation itself. Arming `room.enable_full_room_in_webhooks` is what makes a track notice carry a room
+    # object at all (pinned Go `room.go:2045-2054` builds `Room{sid, name}` by hand without it), so it is also what
+    # makes the occupancy pair on that notice a fact worth comparing -- and exactly one family moves between the two
+    # branches. The arrival keeps its star on both, because there both arms read the same published snapshot and only
+    # the tick's timing separates them; a plant that let the leaf unstar a second row would silently widen every
+    # future round's comparison.
+    results["arming_the_full_room_leaf_unstars_the_track_publication_and_nothing_else"] = (
+        set(WEB_MIDFLIGHT_OFF) - set(WEB_MIDFLIGHT_ON) == {"track_published"}
+        and WEB_MIDFLIGHT == (WEB_MIDFLIGHT_ON if WEB_FULL_ROOM else WEB_MIDFLIGHT_OFF))
+
+    # What the star costs, graded through the same `norm` the delivery rows go through rather than through a fixture
+    # that holds post-mask values by construction. Two bodies agreeing on every key and disagreeing on both numbers
+    # read as parity under the default mask and as a difference under the armed one -- which is the difference between
+    # "the leg cannot pin a tick" and "the engine read a different room", the second of which is this round's gap.
+    starred_a = norm({"room": {"sid": "RM_aaaa", "name": WEB_ROOM,
+                               "numParticipants": 0, "numPublishers": 0}},
+                     VOLATILE_ITEMS | WEB_ROOM_COUNTS)["room"]
+    starred_b = norm({"room": {"sid": "RM_aaaa", "name": WEB_ROOM,
+                               "numParticipants": 1, "numPublishers": 1}},
+                     VOLATILE_ITEMS | WEB_ROOM_COUNTS)["room"]
+    whole_a = norm({"room": {"sid": "RM_aaaa", "name": WEB_ROOM,
+                             "numParticipants": 0, "numPublishers": 0}}, VOLATILE_ITEMS)["room"]
+    whole_b = norm({"room": {"sid": "RM_aaaa", "name": WEB_ROOM,
+                             "numParticipants": 1, "numPublishers": 1}}, VOLATILE_ITEMS)["room"]
+    results["a_publication_count_is_compared_by_value_only_when_the_leaf_is_armed"] = (
+        starred_a == starred_b and whole_a != whole_b
+        and starred_a["numParticipants"] == "*" and whole_a["numParticipants"] == 0)
+
+    # Round IX's figure, graded through the cell that carries it. The fixture's publication row is the leaf-off shape
+    # (`{sid, name}`, which is what the baseline builds by hand), so planting the pair here differs by key presence as
+    # well as by value -- the stronger of the two readings, and the one the pre-fix receipts file on both arms:
+    # `/room/numParticipants` and `/room/numPublishers` present with `1` where the oracle wrote neither key. It has to
+    # move `webhook_bodies` and nothing else on the leg.
+    publishing = copy.deepcopy(twin)
+    reweb(publishing[WEB], "track_published",
+          lambda b: b["room"].update(numParticipants=1, numPublishers=1))
+    receipt = {"engines": {"rust": engine(publishing), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_track_notice_that_counts_a_member_the_snapshot_never_published_is_a_difference"] = (
+        receipt["parity"]["%s/webhook_bodies" % WEB_LEG] == "DIFF"
+        and all(v == "same" for k, v in receipt["parity"].items()
+                if k.startswith(WEB_LEG + "/") and k != "%s/webhook_bodies" % WEB_LEG)
+        and receipt["vacuity"]["webhook_bodies_observed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
 
     # And the figure the leg was written to find: one event delivered twice has to read as a difference on
     # the cell named for it and on the two columns that long predate it. A duplicate the grader cannot see
