@@ -1195,7 +1195,16 @@ impl RoomTask {
             }
             Effect::CloseSignal { to } => {
                 if let Some(session) = self.sessions.remove(&to) {
-                    let _ = session.tx.try_send(SessionOutput::Close);
+                    // Move the session into a spawned task to ensure the close message is delivered
+                    // even if the channel is temporarily full. The session will be dropped after the
+                    // send completes or times out.
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            session.tx.send(SessionOutput::Close),
+                        )
+                        .await;
+                    });
                 }
             }
             Effect::Event(ev) => {
@@ -1458,7 +1467,16 @@ impl RoomTask {
             let _ = reply.send(());
         }
         for (_, s) in self.sessions.drain() {
-            let _ = s.tx.try_send(SessionOutput::Close);
+            // Move each session into a spawned task to ensure the close message is delivered even if
+            // the channel is temporarily full. The session will be dropped after the send completes
+            // or times out.
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    s.tx.send(SessionOutput::Close),
+                )
+                .await;
+            });
         }
         // Remaining queued inputs: answer joins so callers do not hang.
         self.publish_snapshot();
