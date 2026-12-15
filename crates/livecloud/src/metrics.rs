@@ -118,18 +118,10 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
         registry.register(name, help, metric);
     };
     gauge("room_total", "Rooms on this node", u64::from(s.rooms));
-    // SPEC-0079 U1a: opt-in `livekit_room_included_total` (upstream
-    // `pkg/telemetry/prometheus/rooms_included.go`). Exported only when
-    // `prometheus.room_exclude_regex` is set; `room_total` is unaffected. Labels
-    // follow this crate's existing convention (`node_id` only, matching every
-    // other series here; upstream Go additionally pins `node_type`).
-    if let Some(included) = s.rooms_included {
-        gauge(
-            "room_included_total",
-            "Number of active rooms whose name does not match prometheus.room_exclude_regex",
-            u64::from(included),
-        );
-    }
+    // SPEC-0079 U1a `livekit_room_included_total` is appended below (not via this
+    // single-`node_id` registry `gauge`): upstream `rooms_included.go` registers it as a
+    // gauge with const labels `node_id` AND `node_type`, so it must carry `node_type`
+    // like the other hand-rendered node series here. `room_total` stays untouched.
     gauge(
         "participant_total",
         "Participants on this node",
@@ -209,6 +201,9 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     if encode(&mut out, &registry).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    if let Some(included) = s.rooms_included {
+        append_room_included(&mut out, &st.node_id, included);
+    }
     append_forward_histogram(&mut out, &st.node_id, &s.forward_stats);
     append_packet_bytes(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
@@ -221,6 +216,27 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
         out,
     )
         .into_response()
+}
+
+/// `livekit_room_included_total` (upstream `pkg/telemetry/prometheus/rooms_included.go`):
+/// a gauge with const labels `node_id` AND `node_type="SERVER"`, exported only when
+/// `prometheus.room_exclude_regex` is set. Written directly rather than through the
+/// registry (which carries only `node_id`) so the `node_type` label matches Go's
+/// `ConstLabels`; measured on the pinned go114 binary (sha256 9e6f673d27908c60) at
+/// `~/Library/Caches/livekit-artifacts/u1a-label-review.*/metrics`. The count is
+/// scrape-derived from the live room set (see `RoomManager::node_stats`), equal to Go's
+/// Inc/Dec gauge over active included rooms; `room_total` is unaffected.
+fn append_room_included(out: &mut String, node_id: &str, included: u32) {
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = node_id
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    out.push_str(&format!(
+        "# HELP livekit_room_included_total Number of active rooms whose name does not match prometheus.room_exclude_regex\n# TYPE livekit_room_included_total gauge\nlivekit_room_included_total{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {included}\n# EOF\n"
+    ));
 }
 
 fn append_forward_histogram(

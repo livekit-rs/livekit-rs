@@ -27,16 +27,18 @@ use crate::room_task::{ApiCall, ROOM_INBOX, RoomInput, RoomSnapshot, RoomTask, S
 const NO_RESPONSE: &str = "no response from servers";
 const ROOM_NOT_FOUND: &str = "requested room does not exist";
 
-/// SPEC-0079 U1a startup gate for `prometheus.room_exclude_regex`: compile-check
-/// the pattern once, mirroring upstream `prometheus.InitRoomIncludedStats`, which
-/// returns the `regexp.Compile` error so the server refuses to start. An empty
-/// pattern is a no-op (the metric stays unexported). The message body comes from
-/// the Rust `regex` crate, so its wording differs from Go RE2's; it names the same key.
-pub fn validate_prometheus_room_exclude_regex(pattern: &str) -> Result<(), String> {
+/// SPEC-0079 U1a: compile `prometheus.room_exclude_regex` exactly once. The returned
+/// `Regex` both gates startup (upstream `prometheus.InitRoomIncludedStats` returns the
+/// `regexp.Compile` error, so the server refuses to start) and drives the scrape-time
+/// `livekit_room_included_total` count, so the pattern is never compiled a second time.
+/// An empty pattern is `Ok(None)`: a no-op that leaves the metric unexported. The message
+/// body comes from the Rust `regex` crate, so its wording differs from Go RE2's; it
+/// names the same key.
+pub fn compile_room_exclude(pattern: &str) -> Result<Option<Regex>, String> {
     if pattern.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    Regex::new(pattern).map(|_| ()).map_err(|e| e.to_string())
+    Regex::new(pattern).map(Some).map_err(|e| e.to_string())
 }
 
 /// Collaborators injected by the assembly.
@@ -362,16 +364,28 @@ pub struct RoomManager {
 
 impl RoomManager {
     pub fn new(deps: RuntimeDeps) -> RoomManager {
-        let room_policy = Arc::new(RoomPolicy::from(deps.config.as_ref()));
-        // SPEC-0079 U1a: compile the exclusion pattern exactly once here; the
-        // scrape path (node_stats) reuses it, never recompiles.
-        let room_exclude = deps
+        // Non-production callers compile the pattern from config here (and a defensive
+        // invalid pattern falls back to "metric unexported"). The production startup path
+        // has already compiled and validated it, so it hands the result to
+        // `with_room_exclude` and the regex is compiled exactly once.
+        let pattern = deps
             .config
             .prometheus
             .room_exclude_regex
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|p| Regex::new(p).ok());
+            .unwrap_or("");
+        let room_exclude = compile_room_exclude(pattern).ok().flatten();
+        RoomManager::build(deps, room_exclude)
+    }
+
+    /// Build the manager reusing an already-validated `prometheus.room_exclude_regex`
+    /// (`Some`) or its confirmed absence (`None`), so startup never recompiles the pattern.
+    pub fn with_room_exclude(deps: RuntimeDeps, room_exclude: Option<Regex>) -> RoomManager {
+        RoomManager::build(deps, room_exclude)
+    }
+
+    fn build(deps: RuntimeDeps, room_exclude: Option<Regex>) -> RoomManager {
+        let room_policy = Arc::new(RoomPolicy::from(deps.config.as_ref()));
         RoomManager {
             inner: Arc::new(Inner {
                 forward_stats_worker: crate::forward_stats::ForwardStatsWorker::new(
@@ -1645,20 +1659,34 @@ mod participant_reply_failure_tests {
 mod room_exclude_regex_tests {
     use super::*;
 
-    // Mirrors Go `InitRoomIncludedStats`: an empty pattern is a no-op (Ok), a valid
-    // regex compiles, and an invalid one is a startup error. `rooms_included.go` uses
-    // RE2 `MatchString` (unanchored); the Rust `regex` crate compiles a subset of RE2,
-    // so `( [`, `^(loadtest|healthcheck)-` and `^hc-` must classify identically here.
+    // Mirrors Go `InitRoomIncludedStats`: an empty pattern is a no-op (Ok(None)), a
+    // valid regex compiles to Some, and an invalid one is a startup error. The SAME
+    // compiled regex drives both the gate and the count, so it is never built twice.
+    // `rooms_included.go` uses RE2 `MatchString` (unanchored); the Rust `regex` crate
+    // compiles a subset of RE2, so `( [`, `^(loadtest|healthcheck)-` and `^hc-`
+    // classify identically here.
     #[test]
-    fn validator_accepts_empty_and_re2_patterns() {
-        assert!(validate_prometheus_room_exclude_regex("").is_ok());
-        assert!(validate_prometheus_room_exclude_regex("^(loadtest|healthcheck)-").is_ok());
-        assert!(validate_prometheus_room_exclude_regex("^hc-").is_ok());
+    fn compile_returns_none_empty_and_some_for_valid_re2_patterns() {
+        assert!(
+            matches!(compile_room_exclude(""), Ok(None)),
+            "empty is a no-op: no metric, no regex"
+        );
+        assert!(
+            matches!(
+                compile_room_exclude("^(loadtest|healthcheck)-"),
+                Ok(Some(_))
+            ),
+            "a valid pattern yields a reusable regex"
+        );
+        assert!(
+            matches!(compile_room_exclude("^hc-"), Ok(Some(_))),
+            "a valid pattern yields a reusable regex"
+        );
     }
 
     #[test]
-    fn validator_rejects_an_unbalanced_group() {
-        let err = validate_prometheus_room_exclude_regex("([");
+    fn compile_rejects_an_unbalanced_group() {
+        let err = compile_room_exclude("([");
         assert!(err.is_err(), "an invalid pattern must be rejected at startup");
     }
 

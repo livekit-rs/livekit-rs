@@ -384,19 +384,21 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     lk_config::validate_server_wiring(&loaded.official).map_err(ServerError::Wiring)?;
 
     // SPEC-0079 U1a: upstream `prometheus.InitRoomIncludedStats`
-    // (`cmd/server/main.go:305-310`) compiles `prometheus.room_exclude_regex` at
+    // (`cmd/server/main.go:305-310`) compiles `prometheus.room_exclude_regex` once at
     // startup; a bad pattern is fatal (main prints the message and exits 1), never
-    // silently ignored. Unset/empty is a no-op (metric stays unexported). Placed
-    // after `LocalNode`/`InitializeServer` so node_ip and wiring refusals precede it,
-    // matching upstream order.
-    if let Some(pattern) = cfg.prometheus.room_exclude_regex.as_deref() {
-        rtc_runtime::validate_prometheus_room_exclude_regex(pattern)
-            .map_err(ServerError::PrometheusRoomExcludeRegex)?;
-    }
+    // silently ignored. Unset/empty is a no-op (metric stays unexported). Placed after
+    // `LocalNode`/`InitializeServer` so node_ip and wiring refusals precede it, matching
+    // upstream order. The compiled regex is handed to the room manager below, so the
+    // pattern is never compiled a second time on the counting path.
+    let room_exclude = rtc_runtime::compile_room_exclude(
+        cfg.prometheus.room_exclude_regex.as_deref().unwrap_or(""),
+    )
+    .map_err(ServerError::PrometheusRoomExcludeRegex)?;
 
     // Webhooks (fail fast like upstream wire.go).
-    let mut services =
-        CompatServices::new(cfg.clone()).with_agent_config(agent_service_config(&loaded.official));
+    let mut services = CompatServices::new(cfg.clone())
+        .with_agent_config(agent_service_config(&loaded.official))
+        .with_room_exclude(room_exclude);
     services = services.with_signal_connect_attempts(signal_connect_attempts(&loaded.official));
     let rpc_policy = &loaded.official.psrpc;
     services = services.with_whip_policy(psrpc_retry_policy(rpc_policy));
@@ -2234,10 +2236,12 @@ mod room_exclude_regex_gate_tests {
     use super::*;
 
     // server.rs:392 gate: an invalid projected pattern must abort startup with a
-    // message naming the config key, before redis/wire (upstream main.go:305-310).
+    // message naming the config key, before redis/wire (upstream main.go:305-310). The
+    // compiled regex this returns is what the room manager reuses, so startup compiles
+    // the pattern exactly once.
     #[test]
     fn invalid_pattern_maps_to_a_named_startup_error() {
-        let err = rtc_runtime::validate_prometheus_room_exclude_regex("([")
+        let err = rtc_runtime::compile_room_exclude("([")
             .expect_err("an unbalanced group must be rejected at startup");
         let display = ServerError::PrometheusRoomExcludeRegex(err).to_string();
         assert!(
@@ -2247,11 +2251,17 @@ mod room_exclude_regex_gate_tests {
     }
 
     #[test]
-    fn empty_and_valid_patterns_pass_the_gate() {
-        assert!(rtc_runtime::validate_prometheus_room_exclude_regex("").is_ok());
+    fn empty_yields_no_regex_and_valid_yields_a_reusable_one() {
         assert!(
-            rtc_runtime::validate_prometheus_room_exclude_regex("^(loadtest|healthcheck)-")
-                .is_ok()
+            matches!(rtc_runtime::compile_room_exclude(""), Ok(None)),
+            "an empty pattern is a no-op: no regex, no metric"
+        );
+        assert!(
+            matches!(
+                rtc_runtime::compile_room_exclude("^(loadtest|healthcheck)-"),
+                Ok(Some(_))
+            ),
+            "a valid pattern compiles once and is handed to the manager"
         );
     }
 }

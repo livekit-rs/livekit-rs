@@ -396,8 +396,8 @@ async fn room_exclude_regex_gates_the_included_metric_across_room_lifecycle() {
         "included HELP must be present: {body}"
     );
     assert!(
-        body.contains("livekit_room_included_total{node_id=\"ND_incl\"} 1"),
-        "included gauge must report the single non-matching room: {body}"
+        body.contains("livekit_room_included_total{node_id=\"ND_incl\",node_type=\"SERVER\"} 1"),
+        "included gauge must report the single non-matching room with node_id + node_type: {body}"
     );
 
     manager
@@ -417,7 +417,7 @@ async fn room_exclude_regex_gates_the_included_metric_across_room_lifecycle() {
         "{body}"
     );
     assert!(
-        body.contains("livekit_room_included_total{node_id=\"ND_incl\"} 0"),
+        body.contains("livekit_room_included_total{node_id=\"ND_incl\",node_type=\"SERVER\"} 0"),
         "{body}"
     );
 

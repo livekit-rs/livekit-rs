@@ -75,6 +75,11 @@ pub struct CompatServices {
     rpc: Arc<RpcRegistry>,
     data: Arc<LiveKitDataHandler>,
     sip_catalog: Option<Arc<crate::sip::catalog::SipCatalog>>,
+    /// `Some(_)` means the production startup path already compiled and validated
+    /// `prometheus.room_exclude_regex`; `assemble` hands it straight to the manager so the
+    /// pattern is compiled exactly once. `None` (every test/legacy caller) falls back to the
+    /// manager compiling from config.
+    room_exclude_override: Option<Option<regex::Regex>>,
 }
 
 impl CompatServices {
@@ -99,6 +104,7 @@ impl CompatServices {
             keys,
             rpc,
             sip_catalog: None,
+            room_exclude_override: None,
         }
     }
 
@@ -106,6 +112,14 @@ impl CompatServices {
     /// applies equally to the local router and Redis relay deployments.
     pub fn with_signal_connect_attempts(mut self, attempts: usize) -> Self {
         self.signal_connect_attempts = attempts;
+        self
+    }
+
+    /// Supply the `prometheus.room_exclude_regex` the startup gate already compiled and
+    /// validated (`Some`) or confirmed absent (`None`), so `assemble` reuses it instead of
+    /// recompiling. Leaving this unset makes the manager compile the pattern from config.
+    pub fn with_room_exclude(mut self, room_exclude: Option<regex::Regex>) -> Self {
+        self.room_exclude_override = Some(room_exclude);
         self
     }
 
@@ -157,12 +171,18 @@ impl CompatServices {
     }
     pub fn assemble(self, net: NetRouter, events: Arc<dyn EventSink>) -> AppState {
         let routing_events = Arc::new(crate::room_control::events::RoutingEvents::new(events));
-        let manager = RoomManager::new(RuntimeDeps {
+        let deps = RuntimeDeps {
             config: self.config.clone(),
             net,
             events: routing_events.clone(),
             data: self.data,
-        });
+        };
+        // Production passes the startup-validated regex so it is compiled once; callers
+        // that never set the override fall back to the manager compiling from config.
+        let manager = match self.room_exclude_override {
+            Some(room_exclude) => RoomManager::with_room_exclude(deps, room_exclude),
+            None => RoomManager::new(deps),
+        };
         manager
             .attach_participant_update_sizer(Arc::new(
                 crate::participant_updates::LiveKitParticipantSizer,
