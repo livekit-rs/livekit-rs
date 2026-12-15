@@ -1,6 +1,6 @@
 [package]
 name = "lk-config"
-description = "LiveKit Server v1.13.10 compatible CLI / YAML / ENV handling (CLI-C01..C09)"
+description = "CLI, YAML and environment variable handling for LiveKit Server compatibility"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

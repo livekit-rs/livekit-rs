@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-Hans.md) · [Website](https://livekit-rs.com/) · [User guides](https://livekit-rs.com/guides/) · [Compatibility](https://livekit-rs.com/compatibility/)
 
-**livekit-rs is a single-node WebRTC server written in Rust, targeting compatibility with LiveKit Server v1.13.10.** It routes real-time audio, video, and data. The goal is full compatibility with the official Go server and more stable video delivery on the same hardware.
+**livekit-rs is an open-source WebRTC server written in Rust.** It forwards real-time audio, video, and data. We track the official open-source LiveKit Server and aim for 100% compatibility in both standalone and clustered deployments.
 
 ## Quick start
 
@@ -31,12 +31,14 @@ Connect a LiveKit client to `ws://127.0.0.1:7880` with the returned token. Use d
 
 ## Compatibility with the official Go server
 
+We follow upstream changes to the CLI, configuration, SDK signaling, server APIs, media forwarding, and cluster protocols. Each comparison pins a Go release and a Rust build so the results can be reproduced. Verify your deployment against the versions and scenarios covered by the report.
+
 | Area | Evidence or current scope |
 | --- | --- |
 | CLI and configuration | The pinned v1.13.10 CLI differential passed. It covers the cases exercised by the checked-in test. |
 | SDK and media | Verified SDK campaigns cover scoped signaling, media, data, and recovery scenarios. Check the exact profile before migrating. |
 | Network recovery | In the published isolated IPv4 NAT campaign, Go passed 4 of 4 attempts and Rust passed 3 of 4. The first Rust single-PC attempt timed out before joining. Two Rust reruns passed. |
-| Full parity | **100% compatibility is the goal.** Full Standalone acceptance remains open. |
+| Full parity | Full compatibility remains under verification, including mixed Go and Rust clusters. |
 | Video stability | The goal is more stable streams on equal hardware. The published recovery campaign does not measure an overall stability advantage. |
 
 Read the [comparison methodology and results](https://livekit-rs.com/compatibility/) and [machine-readable evidence](https://livekit-rs.com/evidence/nat-recovery-2026-11-11.json).

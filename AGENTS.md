@@ -1,3 +1,7 @@
+# Compatibility goal
+
+Track the official open-source LiveKit Server as it evolves. Aim for full compatibility in standalone, clustered and mixed Go/Rust deployments. Pin the upstream release, source commit, binaries and SDK versions for each comparison. Review upstream changes and rerun affected cases before extending any compatibility claim to another release. Preserve historical test inputs and results.
+
 # Repository delivery rules
 
 - Complete the requested implementation, meaningful tests and matching spec updates before delivery.

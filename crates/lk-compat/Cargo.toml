@@ -1,6 +1,6 @@
 [package]
 name = "lk-compat"
-description = "LiveKit v1.13.10 compatibility adapter: JWT auth, Twirp server API, webhooks, signaling"
+description = "LiveKit Server compatibility adapter: JWT auth, Twirp server API, webhooks, signaling"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

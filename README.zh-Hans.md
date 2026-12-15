@@ -2,7 +2,7 @@
 
 [English](README.md) · [官方网站](https://livekit-rs.com/zh-hans/) · [使用指南](https://livekit-rs.com/zh-hans/guides/) · [兼容性](https://livekit-rs.com/zh-hans/compatibility/)
 
-**livekit-rs 是用 Rust 实现的单节点 WebRTC 服务器，兼容目标为 LiveKit Server v1.13.10。** 它转发实时音频、视频和数据。我们的目标是与官方 Go 服务端完全兼容，并让同样硬件配置的节点提供更稳定的视频流服务。
+**livekit-rs 是用 Rust 编写的开源 WebRTC 服务器。** 它转发实时音频、视频和数据，持续对标官方开源 LiveKit Server，目标是在单机和集群部署中实现 100% 兼容。
 
 ## 快速开始
 
@@ -29,14 +29,16 @@ curl --fail http://127.0.0.1:7880/
 - **单节点部署**支持 UDP 媒体、ICE/TCP、内置 TURN/UDP，以及经反向代理或原生 TLS 提供的 HTTPS/WSS。
 - **Rust 运行时**采用 Tokio 和 Axum。单机运行无需 Go 运行时、Redis 或数据库。
 
-## 与官方 Go 版本的兼容性
+## 与官方 Go 服务端的兼容性
+
+我们持续跟进上游的命令行、配置、SDK 信令、服务端 API、媒体转发和集群协议变化。每轮对照都固定 Go 版本和 Rust 构建，便于复现。迁移前请核对报告覆盖的版本和场景。
 
 | 范围 | 证据与现状 |
 | --- | --- |
 | CLI 和配置 | 已通过固定 v1.13.10 CLI 差分测试，结论覆盖仓库测试实际执行的用例。 |
 | SDK 和媒体 | 已验证指定的信令、媒体、数据和恢复场景。迁移前请核对所需配置。 |
 | 网络恢复 | 已公开的隔离 IPv4 NAT 对照中，Go 通过 4/4，Rust 通过 3/4。Rust 首轮单 PC 入房超时，后续两次复测通过。 |
-| 完整兼容 | **100% 兼容是目标。** 完整单机验收仍在进行。 |
+| 完整兼容 | 完整兼容仍在验证中，验收范围包括 Go 与 Rust 混合集群。 |
 | 视频稳定性 | 目标是同等硬件上的视频流更稳定。现有恢复实验尚未测得整体稳定性优势。 |
 
 查看[对照方法和结果](https://livekit-rs.com/zh-hans/compatibility/)及[机器可读证据](https://livekit-rs.com/evidence/nat-recovery-2026-11-11.json)。
