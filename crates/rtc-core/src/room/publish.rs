@@ -871,7 +871,7 @@ impl Room {
         server_initiated: bool,
         now: Instant,
     ) {
-        let (mut track, supports_unpublish, cid) = {
+        let (track, supports_unpublish, cid) = {
             let Some(p) = self.participants.get_mut(sid) else {
                 return;
             };
@@ -890,9 +890,6 @@ impl Room {
                 .unwrap_or_default();
             (track, p.capabilities.unpublish, cid)
         };
-        // Clear the muted flag before sending the webhook, matching Go's behavior where the
-        // track_unpublished body omits the muted field (proto3 omitempty on false).
-        track.muted = false;
         self.publication_cleared(sid, track_sid, now);
         self.track_owner.remove(track_sid);
         self.media(MediaCommand::UnpublishTrack {
