@@ -1082,10 +1082,17 @@ impl Room {
 
     /// Room as carried by track webhooks: minimal unless configured otherwise.
     fn webhook_room(&self) -> RoomInfo {
-        let full = self.info();
+        // The full-room branch is the snapshot, not the room. Go reaches it through
+        // `eventRoom()` -> `room.ToProto()` (`room.go:2045-2054`), and `ToProto` is `protoProxy.Get()` -- a clone of
+        // the message its worker last published (`utils/protoproxy.go:86-90`), which nothing recomputes at read
+        // time. Deriving `info()` here instead put the live room in a `track_published` body, so a publication
+        // answered inside the five-second cadence reported the member and the publisher flag that snapshot had not
+        // been published yet: `numParticipants`/`numPublishers` present as `1`/`1` where the baseline's protojson
+        // omitted both defaults.
         if self.policy.enable_full_room_in_webhooks {
-            return full;
+            return self.published_room();
         }
+        let full = self.info();
         RoomInfo {
             sid: full.sid,
             name: full.name,
