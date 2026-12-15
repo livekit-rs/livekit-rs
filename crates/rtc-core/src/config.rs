@@ -899,6 +899,11 @@ pub struct PrometheusConfig {
     pub port: Option<u16>,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// Upstream `config.PrometheusConfig.RoomExcludeRegex` (v1.14.0). When set and
+    /// non-empty, the metrics endpoint additionally exports
+    /// `livekit_room_included_total`: this node's active rooms whose name does NOT
+    /// match the pattern. Empty (normalized to `None`) keeps the metric unexported.
+    pub room_exclude_regex: Option<String>,
 }
 
 /// `livecloud:` extension tree (CLI-C06). Only what is implemented is modelled;

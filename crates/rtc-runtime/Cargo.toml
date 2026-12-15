@@ -17,6 +17,10 @@ socket2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 getifs.workspace = true
+# SPEC-0079 U1a: compile `prometheus.room_exclude_regex` once at manager
+# construction to count `livekit_room_included_total`. Same pin as lk-compat so
+# the lockfile is unchanged under `--locked`.
+regex = "=1.13.1"
 
 # SPEC-0074 C21: sendmmsg batch writer (Linux-only path in net/batch_tx.rs).
 [target.'cfg(target_os = "linux")'.dependencies]

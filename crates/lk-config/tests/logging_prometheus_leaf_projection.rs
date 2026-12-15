@@ -648,6 +648,90 @@ fn prometheus_password_empty_projects_as_none_and_never_leaks_into_warnings() {
 }
 
 // ---------------------------------------------------------------------------
+// YAML:prometheus.room_exclude_regex  (SPEC-0079 U1a)
+//
+// Upstream v1.14.0 config.PrometheusConfig.RoomExcludeRegex (Go string). Like the
+// username/password slots, normalize.rs maps empty -> None and a set value -> Some.
+// The regex is compiled once at room-manager start (rtc-runtime::RoomManager::new) and
+// validated on the server boot path, never during projection -- so even an invalid
+// pattern must still project here; that is what keeps CLI/YAML/ENV parity testable
+// independently of the startup gate.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prometheus_room_exclude_regex_projects_from_all_three_sources() {
+    let base = prometheus(&["--dev"], &Env::default());
+    assert_eq!(
+        None, base.room_exclude_regex,
+        "C98B1-38 the default is the empty Go string, so it projects None"
+    );
+
+    let empty = prometheus(
+        &["--config-body", "prometheus:\n  room_exclude_regex: \"\"\n"],
+        &Env::default(),
+    );
+    assert_eq!(
+        None, empty.room_exclude_regex,
+        "C98B1-38 an explicit empty regex is None, same as an absent one"
+    );
+
+    let yaml = prometheus(
+        &[
+            "--config-body",
+            "prometheus:\n  room_exclude_regex: \"^(loadtest|healthcheck)-\"\n",
+        ],
+        &Env::default(),
+    );
+    assert_eq!(
+        Some("^(loadtest|healthcheck)-".to_string()),
+        yaml.room_exclude_regex,
+        "C98B1-39 YAML regex must project verbatim"
+    );
+
+    let env = prometheus(
+        &["--dev"],
+        &Env::from_pairs([("LIVEKIT_PROMETHEUS_ROOM_EXCLUDE_REGEX", "^hc-")]),
+    );
+    assert_eq!(
+        Some("^hc-".to_string()),
+        env.room_exclude_regex,
+        "C98B1-40 LIVEKIT_PROMETHEUS_ROOM_EXCLUDE_REGEX must project"
+    );
+
+    let cli = prometheus(
+        &["--dev", "--prometheus.room_exclude_regex=^t-"],
+        &Env::default(),
+    );
+    assert_eq!(
+        Some("^t-".to_string()),
+        cli.room_exclude_regex,
+        "C98B1-41 the generated CLI flag must reach the same slot"
+    );
+
+    let over = prometheus(
+        &[
+            "--config-body",
+            "prometheus:\n  room_exclude_regex: ^yaml-\n",
+            "--prometheus.room_exclude_regex=^cli-",
+        ],
+        &Env::default(),
+    );
+    assert_eq!(
+        Some("^cli-".to_string()),
+        over.room_exclude_regex,
+        "C98B1-42 CLI must beat YAML, not merge into it"
+    );
+
+    let leaf = specs()
+        .iter()
+        .find(|s| s.path == "prometheus.room_exclude_regex");
+    assert!(
+        leaf.is_some_and(|s| s.env == "LIVEKIT_PROMETHEUS_ROOM_EXCLUDE_REGEX"),
+        "C98B1-43 the generated table must carry the leaf with its env name: {leaf:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // YAML:prometheus (section parent)
 // ---------------------------------------------------------------------------
 
@@ -666,11 +750,15 @@ fn prometheus_parent_projects_the_three_fields_without_cross_talk() {
         None, absent.password,
         "C98B1-35 an absent section is all-None"
     );
+    assert_eq!(
+        None, absent.room_exclude_regex,
+        "C98B1-35 an absent section is all-None"
+    );
 
     let full = prometheus(
         &[
             "--config-body",
-            "prometheus:\n  port: 9090\n  username: u1\n  password: p1\n",
+            "prometheus:\n  port: 9090\n  username: u1\n  password: p1\n  room_exclude_regex: ^x-\n",
         ],
         &Env::default(),
     );
@@ -685,6 +773,11 @@ fn prometheus_parent_projects_the_three_fields_without_cross_talk() {
         full.password,
         "C98B1-36 password slot"
     );
+    assert_eq!(
+        Some("^x-".to_string()),
+        full.room_exclude_regex,
+        "C98B1-36 room_exclude_regex slot"
+    );
 
     let partial = prometheus(
         &["--config-body", "prometheus:\n  username: u1\n"],
@@ -696,6 +789,10 @@ fn prometheus_parent_projects_the_three_fields_without_cross_talk() {
     );
     assert_eq!(
         None, partial.password,
+        "C98B1-37 a partial section keeps the others None"
+    );
+    assert_eq!(
+        None, partial.room_exclude_regex,
         "C98B1-37 a partial section keeps the others None"
     );
     assert_eq!(

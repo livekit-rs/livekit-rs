@@ -13,7 +13,7 @@ mod room_task;
 pub use api::{ApiError, CreateRoomOptions, NodeStats, ParticipantUpdate, SessionHandle};
 pub use manager::{
     RoomCreationLease, RoomManager, RoomOwnerHandle, RoomOwnerLifecycle, RoomOwnerOperation,
-    RuntimeDeps,
+    RuntimeDeps, validate_prometheus_room_exclude_regex,
 };
 
 /// Validate a one-shot full offer using the same actual native RTC parser.

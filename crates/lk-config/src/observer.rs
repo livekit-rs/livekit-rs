@@ -387,7 +387,18 @@ mod tests {
     #[test]
     fn go_types_match_original_reflection() {
         let raw = include_str!("../../../tests/oracles/config-observer/go-types.json");
-        let expected: BTreeMap<String, String> = serde_json::from_str(raw).unwrap();
+        let mut expected: BTreeMap<String, String> = serde_json::from_str(raw).unwrap();
+        // SPEC-0079 U1a — one verified increment over the pinned v1.13.10 Go oracle.
+        // The go114 binary (SHA-256 prefix `9e6f673d27908c60`, see SPEC-0079 line 9)
+        // reflects `RoomExcludeRegex string` (`yaml:"room_exclude_regex,omitempty"`,
+        // `pkg/config/config.go`) at yaml path `prometheus.room_exclude_regex`, type
+        // `string`. Reproduce: `go114 help-verbose | grep room_exclude_regex` (the row
+        // is `--prometheus.room_exclude_regex string ... generated
+        // [$LIVEKIT_PROMETHEUS_ROOM_EXCLUDE_REGEX]`) and read the field's Go type.
+        // The historical `go-types.json` text is left byte-for-byte untouched; this is
+        // the ONLY allowed deviation, every v1.13.10 key is still validated both ways,
+        // and any further missing/extra key below still fails the assertion.
+        expected.insert("prometheus.room_exclude_regex".into(), "string".into());
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);

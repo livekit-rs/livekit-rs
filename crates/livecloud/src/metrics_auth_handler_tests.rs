@@ -292,3 +292,165 @@ async fn forward_stats_shared_collector_reaches_actual_metrics_handler_and_node_
         "runtime shutdown joined its collector worker"
     );
 }
+
+// ---------------------------------------------------------------------------
+// SPEC-0079 U1a — `livekit_room_included_total`.
+//
+// Actual handler + actual RoomManager node_stats consumer; no mock gauge. Mirrors
+// upstream rooms_included.go: the metric is exported only when the regex is set,
+// counts active rooms whose name does NOT match, and leaves room_total alone.
+// ---------------------------------------------------------------------------
+
+async fn handler_manager(config_body: &str) -> (RoomManager, rtc_runtime::net::NetRouter) {
+    let info = lk_config::ProgramInfo {
+        binary_name: "livecloud".into(),
+        product_version: "test".into(),
+        compat_version: "1.13.10",
+    };
+    let args = [
+        "livecloud",
+        "--dev",
+        "--node-ip",
+        "127.0.0.1",
+        "--config-body",
+        config_body,
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    let lk_config::EntryAction::RunServer(loaded) =
+        lk_config::parse_with_probe(args, &lk_config::Env::default(), &info, &LocalProbe).unwrap()
+    else {
+        panic!("actual server config")
+    };
+    let net = rtc_runtime::net::NetRouter::start(rtc_runtime::net::NetConfig {
+        udp_enabled: false,
+        udp_port: None,
+        port_range: (0, 0),
+        tcp_port: None,
+        interfaces: vec![],
+    })
+    .await
+    .unwrap();
+    let manager = RoomManager::new(rtc_runtime::RuntimeDeps {
+        config: Arc::new(loaded.server),
+        net: net.clone(),
+        events: Arc::new(rtc_core::events::NullSink),
+        data: Arc::new(lk_compat::data::LiveKitDataHandler::new(Arc::new(
+            lk_compat::rpc::RpcRegistry::new(),
+        ))),
+    });
+    (manager, net)
+}
+
+async fn scrape(manager: &RoomManager, node_id: &str) -> String {
+    let response = metrics(
+        State(MetricsState {
+            manager: manager.clone(),
+            node_id: node_id.into(),
+            webhook: Arc::new(WebhookStats::new()),
+            basic_auth: None,
+        }),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn room_exclude_regex_gates_the_included_metric_across_room_lifecycle() {
+    use rtc_core::ids::{ProjectId, RoomKey};
+    let (manager, net) =
+        handler_manager("prometheus: {room_exclude_regex: \"^(loadtest|healthcheck)-\"}").await;
+
+    for name in ["interview-1", "loadtest-42", "healthcheck-a"] {
+        manager
+            .create_room(
+                RoomKey::new(ProjectId::local(), name),
+                rtc_runtime::CreateRoomOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let stats = manager.node_stats();
+    assert_eq!(stats.rooms, 3, "all rooms still count toward room_total");
+    assert_eq!(
+        stats.rooms_included,
+        Some(1),
+        "only the non-matching name is counted included"
+    );
+
+    let body = scrape(&manager, "ND_incl").await;
+    assert!(
+        body.contains("livekit_room_total{node_id=\"ND_incl\"} 3"),
+        "room_total must stay the full count: {body}"
+    );
+    assert!(
+        body.contains(
+            "# HELP livekit_room_included_total Number of active rooms whose name does not match prometheus.room_exclude_regex"
+        ),
+        "included HELP must be present: {body}"
+    );
+    assert!(
+        body.contains("livekit_room_included_total{node_id=\"ND_incl\"} 1"),
+        "included gauge must report the single non-matching room: {body}"
+    );
+
+    manager
+        .delete_room(&RoomKey::new(ProjectId::local(), "interview-1"))
+        .await
+        .unwrap();
+    let stats = manager.node_stats();
+    assert_eq!(stats.rooms, 2, "the two excluded rooms keep counting toward room_total");
+    assert_eq!(
+        stats.rooms_included,
+        Some(0),
+        "closing the included room drops the gauge to zero"
+    );
+    let body = scrape(&manager, "ND_incl").await;
+    assert!(
+        body.contains("livekit_room_total{node_id=\"ND_incl\"} 2"),
+        "{body}"
+    );
+    assert!(
+        body.contains("livekit_room_included_total{node_id=\"ND_incl\"} 0"),
+        "{body}"
+    );
+
+    manager.close_all().await;
+    net.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn included_metric_is_absent_without_a_regex_and_room_total_is_unaffected() {
+    use rtc_core::ids::{ProjectId, RoomKey};
+    let (manager, net) = handler_manager("rtc: {use_ice_lite: true}").await;
+    manager
+        .create_room(
+            RoomKey::new(ProjectId::local(), "any-room"),
+            rtc_runtime::CreateRoomOptions::default(),
+        )
+        .await
+        .unwrap();
+    let stats = manager.node_stats();
+    assert_eq!(stats.rooms, 1);
+    assert_eq!(
+        stats.rooms_included, None,
+        "an unset pattern exports nothing (upstream no-op)"
+    );
+    let body = scrape(&manager, "ND_nop").await;
+    assert!(
+        !body.contains("livekit_room_included_total"),
+        "no regex must not register the gauge: {body}"
+    );
+    assert!(
+        body.contains("livekit_room_total{node_id=\"ND_nop\"} 1"),
+        "room_total is unaffected by the missing pattern: {body}"
+    );
+    manager.close_all().await;
+    net.shutdown_and_wait().await;
+}

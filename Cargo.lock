@@ -3334,6 +3334,7 @@ dependencies = [
  "getifs",
  "libc",
  "lk-config",
+ "regex",
  "rtc-core",
  "rtc-crypto",
  "rtc-media",

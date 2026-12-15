@@ -864,6 +864,11 @@ pub(crate) fn to_server_config(
         } else {
             Some(cfg.prometheus.password.clone())
         },
+        room_exclude_regex: if cfg.prometheus.room_exclude_regex.is_empty() {
+            None
+        } else {
+            Some(cfg.prometheus.room_exclude_regex.clone())
+        },
     };
 
     let server = ServerConfig {

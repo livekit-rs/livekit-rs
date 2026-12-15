@@ -151,6 +151,9 @@ pub struct NodeStats {
     pub forward_stats: rtc_core::forward_stats::ForwardStatsSnapshot,
     pub lifecycle: rtc_core::room::LifecycleCounters,
     pub rooms: u32,
+    /// Active rooms on this node whose name does NOT match `prometheus.room_exclude_regex`.
+    /// `None` when the option is unset — the metric must not be exported then.
+    pub rooms_included: Option<u32>,
     pub participants: u32,
     pub tracks_in: u32,
     pub tracks_out: u32,

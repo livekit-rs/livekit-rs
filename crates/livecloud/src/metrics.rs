@@ -118,6 +118,18 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
         registry.register(name, help, metric);
     };
     gauge("room_total", "Rooms on this node", u64::from(s.rooms));
+    // SPEC-0079 U1a: opt-in `livekit_room_included_total` (upstream
+    // `pkg/telemetry/prometheus/rooms_included.go`). Exported only when
+    // `prometheus.room_exclude_regex` is set; `room_total` is unaffected. Labels
+    // follow this crate's existing convention (`node_id` only, matching every
+    // other series here; upstream Go additionally pins `node_type`).
+    if let Some(included) = s.rooms_included {
+        gauge(
+            "room_included_total",
+            "Number of active rooms whose name does not match prometheus.room_exclude_regex",
+            u64::from(included),
+        );
+    }
     gauge(
         "participant_total",
         "Participants on this node",

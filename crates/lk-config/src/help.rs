@@ -317,17 +317,36 @@ mod tests {
             compat_version: "1.13.10",
         };
         let rendered = root_help(&info, true);
-        let mut actual: Vec<&str> = rendered
+        let mut actual: Vec<String> = rendered
             .lines()
             .filter(|line| line.contains("  generated"))
+            .map(|line| line.to_string())
             .collect();
         actual.sort_unstable();
-        let expected: Vec<&str> =
-            include_str!("../tests/fixtures/cli-verbose-generated-v1.13.10.txt")
-                .lines()
-                .collect();
+        // Historical baseline: the v1.13.10 Go-cohort fixture, kept verbatim.
+        let fixture = include_str!("../tests/fixtures/cli-verbose-generated-v1.13.10.txt");
+        let mut expected: Vec<String> = fixture.lines().map(|line| line.to_string()).collect();
+        // SPEC-0079 U1a — the ONE verified increment. Derived from the pinned go114
+        // binary (SHA-256 prefix `9e6f673d27908c60`): `go114 help-verbose | grep
+        // room_exclude_regex` yields `--prometheus.room_exclude_regex string  generated
+        // [$LIVEKIT_PROMETHEUS_ROOM_EXCLUDE_REGEX]` (type `string`, empty default, so no
+        // `(default:)`). Its 38-char left is shorter than the table's 125-char max, so
+        // reusing the existing alignment column leaves every other row byte-identical.
+        let anchor = expected
+            .iter()
+            .find(|line| line.contains("--prometheus.username string"))
+            .expect("prometheus.username anchor row");
+        let col = anchor.find("generated").expect("generated column");
+        let left = "--prometheus.room_exclude_regex string";
+        let pad = col.saturating_sub(3 + left.chars().count());
+        expected.push(format!(
+            "   {left}{}generated [$LIVEKIT_PROMETHEUS_ROOM_EXCLUDE_REGEX]",
+            " ".repeat(pad)
+        ));
+        expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
-        // Full row bytes, default values, multiplicity and column padding match.
+        // Full row bytes, default values, multiplicity and column padding match. Any
+        // further deviation from baseline-plus-this-verified-row still fails here.
         assert_eq!(actual, expected);
         assert_eq!(Kind::Float.go_name(), "float64");
         assert_eq!(Kind::Uint64.go_name(), "uint64");

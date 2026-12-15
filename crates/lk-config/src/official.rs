@@ -270,6 +270,12 @@ yaml_struct! { PrometheusConfig => "config.PrometheusConfig" {
     port: u32 = 0,
     username: String = String::new(),
     password: String = String::new(),
+    // SPEC-0079 U1a: verified against the pinned go114 binary (SHA-256 prefix
+    // 9e6f673d27908c60). Go declares `RoomExcludeRegex string`
+    // (`yaml:"room_exclude_regex,omitempty"`), type `string`, empty default,
+    // env `LIVEKIT_PROMETHEUS_ROOM_EXCLUDE_REGEX`. Config load accepts any string;
+    // the regex is compiled at server startup, not here.
+    room_exclude_regex: String = String::new(),
 }}
 
 yaml_struct! { DebugHandlerConfig => "config.DebugHandlerConfig" {

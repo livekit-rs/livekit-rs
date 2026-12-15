@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use regex::Regex;
 use rtc_core::config::{RoomPolicy, ServerConfig};
 use rtc_core::data::DataHandler;
 use rtc_core::events::{EventSink, RoomEndReason};
@@ -25,6 +26,18 @@ use crate::room_task::{ApiCall, ROOM_INBOX, RoomInput, RoomSnapshot, RoomTask, S
 /// Upstream answer when a room/participant topic has no owner.
 const NO_RESPONSE: &str = "no response from servers";
 const ROOM_NOT_FOUND: &str = "requested room does not exist";
+
+/// SPEC-0079 U1a startup gate for `prometheus.room_exclude_regex`: compile-check
+/// the pattern once, mirroring upstream `prometheus.InitRoomIncludedStats`, which
+/// returns the `regexp.Compile` error so the server refuses to start. An empty
+/// pattern is a no-op (the metric stays unexported). The message body comes from
+/// the Rust `regex` crate, so its wording differs from Go RE2's; it names the same key.
+pub fn validate_prometheus_room_exclude_regex(pattern: &str) -> Result<(), String> {
+    if pattern.is_empty() {
+        return Ok(());
+    }
+    Regex::new(pattern).map(|_| ()).map_err(|e| e.to_string())
+}
 
 /// Collaborators injected by the assembly.
 #[derive(Clone)]
@@ -332,6 +345,10 @@ struct Inner {
     room_policy: Arc<RoomPolicy>,
     participant_update_sizer: Mutex<Option<Arc<dyn rtc_core::room::ParticipantUpdateSizer>>>,
     rooms: Mutex<HashMap<RoomKey, RoomEntry>>,
+    /// Compiled `prometheus.room_exclude_regex`, once at construction; `None` when
+    /// unset/empty (metric not exported) or when it failed to compile (the server
+    /// startup gate rejects that case before the room loop runs).
+    room_exclude: Option<Regex>,
     process_stats: crate::process_stats::ProcessStats,
     rooms_changed: Notify,
     draining: AtomicBool,
@@ -346,6 +363,15 @@ pub struct RoomManager {
 impl RoomManager {
     pub fn new(deps: RuntimeDeps) -> RoomManager {
         let room_policy = Arc::new(RoomPolicy::from(deps.config.as_ref()));
+        // SPEC-0079 U1a: compile the exclusion pattern exactly once here; the
+        // scrape path (node_stats) reuses it, never recompiles.
+        let room_exclude = deps
+            .config
+            .prometheus
+            .room_exclude_regex
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|p| Regex::new(p).ok());
         RoomManager {
             inner: Arc::new(Inner {
                 forward_stats_worker: crate::forward_stats::ForwardStatsWorker::new(
@@ -358,6 +384,7 @@ impl RoomManager {
                 room_policy,
                 participant_update_sizer: Mutex::new(None),
                 rooms: Mutex::new(HashMap::new()),
+                room_exclude,
                 process_stats: Default::default(),
                 rooms_changed: Notify::new(),
                 draining: AtomicBool::new(false),
@@ -1489,7 +1516,9 @@ impl RoomManager {
             started_at_ms: self.inner.started_at_ms,
             ..self.inner.process_stats.snapshot()
         };
-        for entry in self.rooms().values() {
+        let re = self.inner.room_exclude.as_ref();
+        let mut included: Option<u32> = re.map(|_| 0);
+        for (key, entry) in self.rooms().iter() {
             let s = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
             stats.rooms += 1;
             stats.participants += s.participants;
@@ -1499,7 +1528,17 @@ impl RoomManager {
             stats.allocated_bps += s.allocated_bps;
             stats.allocation_overshoot_bps += s.allocation_overshoot_bps;
             stats.paused_video_tracks += s.paused_video_tracks;
+            // `livekit_room_included_total` mirrors upstream `rooms_included.go`:
+            // active rooms whose name does NOT match the pattern. Counted at scrape
+            // from the live room set, so it equals Go's Inc/Dec gauge for active
+            // included rooms. `None` (metric absent) when the pattern is unset.
+            if let (Some(re), Some(count)) = (re, included.as_mut()) {
+                if !re.is_match(key.name.as_str()) {
+                    *count += 1;
+                }
+            }
         }
+        stats.rooms_included = included;
         stats
     }
 
@@ -1599,5 +1638,37 @@ mod participant_reply_failure_tests {
         assert!(
             matches!(caller.await.unwrap(), Err(ApiError::Unavailable(message)) if message == "no response from servers")
         );
+    }
+}
+
+#[cfg(test)]
+mod room_exclude_regex_tests {
+    use super::*;
+
+    // Mirrors Go `InitRoomIncludedStats`: an empty pattern is a no-op (Ok), a valid
+    // regex compiles, and an invalid one is a startup error. `rooms_included.go` uses
+    // RE2 `MatchString` (unanchored); the Rust `regex` crate compiles a subset of RE2,
+    // so `( [`, `^(loadtest|healthcheck)-` and `^hc-` must classify identically here.
+    #[test]
+    fn validator_accepts_empty_and_re2_patterns() {
+        assert!(validate_prometheus_room_exclude_regex("").is_ok());
+        assert!(validate_prometheus_room_exclude_regex("^(loadtest|healthcheck)-").is_ok());
+        assert!(validate_prometheus_room_exclude_regex("^hc-").is_ok());
+    }
+
+    #[test]
+    fn validator_rejects_an_unbalanced_group() {
+        let err = validate_prometheus_room_exclude_regex("([");
+        assert!(err.is_err(), "an invalid pattern must be rejected at startup");
+    }
+
+    // The unanchored-match semantics that drive the excluded/included split:
+    // `^(loadtest|healthcheck)-` excludes the two prefixed rooms but keeps `interview-1`.
+    #[test]
+    fn matcher_is_unanchored_like_re2() {
+        let re = Regex::new("^(loadtest|healthcheck)-").unwrap();
+        assert!(re.is_match("loadtest-42"));
+        assert!(re.is_match("healthcheck-a"));
+        assert!(!re.is_match("interview-1"), "a non-matching name is counted included");
     }
 }
