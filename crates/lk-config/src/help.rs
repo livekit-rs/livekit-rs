@@ -343,6 +343,18 @@ mod tests {
             "   {left}{}generated [$LIVEKIT_PROMETHEUS_ROOM_EXCLUDE_REGEX]",
             " ".repeat(pad)
         ));
+        // SPEC-0079 U1a — the second verified increment: `node_stats.host_cpu`. From the
+        // same pinned go114 binary, `help-verbose` yields
+        // `--node_stats.host_cpu  generated (default: false) [$LIVEKIT_NODE_STATS_HOST_CPU]`.
+        // Booleans render with NO type token (matching the `--development` fixture rows), so
+        // the 21-char left is far shorter than the shared column; reusing `col` keeps every
+        // other row byte-identical.
+        let left = "--node_stats.host_cpu";
+        let pad = col.saturating_sub(3 + left.chars().count());
+        expected.push(format!(
+            "   {left}{}generated (default: false) [$LIVEKIT_NODE_STATS_HOST_CPU]",
+            " ".repeat(pad)
+        ));
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any

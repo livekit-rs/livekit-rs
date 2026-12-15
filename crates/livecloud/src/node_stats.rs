@@ -28,6 +28,7 @@ impl Sampler {
         manager: RoomManager,
         update: Duration,
         intervals: Vec<Duration>,
+        host_cpu: bool,
     ) -> std::io::Result<Self> {
         let max = intervals.iter().copied().max().unwrap_or_default();
         let capacity = if update.is_zero() {
@@ -43,7 +44,7 @@ impl Sampler {
             intervals,
             capacity,
             state: Mutex::new(State {
-                cpu: CpuMonitor::new()?,
+                cpu: CpuMonitor::new(host_cpu)?,
                 history: VecDeque::new(),
             }),
         })
@@ -180,15 +181,31 @@ struct CpuMonitor {
     load: f64,
 }
 impl CpuMonitor {
-    fn new() -> std::io::Result<Self> {
-        let cpus = std::thread::available_parallelism()
+    fn new(host_cpu: bool) -> std::io::Result<Self> {
+        let host_cpus = std::thread::available_parallelism()
             .map(|v| v.get())
             .unwrap_or(1) as f64;
-        let requested = std::env::var("LIVEKIT_CPU_REQUEST")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|x| *x > 0.0);
-        let (cgroup, cpus) = cgroup_cpu(cpus)?;
+        // SPEC-0079 U1a `node_stats.host_cpu`, mirroring protocol hwstats 21c02abf2b6c:
+        // `NewCPUStats` (cpu.go:156) selects the whole-host /proc/stat monitor when hostCPU,
+        // and `NumCPU` (cpu.go:200-208) bypasses `LIVEKIT_CPU_REQUEST` for it, so a host
+        // that owns its node reports its real core count — never truncated by a container
+        // cgroup quota or a CPU request. The default (false) keeps the container-aware path.
+        let (cgroup_path, cgroup_cpus) = if host_cpu {
+            (None, None)
+        } else {
+            let (path, cpus) = cgroup_cpu(host_cpus)?;
+            (path, path.map(|_| cpus))
+        };
+        let requested = if host_cpu {
+            None
+        } else {
+            std::env::var("LIVEKIT_CPU_REQUEST")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|x| *x > 0.0)
+        };
+        let (read_cgroup, cpus, _) = resolve_cpus(host_cpu, host_cpus, cgroup_cpus, requested);
+        let cgroup = if read_cgroup { cgroup_path } else { None };
         let previous = read_cpu(cgroup)?;
         Ok(Self {
             previous,
@@ -221,6 +238,23 @@ impl CpuMonitor {
         self.sampled_at = now;
         Ok(())
     }
+}
+/// protocol hwstats 21c02abf2b6c source + core-count selection (cpu.go:156 `NewCPUStats`,
+/// cpu.go:200-208 `NumCPU`). `host_cpu` forces the whole-host `/proc/stat` monitor and the real
+/// host core count, ignoring both the container cgroup quota and `LIVEKIT_CPU_REQUEST`; otherwise
+/// the cgroup quota truncates the count and a positive CPU request overrides the load divisor.
+/// Returns `(read_cgroup, platform_cpus, effective_cpus)`.
+fn resolve_cpus(
+    host_cpu: bool,
+    host_cpus: f64,
+    cgroup_cpus: Option<f64>,
+    requested: Option<f64>,
+) -> (bool, f64, f64) {
+    if host_cpu {
+        return (false, host_cpus, host_cpus);
+    }
+    let platform = cgroup_cpus.unwrap_or(host_cpus);
+    (cgroup_cpus.is_some(), platform, requested.unwrap_or(platform))
 }
 #[cfg(target_os = "linux")]
 fn cgroup_cpu(host: f64) -> std::io::Result<(Option<&'static str>, f64)> {
@@ -464,7 +498,7 @@ mod tests {
     use super::*;
     #[test]
     fn real_host_counters_are_consumable_and_bounded() {
-        let mut cpu = CpuMonitor::new().unwrap();
+        let mut cpu = CpuMonitor::new(false).unwrap();
         cpu.poll().unwrap();
         assert!((0.0..=1.0).contains(&cpu.load));
         assert!(cpu.effective_cpus() > 0.0);
@@ -511,5 +545,32 @@ mod tests {
         assert!(rate(&rows[..1]).is_none());
         assert_eq!(quota("250000 100000").unwrap(), 2.5);
         assert!(quota("1 0").is_err());
+    }
+    // SPEC-0079 U1a: `node_stats.host_cpu` source + core-count selection, validated as a pure
+    // function so the container-vs-host branch is covered on every host (macOS has no cgroup).
+    #[test]
+    fn host_cpu_selects_whole_host_source_and_cores() {
+        // A container capped at 2 cores on an 8-core host that also set a 1-core CPU request.
+        let (read_cgroup, platform, effective) = resolve_cpus(true, 8.0, Some(2.0), Some(1.0));
+        assert!(!read_cgroup, "host_cpu must not read the cgroup source");
+        assert_eq!(platform, 8.0, "host core count must not be truncated by the cgroup quota");
+        assert_eq!(effective, 8.0, "host_cpu must bypass LIVEKIT_CPU_REQUEST");
+    }
+    #[test]
+    fn container_cpu_keeps_cgroup_and_request() {
+        // Default (false): cgroup quota truncates the divisor; request wins over both.
+        let (read_cgroup, platform, effective) = resolve_cpus(false, 8.0, Some(2.0), Some(3.0));
+        assert!(read_cgroup);
+        assert_eq!(platform, 2.0, "cgroup quota must truncate the host core count");
+        assert_eq!(effective, 3.0, "LIVEKIT_CPU_REQUEST must override the divisor");
+        // No quota, no request → platform host count drives both.
+        let (read_cgroup, platform, effective) = resolve_cpus(false, 8.0, None, None);
+        assert!(!read_cgroup);
+        assert_eq!(platform, 8.0);
+        assert_eq!(effective, 8.0);
+        // Quota but no request → quota drives both.
+        let (_, platform, effective) = resolve_cpus(false, 8.0, Some(2.0), None);
+        assert_eq!(platform, 2.0);
+        assert_eq!(effective, 2.0);
     }
 }

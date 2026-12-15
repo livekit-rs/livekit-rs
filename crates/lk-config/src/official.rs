@@ -1097,6 +1097,9 @@ yaml_struct! { NodeStatsConfig => "config.NodeStatsConfig" {
     stats_update_interval: GoDuration = secs(2),
     stats_rate_measurement_intervals: Vec<GoDuration> = vec![secs(10)],
     stats_max_delay: GoDuration = secs(30),
+    // SPEC-0079 U1a: upstream `config.go` `HostCPU bool` (`yaml:"host_cpu"`),
+    // "CPU load for the whole host from /proc/stat instead of the container cgroup".
+    host_cpu: bool = false,
 }}
 
 yaml_struct! { ApiConfig => "config.APIConfig" {

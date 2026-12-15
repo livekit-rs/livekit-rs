@@ -237,9 +237,32 @@ async fn forward_stats_shared_collector_reaches_actual_metrics_handler_and_node_
     );
     collector.tick(now + std::time::Duration::from_secs(10));
     assert_eq!(manager.node_stats().forward_stats.latency_ns, 5_000_000);
-    let sampler =
-        crate::node_stats::Sampler::new(manager.clone(), std::time::Duration::from_secs(1), vec![])
-            .unwrap();
+    let sampler = crate::node_stats::Sampler::new(
+        manager.clone(),
+        std::time::Duration::from_secs(1),
+        vec![],
+        false,
+    )
+    .unwrap();
+    let host_sampler = crate::node_stats::Sampler::new(
+        manager.clone(),
+        std::time::Duration::from_secs(1),
+        vec![],
+        true,
+    )
+    .unwrap();
+    let host_proto = lk_compat::routing::NodeStatsProvider::sample(&host_sampler, 0, 1).unwrap();
+    // SPEC-0079 U1a: `node_stats.host_cpu` reports the real host core count and a bounded load,
+    // never a count truncated to 0 — the NodeStats source-selection consumer.
+    assert!(
+        host_proto.num_cpus > 0,
+        "host_cpu must report a positive host core count"
+    );
+    assert!(
+        (0.0..=1.0).contains(&host_proto.cpu_load),
+        "host_cpu cpu_load stays within [0,1]: {}",
+        host_proto.cpu_load
+    );
     let proto = lk_compat::routing::NodeStatsProvider::sample(&sampler, 0, 1).unwrap();
     assert_eq!(
         proto.forward_latency, 5_000_000,

@@ -665,7 +665,13 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     let manager = state.manager().clone();
     let (stats_interval, stats_intervals) = node_stats_sampler_intervals(&loaded.official);
     current_node.set_stats_provider(Arc::new(
-        crate::node_stats::Sampler::new(manager.clone(), stats_interval, stats_intervals).map_err(
+        crate::node_stats::Sampler::new(
+            manager.clone(),
+            stats_interval,
+            stats_intervals,
+            loaded.official.node_stats.host_cpu,
+        )
+        .map_err(
             |e| {
                 ServerError::Media(std::io::Error::new(
                     e.kind(),

@@ -1493,6 +1493,7 @@ node_stats:
   stats_update_interval: 5s
   stats_rate_measurement_intervals: [10s, 30s]
   stats_max_delay: 60s
+  host_cpu: true
 metric:
   timestamper_config:
     one_way_delay_estimator_min_interval: 100ms
@@ -1665,6 +1666,8 @@ ingress:
         config.official.node_stats.stats_max_delay,
         GoDuration::from_secs(60)
     );
+    // SPEC-0079 U1a: node_stats.host_cpu (bool) parses from YAML.
+    assert!(config.official.node_stats.host_cpu);
 
     // Metric
     assert_eq!(config.official.metric.collector.sampling_interval_ms, 500);
@@ -2000,6 +2003,33 @@ fn generated_flags_cli_coverage_prometheus_debug_rtc_extra() {
     assert_eq!(
         config.official.node_stats.stats_max_delay,
         GoDuration::from_secs(60)
+    );
+
+    // SPEC-0079 U1a: node_stats.host_cpu (bool) across CLI / ENV / default.
+    assert!(
+        !parse(&[], &Env::default()).official.node_stats.host_cpu,
+        "host_cpu defaults to false"
+    );
+    assert!(
+        parse(&["--node_stats.host_cpu=true"], &Env::default())
+            .official
+            .node_stats
+            .host_cpu
+    );
+    assert!(
+        !parse(&["--node_stats.host_cpu=false"], &Env::default())
+            .official
+            .node_stats
+            .host_cpu
+    );
+    assert!(
+        parse(
+            &[],
+            &Env::from_pairs([("LIVEKIT_NODE_STATS_HOST_CPU", "true")])
+        )
+        .official
+        .node_stats
+        .host_cpu
     );
 
     // API GoDuration flags

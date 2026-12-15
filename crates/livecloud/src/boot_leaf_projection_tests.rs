@@ -393,8 +393,12 @@ fn node_stats_leaves_project_into_the_policy_and_the_sampler() {
         node_stats_sampler_intervals(&cfg),
         "C98B2-16 the sampler takes the update interval plus the rate list"
     );
+    assert!(
+        !cfg.node_stats.host_cpu,
+        "SPEC-0079 U1a host_cpu defaults to false (config.go:646)"
+    );
 
-    let body = "node_stats:\n  stats_update_interval: 500ms\n  stats_rate_measurement_intervals: [1s, 5s, 60s]\n  stats_max_delay: 1m\n";
+    let body = "node_stats:\n  stats_update_interval: 500ms\n  stats_rate_measurement_intervals: [1s, 5s, 60s]\n  stats_max_delay: 1m\n  host_cpu: true\n";
     let cfg = official(&yaml(body), &Env::default());
     let policy = node_stats_policy(&cfg);
     assert_eq!(
@@ -413,12 +417,29 @@ fn node_stats_leaves_project_into_the_policy_and_the_sampler() {
         rates,
         "C98B2-17 the whole rate list must project in order"
     );
+    assert!(
+        cfg.node_stats.host_cpu,
+        "SPEC-0079 U1a the host_cpu leaf must project to the boot() Sampler arg (server.rs:672)"
+    );
 
     let cfg = official(&["--node_stats.stats_update_interval=3s"], &Env::default());
     assert_eq!(
         Duration::from_secs(3),
         node_stats_policy(&cfg).update_interval,
         "C98B2-18 the scalar flag must project"
+    );
+    let cfg = official(&["--node_stats.host_cpu=true"], &Env::default());
+    assert!(
+        cfg.node_stats.host_cpu,
+        "SPEC-0079 U1a the host_cpu CLI flag must project"
+    );
+    let cfg = official(
+        &[],
+        &Env::from_pairs([("LIVEKIT_NODE_STATS_HOST_CPU", "true")]),
+    );
+    assert!(
+        cfg.node_stats.host_cpu,
+        "SPEC-0079 U1a the host_cpu ENV must project"
     );
     let empty = official(
         &yaml("node_stats:\n  stats_rate_measurement_intervals: []\n"),

@@ -399,6 +399,11 @@ mod tests {
         // the ONLY allowed deviation, every v1.13.10 key is still validated both ways,
         // and any further missing/extra key below still fails the assertion.
         expected.insert("prometheus.room_exclude_regex".into(), "string".into());
+        // SPEC-0079 U1a — second verified increment: go114 reflects `HostCPU bool`
+        // (`yaml:"host_cpu,omitempty"`, `pkg/config/config.go:646`) at yaml path
+        // `node_stats.host_cpu`, type `bool` (the same rendering as `development`). The
+        // historical go-types.json text remains byte-for-byte untouched.
+        expected.insert("node_stats.host_cpu".into(), "bool".into());
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);
