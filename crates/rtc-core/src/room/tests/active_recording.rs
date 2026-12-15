@@ -156,19 +156,20 @@ fn the_last_recorder_leaving_clears_the_flag_and_pushes_at_once() {
     let effects = r.take_effects();
     assert!(!r.info().active_recording);
     assert!(
-        left_room(&effects).active_recording,
-        "the departure event carries the room as last published, and the publish that stands is the \
-         recorder's own immediate arrival push -- the clearing rescan lives in `RemoveParticipant`, \
-         which Go reaches from the goroutine scheduled at `room.go:1288` and Rust from the mark at \
-         `join.rs:666`, both of which run after `roommanager.go:621` read the message. The live count \
-         is the value this row used to expect, which is the read the round replaced."
+        !left_room(&effects).active_recording,
+        "the departure event carries the room as last published, and for a recorder that publish is the \
+         departure's own: the clearing rescan lives in `RemoveParticipant` (`room.go:1441-1455`) and marks \
+         with `immediateChange` (`:1457`), which is the one departure whose mark refreshes rather than \
+         queues, and the mark is taken before the notice is read (`join.rs:675-676`) -- the order \
+         `roommanager.go:621` reaches by doing a store delete (`:616`) first. Reading first answered with \
+         the recorder's arrival push, which is the value this row used to expect."
     );
     assert!(
         room_updates(&effects, &viewer.sid)
             .iter()
             .any(|room| !room.active_recording),
-        "a flip on the way out is immediateChange=true in Go, so the *client* report on that same \
-         departure already says the flag is gone; only the engine notice stands behind it"
+        "and the client report on that same departure says it too, so the notice and the push are no \
+         longer two different vintages of the flag"
     );
 }
 
@@ -360,9 +361,12 @@ fn a_restored_generation_reports_the_stored_flag() {
         "and no report on the way out still claims the room is recording"
     );
     assert!(
-        left_room(&effects).active_recording,
-        "the engine notice is the exception, and on purpose: it reads the last published message, \
-         which for a restored room is the seed carrying the stored flag (`protoproxy.go:55`), because \
-         a recorder arriving while the flag is already set publishes nothing (`room.go:485-490`)"
+        !left_room(&effects).active_recording,
+        "and the engine notice agrees with it. This was the exception, and on the restored room it was \
+         the most visible kind of exception: the cache this departure reads was the seed carrying the \
+         stored flag (`protoproxy.go:55`), because a recorder arriving while the flag is already set \
+         publishes nothing (`room.go:485-490`), so reading before marking announced a room still \
+         recording. The recorder's departure is the `immediateChange` case (`room.go:1441-1457`) and the \
+         mark now precedes the read (`join.rs:675-676`), so its own flush is what the notice carries."
     );
 }

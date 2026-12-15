@@ -3,12 +3,14 @@
 //! no filter at all to `NumPublishers`. Hidden is a different axis (`Hidden()` is
 //! `grants.Video.Hidden`, `pkg/rtc/participant.go:1922-1924`) and stays counted.
 //! Rust computes the same two fields in `Room::info()`, and every publish of the room is rebuilt from
-//! it. What a reader is handed is the publish rather than a fresh derive at the join (`join.rs:226`),
-//! the resume (`join.rs:441`), the durable record (`room_task.rs:1398`), the close notice
-//! (`mod.rs:527`), either departure notice (`join.rs:653`, pinned by
+//! it. What a reader is handed is the publish rather than a fresh derive at the join (`join.rs:227`),
+//! the resume (`join.rs:442`), the durable record (`room_task.rs:1404`), the close notice
+//! (`mod.rs:527`), either departure notice (`join.rs:676`, pinned by
 //! [`aborted_notice_published_snapshot`]) and the join notice (`media_events.rs:556`, pinned by
-//! [`joined_notice_published_snapshot`]) -- which is why the departure rows carry the last publish
-//! rather than the membership at the close, and the join row below the seed rather than the map.
+//! [`joined_notice_published_snapshot`]) -- which is why a departure row carries the last publish rather
+//! than the membership at the close: made before the removal when its mark only queues, and by the
+//! removal itself when the mark takes the refresh branch (`protoproxy.go:63`), and the join row below the
+//! seed rather than the map.
 use super::*;
 
 fn with_hidden(mut p: JoinParams) -> JoinParams {

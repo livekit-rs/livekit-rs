@@ -590,6 +590,15 @@ impl Room {
             .get(sid)
             .map(|p| p.info.tracks.iter().map(|t| t.sid.clone()).collect())
             .unwrap_or_default();
+        // The baseline unpublishes *after* the member is out of `r.participants` (`room.go:1428`, then
+        // `:1469-1476`) and none of its track handlers marks the proxy (`:1171-1180`), so the only mark its
+        // teardown makes is the one at `:1457`, taken over a roster the leaver is already out of. Rust
+        // unpublishes first, because the announcements read the participant out of the map. The marks those
+        // unpublishes take are spent on a message that cannot move: `Room::info()` derives the published room
+        // from two counts (`mod.rs:311-327`), a track teardown changes neither while `is_publisher` stays
+        // sticky (`publish.rs:882-883`), so `refresh_room_update` finds the rebuild equal to the cache and
+        // publishes nothing (`mod.rs:581-583`). What the departure does decide is the order of the two
+        // statements at the end of this function.
         for track in &published {
             self.unpublish_track(sid, track, false, now);
         }
@@ -646,11 +655,24 @@ impl Room {
         // `proto := room.ToProto()` (`roommanager.go:621`) and hands that same object to
         // `Telemetry.ParticipantLeft` (`:623`), which picks `participant_connection_aborted` or
         // `participant_leave` from the telemetry worker beside it (`pkg/telemetry/events.go:214-220`).
-        // `ToProto()` is the proxy's published message (`room.go:324-326`, `protoproxy.go:86-90`), and
-        // the removal that would change the counts is the `go r.RemoveParticipant` scheduled by the
-        // DISCONNECTED branch (`room.go:1288`), so it has not run yet when the notice is built. The
-        // mark below is therefore the Rust equivalent of that deferred work: it belongs to the removal,
-        // not to the notice, and it cannot reach the object the notice carries.
+        // `ToProto()` is the proxy's published message (`room.go:324-326`, `protoproxy.go:86-90`) and
+        // never a fresh derive, so the notice is only ever as current as the last publish.
+        //
+        // Which publish that is follows from the order of two steps. `RemoveParticipant` deletes the
+        // member (`room.go:1428`) before it marks the proxy (`:1457`), and MarkDirty either queues a
+        // refresh (`protoproxy.go:73-78`, when `immediate || time.Since(refreshedAt) > refreshInterval`)
+        // or sets `dirty` and returns (`:64`). The read at `roommanager.go:621` then comes after a
+        // `roomStore.DeleteParticipant` round trip (`:616`), which is the step that lets the proxy's own
+        // worker land that refresh (`protoproxy.go:158-159`) before the clone. So a departure whose mark
+        // takes the refresh branch is announced from a roster the leaver is already out of, and one
+        // inside the window from the publish that preceded it. Reading before marking answers with the
+        // earlier publish in both cases, which is the divergence the webhook leg measured. Rust refreshes
+        // inside `mark_room_dirty` (`mod.rs:565-572`) instead of on a second task, so marking first and
+        // reading after it settles the same observable ordering without a race: the marks the track
+        // teardown above takes cannot intervene to move the cadence, because a track event leaves both
+        // derived counts where they were, and a departure inside the window still stands on the last
+        // publish.
+        self.mark_room_dirty(recording_changed, now);
         let room = self.published_room();
         let event = if p.ever_active {
             EngineEvent::ParticipantLeft {
@@ -664,6 +686,5 @@ impl Room {
             }
         };
         self.event(event);
-        self.mark_room_dirty(recording_changed, now);
     }
 }
