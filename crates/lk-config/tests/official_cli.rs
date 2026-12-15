@@ -65,7 +65,7 @@ fn rust(args: &[&str], env: &[(&str, &str)]) -> Observation {
 
 fn official(args: &[&str], env: &[(&str, &str)]) -> Observation {
     let binary = std::env::var_os("LIVEKIT_OFFICIAL_BIN")
-        .expect("set LIVEKIT_OFFICIAL_BIN to the pinned v1.13.10 reference executable");
+        .expect("set LIVEKIT_OFFICIAL_BIN to the matching official test executable");
     let output = Command::new(binary)
         .args(args)
         .env_clear()

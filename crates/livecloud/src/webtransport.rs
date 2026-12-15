@@ -2,7 +2,7 @@
 //! `livekit-server` binary exactly like upstream `pkg/service/webtransport.go`
 //! on `quic-go/webtransport-go`.
 //!
-//! Contract reproduced here (audited against the pinned v1.13.10 reference):
+//! Contract reproduced here (audited against the upstream reference at e5655ac2):
 //! - `WebTransportTLS(certFile, keyFile, dev)`: both files -> load the pair;
 //!   neither and not `dev` -> fatal
 //!   `webtransport requires webtransport.tls_cert_file/tls_key_file`;

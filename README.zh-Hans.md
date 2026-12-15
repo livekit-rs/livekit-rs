@@ -35,7 +35,7 @@ curl --fail http://127.0.0.1:7880/
 
 | 范围 | 证据与现状 |
 | --- | --- |
-| CLI 和配置 | 已通过固定 v1.13.10 CLI 差分测试，结论覆盖仓库测试实际执行的用例。 |
+| CLI 和配置 | 已发布的对照结果只覆盖当时测试的选项。迁移前请用两端的 `help-verbose` 核对实际参数。 |
 | SDK 和媒体 | 已验证指定的信令、媒体、数据和恢复场景。迁移前请核对所需配置。 |
 | 网络恢复 | 已公开的隔离 IPv4 NAT 对照中，Go 通过 4/4，Rust 通过 3/4。Rust 首轮单 PC 入房超时，后续两次复测通过。 |
 | 完整兼容 | 完整兼容仍在验证中，验收范围包括 Go 与 Rust 混合集群。 |
@@ -48,7 +48,7 @@ curl --fail http://127.0.0.1:7880/
 ```sh
 cargo test --locked --workspace
 python3 scripts/check-protocol-schema.py
-LIVEKIT_OFFICIAL_BIN=/absolute/path/to/official-v1.13.10/livekit-server \
+LIVEKIT_OFFICIAL_BIN=/absolute/path/to/official/livekit-server \
   cargo test --locked -p lk-config --test official_cli -- --ignored
 ```
 

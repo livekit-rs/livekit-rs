@@ -6,7 +6,7 @@
 
 ## Quick start
 
-Build from the repository root with the pinned Rust toolchain and lockfile.
+Build from the repository root with the Rust toolchain specified by the repository and lockfile.
 
 ```sh
 cargo build --locked --release -p livecloud --bin livekit-server
@@ -35,7 +35,7 @@ We follow upstream changes to the CLI, configuration, SDK signaling, server APIs
 
 | Area | Evidence or current scope |
 | --- | --- |
-| CLI and configuration | The pinned v1.13.10 CLI differential passed. It covers the cases exercised by the checked-in test. |
+| CLI and configuration | The published comparison covers the CLI options tested at the time. Check your flags against both binaries with `help-verbose`. |
 | SDK and media | Verified SDK campaigns cover scoped signaling, media, data, and recovery scenarios. Check the exact profile before migrating. |
 | Network recovery | In the published isolated IPv4 NAT campaign, Go passed 4 of 4 attempts and Rust passed 3 of 4. The first Rust single-PC attempt timed out before joining. Two Rust reruns passed. |
 | Full parity | Full compatibility remains under verification, including mixed Go and Rust clusters. |
@@ -48,7 +48,7 @@ Read the [comparison methodology and results](https://livekit-rs.com/compatibili
 ```sh
 cargo test --locked --workspace
 python3 scripts/check-protocol-schema.py
-LIVEKIT_OFFICIAL_BIN=/absolute/path/to/official-v1.13.10/livekit-server \
+LIVEKIT_OFFICIAL_BIN=/absolute/path/to/official/livekit-server \
   cargo test --locked -p lk-config --test official_cli -- --ignored
 ```
 
