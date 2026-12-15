@@ -346,18 +346,20 @@ def race_leg_modes(race_rooms, modes):
 WORKER_LEGS = ("rust", "go")
 LEG_NAMES = WORKER_LEGS + ("rust-no-worker", "go-no-worker")
 
-# What one full battery files per engine kind, and what the selftest fixtures mirror: twenty legs on an
+# What one full battery files per engine kind, and what the selftest fixtures mirror: twenty-one legs on an
 # engine with a worker, three on one without (`create-without-worker`, `reattach-worker` and
-# `auto-egress-no-launcher`). Either refusal leg is a twenty-first, and `refusal_leg_modes` lets exactly one
+# `auto-egress-no-launcher`). Either refusal leg is a twenty-second, and `refusal_leg_modes` lets exactly one
 # of them register, so they sit above this floor rather than inside it. The sixteenth is
 # `stop-live-egress`, which `stop_leg_modes` registers only for a worker that arms its handler service, the
 # seventeenth is `update-before-create`, which `race_leg_modes` registers only for a worker that serves
 # both write orderings, the eighteenth is `update-stream-on-live-egress`, which `stream_leg_modes`
 # registers only for a worker that arms its update topic and serves all six shapes, the nineteenth is
 # `layout-live-egress`, which needs nothing beyond a worker that answers a launch because the method it
-# pairs dispatches no RPC to the recorder at all, and the twentieth is `subscriber-participant-update`,
-# which needs no worker either: it reads frames a signaling join is handed, and launches nothing.
-BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 20, 3
+# pairs dispatches no RPC to the recorder at all, the twentieth is `subscriber-participant-update`,
+# which needs no worker either: it reads frames a signaling join is handed, and launches nothing, and the
+# twenty-first is `webhook-event-bodies`, which likewise launches nothing -- it reads the deliveries a
+# create, a publish and an empty-timeout finish already put on the wire to the sink every leg shares.
+BATTERY_WORKER_LEGS, BATTERY_NO_WORKER_LEGS = 21, 3
 
 # The stalled-sink leg. One webhook for one room is held this long before the sink answers 200, so the
 # figure the leg grades is how many POSTs the endpoint received for a single event, which is a count the
@@ -455,6 +457,65 @@ SUB_KIND_DETAILS = ("cloud_agent", "SIMULATION", "connector_twilio", "not_a_real
 # each one to have produced a row, so a leg that silently read nothing cannot file an agreement.
 SUB_SURFACES = ("self-join", "watcher-join-list", "participant-update", "update-reply",
                 "get-reply", "list-row")
+
+# The webhook-body leg. Every delivery this harness has ever graded was an egress one: the two stats
+# filters in the battery (`run-owned.py`, the `fail_launch` and stall legs) keep rows whose `event` starts
+# with `egress`, and `webhook_per_egress`/`webhook_counts` are keyed by egress id, so the room, participant
+# and track events the same sink receives have never been compared field by field. That is the half of the
+# feature an operator actually consumes -- a customer's endpoint is notified that a participant joined and
+# that a track was published, and it reads the body to decide what to do -- and it is the half this
+# programme has only inferred from the row builders.
+#
+# The leg therefore makes one ordinary call sequence -- create a room that carries caller-set figures,
+# publish from a browser and let it go, watch the room close on its own departure timeout -- and files every
+# delivery that sequence provoked, with the *whole* body normalised the way the graded API rows are
+# normalised. Nothing is selected out of the body: an engine that adds a field, drops one, or renames one
+# is the finding this leg exists to make, and the only way to find a field nobody thought to ask for is to
+# compare all of them.
+WEB_LEG = "webhook-event-bodies"
+WEB_ROOM = "ae-webhooks"
+# Figures the caller sets and the webhook row is meant to serve back. `emptyTimeout` has a second job: it
+# is what makes `room_finished` land inside the leg rather than five minutes after it, which is the only
+# way the terminal body is graded at all (the engine is shut down at the end of the leg otherwise).
+WEB_METADATA = "c368-oo webhook body probe"
+WEB_EMPTY_TIMEOUT = 5
+# A room that someone joined closes on its *departure* timeout, not its empty one (pinned Go
+# `pkg/rtc/room.go:792-801` picks `DepartureTimeout` once `FirstJoinedAt` and `LastLeftAt` are both set),
+# and the server default is far longer than a leg may spend waiting. This is the figure that makes
+# `room_finished` land inside the leg rather than after the engine is shut down, which is the only way the
+# terminal body is graded at all.
+WEB_DEPARTURE_TIMEOUT = 3
+WEB_MAX_PARTICIPANTS = 4
+# The families one create/publish/leave/empty sequence is written to provoke. The gate asks the *oracle*
+# to have delivered every one of them -- a run in which the reference server never emitted a family is a
+# run where the provocation failed, and there would be nothing to compare against -- and leaves the
+# candidate free to file fewer rows, since a missing event is the difference this leg is for.
+WEB_EVENTS = ("room_started", "participant_joined", "track_published", "participant_left",
+              "room_finished")
+# A room's participant count, read while a peer is arriving, is a figure of scheduling: the server takes it
+# from a snapshot whose freshness depends on which of its refresh ticks last ran. Both terminal bodies keep
+# theirs graded -- `room_started` is emitted before anyone is in the room and `room_finished` after the last
+# one left -- so the count is still a compared field where it is a fact rather than a race.
+# A departure is not in that list, and this round's measurement is what moved it out rather than an
+# assumption about it. The value a `participant_left` body carries is the last publish made before the
+# removal, which each engine computes deterministically: pinned Go takes the member out of the roster
+# (`room.go:1428`) before it marks the snapshot (`:1457`) and marks nothing on a track event, so its notice
+# counts nobody, while the pre-fix Rust engine republished the room from inside the leaver's own teardown and
+# announced a member it had just removed. Nine departure samples across publish-seconds 2-14, and write-free
+# presence probes showing that member ACTIVE with a live track on both arms at create+8.05 and create+11.07,
+# are the evidence; a masked row could not have recorded either of them as a failure.
+WEB_MIDFLIGHT = ("participant_joined", "track_published")
+# A key set, because it is unioned into `VOLATILE_ITEMS` at the call site: the same spelling the other
+# volatile sets in this file use, and the reason the union below reads as one operation.
+WEB_ROOM_COUNTS = {"numParticipants", "numPublishers"}
+# How long the leg watches the sink, and what it waits for. The window is bounded rather than open because
+# an engine that never emits one of these events must produce a receipt that says so at a known cost, not a
+# battery that hangs; it is long because the leg now waits for the *whole* sequence, and an arm that is short
+# of a family spends all of it looking. `WEB_MIN_SETTLE_SECONDS` is the floor underneath the stability
+# samples: the room's own departure timeout is what puts the last event in the sequence, so a sample pair
+# taken before that has expired says nothing about whether more is coming.
+WEB_SETTLE_SECONDS = 90
+WEB_MIN_SETTLE_SECONDS = WEB_DEPARTURE_TIMEOUT + WEB_EMPTY_TIMEOUT + 10
 
 
 def leg_ports(owns_redis):
@@ -789,6 +850,19 @@ def webhook_room(info, event):
     parity.
     """
     return (info or {}).get("roomName") or ((event or {}).get("room") or {}).get("name")
+
+
+def raw_room_counts(body):
+    """One delivery's room-occupancy fields, read off the body as it arrived: the value, or `"absent"`.
+
+    The graded body stars these two keys on the rows written while a peer was arriving, because which count a
+    server publishes is a matter of its refresh cadence. That star is only honest while the receipt can still
+    say what it covered: an engine that reports `0` participants and one that never fills the field produce
+    the same starred inventory, and they are not the same answer to the question the leg asks.
+    """
+    room = (body or {}).get("room")
+    room = room if isinstance(room, dict) else {}
+    return [room.get("numParticipants", "absent"), room.get("numPublishers", "absent")]
 
 
 def was_held(row):
@@ -2450,6 +2524,11 @@ class Engine:
                # neither the order the frames arrived in nor the order the leg assembled them in is a
                # figure either engine owns, while the contents still differ.
                "subscribe": jsort(detail.pop("subscribe", [])),
+               # Only the webhook-body leg fills this: one row per delivery the ordinary session provoked,
+               # with the whole body normalised. A multiset for the same reason `subscribe` is one -- the order
+               # two independent publications' webhooks arrive in belongs to the server's scheduler, while the
+               # contents of each row still differ.
+               "webhook_bodies": jsort(detail.pop("webhook_bodies", [])),
                # Only the stop leg populates these; an empty column on both sides reads `same`.
                "stops": detail.pop("stops", []),
                "stop_register": detail.pop("stop_register", []),
@@ -3075,6 +3154,137 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                 return out
             engine.leg(SUB_LEG, {"room_composite": 0, "participant": 0, "track": 0},
                        subscriber_live)
+
+            def webhook_bodies():
+                """Read back every body one ordinary session provoked, field by field.
+
+                The sink has been holding these deliveries since the harness had a sink: the join, the two
+                publications and the room's own start and finish arrive at the same endpoint as the egress
+                events, and the handler files each one's whole parsed body. What never happened was *looking*
+                at them -- both stats filters keep `egress*` rows, and every other webhook column is keyed by
+                egress id -- so the shape of a `participant_joined` body on this engine has been carried by the
+                row builder's unit tests rather than by a delivery.
+
+                That matters more than a fifth control method would, because the body is the whole interface.
+                A customer's endpoint cannot ask the server for the field it did not receive; it reads what
+                arrives. So this leg files one row per delivery -- the event, where it was sent, the fields it
+                arrived with, the receiver's own verdict on its token, the shape of its id, and the normalised
+                body -- and asks the two engines to agree on all of it. Per-run values are masked by the
+                driver's own `norm`, which is what lets a body compare at all: a room sid is minted fresh on
+                both sides, while the presence of a `roomSid` key is not.
+
+                Nothing in the sequence is invented, and three figures say whether the window was long
+                enough: `stable` (the stream stopped changing), `complete` (all five families landed) and
+                `settled` (both, which is the only reading in which a missing family could not have been a
+                tail the leg walked away from). The three provocation witnesses say the same about the calls
+                underneath, so a body missing on both sides reads as a leg that failed rather than as an
+                agreement.
+                """
+                out = {"api": [], "webhook_bodies": [], "webhook": {}}
+                T = engine.twirp
+                with engine.lock:
+                    # Deliveries from earlier legs speak about other rooms and are filtered out below, but the
+                    # offset is kept anyway: it is the figure that says this leg's rows are its own.
+                    base = len(engine.events)
+
+                def mine():
+                    with engine.lock:
+                        return [e for e in engine.events[base:]
+                                if webhook_room(e.get("info"), e.get("body")) == WEB_ROOM]
+
+                def view(row):
+                    """One delivery, as the grader sees it.
+
+                    `WEB_ROOM_COUNTS` is masked only on the bodies written while a peer was arriving, so the
+                    compared figure is the one the server decided rather than the one its scheduler handed
+                    back. The departure notice is deliberately not among them: its count is the snapshot the
+                    removal ran against, which is the ordering fact this leg exists to compare. Masking a key
+                    `norm` would not have visited is a no-op, which is why the set is chosen per row instead of
+                    the dict being rewritten first.
+
+                    `norm_participants` then runs over the whole body, which is the treatment the driver has
+                    given the same fields on the API side since round II: a publication's codec `cid` is the
+                    browser's own msid, so it is a fresh UUID on every session of every arm and says nothing
+                    about either engine, while its presence and its emptiness still compare. The track
+                    multiset inside a `participant_joined` body gets the same ordering allowance the
+                    participant reads have, because pinned Go dispatches each track in its own goroutine.
+                    """
+                    ev = str(row.get("event"))
+                    return norm_participants(norm(
+                        row.get("body"),
+                        VOLATILE_ITEMS | (WEB_ROOM_COUNTS if ev in WEB_MIDFLIGHT else set())))
+
+                status, payload = T("RoomService", "CreateRoom", {
+                    "name": WEB_ROOM, "metadata": WEB_METADATA,
+                    "emptyTimeout": WEB_EMPTY_TIMEOUT,
+                    "departureTimeout": WEB_DEPARTURE_TIMEOUT,
+                    "maxParticipants": WEB_MAX_PARTICIPANTS})
+                out["api"].append(["CreateRoom", status, payload])
+                sid = payload.get("sid") if isinstance(payload, dict) else None
+                if str(status) == "200" and sid:
+                    engine.room_sids[WEB_ROOM] = sid
+                # A browser join, two publications, and the page closing -- the same call the egress legs
+                # publish through, with no recording policy on the room, so nothing here launches a recorder.
+                pub = leg_publish(engine, WEB_ROOM, join="sdk")
+                out["api"] = out["api"] + pub.get("api", [])
+                # The leg's own witnesses that the sequence ran, all three read off the server's answers
+                # rather than off the deliveries they are here to explain.
+                published = bool(pub.get("publish")) and all(p["exit"] == 0
+                                                              for p in pub["publish"])
+                listed = max([v.get("count") or 0 for v in (pub.get("tracks_live") or [])] or [0])
+                rows, events, prev = [], [], None
+                stable, complete, settled, seconds = False, False, False, 0
+                began, until = time.monotonic(), time.monotonic() + WEB_SETTLE_SECONDS
+                while time.monotonic() < until:
+                    rows = mine()
+                    events = sorted(str(r.get("event")) for r in rows)
+                    seconds = int(time.monotonic() - began)
+                    # Two figures, because the leg is asked two different questions. `stable` is about the
+                    # harness: the delivery stream stopped moving, so the inventory below is a finished one
+                    # rather than a snapshot of a tail still arriving. `complete` is about the engine: every
+                    # family this sequence is written to provoke actually landed. The leg leaves the window
+                    # only when both hold, which is what stops an arm that never emits `room_finished` from
+                    # reading as a leg that stopped looking -- and the cost of that honesty is that a short
+                    # arm spends the whole window, bounded above rather than open.
+                    stable = prev is not None and prev == events \
+                            and time.monotonic() - began >= WEB_MIN_SETTLE_SECONDS
+                    complete = set(WEB_EVENTS) <= set(events)
+                    if stable and complete:
+                        settled = True
+                        break
+                    prev = events
+                    time.sleep(1)
+                seconds = int(time.monotonic() - began)
+                # And that the room really went away, which is the only way this receipt can say
+                # `room_finished` was owed rather than merely expected.
+                _, listing = T("RoomService", "ListRooms", {})
+                names = [r.get("name") for r in (listing.get("rooms") or [])
+                         if isinstance(r, dict)] if isinstance(listing, dict) else []
+                out["webhook"] = {
+                    "baseline_rows": base, "count": len(rows), "kinds": events,
+                    "stable": stable, "complete": complete, "settled": settled,
+                    "seconds": seconds, "window": WEB_SETTLE_SECONDS,
+                    "create_answered": bool(sid),
+                    "publisher_published": published, "tracks_listed_live": listed,
+                    "room_still_listed": WEB_ROOM in names,
+                    # A body the handler could not parse is filed as `{"unparsed": ...}` by the sink itself.
+                    # Counting them here is what stops a leg whose deliveries were all truncated to a 120-byte
+                    # prefix from comparing two equal prefixes and calling the inventory graded.
+                    "unread": sum(1 for r in rows if "unparsed" in (r.get("body") or {})),
+                    # The room occupancy each body carried, before this leg's mask. A count taken while a peer
+                    # was arriving is a figure of the server's publish cadence, which is why the graded body
+                    # stars it; but starring it leaves the receipt unable to say *what* it starred, and "the key
+                    # is absent because the engine counted nobody" is a different claim from "because the engine
+                    # never fills the field" -- so the raw pair is filed beside the inventory rather than inside
+                    # it. On the departure row the two agree, since that row is graded whole.
+                    "room_counts": [[r.get("event")] + raw_room_counts(r.get("body")) for r in rows]}
+                out["webhook_bodies"] = [[r.get("event"), r.get("path"), r.get("ctype"),
+                                          r.get("agent"), header_names(r.get("headers")),
+                                          r.get("jwt"), event_id_shape(r.get("body")), view(r)]
+                                         for r in rows]
+                return out
+            engine.leg(WEB_LEG, {"room_composite": 0, "participant": 0, "track": 0},
+                       webhook_bodies)
 
             def stalled_sink():
                 """One event, one endpoint that is slow rather than broken, and a count of what it took.
@@ -4023,7 +4233,7 @@ def compare(receipt):
             for field in ("entered", "io_create", "io_update", "api", "listings",
                           "list_by_id", "webhook_per_egress", "webhook_counts", "stats",
                           "wire", "neg", "answer_order", "mid", "tracks", "tracks_live",
-                          "retain", "store_order", "subscribe", "stops", "stop_register",
+                          "retain", "store_order", "subscribe", "webhook_bodies", "stops", "stop_register",
                           "streams", "stream_register", "stream_urls", "stream_status",
                           "race", "egress_keys",
                           "expect", "delta", "record"):
@@ -4054,6 +4264,10 @@ def compare(receipt):
         "entered": sum(len(r) for l in e["legs"] for r in l["entered"].values()),
         "io_create": sum(len(l["io_create"]) for l in e["legs"]),
         "webhook_rows": sum(len(l["webhook_per_egress"]) for l in e["legs"]),
+        # How many non-egress deliveries this arm's body leg compared. Distinct from `webhook_rows`
+        # because that one counts egress-keyed rows and would read a healthy number for a battery that
+        # never looked at a room, participant or track event.
+        "webhook_body_rows": sum(len(l.get("webhook_bodies") or []) for l in e["legs"]),
         "list_by_id": sum(len(l["list_by_id"]) for l in e["legs"]),
         "tracks_rows": sum(v["count"] or 0 for l in e["legs"] for v in (l["tracks"] or {}).values()),
         "tracks_live_rows": sum(v["count"] or 0 for l in e["legs"]
@@ -4080,6 +4294,7 @@ def compare(receipt):
     streamers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == STREAM_LEG]
     layouts = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == LAYOUT_LEG]
     subscribers = [(n, l) for n, e in engines.items() for l in e["legs"] if l["leg"] == SUB_LEG]
+    webhooked = {n: l for n, e in engines.items() for l in e["legs"] if l["leg"] == WEB_LEG}
 
     def store_row(l, prefix, column="store_order"):
         """The layout leg's store rows under `prefix`, keyed by the tag each one was filed for."""
@@ -4212,6 +4427,30 @@ def compare(receipt):
             and store_row(l, "", "subscribe").get("update-landed") is True
             and store_row(l, "", "subscribe").get("parse-errors") == 0
             for _, l in subscribers),
+        # The webhook-body leg's instrument is the call sequence underneath the deliveries, not the deliveries
+        # themselves: which bodies an engine sends is precisely what the leg is written to find out, so a gate
+        # that required the candidate's inventory to match the reference one would refuse the run that measured
+        # the gap. What has to be true for a comparison to mean anything is that the room was created, that a
+        # browser published and the server listed those tracks, that each arm's stream had stopped moving when
+        # the leg filed it (a partial inventory compared against another partial inventory grades nothing),
+        # that every body that did arrive parsed (a truncated prefix compares as a prefix, not as an event),
+        # and - on the reference arm alone, the only arm a reader can ask what a correct server does - that all
+        # five families actually landed. `unread` and `stable` are figures of this harness; the completeness
+        # clause is a fact about the oracle, and it is why a leg that ran against a server which was never
+        # wired to the sink cannot file parity. The candidate is asked to have *stopped*, never to have
+        # finished: `a_candidate_short_of_a_family_is_still_comparable` below is the guard that the difference
+        # between those two demands is real in this file and not only in this comment.
+        "webhook_bodies_observed": len(webhooked) == 2 and all(
+            (l.get("detail") or {}).get("webhook", {}).get("create_answered")
+            and (l.get("detail") or {}).get("webhook", {}).get("publisher_published")
+            and (l.get("detail") or {}).get("webhook", {}).get("tracks_listed_live")
+            and (l.get("detail") or {}).get("webhook", {}).get("stable")
+            and (l.get("detail") or {}).get("webhook", {}).get("unread") == 0
+            and l.get("webhook_bodies")
+            for l in webhooked.values())
+            and (webhooked.get("go", {}).get("detail") or {}).get("webhook", {}).get("settled")
+            and set(WEB_EVENTS) <= {str(json.loads(r)[0])
+                                    for r in (webhooked.get("go", {}) or {}).get("webhook_bodies") or []},
         "witnesses_observed": all(c["entered"] >= 20 and c["io_create"] >= 20
                                   and c["webhook_rows"] >= 10 and c["list_by_id"] >= 20
                                   and c["tracks_rows"] >= 8
@@ -4779,9 +5018,81 @@ def selftest():
                                                              "report": report,
                                                              "seats_released": True}}), **over)
 
+    WEB_HEADERS = ["accept-encoding", "authorization", "content-type", "user-agent"]
+    # `jwt_facts` as the receiver files it: the header and claim key sets, then the three verdicts and the
+    # token's lifetime. Nothing here is a claim about what either engine signs; the fixture's job is to give
+    # the guards a row that survives the same normalisation a live delivery goes through.
+    WEB_JWT = ["jwt", ["alg", "typ"], ["exp", "iat", "iss", "kind", "sha256", "sub", "video"],
+               True, True, True, 600]
+
+    def webhooked_row(**over):
+        """A row shaped like the webhook-body leg: one graded row per delivery, with the whole normalised
+        body in its last field, beside the witnesses that the calls underneath it ran.
+
+        The bodies are the harness's own shapes -- ids masked by the prefixes the driver replaces them with,
+        wall-clock figures as the `*` that `norm` writes, the occupancy pair starred on the rows this leg masks
+        and literal on the rows it grades -- and the room a delivery carries shrinks per family: the terminal
+        rows and the departure unstarred, the arrival with its counts masked, the publication the `{sid, name}`
+        pair beside a `{sid, identity}` participant stub. That difference is the inventory a consumer reads, and
+        the guards below mutate it as a figure. `webhook_bodies_observed` reads the detail block, so a
+        fixture that names the leg without having provoked anything is built by emptying these columns rather
+        than by leaving them absent.
+        """
+        room = {"sid": "RM_<id>", "name": WEB_ROOM, "metadata": WEB_METADATA,
+                "emptyTimeout": WEB_EMPTY_TIMEOUT, "departureTimeout": WEB_DEPARTURE_TIMEOUT,
+                "maxParticipants": WEB_MAX_PARTICIPANTS,
+                "creationTime": "*", "creationTimeMs": "*", "turnPassword": "",
+                "numParticipants": 0, "numPublishers": 0, "enabledCodecs": []}
+        mid = dict(room, numParticipants="*", numPublishers="*")
+        full = {"sid": "PA_<id>", "identity": "pub-" + WEB_ROOM, "state": "ACTIVE",
+                "kind": "STANDARD", "reason": "JOIN", "joinedAt": "*", "joinedAtMs": "*",
+                "metadata": "", "permission": {"canPublish": True, "canSubscribe": True},
+                "kindDetails": []}
+        stub = {"sid": "PA_<id>", "identity": "pub-" + WEB_ROOM}
+        track = {"sid": "TR_<id>", "type": "AUDIO", "source": "MICROPHONE", "width": 0, "height": 0,
+                 "muted": False, "simulcast": True, "version": "*", "mimeType": "audio/opus",
+                 # The browser's own msid, starred by `norm_participants` exactly as the participant reads
+                 # star it: a fresh UUID per session on both arms, so presence is the figure here.
+                 "codecs": [{"mimeType": "audio/opus", "cid": "*"}], "layers": []}
+        rows = [
+            ["room_started", "/egress", "application/webhook+json", "LiveKit", WEB_HEADERS, WEB_JWT,
+             ["EV_", 26], {"event": "room_started", "id": "EV_<id>", "createdAt": "*", "room": room}],
+            ["participant_joined", "/egress", "application/webhook+json", "LiveKit", WEB_HEADERS, WEB_JWT,
+             ["EV_", 26], {"event": "participant_joined", "id": "EV_<id>", "createdAt": "*",
+                           "room": mid, "participant": full}],
+            ["track_published", "/egress", "application/webhook+json", "LiveKit", WEB_HEADERS, WEB_JWT,
+             ["EV_", 26], {"event": "track_published", "id": "EV_<id>", "createdAt": "*",
+                           "room": {"sid": "RM_<id>", "name": WEB_ROOM}, "participant": stub,
+                           "track": track}],
+            ["participant_left", "/egress", "application/webhook+json", "LiveKit", WEB_HEADERS, WEB_JWT,
+             ["EV_", 26], {"event": "participant_left", "id": "EV_<id>", "createdAt": "*",
+                           "room": room, "participant": dict(full, state="DISCONNECTED",
+                                                             reason="REQUEST")}],
+            ["room_finished", "/egress", "application/webhook+json", "LiveKit", WEB_HEADERS, WEB_JWT,
+             ["EV_", 26], {"event": "room_finished", "id": "EV_<id>", "createdAt": "*", "room": room,
+                           "roomEndReason": "ROOM_END_IDLE_TIMEOUT"}]]
+        figures = {"baseline_rows": 0, "count": len(rows),
+                   "kinds": sorted(str(r[0]) for r in rows), "stable": True,
+                   "complete": True, "settled": True, "seconds": WEB_MIN_SETTLE_SECONDS + 3,
+                   # Derived from the fixture's own bodies through the leg's helper rather than written out:
+                   # the rows here are post-mask, so the witness reads as the stars the leg would have
+                   # covered. The point of the field in a fixture is that the shape exists for the guards.
+                   "room_counts": [[r[0]] + raw_room_counts(r[7]) for r in rows],
+                   "create_answered": True, "publisher_published": True,
+                   "tracks_listed_live": 1, "room_still_listed": False, "unread": 0}
+        return row(leg=WEB_LEG,
+                   api=over.pop("api", [["CreateRoom", 200, {"sid": "RM_<id>", "name": WEB_ROOM}]]),
+                   webhook_bodies=over.pop("webhook_bodies", jsort(rows)),
+                   expect=over.pop("expect", {"room_composite": 0, "participant": 0, "track": 0}),
+                   delta=over.pop("delta", {}), expect_self=over.pop("expect_self", {}),
+                   entered=over.pop("entered", {k: [] for k in COUNT_KINDS}),
+                   io_create=over.pop("io_create", []),
+                   detail=over.pop("detail", {"webhook": figures, "publish": [{}]}), **over)
+
     twin = ([row(leg="leg%d" % i) for i in range(10)]
             + [held_row(), recorder_row(), rejoin_row(), record_row(), stalled_row(),
-               stopped_row(), streamed_row(), raced_row(), layouted_row(), subscribed_row()])
+               stopped_row(), streamed_row(), raced_row(), layouted_row(), subscribed_row(),
+               webhooked_row()])
     # Named by leg, not by offset: the mutations below must keep targeting the leg they grade however
     # many fixtures are added.
     HELD = next(i for i, l in enumerate(twin) if l["leg"] == "held")
@@ -4793,6 +5104,7 @@ def selftest():
     RACE = next(i for i, l in enumerate(twin) if l["leg"] == RACE_LEG)
     LAYOUT = next(i for i, l in enumerate(twin) if l["leg"] == LAYOUT_LEG)
     SUB = next(i for i, l in enumerate(twin) if l["leg"] == SUB_LEG)
+    WEB = next(i for i, l in enumerate(twin) if l["leg"] == WEB_LEG)
     pair = [row(leg="nw%d" % i) for i in range(BATTERY_NO_WORKER_LEGS)]
     # These fixtures carry the named legs they grade plus eleven numbered ones, which is
     # `BATTERY_WORKER_LEGS` -- the floor `leg_sets_present` enforces -- so an exemption
@@ -6421,6 +6733,182 @@ def selftest():
         receipt["parity"]["%s/subscribe" % SUB_LEG] == "same"
         and receipt["vacuity"]["subscriber_witnessed"] is False
         and receipt["status"] != "PASS")
+
+    # ---------- the webhook-body leg --------------------------------------
+    # Nine instruments, in the order a reader needs them. The first two are the shapes this round can be
+    # asked to find: a body that lost one field, and a body that arrived twice. Both have to move the cell
+    # named for the leg and nothing else, because the claim a webhook page makes is about the inventory a
+    # customer's endpoint reads -- not about the reply codes, the launch counts or the store, which stay
+    # whatever the clean twin filed.
+    def reweb(row_, event, mutate):
+        """Mutate one body the way the row assembly files it: through the sort, so the guard grades the
+        harness's multiset rather than the order the fixture happened to write the rows in."""
+        rows = []
+        for raw in row_["webhook_bodies"]:
+            one = json.loads(raw)
+            if str(one[0]) == event:
+                mutate(one[7])
+            rows.append(one)
+        row_["webhook_bodies"] = jsort(rows)
+        return row_
+
+    lost = copy.deepcopy(twin)
+    reweb(lost[WEB], "participant_joined", lambda b: b["room"].pop("metadata"))
+    receipt = {"engines": {"rust": engine(lost), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_webhook_body_missing_one_field_is_a_difference"] = (
+        receipt["parity"]["%s/webhook_bodies" % WEB_LEG] == "DIFF"
+        and receipt["parity"]["%s/api" % WEB_LEG] == "same"
+        and receipt["vacuity"]["webhook_bodies_observed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    repeated = copy.deepcopy(twin)
+    rows = [json.loads(r) for r in repeated[WEB]["webhook_bodies"]]
+    repeated[WEB]["webhook_bodies"] = jsort(rows + [rows[0]])
+    receipt = {"engines": {"rust": engine(repeated), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_webhook_event_delivered_twice_is_a_difference"] = (
+        receipt["parity"]["%s/webhook_bodies" % WEB_LEG] == "DIFF"
+        and receipt["vacuity"]["webhook_bodies_observed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    # Both arms silent. The column would agree perfectly, and it would be agreeing about a harness that never
+    # reached a handler -- which is the reading every vacuity gate in this file exists to refuse.
+    silent = copy.deepcopy(twin)
+    for one in silent:
+        if one["leg"] == WEB_LEG:
+            one["webhook_bodies"] = []
+            one["detail"]["webhook"]["kinds"] = []
+            one["detail"]["webhook"]["count"] = 0
+            # What the leg would actually file for an arm that sent nothing: the window ran out, so the
+            # stream is quiet (`stable`) but the sequence never completed.
+            one["detail"]["webhook"]["complete"] = False
+            one["detail"]["webhook"]["settled"] = False
+    receipt = {"engines": {"rust": engine(silent), "go": engine(silent),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["an_arm_that_delivered_no_body_is_not_pass"] = (
+        receipt["parity"]["%s/webhook_bodies" % WEB_LEG] == "same"
+        and receipt["vacuity"]["webhook_bodies_observed"] is False
+        and receipt["status"] != "PASS")
+
+    # The reference arm short of a family. The gate asks Go, and only Go, to have landed all five, because a
+    # run where the server that defines the shape never emitted `room_finished` has nothing for the candidate
+    # to be different from; the candidate stays free to be short of it, which is the finding above.
+    unfin = copy.deepcopy(twin)
+    short = [json.loads(r) for r in unfin[WEB]["webhook_bodies"]
+             if str(json.loads(r)[0]) != "room_finished"]
+    unfin[WEB]["webhook_bodies"] = jsort(short)
+    unfin[WEB]["detail"]["webhook"]["kinds"] = sorted(str(r[0]) for r in short)
+    unfin[WEB]["detail"]["webhook"]["complete"] = False
+    unfin[WEB]["detail"]["webhook"]["settled"] = False
+    receipt = {"engines": {"rust": engine(twin), "go": engine(unfin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_reference_arm_that_never_finished_the_room_is_not_pass"] = (
+        receipt["vacuity"]["webhook_bodies_observed"] is False
+        and receipt["status"] != "PASS")
+
+    # A witness that claims the sequence completed while the filed rows say otherwise. The leg's own figures
+    # are what the first clause reads, so without the row-derived half of `webhook_bodies_observed` a leg
+    # whose waiting logic was wrong -- or whose detail block was hand-edited -- would grade five inventories
+    # as six. This is the guard that the second half is load-bearing.
+    lying = copy.deepcopy(twin)
+    rows = [json.loads(r) for r in lying[WEB]["webhook_bodies"]
+            if str(json.loads(r)[0]) != "participant_left"]
+    lying[WEB]["webhook_bodies"] = jsort(rows)
+    lying[WEB]["detail"]["webhook"]["kinds"] = sorted(str(r[0]) for r in rows)
+    receipt = {"engines": {"rust": engine(twin), "go": engine(lying),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_reference_witness_that_outruns_its_own_rows_is_not_pass"] = (
+        receipt["vacuity"]["webhook_bodies_observed"] is False
+        and receipt["status"] != "PASS")
+
+    # A body the sink could not parse compares as its 120-byte prefix, which is an inventory of nothing. The
+    # handler files `unparsed` for exactly that case and the leg counts the rows, so the gate reads the count
+    # rather than trusting the delivery list to be whole.
+    truncated = copy.deepcopy(twin)
+    for one in truncated:
+        if one["leg"] == WEB_LEG:
+            one["detail"]["webhook"]["unread"] = 1
+    receipt = {"engines": {"rust": engine(truncated), "go": engine(truncated),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_truncated_webhook_body_is_not_pass"] = (
+        receipt["parity"]["%s/webhook_bodies" % WEB_LEG] == "same"
+        and receipt["vacuity"]["webhook_bodies_observed"] is False
+        and receipt["status"] != "PASS")
+
+    # And a stream that was still moving when the leg looked away: the row set is whatever had landed at that
+    # instant, so the two arms would be comparing two different partial inventories.
+    flowing = copy.deepcopy(twin)
+    for one in flowing:
+        if one["leg"] == WEB_LEG:
+            one["detail"]["webhook"]["stable"] = False
+            one["detail"]["webhook"]["settled"] = False
+    receipt = {"engines": {"rust": engine(flowing), "go": engine(flowing),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_webhook_stream_that_never_stopped_moving_is_not_pass"] = (
+        receipt["vacuity"]["webhook_bodies_observed"] is False
+        and receipt["status"] != "PASS")
+
+    # The inverse of the two gates above, and the one this round's finding depends on: a candidate whose room
+    # never produced a `room_finished`, watched until its stream went quiet, is a completed comparison rather
+    # than a failed provocation. Without this guard the leg cannot tell "Rust sends no terminal body" apart
+    # from "the harness gave up", and the difference is the round.
+    candidate_short = copy.deepcopy(twin)
+    kept = [r for r in (json.loads(x) for x in candidate_short[WEB]["webhook_bodies"])
+            if str(r[0]) != "room_finished"]
+    candidate_short[WEB]["webhook_bodies"] = jsort(kept)
+    candidate_short[WEB]["detail"]["webhook"]["kinds"] = sorted(str(r[0]) for r in kept)
+    candidate_short[WEB]["detail"]["webhook"]["count"] = len(kept)
+    candidate_short[WEB]["detail"]["webhook"]["complete"] = False
+    candidate_short[WEB]["detail"]["webhook"]["settled"] = False
+    receipt = {"engines": {"rust": engine(candidate_short), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_candidate_short_of_a_family_is_still_comparable"] = (
+        receipt["parity"]["%s/webhook_bodies" % WEB_LEG] == "DIFF"
+        and receipt["vacuity"]["webhook_bodies_observed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    # The mask the leg puts over a mid-flight room count is graded where it is applied -- on a raw body,
+    # through the same `norm` call the delivery rows go through -- rather than through the fixture, because
+    # the fixture holds post-mask values by construction. What it has to show is that the key survives with a
+    # starred value, so a port that omits the field entirely still differs, and that the terminal bodies,
+    # which the leg does not hand this key set, keep their counts whole.
+    counted = norm({"room": {"numParticipants": 2, "numPublishers": 1, "sid": "RM_aaaa"}},
+                   VOLATILE_ITEMS | WEB_ROOM_COUNTS)["room"]
+    results["a_midflight_room_count_loses_its_value_and_keeps_its_key"] = (
+        counted == {"numParticipants": "*", "numPublishers": "*", "sid": "RM_<id>"}
+        and norm({"room": {"numParticipants": 2}}, VOLATILE_ITEMS)["room"]["numParticipants"] == 2)
+
+    # The figure this round's finding is made of, graded through the cell that will carry it: a candidate whose
+    # departure notice counts the member it is removing -- the pre-fix shape, `1/1` against the oracle's absent
+    # counts at nine publish-second samples -- has to move `webhook_bodies` and nothing else on the leg.
+    leaving = copy.deepcopy(twin)
+    reweb(leaving[WEB], "participant_left",
+          lambda b: b["room"].update(numParticipants=1, numPublishers=1))
+    receipt = {"engines": {"rust": engine(leaving), "go": engine(twin),
+                           "rust-no-worker": engine(pair), "go-no-worker": engine(pair)}}
+    compare(receipt)
+    results["a_departure_notice_that_counts_the_leaving_member_is_a_difference"] = (
+        receipt["parity"]["%s/webhook_bodies" % WEB_LEG] == "DIFF"
+        and all(v == "same" for k, v in receipt["parity"].items()
+                if k.startswith(WEB_LEG + "/") and k != "%s/webhook_bodies" % WEB_LEG)
+        and receipt["vacuity"]["webhook_bodies_observed"] is True
+        and receipt["status"] == "PASS_WITH_DIFF")
+
+    # And the boundary that makes the gate above mean something, written against the constant rather than a
+    # copy of it: the mask still covers every row whose count tracks the refresh tick, and the departure is the
+    # non-terminal event it has stepped back from. A later round that widened the tuple back would silence this
+    # round's cell, so the narrowing has to be justified here to pass.
+    results["the_departure_row_is_the_one_this_leg_unmasked"] = (
+        set(WEB_MIDFLIGHT) == set(WEB_EVENTS) - {"room_started", "participant_left", "room_finished"})
 
     # And the figure the leg was written to find: one event delivered twice has to read as a difference on
     # the cell named for it and on the two columns that long predate it. A duplicate the grader cannot see
