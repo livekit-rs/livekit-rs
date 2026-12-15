@@ -284,6 +284,41 @@ mod tests {
     }
 
     #[test]
+    fn track_unpublished_preserves_muted_state() {
+        // Regression: track_unpublished webhook must preserve the track's actual muted state,
+        // matching Go's behavior where the track is passed directly to the webhook event.
+        // Proto3 JSON serialization omits false values (omitempty), so:
+        // - muted=false -> field omitted in JSON
+        // - muted=true -> field included as "muted": true
+        
+        let mut track_unmuted = track();
+        track_unmuted.muted = false;
+        let w = to_webhook_event(
+            &EngineEvent::TrackUnpublished {
+                room: room(),
+                participant: participant(),
+                track: track_unmuted,
+            },
+            false,
+        );
+        assert_eq!(w.event, "track_unpublished");
+        assert!(!w.track.as_ref().unwrap().muted, "unmuted track should have muted=false");
+        
+        let mut track_muted = track();
+        track_muted.muted = true;
+        let w = to_webhook_event(
+            &EngineEvent::TrackUnpublished {
+                room: room(),
+                participant: participant(),
+                track: track_muted,
+            },
+            false,
+        );
+        assert_eq!(w.event, "track_unpublished");
+        assert!(w.track.as_ref().unwrap().muted, "muted track should have muted=true");
+    }
+
+    #[test]
     fn camel_case_body_omits_defaults() {
         let mut w = to_webhook_event(&EngineEvent::RoomStarted { room: room() }, false);
         w.id = "EV_x".into();
