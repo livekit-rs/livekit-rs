@@ -3475,6 +3475,41 @@ mod automatic_recording_owner_tests {
             assert!(tick_resends(&mut task, now + Duration::from_secs(8)).is_empty());
             net.shutdown();
         }
+
+        #[tokio::test]
+        async fn close_signal_delivers_when_queue_full() {
+            // Regression for f90a14e: Effect::CloseSignal must deliver SessionOutput::Close even
+            // when the session output channel is temporarily full. The fix spawns a blocking send
+            // with a 2-second timeout instead of using try_send, which could fail silently.
+            let (mut task, _, _, net) = video_owner().await;
+            let mut joined = join_with_bounded_queue(&mut task, "owner", false).await;
+            let sid = joined.participant_sid.clone();
+
+            // join_with_bounded_queue creates a channel with capacity 1. Fill it.
+            let _ = task.sessions[&sid]
+                .tx
+                .try_send(SessionOutput::Signal(SignalEvent::ParticipantUpdate(vec![])));
+
+            // The queue is now full. Trigger Effect::CloseSignal, which should still deliver the
+            // close message via the spawned blocking send.
+            let now = Instant::now();
+            task.execute(Effect::CloseSignal { to: sid.clone() }, now);
+
+            // The session should be removed from the map immediately.
+            assert!(!task.sessions.contains_key(&sid));
+
+            // Drain the queued message to make room for the close.
+            assert!(joined.output.try_recv().is_ok());
+
+            // The close message should arrive within the 2-second timeout.
+            let close = tokio::time::timeout(Duration::from_secs(3), joined.output.recv())
+                .await
+                .expect("close must arrive within timeout")
+                .expect("channel must not close before close is sent");
+            assert!(matches!(close, SessionOutput::Close));
+
+            net.shutdown();
+        }
     }
 
     async fn no_intent(receive: &mut mpsc::UnboundedReceiver<RecordingLaunch>) {
