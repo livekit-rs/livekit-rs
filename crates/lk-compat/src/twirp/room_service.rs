@@ -328,6 +328,16 @@ async fn create_room(
         ));
     }
     check_metadata(state, &req.metadata)?;
+    // Upstream roomservice.go:100 `CheckAgentDispatchCount(len(req.Agents))`: the
+    // request's agent list must fit the cap (`0` unlimited) before any node is
+    // selected; exceeding it is `twirp.InvalidArgumentError("agents", ...)`.
+    let max_dispatches = state.config.limits.max_agent_dispatches_per_room;
+    if max_dispatches != 0 && req.agents.len() as i64 > max_dispatches {
+        return Err(TwirpError::invalid_argument_arg(
+            "agents",
+            "too many agent dispatches",
+        ));
+    }
     for agent in &req.agents {
         check_metadata(state, &agent.metadata)?;
         check_attributes(state, &agent.attributes)?;
@@ -1044,6 +1054,86 @@ mod signed_name_consumer_tests {
             .code,
             Code::Unauthenticated
         );
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    #[tokio::test]
+    async fn create_room_rejects_agent_list_over_limit_before_allocating() {
+        // SPEC-0079 U1b: `limit.max_agent_dispatches_per_room` caps the CreateRoom
+        // request's `agents` list. Over the cap is `twirp.InvalidArgumentError
+        // ("agents", "too many agent dispatches")` (roomservice.go:100), enforced
+        // before node selection so no owner is created; `0` disables the guard.
+        let (mut state, net) = crate::test_support::state().await;
+        let mut auth = VerifiedToken::default();
+        auth.grants.video.room_create = true;
+        auth.extra.has_video = true;
+        let agent = || pb::RoomAgentDispatch {
+            agent_name: "a".into(),
+            ..Default::default()
+        };
+        std::sync::Arc::make_mut(&mut state.config)
+            .limits
+            .max_agent_dispatches_per_room = 1;
+
+        // Exactly at the cap (1 <= 1) is not rejected by the count guard.
+        let at_limit = create_room(
+            &state,
+            Some(&auth),
+            pb::CreateRoomRequest {
+                name: "cap-at".into(),
+                agents: vec![agent()],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_ne!(
+            at_limit.err().as_ref().map(|e| e.msg.as_str()),
+            Some("agents too many agent dispatches"),
+            "the boundary count is allowed"
+        );
+
+        // One over the cap (2 > 1) is rejected before any owner exists.
+        let error = create_room(
+            &state,
+            Some(&auth),
+            pb::CreateRoomRequest {
+                name: "cap-over".into(),
+                agents: vec![agent(), agent()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, Code::InvalidArgument);
+        assert_eq!(error.msg, "agents too many agent dispatches");
+        assert_eq!(error.meta.get("argument").map(String::as_str), Some("agents"));
+        assert!(
+            !state.manager().room_exists(&state.room_key("cap-over")),
+            "an over-limit CreateRoom never allocates a room"
+        );
+
+        // Zero disables the guard entirely: the same 2-agent list is not rejected
+        // by the count check (any later failure is unrelated to the limit).
+        std::sync::Arc::make_mut(&mut state.config)
+            .limits
+            .max_agent_dispatches_per_room = 0;
+        let unlimited = create_room(
+            &state,
+            Some(&auth),
+            pb::CreateRoomRequest {
+                name: "cap-unlimited".into(),
+                agents: vec![agent(), agent()],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_ne!(
+            unlimited.err().as_ref().map(|e| e.msg.as_str()),
+            Some("agents too many agent dispatches"),
+            "0 means unlimited"
+        );
+
         state.manager().close_all().await;
         net.shutdown();
     }

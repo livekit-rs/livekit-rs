@@ -1053,6 +1053,11 @@ yaml_struct! { LimitConfig => "config.LimitConfig" {
     signal_message_size_limit: i64 as "int64" = 2 << 20,
     agent_signal_message_size_limit: i64 as "int64" = 2 << 20,
     max_api_request_body_size: i64 as "int64" = 10 << 20,
+    // SPEC-0079 U1b: upstream `config.go` `MaxAgentDispatchesPerRoom int`
+    // (`yaml:"max_agent_dispatches_per_room,omitempty"`), default 100; `0` means
+    // unlimited. Signed `int` (not `int64`): mirrors `max_room_name_length`'s bare
+    // `i64` so the CLI help kind is `int` and the Go reflection token is `int`.
+    max_agent_dispatches_per_room: i64 = 100,
 }}
 
 yaml_struct! { AgentsConfig => "agent.Config" {

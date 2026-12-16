@@ -396,6 +396,7 @@ fn room_error(error: ApiError) -> RpcError {
         ApiError::Unavailable(_) => "unavailable",
         ApiError::FailedPrecondition(_) => "failed_precondition",
         ApiError::InvalidArgument(_) => "invalid_argument",
+        ApiError::ResourceExhausted(_) => "resource_exhausted",
         ApiError::Internal(_) => "internal",
     };
     RpcError::new(code, error.to_string())

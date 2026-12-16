@@ -292,7 +292,7 @@ impl RoomOwnerHandle {
             RoomInput::Api(ApiCall::CreateAgentDispatch(options, reply)),
             response,
         )
-        .await
+        .await?
     }
     pub async fn list_agent_dispatches(
         &self,
@@ -1455,7 +1455,7 @@ impl RoomManager {
             RoomInput::Api(ApiCall::CreateAgentDispatch(options, tx)),
             rx,
         )
-        .await
+        .await?
     }
 
     /// A filter that does not match returns an empty list, as upstream does.

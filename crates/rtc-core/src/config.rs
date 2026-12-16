@@ -877,6 +877,10 @@ pub struct Limits {
     pub max_participant_identity_length: i64,
     pub max_participant_name_length: i64,
     pub signal_message_size_limit: Option<usize>,
+    /// Upstream `LimitConfig.MaxAgentDispatchesPerRoom` (default 100). Zero is
+    /// unlimited; the signed value is preserved so a negative config rejects
+    /// every non-empty count exactly like Go `CheckAgentDispatchCount`.
+    pub max_agent_dispatches_per_room: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1088,6 +1092,7 @@ mod room_policy_tests {
                 max_participant_identity_length: 256,
                 max_participant_name_length: 256,
                 signal_message_size_limit: Some(2 << 20),
+                max_agent_dispatches_per_room: 100,
             },
             logging: LoggingConfig {
                 level: "info".into(),

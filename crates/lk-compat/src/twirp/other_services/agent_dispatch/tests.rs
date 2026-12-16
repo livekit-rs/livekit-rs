@@ -1106,6 +1106,42 @@ mod http_integration_tests {
     }
 
     #[tokio::test]
+    async fn create_dispatch_over_room_limit_returns_resource_exhausted() {
+        // SPEC-0079 U1b: the room's dispatch set is capped by
+        // `limit.max_agent_dispatches_per_room`. With auto-create the fresh room
+        // holds one unnamed dispatch; the first CreateDispatch fills to the cap of
+        // two. A third create has no finished dispatch to evict, so the runtime
+        // rejects it and the error surfaces over the real RPC boundary as
+        // `resource_exhausted` (HTTP 429), matching upstream's psrpc code.
+        let mut config = crate::test_support::config();
+        config.room.auto_create = true;
+        config.limits.max_agent_dispatches_per_room = 2;
+        let (state, net) = state_with_config(config).await;
+        let jwt = make_admin_jwt("room");
+        let body = serde_json::json!({ "room": "room", "agentName": "assistant" });
+
+        let (status, first) = invoke_dispatch(&state, &jwt, "CreateDispatch", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "first create fills to the cap: {first}");
+
+        let (status, overflow) = invoke_dispatch(&state, &jwt, "CreateDispatch", body).await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "over-cap create is rejected: {overflow}"
+        );
+        assert_eq!(overflow["code"].as_str(), Some("resource_exhausted"));
+        assert!(
+            overflow["msg"]
+                .as_str()
+                .is_some_and(|msg| msg == "agent dispatch limit exceeded"),
+            "exact upstream message, got: {overflow}"
+        );
+
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    #[tokio::test]
     async fn create_and_list_dispatch_lifecycle() {
         let (state, net) = crate::test_support::state().await;
         let jwt = make_admin_jwt("lifecycle-room");

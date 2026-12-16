@@ -180,6 +180,7 @@ impl From<ApiError> for TwirpError {
             ApiError::Unavailable(m) => Self::new(Code::Unavailable, m),
             ApiError::FailedPrecondition(m) => Self::new(Code::FailedPrecondition, m),
             ApiError::InvalidArgument(m) => Self::new(Code::InvalidArgument, m),
+            ApiError::ResourceExhausted(m) => Self::new(Code::ResourceExhausted, m),
             ApiError::Internal(m) => Self::new(Code::Internal, m),
         }
     }

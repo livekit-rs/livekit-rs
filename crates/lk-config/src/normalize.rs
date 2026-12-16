@@ -818,6 +818,7 @@ pub(crate) fn to_server_config(
         max_data_blob_key_length: l.max_data_blob_key_length,
         max_data_blob_size: l.max_data_blobs_size,
         signal_message_size_limit: nonzero_usize(l.signal_message_size_limit),
+        max_agent_dispatches_per_room: l.max_agent_dispatches_per_room,
     };
 
     // --- logging

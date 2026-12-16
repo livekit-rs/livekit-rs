@@ -86,7 +86,10 @@ pub(crate) enum ApiCall {
         reply: oneshot::Sender<()>,
     },
     UpdateMetadata(String, oneshot::Sender<RoomInfo>),
-    CreateAgentDispatch(AgentDispatchOptions, oneshot::Sender<AgentDispatchRecord>),
+    CreateAgentDispatch(
+        AgentDispatchOptions,
+        oneshot::Sender<Result<AgentDispatchRecord, ApiError>>,
+    ),
     ListAgentDispatches(Option<String>, oneshot::Sender<Vec<AgentDispatchRecord>>),
     AgentParticipantScope {
         room_sid: RoomSid,
@@ -271,6 +274,9 @@ pub(crate) struct RoomTask {
     agent_admissions: watch::Sender<()>,
     // The task is the sole owner; disposal never survives into a same-name room.
     agent_dispatches: BTreeMap<String, AgentDispatchRecord>,
+    /// Snapshot of `limits.max_agent_dispatches_per_room` (SPEC-0079 U1b): the
+    /// cap enforced on dynamic dispatch creates. Zero is unlimited.
+    max_agent_dispatches_per_room: i64,
     agent_events: crate::api::AgentEventSender,
     agent_publishers: HashSet<ParticipantSid>,
     agent_outbox: RefCell<VecDeque<crate::api::AgentWorkEvent>>,
@@ -332,6 +338,7 @@ impl RoomTask {
             agent_signal_retirements: HashMap::new(),
             agent_admissions: watch::channel(()).0,
             agent_dispatches: BTreeMap::new(),
+            max_agent_dispatches_per_room: cfg.limits.max_agent_dispatches_per_room,
             agent_events: Arc::new(Mutex::new(None)),
             agent_publishers: HashSet::new(),
             agent_outbox: RefCell::new(VecDeque::new()),
@@ -937,15 +944,17 @@ impl RoomTask {
                 let _ = reply.send(result);
             }
             ApiCall::CreateAgentDispatch(options, reply) => {
-                let dispatch = self.insert_agent_dispatch(options);
-                for participant in self.room.list_participants() {
-                    if participant.is_publisher {
-                        self.launch_agent_targets(Some(&dispatch), Some(participant.clone()), 1);
+                let outcome = self.create_agent_dispatch(options);
+                if let Ok(dispatch) = &outcome {
+                    for participant in self.room.list_participants() {
+                        if participant.is_publisher {
+                            self.launch_agent_targets(Some(dispatch), Some(participant.clone()), 1);
+                        }
+                        self.launch_agent_targets(Some(dispatch), Some(participant), 2);
                     }
-                    self.launch_agent_targets(Some(&dispatch), Some(participant), 2);
                 }
                 self.project_directory();
-                let _ = reply.send(dispatch);
+                let _ = reply.send(outcome);
             }
             ApiCall::AgentParticipantScope {
                 room_sid,
@@ -1060,6 +1069,75 @@ impl RoomTask {
                 let _ = reply.send(result);
             }
         }
+    }
+
+    /// Dynamic CreateDispatch (upstream `room.go` `createAgentDispatch`): once at
+    /// the cap, evict the oldest finished dispatch to free its slot; with nothing
+    /// finished, reject the create with `ResourceExhausted` and leave the room
+    /// untouched. A same-ID create replaces its existing record and never counts
+    /// toward the cap. The room-creation path is bounded separately by the
+    /// `CreateRoom` request preflight (`limit.max_agent_dispatches_per_room`).
+    fn create_agent_dispatch(
+        &mut self,
+        options: AgentDispatchOptions,
+    ) -> Result<AgentDispatchRecord, ApiError> {
+        let replaced = self.agent_dispatches.contains_key(&options.id);
+        let at_limit =
+            !replaced && !self.agent_dispatch_count_allowed(self.agent_dispatches.len() + 1);
+        let evicted = if at_limit {
+            match self.oldest_finished_dispatch_id() {
+                Some(id) => Some(id),
+                // Nothing has finished, so no dispatch can give up its slot.
+                None => {
+                    return Err(ApiError::ResourceExhausted(
+                        "agent dispatch limit exceeded".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        // Commit point: every rejection branch above returned before mutating, so
+        // a rejected create launches no job and changes no stored dispatch.
+        if let Some(id) = evicted {
+            self.agent_dispatches.remove(&id);
+            self.emit_agent_work(crate::api::AgentWorkEvent::DeleteDispatch {
+                key: self.room.key().clone(),
+                room_sid: self.room.info().sid,
+                dispatch_id: id,
+            });
+        }
+        Ok(self.insert_agent_dispatch(options))
+    }
+
+    /// Upstream `LimitConfig.CheckAgentDispatchCount`: `0` is unlimited; otherwise
+    /// the total including the candidate must fit within the signed limit.
+    fn agent_dispatch_count_allowed(&self, count: usize) -> bool {
+        self.max_agent_dispatches_per_room == 0
+            || count as i64 <= self.max_agent_dispatches_per_room
+    }
+
+    /// Oldest finished dispatch by creation time, mirroring
+    /// `oldestFinishedAgentDispatchLocked`. The actor is single-threaded, so one
+    /// pass under the exclusive borrow is exact where Go re-checks after its store.
+    fn oldest_finished_dispatch_id(&self) -> Option<String> {
+        self.agent_dispatches
+            .values()
+            .filter(|record| Self::dispatch_is_finished(record))
+            .min_by_key(|record| record.created_at_ns)
+            .map(|record| record.id.clone())
+    }
+
+    /// Upstream `isAgentDispatchFinishedLocked`: finished only once the dispatch has
+    /// at least one job, none pending, and every job is a room job (`JT_ROOM` = 0)
+    /// that has ended (`JS_SUCCESS` = 2 / `JS_FAILED` = 3). A dispatch with
+    /// publisher/participant jobs launches per new participant, so never finishes.
+    fn dispatch_is_finished(record: &AgentDispatchRecord) -> bool {
+        !record.jobs.is_empty()
+            && record
+                .jobs
+                .iter()
+                .all(|job| job.job_type == 0 && matches!(job.state.status, 2 | 3))
     }
 
     fn insert_agent_dispatch(&mut self, options: AgentDispatchOptions) -> AgentDispatchRecord {
@@ -1657,6 +1735,7 @@ mod tests {
                 max_data_track_custom_encoding_length: 32,
                 max_data_blob_key_length: 256,
                 max_data_blob_size: 64000,
+                max_agent_dispatches_per_room: 100,
             },
             logging: LoggingConfig {
                 level: "info".into(),
@@ -1865,6 +1944,23 @@ mod tests {
         (manager, net)
     }
 
+    pub(super) async fn dispatch_manager_with_limit(
+        max_agent_dispatches_per_room: i64,
+    ) -> (crate::RoomManager, NetRouter) {
+        let (manager, net) = dispatch_manager().await;
+        // Rebuild with a capped limit; the actor snapshots this at RoomTask::new.
+        drop(manager);
+        let mut cfg = test_config();
+        cfg.limits.max_agent_dispatches_per_room = max_agent_dispatches_per_room;
+        let manager = crate::RoomManager::new(crate::RuntimeDeps {
+            config: Arc::new(cfg),
+            net: net.clone(),
+            events: Arc::new(NullSink),
+            data: Arc::new(DropData),
+        });
+        (manager, net)
+    }
+
     #[tokio::test]
     async fn dispatch_registry_is_room_owned_shared_and_project_isolated() {
         let (manager, net) = dispatch_manager().await;
@@ -1990,6 +2086,314 @@ mod tests {
                 Err(ApiError::NotFound(_))
             ));
         }
+        net.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dynamic_dispatch_over_limit_rejects_then_evicts_oldest_finished() {
+        let (manager, net) = dispatch_manager_with_limit(2).await;
+        let key = RoomKey::new(ProjectId::local(), "cap");
+        let room = manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        // A fresh room carries one automatic (unfinished) default dispatch.
+        let default_id = manager.list_agent_dispatches(&key, None).await.unwrap()[0]
+            .id
+            .clone();
+        // Fill to the cap: len 1 -> 2 still fits (Check(2) within max 2).
+        manager
+            .create_agent_dispatch(
+                &key,
+                AgentDispatchOptions {
+                    id: "AD_second".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.list_agent_dispatches(&key, None).await.unwrap().len(),
+            2
+        );
+        // At the cap with nothing finished, a third create is rejected and is inert.
+        assert!(matches!(
+            manager
+                .create_agent_dispatch(
+                    &key,
+                    AgentDispatchOptions {
+                        id: "AD_third".into(),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(ApiError::ResourceExhausted(message))
+                if message == "agent dispatch limit exceeded"
+        ));
+        let after_reject = manager.list_agent_dispatches(&key, None).await.unwrap();
+        assert_eq!(after_reject.len(), 2, "a rejected create adds no dispatch");
+        assert!(
+            !after_reject.iter().any(|d| d.id == "AD_third"),
+            "a rejected create leaves no stored record"
+        );
+        // Finish the oldest (the automatic default) with an ended room job, then the
+        // third create succeeds by evicting exactly that finished dispatch.
+        let job = crate::api::AgentJobRecord {
+            id: "AJ_finish".into(),
+            dispatch_id: default_id.clone(),
+            job_type: 0,
+            room: room.clone(),
+            participant: None,
+            namespace: String::new(),
+            metadata: String::new(),
+            agent_name: String::new(),
+            deployment: String::new(),
+            attributes: BTreeMap::new(),
+            enable_recording: false,
+            enable_redaction: false,
+            state: crate::api::AgentJobState {
+                status: 2, // JS_SUCCESS
+                error: String::new(),
+                started_at_ns: 1,
+                ended_at_ns: 1,
+                updated_at_ns: 1,
+                participant_identity: String::new(),
+                worker_id: "AW_fixture".into(),
+                agent_id: String::new(),
+            },
+        };
+        manager
+            .commit_agent_job(&key, room.sid.clone(), job)
+            .await
+            .unwrap();
+        manager
+            .create_agent_dispatch(
+                &key,
+                AgentDispatchOptions {
+                    id: "AD_third".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let final_records = manager.list_agent_dispatches(&key, None).await.unwrap();
+        assert_eq!(final_records.len(), 2, "eviction keeps the count at the cap");
+        assert!(
+            !final_records.iter().any(|d| d.id == default_id),
+            "the oldest finished dispatch is evicted"
+        );
+        assert!(
+            final_records.iter().any(|d| d.id == "AD_second"),
+            "the unfinished dispatch survives eviction"
+        );
+        assert!(
+            final_records.iter().any(|d| d.id == "AD_third"),
+            "the new dispatch is accepted"
+        );
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    #[tokio::test]
+    async fn same_id_dynamic_dispatch_replaces_without_counting_toward_cap() {
+        let (manager, net) = dispatch_manager_with_limit(1).await;
+        let key = RoomKey::new(ProjectId::local(), "replace");
+        manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        let default_id = manager.list_agent_dispatches(&key, None).await.unwrap()[0]
+            .id
+            .clone();
+        // The room sits exactly at the cap (1). A same-ID create replaces, not counts.
+        let replaced = manager
+            .create_agent_dispatch(
+                &key,
+                AgentDispatchOptions {
+                    id: default_id.clone(),
+                    metadata: "replaced".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced.metadata, "replaced");
+        let records = manager.list_agent_dispatches(&key, None).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].metadata, "replaced");
+        // A different ID at the cap, with nothing finished, is still rejected.
+        assert!(matches!(
+            manager
+                .create_agent_dispatch(
+                    &key,
+                    AgentDispatchOptions {
+                        id: "AD_new".into(),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(ApiError::ResourceExhausted(_))
+        ));
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    #[tokio::test]
+    async fn zero_dispatch_limit_is_unlimited() {
+        let (manager, net) = dispatch_manager_with_limit(0).await;
+        let key = RoomKey::new(ProjectId::local(), "unlimited");
+        manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        for index in 0..10 {
+            manager
+                .create_agent_dispatch(
+                    &key,
+                    AgentDispatchOptions {
+                        id: format!("AD_{index}"),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            manager.list_agent_dispatches(&key, None).await.unwrap().len(),
+            11,
+            "zero disables the cap entirely"
+        );
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    // Upstream `isAgentJobEndedLocked` / `hasPendingJobs`: a dispatch whose jobs are not
+    // all ended (PENDING = 0 / RUNNING = 1) is not finished, so it can never be chosen as
+    // an eviction victim. At the cap with no finished dispatch to free, a create is
+    // rejected and mutates nothing; the live job survives untouched until the slot is freed.
+    #[tokio::test]
+    async fn non_terminal_job_blocks_eviction_until_it_ends() {
+        use rtc_core::permission::RoomAgentDispatchOptions;
+        let (manager, net) = dispatch_manager_with_limit(2).await;
+        let key = RoomKey::new(ProjectId::local(), "pending-block");
+        let room = manager
+            .create_room(
+                key.clone(),
+                crate::CreateRoomOptions {
+                    config: RoomConfig {
+                        agent_dispatches: Some(vec![RoomAgentDispatchOptions {
+                            agent_name: "active".into(),
+                            deployment: "東京-prod".into(),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let active_id = manager.list_agent_dispatches(&key, None).await.unwrap()[0]
+            .id
+            .clone();
+        // Fill to the cap (2): AD_active (auto) + one more.
+        manager
+            .create_agent_dispatch(
+                &key,
+                AgentDispatchOptions {
+                    id: "AD_second".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // Give AD_second an in-flight room job (JS_RUNNING = 1); it is not finished.
+        let job = crate::api::AgentJobRecord {
+            id: "AJ_active".into(),
+            dispatch_id: "AD_second".into(),
+            job_type: 0,
+            room: room.clone(),
+            participant: None,
+            namespace: String::new(),
+            metadata: String::new(),
+            agent_name: String::new(),
+            deployment: String::new(),
+            attributes: BTreeMap::new(),
+            enable_recording: false,
+            enable_redaction: false,
+            state: crate::api::AgentJobState {
+                status: 1, // JS_RUNNING
+                error: String::new(),
+                started_at_ns: 1,
+                ended_at_ns: 0,
+                updated_at_ns: 1,
+                participant_identity: String::new(),
+                worker_id: "AW_fixture".into(),
+                agent_id: String::new(),
+            },
+        };
+        manager
+            .commit_agent_job(&key, room.sid.clone(), job.clone())
+            .await
+            .unwrap();
+        // At the cap, the only non-default dispatch carries a live job, so nothing can
+        // be evicted: the create is rejected and the room is untouched.
+        assert!(matches!(
+            manager
+                .create_agent_dispatch(
+                    &key,
+                    AgentDispatchOptions {
+                        id: "AD_third".into(),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(ApiError::ResourceExhausted(message))
+                if message == "agent dispatch limit exceeded"
+        ));
+        let after_reject = manager.list_agent_dispatches(&key, None).await.unwrap();
+        assert_eq!(after_reject.len(), 2, "a rejected create adds no dispatch");
+        assert!(
+            !after_reject.iter().any(|d| d.id == "AD_third"),
+            "the rejected create leaves no stored record"
+        );
+        assert!(
+            after_reject.iter().any(|d| d.id == "AD_second"
+                && d.jobs.iter().any(|j| j.state.status == 1)),
+            "the live job survives the rejected create"
+        );
+        // Removing the live-job dispatch frees its slot because it is gone, not evicted.
+        manager
+            .delete_agent_dispatch(&key, "AD_second")
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.list_agent_dispatches(&key, None).await.unwrap().len(),
+            1,
+            "deleting the live-job dispatch frees its slot"
+        );
+        // Now under the cap (1 + candidate = 2 <= 2) with no eviction needed: the create
+        // succeeds even though the survivor carries an unfinished job.
+        manager
+            .create_agent_dispatch(
+                &key,
+                AgentDispatchOptions {
+                    id: "AD_third".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let final_records = manager.list_agent_dispatches(&key, None).await.unwrap();
+        assert_eq!(final_records.len(), 2, "the freed slot is refilled to the cap");
+        assert!(
+            final_records.iter().any(|d| d.id == "AD_third"),
+            "the create under the cap succeeds"
+        );
+        assert!(
+            final_records.iter().any(|d| d.id == active_id),
+            "the automatic default dispatch is untouched"
+        );
+        manager.close_all().await;
         net.shutdown();
     }
 

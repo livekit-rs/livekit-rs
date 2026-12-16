@@ -25,6 +25,10 @@ pub enum ApiError {
     FailedPrecondition(String),
     #[error("{0}")]
     InvalidArgument(String),
+    /// Upstream psrpc `ResourceExhausted`: the room hit its agent-dispatch cap
+    /// and had no finished dispatch to evict for the new one.
+    #[error("{0}")]
+    ResourceExhausted(String),
     #[error("{0}")]
     Internal(String),
 }

@@ -404,6 +404,15 @@ mod tests {
         // `node_stats.host_cpu`, type `bool` (the same rendering as `development`). The
         // historical go-types.json text remains byte-for-byte untouched.
         expected.insert("node_stats.host_cpu".into(), "bool".into());
+        // SPEC-0079 U1b — third verified increment: go114 reflects
+        // `MaxAgentDispatchesPerRoom int` (`yaml:"max_agent_dispatches_per_room,omitempty"`,
+        // `pkg/config/config.go`) at yaml path `limit.max_agent_dispatches_per_room`, type
+        // `int` (bare signed int, same rendering as `limit.max_room_name_length`). The
+        // historical go-types.json text remains byte-for-byte untouched.
+        expected.insert(
+            "limit.max_agent_dispatches_per_room".into(),
+            "int".into(),
+        );
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);

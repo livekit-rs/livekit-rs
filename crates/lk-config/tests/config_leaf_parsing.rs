@@ -457,6 +457,47 @@ fn limit_max_data_track_custom_encoding_length_yaml_cli_env_parse_and_project() 
 }
 
 // ---------------------------------------------------------------------------
+// limit.max_agent_dispatches_per_room (SPEC-0079 U1b)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn limit_max_agent_dispatches_per_room_yaml_cli_env_parse_and_project() {
+    // Default: 100 (upstream config.go DefaultLimitConfig.MaxAgentDispatchesPerRoom)
+    let config = parse(&[], &Env::default());
+    assert_eq!(config.official.limit.max_agent_dispatches_per_room, 100);
+    assert_eq!(config.server.limits.max_agent_dispatches_per_room, 100);
+
+    // YAML
+    let config = parse(
+        &["--config-body", "limit:\n  max_agent_dispatches_per_room: 7\n"],
+        &Env::default(),
+    );
+    assert_eq!(config.official.limit.max_agent_dispatches_per_room, 7);
+    assert_eq!(config.server.limits.max_agent_dispatches_per_room, 7);
+
+    // CLI
+    let config = parse(
+        &["--limit.max_agent_dispatches_per_room=9"],
+        &Env::default(),
+    );
+    assert_eq!(config.official.limit.max_agent_dispatches_per_room, 9);
+    assert_eq!(config.server.limits.max_agent_dispatches_per_room, 9);
+
+    // ENV
+    let env = Env::from_pairs([("LIVEKIT_LIMIT_MAX_AGENT_DISPATCHES_PER_ROOM", "11")]);
+    let config = parse(&[], &env);
+    assert_eq!(config.official.limit.max_agent_dispatches_per_room, 11);
+    assert_eq!(config.server.limits.max_agent_dispatches_per_room, 11);
+
+    // Zero is a valid explicit "unlimited" value, preserved verbatim.
+    let config = parse(
+        &["--limit.max_agent_dispatches_per_room=0"],
+        &Env::default(),
+    );
+    assert_eq!(config.server.limits.max_agent_dispatches_per_room, 0);
+}
+
+// ---------------------------------------------------------------------------
 // webtransport (port, tls_cert_file, tls_key_file)
 // ---------------------------------------------------------------------------
 
