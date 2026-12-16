@@ -57,6 +57,7 @@ fn policy() -> RoomPolicy {
         enable_data_tracks: true,
         enable_participant_data_blob: false,
         max_data_track_custom_encoding_length: 32,
+        max_data_tracks_per_participant: 20,
         max_data_blob_key_length: 256,
         max_data_blob_size: 64_000,
         enabled_codecs: vec![CodecSpec {

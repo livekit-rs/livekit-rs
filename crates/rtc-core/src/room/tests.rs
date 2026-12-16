@@ -50,6 +50,7 @@ fn test_policy() -> RoomPolicy {
         enable_data_tracks: true,
         enable_participant_data_blob: false,
         max_data_track_custom_encoding_length: 32,
+        max_data_tracks_per_participant: 20,
         max_data_blob_key_length: 256,
         max_data_blob_size: 64000,
         sync_streams: false,
@@ -3513,6 +3514,149 @@ fn data_track_publication_validation_preserves_upstream_outcomes_and_byte_limits
             .info
             .data_tracks
             .is_empty()
+    );
+}
+
+#[test]
+fn data_track_count_limit_enforces_go_priority_order_and_per_participant_budget() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("limited-publisher", 17, true), now).unwrap();
+    let other = room.join(params("other-publisher", 17, true), now).unwrap();
+    room.take_effects();
+    Arc::make_mut(&mut room.policy).max_data_tracks_per_participant = 2;
+    // Boundary: exactly `max` publishes succeed.
+    room.handle_request(
+        &publisher.sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(1, "a")),
+        now,
+    );
+    room.handle_request(
+        &publisher.sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(2, "b")),
+        now,
+    );
+    let effects = room.take_effects();
+    assert_eq!(
+        signals_to(&effects, &publisher.sid)
+            .iter()
+            .filter(|s| matches!(s, SignalEvent::DataTrackPublished(_)))
+            .count(),
+        2
+    );
+    // The (max+1)-th publish is LIMIT_EXCEEDED with the manager caller's exact
+    // message and no side effects.
+    room.handle_request(
+        &publisher.sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(3, "c")),
+        now,
+    );
+    let effects = room.take_effects();
+    assert!(
+        signals_to(&effects, &publisher.sid).iter().any(
+            |s| matches!(s, SignalEvent::RequestResponse{outcome, message,..}
+                if *outcome==RequestOutcome::LimitExceeded && message=="cannot publish data track")
+        )
+    );
+    assert!(
+        !signals_to(&effects, &publisher.sid)
+            .iter()
+            .any(|s| matches!(s, SignalEvent::DataTrackPublished(_)))
+    );
+    assert_eq!(room.participants[&publisher.sid].info.data_tracks.len(), 2);
+    // Participant isolation: the other publisher keeps its own budget.
+    room.handle_request(
+        &other.sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(1, "a")),
+        now,
+    );
+    let effects = room.take_effects();
+    assert!(
+        signals_to(&effects, &other.sid)
+            .iter()
+            .any(|s| matches!(s, SignalEvent::DataTrackPublished(_)))
+    );
+    assert_eq!(room.participants[&other.sid].info.data_tracks.len(), 1);
+    // Priority: duplicate handle outranks the count cap at the limit.
+    room.handle_request(
+        &publisher.sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(1, "other")),
+        now,
+    );
+    let effects = room.take_effects();
+    assert!(
+        signals_to(&effects, &publisher.sid).iter().any(
+            |s| matches!(s, SignalEvent::RequestResponse{outcome,..} if *outcome==RequestOutcome::DuplicateHandle)
+        )
+    );
+    assert!(
+        !signals_to(&effects, &publisher.sid).iter().any(
+            |s| matches!(s, SignalEvent::RequestResponse{outcome,..} if *outcome==RequestOutcome::LimitExceeded)
+        )
+    );
+    // Priority: duplicates outrank the count cap — `participant_data_track.go:95-122`
+    // rejects a duplicate name before `updatatrackmanager.go:78` consults the cap.
+    room.handle_request(
+        &publisher.sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(3, "a")),
+        now,
+    );
+    let effects = room.take_effects();
+    assert!(
+        signals_to(&effects, &publisher.sid).iter().any(
+            |s| matches!(s, SignalEvent::RequestResponse{outcome,..} if *outcome==RequestOutcome::DuplicateName)
+        )
+    );
+    assert!(
+        !signals_to(&effects, &publisher.sid).iter().any(
+            |s| matches!(s, SignalEvent::RequestResponse{outcome,..} if *outcome==RequestOutcome::LimitExceeded)
+        )
+    );
+    // Unpublish restores budget: unpublish then republish succeeds.
+    room.handle_request(
+        &publisher.sid,
+        SessionGeneration::default(),
+        SessionRequest::UnpublishDataTrack {
+            token: 0,
+            pub_handle: 1,
+        },
+        now,
+    );
+    room.take_effects();
+    room.handle_request(
+        &publisher.sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(3, "c")),
+        now,
+    );
+    let effects = room.take_effects();
+    assert!(
+        signals_to(&effects, &publisher.sid)
+            .iter()
+            .any(|s| matches!(s, SignalEvent::DataTrackPublished(_)))
+    );
+    assert_eq!(room.participants[&publisher.sid].info.data_tracks.len(), 2);
+    // `max == 0` is unlimited.
+    Arc::make_mut(&mut room.policy).max_data_tracks_per_participant = 0;
+    for handle in 4..40 {
+        room.handle_request(
+            &publisher.sid,
+            SessionGeneration::default(),
+            SessionRequest::PublishDataTrack(data_publish(handle, &format!("u{handle}"))),
+            now,
+        );
+    }
+    let effects = room.take_effects();
+    assert_eq!(room.participants[&publisher.sid].info.data_tracks.len(), 38);
+    assert!(
+        !signals_to(&effects, &publisher.sid)
+            .iter()
+            .any(|s| matches!(s, SignalEvent::RequestResponse{outcome,..} if *outcome==RequestOutcome::LimitExceeded))
     );
 }
 

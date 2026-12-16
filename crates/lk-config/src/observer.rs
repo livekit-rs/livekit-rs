@@ -413,6 +413,15 @@ mod tests {
             "limit.max_agent_dispatches_per_room".into(),
             "int".into(),
         );
+        // SPEC-0079 U1b — fourth verified increment: go114 reflects
+        // `MaxDataTracksPerParticipant int` (`yaml:"max_data_tracks_per_participant,omitempty"`,
+        // `pkg/config/config.go`) at yaml path `limit.max_data_tracks_per_participant`, type
+        // `int` (bare signed int, same rendering as `limit.max_room_name_length`). The
+        // historical go-types.json text remains byte-for-byte untouched.
+        expected.insert(
+            "limit.max_data_tracks_per_participant".into(),
+            "int".into(),
+        );
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);

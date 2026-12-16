@@ -1050,6 +1050,11 @@ yaml_struct! { LimitConfig => "config.LimitConfig" {
     max_data_blob_key_length: i64 = 256,
     max_data_blobs_size: u32 = 64_000,
     max_data_track_custom_encoding_length: i64 = 32,
+    // SPEC-0079 U1b: upstream `config.go` `MaxDataTracksPerParticipant int`
+    // (`yaml:"max_data_tracks_per_participant,omitempty"`), default 20; `0` means
+    // unlimited. Signed `int` (not `int64`): mirrors `max_room_name_length`'s bare
+    // `i64` so the CLI help kind is `int` and the Go reflection token is `int`.
+    max_data_tracks_per_participant: i64 = 20,
     signal_message_size_limit: i64 as "int64" = 2 << 20,
     agent_signal_message_size_limit: i64 as "int64" = 2 << 20,
     max_api_request_body_size: i64 as "int64" = 10 << 20,

@@ -815,6 +815,7 @@ pub(crate) fn to_server_config(
         max_participant_identity_length: l.max_participant_identity_length,
         max_participant_name_length: l.max_participant_name_length,
         max_data_track_custom_encoding_length: l.max_data_track_custom_encoding_length,
+        max_data_tracks_per_participant: l.max_data_tracks_per_participant,
         max_data_blob_key_length: l.max_data_blob_key_length,
         max_data_blob_size: l.max_data_blobs_size,
         signal_message_size_limit: nonzero_usize(l.signal_message_size_limit),

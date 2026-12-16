@@ -1733,6 +1733,7 @@ mod tests {
                 max_participant_name_length: 256,
                 signal_message_size_limit: Some(2 << 20),
                 max_data_track_custom_encoding_length: 32,
+                max_data_tracks_per_participant: 20,
                 max_data_blob_key_length: 256,
                 max_data_blob_size: 64000,
                 max_agent_dispatches_per_room: 100,

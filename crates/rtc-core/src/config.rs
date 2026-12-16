@@ -46,6 +46,9 @@ pub struct RoomPolicy {
     pub enable_participant_data_blob: bool,
     /// UTF-8 bytes; zero is unlimited, negative rejects every custom identifier.
     pub max_data_track_custom_encoding_length: i64,
+    /// Per-participant data-track count cap (upstream `CanAddDataTrack`); zero is
+    /// unlimited, negative rejects every publish.
+    pub max_data_tracks_per_participant: i64,
     pub max_data_blob_key_length: i64,
     pub max_data_blob_size: u32,
     pub enabled_codecs: Vec<CodecSpec>,
@@ -90,6 +93,7 @@ impl From<&ServerConfig> for RoomPolicy {
             enable_data_tracks: cfg.enable_data_tracks,
             enable_participant_data_blob: cfg.enable_participant_data_blob,
             max_data_track_custom_encoding_length: cfg.limits.max_data_track_custom_encoding_length,
+            max_data_tracks_per_participant: cfg.limits.max_data_tracks_per_participant,
             max_data_blob_key_length: cfg.limits.max_data_blob_key_length,
             max_data_blob_size: cfg.limits.max_data_blob_size,
             enabled_codecs: cfg.room.enabled_codecs.clone(),
@@ -881,6 +885,10 @@ pub struct Limits {
     /// unlimited; the signed value is preserved so a negative config rejects
     /// every non-empty count exactly like Go `CheckAgentDispatchCount`.
     pub max_agent_dispatches_per_room: i64,
+    /// Upstream `LimitConfig.MaxDataTracksPerParticipant` (default 20). Zero is
+    /// unlimited; the signed value is preserved so a negative config rejects every
+    /// data-track publish exactly like Go `CanAddDataTrack` (`max == 0 || n < max`).
+    pub max_data_tracks_per_participant: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1082,6 +1090,7 @@ mod room_policy_tests {
             webhook: WebhookConfig::default(),
             limits: Limits {
                 max_data_track_custom_encoding_length: 32,
+                max_data_tracks_per_participant: 20,
                 max_data_blob_key_length: 256,
                 max_data_blob_size: 64000,
                 subscription_limit_video: None,
@@ -1149,6 +1158,7 @@ mod room_policy_tests {
                 enable_data_tracks: false,
                 enable_participant_data_blob: false,
                 max_data_track_custom_encoding_length: 32,
+                max_data_tracks_per_participant: 20,
                 max_data_blob_key_length: 256,
                 max_data_blob_size: 64000,
                 enabled_codecs: codecs,
@@ -1206,6 +1216,7 @@ mod room_policy_tests {
                 enable_data_tracks: false,
                 enable_participant_data_blob: false,
                 max_data_track_custom_encoding_length: 32,
+                max_data_tracks_per_participant: 20,
                 max_data_blob_key_length: 256,
                 max_data_blob_size: 64000,
                 enabled_codecs: vec![],

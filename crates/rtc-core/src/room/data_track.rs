@@ -39,7 +39,11 @@ impl Room {
                 "encoding identifier is empty or exceeds the maximum length",
             ))
         } else {
-            p.info.data_tracks.iter().find_map(|track| {
+            // Upstream `participant_data_track.go:95-122` rejects duplicates (handle, then
+            // name within one track) before `updatatrackmanager.go:78` consults
+            // `CanAddDataTrack` (`max == 0 || n < max`), so duplicates outrank the cap and
+            // the cap's response message is the manager caller's "cannot publish data track".
+            let duplicate = p.info.data_tracks.iter().find_map(|track| {
                 if track.pub_handle == request.pub_handle {
                     Some((
                         RequestOutcome::DuplicateHandle,
@@ -53,7 +57,14 @@ impl Room {
                 } else {
                     None
                 }
-            })
+            });
+            let count = p.info.data_tracks.len() as i64;
+            let over_limit = self.policy.max_data_tracks_per_participant != 0
+                && count >= self.policy.max_data_tracks_per_participant;
+            duplicate.or(over_limit.then_some((
+                RequestOutcome::LimitExceeded,
+                "cannot publish data track",
+            )))
         };
         if let Some((outcome, message)) = error {
             self.request_response(sid, request.token, 0, outcome, message);

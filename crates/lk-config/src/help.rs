@@ -367,6 +367,18 @@ mod tests {
             "   {left}{}generated (default: 100) [$LIVEKIT_LIMIT_MAX_AGENT_DISPATCHES_PER_ROOM]",
             " ".repeat(pad)
         ));
+        // SPEC-0079 U1b — the fourth verified increment:
+        // `limit.max_data_tracks_per_participant`. From the same pinned go114 binary,
+        // `help-verbose` yields `--limit.max_data_tracks_per_participant int  generated
+        // (default: 20) [$LIVEKIT_LIMIT_MAX_DATA_TRACKS_PER_PARTICIPANT]`. A signed `int`
+        // with a non-empty default, mirroring the bare-`i64` limit rows. Reusing `col`
+        // keeps every other row byte-identical.
+        let left = "--limit.max_data_tracks_per_participant int";
+        let pad = col.saturating_sub(3 + left.chars().count());
+        expected.push(format!(
+            "   {left}{}generated (default: 20) [$LIVEKIT_LIMIT_MAX_DATA_TRACKS_PER_PARTICIPANT]",
+            " ".repeat(pad)
+        ));
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any
