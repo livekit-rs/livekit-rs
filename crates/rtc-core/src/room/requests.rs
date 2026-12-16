@@ -321,14 +321,27 @@ impl Room {
                 "exceeds metadata size limit",
             );
         }
-        let attrs_size: usize = attributes.iter().map(|(k, v)| k.len() + v.len()).sum();
-        if limits.max_attributes_size.is_some_and(|m| attrs_size > m) {
+        // participant.go:720-726 checks two disjoint pools in order: non-`lk.` bytes vs
+        // max_attributes_size, then `lk.` bytes vs max_lk_attributes_size (RR messages :775/:779).
+        let (general_size, lk_size) = crate::config::split_attributes_size(
+            attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        if limits.max_attributes_size.is_some_and(|m| general_size > m) {
             return self.request_response_always(
                 sid,
                 token,
                 request_id,
                 RequestOutcome::LimitExceeded,
                 "exceeds attributes size limit",
+            );
+        }
+        if limits.max_lk_attributes_size.is_some_and(|m| lk_size > m) {
+            return self.request_response_always(
+                sid,
+                token,
+                request_id,
+                RequestOutcome::LimitExceeded,
+                "exceeds lk. attributes size limit",
             );
         }
         let patch = IdentityPatch {

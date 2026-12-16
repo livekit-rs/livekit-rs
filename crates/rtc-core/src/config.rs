@@ -68,6 +68,9 @@ pub struct RoomPolicy {
     pub max_participant_name_length: i64,
     pub max_metadata_size: Option<usize>,
     pub max_attributes_size: Option<usize>,
+    /// Upstream `LimitConfig.MaxLKAttributesSize` (default 2048). `None` = unlimited for
+    /// the lk.-prefixed pool only; the general `max_attributes_size` pool is independent.
+    pub max_lk_attributes_size: Option<usize>,
     pub use_ice_lite: bool,
     pub allow_pause: bool,
     pub reconnect_on_publication_error: bool,
@@ -110,6 +113,7 @@ impl From<&ServerConfig> for RoomPolicy {
             max_participant_name_length: cfg.limits.max_participant_name_length,
             max_metadata_size: cfg.limits.max_metadata_size,
             max_attributes_size: cfg.limits.max_attributes_size,
+            max_lk_attributes_size: cfg.limits.max_lk_attributes_size,
             use_ice_lite: cfg.rtc.use_ice_lite,
             allow_pause: cfg.rtc.congestion_control.allow_pause,
             reconnect_on_publication_error: cfg.rtc.reconnect_on_publication_error,
@@ -875,6 +879,9 @@ pub struct Limits {
     /// `None` = unlimited for metadata/attributes only.
     pub max_metadata_size: Option<usize>,
     pub max_attributes_size: Option<usize>,
+    /// Upstream `LimitConfig.MaxLKAttributesSize` (default 2048). `None` = unlimited for
+    /// the case-sensitive `lk.`-prefixed pool only; independent of `max_attributes_size`.
+    pub max_lk_attributes_size: Option<usize>,
     /// UTF-8 bytes; zero alone is unlimited; negative rejects even empty.
     pub max_room_name_length: i64,
     /// UTF-8 bytes: only zero is unlimited; negative rejects every string at the predicate.
@@ -961,6 +968,31 @@ impl ServerConfig {
 /// separate empty/optional-field and permission checks in source order.
 pub fn signed_byte_length_allowed(limit: i64, length: usize) -> bool {
     limit == 0 || (limit > 0 && length as u128 <= limit as u128)
+}
+
+/// Upstream `config.go` `LKAttributePrefix = "lk."`. Case-sensitive: `LK.`/`Lk.` keys are
+/// ordinary (general-pool) members, never lk.-pool members.
+pub const LK_ATTRIBUTE_PREFIX: &str = "lk.";
+
+/// Split attribute byte totals into the two DISJOINT pools upstream `checkAttributesSize`
+/// uses (`config.go:478-490`): the general pool counts keys WITHOUT the case-sensitive
+/// `lk.` prefix, the lk. pool counts keys WITH it. Each total is the UTF-8 byte length of
+/// key+value (Go `len(k)+len(v)`), saturating-added like the dispatch boundary.
+pub fn split_attributes_size<'a, I>(attributes: I) -> (usize, usize)
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut general = 0usize;
+    let mut lk = 0usize;
+    for (key, value) in attributes {
+        let size = key.len() + value.len();
+        if key.starts_with(LK_ATTRIBUTE_PREFIX) {
+            lk = lk.saturating_add(size);
+        } else {
+            general = general.saturating_add(size);
+        }
+    }
+    (general, lk)
 }
 
 #[cfg(test)]
@@ -1097,6 +1129,7 @@ mod room_policy_tests {
                 subscription_limit_audio: None,
                 max_metadata_size: Some(512 << 10),
                 max_attributes_size: Some(64 << 10),
+                max_lk_attributes_size: Some(2 << 10),
                 max_room_name_length: 256,
                 max_participant_identity_length: 256,
                 max_participant_name_length: 256,
@@ -1147,6 +1180,7 @@ mod room_policy_tests {
         cfg.limits.max_participant_name_length = 19;
         cfg.limits.max_metadata_size = Some(23);
         cfg.limits.max_attributes_size = Some(29);
+        cfg.limits.max_lk_attributes_size = Some(31);
         cfg.rtc.use_ice_lite = true;
         cfg.rtc.congestion_control.allow_pause = true;
         cfg.region = "ap-custom".into();
@@ -1175,6 +1209,7 @@ mod room_policy_tests {
                 max_participant_name_length: 19,
                 max_metadata_size: Some(23),
                 max_attributes_size: Some(29),
+                max_lk_attributes_size: Some(31),
                 use_ice_lite: true,
                 allow_pause: true,
                 reconnect_on_publication_error: false,
@@ -1206,6 +1241,7 @@ mod room_policy_tests {
         cfg.limits.max_participant_name_length = 0;
         cfg.limits.max_metadata_size = Some(0);
         cfg.limits.max_attributes_size = None;
+        cfg.limits.max_lk_attributes_size = None;
         cfg.rtc.use_ice_lite = false;
         cfg.rtc.congestion_control.allow_pause = false;
         cfg.region.clear();
@@ -1233,6 +1269,7 @@ mod room_policy_tests {
                 max_participant_name_length: 0,
                 max_metadata_size: Some(0),
                 max_attributes_size: None,
+                max_lk_attributes_size: None,
                 use_ice_lite: false,
                 allow_pause: false,
                 reconnect_on_publication_error: false,
@@ -1241,6 +1278,32 @@ mod room_policy_tests {
                 region: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn split_attributes_size_separates_disjoint_lk_pools_by_case_sensitive_prefix() {
+        let split = |m: &BTreeMap<String, String>| {
+            split_attributes_size(m.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        };
+        // Empty attributes contribute nothing to either pool.
+        assert_eq!(split(&BTreeMap::new()), (0, 0));
+        // Mixed: non-`lk.` keys count toward general, `lk.` keys toward the lk. pool.
+        let mut m = BTreeMap::new();
+        m.insert("a".to_string(), "b".to_string());
+        m.insert("lk.c".to_string(), "d".to_string());
+        assert_eq!(split(&m), (2, 5));
+        // The prefix is case-sensitive: `LK.`/`Lk.` are ordinary (general) keys.
+        let mut mixed_case = BTreeMap::new();
+        mixed_case.insert("LK.x".to_string(), "y".to_string());
+        mixed_case.insert("Lk.x".to_string(), "y".to_string());
+        assert_eq!(split(&mixed_case), (10, 0));
+        let mut lower = BTreeMap::new();
+        lower.insert("lk.x".to_string(), "y".to_string());
+        assert_eq!(split(&lower), (0, 5));
+        // Byte length is UTF-8 (Go `len(k)+len(v)`), not character count.
+        let mut utf8 = BTreeMap::new();
+        utf8.insert("é".to_string(), "字".to_string());
+        assert_eq!(split(&utf8), (5, 0));
     }
 }
 

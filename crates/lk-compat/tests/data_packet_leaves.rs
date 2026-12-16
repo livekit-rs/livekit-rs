@@ -77,6 +77,7 @@ fn policy() -> RoomPolicy {
         max_participant_name_length: 256,
         max_metadata_size: Some(512 << 10),
         max_attributes_size: Some(64 << 10),
+        max_lk_attributes_size: Some(2 << 10),
         use_ice_lite: false,
         allow_pause: false,
         reconnect_on_publication_error: false,

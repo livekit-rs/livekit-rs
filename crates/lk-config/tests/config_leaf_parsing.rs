@@ -1130,6 +1130,57 @@ fn limit_max_attributes_size_yaml_cli_env_parse_and_project() {
     assert_eq!(config.server.limits.max_attributes_size, None);
 }
 
+#[test]
+fn limit_max_lk_attributes_size_yaml_cli_env_parse_and_project() {
+    // Default 2*1024 (Go DefaultConfig.Limit.MaxLKAttributesSize). The generated integer flag
+    // --limit.max_lk_attributes_size projects into this same typed leaf; `0` lifts ONLY the lk.
+    // pool (None), never the independent general max_attributes_size pool.
+    let config = parse(&[], &Env::default());
+    assert_eq!(config.official.limit.max_lk_attributes_size, 2048);
+    assert_eq!(config.server.limits.max_lk_attributes_size, Some(2048));
+
+    // YAML
+    let config = parse(
+        &["--config-body", "limit:\n  max_lk_attributes_size: 10\n"],
+        &Env::default(),
+    );
+    assert_eq!(config.official.limit.max_lk_attributes_size, 10);
+    assert_eq!(config.server.limits.max_lk_attributes_size, Some(10));
+
+    // CLI: the generated integer flag input path.
+    let config = parse(&["--limit.max_lk_attributes_size=10"], &Env::default());
+    assert_eq!(config.official.limit.max_lk_attributes_size, 10);
+    assert_eq!(config.server.limits.max_lk_attributes_size, Some(10));
+
+    // ENV
+    let env = Env::from_pairs([("LIVEKIT_LIMIT_MAX_LK_ATTRIBUTES_SIZE", "256")]);
+    let config = parse(&[], &env);
+    assert_eq!(config.official.limit.max_lk_attributes_size, 256);
+    assert_eq!(config.server.limits.max_lk_attributes_size, Some(256));
+
+    // CLI overrides YAML; zero means unlimited for the lk. pool only (None).
+    let config = parse(
+        &[
+            "--config-body",
+            "limit:\n  max_lk_attributes_size: 10\n",
+            "--limit.max_lk_attributes_size=0",
+        ],
+        &Env::default(),
+    );
+    assert_eq!(config.official.limit.max_lk_attributes_size, 0);
+    assert_eq!(config.server.limits.max_lk_attributes_size, None);
+
+    // A general override does not leak into the lk. leaf and vice versa.
+    let config = parse(
+        &["--config-body", "limit:\n  max_attributes_size: 7\n  max_lk_attributes_size: 9\n"],
+        &Env::default(),
+    );
+    assert_eq!(config.official.limit.max_attributes_size, 7);
+    assert_eq!(config.server.limits.max_attributes_size, Some(7));
+    assert_eq!(config.official.limit.max_lk_attributes_size, 9);
+    assert_eq!(config.server.limits.max_lk_attributes_size, Some(9));
+}
+
 // ---------------------------------------------------------------------------
 // logging sample leaves: YAML and ENV projection (CLI is covered separately)
 // ---------------------------------------------------------------------------

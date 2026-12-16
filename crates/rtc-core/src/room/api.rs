@@ -131,6 +131,11 @@ impl Room {
             .ok_or(OpError::NotFound(PARTICIPANT_NOT_FOUND))?;
         // roommanager.UpdateParticipant resolves the participant first, then
         // calls UpdateMetadata(fromAdmin=true), before changing permission.
+        // participant.go:720-726 checks non-`lk.` then `lk.` bytes; the admin path surfaces the
+        // internal cause (errLKAttributesExceedsLimits, :101) and the RR message (:779).
+        let (general_size, lk_size) = crate::config::split_attributes_size(
+            attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
         let rejected = if !crate::config::signed_byte_length_allowed(
             self.policy.max_participant_name_length,
             name.len(),
@@ -145,16 +150,15 @@ impl Room {
                 "metadata size exceeds limits",
                 "exceeds metadata size limit",
             ))
-        } else if self.policy.max_attributes_size.is_some_and(|max| {
-            attributes
-                .iter()
-                .map(|(k, v)| k.len() + v.len())
-                .sum::<usize>()
-                > max
-        }) {
+        } else if self.policy.max_attributes_size.is_some_and(|max| general_size > max) {
             Some((
                 "attributes size exceeds limits",
                 "exceeds attributes size limit",
+            ))
+        } else if self.policy.max_lk_attributes_size.is_some_and(|max| lk_size > max) {
+            Some((
+                "attributes size exceeds limits: lk. attributes",
+                "exceeds lk. attributes size limit",
             ))
         } else {
             None

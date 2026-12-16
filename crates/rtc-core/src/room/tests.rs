@@ -61,6 +61,7 @@ fn test_policy() -> RoomPolicy {
         max_participant_name_length: 256,
         max_metadata_size: Some(512 << 10),
         max_attributes_size: Some(64 << 10),
+        max_lk_attributes_size: Some(2 << 10),
         use_ice_lite: false,
         allow_pause: false,
         reconnect_on_publication_error: false,
@@ -5293,6 +5294,175 @@ fn owner_local_metadata_limits_keep_order_and_no_write_for_empty_optional_name()
         assert!(info.attributes.is_empty());
         assert!(signals_to(&room.take_effects(),&p.sid).iter().any(|e|matches!(e,SignalEvent::OwnedMetadataRequestResponse{request,outcome:RequestOutcome::LimitExceeded,message:actual}if actual==message && request.request_id==0 && request.name.is_empty() && request.metadata==metadata && request.attributes==attrs)));
     }
+}
+
+#[test]
+fn self_update_metadata_caps_lk_attributes_separately_and_keeps_disjoint_pools() {
+    // participant.go:720-726 (UpdateMetadata) checks the non-`lk.` pool before the `lk.` pool;
+    // the RR messages are :775 "exceeds attributes size limit" and :779 "exceeds lk. attributes
+    // size limit". The `lk.` prefix is 3 bytes, so "lk.a"/"lk.k" are 4-byte keys. Small caps let
+    // each pool trip alone.
+    let (mut room, now) = room();
+    let policy = Arc::make_mut(&mut room.policy);
+    policy.max_attributes_size = Some(3);
+    policy.max_lk_attributes_size = Some(5);
+    let mut join = params("lk-self-owner", 17, true);
+    join.grants.video.can_update_own_metadata = Some(true);
+    let owner = room.join(join, now).unwrap();
+    let identity = Identity::from("lk-self-owner");
+    room.take_effects();
+
+    // general within (0 <= 3), lk. over ("lk.k"4 + "vw"2 = 6 > 5): the lk.-specific RR message
+    // wins and the participant is untouched (no side effect).
+    room.handle_request(
+        &owner.sid,
+        owner.generation,
+        SessionRequest::UpdateMetadata {
+            token: 11,
+            request_id: 22,
+            name: String::new(),
+            metadata: String::new(),
+            attributes: BTreeMap::from([("lk.k".into(), "vw".into())]),
+        },
+        now,
+    );
+    let unchanged = room.get_participant(&identity).unwrap();
+    assert!(unchanged.name.is_empty() && unchanged.metadata.is_empty() && unchanged.attributes.is_empty());
+    assert!(signals_to(&room.take_effects(), &owner.sid).iter().any(|s| matches!(
+        s,
+        SignalEvent::RequestResponse { token: 11, request_id: 22, outcome: RequestOutcome::LimitExceeded, message }
+            if message == "exceeds lk. attributes size limit"
+    )), "lk.-specific RR message required");
+
+    // Error priority: over BOTH pools surfaces the general message first (non-`lk.` checked before
+    // `lk.`). general "g"1+"xxxx"4=5 > 3; lk. "lk.k"4+"yyyy"4=8 > 5.
+    room.handle_request(
+        &owner.sid,
+        owner.generation,
+        SessionRequest::UpdateMetadata {
+            token: 13,
+            request_id: 24,
+            name: String::new(),
+            metadata: String::new(),
+            attributes: BTreeMap::from([
+                ("g".into(), "xxxx".into()),
+                ("lk.k".into(), "yyyy".into()),
+            ]),
+        },
+        now,
+    );
+    assert!(room.get_participant(&identity).unwrap().attributes.is_empty());
+    assert!(signals_to(&room.take_effects(), &owner.sid).iter().any(|s| matches!(
+        s,
+        SignalEvent::RequestResponse { token: 13, request_id: 24, outcome: RequestOutcome::LimitExceeded, message }
+            if message == "exceeds attributes size limit"
+    )), "general pool is checked before the lk. pool");
+
+    // Boundary + apply: general "g"1+"xx"2=3 (== cap), lk. "lk.a"4+"b"1=5 (== cap) both accepted.
+    room.handle_request(
+        &owner.sid,
+        owner.generation,
+        SessionRequest::UpdateMetadata {
+            token: 15,
+            request_id: 26,
+            name: String::new(),
+            metadata: String::new(),
+            attributes: BTreeMap::from([
+                ("g".into(), "xx".into()),
+                ("lk.a".into(), "b".into()),
+            ]),
+        },
+        now,
+    );
+    let applied = room.get_participant(&identity).unwrap();
+    assert_eq!(applied.attributes.get("g").map(String::as_str), Some("xx"));
+    assert_eq!(applied.attributes.get("lk.a").map(String::as_str), Some("b"));
+    assert!(signals_to(&room.take_effects(), &owner.sid).iter().any(|s| matches!(
+        s,
+        SignalEvent::RequestResponse { token: 15, request_id: 26, outcome: RequestOutcome::Ok, .. }
+    )));
+
+    // Delete: an empty lk. value removes the key (requests.rs:400-401); general "g"1+"xx"2=3 and
+    // lk. "lk.a"4+""0=4 are both within limits, so the request applies and only "g" survives.
+    room.handle_request(
+        &owner.sid,
+        owner.generation,
+        SessionRequest::UpdateMetadata {
+            token: 17,
+            request_id: 28,
+            name: String::new(),
+            metadata: String::new(),
+            attributes: BTreeMap::from([
+                ("g".into(), "xx".into()),
+                ("lk.a".into(), String::new()),
+            ]),
+        },
+        now,
+    );
+    let after = room.get_participant(&identity).unwrap();
+    assert_eq!(after.attributes.get("g").map(String::as_str), Some("xx"));
+    assert!(!after.attributes.contains_key("lk.a"), "empty lk. value deletes the key");
+    assert!(signals_to(&room.take_effects(), &owner.sid).iter().any(|s| matches!(
+        s,
+        SignalEvent::RequestResponse { token: 17, request_id: 28, outcome: RequestOutcome::Ok, .. }
+    )));
+}
+
+#[test]
+fn admin_update_participant_caps_lk_attributes_separately_with_cause_and_no_write() {
+    // The admin path (api_update_participant -> participant.go:720-726) surfaces the internal
+    // cause errLKAttributesExceedsLimits ("attributes size exceeds limits: lk. attributes",
+    // participant.go:101) AND the RR message (:779), writing nothing on rejection.
+    let (mut room, now) = room();
+    let p = room.join(params("lk-admin-owner", 17, true), now).unwrap();
+    room.take_effects();
+    let policy = Arc::make_mut(&mut room.policy);
+    policy.max_attributes_size = Some(3);
+    policy.max_lk_attributes_size = Some(4);
+    let identity = Identity::from("lk-admin-owner");
+
+    // Over the lk. cap, general within -> lk.-specific cause + RR message, no attribute written.
+    let attrs = BTreeMap::from([("lk.k".into(), "v".into())]); // 5 lk. bytes > 4
+    assert_eq!(
+        room.api_update_participant(&identity, "", "", &attrs, None, now)
+            .unwrap_err()
+            .to_string(),
+        "attributes size exceeds limits: lk. attributes"
+    );
+    assert!(room.get_participant(&identity).unwrap().attributes.is_empty());
+    assert!(signals_to(&room.take_effects(), &p.sid).iter().any(|e| matches!(
+        e,
+        SignalEvent::OwnedMetadataRequestResponse { request, outcome: RequestOutcome::LimitExceeded, message }
+            if message == "exceeds lk. attributes size limit" && request.request_id == 0 && request.attributes == attrs
+    )));
+
+    // Error priority: over BOTH pools surfaces the general cause first.
+    let both = BTreeMap::from([("g".into(), "xxxx".into()), ("lk.k".into(), "yyyy".into())]);
+    assert_eq!(
+        room.api_update_participant(&identity, "", "", &both, None, now)
+            .unwrap_err()
+            .to_string(),
+        "attributes size exceeds limits"
+    );
+    assert!(room.get_participant(&identity).unwrap().attributes.is_empty());
+    room.take_effects();
+
+    // Disjoint: an 8-byte lk.-only payload is accepted under a 1-byte general cap with the lk.
+    // cap lifted, proving lk. bytes never count toward max_attributes_size.
+    let policy = Arc::make_mut(&mut room.policy);
+    policy.max_attributes_size = Some(1);
+    policy.max_lk_attributes_size = None;
+    let accepted = room
+        .api_update_participant(
+            &identity,
+            "",
+            "",
+            &BTreeMap::from([("lk.k".into(), "cdefghij".into())]),
+            None,
+            now,
+        )
+        .unwrap();
+    assert_eq!(accepted.attributes.get("lk.k").map(String::as_str), Some("cdefghij"));
 }
 
 #[test]

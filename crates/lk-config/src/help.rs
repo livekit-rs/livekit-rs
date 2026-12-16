@@ -379,6 +379,18 @@ mod tests {
             "   {left}{}generated (default: 20) [$LIVEKIT_LIMIT_MAX_DATA_TRACKS_PER_PARTICIPANT]",
             " ".repeat(pad)
         ));
+        // SPEC-0079 U1b — the fifth verified increment:
+        // `limit.max_lk_attributes_size`. From the same pinned go114 binary,
+        // `help-verbose` yields `--limit.max_lk_attributes_size uint  generated
+        // (default: 2048) [$LIVEKIT_LIMIT_MAX_LK_ATTRIBUTES_SIZE]`. An unsigned `uint32`
+        // renders the `uint` type token (same as `limit.max_attributes_size`) with a
+        // non-empty default. Reusing `col` keeps every other row byte-identical.
+        let left = "--limit.max_lk_attributes_size uint";
+        let pad = col.saturating_sub(3 + left.chars().count());
+        expected.push(format!(
+            "   {left}{}generated (default: 2048) [$LIVEKIT_LIMIT_MAX_LK_ATTRIBUTES_SIZE]",
+            " ".repeat(pad)
+        ));
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any

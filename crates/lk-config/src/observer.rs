@@ -422,6 +422,15 @@ mod tests {
             "limit.max_data_tracks_per_participant".into(),
             "int".into(),
         );
+        // SPEC-0079 U1b — fifth verified increment: go114 reflects
+        // `MaxLKAttributesSize uint32` (`yaml:"max_lk_attributes_size,omitempty"`,
+        // `pkg/config/config.go`) at yaml path `limit.max_lk_attributes_size`, type
+        // `uint32` (same rendering as `limit.max_attributes_size`). The historical
+        // go-types.json text remains byte-for-byte untouched.
+        expected.insert(
+            "limit.max_lk_attributes_size".into(),
+            "uint32".into(),
+        );
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);

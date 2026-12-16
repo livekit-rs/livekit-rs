@@ -198,10 +198,6 @@ fn within(limit: Option<usize>, len: usize) -> bool {
     }
 }
 
-fn attributes_size<'a>(attrs: impl IntoIterator<Item = (&'a String, &'a String)>) -> usize {
-    attrs.into_iter().map(|(k, v)| k.len() + v.len()).sum()
-}
-
 /// Public UpdateParticipant name preflight, including derived service calls.
 /// The source checks even an absent/empty Name before metadata and lookup.
 pub(crate) fn check_participant_name_limit(limit: i64, name: &str) -> TwirpResult<()> {
@@ -231,15 +227,26 @@ fn check_attributes<'a>(
     state: &AppState,
     attrs: impl IntoIterator<Item = (&'a String, &'a String)>,
 ) -> TwirpResult<()> {
+    // roomservice.go:110-115/331-336 checks non-`lk.` then `lk.` bytes; the twirp arg for the
+    // lk. pool is `lk. attributes max size <N>` (space-joined into the body msg by InvalidArgumentError).
+    let (general, lk) = rtc_core::config::split_attributes_size(
+        attrs.into_iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
     let limit = state.config.limits.max_attributes_size;
-    if within(limit, attributes_size(attrs)) {
-        Ok(())
-    } else {
-        Err(TwirpError::invalid_argument_arg(
+    if !within(limit, general) {
+        return Err(TwirpError::invalid_argument_arg(
             "attribute size exceeds limits",
             &limit.unwrap_or(0).to_string(),
-        ))
+        ));
     }
+    let lk_limit = state.config.limits.max_lk_attributes_size;
+    if !within(lk_limit, lk) {
+        return Err(TwirpError::invalid_argument_arg(
+            "attribute size exceeds limits",
+            &format!("lk. attributes max size {}", lk_limit.unwrap_or(0)),
+        ));
+    }
+    Ok(())
 }
 
 /// `ErrParticipantNotFound` from the store pre-check.
@@ -819,7 +826,11 @@ mod tests {
         assert!(!within(Some(9), 10));
         let mut m = std::collections::HashMap::new();
         m.insert("ab".to_string(), "cde".to_string());
-        assert_eq!(attributes_size(&m), 5);
+        m.insert("lk.k".to_string(), "v".to_string());
+        assert_eq!(
+            rtc_core::config::split_attributes_size(m.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+            (5, 5)
+        );
     }
 
     #[test]

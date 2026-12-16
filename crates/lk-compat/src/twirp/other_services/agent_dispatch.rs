@@ -30,6 +30,7 @@ pub fn prepare(
     body: &[u8],
     max_metadata: Option<usize>,
     max_attributes: Option<usize>,
+    max_lk_attributes: Option<usize>,
 ) -> Result<DispatchRequest, TwirpError> {
     match method {
         "CreateDispatch" => {
@@ -42,13 +43,24 @@ pub fn prepare(
                     "metadata size exceeds limits",
                 ));
             }
-            let attributes_size = req.attributes.iter().fold(0usize, |size, (key, value)| {
-                size.saturating_add(key.len()).saturating_add(value.len())
-            });
-            if exceeds(max_attributes, attributes_size) {
+            // agent_dispatch_service.go:79-83 checks non-`lk.` then `lk.` bytes; the lk. error is
+            // `fmt.Errorf("%w: lk. attributes max size %d", ErrAttributeExceedsLimits, MaxLK)`.
+            let (general_size, lk_size) = rtc_core::config::split_attributes_size(
+                req.attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            );
+            if exceeds(max_attributes, general_size) {
                 return Err(TwirpError::new(
                     Code::InvalidArgument,
                     "attribute size exceeds limits",
+                ));
+            }
+            if exceeds(max_lk_attributes, lk_size) {
+                return Err(TwirpError::new(
+                    Code::InvalidArgument,
+                    format!(
+                        "attribute size exceeds limits: lk. attributes max size {}",
+                        max_lk_attributes.unwrap_or(0)
+                    ),
                 ));
             }
             Ok(DispatchRequest::Create(req))
@@ -116,6 +128,7 @@ pub async fn call(
         body,
         state.config.limits.max_metadata_size,
         state.config.limits.max_attributes_size,
+        state.config.limits.max_lk_attributes_size,
     )?;
     match prepared {
         DispatchRequest::Create(req) => {

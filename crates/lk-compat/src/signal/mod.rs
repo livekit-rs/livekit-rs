@@ -211,20 +211,20 @@ pub(crate) fn check_owner_profile_sizes(
     params: &JoinParams,
 ) -> Result<(), &'static str> {
     let limits = &state.config.limits;
+    // CheckConnectLimits (utils.go:488-492) checks non-`lk.` then `lk.` bytes at connect; the join
+    // rejection is log-only, so the message drops Go's runtime `max size N` suffix.
+    let (general_size, lk_size) = rtc_core::config::split_attributes_size(
+        params.attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
     let violation = if limits
         .max_metadata_size
         .is_some_and(|max| params.metadata.len() > max)
     {
         Some("metadata size exceeds limits")
-    } else if limits.max_attributes_size.is_some_and(|max| {
-        let size: usize = params
-            .attributes
-            .iter()
-            .map(|(key, value)| key.len() + value.len())
-            .sum();
-        size > max
-    }) {
+    } else if limits.max_attributes_size.is_some_and(|max| general_size > max) {
         Some("attribute size exceeds limits")
+    } else if limits.max_lk_attributes_size.is_some_and(|max| lk_size > max) {
+        Some("attribute size exceeds limits: lk. attributes")
     } else {
         None
     };

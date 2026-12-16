@@ -811,6 +811,7 @@ pub(crate) fn to_server_config(
         },
         max_metadata_size: nonzero_usize(l.max_metadata_size as i64),
         max_attributes_size: nonzero_usize(l.max_attributes_size as i64),
+        max_lk_attributes_size: nonzero_usize(l.max_lk_attributes_size as i64),
         max_room_name_length: l.max_room_name_length,
         max_participant_identity_length: l.max_participant_identity_length,
         max_participant_name_length: l.max_participant_name_length,

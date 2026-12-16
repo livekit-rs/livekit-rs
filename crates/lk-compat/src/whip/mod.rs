@@ -244,16 +244,20 @@ fn prepare_owner(state: &AppState, grants: &mut Grants) -> Result<(), Failure> {
         state.manager.record_rtc_init();
         return Err(Failure::Internal("metadata size exceeds limits".into()));
     }
-    if state.config.limits.max_attributes_size.is_some_and(|max| {
-        grants
-            .attributes
-            .iter()
-            .map(|(k, v)| k.len() + v.len())
-            .sum::<usize>()
-            > max
-    }) {
+    // CheckConnectLimits (utils.go:488-492, called by whipservice.go:138) checks non-`lk.` then
+    // `lk.` bytes; WHIP surfaces the failure, so keep the bare-base message + lk. qualifier.
+    let (general_size, lk_size) = rtc_core::config::split_attributes_size(
+        grants.attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    if state.config.limits.max_attributes_size.is_some_and(|max| general_size > max) {
         state.manager.record_rtc_init();
         return Err(Failure::Internal("attribute size exceeds limits".into()));
+    }
+    if state.config.limits.max_lk_attributes_size.is_some_and(|max| lk_size > max) {
+        state.manager.record_rtc_init();
+        return Err(Failure::Internal(
+            "attribute size exceeds limits: lk. attributes".into(),
+        ));
     }
     // Real StartSession checks metadata/attributes before getOrCreateRoom applies the preset.
     if !state.manager.room_exists(&room) && !grants.room_preset.is_empty() {

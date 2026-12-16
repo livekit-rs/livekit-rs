@@ -44,11 +44,12 @@ fn typed_decode_auth_and_creation_validation_follow_upstream_order() {
         br#"{"room":42}"#,
         None,
         None,
+        None,
     );
     assert_eq!(malformed.err().unwrap().code, Code::Malformed);
     let invalid = br#"{"room":"r","deployment":"bad_name","metadata":"too long"}"#;
     assert_eq!(
-        prepare(None, "CreateDispatch", Codec::Json, invalid, Some(1), None)
+        prepare(None, "CreateDispatch", Codec::Json, invalid, Some(1), None, None)
             .err()
             .unwrap()
             .code,
@@ -62,6 +63,7 @@ fn typed_decode_auth_and_creation_validation_follow_upstream_order() {
             Codec::Json,
             invalid,
             Some(1),
+            None,
             None
         )
         .err()
@@ -76,6 +78,7 @@ fn typed_decode_auth_and_creation_validation_follow_upstream_order() {
             Codec::Json,
             br#"{"room":"r"}"#,
             None,
+            None,
             None
         )
         .err()
@@ -89,6 +92,7 @@ fn typed_decode_auth_and_creation_validation_follow_upstream_order() {
             "DeleteDispatch",
             Codec::Protobuf,
             &[0xff],
+            None,
             None,
             None
         )
@@ -116,7 +120,8 @@ fn metadata_and_attributes_limits_count_utf8_bytes_and_zero_means_unlimited() {
             Codec::Protobuf,
             &req,
             Some(1),
-            Some(4)
+            Some(4),
+            None
         )
         .err()
         .unwrap()
@@ -130,7 +135,8 @@ fn metadata_and_attributes_limits_count_utf8_bytes_and_zero_means_unlimited() {
             Codec::Protobuf,
             &req,
             Some(2),
-            Some(4)
+            Some(4),
+            None
         )
         .err()
         .unwrap()
@@ -144,6 +150,7 @@ fn metadata_and_attributes_limits_count_utf8_bytes_and_zero_means_unlimited() {
         &req,
         Some(2),
         Some(5),
+        None,
     )
     .unwrap();
     prepare(
@@ -151,6 +158,7 @@ fn metadata_and_attributes_limits_count_utf8_bytes_and_zero_means_unlimited() {
         "CreateDispatch",
         Codec::Protobuf,
         &req,
+        Some(0),
         Some(0),
         Some(0),
     )
@@ -162,8 +170,110 @@ fn metadata_and_attributes_limits_count_utf8_bytes_and_zero_means_unlimited() {
         &req,
         None,
         None,
+        None,
     )
     .unwrap();
+}
+
+#[test]
+fn lk_attributes_are_capped_separately_from_the_general_pool() {
+    let token = admin("r");
+    // "lk.k" (4) + "value" (5) = 9 lk.-pool bytes (UTF-8 key+value), zero general bytes.
+    let lk_req = pb::CreateAgentDispatchRequest {
+        room: "r".into(),
+        attributes: [("lk.k".into(), "value".into())].into_iter().collect(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    // lk. pool over the cap rejects with Go's colon-form psrpc message
+    // (agent_dispatch_service.go:83 `fmt.Errorf("%w: lk. attributes max size %d", ...)`).
+    assert_eq!(
+        prepare(
+            Some(&token),
+            "CreateDispatch",
+            Codec::Protobuf,
+            &lk_req,
+            None,
+            None,
+            Some(5)
+        )
+        .err()
+        .unwrap()
+        .msg,
+        "attribute size exceeds limits: lk. attributes max size 5"
+    );
+    // Boundary: exactly at the cap is accepted (Go `total <= limit`).
+    prepare(
+        Some(&token),
+        "CreateDispatch",
+        Codec::Protobuf,
+        &lk_req,
+        None,
+        None,
+        Some(9),
+    )
+    .unwrap();
+    // Disjointness: a 9-byte lk. payload does NOT count toward a 1-byte general cap.
+    prepare(
+        Some(&token),
+        "CreateDispatch",
+        Codec::Protobuf,
+        &lk_req,
+        None,
+        Some(1),
+        None,
+    )
+    .unwrap();
+    // Error priority: metadata is checked before attributes.
+    let meta_first = pb::CreateAgentDispatchRequest {
+        room: "r".into(),
+        metadata: "long".into(),
+        attributes: [("lk.k".into(), "value".into())].into_iter().collect(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert_eq!(
+        prepare(
+            Some(&token),
+            "CreateDispatch",
+            Codec::Protobuf,
+            &meta_first,
+            Some(1),
+            None,
+            None
+        )
+        .err()
+        .unwrap()
+        .msg,
+        "metadata size exceeds limits"
+    );
+    // Error priority: with both pools over, the general check (:79) fires before lk. (:82).
+    let both = pb::CreateAgentDispatchRequest {
+        room: "r".into(),
+        attributes: [
+            ("g".into(), "gggg".into()),
+            ("lk.k".into(), "value".into()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert_eq!(
+        prepare(
+            Some(&token),
+            "CreateDispatch",
+            Codec::Protobuf,
+            &both,
+            None,
+            Some(4),
+            Some(5)
+        )
+        .err()
+        .unwrap()
+        .msg,
+        "attribute size exceeds limits"
+    );
 }
 
 async fn state(auto_create: bool) -> (AppState, NetRouter) {
@@ -668,6 +778,76 @@ async fn create_room_enforces_configured_max_attributes_size_at_public_boundary(
     )
     .await;
     assert_eq!(room.name, "attr-limit");
+    state.manager.close_all().await;
+    net.shutdown();
+}
+
+#[tokio::test]
+async fn create_room_enforces_configured_max_lk_attributes_size_at_public_boundary() {
+    // generated_flags:--limit.max_lk_attributes_size. The configured leaf must reach the real
+    // CreateRoom agent-attribute preflight (room_service.rs check_attributes), not merely parse.
+    // "lk.k" (4) + "cdef" (4) = 8 lk.-pool bytes, zero general bytes.
+    let body = pb::CreateRoomRequest {
+        name: "lk-attr-limit".into(),
+        agents: vec![pb::RoomAgentDispatch {
+            agent_name: "a".into(),
+            attributes: [("lk.k".into(), "cdef".into())].into_iter().collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let token = {
+        let mut t = admin("lk-attr-limit");
+        t.grants.video.room_create = true;
+        t
+    };
+
+    // Over the lk. cap (general left at its default) -> reject before allocation. Go
+    // roomservice.go:114 renders `InvalidArgumentError(msg, "lk. attributes max size "+N)` as
+    // "<msg> lk. attributes max size <N>"; Rust mirrors it byte-for-byte.
+    let mut config = crate::test_support::config();
+    config.room.auto_create = true;
+    config.limits.max_lk_attributes_size = Some(5);
+    let (state, net) = state_with_config(config).await;
+    let over = crate::twirp::room_service::call(
+        &state,
+        Some(&token),
+        "CreateRoom",
+        Codec::Protobuf,
+        &body,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(over.code, Code::InvalidArgument);
+    assert_eq!(over.msg, "attribute size exceeds limits lk. attributes max size 5");
+    // No side effect: the rejected request created no room.
+    assert!(!state.manager.room_exists(&state.room_key("lk-attr-limit")));
+    state.manager.close_all().await;
+    net.shutdown();
+
+    // Config-driven + disjoint: the identical 8-byte payload is accepted once the lk. cap is
+    // lifted, even under a 1-byte general cap — proving lk. bytes never count toward
+    // max_attributes_size (Go checkAttributesSize general pool excludes the `lk.` prefix).
+    let mut config = crate::test_support::config();
+    config.room.auto_create = true;
+    config.limits.max_attributes_size = Some(1);
+    config.limits.max_lk_attributes_size = None;
+    let (state, net) = state_with_config(config).await;
+    let room: pb::Room = response(
+        crate::twirp::room_service::call(
+            &state,
+            Some(&token),
+            "CreateRoom",
+            Codec::Protobuf,
+            &body,
+        )
+        .await
+        .unwrap(),
+        Codec::Protobuf,
+    )
+    .await;
+    assert_eq!(room.name, "lk-attr-limit");
     state.manager.close_all().await;
     net.shutdown();
 }

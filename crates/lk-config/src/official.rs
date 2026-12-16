@@ -1044,6 +1044,13 @@ yaml_struct! { LimitConfig => "config.LimitConfig" {
     subscription_limit_audio: i32 = 0,
     max_metadata_size: u32 = 512 * 1024,
     max_attributes_size: u32 = 64 * 1024,
+    // SPEC-0079 U1b: upstream `config.go` `MaxLKAttributesSize uint32`
+    // (`yaml:"max_lk_attributes_size,omitempty"`), default `2 * 1024`; `0` lifts only
+    // this lk.-prefixed pool (the general `max_attributes_size` pool is unaffected).
+    // Bare `u32` mirrors `max_attributes_size` so the Go reflection token is `uint32`
+    // and `checkAttributesSize(attrs, lk=true, limit)` counts case-sensitive `lk.` keys
+    // only, by key+value UTF-8 bytes.
+    max_lk_attributes_size: u32 = 2 * 1024,
     max_room_name_length: i64 = 256,
     max_participant_identity_length: i64 = 256,
     max_participant_name_length: i64 = 256,

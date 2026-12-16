@@ -1728,6 +1728,7 @@ mod tests {
                 subscription_limit_audio: None,
                 max_metadata_size: Some(512 << 10),
                 max_attributes_size: Some(64 << 10),
+                max_lk_attributes_size: Some(2 << 10),
                 max_room_name_length: 256,
                 max_participant_identity_length: 256,
                 max_participant_name_length: 256,
