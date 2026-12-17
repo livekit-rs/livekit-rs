@@ -809,6 +809,8 @@ impl Room {
             });
         }
         self.track_owner.insert(track.sid.clone(), sid.clone());
+        self.track_kinds.insert(track.sid.clone(), track.kind);
+        self.published_kinds.observe(track.kind);
         true
     }
 
@@ -892,6 +894,7 @@ impl Room {
         };
         self.publication_cleared(sid, track_sid, now);
         self.track_owner.remove(track_sid);
+        self.track_kinds.remove(track_sid);
         self.media(MediaCommand::UnpublishTrack {
             track_sid: track_sid.clone(),
         });

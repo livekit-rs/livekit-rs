@@ -520,3 +520,50 @@ async fn node_series_carry_the_source_const_label_pair() {
     manager.close_all().await;
     net.shutdown_and_wait().await;
 }
+
+/// SPEC-0079 U1 A4: `livekit_track_published_total` and `livekit_track_subscribed_total` are
+/// `kind`-labelled GaugeVec children (`pkg/telemetry/prometheus/rooms.go:84-95`) that do not exist
+/// until their first mutation. The pinned binary proves it by exporting neither family on an idle
+/// process (`~/Library/Caches/livekit-artifacts/u1-a2a4-20261217/a24.go.idle.txt`), where Rust used
+/// to answer with an unlabelled `0`. Through the real handler, so the registry path is covered too.
+#[tokio::test]
+async fn track_kind_gauges_stay_absent_until_a_track_creates_a_child() {
+    use rtc_core::ids::{ProjectId, RoomKey};
+    let (manager, net) = handler_manager("rtc: {use_ice_lite: true}").await;
+    for family in [
+        "livekit_track_published_total",
+        "livekit_track_subscribed_total",
+    ] {
+        let body = scrape(&manager, "ND_track_idle").await;
+        assert!(
+            !body.contains(family),
+            "no HELP, TYPE or series before the first child: {family}"
+        );
+    }
+    // A live room with no publication is still no child: the counts come from tracks, not rooms.
+    manager
+        .create_room(
+            RoomKey::new(ProjectId::local(), "track-room"),
+            rtc_runtime::CreateRoomOptions::default(),
+        )
+        .await
+        .unwrap();
+    let stats = manager.node_stats();
+    assert_eq!((stats.tracks_in, stats.tracks_out), (0, 0));
+    assert!(
+        stats.tracks_in_kinds.is_empty() && stats.tracks_out_kinds.is_empty(),
+        "an empty room must not pre-seed a kind"
+    );
+    let body = scrape(&manager, "ND_track_idle").await;
+    assert!(
+        !body.contains("livekit_track_published_total")
+            && !body.contains("livekit_track_subscribed_total"),
+        "a room without tracks still exports neither family: {body}"
+    );
+    assert!(
+        !body.contains("livekit_track_published_total{node_id="),
+        "the unlabelled scalar the registry used to render must be gone: {body}"
+    );
+    manager.close_all().await;
+    net.shutdown_and_wait().await;
+}

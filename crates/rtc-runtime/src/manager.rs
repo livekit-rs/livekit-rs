@@ -771,6 +771,8 @@ impl RoomManager {
             participants: 0,
             tracks_in: 0,
             tracks_out: 0,
+            tracks_in_kinds: Default::default(),
+            tracks_out_kinds: Default::default(),
             bytes_in: 0,
             bytes_out: 0,
             packets_in: 0,
@@ -1560,6 +1562,8 @@ impl RoomManager {
             stats.participants += s.participants;
             stats.tracks_in += s.tracks_in;
             stats.tracks_out += s.tracks_out;
+            stats.tracks_in_kinds.merge(&s.tracks_in_kinds);
+            stats.tracks_out_kinds.merge(&s.tracks_out_kinds);
             stats.estimated_capacity_bps += s.estimated_capacity_bps;
             stats.allocated_bps += s.allocated_bps;
             stats.allocation_overshoot_bps += s.allocation_overshoot_bps;

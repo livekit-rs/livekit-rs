@@ -37,6 +37,82 @@ impl TrackKind {
             Self::Unrecognized(value) => value.0,
         }
     }
+
+    /// The `kind` label of the two track gauges: upstream passes `track.Type.String()`
+    /// (`telemetry/events.go:253,327,366`), whose protoc-gen-go fallback for a value outside
+    /// the enum is its decimal.
+    pub fn prom_label(self) -> String {
+        match self {
+            Self::Audio => "AUDIO".to_string(),
+            Self::Video => "VIDEO".to_string(),
+            Self::Data => "DATA".to_string(),
+            Self::Unrecognized(value) => value.0.to_string(),
+        }
+    }
+}
+
+/// The `kind` children behind `livekit_track_published_total` and
+/// `livekit_track_subscribed_total` (`prometheus/rooms.go:84-95`). Go mutates them with
+/// `AddPublishedTrack`/`SubPublishedTrack` (`rooms.go:218-226`) and
+/// `RecordTrackSubscribeSuccess`/`RecordTrackUnsubscribed` (`rooms.go:360-374`), so a kind that
+/// has been sighted once stays a GaugeVec child and keeps exporting `0` after its last track is
+/// gone. The set of children is therefore not derivable from the live tracks at scrape time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackKindTally {
+    children: Vec<(TrackKind, u32)>,
+}
+
+impl TrackKindTally {
+    /// Creates the child Go creates when the first track of this kind is published or subscribed.
+    pub fn observe(&mut self, kind: TrackKind) {
+        if !self.children.iter().any(|(seen, _)| *seen == kind) {
+            self.children.push((kind, 0));
+        }
+    }
+
+    /// Rewrites every child's value from the currently live kinds and never drops a child.
+    pub fn recount<I: Iterator<Item = TrackKind>>(&mut self, live: I) {
+        for (_, count) in self.children.iter_mut() {
+            *count = 0;
+        }
+        for kind in live {
+            self.observe(kind);
+            if let Some((_, count)) = self.children.iter_mut().find(|(seen, _)| *seen == kind) {
+                *count += 1;
+            }
+        }
+    }
+
+    /// Node view: union of the rooms' children with their counts added, which is what one
+    /// per-node GaugeVec holding every room's increments exports.
+    pub fn merge(&mut self, other: &Self) {
+        for (kind, count) in &other.children {
+            self.observe(*kind);
+            if let Some(slot) = self.children.iter_mut().find(|(seen, _)| seen == kind) {
+                slot.1 = slot.1.saturating_add(*count);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.children.is_empty()
+    }
+
+    pub fn total(&self) -> u32 {
+        self.children.iter().map(|(_, count)| count).sum()
+    }
+
+    /// `client_golang` sorts the metrics inside a family by label values, so the export order is
+    /// the order of the `kind` strings (`AUDIO` < `DATA` < `VIDEO`).
+    pub fn sorted(&self) -> Vec<(String, u32)> {
+        let mut rows: Vec<(String, u32)> = self
+            .children
+            .iter()
+            .map(|(kind, count)| (kind.prom_label(), *count))
+            .collect();
+        rows.sort();
+        rows
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -719,5 +795,90 @@ mod open_video_quality_tests {
         assert_eq!(values.map(VideoQuality::as_i32), [-1, 0, 2, 3, 77]);
         assert_eq!(VideoQuality::from_i32(0), VideoQuality::Low);
         assert_eq!(VideoQuality::from_i32(3), VideoQuality::Off);
+    }
+}
+
+#[cfg(test)]
+mod track_kind_tally_tests {
+    use super::{TrackKind, TrackKindTally};
+
+    fn kinds(raw: &[i32]) -> Vec<TrackKind> {
+        raw.iter().copied().map(TrackKind::from_i32).collect()
+    }
+
+    #[test]
+    fn labels_are_the_go_enum_names_and_the_decimal_fallback() {
+        // protoc-gen-go's String() returns the decimal for a value outside the enum, which is the
+        // only way a `kind` label can be anything but AUDIO/VIDEO/DATA.
+        assert_eq!(TrackKind::Audio.prom_label(), "AUDIO");
+        assert_eq!(TrackKind::Video.prom_label(), "VIDEO");
+        assert_eq!(TrackKind::Data.prom_label(), "DATA");
+        assert_eq!(TrackKind::from_i32(7).prom_label(), "7");
+        assert_eq!(TrackKind::from_i32(-1).prom_label(), "-1");
+    }
+
+    #[test]
+    fn a_fresh_tally_has_no_child_so_the_family_stays_absent() {
+        let tally = TrackKindTally::default();
+        assert!(tally.is_empty());
+        assert_eq!(tally.total(), 0);
+        assert!(tally.sorted().is_empty());
+    }
+
+    #[test]
+    fn recount_moves_counts_without_dropping_a_child_and_sorts_by_label() {
+        let mut tally = TrackKindTally::default();
+        tally.recount(kinds(&[1, 1, 0]).into_iter());
+        assert_eq!(
+            tally.sorted(),
+            vec![("AUDIO".to_owned(), 1), ("VIDEO".to_owned(), 2)]
+        );
+        // The video tracks are gone: the children remain, one of them at zero.
+        tally.recount(std::iter::empty());
+        assert_eq!(
+            tally.sorted(),
+            vec![("AUDIO".to_owned(), 0), ("VIDEO".to_owned(), 0)]
+        );
+        assert_eq!(tally.total(), 0);
+    }
+
+    #[test]
+    fn observing_the_same_kind_twice_creates_one_child() {
+        let mut tally = TrackKindTally::default();
+        tally.observe(TrackKind::Audio);
+        tally.observe(TrackKind::Audio);
+        assert_eq!(tally.sorted(), vec![("AUDIO".to_owned(), 0)]);
+    }
+
+    #[test]
+    fn an_open_kind_keeps_its_own_child_and_sorts_before_the_letters() {
+        let mut tally = TrackKindTally::default();
+        tally.recount(kinds(&[7, 0]).into_iter());
+        assert_eq!(
+            tally.sorted(),
+            vec![("7".to_owned(), 1), ("AUDIO".to_owned(), 1)],
+            "client_golang sorts label values byte-wise, so a decimal precedes an enum name"
+        );
+    }
+
+    #[test]
+    fn merge_unions_the_children_of_two_rooms_and_adds_their_counts() {
+        let mut node = TrackKindTally::default();
+        let mut a = TrackKindTally::default();
+        a.recount(kinds(&[0, 1]).into_iter());
+        let mut b = TrackKindTally::default();
+        b.recount(kinds(&[1]).into_iter());
+        b.observe(TrackKind::Data);
+        node.merge(&a);
+        node.merge(&b);
+        assert_eq!(
+            node.sorted(),
+            vec![
+                ("AUDIO".to_owned(), 1),
+                ("DATA".to_owned(), 0),
+                ("VIDEO".to_owned(), 2)
+            ]
+        );
+        assert_eq!(node.total(), a.total() + b.total());
     }
 }

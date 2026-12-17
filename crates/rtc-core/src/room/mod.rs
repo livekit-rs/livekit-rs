@@ -101,6 +101,11 @@ pub struct Room {
     /// Immutable copies updated by real participant changes, not private receiver metadata.
     stored_participants: BTreeMap<Identity, ParticipantInfo>,
     track_owner: HashMap<TrackSid, ParticipantSid>,
+    /// Kind of every entry in `track_owner`, written and removed at the same two statements, so
+    /// the per-kind counts of `livekit_track_published_total` sum to `published_track_count`.
+    track_kinds: HashMap<TrackSid, TrackKind>,
+    /// Children of the same gauge, which outlive the tracks that created them.
+    published_kinds: TrackKindTally,
     /// Unix seconds; first join of a non-dependent participant.
     joined_at_s: i64,
     /// Unix seconds; last removal of any participant.
@@ -248,6 +253,8 @@ impl Room {
             by_identity: HashMap::new(),
             stored_participants: BTreeMap::new(),
             track_owner: HashMap::new(),
+            track_kinds: HashMap::new(),
+            published_kinds: TrackKindTally::default(),
             joined_at_s: 0,
             left_at_s: 0,
             closed: false,
@@ -359,6 +366,19 @@ impl Room {
 
     pub fn published_track_count(&self) -> usize {
         self.track_owner.len()
+    }
+
+    /// `livekit_track_published_total` per `kind` (`prometheus/rooms.go:218-226`): counts of the
+    /// tracks still owned, plus a `0` series for every kind this room has published earlier.
+    pub fn published_track_kinds(&self) -> TrackKindTally {
+        debug_assert_eq!(
+            self.track_kinds.len(),
+            self.track_owner.len(),
+            "track kinds must cover every published track"
+        );
+        let mut tally = self.published_kinds.clone();
+        tally.recount(self.track_kinds.values().copied());
+        tally
     }
 
     pub fn take_effects(&mut self) -> Vec<Effect> {

@@ -138,6 +138,8 @@ async fn capture_owner() -> (RoomTask, Arc<ProjectionCapture>, NetRouter) {
         participants: 0,
         tracks_in: 0,
         tracks_out: 0,
+        tracks_in_kinds: Default::default(),
+        tracks_out_kinds: Default::default(),
         bytes_in: 0,
         bytes_out: 0,
         packets_in: 0,

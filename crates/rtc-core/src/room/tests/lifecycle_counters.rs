@@ -234,3 +234,110 @@ fn slow_owner_preparation_is_included_in_short_signal_cancel_boundary() {
         "four seconds before actor execution is an actual failed connection, not quick user cancel"
     );
 }
+
+/// The publication source of `livekit_track_published_total` (`prometheus/rooms.go:218-226`),
+/// which Go mutates from the `TrackPublished`/`TrackUnpublished` telemetry of
+/// `telemetry/events.go:253,385`. Data tracks are not part of it: they run through
+/// `UpDataTrackManager`, which has no telemetry listener at all (`room.go:1223-1257` never reaches
+/// the track gauges), so only AUDIO and VIDEO children are reachable on the pinned binary.
+fn publish(
+    room: &mut Room,
+    owner: &Joined,
+    transport: TransportId,
+    cid: &str,
+    kind: TrackKind,
+    mid: &str,
+    now: Instant,
+) {
+    let source = if kind == TrackKind::Video {
+        TrackSource::Camera
+    } else {
+        TrackSource::Microphone
+    };
+    room.handle_request(
+        &owner.sid,
+        owner.generation,
+        SessionRequest::AddTrack(add_track(cid, kind, source)),
+        now,
+    );
+    room.media_arrives(
+        RemoteMedia {
+            receiver_ssrc: None,
+            registration: crate::media_api::PublicationRegistration::Pending,
+            participant: owner.sid.clone(),
+            transport,
+            mid: mid.into(),
+            kind,
+            msid_track_id: cid.into(),
+            rids: vec![],
+            mime_type: if kind == TrackKind::Video {
+                "video/vp8".into()
+            } else {
+                "audio/opus".into()
+            },
+        },
+        now,
+    );
+    room.take_effects();
+}
+
+#[test]
+fn published_kind_children_partition_the_total_and_outlive_their_tracks() {
+    let (mut room, now) = room();
+    let alice = room.join(params("alice", 16, true), now).unwrap();
+    let bob = room.join(params("bob", 16, true), now).unwrap();
+    let effects = room.take_effects();
+    let alice_pc = transport_of(&effects, &alice.sid, PcRole::Single);
+    let bob_pc = transport_of(&effects, &bob.sid, PcRole::Single);
+    let empty = room.published_track_kinds();
+    assert!(
+        empty.is_empty(),
+        "the GaugeVec has no child before the first publication, so Go exports no family"
+    );
+
+    for (owner, pc, cid, kind, mid) in [
+        (&alice, alice_pc, "a1", TrackKind::Audio, "0"),
+        (&alice, alice_pc, "a2", TrackKind::Audio, "1"),
+        (&bob, bob_pc, "v1", TrackKind::Video, "0"),
+    ] {
+        publish(&mut room, owner, pc, cid, kind, mid, now);
+    }
+    let mixed = room.published_track_kinds();
+    assert_eq!(
+        mixed.sorted(),
+        vec![("AUDIO".to_owned(), 2), ("VIDEO".to_owned(), 1)],
+        "one child per kind, sorted the way client_golang emits them"
+    );
+    assert_eq!(
+        mixed.total() as usize,
+        room.published_track_count(),
+        "the per-kind children must sum to the total the gauge family replaces"
+    );
+    assert_eq!(
+        room.published_track_kinds().sorted(),
+        mixed.sorted(),
+        "reading the metric is not a mutation"
+    );
+
+    // Alice leaves: Go decrements AUDIO to zero and keeps both children exported.
+    room.handle_request(
+        &alice.sid,
+        alice.generation,
+        SessionRequest::Leave {
+            reason: DisconnectReason::ClientInitiated,
+        },
+        now,
+    );
+    room.take_effects();
+    let after_leave = room.published_track_kinds();
+    assert_eq!(
+        after_leave.sorted(),
+        vec![("AUDIO".to_owned(), 0), ("VIDEO".to_owned(), 1)],
+        "a kind that has been published once stays a child at zero"
+    );
+    assert_eq!(
+        after_leave.total() as usize,
+        room.published_track_count(),
+        "and the surviving counts still add up to the total"
+    );
+}

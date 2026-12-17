@@ -125,6 +125,9 @@ pub struct MediaEngine {
     pub(crate) io: IoCounters,
     pub(crate) retired_media_traffic: str0m::MediaTraffic,
     pub(crate) accepted_data_out: (u64, u64),
+    /// Children of Go's `livekit_track_subscribed_total` GaugeVec, latched when a downtrack
+    /// first emits SubscriptionBound and never dropped (`prometheus/rooms.go:90-95,360-374`).
+    pub(crate) subscribed_kinds: rtc_core::model::TrackKindTally,
 
     pub(crate) data_fanout: Vec<crate::data_fanout::Batch>,
     pub(crate) data_replays: std::collections::HashSet<(ParticipantSid, TransportId)>,
@@ -183,6 +186,7 @@ impl MediaEngine {
             io: IoCounters::default(),
             retired_media_traffic: Default::default(),
             accepted_data_out: (0, 0),
+            subscribed_kinds: Default::default(),
             data_fanout: Vec::new(),
             data_replays: std::collections::HashSet::new(),
             data_clock: now,
@@ -855,6 +859,20 @@ impl MediaEngine {
 
     pub fn has_transport(&self, id: TransportId) -> bool {
         self.transports.contains_key(&id)
+    }
+
+    /// `livekit_track_subscribed_total` per `kind` (`prometheus/rooms.go:90-95`): the bound
+    /// downtracks counted exactly as `stats().subscribed_tracks` does, plus a `0` series for every
+    /// kind whose last subscription has already ended.
+    pub fn subscribed_track_kinds(&self) -> rtc_core::model::TrackKindTally {
+        let mut tally = self.subscribed_kinds.clone();
+        tally.recount(
+            self.downs
+                .iter()
+                .filter(|(_, d)| d.bound_emitted)
+                .map(|(_, d)| d.kind),
+        );
+        tally
     }
 
     pub fn stats(&self) -> EngineStats {

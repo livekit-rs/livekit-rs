@@ -9871,6 +9871,17 @@ fn node_subscribed_track_gauge_uses_actual_sdp_bound_lifecycle_not_pending_graph
         1,
         "real accepted SDP emits SubscriptionBound"
     );
+    let kinds = engine.subscribed_track_kinds();
+    assert_eq!(
+        kinds.sorted(),
+        vec![("AUDIO".to_owned(), 1)],
+        "the bound audio downtrack is the child Go's RecordTrackSubscribeSuccess adds"
+    );
+    assert_eq!(
+        kinds.total() as usize,
+        engine.stats().subscribed_tracks,
+        "the kind children must partition the total the snapshot reports"
+    );
     engine.handle_command(
         MediaCommand::UpdateTrackSettings {
             subscriber: "PA_test".into(),
@@ -9909,6 +9920,11 @@ fn node_subscribed_track_gauge_uses_actual_sdp_bound_lifecycle_not_pending_graph
     );
     assert_eq!(engine.stats().subscribed_tracks, 0);
     assert_eq!(engine.stats().downtracks, 0);
+    assert_eq!(
+        engine.subscribed_track_kinds().sorted(),
+        vec![("AUDIO".to_owned(), 0)],
+        "the child outlives the downtrack, so a scrape after unsubscribe still exports its zero"
+    );
     engine.handle_command(
         MediaCommand::Subscribe(spec),
         start + Duration::from_millis(420),
@@ -9940,6 +9956,13 @@ fn node_subscribed_track_gauge_uses_actual_sdp_bound_lifecycle_not_pending_graph
         1,
         "pending graph is retained for reconnect but not counted active"
     );
+    let kinds = engine.subscribed_track_kinds();
+    assert_eq!(
+        kinds.sorted(),
+        vec![("AUDIO".to_owned(), 0)],
+        "a rebinding never duplicates the child, and a closed transport leaves it at zero"
+    );
+    assert_eq!(kinds.total() as usize, engine.stats().subscribed_tracks);
 }
 
 #[path = "regression/audio_dynacast_notify.rs"]

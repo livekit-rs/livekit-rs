@@ -132,16 +132,9 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
         "Participants on this node",
         u64::from(s.participants),
     );
-    gauge(
-        "track_published_total",
-        "Published tracks",
-        u64::from(s.tracks_in),
-    );
-    gauge(
-        "track_subscribed_total",
-        "Subscribed tracks",
-        u64::from(s.tracks_out),
-    );
+    // `livekit_track_published_total` / `livekit_track_subscribed_total` are appended below:
+    // they are `kind`-labelled GaugeVec children upstream (`rooms.go:84-95`), which the
+    // registry's scalar path cannot express, and both stay absent until their first child.
     gauge(
         "estimated_capacity_bps",
         "Effective subscriber BWE capacity bits per second in active rooms",
@@ -191,6 +184,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     }
     append_forward_histogram(&mut out, &st.node_id, &s.forward_stats);
     append_packet_bytes(&mut out, &st.node_id, &s);
+    append_track_kinds(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
     (
         StatusCode::OK,
@@ -298,6 +292,44 @@ fn append_packet_bytes(out: &mut String, node_id: &str, s: &rtc_runtime::api::No
         ));
     }
     out.push_str("# EOF\n");
+}
+
+/// `livekit_track_published_total` and `livekit_track_subscribed_total`, the two `kind`-labelled
+/// gauges of `pkg/telemetry/prometheus/rooms.go:84-95` that `AddPublishedTrack`/`SubPublishedTrack`
+/// (`:218-226`) and `RecordTrackSubscribeSuccess`/`RecordTrackUnsubscribed` (`:360-374`) move.
+/// Written directly for the same reason as `append_packet_bytes`: the registry has no variable-label
+/// path, and a family whose `GaugeVec` has no child yet must be absent rather than export a `0`
+/// series. A child survives the track that created it, so the zero values Go keeps are kept too:
+/// the pinned binary's post-close scrape still carries
+/// `livekit_track_published_total{kind="AUDIO",...} 0`
+/// (`~/Library/Caches/livekit-artifacts/u1-a2a4-20261217/a24.go.final.txt:805-808`).
+/// The empty `# HELP` text mirrors Go's `GaugeOpts`, which sets no `Help` field, and the label order
+/// is the sorted one of the measured lines.
+fn append_track_kinds(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {
+    let node_id = node_id
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    for (name, tally) in [
+        ("track_published_total", &s.tracks_in_kinds),
+        ("track_subscribed_total", &s.tracks_out_kinds),
+    ] {
+        if tally.is_empty() {
+            continue;
+        }
+        if out.ends_with("# EOF\n") {
+            out.truncate(out.len() - 6);
+        }
+        out.push_str(&format!(
+            "# HELP livekit_{name} \n# TYPE livekit_{name} gauge\n"
+        ));
+        for (kind, count) in tally.sorted() {
+            out.push_str(&format!(
+                "livekit_{name}{{kind=\"{kind}\",node_id=\"{node_id}\",node_type=\"SERVER\"}} {count}\n"
+            ));
+        }
+        out.push_str("# EOF\n");
+    }
 }
 
 /// The two webhook families of `webhook/stats.go:31-66`, rendered as the pinned
@@ -900,5 +932,190 @@ mod forward_histogram_tests {
             next.contains("le=\"+Inf\"} 2\n"),
             "scraping never observes cumulative samples a second time"
         );
+    }
+}
+
+#[cfg(test)]
+mod track_kind_gauge_tests {
+    use super::*;
+    use rtc_core::model::{TrackKind, TrackKindTally};
+
+    /// The tally a node's rooms leave behind: `live` are the tracks still owned, `seen` kinds whose
+    /// last track is gone, which Go keeps as a `0` child of the GaugeVec.
+    fn tally(live: &[TrackKind], seen: &[TrackKind]) -> TrackKindTally {
+        let mut tally = TrackKindTally::default();
+        tally.recount(live.iter().copied());
+        for kind in seen {
+            tally.observe(*kind);
+        }
+        tally
+    }
+
+    /// `NodeStats` whose totals are the sum of their own `kind` children, the invariant the
+    /// collection layer holds (`Room::published_track_kinds`, `MediaEngine::subscribed_track_kinds`).
+    fn stats(
+        published: &[TrackKind],
+        gone: &[TrackKind],
+        subscribed: &[TrackKind],
+    ) -> rtc_runtime::NodeStats {
+        let tracks_in_kinds = tally(published, gone);
+        let tracks_out_kinds = tally(subscribed, &[]);
+        rtc_runtime::NodeStats {
+            tracks_in: tracks_in_kinds.total(),
+            tracks_out: tracks_out_kinds.total(),
+            tracks_in_kinds,
+            tracks_out_kinds,
+            ..Default::default()
+        }
+    }
+
+    /// `(kind, value)` of every series of one family, in export order.
+    fn values(out: &str, family: &str) -> Vec<(String, u64)> {
+        out.lines()
+            .filter_map(|line| line.strip_prefix(&format!("{family}{{")))
+            .map(|line| {
+                let (labels, value) = line.rsplit_once("} ").unwrap();
+                let kind = labels
+                    .strip_prefix("kind=\"")
+                    .and_then(|rest| rest.split('"').next())
+                    .unwrap();
+                (kind.to_owned(), value.parse().unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_process_that_never_carried_a_track_exports_neither_family() {
+        let mut out = "# EOF\n".to_string();
+        append_track_kinds(&mut out, "ND_idle", &stats(&[], &[], &[]));
+        assert_eq!(
+            out, "# EOF\n",
+            "an empty GaugeVec exports no HELP, TYPE or series, unlike the scalar the registry rendered"
+        );
+    }
+
+    #[test]
+    fn the_series_match_the_pinned_go_bytes_including_the_empty_help_text() {
+        let mut out = "# EOF\n".to_string();
+        append_track_kinds(&mut out, "ND_x", &stats(&[TrackKind::Audio], &[], &[]));
+        assert_eq!(
+            out,
+            "# HELP livekit_track_published_total \n\
+             # TYPE livekit_track_published_total gauge\n\
+             livekit_track_published_total{kind=\"AUDIO\",node_id=\"ND_x\",node_type=\"SERVER\"} 1\n\
+             # EOF\n",
+            "Go's GaugeOpts sets no Help field, so the HELP line keeps its trailing space"
+        );
+        assert!(
+            !out.contains("track_subscribed_total"),
+            "the two GaugeVecs create their children independently"
+        );
+    }
+
+    #[test]
+    fn children_are_sorted_by_kind_and_the_zero_ones_stay_exported() {
+        let mut out = "# EOF\n".to_string();
+        // Two video tracks live, one audio child left at zero by the unpublish that ended it.
+        append_track_kinds(
+            &mut out,
+            "ND_x",
+            &stats(
+                &[TrackKind::Video, TrackKind::Video],
+                &[TrackKind::Audio],
+                &[TrackKind::Video],
+            ),
+        );
+        assert_eq!(
+            values(&out, "livekit_track_published_total"),
+            vec![("AUDIO".to_owned(), 0), ("VIDEO".to_owned(), 2)],
+            "dropping the zero would lose a child Go still exports"
+        );
+        assert_eq!(
+            values(&out, "livekit_track_subscribed_total"),
+            vec![("VIDEO".to_owned(), 1)]
+        );
+        assert_eq!(
+            out.matches("# EOF").count(),
+            1,
+            "both families share one EOF"
+        );
+    }
+
+    #[test]
+    fn the_children_sum_to_the_totals_the_api_reports() {
+        let s = stats(
+            &[TrackKind::Audio, TrackKind::Video, TrackKind::Audio],
+            &[TrackKind::Data],
+            &[TrackKind::Audio],
+        );
+        assert_eq!(s.tracks_in, 3);
+        let mut out = "# EOF\n".to_string();
+        append_track_kinds(&mut out, "ND_x", &s);
+        let published: u64 = values(&out, "livekit_track_published_total")
+            .into_iter()
+            .map(|(_, value)| value)
+            .sum();
+        let subscribed: u64 = values(&out, "livekit_track_subscribed_total")
+            .into_iter()
+            .map(|(_, value)| value)
+            .sum();
+        assert_eq!(published, u64::from(s.tracks_in));
+        assert_eq!(subscribed, u64::from(s.tracks_out));
+    }
+
+    #[test]
+    fn an_open_protocol_kind_keeps_the_decimal_label_go_prints() {
+        let mut out = "# EOF\n".to_string();
+        append_track_kinds(
+            &mut out,
+            "ND_x",
+            &stats(&[TrackKind::from_i32(7)], &[], &[]),
+        );
+        assert_eq!(
+            values(&out, "livekit_track_published_total"),
+            vec![("7".to_owned(), 1)],
+            "protoc-gen-go prints the number for a value outside the enum"
+        );
+    }
+
+    #[test]
+    fn repeated_scrapes_render_the_same_children_and_counts() {
+        let s = stats(&[TrackKind::Audio], &[TrackKind::Video], &[]);
+        let mut first = "# EOF\n".to_string();
+        let mut second = "# EOF\n".to_string();
+        append_track_kinds(&mut first, "ND_x", &s);
+        append_track_kinds(&mut second, "ND_x", &s);
+        assert_eq!(first, second, "scraping is not a sampling event");
+    }
+
+    #[test]
+    fn node_id_is_escaped_and_the_families_append_after_packet_bytes() {
+        let mut out = "livekit_room_total 1\n# EOF\n".to_string();
+        append_packet_bytes(
+            &mut out,
+            "ND_\"x",
+            &rtc_runtime::NodeStats {
+                bytes_in: 10,
+                packets_in: 1,
+                ..Default::default()
+            },
+        );
+        append_track_kinds(
+            &mut out,
+            "ND_\"x",
+            &stats(&[TrackKind::Video], &[], &[TrackKind::Video]),
+        );
+        assert!(out.starts_with("livekit_room_total 1\n"));
+        let published = out
+            .find("# HELP livekit_track_published_total ")
+            .expect("published family");
+        assert!(
+            out.find("# HELP livekit_packet_bytes ").unwrap() < published
+                && published < out.find("# HELP livekit_track_subscribed_total ").unwrap(),
+            "{out}"
+        );
+        assert!(out.contains("node_id=\"ND_\\\"x\",node_type=\"SERVER\""));
+        assert_eq!(out.matches("# EOF").count(), 1);
+        assert!(out.ends_with("# EOF\n"));
     }
 }

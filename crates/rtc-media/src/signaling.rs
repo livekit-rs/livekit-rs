@@ -1064,6 +1064,7 @@ impl MediaEngine {
         }
         d.bound_emitted = true;
         let up = d.up;
+        self.subscribed_kinds.observe(d.kind);
         self.events.push(MediaEvent::SubscriptionBound {
             subscriber: d.spec.subscriber.clone(),
             track_sid: d.spec.track_sid.clone(),

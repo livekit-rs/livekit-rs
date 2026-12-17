@@ -167,6 +167,10 @@ pub struct NodeStats {
     pub participants: u32,
     pub tracks_in: u32,
     pub tracks_out: u32,
+    /// Per-`kind` children of `livekit_track_published_total` / `livekit_track_subscribed_total`;
+    /// their totals equal `tracks_in` / `tracks_out`.
+    pub tracks_in_kinds: rtc_core::model::TrackKindTally,
+    pub tracks_out_kinds: rtc_core::model::TrackKindTally,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub packets_in: u64,
