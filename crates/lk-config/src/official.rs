@@ -943,7 +943,11 @@ yaml_struct! { TurnConfig => "config.TURNConfig" {
     bind_addresses: Vec<String> = vec!["0.0.0.0".to_string()],
     proxy_protocol: bool = false,
     proxy_protocol_trusted_cidrs: Vec<String> = vec!["127.0.0.0/8".to_string(), "::1/128".to_string()],
-    per_user_relay_allocation_limit: i64 = 12,
+    /// `config.TURNConfig.PerUserRelayAllocationLimit`, whose upstream default is 24
+    /// (`pkg/config/config.go:70-77`, applied by `DefaultTURNConfig` at `:734`). It was 12 in
+    /// v1.13.10 (`references/livekit-stable/pkg/config/config.go:63-67`); the wider quota spans
+    /// rejoins, so one identity holds roughly three sessions' allocations.
+    per_user_relay_allocation_limit: i64 = 24,
     ttl_seconds: i64 = 300,
     allow_restricted_peer_cidrs: Vec<String> = Vec::new(),
     deny_peer_cidrs: Vec<String> = Vec::new(),

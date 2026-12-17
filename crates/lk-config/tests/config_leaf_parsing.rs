@@ -1497,7 +1497,7 @@ turn:
   relay_range_end: 20000
   external_tls: true
   ttl_seconds: 600
-  per_user_relay_allocation_limit: 24
+  per_user_relay_allocation_limit: 7
   allow_restricted_peer_cidrs:
     - 10.0.0.0/8
   deny_peer_cidrs:
@@ -1621,7 +1621,7 @@ ingress:
     assert_eq!(config.official.turn.relay_range_end, 20000);
     assert!(config.official.turn.external_tls);
     assert_eq!(config.official.turn.ttl_seconds, 600);
-    assert_eq!(config.official.turn.per_user_relay_allocation_limit, 24);
+    assert_eq!(config.official.turn.per_user_relay_allocation_limit, 7);
     assert_eq!(
         config.official.turn.allow_restricted_peer_cidrs,
         vec!["10.0.0.0/8"]
@@ -1810,7 +1810,7 @@ fn generated_flags_cli_broad_coverage_turn_webhook_video_signal_agents_api() {
             "--turn.relay_range_end=20000",
             "--turn.external_tls=true",
             "--turn.ttl_seconds=600",
-            "--turn.per_user_relay_allocation_limit=24",
+            "--turn.per_user_relay_allocation_limit=9",
         ],
         &Env::default(),
     );
@@ -1820,7 +1820,7 @@ fn generated_flags_cli_broad_coverage_turn_webhook_video_signal_agents_api() {
     assert_eq!(config.official.turn.relay_range_end, 20000);
     assert!(config.official.turn.external_tls);
     assert_eq!(config.official.turn.ttl_seconds, 600);
-    assert_eq!(config.official.turn.per_user_relay_allocation_limit, 24);
+    assert_eq!(config.official.turn.per_user_relay_allocation_limit, 9);
 
     // Webhook generated flags
     let config = parse(

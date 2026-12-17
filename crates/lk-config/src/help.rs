@@ -431,6 +431,21 @@ mod tests {
             "   {left}{}generated (default: false) [$LIVEKIT_WEBHOOK_BLOCK_PRIVATE_ADDRESSES]",
             " ".repeat(pad)
         ));
+        // SPEC-0079 U1g — a value move rather than a new row: the fixture carries the v1.13.10
+        // default for `--turn.per_user_relay_allocation_limit`. The same pinned go114 binary
+        // renders that row with `(default: 24)` (`pkg/config/config.go:70-77`), and because the
+        // old and new spellings are both two characters the row keeps its column padding, so this
+        // replaces the number alone and leaves every other row byte-identical.
+        let row = expected
+            .iter()
+            .position(|line| line.contains("--turn.per_user_relay_allocation_limit"))
+            .expect("turn.per_user_relay_allocation_limit fixture row");
+        let moved = expected[row].replace("(default: 12)", "(default: 24)");
+        assert_ne!(
+            moved, expected[row],
+            "the v1.13.10 row must be the one that moves"
+        );
+        expected[row] = moved;
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any
