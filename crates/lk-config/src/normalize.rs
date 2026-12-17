@@ -798,6 +798,7 @@ pub(crate) fn to_server_config(
         exclude_events: w.filter_params.exclude_events.clone(),
         max_age: PolicyDuration::from_nanos(w.resource_url_notifier.max_age.nanos()),
         max_depth: w.resource_url_notifier.max_depth,
+        block_private_addresses: w.block_private_addresses,
     };
 
     // --- limits

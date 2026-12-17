@@ -33,6 +33,7 @@
 //! instead of five identical rejections; a handshake expiry is not, because an
 //! endpoint that was slow to negotiate may answer the next attempt.
 
+pub mod address;
 pub mod analytics;
 pub mod delivery;
 pub mod events;
@@ -143,6 +144,9 @@ struct Inner {
     max_depth: usize,
     client: reqwest::Client,
     https_client: rtc_tls::http::HttpsClient,
+    /// The policy the two clients above were built with, applied once per attempt to a
+    /// destination that is an address literal (`webhook.block_private_addresses`).
+    guard: address::DialGuard,
     urls: Vec<Arc<UrlQueues>>,
     extra: Arc<UrlQueues>,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
@@ -205,7 +209,8 @@ impl WebhookNotifier {
             runtime =
                 Some(tokio::runtime::Handle::try_current().map_err(|_| WebhookError::NoRuntime)?);
         }
-        let (client, https_client) = Self::attempt_clients()?;
+        let guard = address::DialGuard::new(config.block_private_addresses);
+        let (client, https_client) = Self::attempt_clients(guard)?;
         let urls = config
             .urls
             .iter()
@@ -240,6 +245,7 @@ impl WebhookNotifier {
                 },
                 client,
                 https_client,
+                guard,
                 urls,
                 // One ResourceURLNotifier for every extra destination, grouped
                 // only by resource. Destination and key belong to each item.
@@ -262,17 +268,38 @@ impl WebhookNotifier {
     /// so `REQUEST_TOTAL` decides what the notifier actually does rather than sitting beside it: a
     /// `reqwest` client for the plain-HTTP leg and an `rtc_tls` client for HTTPS, each with the dial
     /// bound and the exchange bounded only if the policy names a total.
-    fn attempt_clients() -> Result<(reqwest::Client, rtc_tls::http::HttpsClient), WebhookError> {
+    ///
+    /// A guard switches both clients to the shape upstream gives a transport that carries a dial
+    /// control: the destination address is refused at connect time, no proxy is consulted, and a
+    /// redirect is reported instead of followed (`webhook/notifier.go:87-93`,
+    /// `resource_url_notifier.go:166-181`). With `DialGuard::OFF` the construction is the one this
+    /// build had before the leaf existed.
+    fn attempt_clients(
+        guard: address::DialGuard,
+    ) -> Result<(reqwest::Client, rtc_tls::http::HttpsClient), WebhookError> {
         let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
         if let Some(total) = REQUEST_TOTAL {
             builder = builder.timeout(total);
         }
+        if guard.is_active() {
+            builder = builder
+                .dns_resolver(address::GuardedResolver)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy();
+        }
         let plain = builder
             .build()
             .map_err(|e| WebhookError::Client(e.to_string()))?;
-        let https =
-            rtc_tls::http::HttpsClient::with_optional_request_total(CONNECT_TIMEOUT, REQUEST_TOTAL)
-                .map_err(|e| WebhookError::Client(e.to_string()))?;
+        let https = match guard.dial_check() {
+            Some(check) => {
+                rtc_tls::http::HttpsClient::with_dial_guard(CONNECT_TIMEOUT, REQUEST_TOTAL, check)
+            }
+            None => rtc_tls::http::HttpsClient::with_optional_request_total(
+                CONNECT_TIMEOUT,
+                REQUEST_TOTAL,
+            ),
+        }
+        .map_err(|e| WebhookError::Client(e.to_string()))?;
         Ok((plain, https))
     }
 
@@ -341,7 +368,14 @@ impl WebhookNotifier {
 impl Inner {
     fn note_drop(&self, url: &str, event: &str, reason: &str) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(url, event, reason, "dropped webhook");
+        // `logFields` masks the destination's userinfo and query values before it reaches the
+        // line (`webhook/notifier.go:249`).
+        tracing::warn!(
+            url = %delivery::redact_url(url),
+            event,
+            reason,
+            "dropped webhook"
+        );
     }
 
     /// Hands Go's `WEBHOOK` analytics event for one recorded dispatch outcome to the
@@ -526,13 +560,19 @@ impl Inner {
             url,
             &jwt,
             item.body.clone(),
+            self.guard,
         )
         .await
         {
             DeliveryOutcome::Delivered(status) => {
                 self.delivered.fetch_add(1, Ordering::Relaxed);
                 self.stats.inc_send_outcome(true);
-                tracing::debug!(url, event = %item.event, status, "sent webhook");
+                tracing::debug!(
+                    url = %delivery::redact_url(url),
+                    event = %item.event,
+                    status,
+                    "sent webhook"
+                );
                 // `status` stays out of the payload: `webhookInfo` never fills
                 // `http_status_code`, even though the response is in scope at its
                 // call sites (`protocol/webhook/notifier.go:276-336`).

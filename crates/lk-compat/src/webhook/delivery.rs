@@ -7,6 +7,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use super::address::DialGuard;
 use bytes::Bytes;
 use reqwest::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, HeaderMap, RETRY_AFTER, USER_AGENT,
@@ -51,6 +52,50 @@ pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     super::retry_after::parse(value, SystemTime::now())
 }
 
+/// The URL as it reaches a log line or a recorded send error: `redactURL`
+/// (`webhook/resource_url_notifier.go:212-223`).
+///
+/// Upstream masks the userinfo of a destination and every query value, because the receiver's own
+/// URL may carry credentials that the failure text would otherwise repeat. The masking runs on the
+/// raw string, so a URL the parser would reject is masked too. `logFields` passes
+/// `redactURL(url)` for the `url` field (`webhook/notifier.go:243-250`), and the retry give-up
+/// text carries the masked URL because `redactedErrorHandler` wraps a `redactURLError` of the
+/// transport's `*url.Error` (`webhook/resource_url_notifier.go:191-202`).
+pub(crate) fn redact_url(raw: &str) -> String {
+    let masked = match raw.split_once("://") {
+        // `strings.Cut` splits on the first separator, and the authority is what precedes the
+        // first `/`, `?` or `#` after it; the last `@` inside that span starts the credentials.
+        Some((scheme, rest)) => {
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            match rest[..authority_end].rfind('@') {
+                Some(at) => format!("{scheme}://{{...}}{}", &rest[at..]),
+                None => raw.to_owned(),
+            }
+        }
+        None => raw.to_owned(),
+    };
+    redact_query_values(&masked)
+}
+
+/// `utils.RedactUrlQueryValues` (`utils/redact.go:47-60`): each `key=value` with a non-empty value
+/// becomes `key={...}`. A parameter with no `=`, or an empty query, is left as it was written.
+fn redact_query_values(raw: &str) -> String {
+    let Some((base, query)) = raw.split_once('?') else {
+        return raw.to_owned();
+    };
+    if query.is_empty() {
+        return raw.to_owned();
+    }
+    let masked: Vec<String> = query
+        .split('&')
+        .map(|param| match param.split_once('=') {
+            Some((key, value)) if !value.is_empty() => format!("{key}={{...}}"),
+            _ => param.to_owned(),
+        })
+        .collect();
+    format!("{base}?{}", masked.join("&"))
+}
+
 /// POST `body` to `url` with the webhook headers, retrying per policy.
 pub async fn deliver(
     client: &reqwest::Client,
@@ -58,17 +103,20 @@ pub async fn deliver(
     jwt: &str,
     body: Bytes,
 ) -> DeliveryOutcome {
-    deliver_impl(client, None, url, jwt, body).await
+    deliver_impl(client, None, url, jwt, body, DialGuard::OFF).await
 }
 
-pub async fn deliver_with_https(
+/// The notifier's delivery path, which carries the dial policy the notifier's clients were
+/// built with so a destination that is an address literal is refused before a request is made.
+pub(crate) async fn deliver_with_https(
     client: &reqwest::Client,
     https: &rtc_tls::http::HttpsClient,
     url: &str,
     jwt: &str,
     body: Bytes,
+    guard: DialGuard,
 ) -> DeliveryOutcome {
-    deliver_impl(client, Some(https), url, jwt, body).await
+    deliver_impl(client, Some(https), url, jwt, body, guard).await
 }
 
 async fn deliver_impl(
@@ -77,58 +125,69 @@ async fn deliver_impl(
     url: &str,
     jwt: &str,
     body: Bytes,
+    guard: DialGuard,
 ) -> DeliveryOutcome {
     let mut last_error = String::new();
     for attempt in 0..=RETRY_MAX {
-        let result: Result<(u16, HeaderMap), (String, bool)> = if let Some(https) = https {
-            // One parser/connector handles both schemes and every redirect hop.
-            // Raw prefix checks misroute legal case-insensitive HTTPS schemes,
-            // and a plaintext-only client cannot follow HTTP -> HTTPS redirects.
-            let mut headers = HeaderMap::new();
-            let Ok(auth) = jwt.parse() else {
-                return DeliveryOutcome::Failed("invalid Authorization header".into());
-            };
-            headers.insert(AUTHORIZATION, auth);
-            headers.insert(
-                CONTENT_TYPE,
-                CONTENT_TYPE_WEBHOOK.parse().expect("static header"),
-            );
-            headers.insert(
-                USER_AGENT,
-                USER_AGENT_LIVEKIT.parse().expect("static header"),
-            );
-            // Go's http.Transport advertises gzip on every request it sends.
-            headers.insert(ACCEPT_ENCODING, "gzip".parse().expect("static header"));
-            https.post(url, headers, body.clone()).await.map_err(|e| {
-                // A rejected chain is terminal: `DefaultRetryPolicy` stops the
-                // sequence on `*tls.CertificateVerificationError` rather than
-                // running the same verification four more times. An expired
-                // handshake is the opposite case — `tlsHandshakeTimeoutError`
-                // reports `Timeout() == true` (`transport.go:3207-3211`), so the
-                // policy falls through to "likely recoverable" and the next
-                // attempt dials again (`client.go:522-524`).
-                let terminal = matches!(
-                    e,
-                    rtc_tls::http::HttpsError::Request(_) | rtc_tls::http::HttpsError::Tls(_)
-                );
-                (e.to_string(), terminal)
-            })
-        } else {
-            client
-                .post(url)
-                .header(AUTHORIZATION, jwt)
-                .header(CONTENT_TYPE, CONTENT_TYPE_WEBHOOK)
-                .header(USER_AGENT, USER_AGENT_LIVEKIT)
-                // Go's http.Transport advertises gzip on every request it sends.
-                .header(ACCEPT_ENCODING, "gzip")
-                .body(body.clone())
-                .send()
-                .await
-                .map(|response| (response.status().as_u16(), response.headers().clone()))
-                .map_err(|e| {
-                    let terminal = e.is_builder() || e.is_redirect();
-                    (e.to_string(), terminal)
-                })
+        let result: Result<(u16, HeaderMap), (String, bool)> = match guard.refuse_literal(url) {
+            // A destination the policy refuses is a failed dial, which is the class of error the
+            // baseline keeps retrying rather than a terminal one: the recorded outcome is the
+            // same `giving up after 5 attempt(s)` the guarded oracle reports
+            // (`webhook/resource_url_notifier.go:402-410`).
+            Some(reason) => Err((reason, false)),
+            None => {
+                if let Some(https) = https {
+                    // One parser/connector handles both schemes and every redirect hop.
+                    // Raw prefix checks misroute legal case-insensitive HTTPS schemes,
+                    // and a plaintext-only client cannot follow HTTP -> HTTPS redirects.
+                    let mut headers = HeaderMap::new();
+                    let Ok(auth) = jwt.parse() else {
+                        return DeliveryOutcome::Failed("invalid Authorization header".into());
+                    };
+                    headers.insert(AUTHORIZATION, auth);
+                    headers.insert(
+                        CONTENT_TYPE,
+                        CONTENT_TYPE_WEBHOOK.parse().expect("static header"),
+                    );
+                    headers.insert(
+                        USER_AGENT,
+                        USER_AGENT_LIVEKIT.parse().expect("static header"),
+                    );
+                    // Go's http.Transport advertises gzip on every request it sends.
+                    headers.insert(ACCEPT_ENCODING, "gzip".parse().expect("static header"));
+                    https.post(url, headers, body.clone()).await.map_err(|e| {
+                        // A rejected chain is terminal: `DefaultRetryPolicy` stops the
+                        // sequence on `*tls.CertificateVerificationError` rather than
+                        // running the same verification four more times. An expired
+                        // handshake is the opposite case — `tlsHandshakeTimeoutError`
+                        // reports `Timeout() == true` (`transport.go:3207-3211`), so the
+                        // policy falls through to "likely recoverable" and the next
+                        // attempt dials again (`client.go:522-524`).
+                        let terminal = matches!(
+                            e,
+                            rtc_tls::http::HttpsError::Request(_)
+                                | rtc_tls::http::HttpsError::Tls(_)
+                        );
+                        (e.to_string(), terminal)
+                    })
+                } else {
+                    client
+                        .post(url)
+                        .header(AUTHORIZATION, jwt)
+                        .header(CONTENT_TYPE, CONTENT_TYPE_WEBHOOK)
+                        .header(USER_AGENT, USER_AGENT_LIVEKIT)
+                        // Go's http.Transport advertises gzip on every request it sends.
+                        .header(ACCEPT_ENCODING, "gzip")
+                        .body(body.clone())
+                        .send()
+                        .await
+                        .map(|response| (response.status().as_u16(), response.headers().clone()))
+                        .map_err(|e| {
+                            let terminal = e.is_builder() || e.is_redirect();
+                            (e.to_string(), terminal)
+                        })
+                }
+            }
         };
         let wait = match result {
             Ok((status, headers)) => {
@@ -153,7 +212,8 @@ async fn deliver_impl(
         tokio::time::sleep(wait).await;
     }
     DeliveryOutcome::Failed(format!(
-        "POST {url} giving up after {} attempt(s): {last_error}",
+        "POST {} giving up after {} attempt(s): {last_error}",
+        redact_url(url),
         RETRY_MAX + 1
     ))
 }
@@ -303,7 +363,7 @@ mod tests {
         );
         let plain = reqwest::Client::new();
         assert_eq!(
-            deliver_with_https(&plain, &https, &url, &jwt, body).await,
+            deliver_with_https(&plain, &https, &url, &jwt, body, DialGuard::OFF).await,
             DeliveryOutcome::Delivered(200)
         );
         server.await.unwrap();
@@ -450,7 +510,15 @@ mod tests {
             Duration::from_secs(5),
         );
         assert_eq!(
-            deliver_with_https(&reqwest::Client::new(), &https, &url, &jwt, body.clone()).await,
+            deliver_with_https(
+                &reqwest::Client::new(),
+                &https,
+                &url,
+                &jwt,
+                body.clone(),
+                DialGuard::OFF,
+            )
+            .await,
             DeliveryOutcome::Delivered(200)
         );
         let mut seen = vec![receiver.recv().await.unwrap()];
@@ -554,6 +622,7 @@ mod tests {
                 &url,
                 "eyJhbGciOiJIUzI1NiJ9.e30.signature",
                 Bytes::from_static(br#"{"event":"room_finished"}"#),
+                DialGuard::OFF,
             ),
         )
         .await
@@ -583,6 +652,7 @@ mod tests {
                 &url,
                 "eyJhbGciOiJIUzI1NiJ9.e30.signature",
                 Bytes::from_static(br#"{"event":"room_finished"}"#),
+                DialGuard::OFF,
             )
             .await
         });
@@ -658,6 +728,7 @@ mod tests {
                 &url,
                 "eyJhbGciOiJIUzI1NiJ9.e30.signature",
                 Bytes::from_static(br#"{"event":"room_finished"}"#),
+                DialGuard::OFF,
             )
             .await
         });
@@ -710,13 +781,15 @@ mod tests {
                     .await;
             }
         });
-        let (plain, https) = crate::webhook::WebhookNotifier::attempt_clients().unwrap();
+        let (plain, https) =
+            crate::webhook::WebhookNotifier::attempt_clients(DialGuard::OFF).unwrap();
         let outcome = deliver_with_https(
             &plain,
             &https,
             &url,
             "eyJhbGciOiJIUzI1NiJ9.e30.signature",
             Bytes::from_static(br#"{"event":"egress_ended"}"#),
+            DialGuard::OFF,
         )
         .await;
         let requests = took.load(Ordering::SeqCst);
@@ -728,5 +801,176 @@ mod tests {
             requests, 1,
             "one event reached the endpoint {requests} times"
         );
+    }
+
+    /// A loopback HTTP sink: it answers every request with `status`, counts the sockets it
+    /// accepted and records the bytes of each request, which is what a delivery leg has to leave
+    /// untouched when the guard refuses the destination.
+    async fn plain_sink(
+        status: u16,
+    ) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/hook",
+            listener.local_addr().unwrap().port()
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (counted, recorded) = (hits.clone(), seen.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    match tcp.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => request.extend_from_slice(&buffer[..count]),
+                    }
+                }
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).to_string());
+                let response = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = tcp.write_all(response.as_bytes()).await;
+                let _ = tcp.shutdown().await;
+            }
+        });
+        (url, hits, seen)
+    }
+
+    /// With `webhook.block_private_addresses` set, a loopback destination is refused at the
+    /// connection layer: the sink never sees a socket, and the recorded outcome is the give-up the
+    /// guarded oracle reports, carrying the sentinel refusal and the address it named
+    /// (`webhook/dial_guard.go:109` inside `redactedErrorHandler`,
+    /// `webhook/resource_url_notifier.go:191-202`). A blocked dial is a retryable transport failure,
+    /// so the attempt budget is spent exactly as the baseline spends it.
+    #[tokio::test]
+    async fn a_blocked_destination_is_refused_before_the_receiver_is_dialled() {
+        tokio::time::pause();
+        let (url, hits, seen) = plain_sink(200).await;
+        let (plain, https) =
+            crate::webhook::WebhookNotifier::attempt_clients(DialGuard::new(true)).unwrap();
+        let outcome = deliver_with_https(
+            &plain,
+            &https,
+            &url,
+            "eyJhbGciOiJIUzI1NiJ9.e30.signature",
+            Bytes::from_static(br#"{"event":"room_finished"}"#),
+            DialGuard::new(true),
+        )
+        .await;
+        let DeliveryOutcome::Failed(reason) = outcome else {
+            panic!("a loopback destination cannot be delivered with the guard on: {outcome:?}")
+        };
+        assert!(
+            reason.contains("blocked destination address: 127.0.0.1"),
+            "reason was {reason}"
+        );
+        assert!(
+            reason.contains("giving up after 5 attempt(s)"),
+            "reason was {reason}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "a refused dial opens no socket"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// The control half, which is also the default: the same sink on the same code path is reached
+    /// once, signed, when the leaf is unset. Enabling the guard is the only thing that changed the
+    /// outcome above.
+    #[tokio::test]
+    async fn an_unblocked_destination_still_receives_the_signed_event() {
+        let (url, hits, seen) = plain_sink(200).await;
+        let (plain, https) =
+            crate::webhook::WebhookNotifier::attempt_clients(DialGuard::OFF).unwrap();
+        assert_eq!(
+            deliver_with_https(
+                &plain,
+                &https,
+                &url,
+                "eyJhbGciOiJIUzI1NiJ9.e30.signature",
+                Bytes::from_static(br#"{"event":"room_finished"}"#),
+                DialGuard::OFF,
+            )
+            .await,
+            DeliveryOutcome::Delivered(200)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let requests = seen.lock().unwrap().join("\n");
+        assert!(requests.contains("POST /hook HTTP/1.1"), "got {requests}");
+        assert!(
+            requests.contains("authorization: eyJ"),
+            "the event was not signed: {requests}"
+        );
+        assert!(requests.contains("accept-encoding: gzip"), "got {requests}");
+    }
+
+    /// Upstream masks the destination before it reaches a log line or a recorded send error, because
+    /// a webhook URL can carry the receiver's own credentials
+    /// (`webhook/notifier.go:249`, `resource_url_notifier.go:204-223`).
+    #[test]
+    fn a_failure_text_does_not_repeat_the_receivers_credentials() {
+        assert_eq!(
+            // `RedactUrlQueryValues` cuts at the first `?` and rebuilds from there, so a fragment
+            // that trails the last value goes with it (`utils/redact.go:48-59`).
+            redact_url("https://user:pass@hooks.example.com/path?token=secret&team=42#frag"),
+            "https://{...}@hooks.example.com/path?token={...}&team={...}"
+        );
+        // the last `@` of the authority starts the credentials, and only within it
+        assert_eq!(
+            redact_url("https://name@host/hook"),
+            "https://{...}@host/hook"
+        );
+        assert_eq!(redact_url("https://host/at@path"), "https://host/at@path");
+        // an empty value, a bare key and an empty query are left as written
+        assert_eq!(
+            redact_url("https://host/h?a=&b&c=1"),
+            "https://host/h?a=&b&c={...}"
+        );
+        assert_eq!(redact_url("https://host/h?"), "https://host/h?");
+        assert_eq!(redact_url("not a url at all"), "not a url at all");
+        assert_eq!(redact_url("localhost:8080/hook"), "localhost:8080/hook");
+        // masking is stable, so a reason that already carries a URL cannot lose its host
+        let once = redact_url("https://u:p@host/h?a=b");
+        assert_eq!(redact_url(&once), once);
+    }
+
+    /// The masked URL is what the give-up line repeats, so the failure a node logs and the
+    /// `WebhookInfo.SendError` an operator reads cannot carry the secret.
+    #[tokio::test]
+    async fn a_give_up_reports_the_destination_only_masked() {
+        tokio::time::pause();
+        let (plain, https) =
+            crate::webhook::WebhookNotifier::attempt_clients(DialGuard::OFF).unwrap();
+        // Nothing listens on the reserved port, so every attempt fails at the dial.
+        let outcome = deliver_with_https(
+            &plain,
+            &https,
+            "http://user:secret@127.0.0.1:1/hook?token=abcd",
+            "eyJhbGciOiJIUzI1NiJ9.e30.signature",
+            Bytes::from_static(br#"{"event":"room_finished"}"#),
+            DialGuard::OFF,
+        )
+        .await;
+        let DeliveryOutcome::Failed(reason) = outcome else {
+            panic!("nothing answers port 1: {outcome:?}")
+        };
+        assert!(reason.contains("giving up after 5 attempt(s)"), "{reason}");
+        assert!(
+            !reason.contains("user:secret") && !reason.contains("token=abcd"),
+            "the destination leaked: {reason}"
+        );
+        assert!(reason.contains("{...}"), "{reason}");
     }
 }

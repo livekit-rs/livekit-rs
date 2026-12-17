@@ -418,6 +418,19 @@ mod tests {
                 " ".repeat(pad)
             ));
         }
+        // SPEC-0079 U1e F4 — the next verified increment: `webhook.block_private_addresses`.
+        // From the same pinned go114 binary, `help-verbose` yields
+        // `--webhook.block_private_addresses  generated (default: false)
+        // [$LIVEKIT_WEBHOOK_BLOCK_PRIVATE_ADDRESSES]` (`webhook.WebHookConfig` declares a
+        // `bool`, and a bool carries no type token, as `--node_stats.host_cpu` above). Its
+        // 33-char left is far shorter than the shared column, so reusing `col` keeps every
+        // other row byte-identical.
+        let left = "--webhook.block_private_addresses";
+        let pad = col.saturating_sub(3 + left.chars().count());
+        expected.push(format!(
+            "   {left}{}generated (default: false) [$LIVEKIT_WEBHOOK_BLOCK_PRIVATE_ADDRESSES]",
+            " ".repeat(pad)
+        ));
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any

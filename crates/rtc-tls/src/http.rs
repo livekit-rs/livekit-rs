@@ -19,9 +19,11 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::http::{HeaderMap, Method, Request, Uri, header};
 use hyper_rustls::MaybeHttpsStream;
+use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::{Builder, Client, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls_pki_types::ServerName;
+use std::net::SocketAddr;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -30,9 +32,81 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// that did not ask for one.
 type VerifiedStream = MaybeHttpsStream<TokioIo<TcpStream>>;
 type VerifiedClient = Client<Verified, Full<Bytes>>;
+type GuardedConnector = HttpConnector<Guarded>;
+
+/// A caller's verdict on one dial target.
+///
+/// Returning `Err` keeps the connector from opening a socket to that address: an address the
+/// resolver reported and refused is simply not dialed, and a name whose every answer is refused
+/// fails the dial with the resolver's error. The port rides along because the baseline hands
+/// the connector's target to the policy whole (`webhook/dial_guard.go:95-112` reads
+/// `host:port`), which lets a caller report the address it actually refused.
+pub type DialCheck = Arc<dyn Fn(SocketAddr) -> Result<(), std::io::Error> + Send + Sync + 'static>;
+
+/// `GaiResolver` with the caller's dial policy applied to its answers.
+///
+/// With no policy the resolution and the answer list are exactly what `GaiResolver` produced,
+/// so every client that was built without a guard keeps the behaviour it had before this type
+/// existed. The addresses a URL spells literally never reach a resolver
+/// (`hyper-util client/legacy/connect/http.rs:558-561`), so `post` consults the policy for
+/// those itself.
+#[derive(Clone)]
+struct Guarded {
+    inner: GaiResolver,
+    check: Option<DialCheck>,
+}
+
+impl Guarded {
+    fn new(check: Option<DialCheck>) -> Self {
+        Self {
+            inner: GaiResolver::new(),
+            check,
+        }
+    }
+}
+
+impl tower_service::Service<Name> for Guarded {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let checking = self.inner.call(name);
+        let check = self.check.clone();
+        Box::pin(async move {
+            let all: Vec<SocketAddr> = checking.await?.collect();
+            let Some(check) = check else {
+                return Ok(all.into_iter());
+            };
+            let mut allowed = Vec::with_capacity(all.len());
+            let mut refused = None;
+            for addr in all {
+                match check(addr) {
+                    Ok(()) => allowed.push(addr),
+                    // The first refusal is the one reported, which is the address the
+                    // baseline dialed first (`net.Dialer` walks the answers in order).
+                    Err(error) => {
+                        refused.get_or_insert(error);
+                    }
+                }
+            }
+            if allowed.is_empty() {
+                return Err(
+                    refused.unwrap_or_else(|| std::io::Error::other("no addresses resolved"))
+                );
+            }
+            Ok(allowed.into_iter())
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpsClient {
-    plain: Client<HttpConnector, Full<Bytes>>,
+    plain: Client<GuardedConnector, Full<Bytes>>,
     tls: Arc<OnceLock<Result<VerifiedClient, String>>>,
     connect_timeout: Duration,
     /// A total over one exchange, which is what `http.Client.Timeout` is. `None` is the shape the
@@ -43,6 +117,14 @@ pub struct HttpsClient {
     /// one event reaches the customer once.
     total: Option<Duration>,
     limits: TransportLimits,
+    /// `Some` only for a client built with a dial policy. Every hop parses to a `url::Url`
+    /// before it is sent, so this is where an address literal - a hop that skips the resolver -
+    /// meets the policy.
+    guard: Option<DialCheck>,
+    /// A guarded client reports a redirect as the receiver's answer instead of dialing the
+    /// `Location` target, which is what the baseline's guard does
+    /// (`webhook/resource_url_notifier.go:176-181`).
+    follow_redirects: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +163,31 @@ fn chained<'a, T: std::error::Error + 'static>(
         pending.extend(current.source());
     }
     None
+}
+
+/// Every distinct message in a failure chain, outermost first.
+///
+/// The outermost level names only the phase: the verdict itself arrives below it. A dial
+/// policy's refusal reaches `post` as the resolver error the connector wrapped
+/// (`ConnectError { msg: "dns error", cause }` whose `source` is that `io::Error`,
+/// hyper-util-0.1.21 `src/client/legacy/connect/http.rs:665-721`), so a two-level rendering
+/// reports a blocked destination as a name lookup failure.
+fn chain_text(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut pending: Vec<&(dyn std::error::Error + 'static)> = vec![error];
+    while let Some(current) = pending.pop() {
+        let message = current.to_string();
+        if !message.is_empty() && !parts.contains(&message) {
+            parts.push(message);
+        }
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
+            && let Some(payload) = io.get_ref()
+        {
+            pending.push(payload);
+        }
+        pending.extend(current.source());
+    }
+    parts.join(": ")
 }
 
 /// The chain the verifier rejected, in Go's terms: `*tls.CertificateVerificationError`
@@ -172,7 +279,7 @@ impl Default for TransportLimits {
 /// pooling it (`:1742-1747`).
 #[derive(Clone)]
 struct Verified {
-    tcp: HttpConnector,
+    tcp: GuardedConnector,
     tls: Arc<rustls::ClientConfig>,
     handshake: Duration,
 }
@@ -252,7 +359,7 @@ impl HttpsClient {
         timeout: Duration,
         limits: TransportLimits,
     ) -> Self {
-        Self::build(config, connect_timeout, Some(timeout), limits)
+        Self::build(config, connect_timeout, Some(timeout), limits, None)
     }
 
     /// A client that bounds the exchange by `total`, or by nothing at all when it is `None` — which is
@@ -268,7 +375,46 @@ impl HttpsClient {
             connect_timeout,
             total,
             TransportLimits::default(),
+            None,
         ))
+    }
+
+    /// A client that refuses every dial `check` rejects, on every hop and on both schemes.
+    ///
+    /// Installing a policy also stops redirect following, because that is what the baseline does
+    /// with the same knob: the transport that carries a `DialControl` gets `Proxy = nil` and a
+    /// `CheckRedirect` of `http.ErrUseLastResponse`, so a 3xx is handed back as the receiver's
+    /// answer rather than dialed again (`webhook/resource_url_notifier.go:166-181`). The two
+    /// decisions are one constructor so a caller cannot install one without the other.
+    pub fn with_dial_guard(
+        connect_timeout: Duration,
+        total: Option<Duration>,
+        check: DialCheck,
+    ) -> Result<Self, super::TlsError> {
+        Ok(Self::build(
+            None,
+            connect_timeout,
+            total,
+            TransportLimits::default(),
+            Some(check),
+        ))
+    }
+
+    /// The guarded client with a caller's trust anchors, for an endpoint that answers with a test
+    /// certificate. The notifier uses `with_dial_guard`, which trusts the platform roots.
+    pub fn with_config_and_dial_guard(
+        config: rustls::ClientConfig,
+        connect_timeout: Duration,
+        timeout: Duration,
+        check: DialCheck,
+    ) -> Self {
+        Self::build(
+            Some(config),
+            connect_timeout,
+            Some(timeout),
+            TransportLimits::default(),
+            Some(check),
+        )
     }
 
     fn build(
@@ -276,8 +422,9 @@ impl HttpsClient {
         connect_timeout: Duration,
         total: Option<Duration>,
         limits: TransportLimits,
+        check: Option<DialCheck>,
     ) -> Self {
-        let mut tcp = HttpConnector::new();
+        let mut tcp = HttpConnector::new_with_resolver(Guarded::new(check.clone()));
         tcp.set_connect_timeout(Some(connect_timeout));
         let client = Self {
             plain: Self::pooled(Client::builder(TokioExecutor::new()), limits.pool).build(tcp),
@@ -285,6 +432,8 @@ impl HttpsClient {
             connect_timeout,
             total,
             limits,
+            follow_redirects: check.is_none(),
+            guard: check,
         };
         if let Some(config) = config {
             let _ = client.tls.set(Ok(Self::tls_client(
@@ -292,6 +441,7 @@ impl HttpsClient {
                 connect_timeout,
                 limits.pool,
                 limits.handshake_timeout,
+                client.guard.clone(),
             )));
         }
         client
@@ -316,8 +466,9 @@ impl HttpsClient {
         connect_timeout: Duration,
         pool: PoolLimits,
         handshake_timeout: Duration,
+        check: Option<DialCheck>,
     ) -> VerifiedClient {
-        let mut tcp = HttpConnector::new();
+        let mut tcp = HttpConnector::new_with_resolver(Guarded::new(check));
         tcp.enforce_http(false);
         tcp.set_connect_timeout(Some(connect_timeout));
         // `ForceAttemptHTTP2` (cleanhttp.go:35) makes the oracle offer ALPN
@@ -339,6 +490,7 @@ impl HttpsClient {
 
     fn verified_client(&self) -> Result<&VerifiedClient, HttpsError> {
         let limits = self.limits;
+        let check = self.guard.clone();
         self.tls
             .get_or_init(|| {
                 super::client_config()
@@ -348,6 +500,7 @@ impl HttpsClient {
                             self.connect_timeout,
                             limits.pool,
                             limits.handshake_timeout,
+                            check,
                         )
                     })
                     .map_err(|error| error.to_string())
@@ -356,10 +509,36 @@ impl HttpsClient {
             .map_err(|error| HttpsError::Request(format!("TLS trust configuration: {error}")))
     }
 
+    /// The dial policy applied to a host that is an address literal.
+    ///
+    /// A literal never reaches a resolver (`hyper-util client/legacy/connect/http.rs:558-561`
+    /// parses it and dials), so the resolver-side filter in `Guarded` cannot see it and this is
+    /// the equivalent of the baseline's control function, which is handed the dial target whole
+    /// (`webhook/dial_guard.go:95-112`). `url::Url` has already normalized every IPv4 spelling a
+    /// WHATWG parser accepts into dotted form, so the two variants below are the whole literal
+    /// surface; a scoped IPv6 is not a host this parser produces.
+    fn check_literal(&self, url: &url::Url) -> Result<(), HttpsError> {
+        let Some(check) = &self.guard else {
+            return Ok(());
+        };
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(addr)) => std::net::IpAddr::V4(addr),
+            Some(url::Host::Ipv6(addr)) => std::net::IpAddr::V6(addr),
+            _ => return Ok(()),
+        };
+        let port = url.port_or_known_default().unwrap_or(80);
+        match check(SocketAddr::new(ip, port)) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(HttpsError::Transport(error.to_string())),
+        }
+    }
+
     /// Follow at most ten requests using net/http's 301/302/303 GET conversion
     /// and 307/308 replay semantics. Across origins, authorization/cookies are
     /// removed permanently. Every HTTPS hop verifies the new host/chain and
     /// re-negotiates ALPN, so a hop to an HTTP/2 endpoint is spoken to in HTTP/2.
+    /// A client built with `with_dial_guard` reports its first response instead of
+    /// following, which is what that transport does with a dial control installed.
     pub async fn post(
         &self,
         url: &str,
@@ -379,6 +558,7 @@ impl HttpsClient {
             let mut body = body;
             let mut headers = headers;
             for hop in 0..10 {
+                self.check_literal(&url)?;
                 let mut request = Request::builder()
                     .method(method.clone())
                     .uri(url.as_str())
@@ -391,12 +571,7 @@ impl HttpsClient {
                     self.plain.request(request).await
                 }
                 .map_err(|e| {
-                    let detail = format!(
-                        "{e}: {}",
-                        std::error::Error::source(&e)
-                            .map(ToString::to_string)
-                            .unwrap_or_default()
-                    );
+                    let detail = chain_text(&e);
                     if rejects_certificate(&e) {
                         HttpsError::Tls(detail)
                     } else if handshake_expired(&e) {
@@ -406,7 +581,9 @@ impl HttpsClient {
                     }
                 })?;
                 let status = response.status().as_u16();
-                if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if !matches!(status, 301 | 302 | 303 | 307 | 308) || !self.follow_redirects {
+                    // A guarded client stops here: `A redirect is reported as the receiver's
+                    // answer, not followed` (`webhook/resource_url_notifier.go:176-181`).
                     return Ok((status, response.headers().clone()));
                 }
                 let Some(location) = response.headers().get(header::LOCATION) else {

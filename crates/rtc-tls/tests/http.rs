@@ -916,3 +916,220 @@ async fn without_a_request_total_a_patient_endpoint_is_answered_and_asks_once() 
         "one event reached the endpoint {requests} times"
     );
 }
+
+/// The sink half of a dial-guard leg: an HTTPS endpoint that answers every connection with
+/// `response` and counts the connections it accepted. `Connection: close` keeps the two counts
+/// equal, so a witness can state how many times the customer's receiver was reached.
+async fn counted_endpoint(response: String) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let config = Arc::new(
+        rtc_tls::server_config_from_pem(
+            include_bytes!("fixtures/server.pem"),
+            include_bytes!("fixtures/server-key.pem"),
+        )
+        .unwrap(),
+    );
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Ok(mut tls) = TlsAcceptor::from(config.clone()).accept(tcp).await else {
+                continue;
+            };
+            let _ = tls.write_all(response.as_bytes()).await;
+            let _ = tls.shutdown().await;
+        }
+    });
+    (url, hits)
+}
+
+/// A plain listener that only counts the sockets a client opens, which is what a refusal has to
+/// leave at zero.
+async fn counted_socket() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = accepts.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+    (port, accepts)
+}
+
+fn refuses_loopback() -> rtc_tls::http::DialCheck {
+    Arc::new(|addr: std::net::SocketAddr| {
+        if addr.ip().is_loopback() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("blocked destination address: {}", addr.ip()),
+            ))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn permits_everything() -> rtc_tls::http::DialCheck {
+    Arc::new(|_: std::net::SocketAddr| Ok(()))
+}
+
+fn guarded(check: rtc_tls::http::DialCheck) -> rtc_tls::http::HttpsClient {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/root.pem");
+    rtc_tls::http::HttpsClient::with_config_and_dial_guard(
+        rtc_tls::client_config_with_ca_file(&root).unwrap(),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        check,
+    )
+}
+
+/// An address spelled as a literal never reaches a resolver, so the client consults the policy for
+/// it before the request is built; the refusal is the caller's text and no socket is opened.
+#[tokio::test]
+async fn a_guard_refuses_a_literal_destination_without_dialling_it() {
+    let (port, accepts) = counted_socket().await;
+    let client = rtc_tls::http::HttpsClient::with_dial_guard(
+        Duration::from_secs(2),
+        Some(Duration::from_secs(5)),
+        refuses_loopback(),
+    )
+    .unwrap();
+    for url in [
+        format!("http://127.0.0.1:{port}/hook"),
+        format!("http://[::1]:{port}/hook"),
+        format!("http://2130706433:{port}/hook"),
+        format!("http://127.1:{port}/hook"),
+    ] {
+        let error = client
+            .post(&url, headers(), Bytes::from_static(b"event-body"))
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            matches!(error, rtc_tls::http::HttpsError::Transport(_)),
+            "{url} failed as {text}"
+        );
+        assert!(
+            text.contains("blocked destination address"),
+            "{url} failed as {text}"
+        );
+    }
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a refused literal must not open a socket"
+    );
+}
+
+/// The other half of the same rule: a destination that is a name is judged on what it resolves to,
+/// inside the resolver the connector asks.
+#[tokio::test]
+async fn a_guard_refuses_a_name_whose_only_answers_are_refused() {
+    let (port, accepts) = counted_socket().await;
+    let client = rtc_tls::http::HttpsClient::with_dial_guard(
+        Duration::from_secs(2),
+        Some(Duration::from_secs(5)),
+        refuses_loopback(),
+    )
+    .unwrap();
+    let error = client
+        .post(
+            &format!("http://localhost:{port}/hook"),
+            headers(),
+            Bytes::from_static(b"event-body"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, rtc_tls::http::HttpsError::Transport(_)),
+        "the refusal surfaces as a failed dial: {error}"
+    );
+    assert!(
+        error.to_string().contains("blocked destination address"),
+        "a refused name must report the policy, not a lookup failure: {error}"
+    );
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "every answer was refused, so nothing was dialled"
+    );
+}
+
+/// Installing the policy also stops redirect following, which is the coupling the baseline's
+/// transport has: a 3xx is the receiver's answer, and the `Location` target is never dialled
+/// (`webhook/resource_url_notifier.go:176-181`).
+#[tokio::test]
+async fn a_guard_reports_a_redirect_as_the_answer_instead_of_following_it() {
+    let (destination, dest_hits) = counted_endpoint(
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    )
+    .await;
+    let (origin, origin_hits) = counted_endpoint(format!(
+        "HTTP/1.1 302 Found\r\nLocation: {destination}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    let (status, _) = guarded(permits_everything())
+        .post(&origin, headers(), Bytes::from_static(b"event-body"))
+        .await
+        .expect("a guarded client still reports the answer it got");
+    assert_eq!(status, 302, "the redirect is the answer, not a hop");
+    assert_eq!(origin_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        dest_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the redirect target must not be dialled"
+    );
+
+    // The control half: the same pair of endpoints reached by a client built without a policy
+    // still gets its redirect followed, so the difference above is the guard's doing.
+    let (destination, dest_hits) = counted_endpoint(
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    )
+    .await;
+    let (origin, origin_hits) = counted_endpoint(format!(
+        "HTTP/1.1 302 Found\r\nLocation: {destination}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    let (status, _) = client()
+        .post(&origin, headers(), Bytes::from_static(b"event-body"))
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(origin_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(dest_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A policy that permits the answer leaves the exchange exactly as it found it: one request, the
+/// signed headers, the same status. This is the witness that the connector-side wrapper is inert
+/// for every client that was not built to refuse anything.
+#[tokio::test]
+async fn a_guard_that_permits_every_answer_sends_the_same_request() {
+    let (url, server) = endpoint(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    ])
+    .await;
+    assert_eq!(
+        guarded(permits_everything())
+            .post(&url, headers(), Bytes::from_static(b"event-body"))
+            .await
+            .unwrap()
+            .0,
+        200
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("POST / HTTP/1.1"));
+    assert!(requests[0].contains("authorization: signed-webhook-token"));
+    assert!(requests[0].ends_with("event-body"));
+}

@@ -193,8 +193,20 @@ fn scan(input: &[OsString], ctx: Context, info: &ProgramInfo) -> Result<Stage, E
         } else {
             &first[1..]
         };
+        // `command_parse.go:149-153` classifies with the trimmed token but takes the
+        // inline value from `strings.Cut(rargs[0], "=")` -- the raw argument -- so
+        // whitespace glued to a value survives to the value parser. Trimming the token
+        // here instead would turn `--webhook.block_private_addresses=TRUE ` into a
+        // success, where the pinned go114 reports `invalid value "TRUE " for flag
+        // -webhook.block_private_addresses: parse error`.
         let (written, inline) = match spelling.iter().position(|b| *b == b'=') {
-            Some(n) => (&spelling[..n], Some(&spelling[n + 1..])),
+            Some(n) => (
+                &spelling[..n],
+                original
+                    .iter()
+                    .position(|b| *b == b'=')
+                    .map(|n| &original[n + 1..]),
+            ),
             None => (spelling, None),
         };
         let canonical = std::str::from_utf8(written).ok().map(|name| match name {
@@ -651,7 +663,12 @@ mod tests {
             &info(),
         )
         .unwrap_or_else(|_| panic!("raw string value exists"));
-        assert_eq!(stage.flags[0].1.as_encoded_bytes(), b"\xff");
+        // Only the classification token is whitespace-trimmed (`command_parse.go:149-153`
+        // cuts the value out of the raw `rargs[0]`), so the trailing U+3000 survives into
+        // the value. Measured on the pinned go114 with `--config=/tmp/nope　`, which
+        // reports `open /tmp/nope　: no such file or directory` -- the ideographic space is
+        // still inside the path (logs/go-parse-cells-6.txt:4-6).
+        assert_eq!(stage.flags[0].1.as_encoded_bytes(), b"\xff\xe3\x80\x80");
         let env = Env::from_os_pairs([(
             OsString::from("LIVEKIT_PORT"),
             OsString::from_vec(vec![255]),

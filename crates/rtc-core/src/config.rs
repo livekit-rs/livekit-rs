@@ -874,6 +874,9 @@ pub struct WebhookConfig {
     pub max_age: PolicyDuration,
     /// Zero selects the upstream default. Negative makes every queue full.
     pub max_depth: i64,
+    /// `webhook.WebHookConfig.BlockPrivateAddresses`: refuse loopback, private and reserved
+    /// destinations when a webhook dials them.
+    pub block_private_addresses: bool,
 }
 
 #[derive(Clone, Debug)]

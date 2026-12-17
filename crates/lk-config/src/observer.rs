@@ -447,6 +447,15 @@ mod tests {
         ] {
             expected.insert(key.into(), "time.Duration".into());
         }
+        // SPEC-0079 U1e F4 — the tenth verified increment: go114 reflects
+        // `BlockPrivateAddresses bool` (`yaml:"block_private_addresses,omitempty"`, protocol
+        // v1.56.1-0.20261208141146-21c02abf2b6c webhook/notifier.go:36) at yaml path
+        // `webhook.block_private_addresses`, type `bool` — the same bare-bool rendering as
+        // `node_stats.host_cpu` above, which the same pinned binary prints as
+        // `--webhook.block_private_addresses  generated (default: false)
+        // [$LIVEKIT_WEBHOOK_BLOCK_PRIVATE_ADDRESSES]`. The historical go-types.json text
+        // remains byte-for-byte untouched.
+        expected.insert("webhook.block_private_addresses".into(), "bool".into());
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);
