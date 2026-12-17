@@ -305,15 +305,18 @@ impl Room {
 
     /// Room snapshot with live participant/publisher counts.
     ///
-    /// Go recomputes both fields in `Room.updateProto` (`pkg/rtc/room.go:1589-1606`):
-    /// `NumParticipants` skips dependents, `NumPublishers` is unfiltered. Hidden is a
-    /// separate axis and stays counted.
+    /// Go recomputes both fields in `Room.updateProto` (`pkg/rtc/room.go:1693-1712`), which skips
+    /// hidden members first and only then applies the dependent filter to `NumParticipants`;
+    /// `NumPublishers` is unfiltered by dependency but equally skips hidden.
     pub fn info(&self) -> RoomInfo {
         let mut info = self.info.clone();
         let live = self.participants.values().filter(|p| !p.is_disconnected());
         let mut n = 0u32;
         let mut publishers = 0u32;
         for p in live {
+            if p.is_hidden() {
+                continue;
+            }
             if !p.is_grant_dependent() {
                 n += 1;
             }

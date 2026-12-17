@@ -291,6 +291,36 @@ async fn create(state: AppState, request: Request) -> Response {
         Ok(g) => g.clone(),
         Err(r) => return policy_error(r, Some(CONTENT)),
     };
+    // `WHIPService.validateCreate` runs `RoomAllocator.ValidateCreateRoom`
+    // (`whipservice.go:142-147`, `roomallocator.go:190-199`) before it decodes the client-info header
+    // or reads the body, so with `room.auto_create: false` and no `roomCreate` grant a missing room
+    // answers 404 whatever the SDP offers. `RedisStore.LoadRoom` maps the absent `rooms` hash entry
+    // to `ErrRoomNotFound` (`redisstore.go:175-177`), which the handler turns into that status with
+    // the text below (`whipservice.go:143-145`, `errors.go:40`). Same dual authority as the
+    // websocket admission check: the durable catalog when one is wired, the local map otherwise.
+    let room = state.room_key(&grants.video.room);
+    if !state.config.room.auto_create && !grants.video.room_create {
+        let exists = match &state.room_control {
+            Some(control) => match control.signal_room_exists(&room.name.0).await {
+                Ok(exists) => exists,
+                Err(err) => {
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Some(CONTENT),
+                        err.message,
+                    );
+                }
+            },
+            None => state.manager.room_exists(&room),
+        };
+        if !exists {
+            return error(
+                StatusCode::NOT_FOUND,
+                Some(CONTENT),
+                "requested room does not exist",
+            );
+        }
+    }
     let header = request
         .headers()
         .get("x-livekit-clientinfo")
@@ -351,7 +381,6 @@ async fn create(state: AppState, request: Request) -> Response {
             );
         }
     };
-    let room = state.room_key(&grants.video.room);
     if state.whip_rpc.is_none()
         && let Err(e) = prepare_owner(&state, &mut grants)
     {
@@ -712,6 +741,100 @@ mod http_tests {
             assert!(!r.headers().contains_key(header::ALLOW));
             assert_eq!(text(r).await, "404 page not found\n");
         }
+        finish(&state, net).await;
+    }
+
+    /// The graph `test_support::state()` builds, with `room.auto_create` pinned either way.
+    async fn state_auto_create(on: bool) -> (AppState, rtc_runtime::net::NetRouter) {
+        let local = std::net::Ipv4Addr::LOCALHOST.into();
+        let net = rtc_runtime::net::NetRouter::start(rtc_runtime::net::NetConfig {
+            udp_enabled: false,
+            udp_port: None,
+            port_range: (0, 0),
+            tcp_port: None,
+            interfaces: vec![rtc_runtime::net::LocalInterface {
+                bind: local,
+                advertise: local,
+            }],
+        })
+        .await
+        .unwrap();
+        let mut config = crate::test_support::config();
+        config.room.auto_create = on;
+        let state = crate::state::CompatServices::new(Arc::new(config))
+            .assemble(net.clone(), Arc::new(rtc_core::events::NullSink));
+        (state, net)
+    }
+
+    /// Go places `RoomAllocator.ValidateCreateRoom` ahead of the body read in `validateCreate`
+    /// (`whipservice.go:142-147`, `roomallocator.go:190-199`), so with `room.auto_create: false` and a
+    /// token lacking `roomCreate`, a missing room answers 404 whatever the SDP offers -- measured
+    /// identically for an empty body and a junk body against the pinned go114. Before the gate the
+    /// candidate answered 400 about the body instead.
+    #[tokio::test]
+    async fn auto_create_gate_precedes_the_sdp_body() {
+        let grants = |create: bool| {
+            let mut g = Grants {
+                identity: "whip-pusher".into(),
+                ..Default::default()
+            };
+            g.video.room_join = true;
+            g.video.room_create = create;
+            g.video.room = "absent-room".into();
+            g
+        };
+        let post = |g: Grants| request("POST", "/whip/v1", Some("application/sdp"), None, Some(g));
+
+        let (state, net) = state_auto_create(false).await;
+        let r = root(State(state.clone()), post(grants(false))).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            r.headers()[header::CONTENT_TYPE],
+            "application/sdp",
+            "Go adds the SDP content type before validateCreate (`whipservice.go:219`), so the 404 \
+             envelope keeps it"
+        );
+        assert_eq!(
+            text(r).await,
+            "{\"error\":\"requested room does not exist\"}\n"
+        );
+
+        // `roomCreate` on the token is the other half of Go's condition, so it restores the
+        // pre-existing body error rather than admitting the join.
+        let r = root(State(state.clone()), post(grants(true))).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            text(r).await,
+            "{\"error\":\"body does not have SDP offer\"}\n"
+        );
+
+        // A room that exists in the durable record passes the gate and still fails on the body, which
+        // is what separates the gate from a blanket refusal of `auto_create: false`.
+        let key = state.room_key("present-room");
+        state
+            .manager
+            .create_room(key, Default::default())
+            .await
+            .unwrap();
+        let mut existing = grants(false);
+        existing.video.room = "present-room".into();
+        let r = root(State(state.clone()), post(existing)).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            text(r).await,
+            "{\"error\":\"body does not have SDP offer\"}\n",
+            "an existing room is not what the gate refuses"
+        );
+        finish(&state, net).await;
+
+        // Control: auto_create=true is what the reproduced pair already agreed on.
+        let (state, net) = state_auto_create(true).await;
+        let r = root(State(state.clone()), post(grants(false))).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            text(r).await,
+            "{\"error\":\"body does not have SDP offer\"}\n"
+        );
         finish(&state, net).await;
     }
 

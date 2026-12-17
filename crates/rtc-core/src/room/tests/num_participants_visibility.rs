@@ -1,7 +1,9 @@
 //! Go derives the exported room counts in one place: `Room.updateProto`
-//! (`pkg/rtc/room.go:1589-1606`) sums `!IsDependent()` into `NumParticipants` and applies
-//! no filter at all to `NumPublishers`. Hidden is a different axis (`Hidden()` is
-//! `grants.Video.Hidden`, `pkg/rtc/participant.go:1922-1924`) and stays counted.
+//! (`pkg/rtc/room.go:1693-1712`) drops every `Hidden()` participant before either count, then sums
+//! `!IsDependent()` into `NumParticipants` while applying no dependency filter to `NumPublishers`.
+//! Hidden is a separate axis from dependency (`Hidden()` is `grants.Video.Hidden`,
+//! `pkg/rtc/participant.go:2082-2084`) yet it gates both fields, so a hidden publisher is exported
+//! neither as a participant nor as a publisher.
 //! Rust computes the same two fields in `Room::info()`, and every publish of the room is rebuilt from
 //! it. What a reader is handed is the publish rather than a fresh derive at the join (`join.rs:227`),
 //! the resume (`join.rs:442`), the durable record (`room_task.rs:1404`), the close notice
@@ -143,11 +145,21 @@ fn ordinary_participants_count_and_a_departure_decrements() {
     let _ = alice;
 }
 
+/// Go's own fixture for this shape is `TestHiddenParticipantCounts` (`pkg/rtc/room_test.go:1379-1387`):
+/// one visible member plus one hidden member, both publishers, and `updateProto` is required to export
+/// `NumParticipants=1`/`NumPublishers=1`. Go stubs `IsPublisher()` on both fakes
+/// (`testutils.go:47`, `room_test.go:1382-1383`); the visible member here goes through the real
+/// publication path instead, and only the hidden one has the flag set directly.
 #[test]
-fn a_hidden_participant_is_counted_and_its_departure_decrements() {
+fn a_hidden_participant_is_excluded_from_both_counts() {
     let (mut r, at) = room();
-    r.join(params("alice", 17, true), at).unwrap();
+    publisher_with_audio(&mut r, at, "alice");
     let ghost = r.join(with_hidden(params("ghost", 17, true)), at).unwrap();
+    r.participants
+        .get_mut(&ghost.sid)
+        .unwrap()
+        .info
+        .is_publisher = true;
     r.take_effects();
     assert!(r.participants[&ghost.sid].is_hidden());
     assert!(
@@ -156,15 +168,58 @@ fn a_hidden_participant_is_counted_and_its_departure_decrements() {
     );
     assert_eq!(
         r.info().num_participants,
-        2,
-        "Go's NumParticipants includes hidden occupants (room.go:1596 filters IsDependent only)"
+        1,
+        "Go skips Hidden() before either count (room.go:1700-1702), so the hidden occupant is not in NumParticipants"
+    );
+    assert_eq!(
+        r.info().num_publishers,
+        1,
+        "and the same skip precedes NumPublishers, which the dependent filter alone would have left at 2"
     );
 
+    let before = (r.info().num_participants, r.info().num_publishers);
     leave(&mut r, &ghost, at);
     assert_eq!(
-        r.info().num_participants,
-        1,
-        "and the hidden participant's departure decrements it"
+        (r.info().num_participants, r.info().num_publishers),
+        before,
+        "a hidden member was never in either count, so its departure decrements neither"
+    );
+}
+
+/// The other half of the decision source: `SetPermission` mirrors `permission.Hidden` into the grant
+/// (`participant.go:925-941` with `grants.Video.UpdateFromPermission`, `auth/grants.go:484`) and
+/// `Hidden()` then reads the grant back (`participant.go:2083`). Rust stores the same mirror
+/// (`api.rs:229`, `api.rs:238`), so a member hidden by an admin update -- not by its token -- leaves
+/// both counts at the moment the update lands.
+#[test]
+fn a_participant_hidden_by_a_permission_update_leaves_both_counts() {
+    let (mut r, at) = room();
+    let alice = publisher_with_audio(&mut r, at, "alice");
+    assert_eq!(
+        (r.info().num_participants, r.info().num_publishers),
+        (1, 1),
+        "an ordinary publisher is in both counts before anything hides her"
+    );
+
+    let mut permission = r.participants[&alice.sid].info.permission.clone();
+    permission.hidden = true;
+    r.api_update_participant(
+        &"alice".into(),
+        "",
+        "",
+        &BTreeMap::new(),
+        Some(permission),
+        at,
+    )
+    .unwrap();
+    assert!(
+        r.participants[&alice.sid].is_hidden(),
+        "the update reaches the grant, which is what the count reads"
+    );
+    assert_eq!(
+        (r.info().num_participants, r.info().num_publishers),
+        (0, 0),
+        "Go's skip is by Hidden(), so hiding an active publisher empties both fields without any departure"
     );
 }
 
@@ -216,7 +271,8 @@ fn a_dependent_publisher_still_counts_towards_num_publishers() {
     assert_eq!(r.info().num_publishers, 1);
 
     // Go's loop applies the dependent filter to NumParticipants only
-    // (`room.go:1596-1602`); `IsPublisher()` is tested unfiltered.
+    // (`room.go:1703-1708`); `IsPublisher()` is tested unfiltered, the hidden skip being the only
+    // thing that precedes it -- and this member is not hidden.
     r.participants.get_mut(&pub_p.sid).unwrap().info.kind = crate::model::ParticipantKind::Egress;
     assert!(r.participants[&pub_p.sid].is_grant_dependent());
     assert_eq!(
