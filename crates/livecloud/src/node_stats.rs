@@ -89,7 +89,7 @@ impl lk_compat::routing::NodeStatsProvider for Sampler {
             bytes_out: counts.bytes_out,
             packets_in: counts.packets_in,
             packets_out: counts.packets_out,
-            nack_total: counts.nacks,
+            nack_total: counts.nacks_incoming.saturating_add(counts.nacks_outgoing),
             sys_packets_out,
             sys_packets_dropped,
             retransmit_bytes_out: counts.retransmit_bytes_out,

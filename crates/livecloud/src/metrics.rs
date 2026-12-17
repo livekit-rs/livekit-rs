@@ -135,12 +135,14 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     // `livekit_track_published_total` / `livekit_track_subscribed_total` are appended below:
     // they are `kind`-labelled GaugeVec children upstream (`rooms.go:84-95`), which the
     // registry's scalar path cannot express, and both stay absent until their first child.
+    // `livekit_nack_total` is likewise appended below: upstream declares it as a
+    // `direction`/`country` labelled CounterVec (`packets.go:88-93`) that stays absent until its
+    // first child, so the registry's scalar path can express neither its labels nor its absence.
     gauge(
         "estimated_capacity_bps",
         "Effective subscriber BWE capacity bits per second in active rooms",
         s.estimated_capacity_bps,
     );
-    gauge("nack_total", "NACKs in active rooms", s.nacks);
     gauge(
         "allocated_bps",
         "Allocated media budget bits per second in active rooms",
@@ -184,6 +186,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     }
     append_forward_histogram(&mut out, &st.node_id, &s.forward_stats);
     append_packet_bytes(&mut out, &st.node_id, &s);
+    append_rtcp_nack(&mut out, &st.node_id, &s);
     append_track_kinds(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
     (
@@ -289,6 +292,52 @@ fn append_packet_bytes(out: &mut String, node_id: &str, s: &rtc_runtime::api::No
     for (direction, transmission, value) in samples {
         out.push_str(&format!(
             "livekit_packet_bytes{{country=\"\",direction=\"{direction}\",node_id=\"{node_id}\",node_type=\"SERVER\",transmission=\"{transmission}\"}} {value}\n"
+        ));
+    }
+    out.push_str("# EOF\n");
+}
+
+/// `livekit_nack_total` as the fixed Go server exposes it: a `direction`/`country`
+/// labelled counter: `promRTCPLabels` is `{"direction", "country"}` (`packets.go:58`) and the
+/// family is the `livekit_nack_total` `CounterVec` of `packets.go:88-93`, registered at
+/// `packets.go:187` and moved only by `IncrementRTCP` (`packets.go:240-243`). Written directly
+/// for the same reasons as
+/// `append_packet_bytes` — the family is absent until its first child and each direction
+/// appears on its own, which the registry's scalar path cannot express.
+///
+/// `direction` is keyed to the media stream the NACK concerns, not the packet's travel
+/// (`telemetry/stats.go:67-70`): `incoming` is the NACK the SFU generates for a publisher
+/// (`buffer/buffer_base.go:1600-1607`), `outgoing` the NACK it receives from a subscriber
+/// (`downtrack.go:2154-2160`, applied at `:2202`). Both count sequence numbers, so a NACK
+/// item with a negative packet list contributes `1 + bitcount`.
+///
+/// `country` reuses the packet-bytes handling: upstream fills it from
+/// `Subscriber.GetCountry()`/`ParticipantCountry`, which no locally captured Go sample ever
+/// set (`country=""` in every scrape of this batch), and the candidate has no country plumbing
+/// to read. The empty value is therefore "no source" rather than a verified match: a non-empty
+/// `country` has not been compared against an oracle.
+fn append_rtcp_nack(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {
+    let mut samples = Vec::new();
+    if s.nacks_incoming > 0 {
+        samples.push(("incoming", s.nacks_incoming));
+    }
+    if s.nacks_outgoing > 0 {
+        samples.push(("outgoing", s.nacks_outgoing));
+    }
+    if samples.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = node_id
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    out.push_str("# HELP livekit_nack_total \n# TYPE livekit_nack_total counter\n");
+    for (direction, value) in samples {
+        out.push_str(&format!(
+            "livekit_nack_total{{country=\"\",direction=\"{direction}\",node_id=\"{node_id}\",node_type=\"SERVER\"}} {value}\n"
         ));
     }
     out.push_str("# EOF\n");
@@ -801,6 +850,104 @@ mod packet_bytes_counter_tests {
     fn node_id_is_escaped_once_and_appends_after_an_existing_family() {
         let mut out = "livekit_room_total 1\n# EOF\n".to_string();
         append_packet_bytes(&mut out, "ND_\"x", &stats(1, 1, 0));
+        assert!(out.starts_with("livekit_room_total 1\n"));
+        assert!(out.contains("node_id=\"ND_\\\"x\""));
+        assert_eq!(out.matches("# EOF").count(), 1);
+        assert!(out.ends_with("# EOF\n"));
+    }
+}
+
+#[cfg(test)]
+mod rtcp_nack_counter_tests {
+    use super::*;
+
+    fn stats(incoming: u64, outgoing: u64) -> rtc_runtime::NodeStats {
+        rtc_runtime::NodeStats {
+            nacks_incoming: incoming,
+            nacks_outgoing: outgoing,
+            ..Default::default()
+        }
+    }
+
+    fn exported(out: &str) -> Vec<(String, u64)> {
+        out.lines()
+            .filter(|l| l.starts_with("livekit_nack_total{"))
+            .map(|l| {
+                let direction = l
+                    .split("direction=\"")
+                    .nth(1)
+                    .unwrap()
+                    .split('"')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                (direction, l.rsplit(' ').next().unwrap().parse().unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn idle_process_omits_the_whole_family_like_the_lazy_go_counter() {
+        let mut out = "# EOF\n".to_string();
+        append_rtcp_nack(&mut out, "ND_idle", &stats(0, 0));
+        assert_eq!(out, "# EOF\n", "no HELP, TYPE or sample before any NACK");
+    }
+
+    /// The pinned binary's `outgoing`-only child, copied from
+    /// `~/Library/Caches/livekit-artifacts/u1d-432a2-20261217/samples/r1-go/0022.txt:201-203`.
+    #[test]
+    fn sample_name_has_no_total_suffix_and_labels_match_the_measured_go_order() {
+        let mut out = "# EOF\n".to_string();
+        append_rtcp_nack(&mut out, "ND_x", &stats(4, 144));
+        assert_eq!(
+            out,
+            "# HELP livekit_nack_total \n\
+             # TYPE livekit_nack_total counter\n\
+             livekit_nack_total{country=\"\",direction=\"incoming\",node_id=\"ND_x\",node_type=\"SERVER\"} 4\n\
+             livekit_nack_total{country=\"\",direction=\"outgoing\",node_id=\"ND_x\",node_type=\"SERVER\"} 144\n\
+             # EOF\n"
+        );
+        assert!(!out.contains("livekit_nack_total_total"));
+        assert_eq!(out.matches("# EOF").count(), 1);
+    }
+
+    #[test]
+    fn a_subscriber_only_process_exposes_outgoing_without_incoming() {
+        let mut out = "# EOF\n".to_string();
+        append_rtcp_nack(&mut out, "ND_x", &stats(0, 900));
+        assert_eq!(exported(&out), vec![("outgoing".into(), 900)]);
+        assert_eq!(out.matches("# EOF").count(), 1);
+    }
+
+    #[test]
+    fn a_publisher_only_process_exposes_incoming_without_outgoing() {
+        let mut out = "# EOF\n".to_string();
+        append_rtcp_nack(&mut out, "ND_x", &stats(900, 0));
+        assert_eq!(exported(&out), vec![("incoming".into(), 900)]);
+    }
+
+    #[test]
+    fn the_children_sum_to_the_node_rpc_total_exactly_once() {
+        let s = stats(41, 144);
+        let mut out = "# EOF\n".to_string();
+        append_rtcp_nack(&mut out, "ND_x", &s);
+        let total: u64 = exported(&out).into_iter().map(|(_, v)| v).sum();
+        assert_eq!(
+            total,
+            s.nacks_incoming + s.nacks_outgoing,
+            "`NodeStats.nack_total` is the same sum, so no NACK may be exported twice"
+        );
+        let mut first = "# EOF\n".to_string();
+        let mut second = "# EOF\n".to_string();
+        append_rtcp_nack(&mut first, "ND_x", &s);
+        append_rtcp_nack(&mut second, "ND_x", &s);
+        assert_eq!(first, second, "scraping is not a sampling event");
+    }
+
+    #[test]
+    fn node_id_is_escaped_once_and_appends_after_an_existing_family() {
+        let mut out = "livekit_room_total 1\n# EOF\n".to_string();
+        append_rtcp_nack(&mut out, "ND_\"x", &stats(0, 1));
         assert!(out.starts_with("livekit_room_total 1\n"));
         assert!(out.contains("node_id=\"ND_\\\"x\""));
         assert_eq!(out.matches("# EOF").count(), 1);

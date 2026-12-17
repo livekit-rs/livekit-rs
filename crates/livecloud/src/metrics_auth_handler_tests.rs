@@ -567,3 +567,54 @@ async fn track_kind_gauges_stay_absent_until_a_track_creates_a_child() {
     manager.close_all().await;
     net.shutdown_and_wait().await;
 }
+
+/// SPEC-0079 U1 A2: `livekit_nack_total` is a `direction`/`country` labelled CounterVec
+/// (`packets.go:88-93`) whose children are created one at a time, so an idle process must not
+/// answer with the unlabelled `livekit_nack_total{node_id=…,node_type="SERVER"} 0` gauge that the
+/// registry used to render. Exercised through the real handler, and across a room that is created
+/// then closed without ever exchanging a NACK: neither step may create a child, and removing the
+/// room may not move the process counters in either direction.
+#[tokio::test]
+async fn nack_family_stays_absent_until_a_direction_has_a_count() {
+    use rtc_core::ids::{ProjectId, RoomKey};
+    let (manager, net) = handler_manager("rtc: {use_ice_lite: true}").await;
+    let body = scrape(&manager, "ND_nack_idle").await;
+    assert!(
+        !body.contains("livekit_nack_total"),
+        "no HELP, TYPE or series before the first child: {body}"
+    );
+    manager
+        .create_room(
+            RoomKey::new(ProjectId::local(), "nack-room"),
+            rtc_runtime::CreateRoomOptions::default(),
+        )
+        .await
+        .unwrap();
+    let live = manager.node_stats();
+    assert_eq!(
+        (live.nacks_incoming, live.nacks_outgoing),
+        (0, 0),
+        "a room without NACK feedback must not pre-seed a direction"
+    );
+    let body = scrape(&manager, "ND_nack_idle").await;
+    assert!(
+        !body.contains("livekit_nack_total"),
+        "an empty room is still no child: {body}"
+    );
+    assert!(
+        !body.contains("NACKs in active rooms"),
+        "the retired active-room gauge help must be gone: {body}"
+    );
+    manager.close_all().await;
+    let closed = manager.node_stats();
+    assert_eq!(
+        (closed.rooms, closed.nacks_incoming, closed.nacks_outgoing),
+        (0, 0, 0)
+    );
+    let body = scrape(&manager, "ND_nack_idle").await;
+    assert!(
+        !body.contains("livekit_nack_total"),
+        "closing the room cannot conjure a child: {body}"
+    );
+    net.shutdown_and_wait().await;
+}

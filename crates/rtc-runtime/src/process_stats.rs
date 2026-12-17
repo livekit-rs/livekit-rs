@@ -73,13 +73,118 @@ impl Reporter {
             bytes_out,
             packets_in,
             packets_out,
-            nacks,
+            nacks_incoming,
+            nacks_outgoing,
             retransmit_bytes_out,
             retransmit_packets_out,
             probe_attempts,
             probe_successes,
             probe_failures,
             congestion_events
+        );
+    }
+}
+
+#[cfg(test)]
+mod nack_direction_tests {
+    use super::*;
+    use rtc_core::model::RoomInfo;
+
+    fn room() -> RoomInfo {
+        RoomInfo {
+            turn_password: String::new(),
+            sid: "RM_nack".into(),
+            name: "nack".into(),
+            empty_timeout_s: 0,
+            departure_timeout_s: 0,
+            max_participants: 0,
+            creation_time_s: 0,
+            creation_time_ms: 0,
+            metadata: String::new(),
+            num_participants: 0,
+            num_publishers: 0,
+            active_recording: false,
+            enabled_codecs: Vec::new(),
+            version: rtc_core::model::TimedVersion {
+                unix_micro: 0,
+                ticks: 0,
+            },
+        }
+    }
+
+    fn snapshot(nacks_incoming: u64, nacks_outgoing: u64) -> RoomSnapshot {
+        let info = room();
+        RoomSnapshot {
+            stored: info.clone(),
+            info,
+            participants: 0,
+            tracks_in: 0,
+            tracks_out: 0,
+            tracks_in_kinds: Default::default(),
+            tracks_out_kinds: Default::default(),
+            bytes_in: 0,
+            bytes_out: 0,
+            packets_in: 0,
+            packets_out: 0,
+            nacks_incoming,
+            nacks_outgoing,
+            retransmit_bytes_out: 0,
+            retransmit_packets_out: 0,
+            estimated_capacity_bps: 0,
+            allocated_bps: 0,
+            allocation_overshoot_bps: 0,
+            paused_video_tracks: 0,
+            probe_attempts: 0,
+            probe_successes: 0,
+            probe_failures: 0,
+            congestion_events: 0,
+        }
+    }
+
+    /// Upstream keeps the two `livekit_nack_total` directions as separate children
+    /// (`packets.go:88-93`), so each must accumulate on its own and the process totals
+    /// must survive the room that produced them. `node_stats.rs` reports the node RPC
+    /// `nack_total` as their sum, so that sum is the one number any NACK may enter.
+    #[test]
+    fn directions_accumulate_apart_and_survive_the_room() {
+        let process = ProcessStats::default();
+        let idle = process.snapshot();
+        assert_eq!(
+            (idle.nacks_incoming, idle.nacks_outgoing),
+            (0, 0),
+            "nothing is counted before the first sample"
+        );
+        let mut reporter = process.reporter();
+        reporter.sample(&snapshot(0, 7), Default::default());
+        let s = process.snapshot();
+        assert_eq!(
+            (s.nacks_incoming, s.nacks_outgoing),
+            (0, 7),
+            "a subscriber-only room must leave the publisher direction untouched"
+        );
+        reporter.sample(&snapshot(0, 7), Default::default());
+        assert_eq!(
+            process.snapshot().nacks_outgoing,
+            7,
+            "re-reporting an unchanged snapshot adds nothing"
+        );
+        reporter.sample(&snapshot(3, 9), Default::default());
+        let s = process.snapshot();
+        assert_eq!((s.nacks_incoming, s.nacks_outgoing), (3, 9));
+        assert_eq!(
+            s.nacks_incoming + s.nacks_outgoing,
+            12,
+            "the node RPC total counts each NACK once"
+        );
+        // The room ends and its snapshot is replaced by a fresh one: the deltas are
+        // saturated, so the process-lifetime totals cannot retreat.
+        let mut next = process.reporter();
+        next.sample(&snapshot(0, 0), Default::default());
+        let s = process.snapshot();
+        assert_eq!(
+            (s.nacks_incoming, s.nacks_outgoing),
+            (3, 9),
+            "removing the room must not erase traffic this process already handled"
         );
     }
 }

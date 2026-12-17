@@ -538,9 +538,14 @@ fn actual_generated_nack_is_counted_before_any_rtcp_emission_and_survives_discon
                             now + Duration::from_millis(100),
                         );
                         assert_eq!(
-                            s.engine.stats().nacks,
+                            s.engine.stats().nacks_incoming,
                             generated,
                             "terminal source sample retains generated but untransmitted NACK requests"
+                        );
+                        assert_eq!(
+                            s.engine.stats().nacks_outgoing,
+                            0,
+                            "a publisher-side NACK never advances the subscriber direction"
                         );
                         assert_eq!(
                             s.engine.stats().packets_in,

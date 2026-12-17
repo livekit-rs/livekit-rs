@@ -175,7 +175,10 @@ pub struct NodeStats {
     pub bytes_out: u64,
     pub packets_in: u64,
     pub packets_out: u64,
-    pub nacks: u64,
+    /// `livekit_nack_total` children by upstream direction literal; their sum is the
+    /// `NodeStats.nack_total` RPC field. See `EngineStats::nacks_incoming`/`nacks_outgoing`.
+    pub nacks_incoming: u64,
+    pub nacks_outgoing: u64,
     pub retransmit_bytes_out: u64,
     pub retransmit_packets_out: u64,
     pub estimated_capacity_bps: u64,

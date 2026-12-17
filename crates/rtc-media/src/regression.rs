@@ -799,8 +799,13 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
             );
             assert_eq!(terminal.packets_in, server_media.packets_in);
             assert_eq!(
-                terminal.nacks,
-                server_media.nacks_received + server_media.nacks_sent
+                terminal.nacks_incoming + terminal.nacks_outgoing,
+                server_media.nacks_received + server_media.nacks_sent,
+                "the split directions together still count each NACK event exactly once"
+            );
+            assert_eq!(
+                terminal.nacks_outgoing, server_media.nacks_received,
+                "subscriber NACKs are held only by the `outgoing` counter"
             );
             assert!(terminal.bytes_out >= stats.bytes_out);
             assert_eq!(
@@ -9780,8 +9785,14 @@ fn three_layer_srtp_quality_and_padding(
         assert_eq!(up.nacks_sent, peer_nack_received);
         assert_eq!(down.nacks_received, peer_nack_sent);
         assert_eq!(
-            engine.stats().nacks,
-            up.nacks_sent + up.nacks_received + down.nacks_sent + down.nacks_received
+            engine.stats().nacks_incoming + engine.stats().nacks_outgoing,
+            up.nacks_sent + up.nacks_received + down.nacks_sent + down.nacks_received,
+            "the split directions together still count each NACK event exactly once"
+        );
+        assert_eq!(
+            engine.stats().nacks_outgoing,
+            up.nacks_received + down.nacks_received,
+            "NACKs arriving on either transport are attributed to `outgoing` alone"
         );
     }
     let actual_padding = engine.transports[&sub_tid].rtc.media_traffic_stats();

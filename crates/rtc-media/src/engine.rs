@@ -78,8 +78,14 @@ pub struct EngineStats {
     pub raw_bytes_out: u64,
     pub raw_packets_in: u64,
     pub raw_packets_out: u64,
-    /// NACKs received from subscribers (egress stats).
-    pub nacks: u64,
+    /// NACKs the engine generated for streams it receives, i.e. sent to publishers.
+    /// Upstream `livekit_nack_total{direction="incoming"}` (`telemetry/stats.go:67-70`,
+    /// counted per sequence number at `buffer/buffer_base.go:1600-1607`).
+    pub nacks_incoming: u64,
+    /// NACKs the engine received from subscribers, i.e. requests for its egress.
+    /// Upstream `livekit_nack_total{direction="outgoing"}`, per sequence number including
+    /// repeats (`downtrack.go:2154-2160`, applied at `:2202`).
+    pub nacks_outgoing: u64,
     /// PLIs the engine requested from publishers.
     pub plis: u64,
     pub estimated_capacity_bps: u64,
@@ -900,11 +906,8 @@ impl MediaEngine {
             raw_bytes_out: self.io.bytes_out,
             raw_packets_in: self.io.packets_in,
             raw_packets_out: self.io.packets_out,
-            nacks: self
-                .receiver_traffic
-                .accepted
-                .nacks_sent
-                .saturating_add(traffic.nacks_received),
+            nacks_incoming: self.receiver_traffic.accepted.nacks_sent,
+            nacks_outgoing: traffic.nacks_received,
             plis: self.io.plis,
             estimated_capacity_bps: self
                 .transports
