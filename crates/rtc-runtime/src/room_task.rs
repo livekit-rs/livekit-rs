@@ -21,7 +21,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::Instrument;
 
 use crate::api::{
-    AgentDispatchOptions, AgentDispatchRecord, ApiError, ParticipantUpdate, SessionHandle,
+    AgentDispatchOptions, AgentDispatchRecord, AgentJobRecord, ApiError, ParticipantUpdate,
+    SessionHandle,
 };
 use crate::net::{
     InboundPacket, LocalCandidate as NetCandidate, NetProto, NetRouter, NetSender, SrflxGather,
@@ -112,6 +113,15 @@ pub(crate) enum ApiCall {
         String,
         oneshot::Sender<Result<AgentDispatchRecord, ApiError>>,
     ),
+    /// The bridge reports one launch's single terminal outcome — success, launch
+    /// failure, cancellation, no worker group, or dropped at the bridge. Clears
+    /// the actor's in-flight registration so the dispatch can finish or a deferred
+    /// delete can complete. Fire-and-forget: no reply channel.
+    AgentLaunchSettled {
+        room_sid: RoomSid,
+        dispatch_id: String,
+        launch_id: u64,
+    },
 }
 
 pub(crate) enum RoomInput {
@@ -280,6 +290,20 @@ pub(crate) struct RoomTask {
     agent_events: crate::api::AgentEventSender,
     agent_publishers: HashSet<ParticipantSid>,
     agent_outbox: RefCell<VecDeque<crate::api::AgentWorkEvent>>,
+    /// Per-dispatch in-flight launch ids, mirroring Go's `agentDispatch.pending`
+    /// (`room.go:177`). Registered synchronously at launch emit (only when the
+    /// effect is actually queued) and cleared by the bridge's per-launch settle.
+    /// A dispatch holding any entry is not finished (`hasPendingJobs`,
+    /// `room.go:210`), so the cap cannot evict it.
+    agent_inflight: BTreeMap<String, HashSet<u64>>,
+    /// Dispatches deleted while launches were still in flight. The record moves
+    /// here so an already-emitted launch's commit still finds it — Go's delete
+    /// goroutine holds the dispatch object past map removal (`room.go:942`) — but
+    /// the dispatch is invisible to List, the cap count, and eviction. Dropped
+    /// once the last in-flight launch settles.
+    agent_draining: BTreeMap<String, AgentDispatchRecord>,
+    /// Monotonic source of [`AgentLaunch::launch_id`](crate::api::AgentLaunch).
+    agent_launch_seq: u64,
     inbox_tx: mpsc::Sender<RoomInput>,
     inbox: mpsc::Receiver<RoomInput>,
     packet_tx: mpsc::Sender<InboundPacket>,
@@ -342,6 +366,9 @@ impl RoomTask {
             agent_events: Arc::new(Mutex::new(None)),
             agent_publishers: HashSet::new(),
             agent_outbox: RefCell::new(VecDeque::new()),
+            agent_inflight: BTreeMap::new(),
+            agent_draining: BTreeMap::new(),
+            agent_launch_seq: 0,
             inbox_tx,
             inbox,
             packet_tx,
@@ -1032,10 +1059,7 @@ impl RoomTask {
             } => {
                 let result = if self.room.is_closed() || self.room.info().sid != room_sid {
                     Err(ApiError::NotFound("room generation changed".into()))
-                } else if let Some(dispatch) = self.agent_dispatches.get_mut(&job.dispatch_id) {
-                    if !dispatch.jobs.iter().any(|old| old.id == job.id) {
-                        dispatch.jobs.push(*job);
-                    }
+                } else if self.record_committed_job(*job) {
                     Ok(())
                 } else {
                     Err(ApiError::NotFound("dispatch ID not found".into()))
@@ -1058,15 +1082,51 @@ impl RoomTask {
                     .agent_dispatches
                     .remove(&id)
                     .ok_or_else(|| ApiError::NotFound("dispatch ID not found".into()));
-                if result.is_ok() {
+                if let Ok(record) = result.as_ref() {
                     self.emit_agent_work(crate::api::AgentWorkEvent::DeleteDispatch {
                         key: self.room.key().clone(),
                         room_sid: self.room.info().sid,
-                        dispatch_id: id,
+                        dispatch_id: id.clone(),
                     });
+                    // Align with Go (room.go:921): the dispatch leaves the visible
+                    // map immediately and the call returns now, freeing its cap
+                    // slot. But an in-flight launch's commit must still find the
+                    // record (Go's delete goroutine holds the dispatch object past
+                    // removal), so park it for the bridge's settle to drain. Never
+                    // block the room loop waiting on the bridge here.
+                    if self
+                        .agent_inflight
+                        .get(&id)
+                        .is_some_and(|pending| !pending.is_empty())
+                    {
+                        self.agent_draining.insert(id.clone(), record.clone());
+                    }
                 }
                 self.project_directory();
                 let _ = reply.send(result);
+            }
+            ApiCall::AgentLaunchSettled {
+                room_sid,
+                dispatch_id,
+                launch_id,
+            } => {
+                if self.room.info().sid != room_sid {
+                    return;
+                }
+                let drained = match self.agent_inflight.get_mut(&dispatch_id) {
+                    Some(pending) => {
+                        pending.remove(&launch_id);
+                        pending.is_empty()
+                    }
+                    None => true,
+                };
+                if drained {
+                    self.agent_inflight.remove(&dispatch_id);
+                    // A deferred delete completes once its last in-flight launch
+                    // settles: the parked record then leaves the drain (Go's delete
+                    // goroutine finishes after waitForPendingJobs, room.go:943).
+                    self.agent_draining.remove(&dispatch_id);
+                }
             }
         }
     }
@@ -1123,7 +1183,7 @@ impl RoomTask {
     fn oldest_finished_dispatch_id(&self) -> Option<String> {
         self.agent_dispatches
             .values()
-            .filter(|record| Self::dispatch_is_finished(record))
+            .filter(|record| self.dispatch_is_finished(record))
             .min_by_key(|record| record.created_at_ns)
             .map(|record| record.id.clone())
     }
@@ -1132,12 +1192,38 @@ impl RoomTask {
     /// at least one job, none pending, and every job is a room job (`JT_ROOM` = 0)
     /// that has ended (`JS_SUCCESS` = 2 / `JS_FAILED` = 3). A dispatch with
     /// publisher/participant jobs launches per new participant, so never finishes.
-    fn dispatch_is_finished(record: &AgentDispatchRecord) -> bool {
+    /// The in-flight set mirrors Go's `hasPendingJobs` (`room.go:210`): an emitted
+    /// launch whose terminal result the bridge has not yet reported keeps the
+    /// dispatch unfinishable, so the cap cannot evict it out from under the launch.
+    fn dispatch_is_finished(&self, record: &AgentDispatchRecord) -> bool {
         !record.jobs.is_empty()
+            && self
+                .agent_inflight
+                .get(&record.id)
+                .is_none_or(HashSet::is_empty)
             && record
                 .jobs
                 .iter()
                 .all(|job| job.job_type == 0 && matches!(job.state.status, 2 | 3))
+    }
+
+    /// Append a committed job to its dispatch, whether the dispatch is still live or
+    /// parked in the drain after a delete-with-in-flight-launch. Returns `false` only
+    /// when no such dispatch exists (the caller maps that to `NotFound`).
+    fn record_committed_job(&mut self, job: AgentJobRecord) -> bool {
+        if let Some(dispatch) = self.agent_dispatches.get_mut(&job.dispatch_id) {
+            if !dispatch.jobs.iter().any(|old| old.id == job.id) {
+                dispatch.jobs.push(job);
+            }
+            return true;
+        }
+        if let Some(dispatch) = self.agent_draining.get_mut(&job.dispatch_id) {
+            if !dispatch.jobs.iter().any(|old| old.id == job.id) {
+                dispatch.jobs.push(job);
+            }
+            return true;
+        }
+        false
     }
 
     fn insert_agent_dispatch(&mut self, options: AgentDispatchOptions) -> AgentDispatchRecord {
@@ -1333,7 +1419,7 @@ impl RoomTask {
                         self.emit_agent_work(crate::api::AgentWorkEvent::RoomClosed {
                             key: self.room.key().clone(),
                             room_sid: room.sid.clone(),
-                        })
+                        });
                     }
                     _ => {}
                 }
@@ -1361,7 +1447,10 @@ impl RoomTask {
     pub(crate) fn set_agent_event_sender(&mut self, sender: crate::api::AgentEventSender) {
         self.agent_events = sender;
     }
-    fn emit_agent_work(&self, event: crate::api::AgentWorkEvent) {
+    /// Queue an agent effect. Returns `false` when no bridge is attached, so the
+    /// effect is dropped rather than silently lost — callers that registered
+    /// in-flight state must only do so on a `true` result (the send-failure case).
+    fn emit_agent_work(&self, event: crate::api::AgentWorkEvent) -> bool {
         if self
             .agent_events
             .lock()
@@ -1369,6 +1458,9 @@ impl RoomTask {
             .is_some()
         {
             self.agent_outbox.borrow_mut().push_back(event);
+            true
+        } else {
+            false
         }
     }
     /// A completed owner turn drains before consuming more control input. The
@@ -1396,7 +1488,7 @@ impl RoomTask {
         }
     }
     fn launch_agent_targets(
-        &self,
+        &mut self,
         only: Option<&AgentDispatchRecord>,
         participant: Option<ParticipantInfo>,
         job_type: i32,
@@ -1408,19 +1500,31 @@ impl RoomTask {
         }) {
             return;
         }
-        let targets = only
-            .map(|d| vec![d])
-            .unwrap_or_else(|| self.agent_dispatches.values().collect());
+        let targets: Vec<AgentDispatchRecord> = only
+            .map(|d| vec![d.clone()])
+            .unwrap_or_else(|| self.agent_dispatches.values().cloned().collect());
         for dispatch in targets {
-            self.emit_agent_work(crate::api::AgentWorkEvent::Launch(Box::new(
+            self.agent_launch_seq = self.agent_launch_seq.wrapping_add(1);
+            let launch_id = self.agent_launch_seq;
+            let emitted = self.emit_agent_work(crate::api::AgentWorkEvent::Launch(Box::new(
                 crate::api::AgentLaunch {
                     key: self.room.key().clone(),
                     room: self.room.info(),
                     dispatch: dispatch.clone(),
                     participant: participant.clone(),
                     job_type,
+                    launch_id,
                 },
             )));
+            // Register only when the effect was actually queued. With no bridge
+            // attached nothing will ever settle it, so a registration would leak
+            // and block the cap forever (the send-failure case).
+            if emitted {
+                self.agent_inflight
+                    .entry(dispatch.id.clone())
+                    .or_default()
+                    .insert(launch_id);
+            }
         }
     }
 
@@ -2501,6 +2605,435 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "an invalid nonempty list is skipped, not converted to an unnamed default"
+        );
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    /// A committed, ended `JT_ROOM` job (`JS_SUCCESS` = 2) for `dispatch_id`, the
+    /// same fixture shape the cap/eviction tests use.
+    fn ended_room_job(dispatch_id: &str, room: RoomInfo) -> AgentJobRecord {
+        AgentJobRecord {
+            id: format!("AJ_{dispatch_id}"),
+            dispatch_id: dispatch_id.into(),
+            job_type: 0,
+            room,
+            participant: None,
+            namespace: String::new(),
+            metadata: String::new(),
+            agent_name: String::new(),
+            deployment: String::new(),
+            attributes: BTreeMap::new(),
+            enable_recording: false,
+            enable_redaction: false,
+            state: crate::api::AgentJobState {
+                status: 2,
+                error: String::new(),
+                started_at_ns: 1,
+                ended_at_ns: 1,
+                updated_at_ns: 1,
+                participant_identity: String::new(),
+                worker_id: "AW_fixture".into(),
+                agent_id: String::new(),
+            },
+        }
+    }
+
+    /// Drain the next agent event and return its dispatch id and launch id.
+    async fn next_launch(
+        receiver: &mut mpsc::Receiver<crate::api::AgentWorkEvent>,
+    ) -> (String, u64) {
+        match tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("agent event within 2s")
+            .expect("agent channel open")
+        {
+            crate::api::AgentWorkEvent::Launch(work) => (work.dispatch.id.clone(), work.launch_id),
+            other => panic!("expected an agent launch, got {other:?}"),
+        }
+    }
+
+    /// SPEC-0079 U1b §8 item 1 (divergence A, FIXED): at the cap, a dispatch that
+    /// carries a committed ended room job AND an emitted-but-unsettled launch must
+    /// NOT be evicted — the create is rejected and the dispatch is kept (Go scenario
+    /// 1, `hasPendingJobs` protects the cap). Once the launch settles the dispatch
+    /// becomes finished and evictable.
+    #[tokio::test]
+    async fn in_flight_launch_blocks_cap_eviction_until_settled() {
+        let (manager, net) = dispatch_manager_with_limit(1).await;
+        let (events, mut receiver) = mpsc::channel(ROOM_INBOX);
+        manager.attach_agent_events(events).unwrap();
+        let key = RoomKey::new(ProjectId::local(), "inflight-evict");
+        let room = manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        // The automatic default dispatch's creation launch is emitted but unsettled.
+        let (default_id, launch_id) = next_launch(&mut receiver).await;
+        // Commit an ended room job so the stored jobs are all finished; the only
+        // thing left blocking finished-ness is the in-flight launch.
+        manager
+            .commit_agent_job(
+                &key,
+                room.sid.clone(),
+                ended_room_job(&default_id, room.clone()),
+            )
+            .await
+            .unwrap();
+        // At the cap with the launch still in flight, the create is rejected and the
+        // protected dispatch is kept.
+        assert!(
+            matches!(
+                manager
+                    .create_agent_dispatch(
+                        &key,
+                        AgentDispatchOptions {
+                            id: "AD_second".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+                Err(ApiError::ResourceExhausted(_))
+            ),
+            "an in-flight launch must block cap eviction"
+        );
+        assert!(
+            manager
+                .list_agent_dispatches(&key, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|d| d.id == default_id),
+            "the protected dispatch is kept"
+        );
+        // Settle the in-flight launch: the dispatch is now finished and evictable.
+        manager
+            .notify_agent_launch_settled(&key, room.sid.clone(), default_id.clone(), launch_id)
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .create_agent_dispatch(
+                    &key,
+                    AgentDispatchOptions {
+                        id: "AD_second".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_ok(),
+            "a settled in-flight launch frees the dispatch for eviction"
+        );
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    /// SPEC-0079 U1b §8 item 2 (divergence B, FIXED): deleting a dispatch while a
+    /// launch is in flight makes it invisible immediately and returns, but the
+    /// in-flight launch's commit still succeeds (the record is parked for the drain)
+    /// instead of returning `NotFound`; once the launch settles the parked record is
+    /// gone. Mirrors Go scenario 2 (`waitForPendingJobs` then terminate, no orphan).
+    #[tokio::test]
+    async fn delete_during_in_flight_launch_parks_dispatch_for_commit() {
+        let (manager, net) = dispatch_manager_with_limit(2).await;
+        let (events, mut receiver) = mpsc::channel(ROOM_INBOX);
+        manager.attach_agent_events(events).unwrap();
+        let key = RoomKey::new(ProjectId::local(), "delete-inflight");
+        let room = manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        let (default_id, launch_id) = next_launch(&mut receiver).await;
+        // Delete while the creation launch is in flight: invisible + return now.
+        let deleted = manager
+            .delete_agent_dispatch(&key, &default_id)
+            .await
+            .unwrap();
+        assert_eq!(deleted.id, default_id);
+        assert!(
+            manager
+                .list_agent_dispatches(&key, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a deleted dispatch is invisible immediately"
+        );
+        // The in-flight launch's commit still lands (parked for the drain), not NotFound.
+        manager
+            .commit_agent_job(
+                &key,
+                room.sid.clone(),
+                ended_room_job(&default_id, room.clone()),
+            )
+            .await
+            .expect("a deleted-but-draining dispatch must accept its in-flight job");
+        // Settling the last in-flight launch drops the parked record.
+        manager
+            .notify_agent_launch_settled(&key, room.sid.clone(), default_id.clone(), launch_id)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                manager
+                    .commit_agent_job(
+                        &key,
+                        room.sid.clone(),
+                        ended_room_job(&default_id, room.clone())
+                    )
+                    .await,
+                Err(ApiError::NotFound(_))
+            ),
+            "the parked record is gone once the launch settles"
+        );
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    /// SPEC-0079 U1b §8 item 8 (concurrency): a dispatch carrying TWO in-flight
+    /// launches is protected until BOTH settle, so the cap cannot evict it out from
+    /// under the later launch. Re-creating the same dispatch id takes the replace
+    /// path but still re-launches (`insert_agent_dispatch` always launches), so two
+    /// unique launch ids accumulate under one dispatch. Settling one leaves the other
+    /// in flight and the create stays rejected; only after both drain does it succeed.
+    #[tokio::test]
+    async fn two_in_flight_launches_on_one_dispatch_drain_independently() {
+        let (manager, net) = dispatch_manager_with_limit(1).await;
+        let (events, mut receiver) = mpsc::channel(ROOM_INBOX);
+        manager.attach_agent_events(events).unwrap();
+        let key = RoomKey::new(ProjectId::local(), "concurrent-launches");
+        let room = manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        let (dispatch_id, first) = next_launch(&mut receiver).await;
+        // Re-create the same dispatch id: the replace re-launches under one dispatch
+        // id, accumulating a second in-flight launch id on the same record.
+        let replaced = manager
+            .create_agent_dispatch(
+                &key,
+                AgentDispatchOptions {
+                    id: dispatch_id.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced.id, dispatch_id);
+        let (relaunched_id, second) = next_launch(&mut receiver).await;
+        assert_eq!(relaunched_id, dispatch_id);
+        assert_ne!(first, second, "each launch carries a unique id");
+        // Commit an ended room job so the in-flight set is the only blocker to finish.
+        manager
+            .commit_agent_job(
+                &key,
+                room.sid.clone(),
+                ended_room_job(&dispatch_id, room.clone()),
+            )
+            .await
+            .unwrap();
+        // Both launches in flight: the cap cannot evict the protected dispatch.
+        assert!(
+            matches!(
+                manager
+                    .create_agent_dispatch(
+                        &key,
+                        AgentDispatchOptions {
+                            id: "AD_second".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+                Err(ApiError::ResourceExhausted(_))
+            ),
+            "two in-flight launches must block cap eviction"
+        );
+        // Settle ONE launch: the other is still in flight, so the dispatch stays protected.
+        manager
+            .notify_agent_launch_settled(&key, room.sid.clone(), dispatch_id.clone(), first)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                manager
+                    .create_agent_dispatch(
+                        &key,
+                        AgentDispatchOptions {
+                            id: "AD_second".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+                Err(ApiError::ResourceExhausted(_))
+            ),
+            "settling one of two in-flight launches must not free the dispatch"
+        );
+        // Settle the SECOND launch: the dispatch is now finished and evictable.
+        manager
+            .notify_agent_launch_settled(&key, room.sid.clone(), dispatch_id.clone(), second)
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .create_agent_dispatch(
+                    &key,
+                    AgentDispatchOptions {
+                        id: "AD_second".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_ok(),
+            "both launches drained, the dispatch is evictable"
+        );
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    /// SPEC-0079 U1b §8 (no consumer / send failure): the in-flight registration must
+    /// only exist for a launch something can actually settle. With no agent bridge
+    /// attached, `emit_agent_work` returns `false` and nothing is registered, so the
+    /// dispatch can still finish and give up its cap slot. Had the actor registered
+    /// anyway, no settle could ever arrive and the cap would reject every create that
+    /// Go satisfies by evicting the ended dispatch.
+    #[tokio::test]
+    async fn launch_without_a_bridge_is_never_registered_in_flight() {
+        let (manager, net) = dispatch_manager_with_limit(1).await;
+        // Deliberately no `attach_agent_events`: this room has no agent consumer.
+        let key = RoomKey::new(ProjectId::local(), "no-bridge");
+        let room = manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        let default_id = manager
+            .list_agent_dispatches(&key, None)
+            .await
+            .unwrap()
+            .remove(0)
+            .id;
+        manager
+            .commit_agent_job(
+                &key,
+                room.sid.clone(),
+                ended_room_job(&default_id, room.clone()),
+            )
+            .await
+            .unwrap();
+        let created = manager
+            .create_agent_dispatch(
+                &key,
+                AgentDispatchOptions {
+                    id: "AD_second".into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            created.is_ok(),
+            "an unattachable launch must not pin the dispatch: {created:?}"
+        );
+        let kept = manager.list_agent_dispatches(&key, None).await.unwrap();
+        assert_eq!(
+            kept.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            vec!["AD_second"],
+            "the finished dispatch gave up its slot to the new one"
+        );
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    /// KNOWN PARITY GAP, reported separately and deliberately NOT changed by the U1b
+    /// in-flight/cap fix: finished-ness here is decided by job status alone, while Go
+    /// also consults whether the agent participant is still in the room. Verified
+    /// against the real upstream methods in
+    /// `u1b-go-verify-20261216/oracle-copy/pkg/rtc/room_u1b_identity_jtroom_test.go`
+    /// (`isAgentJobEndedLocked`, room.go:2059-2069): for a job carrying a non-empty
+    /// `ParticipantIdentity` Go IGNORES the status and asks
+    /// `agentParticpants[identity]` instead, and there is no such presence table in
+    /// this actor. Empty-identity room jobs -- the shape every other cap test here
+    /// uses -- agree, which is why the status-only rule is safe for them. Pinned so
+    /// the divergence stays visible rather than being mistaken for fixed behaviour.
+    ///
+    /// Direction 1: the agent is still in the room and the job says success. Go keeps
+    /// the dispatch (un-ended, not evictable); Rust finishes and evicts it.
+    #[tokio::test]
+    async fn present_agent_identity_does_not_hold_a_room_job_in_rust() {
+        let (manager, net) = dispatch_manager_with_limit(1).await;
+        let (events, mut receiver) = mpsc::channel(ROOM_INBOX);
+        manager.attach_agent_events(events).unwrap();
+        let key = RoomKey::new(ProjectId::local(), "identity-present");
+        let room = manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        let (dispatch_id, launch_id) = next_launch(&mut receiver).await;
+        manager
+            .notify_agent_launch_settled(&key, room.sid.clone(), dispatch_id.clone(), launch_id)
+            .await
+            .unwrap();
+        let mut job = ended_room_job(&dispatch_id, room.clone());
+        job.state.participant_identity = "agent-x".into();
+        manager
+            .commit_agent_job(&key, room.sid.clone(), job)
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .create_agent_dispatch(
+                    &key,
+                    AgentDispatchOptions {
+                        id: "AD_second".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_ok(),
+            "Rust evicts a successful identity-carrying room job although its agent is \
+             still present, where Go keeps it"
+        );
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    /// Direction 2 of the same reported gap: the agent has left the room but the job
+    /// never reached a terminal status. Go considers it ended and would free the slot;
+    /// Rust keeps it un-finished and rejects the create.
+    #[tokio::test]
+    async fn departed_agent_identity_does_not_end_a_running_room_job_in_rust() {
+        let (manager, net) = dispatch_manager_with_limit(1).await;
+        let (events, mut receiver) = mpsc::channel(ROOM_INBOX);
+        manager.attach_agent_events(events).unwrap();
+        let key = RoomKey::new(ProjectId::local(), "identity-departed");
+        let room = manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        let (dispatch_id, launch_id) = next_launch(&mut receiver).await;
+        manager
+            .notify_agent_launch_settled(&key, room.sid.clone(), dispatch_id.clone(), launch_id)
+            .await
+            .unwrap();
+        let mut job = ended_room_job(&dispatch_id, room.clone());
+        job.state.participant_identity = "agent-gone".into();
+        job.state.status = 1;
+        manager
+            .commit_agent_job(&key, room.sid.clone(), job)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                manager
+                    .create_agent_dispatch(
+                        &key,
+                        AgentDispatchOptions {
+                            id: "AD_second".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+                Err(ApiError::ResourceExhausted(_))
+            ),
+            "Rust keeps a still-running identity-carrying job un-finished, where Go \
+             would have ended it once the agent left"
         );
         manager.close_all().await;
         net.shutdown();

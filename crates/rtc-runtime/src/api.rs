@@ -105,6 +105,12 @@ pub struct AgentLaunch {
     pub dispatch: AgentDispatchRecord,
     pub participant: Option<ParticipantInfo>,
     pub job_type: i32,
+    /// Unique per emitted launch. The room task registers it in the dispatch's
+    /// in-flight set at emit time and the bridge echoes it back on the launch's
+    /// single terminal result, mirroring Go's `jobsLaunching()` pending channel
+    /// (room.go:196). Keyed by launch, not job: one launch fans out to one job per
+    /// worker group, so a per-job key would clear on the first assignment.
+    pub launch_id: u64,
 }
 
 #[derive(Clone, Debug)]

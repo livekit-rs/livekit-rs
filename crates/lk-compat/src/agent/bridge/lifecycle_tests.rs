@@ -17,6 +17,10 @@ fn context(receipt: Arc<()>, room_sid: &str) -> Launch {
             deployment: String::new(),
         },
         _receipt: receipt,
+        // These tests probe the per-dispatch receipt only; the per-launch settle
+        // receipt is a throwaway that drops with the Launch (never registered in
+        // `launch_settle_receipts`, so no settle is ever reported).
+        _settle_receipt: Arc::new(()),
     }
 }
 

@@ -511,6 +511,28 @@ impl RoomManager {
         rx.await
             .map_err(|_| ApiError::NotFound(ROOM_NOT_FOUND.into()))?
     }
+    /// Report one launch's terminal outcome to its room generation so the actor can
+    /// clear the in-flight registration (and complete a deferred delete). The bridge
+    /// calls this exactly once per emitted launch; fire-and-forget, no reply.
+    pub async fn notify_agent_launch_settled(
+        &self,
+        key: &RoomKey,
+        room_sid: RoomSid,
+        dispatch_id: String,
+        launch_id: u64,
+    ) -> Result<(), ApiError> {
+        let inbox = self
+            .inbox(key)
+            .ok_or_else(|| ApiError::NotFound(ROOM_NOT_FOUND.into()))?;
+        inbox
+            .send(RoomInput::Api(ApiCall::AgentLaunchSettled {
+                room_sid,
+                dispatch_id,
+                launch_id,
+            }))
+            .await
+            .map_err(|_| ApiError::NotFound(ROOM_NOT_FOUND.into()))
+    }
     pub async fn agent_participant_scope(
         &self,
         key: &RoomKey,

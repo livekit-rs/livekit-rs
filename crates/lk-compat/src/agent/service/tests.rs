@@ -1013,3 +1013,140 @@ async fn terminated_agent_waits_for_actual_signal_closed_after_output_slot_retir
     manager.close_all().await;
     net.shutdown();
 }
+
+/// SPEC-0079 U1b §8 (dual-side real-service integration). Go removes the dispatch
+/// from the visible map and returns at once, then its delete goroutine waits for the
+/// pending launch and terminates the job it produced (`waitForPendingJobs`,
+/// room.go:943). Verified against the real oracle by
+/// `u1b-go-verify-20261216/oracle-copy/pkg/rtc/room_u1b_pending_launch_test.go`.
+///
+/// With the actual bridge and a real worker here: deleting while the launch is still
+/// in flight keeps the immediate-invisible/return-now contract, a late commit of that
+/// launch is accepted by the parked record instead of orphaning with `NotFound` (the
+/// original bug) without becoming visible again, the job the launch produces is still
+/// terminated, and the parked record is released only when the bridge reports the
+/// settle -- so that release is also the proof that `AgentLaunchSettled` is wired end
+/// to end instead of pinning the dispatch forever.
+#[tokio::test(start_paused = true)]
+async fn delete_during_in_flight_launch_terminates_late_job_and_drains() {
+    let (manager, net, service, mut outgoing) = fixture().await;
+    let key = RoomKey::new(ProjectId::local(), "delete-in-flight-e2e");
+    let room = manager
+        .create_room(key.clone(), Default::default())
+        .await
+        .unwrap();
+    manager
+        .create_agent_dispatch(
+            &key,
+            AgentDispatchOptions {
+                id: "AD_inflight".into(),
+                agent_name: "fixture-agent".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let offer = receive(&mut outgoing).await;
+    let Some(pb::server_message::Message::Availability(availability)) = offer.message.message
+    else {
+        panic!("availability required")
+    };
+    let job = availability.job.unwrap();
+    offer.written.send(Ok(())).unwrap();
+    // Delete while the launch is genuinely in flight: no assignment has been written
+    // and the worker has not answered availability yet.
+    let deleted = manager
+        .delete_agent_dispatch(&key, "AD_inflight")
+        .await
+        .unwrap();
+    assert_eq!(deleted.id, "AD_inflight");
+    assert!(
+        manager
+            .list_agent_dispatches(&key, Some("AD_inflight"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "a deleted dispatch is invisible immediately, before its launch settles"
+    );
+    // A late commit from that still-unscheduled launch must land in the parked record
+    // rather than orphaning with `NotFound` (Go's delete goroutine keeps the dispatch
+    // object past its removal from the map). Probed here, before availability is
+    // answered, so no settle could possibly have reached the actor yet.
+    let late = || rtc_runtime::api::AgentJobRecord {
+        id: "AJ_probe".into(),
+        dispatch_id: "AD_inflight".into(),
+        job_type: 0,
+        room: room.clone(),
+        participant: None,
+        namespace: String::new(),
+        metadata: String::new(),
+        agent_name: "fixture-agent".into(),
+        deployment: String::new(),
+        attributes: Default::default(),
+        enable_recording: false,
+        enable_redaction: false,
+        state: rtc_runtime::api::AgentJobState {
+            status: 2,
+            error: String::new(),
+            started_at_ns: 1,
+            ended_at_ns: 1,
+            updated_at_ns: 1,
+            participant_identity: "inflight-agent".into(),
+            worker_id: "AW_fixture".into(),
+            agent_id: String::new(),
+        },
+    };
+    manager
+        .commit_agent_job(&key, room.sid.clone(), late())
+        .await
+        .expect("a deleted-but-draining dispatch must accept its in-flight job");
+    assert!(
+        manager
+            .list_agent_dispatches(&key, Some("AD_inflight"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "parking for the drain must not make the deleted dispatch visible again"
+    );
+    service
+        .registry
+        .availability(
+            "AW_fixture",
+            pb::AvailabilityResponse {
+                job_id: job.id.clone(),
+                available: true,
+                participant_identity: "inflight-agent".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let assignment = receive(&mut outgoing).await;
+    assignment.written.send(Ok(())).unwrap();
+    let termination = tokio::time::timeout(Duration::from_secs(20), outgoing.recv())
+        .await
+        .expect("the late job of a deleted in-flight launch must still be terminated")
+        .unwrap();
+    assert!(
+        matches!(termination.message.message,Some(pb::server_message::Message::Termination(t)) if t.job_id==job.id),
+        "termination must target the exact late job, not a placeholder"
+    );
+    termination.written.send(Ok(())).unwrap();
+    // Only the bridge's settle report releases the parked record.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if manager
+                .commit_agent_job(&key, room.sid.clone(), late())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the parked dispatch must be gone once the in-flight launch settles");
+    service.shutdown().await;
+    manager.close_all().await;
+    net.shutdown();
+}

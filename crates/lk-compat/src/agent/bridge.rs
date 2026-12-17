@@ -31,6 +31,18 @@ struct Launch {
     // Named with the leading underscore because the refcount, not a read of the
     // field, is what the `launch_receipts` probes observe.
     _receipt: Arc<()>,
+    // Per-launch in-flight receipt (one per emitted `AgentLaunch`, mirroring Go's
+    // `jobsLaunching()` pending channel). Every job this launch fans out to clones
+    // it; when the last clone drops the actor is notified the launch settled. Also
+    // underscore-prefixed: only the refcount is read, by the settle probe.
+    _settle_receipt: Arc<()>,
+}
+/// One emitted launch awaiting its single terminal settle report to the actor.
+struct PendingSettle {
+    receipt: Arc<()>,
+    key: RoomKey,
+    room_sid: RoomSid,
+    dispatch_id: String,
 }
 #[derive(Clone)]
 struct Assigned {
@@ -63,6 +75,11 @@ pub(super) struct Bridge {
     // The bridge retains exactly one base Arc per room-generation/dispatch.
     // Other strong owners are actual accepted discovery/launch/commit work.
     launch_receipts: HashMap<(RoomSid, String), Arc<()>>,
+    // One base Arc per emitted launch id, plus the identifiers needed to report the
+    // settle. A launch settles once its receipt's last job clone drops (or
+    // immediately when no group exists / the launch is dropped here).
+    launch_settle_receipts: HashMap<u64, PendingSettle>,
+    settles: JoinSet<()>,
     task_jobs: HashMap<tokio::task::Id, String>,
     commit_jobs: HashMap<tokio::task::Id, String>,
     committing: HashMap<String, Assigned>,
@@ -107,6 +124,8 @@ impl Bridge {
             launch_queue_limit: 4096,
             pending: HashMap::new(),
             launch_receipts: HashMap::new(),
+            launch_settle_receipts: HashMap::new(),
+            settles: JoinSet::new(),
             task_jobs: HashMap::new(),
             commit_jobs: HashMap::new(),
             committing: HashMap::new(),
@@ -184,16 +203,19 @@ impl Bridge {
         self.tasks.abort_all();
         self.commits.abort_all();
         self.cleanup.abort_all();
+        self.settles.abort_all();
         // Complete actual abort/drop receipts before returning service shutdown;
         // discovery and accepted launch ownership cannot leak into a new room.
         while self.discoveries.join_next().await.is_some() {}
         while self.tasks.join_next().await.is_some() {}
         while self.commits.join_next().await.is_some() {}
         while self.cleanup.join_next().await.is_some() {}
+        while self.settles.join_next().await.is_some() {}
         self.queue.clear();
         self.pending.clear();
         self.committing.clear();
         self.launch_receipts.clear();
+        self.launch_settle_receipts.clear();
     }
     fn cancelled(&self, context: &Launch) -> bool {
         self.closed.contains(&context.room_sid)
@@ -210,14 +232,32 @@ impl Bridge {
                     dispatch,
                     participant,
                     job_type,
+                    launch_id,
                 } = *work;
                 if self.closed.contains(&room.sid)
                     || self
                         .deleted
                         .contains(&(room.sid.clone(), dispatch.id.clone()))
                 {
+                    // Dropped at the bridge before any job existed. The actor
+                    // registered this launch at emit, so report the settle anyway
+                    // or its in-flight registration (and any deferred delete) leaks.
+                    self.spawn_settle(key, room.sid, dispatch.id, launch_id);
                     return;
                 }
+                // One base per emitted launch. The settle fires once this Arc's
+                // last job clone drops; a launch with no worker group keeps the
+                // count at one and settles on the next reap.
+                let settle_receipt = Arc::new(());
+                self.launch_settle_receipts.insert(
+                    launch_id,
+                    PendingSettle {
+                        receipt: settle_receipt.clone(),
+                        key: key.clone(),
+                        room_sid: room.sid.clone(),
+                        dispatch_id: dispatch.id.clone(),
+                    },
+                );
                 let receipt = self
                     .launch_receipts
                     .entry((room.sid.clone(), dispatch.id.clone()))
@@ -240,7 +280,12 @@ impl Bridge {
                 };
                 if let Some(cluster) = self.registry.cluster() {
                     let tx = self.discovered_tx.clone();
+                    // The task holds `settle_receipt` for its whole lifetime, so the
+                    // launch is never settled while groups are still being
+                    // discovered; each discovered job clones it again.
+                    let settle_for_jobs = settle_receipt.clone();
                     self.discoveries.spawn(async move {
+                        let _discovery = settle_receipt;
                         let mut discovery =
                             cluster.discover(dispatch.agent_name, job_type, dispatch.deployment);
                         while let Some(group) = discovery.recv().await {
@@ -254,6 +299,7 @@ impl Bridge {
                                     job,
                                     group,
                                     _receipt: receipt.clone(),
+                                    _settle_receipt: settle_for_jobs.clone(),
                                 })
                                 .await
                                 .is_err()
@@ -276,6 +322,7 @@ impl Bridge {
                             job,
                             group,
                             _receipt: receipt.clone(),
+                            _settle_receipt: settle_receipt.clone(),
                         });
                     }
                 }
@@ -416,6 +463,23 @@ impl Bridge {
             .get(&(sid.clone(), dispatch.to_owned()))
             .is_some_and(|receipt| Arc::strong_count(receipt) > 1)
     }
+    /// Report one launch's terminal outcome to the room actor. Fire-and-forget on a
+    /// dedicated set so the run loop never waits on the actor's inbox; the actor
+    /// treats the report as idempotent.
+    fn spawn_settle(
+        &mut self,
+        key: RoomKey,
+        room_sid: RoomSid,
+        dispatch_id: String,
+        launch_id: u64,
+    ) {
+        let manager = self.manager.clone();
+        self.settles.spawn(async move {
+            let _ = manager
+                .notify_agent_launch_settled(&key, room_sid, dispatch_id, launch_id)
+                .await;
+        });
+    }
     fn release_completed_dispatches(&mut self) {
         let ready = self
             .terminate_after_launch
@@ -444,6 +508,27 @@ impl Bridge {
             .retain(|sid| active.iter().any(|(room, _)| room == sid));
         self.launch_receipts
             .retain(|_, receipt| Arc::strong_count(receipt) > 1);
+        // A launch settles once its receipt's last job clone drops (base only), or
+        // immediately when it fanned out to no group. Covers launch failure,
+        // cancellation, and the no-worker-group case uniformly; the dropped-at-bridge
+        // case is settled eagerly in `runtime_event`.
+        let settled = self
+            .launch_settle_receipts
+            .iter()
+            .filter(|(_, pending)| Arc::strong_count(&pending.receipt) <= 1)
+            .map(|(launch_id, pending)| {
+                (
+                    *launch_id,
+                    pending.key.clone(),
+                    pending.room_sid.clone(),
+                    pending.dispatch_id.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (launch_id, key, room_sid, dispatch_id) in settled {
+            self.launch_settle_receipts.remove(&launch_id);
+            self.spawn_settle(key, room_sid, dispatch_id, launch_id);
+        }
     }
 }
 async fn cleanup_job(
@@ -653,3 +738,7 @@ fn to_record(job: &pb::Job) -> AgentJobRecord {
 #[cfg(test)]
 #[path = "bridge/lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+#[path = "bridge/settle_tests.rs"]
+mod settle_tests;

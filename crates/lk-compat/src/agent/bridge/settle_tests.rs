@@ -1,0 +1,341 @@
+// SPEC-0079 U1b §8 (bridge side): every emitted launch must report EXACTLY ONE
+// terminal settle to the room actor, whatever happened to it. The actor registers
+// `launch_id` as in-flight when it queues the effect, so a missing settle pins the
+// dispatch un-finished forever (the cap can never evict it) and a duplicate settle
+// would be silently tolerated by the idempotent handler -- neither is observable
+// from actor state alone. These tests therefore count the reports the bridge
+// actually emits (`Bridge::settles` is only ever appended to by `spawn_settle`, and
+// nothing in the run loop drains it, so its length is the settle report count).
+//
+// Terminal shapes covered here mirror Go's `jobsLaunching()` pending channel, which
+// closes when the LaunchJob incremental dispatcher finishes regardless of outcome:
+// no worker group (no-match), dropped before any job existed (deleted/closed), a
+// real fanned-out job still owned, several concurrent launches on one dispatch, and
+// a settle whose delivery to the actor fails.
+use super::*;
+use crate::agent::registry::{Outbound, Registration};
+use rtc_core::ids::ProjectId;
+use rtc_core::model::RoomInfo;
+use rtc_runtime::api::{AgentDispatchRecord, AgentLaunch};
+use std::time::Duration;
+
+/// A bridge wired to the real `RoomManager`, with no worker registered yet, driven
+/// by direct `runtime_event`/`reap_tombstones` calls instead of the run loop, so the
+/// settle accounting is deterministic rather than scheduling-dependent.
+fn harness(state: &crate::state::AppState) -> Bridge {
+    let (_runtime_tx, runtime_rx) = mpsc::channel(8);
+    let (_workers_tx, workers_rx) = mpsc::channel(8);
+    let (_stop, stopped) = watch::channel(false);
+    Bridge::new(
+        state.manager.clone(),
+        Registry::new(super::super::registry::Limits::default()),
+        state.tokens.clone(),
+        runtime_rx,
+        workers_rx,
+        stopped,
+        super::super::service::ServiceConfig::default(),
+        Arc::new(Mutex::new(None)),
+    )
+}
+
+fn dispatch(id: &str, agent_name: &str) -> AgentDispatchRecord {
+    AgentDispatchRecord {
+        jobs: Vec::new(),
+        id: id.into(),
+        agent_name: agent_name.into(),
+        room: "settle-room".into(),
+        metadata: String::new(),
+        restart_policy: 0,
+        deployment: String::new(),
+        attributes: std::collections::BTreeMap::new(),
+        created_at_ns: 1,
+    }
+}
+
+fn launch_event(
+    key: &RoomKey,
+    room: &RoomInfo,
+    dispatch: AgentDispatchRecord,
+    launch_id: u64,
+) -> AgentWorkEvent {
+    AgentWorkEvent::Launch(Box::new(AgentLaunch {
+        key: key.clone(),
+        room: room.clone(),
+        dispatch,
+        participant: None,
+        job_type: 0,
+        launch_id,
+    }))
+}
+
+/// A ready room worker for `agent_name`, so the non-cluster fan-out finds a group.
+fn register_worker(bridge: &mut Bridge, worker_id: &str, agent_name: &str) {
+    let registration = Registration::from_request(
+        worker_id.into(),
+        17,
+        &lk_protocol::livekit::RegisterWorkerRequest {
+            agent_name: agent_name.into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel::<Outbound>(4);
+    bridge.registry.register(registration, tx).unwrap();
+}
+
+/// No-match: the agent has no worker group, so the launch produces no job at all.
+/// The base receipt is the only owner once `runtime_event` returns, so the next reap
+/// reports exactly one settle and later reaps must report nothing more.
+#[tokio::test]
+async fn no_worker_group_launch_settles_exactly_once() {
+    let (state, net) = crate::test_support::state().await;
+    let mut bridge = harness(&state);
+    let key = RoomKey::new(ProjectId::local(), "settle-no-match");
+    let room = state
+        .manager
+        .create_room(key.clone(), Default::default())
+        .await
+        .unwrap();
+    bridge.runtime_event(launch_event(
+        &key,
+        &room,
+        dispatch("AD_a", "absent-agent"),
+        11,
+    ));
+    assert!(
+        bridge.queue.is_empty(),
+        "an agent with no registered worker fans out to no job"
+    );
+    assert!(
+        bridge.launch_settle_receipts.contains_key(&11),
+        "the emitted launch is registered before any reap"
+    );
+    assert_eq!(
+        bridge.settles.len(),
+        0,
+        "the report is emitted by a reap pass"
+    );
+    bridge.reap_tombstones();
+    assert_eq!(
+        bridge.settles.len(),
+        1,
+        "a launch that matched no worker group settles once"
+    );
+    assert!(bridge.launch_settle_receipts.is_empty());
+    bridge.reap_tombstones();
+    bridge.reap_tombstones();
+    assert_eq!(
+        bridge.settles.len(),
+        1,
+        "reaped twice more: a settled launch never settles again"
+    );
+    state.agents.shutdown().await;
+    state.manager.close_all().await;
+    net.shutdown();
+}
+
+/// Cancel before the launch is even built: the actor had already registered it, so
+/// the bridge must report the settle eagerly (it will never see a job) and must not
+/// also register a tombstone that could fire a second report.
+#[tokio::test]
+async fn launch_dropped_at_the_bridge_settles_eagerly_exactly_once() {
+    for cancel in ["deleted", "closed"] {
+        let (state, net) = crate::test_support::state().await;
+        let mut bridge = harness(&state);
+        let key = RoomKey::new(ProjectId::local(), "settle-cancelled");
+        let room = state
+            .manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        if cancel == "deleted" {
+            bridge
+                .deleted
+                .insert((room.sid.clone(), "AD_vanished".into()));
+        } else {
+            bridge.closed.insert(room.sid.clone());
+        }
+        bridge.runtime_event(launch_event(
+            &key,
+            &room,
+            dispatch("AD_vanished", "any-agent"),
+            21,
+        ));
+        assert_eq!(
+            bridge.settles.len(),
+            1,
+            "{cancel}: dropped before any job existed, so the settle is emitted inline"
+        );
+        assert!(
+            !bridge.launch_settle_receipts.contains_key(&21),
+            "{cancel}: never registered, so no second report can ever fire"
+        );
+        assert!(bridge.queue.is_empty());
+        bridge.reap_tombstones();
+        assert_eq!(
+            bridge.settles.len(),
+            1,
+            "{cancel}: the eager settle is the only one"
+        );
+        state.agents.shutdown().await;
+        state.manager.close_all().await;
+        net.shutdown();
+    }
+}
+
+/// A launch that fanned out to a real job must stay unreported while that job is
+/// owned, so the cap cannot evict the dispatch out from under it (Go's
+/// `hasPendingJobs`). It reports exactly once after the last job clone is released.
+#[tokio::test]
+async fn fanned_out_launch_waits_for_its_job_then_settles_exactly_once() {
+    let (state, net) = crate::test_support::state().await;
+    let mut bridge = harness(&state);
+    register_worker(&mut bridge, "AW_settle", "live-agent");
+    let key = RoomKey::new(ProjectId::local(), "settle-fanned-out");
+    let room = state
+        .manager
+        .create_room(key.clone(), Default::default())
+        .await
+        .unwrap();
+    bridge.runtime_event(launch_event(
+        &key,
+        &room,
+        dispatch("AD_live", "live-agent"),
+        31,
+    ));
+    assert_eq!(bridge.queue.len(), 1, "the launch fanned out to a real job");
+    assert!(
+        bridge.dispatch_launch_pending(&room.sid, "AD_live"),
+        "an accepted launch holds its dispatch pending"
+    );
+    bridge.reap_tombstones();
+    assert_eq!(
+        bridge.settles.len(),
+        0,
+        "a launch whose job is still owned must not settle early"
+    );
+    assert!(bridge.launch_settle_receipts.contains_key(&31));
+    // Releasing the queued job is what a completed/failed/aborted assignment does.
+    bridge.queue.clear();
+    bridge.reap_tombstones();
+    assert_eq!(
+        bridge.settles.len(),
+        1,
+        "once the last job clone drops the launch settles once"
+    );
+    assert!(!bridge.dispatch_launch_pending(&room.sid, "AD_live"));
+    bridge.reap_tombstones();
+    assert_eq!(bridge.settles.len(), 1, "and never twice");
+    state.agents.shutdown().await;
+    state.manager.close_all().await;
+    net.shutdown();
+}
+
+/// Concurrency: two launches under one dispatch. Retiring only the first must leave
+/// the second registered and the dispatch still pending, so neither the cap nor a
+/// deferred delete can be released before the whole batch settles.
+#[tokio::test]
+async fn concurrent_launches_on_one_dispatch_settle_independently() {
+    let (state, net) = crate::test_support::state().await;
+    let mut bridge = harness(&state);
+    register_worker(&mut bridge, "AW_pair", "pair-agent");
+    let key = RoomKey::new(ProjectId::local(), "settle-pair");
+    let room = state
+        .manager
+        .create_room(key.clone(), Default::default())
+        .await
+        .unwrap();
+    bridge.runtime_event(launch_event(
+        &key,
+        &room,
+        dispatch("AD_pair", "pair-agent"),
+        41,
+    ));
+    bridge.runtime_event(launch_event(
+        &key,
+        &room,
+        dispatch("AD_pair", "pair-agent"),
+        42,
+    ));
+    assert_eq!(bridge.queue.len(), 2);
+    assert_eq!(bridge.launch_settle_receipts.len(), 2);
+    bridge.reap_tombstones();
+    assert_eq!(bridge.settles.len(), 0, "neither launch is finished");
+    // Retire only the first job.
+    drop(bridge.queue.pop_front().expect("first queued job"));
+    bridge.reap_tombstones();
+    assert_eq!(
+        bridge.settles.len(),
+        1,
+        "the retired launch settles; the other stays in flight"
+    );
+    assert!(bridge.launch_settle_receipts.contains_key(&42));
+    assert!(
+        !bridge.launch_settle_receipts.contains_key(&41),
+        "the settled launch is removed, so it cannot settle twice"
+    );
+    assert!(
+        bridge.dispatch_launch_pending(&room.sid, "AD_pair"),
+        "the dispatch stays protected while any launch is still in flight"
+    );
+    drop(bridge.queue.pop_front().expect("second queued job"));
+    bridge.reap_tombstones();
+    assert_eq!(bridge.settles.len(), 2, "each launch reports exactly once");
+    assert!(bridge.launch_settle_receipts.is_empty());
+    assert!(!bridge.dispatch_launch_pending(&room.sid, "AD_pair"));
+    state.agents.shutdown().await;
+    state.manager.close_all().await;
+    net.shutdown();
+}
+
+/// Send failure: the settle report is removed from the tombstone table *before* it is
+/// attempted, so a room that vanished mid-launch must produce one completed attempt,
+/// no panic, and no re-arming that could leak or double-report later.
+#[tokio::test]
+async fn settle_to_a_vanished_room_attempts_once_and_is_not_rearmed() {
+    let (state, net) = crate::test_support::state().await;
+    let mut bridge = harness(&state);
+    register_worker(&mut bridge, "AW_dead", "dead-agent");
+    let key = RoomKey::new(ProjectId::local(), "settle-dead-room");
+    let room = state
+        .manager
+        .create_room(key.clone(), Default::default())
+        .await
+        .unwrap();
+    bridge.runtime_event(launch_event(
+        &key,
+        &room,
+        dispatch("AD_dead", "dead-agent"),
+        51,
+    ));
+    state.manager.delete_room(&key).await.unwrap();
+    bridge.queue.clear();
+    bridge.reap_tombstones();
+    assert_eq!(
+        bridge.settles.len(),
+        1,
+        "the settle is attempted once even though the room is gone"
+    );
+    assert!(bridge.launch_settle_receipts.is_empty());
+    // Let the report actually run: its delivery fails, and the task must finish
+    // cleanly rather than retry or poison the accounting.
+    tokio::time::timeout(Duration::from_secs(2), bridge.settles.join_next())
+        .await
+        .expect("the settle report completes without the room owner")
+        .expect("a settle report task is always reclaimed")
+        .expect("the settle task neither panics nor is aborted");
+    assert_eq!(
+        bridge.settles.len(),
+        0,
+        "the single attempt finished; nothing is queued for a retry"
+    );
+    bridge.reap_tombstones();
+    assert_eq!(
+        bridge.settles.len(),
+        0,
+        "a failed delivery is not retried and cannot leave a second report"
+    );
+    state.agents.shutdown().await;
+    state.manager.close_all().await;
+    net.shutdown();
+}
