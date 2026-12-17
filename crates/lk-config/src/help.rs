@@ -391,6 +391,33 @@ mod tests {
             "   {left}{}generated (default: 2048) [$LIVEKIT_LIMIT_MAX_LK_ATTRIBUTES_SIZE]",
             " ".repeat(pad)
         ));
+        // SPEC-0079 U1c — the sixth through ninth verified increments: the four
+        // `external_ip_*` leaves. From the same pinned go114 binary (sealed
+        // `go114-help-verbose-u1c.txt` rows 66/76/80/181), `help-verbose` yields
+        // `--rtc.external_ip_retries int  generated (default: 0)` plus three
+        // `duration  generated (default: 0s)` rows for `external_ip_stun_timeout`,
+        // `external_ip_retry_interval` and `external_ip_validation_timeout`
+        // (`mediatransportutil pkg/rtcconfig/config.go:56-62`; Go `int` and
+        // `time.Duration`, both zero-valued). Every left column is shorter than the
+        // table's 127-char max, so reusing `col` keeps all other rows byte-identical.
+        for (left, row) in [
+            ("--rtc.external_ip_retries int", "0"),
+            ("--rtc.external_ip_stun_timeout duration", "0s"),
+            ("--rtc.external_ip_retry_interval duration", "0s"),
+            ("--rtc.external_ip_validation_timeout duration", "0s"),
+        ] {
+            let pad = col.saturating_sub(3 + left.chars().count());
+            let env = left[2..]
+                .split(' ')
+                .next()
+                .unwrap()
+                .to_uppercase()
+                .replace('.', "_");
+            expected.push(format!(
+                "   {left}{}generated (default: {row}) [$LIVEKIT_{env}]",
+                " ".repeat(pad)
+            ));
+        }
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any

@@ -251,6 +251,7 @@ fn external_mappings(rtc: &RtcConfig, local_ips: &[IpAddr]) -> Option<lk_config:
         local_ips,
         &lk_config::nat1to1::stun_source_ports(range, mux),
         rtc.skip_external_ip_validation,
+        &lk_config::netdetect::ExternalIpTiming::from_rtc(rtc),
     )
 }
 /// Source CPU-count primitives port Go1.26.3 runtime (Go Authors BSD-3-Clause;

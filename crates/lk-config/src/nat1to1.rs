@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-use crate::netdetect::{NetProbe, ProbeContext, SystemProbe};
+use crate::netdetect::{ExternalIpTiming, NetProbe, ProbeContext, SystemProbe};
 use std::time::Duration;
 
 /// Result of per-interface external-IP discovery.
@@ -73,11 +73,15 @@ pub(crate) fn discover(
 
 /// Production getNAT1to1IPsForConf: parallel per-local STUN/hairpin probes.
 /// Every worker is scoped/joined; the shared budget cancels all owned sockets.
+/// The outer window is `lookupTimeout(!skip_validation)` of the configured leaves,
+/// so `external_ip_stun_timeout` widens per-interface mapping exactly as it widens
+/// boot-time node-IP resolution (`webrtc_config.go:301-307,377`).
 pub fn discover_system(
     servers: &[String],
     local_ips: &[IpAddr],
     ports: &[u16],
     skip_validation: bool,
+    timing: &ExternalIpTiming,
 ) -> Option<Nat1to1> {
     discover_parallel(
         &SystemProbe,
@@ -85,72 +89,112 @@ pub fn discover_system(
         local_ips,
         ports,
         skip_validation,
-        Duration::from_secs(5),
-        Duration::from_secs(1),
+        timing,
+        Windows {
+            outer: timing.lookup_timeout(!skip_validation),
+            settled: Duration::from_secs(1),
+        },
     )
 }
+
+/// The two budgets of one parallel pass: how long the whole pass may run, and the
+/// grace after every family with outstanding work has a mapping
+/// (`webrtc_config.go:377,401`).
+struct Windows {
+    outer: Duration,
+    settled: Duration,
+}
+
 fn discover_parallel(
     probe: &(dyn NetProbe + Sync),
     servers: &[String],
     local_ips: &[IpAddr],
     ports: &[u16],
     skip_validation: bool,
-    initial_window: Duration,
-    settled_window: Duration,
+    timing: &ExternalIpTiming,
+    windows: Windows,
 ) -> Option<Nat1to1> {
     if local_ips.is_empty() {
         return None;
     }
     let ports = if ports.is_empty() { &[0][..] } else { ports };
-    let context = ProbeContext::new(initial_window);
+    let context = ProbeContext::new(windows.outer);
     let mut mapped = Vec::new();
     let mut rewrites = Vec::new();
     let mut seen_external = HashSet::new();
+    // Upstream tracks the outstanding lookups per address family and starts the
+    // grace period once every family that still has work has a mapping
+    // (`webrtc_config.go:357-403`).
+    let mut pending = [
+        local_ips.iter().filter(|ip| ip.is_ipv4()).count(),
+        local_ips.iter().filter(|ip| ip.is_ipv6()).count(),
+    ];
+    let mut family_mapped = [false, false];
     std::thread::scope(|scope| {
         let (send, recv) = std::sync::mpsc::channel();
         for &local in local_ips {
             let send = send.clone();
             let context = context.clone();
             scope.spawn(move || {
+                // Exactly one report per local address, carrying no external
+                // address on failure (`defer func() { addrCh <- mapping }()`,
+                // webrtc_config.go:336-338). A failure that stays silent would
+                // keep the collector waiting for the whole outer window.
+                let mut resolved = None;
                 for &port in ports {
-                    match probe.external_ip_from_context(
+                    match probe.external_ip_from_timed(
                         local,
                         port,
                         servers,
                         !skip_validation,
                         &context,
+                        timing,
                     ) {
                         Ok(external) => {
-                            let _ = send.send((local, external));
-                            return;
+                            resolved = Some(external);
+                            break;
                         }
                         Err(error) if error_is_addr_in_use(&error) => continue,
-                        Err(_) => return,
+                        Err(_) => break,
                     }
                 }
+                let _ = send.send((local, resolved));
             });
         }
         drop(send);
-        let mut first = false;
-        while let Some(remaining) = context.remaining(context.deadline()) {
+        let mut grace_started = false;
+        // One iteration per local address, as upstream's counted receive loop.
+        for _ in 0..local_ips.len() {
+            let Some(remaining) = context.remaining(context.deadline()) else {
+                break;
+            };
             match recv.recv_timeout(remaining) {
                 Ok((local, external)) => {
-                    if !first {
-                        first = true;
-                        context.settle_after(settled_window);
+                    let family = usize::from(!local.is_ipv4());
+                    pending[family] -= 1;
+                    if let Some(external) = external {
+                        // The family counts as mapped even when the external
+                        // address is an already-known one, which is where
+                        // upstream only logs "ignore duplicate".
+                        family_mapped[family] = true;
+                        if seen_external.insert(external) {
+                            mapped.push(local);
+                            rewrites.push((local, external));
+                        }
                     }
-                    if seen_external.insert(external) {
-                        mapped.push(local);
-                        rewrites.push((local, external));
+                    if !grace_started
+                        && pending
+                            .iter()
+                            .zip(family_mapped.iter())
+                            .all(|(&left, &has)| left == 0 || has)
+                    {
+                        grace_started = true;
+                        context.settle_after(windows.settled);
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    // Source channel is not closed by workers. It waits for
-                    // the original five-second/settled one-second timer.
-                    std::thread::sleep(remaining);
-                    break;
-                }
+                // The outer window expired, or every worker finished without
+                // reporting; either way the budget is spent.
+                Err(_) => break,
             }
         }
         context.cancel();
@@ -426,6 +470,102 @@ mod tests {
         assert_eq!(*probe.calls.borrow(), vec![(ip("10.0.0.1"), 0)]);
     }
 
+    /// Upstream reports once per local address even on failure, so a pass where
+    /// nothing maps ends when the workers are done instead of stretching to the
+    /// full outer window.
+    #[test]
+    fn parallel_discovery_reports_failures_instead_of_spending_the_window() {
+        struct FailAll;
+        impl NetProbe for FailAll {
+            fn local_addresses(&self) -> Vec<IpAddr> {
+                vec![]
+            }
+            fn external_ip(&self, _: &[String], _: bool) -> Result<IpAddr, String> {
+                Err("unused".into())
+            }
+            fn external_ip_from(
+                &self,
+                _: IpAddr,
+                _: u16,
+                _: &[String],
+                _: bool,
+            ) -> Result<IpAddr, String> {
+                Err("no mapping".into())
+            }
+            fn sleep(&self, _: Duration) {}
+        }
+        let locals = [ip("10.0.0.1"), ip("2001:db8::1")];
+        let started = std::time::Instant::now();
+        let out = discover_parallel(
+            &FailAll,
+            &servers(),
+            &locals,
+            &[0],
+            false,
+            &ExternalIpTiming::DEFAULT,
+            Windows {
+                outer: Duration::from_secs(5),
+                settled: Duration::from_millis(50),
+            },
+        );
+        let took = started.elapsed();
+        assert!(out.is_none(), "no mapping must yield None");
+        assert!(
+            took < Duration::from_secs(1),
+            "all-failing workers must report, not wait out the 5s window, took {took:?}"
+        );
+    }
+
+    /// A mapped IPv4 alone does not start the grace period while an IPv6 lookup
+    /// is still outstanding (`settled()` is per family, webrtc_config.go:366-372).
+    #[test]
+    fn grace_waits_for_every_family_with_outstanding_lookups() {
+        struct V4Only;
+        impl NetProbe for V4Only {
+            fn local_addresses(&self) -> Vec<IpAddr> {
+                vec![]
+            }
+            fn external_ip(&self, _: &[String], _: bool) -> Result<IpAddr, String> {
+                Err("unused".into())
+            }
+            fn external_ip_from(
+                &self,
+                local: IpAddr,
+                _: u16,
+                _: &[String],
+                _: bool,
+            ) -> Result<IpAddr, String> {
+                if local.is_ipv4() {
+                    Ok(ip("203.0.113.1"))
+                } else {
+                    Err("no v6 mapping".into())
+                }
+            }
+            fn sleep(&self, _: Duration) {}
+        }
+        let locals = [ip("10.0.0.1"), ip("2001:db8::1")];
+        let out = discover_parallel(
+            &V4Only,
+            &servers(),
+            &locals,
+            &[0],
+            false,
+            &ExternalIpTiming::DEFAULT,
+            Windows {
+                outer: Duration::from_secs(5),
+                settled: Duration::from_millis(50),
+            },
+        )
+        .expect("the v4 mapping is kept");
+        assert_eq!(out.mapped, vec![ip("10.0.0.1")]);
+        let mut rewrite = out.rewrites.clone();
+        rewrite.sort();
+        assert_eq!(
+            rewrite,
+            vec![(ip("10.0.0.1"), ip("203.0.113.1")), (locals[1], locals[1])]
+        );
+    }
+
     #[test]
     fn filter_keeps_v6_and_mapped_v4_only() {
         let mapped = [ip("10.0.0.1")];
@@ -476,8 +616,11 @@ mod tests {
                 &locals,
                 &[0],
                 skip,
-                Duration::from_millis(80),
-                Duration::from_millis(10),
+                &ExternalIpTiming::DEFAULT,
+                Windows {
+                    outer: Duration::from_millis(80),
+                    settled: Duration::from_millis(10),
+                },
             )
             .unwrap();
             let mut rewrite = out.rewrites.clone();

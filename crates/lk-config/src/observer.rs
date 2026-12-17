@@ -431,6 +431,22 @@ mod tests {
             "limit.max_lk_attributes_size".into(),
             "uint32".into(),
         );
+        // SPEC-0079 U1c — sixth through ninth verified increments: the four
+        // `external_ip_*` leaves the sealed v1.13.10 corpus predates. go114 reflects
+        // `ExternalIPRetries int`, `ExternalIPRetryInterval`, `ExternalIPStunTimeout`
+        // and `ExternalIPValidationTimeout time.Duration` (mediatransportutil
+        // v0.0.0-20261116220501-6af81419a977 pkg/rtcconfig/config.go:59-62) at the
+        // `rtc.*` yaml paths; the same pinned binary renders them as one `int` and
+        // three `duration` help rows (`go114-help-verbose-u1c.txt` rows 66/76/80/181).
+        // The historical go-types.json text remains byte-for-byte untouched.
+        expected.insert("rtc.external_ip_retries".into(), "int".into());
+        for key in [
+            "rtc.external_ip_stun_timeout",
+            "rtc.external_ip_retry_interval",
+            "rtc.external_ip_validation_timeout",
+        ] {
+            expected.insert(key.into(), "time.Duration".into());
+        }
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);

@@ -673,6 +673,14 @@ pub struct RtcConfig {
     pub use_external_ip: bool,
     /// Skip only the source-bound external-IP hairpin validation after STUN.
     pub skip_external_ip_validation: bool,
+    /// Boot-time external-IP lookup budget: tries, wait between tries (sleeped after
+    /// the last failure too) and the per-lookup STUN/validation windows. Any value
+    /// `<= 0` keeps the package default `3 / 500ms / 5s / 5s`
+    /// (`rtcconfig/ip.go:109-120`, `ip.go:51-70`).
+    pub external_ip_retries: i64,
+    pub external_ip_retry_interval: Duration,
+    pub external_ip_stun_timeout: Duration,
+    pub external_ip_validation_timeout: Duration,
     /// ExternalIPOnly: when external-IP discovery resolved mappings, advertise
     /// only the local IPv4s that mapped externally (IPv6 untouched), matching
     /// the narrowed candidate filter at webrtc_config.go:402.
@@ -1026,6 +1034,10 @@ mod room_policy_tests {
                 use_stun_port_as_ice: false,
                 use_external_ip: false,
                 skip_external_ip_validation: false,
+                external_ip_retries: 0,
+                external_ip_retry_interval: Duration::ZERO,
+                external_ip_stun_timeout: Duration::ZERO,
+                external_ip_validation_timeout: Duration::ZERO,
                 external_ip_only: false,
                 batch_write_size: 0,
                 batch_write_interval: Duration::ZERO,

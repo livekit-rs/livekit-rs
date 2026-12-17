@@ -23,8 +23,84 @@ const STUN_PING_TIMEOUT: Duration = Duration::from_secs(5);
 // Defaults of the pinned Pion STUN client. Each retry waits one more RTO.
 const STUN_RTO: Duration = Duration::from_millis(300);
 const STUN_MAX_RETRIES: u32 = 7;
-const ATTEMPTS: usize = 3;
+const ATTEMPTS: i64 = 3;
 const RETRY_SLEEP: Duration = Duration::from_millis(500);
+const VALIDATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Boot budget of `rtc.use_external_ip`, set by the four `rtc.external_ip_*` leaves.
+/// Every field falls back to the `rtcconfig` package default when unset or
+/// non-positive (`ip.go:51-70`, `ip.go:109-116`), and one lookup may span the
+/// validation window as well (`lookupTimeout`, `ip.go:83-90`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalIpTiming {
+    pub retries: i64,
+    pub retry_interval: Duration,
+    pub stun_timeout: Duration,
+    pub validation_timeout: Duration,
+}
+
+impl ExternalIpTiming {
+    pub const DEFAULT: Self = Self {
+        retries: ATTEMPTS,
+        retry_interval: RETRY_SLEEP,
+        stun_timeout: STUN_PING_TIMEOUT,
+        validation_timeout: VALIDATION_TIMEOUT,
+    };
+
+    pub fn new(
+        retries: i64,
+        retry_interval: Duration,
+        stun_timeout: Duration,
+        validation_timeout: Duration,
+    ) -> Self {
+        Self {
+            retries: if retries > 0 { retries } else { ATTEMPTS },
+            retry_interval: if retry_interval.is_zero() {
+                RETRY_SLEEP
+            } else {
+                retry_interval
+            },
+            stun_timeout: if stun_timeout.is_zero() {
+                STUN_PING_TIMEOUT
+            } else {
+                stun_timeout
+            },
+            validation_timeout: if validation_timeout.is_zero() {
+                VALIDATION_TIMEOUT
+            } else {
+                validation_timeout
+            },
+        }
+    }
+
+    /// Schema side of the leaves (`config.RTCConfig`), before normalization.
+    pub fn from_official(rtc: &crate::official::RtcConfig) -> Self {
+        Self::new(
+            rtc.external_ip_retries,
+            rtc.external_ip_retry_interval.to_std(),
+            rtc.external_ip_stun_timeout.to_std(),
+            rtc.external_ip_validation_timeout.to_std(),
+        )
+    }
+
+    /// Runtime side of the leaves, used by the interface-bound NAT1To1 pass.
+    pub fn from_rtc(rtc: &rtc_core::config::RtcConfig) -> Self {
+        Self::new(
+            rtc.external_ip_retries,
+            rtc.external_ip_retry_interval,
+            rtc.external_ip_stun_timeout,
+            rtc.external_ip_validation_timeout,
+        )
+    }
+
+    pub fn lookup_timeout(&self, validate: bool) -> Duration {
+        if validate {
+            self.stun_timeout + self.validation_timeout
+        } else {
+            self.stun_timeout
+        }
+    }
+}
 
 /// Network access used by the loader; replaceable in tests.
 pub trait NetProbe {
@@ -33,6 +109,16 @@ pub trait NetProbe {
     fn local_addresses(&self) -> Vec<IpAddr>;
     /// One `GetExternalIP` pass over `servers` (first success wins).
     fn external_ip(&self, servers: &[String], ipv4_only: bool) -> Result<IpAddr, String>;
+    /// The same pass under a configured boot budget. The default ignores the
+    /// timing so stubs keep answering through the untimed entry point.
+    fn external_ip_timed(
+        &self,
+        servers: &[String],
+        ipv4_only: bool,
+        _timing: &ExternalIpTiming,
+    ) -> Result<IpAddr, String> {
+        self.external_ip(servers, ipv4_only)
+    }
     /// SPEC-0074 C22: `getExternalIP` bound to one specific source address
     /// (`webrtc_config.go:330` per-interface STUN in `getNAT1to1IPsForConf`).
     /// The default rejects, so probes that never advertise an external IP need
@@ -56,6 +142,19 @@ pub trait NetProbe {
         _context: &ProbeContext,
     ) -> Result<IpAddr, String> {
         self.external_ip_from(local, port, servers, validate)
+    }
+    /// The per-interface pass under the configured STUN and validation windows
+    /// (`webrtc_config.go:304-307`). The default keeps the fixed budget.
+    fn external_ip_from_timed(
+        &self,
+        local: IpAddr,
+        port: u16,
+        servers: &[String],
+        validate: bool,
+        context: &ProbeContext,
+        _timing: &ExternalIpTiming,
+    ) -> Result<IpAddr, String> {
+        self.external_ip_from_context(local, port, servers, validate, context)
     }
     fn sleep(&self, d: Duration);
 }
@@ -156,12 +255,21 @@ impl NetProbe for SystemProbe {
     }
 
     fn external_ip(&self, servers: &[String], ipv4_only: bool) -> Result<IpAddr, String> {
+        self.external_ip_timed(servers, ipv4_only, &ExternalIpTiming::DEFAULT)
+    }
+
+    fn external_ip_timed(
+        &self,
+        servers: &[String],
+        ipv4_only: bool,
+        timing: &ExternalIpTiming,
+    ) -> Result<IpAddr, String> {
         if servers.is_empty() {
             return Err("STUN servers are required but not defined".to_string());
         }
         let mut last = String::new();
         for s in servers {
-            match stun_binding(s, ipv4_only, STUN_PING_TIMEOUT) {
+            match stun_binding(s, ipv4_only, timing.stun_timeout) {
                 Ok(ip) => return Ok(ip),
                 Err(e) => last = e,
             }
@@ -197,6 +305,24 @@ impl NetProbe for SystemProbe {
         validate: bool,
         context: &ProbeContext,
     ) -> Result<IpAddr, String> {
+        self.external_ip_from_timed(
+            local,
+            port,
+            servers,
+            validate,
+            context,
+            &ExternalIpTiming::DEFAULT,
+        )
+    }
+    fn external_ip_from_timed(
+        &self,
+        local: IpAddr,
+        port: u16,
+        servers: &[String],
+        validate: bool,
+        context: &ProbeContext,
+        timing: &ExternalIpTiming,
+    ) -> Result<IpAddr, String> {
         if servers.is_empty() {
             return Err("STUN servers are required but not defined".into());
         }
@@ -205,7 +331,7 @@ impl NetProbe for SystemProbe {
             let result = stun_binding_from_context(
                 server,
                 SocketAddr::new(local, port),
-                STUN_PING_TIMEOUT,
+                timing.stun_timeout,
                 context,
             )
             .and_then(|external| {
@@ -213,7 +339,7 @@ impl NetProbe for SystemProbe {
                     validate_external_ip(
                         external,
                         SocketAddr::new(local, port),
-                        STUN_PING_TIMEOUT,
+                        timing.validation_timeout,
                         context,
                     )?;
                 }
@@ -234,6 +360,7 @@ pub(crate) fn determine_ip(
     use_external_ip: bool,
     require_ipv4: bool,
     stun_servers: &[String],
+    timing: &ExternalIpTiming,
 ) -> Result<String, String> {
     if use_external_ip {
         let servers: Vec<String> = if stun_servers.is_empty() {
@@ -242,12 +369,14 @@ pub(crate) fn determine_ip(
             stun_servers.to_vec()
         };
         let mut err = String::new();
-        for _ in 0..ATTEMPTS {
-            match probe.external_ip(&servers, require_ipv4) {
+        // Upstream sleeps `retry_interval` after the final failure too
+        // (`ip.go:122-130`), so the failing budget is `tries * (window + interval)`.
+        for _ in 0..timing.retries {
+            match probe.external_ip_timed(&servers, require_ipv4, timing) {
                 Ok(ip) => return Ok(ip.to_string()),
                 Err(e) => {
                     err = e;
-                    probe.sleep(RETRY_SLEEP);
+                    probe.sleep(timing.retry_interval);
                 }
             }
         }
@@ -560,6 +689,7 @@ pub(crate) mod tests {
         pub local: Vec<IpAddr>,
         pub external: Result<IpAddr, String>,
         pub calls: RefCell<usize>,
+        pub slept: RefCell<Vec<Duration>>,
     }
 
     impl FakeProbe {
@@ -568,6 +698,7 @@ pub(crate) mod tests {
                 local: vec![ip.parse().unwrap()],
                 external: Err("no network in tests".into()),
                 calls: RefCell::new(0),
+                slept: RefCell::new(Vec::new()),
             }
         }
     }
@@ -580,15 +711,57 @@ pub(crate) mod tests {
             *self.calls.borrow_mut() += 1;
             self.external.clone()
         }
-        fn sleep(&self, _d: Duration) {}
+        fn sleep(&self, d: Duration) {
+            self.slept.borrow_mut().push(d);
+        }
     }
 
     #[test]
     fn external_retries_three_times() {
         let p = FakeProbe::local("10.0.0.1");
-        let err = determine_ip(&p, true, false, &[]).unwrap_err();
+        let err = determine_ip(&p, true, false, &[], &ExternalIpTiming::DEFAULT).unwrap_err();
         assert_eq!(err, "could not resolve external IP: no network in tests");
         assert_eq!(*p.calls.borrow(), 3);
+        assert_eq!(
+            *p.slept.borrow(),
+            vec![Duration::from_millis(500); 3],
+            "the interval is slept after the final failure too"
+        );
+    }
+
+    #[test]
+    fn external_retries_follow_the_timing() {
+        let p = FakeProbe::local("10.0.0.1");
+        let timing = ExternalIpTiming::new(
+            1,
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+            Duration::from_secs(1),
+        );
+        let err = determine_ip(&p, true, false, &[], &timing).unwrap_err();
+        assert_eq!(err, "could not resolve external IP: no network in tests");
+        assert_eq!(*p.calls.borrow(), 1);
+        assert_eq!(*p.slept.borrow(), vec![Duration::from_millis(100)]);
+    }
+
+    #[test]
+    fn external_ip_timing_keeps_defaults_and_windows() {
+        assert_eq!(
+            ExternalIpTiming::DEFAULT,
+            ExternalIpTiming::new(0, Duration::ZERO, Duration::ZERO, Duration::ZERO)
+        );
+        assert_eq!(
+            ExternalIpTiming::DEFAULT,
+            ExternalIpTiming::new(-5, Duration::ZERO, Duration::ZERO, Duration::ZERO)
+        );
+        let wide = ExternalIpTiming::new(
+            2,
+            Duration::from_millis(50),
+            Duration::from_secs(8),
+            Duration::from_secs(3),
+        );
+        assert_eq!(wide.lookup_timeout(false), Duration::from_secs(8));
+        assert_eq!(wide.lookup_timeout(true), Duration::from_secs(11));
     }
 
     #[test]
@@ -597,12 +770,20 @@ pub(crate) mod tests {
             local: vec!["2001:db8::1".parse().unwrap(), "10.1.2.3".parse().unwrap()],
             external: Err(String::new()),
             calls: RefCell::new(0),
+            slept: RefCell::new(Vec::new()),
         };
-        assert_eq!(determine_ip(&p, false, false, &[]).unwrap(), "10.1.2.3");
-        let p6 = FakeProbe::local("2001:db8::1");
-        assert_eq!(determine_ip(&p6, false, false, &[]).unwrap(), "2001:db8::1");
+        let timing = ExternalIpTiming::DEFAULT;
         assert_eq!(
-            determine_ip(&p6, false, true, &[]).unwrap_err(),
+            determine_ip(&p, false, false, &[], &timing).unwrap(),
+            "10.1.2.3"
+        );
+        let p6 = FakeProbe::local("2001:db8::1");
+        assert_eq!(
+            determine_ip(&p6, false, false, &[], &timing).unwrap(),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            determine_ip(&p6, false, true, &[], &timing).unwrap_err(),
             "no IPv4 address available"
         );
     }

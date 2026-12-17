@@ -36,7 +36,7 @@ use crate::keys::{
     load_join_token_key_file, load_key_file, load_turn_secret_file, new_node_id, parse_keys_flag,
     path_error,
 };
-use crate::netdetect::{NetProbe, determine_ip};
+use crate::netdetect::{ExternalIpTiming, NetProbe, determine_ip};
 use crate::normalize::{Extras, to_server_config};
 use crate::official::{Config, KeyMap, LivecloudSection, decode_yaml};
 use crate::unsupported;
@@ -205,7 +205,13 @@ fn rtc_validate(cfg: &mut Config, probe: &dyn NetProbe) -> Result<bool, String> 
         }
     }
     if r.node_ip.is_empty() || r.use_external_ip {
-        let ip = determine_ip(probe, r.use_external_ip, r.require_ipv4, &r.stun_servers)?;
+        let ip = determine_ip(
+            probe,
+            r.use_external_ip,
+            r.require_ipv4,
+            &r.stun_servers,
+            &ExternalIpTiming::from_official(r),
+        )?;
         let is_v4 = matches!(ip.parse::<IpAddr>(), Ok(IpAddr::V4(_)));
         if is_v4 {
             r.node_ip.v4 = ip;

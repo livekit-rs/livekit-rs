@@ -1,4 +1,5 @@
-//! C97-a config_projection legs for the eleven `rtc.*` leaves C96 left NOT_RUN.
+//! C97-a config_projection legs for the eleven `rtc.*` leaves C96 left NOT_RUN,
+//! plus the four SPEC-0079 U1c `rtc.external_ip_*` leaves.
 //!
 //! Same tier and same harness rule as `rtc_leaf_projection.rs`: every leg drives
 //! YAML / ENV / CLI through the public loading API (`parse_with_probe`) and
@@ -1283,4 +1284,229 @@ fn rtc_forward_stats_report_window_leaf_projection() {
         nd > t2 + Duration::from_millis(750) && nd <= t2 + Duration::from_millis(800),
         "summary_interval must stay on its 100ms grid through a window-only override, got {nd:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// SPEC-0079 U1c: rtc.external_ip_retries / _retry_interval / _stun_timeout /
+// rtc.external_ip_validation_timeout
+//
+// Upstream declares them in the embedded `rtcconfig.RTCConfig`
+// (mediatransportutil pkg/rtcconfig/config.go:59-62, one `int` plus three
+// `time.Duration`) and consumes them inside the external-IP discovery:
+// `external_ip_retries` with `external_ip_retry_interval` drive the boot-time
+// node-IP loop (ip.go:109-130, which sleeps after the final failure too),
+// `external_ip_stun_timeout` bounds each STUN attempt (ip.go:51-60) and
+// `external_ip_validation_timeout` bounds only the hairpin phase, which the
+// node-IP path forces off (`validate = validate && laddr != nil`, ip.go:241) so
+// it is observable on the per-interface NAT1To1 pass alone
+// (webrtc_config.go:301-307, :340, :377).
+// normalize.rs copies the raw leaves verbatim; the package defaults
+// (3 / 500ms / 5s / 5s) are applied at the consumption sites by
+// `ExternalIpTiming::new`, mirroring Go's `retries <= 0` / `d > 0` guards
+// (ip.go:51-70, :109-116). Consumers: load.rs `determine_ip` for the node IP and
+// livecloud/src/interfaces.rs `external_mappings` -> nat1to1::discover_system.
+// ---------------------------------------------------------------------------
+
+/// (yaml key, configured spelling, projected `Duration`/`i64` rendering).
+const EXTERNAL_IP_LEAVES: [(&str, &str, &str); 4] = [
+    ("external_ip_retries", "5", "5"),
+    ("external_ip_retry_interval", "250ms", "250ms"),
+    ("external_ip_stun_timeout", "2s", "2s"),
+    ("external_ip_validation_timeout", "1s", "1s"),
+];
+
+/// One leaf of the *projected* runtime config, rendered for comparison.
+fn leaf(cfg: &rtc_core::config::RtcConfig, key: &str) -> String {
+    match key {
+        "external_ip_retries" => cfg.external_ip_retries.to_string(),
+        "external_ip_retry_interval" => format!("{:?}", cfg.external_ip_retry_interval),
+        "external_ip_stun_timeout" => format!("{:?}", cfg.external_ip_stun_timeout),
+        "external_ip_validation_timeout" => format!("{:?}", cfg.external_ip_validation_timeout),
+        other => panic!("unknown leaf {other}"),
+    }
+}
+
+#[test]
+fn rtc_external_ip_leaves_project_absent_as_go_zero_values() {
+    let cfg = rtc(&[], &Env::default());
+    assert_eq!(cfg.external_ip_retries, 0);
+    assert_eq!(cfg.external_ip_retry_interval, Duration::ZERO);
+    assert_eq!(cfg.external_ip_stun_timeout, Duration::ZERO);
+    assert_eq!(cfg.external_ip_validation_timeout, Duration::ZERO);
+    // The consumption site falls back to the Go package defaults, so an absent
+    // section behaves exactly like upstream's zero-valued struct.
+    let timing = lk_config::netdetect::ExternalIpTiming::from_rtc(&cfg);
+    assert_eq!(
+        timing,
+        lk_config::netdetect::ExternalIpTiming::DEFAULT,
+        "absent leaves must equal the ip.go package defaults"
+    );
+    // lookupTimeout: the STUN window alone when validation is off, STUN plus the
+    // validation window when it is on (ip.go:83-90).
+    assert_eq!(timing.lookup_timeout(false), Duration::from_secs(5));
+    assert_eq!(timing.lookup_timeout(true), Duration::from_secs(10));
+}
+
+#[test]
+fn rtc_external_ip_leaves_project_yaml_env_cli_and_precedence() {
+    // YAML, one leg per leaf: the value reaches the projected runtime config and
+    // no sibling leaf moves.
+    for (key, spelling, projected) in EXTERNAL_IP_LEAVES {
+        let yaml = format!("rtc:\n  {key}: {spelling}\n");
+        let cfg = rtc(&["--config-body", &yaml], &Env::default());
+        assert_eq!(
+            leaf(&cfg, key),
+            projected,
+            "rtc.{key}: {spelling} must project"
+        );
+        for (sibling, _, _) in EXTERNAL_IP_LEAVES {
+            if sibling != key {
+                assert_eq!(
+                    leaf(&cfg, sibling),
+                    if sibling == "external_ip_retries" {
+                        "0"
+                    } else {
+                        "0ns"
+                    },
+                    "{sibling} stays untouched by rtc.{key}"
+                );
+            }
+        }
+        // The raw official tree carries the same value, so the projection is a
+        // copy rather than a re-derivation.
+        assert_eq!(
+            leaf(&rtc(&["--config-body", &yaml], &Env::default()), key),
+            projected
+        );
+    }
+
+    // ENV surface: each leaf is readable from its own LIVEKIT_RTC_* name.
+    for (key, spelling, projected) in EXTERNAL_IP_LEAVES {
+        let env_name = format!("LIVEKIT_RTC_{key}").to_uppercase();
+        let env = Env::from_pairs([(env_name.as_str(), spelling)]);
+        assert_eq!(
+            leaf(&rtc(&[], &env), key),
+            projected,
+            "{env_name} must project"
+        );
+    }
+
+    // CLI surface, then CLI beating YAML on every leaf.
+    for (key, spelling, projected) in EXTERNAL_IP_LEAVES {
+        let cli = format!("--rtc.{key}={spelling}");
+        assert_eq!(
+            leaf(&rtc(&[cli.as_str()], &Env::default()), key),
+            projected,
+            "{cli} must project"
+        );
+        let loser = if key == "external_ip_retries" {
+            "9"
+        } else {
+            "1s"
+        };
+        let yaml = format!("rtc:\n  {key}: {loser}\n");
+        assert_eq!(
+            leaf(
+                &rtc(&["--config-body", &yaml, cli.as_str()], &Env::default()),
+                key
+            ),
+            projected,
+            "CLI must beat YAML for rtc.{key}"
+        );
+    }
+
+    // ENV beats YAML.
+    let env = Env::from_pairs([("LIVEKIT_RTC_EXTERNAL_IP_RETRIES", "7")]);
+    let cfg = parse(&["--config-body", "rtc:\n  external_ip_retries: 2\n"], &env);
+    assert_eq!(cfg.server.rtc.external_ip_retries, 7);
+    let env = Env::from_pairs([("LIVEKIT_RTC_EXTERNAL_IP_VALIDATION_TIMEOUT", "4s")]);
+    let cfg = parse(
+        &[
+            "--config-body",
+            "rtc:\n  external_ip_validation_timeout: 1s\n",
+        ],
+        &env,
+    );
+    assert_eq!(
+        cfg.server.rtc.external_ip_validation_timeout,
+        Duration::from_secs(4)
+    );
+}
+
+#[test]
+fn rtc_external_ip_leaves_widen_the_real_discovery_windows() {
+    // The leaves are not decoration: the configured windows are what the NAT1To1
+    // pass hands its per-interface budget, and `external_ip_validation_timeout`
+    // only shows up there (webrtc_config.go:377 uses lookupTimeout of the same
+    // leaves the options carry).
+    let cfg = rtc(
+        &[
+            "--config-body",
+            "rtc:\n  external_ip_stun_timeout: 2s\n  external_ip_validation_timeout: 1s\n",
+        ],
+        &Env::default(),
+    );
+    let timing = lk_config::netdetect::ExternalIpTiming::from_rtc(&cfg);
+    assert_eq!(timing.stun_timeout, Duration::from_secs(2));
+    assert_eq!(timing.validation_timeout, Duration::from_secs(1));
+    assert_eq!(timing.lookup_timeout(true), Duration::from_secs(3));
+    assert_eq!(timing.lookup_timeout(false), Duration::from_secs(2));
+    // Setting only the validation leaf leaves the STUN window at its default, so
+    // the node-IP pass is unaffected while the NAT1To1 outer timer grows.
+    let cfg = rtc(
+        &[
+            "--config-body",
+            "rtc:\n  external_ip_validation_timeout: 4s\n",
+        ],
+        &Env::default(),
+    );
+    let timing = lk_config::netdetect::ExternalIpTiming::from_rtc(&cfg);
+    assert_eq!(timing.stun_timeout, Duration::from_secs(5));
+    assert_eq!(timing.lookup_timeout(false), Duration::from_secs(5));
+    assert_eq!(timing.lookup_timeout(true), Duration::from_secs(9));
+    // The schema-side view agrees with the projected one, so both consumers
+    // (load.rs and livecloud/src/interfaces.rs) see the same windows.
+    let official = lk_config::netdetect::ExternalIpTiming::from_official(
+        &lk_config::official::Config::default().rtc,
+    );
+    assert_eq!(official, lk_config::netdetect::ExternalIpTiming::DEFAULT);
+}
+
+#[test]
+fn rtc_external_ip_non_positive_leaves_keep_the_package_defaults() {
+    // Go keeps its package defaults for a non-positive retry count and for a
+    // zero-or-negative duration (`if retries <= 0`, `if d > 0`), so a configured
+    // `0s`, a negative spelling and an absent leaf are all the same observable
+    // timing. The raw leaf still projects verbatim; the guard lives at the
+    // consumption site.
+    for (spelling, raw) in [("0", 0i64), ("-3", -3)] {
+        let yaml = format!("rtc:\n  external_ip_retries: {spelling}\n");
+        let cfg = rtc(&["--config-body", &yaml], &Env::default());
+        assert_eq!(cfg.external_ip_retries, raw, "raw leaf stays verbatim");
+        assert_eq!(
+            lk_config::netdetect::ExternalIpTiming::from_rtc(&cfg).retries,
+            lk_config::netdetect::ExternalIpTiming::DEFAULT.retries,
+            "retries {spelling} must fall back to 3"
+        );
+    }
+    for key in [
+        "external_ip_retry_interval",
+        "external_ip_stun_timeout",
+        "external_ip_validation_timeout",
+    ] {
+        for spelling in ["0s", "-1s"] {
+            let yaml = format!("rtc:\n  {key}: {spelling}\n");
+            let cfg = rtc(&["--config-body", &yaml], &Env::default());
+            // GoDuration -> std Duration clamps <= 0 to zero, which is exactly
+            // the condition `ExternalIpTiming::new` treats as "unset".
+            assert_eq!(leaf(&cfg, key), "0ns", "{key}={spelling} clamps to zero");
+            let timing = lk_config::netdetect::ExternalIpTiming::from_rtc(&cfg);
+            let (got, default) = match key {
+                "external_ip_retry_interval" => (timing.retry_interval, Duration::from_millis(500)),
+                "external_ip_stun_timeout" => (timing.stun_timeout, Duration::from_secs(5)),
+                _ => (timing.validation_timeout, Duration::from_secs(5)),
+            };
+            assert_eq!(got, default, "{key}={spelling} must fall back");
+        }
+    }
 }
