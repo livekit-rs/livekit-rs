@@ -109,7 +109,11 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     let s = st.manager.node_stats();
     let mut registry = Registry::with_prefix_and_labels(
         "livekit",
-        [(Cow::Borrowed("node_id"), Cow::Owned(st.node_id.clone()))].into_iter(),
+        [
+            (Cow::Borrowed("node_id"), Cow::Owned(st.node_id.clone())),
+            (Cow::Borrowed("node_type"), Cow::Borrowed("SERVER")),
+        ]
+        .into_iter(),
     );
     let mut out = String::new();
     let mut gauge = |name: &str, help: &str, value: u64| {
@@ -119,9 +123,10 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     };
     gauge("room_total", "Rooms on this node", u64::from(s.rooms));
     // SPEC-0079 U1a `livekit_room_included_total` is appended below (not via this
-    // single-`node_id` registry `gauge`): upstream `rooms_included.go` registers it as a
-    // gauge with const labels `node_id` AND `node_type`, so it must carry `node_type`
-    // like the other hand-rendered node series here. `room_total` stays untouched.
+    // registry `gauge`): it is exported only when `prometheus.room_exclude_regex` is set,
+    // while registry series are rendered unconditionally. It carries the same const labels
+    // as the registry (`node_id`, `node_type`), matching upstream `rooms_included.go`.
+    // `room_total` stays untouched.
     gauge(
         "participant_total",
         "Participants on this node",
@@ -136,26 +141,6 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
         "track_subscribed_total",
         "Subscribed tracks",
         u64::from(s.tracks_out),
-    );
-    gauge(
-        "packet_bytes_in",
-        "Media bytes received in active rooms",
-        s.bytes_in,
-    );
-    gauge(
-        "packet_bytes_out",
-        "Media bytes sent in active rooms",
-        s.bytes_out,
-    );
-    gauge(
-        "packet_total_in",
-        "Media packets received in active rooms",
-        s.packets_in,
-    );
-    gauge(
-        "packet_total_out",
-        "Media packets sent in active rooms",
-        s.packets_out,
     );
     gauge(
         "estimated_capacity_bps",
@@ -221,8 +206,9 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
 /// `livekit_room_included_total` (upstream `pkg/telemetry/prometheus/rooms_included.go`):
 /// a gauge with const labels `node_id` AND `node_type="SERVER"`, exported only when
 /// `prometheus.room_exclude_regex` is set. Written directly rather than through the
-/// registry (which carries only `node_id`) so the `node_type` label matches Go's
-/// `ConstLabels`; measured on the pinned go114 binary (sha256 9e6f673d27908c60) at
+/// registry because registry series are unconditional; its `node_type` matches Go's
+/// `ConstLabels` as well as the registry's own labels. Measured on the pinned go114 binary
+/// (sha256 9e6f673d27908c60) at
 /// `~/Library/Caches/livekit-artifacts/u1a-label-review.*/metrics`. The count is
 /// scrape-derived from the live room set (see `RoomManager::node_stats`), equal to Go's
 /// Inc/Dec gauge over active included rooms; `room_total` is unaffected.

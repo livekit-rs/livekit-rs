@@ -150,8 +150,10 @@ async fn actual_handler_matches_fixed_go21_for_all_17_wire_headers() {
                 "actual registry HELP {id}"
             );
             assert!(
-                text.contains("livekit_room_total{node_id=\"owned-handler-node\"} 0"),
-                "actual zero-room node_stats {id}"
+                text.contains(
+                    "livekit_room_total{node_id=\"owned-handler-node\",node_type=\"SERVER\"} 0"
+                ),
+                "actual zero-room node_stats carries Go's const label pair {id}"
             );
             assert!(
                 text.ends_with("# EOF\n"),
@@ -409,7 +411,7 @@ async fn room_exclude_regex_gates_the_included_metric_across_room_lifecycle() {
 
     let body = scrape(&manager, "ND_incl").await;
     assert!(
-        body.contains("livekit_room_total{node_id=\"ND_incl\"} 3"),
+        body.contains("livekit_room_total{node_id=\"ND_incl\",node_type=\"SERVER\"} 3"),
         "room_total must stay the full count: {body}"
     );
     assert!(
@@ -436,7 +438,7 @@ async fn room_exclude_regex_gates_the_included_metric_across_room_lifecycle() {
     );
     let body = scrape(&manager, "ND_incl").await;
     assert!(
-        body.contains("livekit_room_total{node_id=\"ND_incl\"} 2"),
+        body.contains("livekit_room_total{node_id=\"ND_incl\",node_type=\"SERVER\"} 2"),
         "{body}"
     );
     assert!(
@@ -471,9 +473,50 @@ async fn included_metric_is_absent_without_a_regex_and_room_total_is_unaffected(
         "no regex must not register the gauge: {body}"
     );
     assert!(
-        body.contains("livekit_room_total{node_id=\"ND_nop\"} 1"),
+        body.contains("livekit_room_total{node_id=\"ND_nop\",node_type=\"SERVER\"} 1"),
         "room_total is unaffected by the missing pattern: {body}"
     );
+    manager.close_all().await;
+    net.shutdown_and_wait().await;
+}
+
+/// SPEC-0079 A1/A3: upstream registers every node collector with the const label pair
+/// `node_id` + `node_type` (`pkg/telemetry/prometheus/rooms.go:63-95`, `node.go:60,70`), so
+/// no exported `livekit_*` series may carry `node_id` alone. A3 additionally retires the
+/// four unlabelled active-room packet gauges in favour of the labelled
+/// `livekit_packet_bytes` family that shares their data.
+#[tokio::test]
+async fn node_series_carry_the_source_const_label_pair() {
+    use rtc_core::ids::{ProjectId, RoomKey};
+    let (manager, net) = handler_manager("rtc: {use_ice_lite: true}").await;
+    manager
+        .create_room(
+            RoomKey::new(ProjectId::local(), "label-room"),
+            rtc_runtime::CreateRoomOptions::default(),
+        )
+        .await
+        .unwrap();
+    let body = scrape(&manager, "ND_pair").await;
+    let without_node_type: Vec<&str> = body
+        .lines()
+        .filter(|line| line.starts_with("livekit_") && line.contains("{node_id=\""))
+        .filter(|line| !line.contains("node_type=\"SERVER\""))
+        .collect();
+    assert!(
+        without_node_type.is_empty(),
+        "every node series must carry node_id + node_type: {without_node_type:?}"
+    );
+    for retired in [
+        "livekit_packet_bytes_in",
+        "livekit_packet_bytes_out",
+        "livekit_packet_total_in",
+        "livekit_packet_total_out",
+    ] {
+        assert!(
+            !body.contains(retired),
+            "{retired} duplicates the labelled livekit_packet_bytes family: {body}"
+        );
+    }
     manager.close_all().await;
     net.shutdown_and_wait().await;
 }

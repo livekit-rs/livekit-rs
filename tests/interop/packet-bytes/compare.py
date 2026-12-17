@@ -302,13 +302,14 @@ def main():
             "Adjacent families in the same scrapes still differ and are OUT of this "
             "task's scope (the Agent reads only livekit_packet_bytes). Measured across "
             "every phase: Go exposes labelled livekit_packet_total and "
-            "livekit_node_packet_total; Rust exposes neither, and instead keeps the "
+            "livekit_node_packet_total; Rust exposes neither. Rust additionally kept "
             "unlabelled livekit_packet_bytes_in/_out and livekit_packet_total_in/_out "
-            "alongside the new family. Those Rust gauges are a trap for any consumer "
-            "that buckets by metric-name prefix: a parser that tests '_in{' against "
+            "alongside the new family until SPEC-0079 A3 retired those four gauges, so a "
+            "candidate built before that change still shows them. They were a trap for any "
+            "consumer that buckets by metric-name prefix: a parser that tests '_in{' against "
             "line.split('{')[0] never matches and silently files both directions under "
             "'outgoing', which is what made an earlier recount report 13 where the truth "
-            "was 27. OPEN, not counted as a pass.",
+            "was 27. The Go-only families stay OPEN, not counted as a pass.",
         ],
     }
     a.report.parent.mkdir(parents=True, exist_ok=True)

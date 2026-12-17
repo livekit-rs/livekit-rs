@@ -133,8 +133,8 @@ def agent_outgoing_total(text):
 def series(text):
     """Every sample of the family, with its parsed labels, in exposition order.
 
-    Matches the exact family only: the node also exposes the unrelated
-    livekit_packet_bytes_in / _out active-room gauges, which share the prefix.
+    Matches the exact family only: candidates built before SPEC-0079 A3 also exposed
+    the unrelated livekit_packet_bytes_in / _out active-room gauges, which share the prefix.
     """
     out = []
     for line in text.splitlines():
