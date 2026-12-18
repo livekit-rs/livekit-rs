@@ -263,7 +263,14 @@ fn prepare_owner(state: &AppState, grants: &mut Grants) -> Result<(), Failure> {
     if !state.manager.room_exists(&room) && !grants.room_preset.is_empty() {
         let Some(preset) = state.config.room.presets.get(&grants.room_preset) else {
             state.manager.record_rtc_init();
-            state.manager.record_rtc_canceled(1);
+            // WHIP is one-shot signalling, so the resolved warp label is always
+            // false (Go `!useOneShotSignallingMode && EnableWarp`); the client has
+            // no SDK enum here, matching the upstream `UNKNOWN` label.
+            state.manager.record_rtc_canceled(
+                1,
+                rtc_core::session::SdkKind::Unknown,
+                false,
+            );
             return Err(Failure::Internal(
                 "unknown room configuration in create room request".into(),
             ));

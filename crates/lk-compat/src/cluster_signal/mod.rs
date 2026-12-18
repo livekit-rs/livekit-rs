@@ -206,7 +206,11 @@ impl ClusterSignal {
                 .map_err(|error| JoinError::Internal(error.message));
             if let Err(error) = prepared {
                 self.state.manager.record_rtc_init();
-                self.state.manager.record_rtc_canceled(1);
+                self.state.manager.record_rtc_canceled(
+                    1,
+                    params.client.sdk,
+                    self.state.config.rtc.enable_warp && !params.capabilities.one_shot,
+                );
                 return Err(error);
             }
             return self
@@ -462,7 +466,11 @@ async fn run_owner(
             .await;
     if let Err(error) = prepared {
         state.manager.record_rtc_init();
-        state.manager.record_rtc_canceled(1);
+        state.manager.record_rtc_canceled(
+            1,
+            params.client.sdk,
+            state.config.rtc.enable_warp && !params.capabilities.one_shot,
+        );
         return Err(error);
     }
     let mut cache = crate::signal::encode::RequestCache::default();

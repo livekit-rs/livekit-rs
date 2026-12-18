@@ -361,7 +361,7 @@ impl Room {
     }
 
     pub fn lifecycle_counters(&self) -> LifecycleCounters {
-        self.lifecycle
+        self.lifecycle.clone()
     }
 
     pub fn published_track_count(&self) -> usize {

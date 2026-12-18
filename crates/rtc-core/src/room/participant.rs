@@ -129,6 +129,11 @@ pub(crate) struct Participant {
     pub active_at: Option<Instant>,
     /// Any transport connected at least once (ICE established).
     pub ice_connected_once: bool,
+    /// Effective WARP bit resolved once at join from the server policy and this
+    /// session's one-shot mode, mirroring upstream
+    /// `enableWarp := !useOneShotSignallingMode && config.RTC.EnableWarp`. Labels
+    /// `rtc_success` and `rtc_canceled`; `rtc_connected` always exports `warp=""`.
+    pub rtc_warp: bool,
     pub session_started_at: Instant,
     pub join_deadline: Instant,
     pub transport_failed_at: Option<Instant>,

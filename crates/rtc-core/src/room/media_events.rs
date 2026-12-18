@@ -532,6 +532,18 @@ impl Room {
             return;
         }
         self.lifecycle.participant_rtc_active += 1;
+        // `rtc_success` is the first primary-transport connection of a session,
+        // recorded independently of `rtc_active`: a later resume re-activation
+        // increments `rtc_active` without ever reaching this branch, so it does
+        // not produce a second success, and this is not an alias of the active gauge.
+        if let Some(p) = self.participants.get(sid) {
+            *self
+                .lifecycle
+                .rtc_labels
+                .success
+                .entry((p.client.sdk, p.rtc_warp))
+                .or_default() += 1;
+        }
         // Go makes an SDP-declared section part of the participant at its OnTrack moment —
         // this same transport-connected turn for a WHIP receiver — and sends the notice from the
         // goroutine spawned there (`participant.go:3730` vs `:3574-3605`). So the join payload, which

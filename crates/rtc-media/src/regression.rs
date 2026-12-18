@@ -5455,6 +5455,7 @@ mod f93_closed_write {
             max_attributes_size: Some(64 << 10),
             max_lk_attributes_size: Some(2 << 10),
             use_ice_lite: false,
+            enable_warp: false,
             allow_pause: false,
             reconnect_on_publication_error: false,
             reconnect_on_subscription_error: false,

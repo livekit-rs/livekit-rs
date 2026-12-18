@@ -154,6 +154,7 @@ impl Room {
             ever_active: false,
             active_at: None,
             ice_connected_once: false,
+            rtc_warp: self.policy.enable_warp && !params.capabilities.one_shot,
             session_started_at,
             join_deadline: now + JOIN_VERIFY_TIMEOUT,
             transport_failed_at: None,
@@ -284,6 +285,14 @@ impl Room {
         self.signal(&sid, SignalEvent::ClaimsChanged(Box::new(claims)));
 
         self.lifecycle.participant_rtc_connected += 1;
+        // `rtc_connected` is the session-start telemetry-worker creation event, so its
+        // `warp` label is empty upstream regardless of the resolved media warp.
+        *self
+            .lifecycle
+            .rtc_labels
+            .connected
+            .entry(params.client.sdk)
+            .or_default() += 1;
         Ok(Joined {
             sid,
             generation: SessionGeneration::default(),
@@ -557,6 +566,12 @@ impl Room {
             if canceled {
                 if !p.ice_connected_once {
                     self.lifecycle.participant_rtc_canceled += 1;
+                    *self
+                        .lifecycle
+                        .rtc_labels
+                        .canceled
+                        .entry((p.client.sdk, p.rtc_warp))
+                        .or_default() += 1;
                 }
                 self.lifecycle.track_publish_cancels +=
                     p.pending.len() as u64 + p.queued.values().map(|q| q.len() as u64).sum::<u64>();

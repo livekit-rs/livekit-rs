@@ -72,6 +72,11 @@ pub struct RoomPolicy {
     /// the lk.-prefixed pool only; the general `max_attributes_size` pool is independent.
     pub max_lk_attributes_size: Option<usize>,
     pub use_ice_lite: bool,
+    /// Server-level WARP toggle. The room combines it with a session's actual
+    /// one-shot signalling mode to resolve the `warp` label of
+    /// `livekit_participant_join_total`, mirroring upstream
+    /// `enableWarp := !useOneShotSignallingMode && config.RTC.EnableWarp`.
+    pub enable_warp: bool,
     pub allow_pause: bool,
     pub reconnect_on_publication_error: bool,
     pub reconnect_on_subscription_error: bool,
@@ -115,6 +120,7 @@ impl From<&ServerConfig> for RoomPolicy {
             max_attributes_size: cfg.limits.max_attributes_size,
             max_lk_attributes_size: cfg.limits.max_lk_attributes_size,
             use_ice_lite: cfg.rtc.use_ice_lite,
+            enable_warp: cfg.rtc.enable_warp,
             allow_pause: cfg.rtc.congestion_control.allow_pause,
             reconnect_on_publication_error: cfg.rtc.reconnect_on_publication_error,
             reconnect_on_subscription_error: cfg.rtc.reconnect_on_subscription_error,
@@ -1230,6 +1236,7 @@ mod room_policy_tests {
                 max_attributes_size: Some(29),
                 max_lk_attributes_size: Some(31),
                 use_ice_lite: true,
+                enable_warp: false,
                 allow_pause: true,
                 reconnect_on_publication_error: false,
                 reconnect_on_subscription_error: false,
@@ -1290,6 +1297,7 @@ mod room_policy_tests {
                 max_attributes_size: None,
                 max_lk_attributes_size: None,
                 use_ice_lite: false,
+                enable_warp: false,
                 allow_pause: false,
                 reconnect_on_publication_error: false,
                 reconnect_on_subscription_error: false,

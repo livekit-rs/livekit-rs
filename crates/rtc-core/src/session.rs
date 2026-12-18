@@ -32,7 +32,7 @@ pub struct CandidateInit {
     pub username_fragment: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum SdkKind {
     #[default]
     Unknown,
@@ -51,6 +51,32 @@ pub enum SdkKind {
     Unreal,
     Esp32,
     DotNet,
+}
+
+impl SdkKind {
+    /// Label value for the `sdk` dimension of `livekit_participant_join_total`,
+    /// matching the upstream Go `protobuf.Enum` name of the corresponding
+    /// `participant_sdk.Sdk` value (`UNKNOWN`, `JS`, `GO`, ...).
+    pub fn prom_label(self) -> &'static str {
+        match self {
+            SdkKind::Unknown => "UNKNOWN",
+            SdkKind::Js => "JS",
+            SdkKind::Swift => "SWIFT",
+            SdkKind::Android => "ANDROID",
+            SdkKind::Flutter => "FLUTTER",
+            SdkKind::Go => "GO",
+            SdkKind::Unity => "UNITY",
+            SdkKind::ReactNative => "REACT_NATIVE",
+            SdkKind::Rust => "RUST",
+            SdkKind::Python => "PYTHON",
+            SdkKind::Cpp => "CPP",
+            SdkKind::UnityWeb => "UNITY_WEB",
+            SdkKind::Node => "NODE",
+            SdkKind::Unreal => "UNREAL",
+            SdkKind::Esp32 => "ESP32",
+            SdkKind::DotNet => "DOTNET",
+        }
+    }
 }
 
 /// Client metadata from query params or `JoinRequest.client_info`.

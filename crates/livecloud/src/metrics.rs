@@ -236,7 +236,12 @@ fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api
             s.participant_signal_validation_server_failed,
         ),
     ];
-    if samples.iter().all(|(_, count)| *count == 0) {
+    let labels = &s.lifecycle.rtc_labels;
+    if samples.iter().all(|(_, count)| *count == 0)
+        && labels.connected.is_empty()
+        && labels.success.is_empty()
+        && labels.canceled.is_empty()
+    {
         return;
     }
     if out.ends_with("# EOF\n") {
@@ -253,6 +258,35 @@ fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api
         if count > 0 {
             out.push_str(&format!(
                 "livekit_participant_join_total{{node_id=\"{node_id}\",node_type=\"SERVER\",sdk=\"\",state=\"{state}\",warp=\"\"}} {count}\n"
+            ));
+        }
+    }
+    // Upstream `rtc_connected` is the session-start telemetry-worker event, whose
+    // `warp` label is empty; `rtc_success` and `rtc_canceled` carry the resolved
+    // per-session warp bit and the `participant_sdk.Sdk` enum name for `sdk`.
+    for (sdk, count) in &labels.connected {
+        if *count > 0 {
+            let sdk = sdk.prom_label();
+            out.push_str(&format!(
+                "livekit_participant_join_total{{node_id=\"{node_id}\",node_type=\"SERVER\",sdk=\"{sdk}\",state=\"rtc_connected\",warp=\"\"}} {count}\n"
+            ));
+        }
+    }
+    for ((sdk, warp), count) in &labels.success {
+        if *count > 0 {
+            let sdk = sdk.prom_label();
+            let warp = warp.to_string();
+            out.push_str(&format!(
+                "livekit_participant_join_total{{node_id=\"{node_id}\",node_type=\"SERVER\",sdk=\"{sdk}\",state=\"rtc_success\",warp=\"{warp}\"}} {count}\n"
+            ));
+        }
+    }
+    for ((sdk, warp), count) in &labels.canceled {
+        if *count > 0 {
+            let sdk = sdk.prom_label();
+            let warp = warp.to_string();
+            out.push_str(&format!(
+                "livekit_participant_join_total{{node_id=\"{node_id}\",node_type=\"SERVER\",sdk=\"{sdk}\",state=\"rtc_canceled\",warp=\"{warp}\"}} {count}\n"
             ));
         }
     }
@@ -530,6 +564,65 @@ mod participant_join_tests {
             assert!(!out.contains("write_initial_response_failed"));
             assert_eq!(out.matches("# EOF\n").count(), 1);
         }
+    }
+
+    #[test]
+    fn rtc_children_export_real_sdk_and_warp_labels() {
+        use rtc_core::session::SdkKind;
+        let mut stats = NodeStats::default();
+        *stats.lifecycle.rtc_labels.connected.entry(SdkKind::Go).or_default() = 2;
+        *stats
+            .lifecycle
+            .rtc_labels
+            .success
+            .entry((SdkKind::Go, true))
+            .or_default() = 1;
+        *stats
+            .lifecycle
+            .rtc_labels
+            .canceled
+            .entry((SdkKind::Js, false))
+            .or_default() = 3;
+        let mut out = "# EOF\n".to_owned();
+        append_participant_join(&mut out, "ND_join", &stats);
+        let samples = out
+            .lines()
+            .filter(|line| line.starts_with("livekit_participant_join_total{"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            samples.len(),
+            3,
+            "the family is present from RTC activity alone, with no signal children"
+        );
+        assert_eq!(
+            samples[0],
+            "livekit_participant_join_total{node_id=\"ND_join\",node_type=\"SERVER\",sdk=\"GO\",state=\"rtc_connected\",warp=\"\"} 2"
+        );
+        assert_eq!(
+            samples[1],
+            "livekit_participant_join_total{node_id=\"ND_join\",node_type=\"SERVER\",sdk=\"GO\",state=\"rtc_success\",warp=\"true\"} 1"
+        );
+        assert_eq!(
+            samples[2],
+            "livekit_participant_join_total{node_id=\"ND_join\",node_type=\"SERVER\",sdk=\"JS\",state=\"rtc_canceled\",warp=\"false\"} 3"
+        );
+    }
+
+    #[test]
+    fn rtc_connected_warp_is_empty_even_when_a_canceled_sibling_is_warp() {
+        use rtc_core::session::SdkKind;
+        let mut stats = NodeStats::default();
+        *stats.lifecycle.rtc_labels.connected.entry(SdkKind::Unknown).or_default() = 1;
+        *stats
+            .lifecycle
+            .rtc_labels
+            .canceled
+            .entry((SdkKind::Unknown, true))
+            .or_default() = 7;
+        let mut out = String::new();
+        append_participant_join(&mut out, "ND_join", &stats);
+        assert!(out.contains("sdk=\"UNKNOWN\",state=\"rtc_connected\",warp=\"\"} 1"));
+        assert!(out.contains("sdk=\"UNKNOWN\",state=\"rtc_canceled\",warp=\"true\"} 7"));
     }
 
     #[test]

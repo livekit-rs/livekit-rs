@@ -706,6 +706,38 @@ mod signal_http_integration_tests {
         assert_eq!(stats.lifecycle.participant_rtc_init, 4);
         assert_eq!(stats.participant_signal_validation_failed, 0);
         assert_eq!(stats.participant_signal_validation_server_failed, 0);
+        // Each of the three MaxParticipants rejections keeps the two-producer
+        // cancellation (Close(JoinFailed) + StartSession cancel), so the process
+        // scalar is 3 x 2. The labelled map must decompose that same total under the
+        // UNKNOWN SDK (no client info on a bare /rtc GET) and the non-warp default.
+        let canceled_labels = &stats.lifecycle.rtc_labels.canceled;
+        assert_eq!(stats.lifecycle.participant_rtc_canceled, 6);
+        assert_eq!(
+            canceled_labels.values().sum::<u64>(),
+            stats.lifecycle.participant_rtc_canceled,
+            "labelled cancellations sum to the scalar"
+        );
+        assert_eq!(
+            canceled_labels
+                .get(&(rtc_core::session::SdkKind::Unknown, false))
+                .copied(),
+            Some(6),
+            "capacity cancellations land on the UNKNOWN/non-warp child"
+        );
+        assert_eq!(
+            stats
+                .lifecycle
+                .rtc_labels
+                .connected
+                .values()
+                .sum::<u64>(),
+            stats.lifecycle.participant_rtc_connected,
+            "the connected map mirrors its scalar"
+        );
+        assert!(
+            stats.lifecycle.rtc_labels.success.is_empty(),
+            "a participant that never reaches ICE-connected produces no success"
+        );
         drop(first);
         drop(second);
         state.manager.close_all().await;

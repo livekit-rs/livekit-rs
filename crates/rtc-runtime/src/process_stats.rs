@@ -2,6 +2,7 @@
 //! A room reports deltas while alive, including its terminal sample. Removing or
 //! replacing that room cannot erase traffic already handled by this process.
 use crate::{api::NodeStats, room_task::RoomSnapshot};
+use rtc_core::session::SdkKind;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
@@ -14,12 +15,15 @@ impl ProcessStats {
             .lifecycle
             .participant_rtc_init += 1;
     }
-    pub(crate) fn record_rtc_canceled(&self, count: u64) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+    pub(crate) fn record_rtc_canceled(&self, count: u64, sdk: SdkKind, warp: bool) {
+        let mut stats = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        stats.lifecycle.participant_rtc_canceled += count;
+        *stats
             .lifecycle
-            .participant_rtc_canceled += count;
+            .rtc_labels
+            .canceled
+            .entry((sdk, warp))
+            .or_default() += count;
     }
     pub(crate) fn record_signal_connected(&self) {
         self.0
@@ -245,6 +249,83 @@ mod nack_direction_tests {
             (s.nacks_incoming, s.nacks_outgoing),
             (3, 9),
             "removing the room must not erase traffic this process already handled"
+        );
+    }
+
+    /// The manager's direct capacity writes and a room's own close both land in the
+    /// same process-lifetime `(sdk, warp)` map, so a `MaxParticipants` rejection that
+    /// records two cancellations per attempt plus a later held-close sums correctly.
+    #[test]
+    fn direct_cancellations_share_the_process_label_map() {
+        use rtc_core::session::SdkKind;
+        let process = ProcessStats::default();
+        process.record_rtc_canceled(6, SdkKind::Unknown, false);
+        process.record_rtc_canceled(1, SdkKind::Unknown, false);
+        process.record_rtc_canceled(2, SdkKind::Unknown, true);
+        let stats = process.snapshot();
+        assert_eq!(stats.lifecycle.participant_rtc_canceled, 9);
+        assert_eq!(
+            stats
+                .lifecycle
+                .rtc_labels
+                .canceled
+                .get(&(SdkKind::Unknown, false))
+                .copied(),
+            Some(7),
+            "the two non-warp producers merge into one child"
+        );
+        assert_eq!(
+            stats
+                .lifecycle
+                .rtc_labels
+                .canceled
+                .get(&(SdkKind::Unknown, true))
+                .copied(),
+            Some(2),
+            "warp is a distinct child from non-warp"
+        );
+        assert_eq!(stats.lifecycle.rtc_labels.canceled.values().sum::<u64>(), 9);
+    }
+
+    /// A room's labelled lifecycle folds into the process through the reporter by
+    /// delta, so re-sampling an unchanged room cannot double-count a child.
+    #[test]
+    fn room_label_deltas_fold_once_and_preserve_keys_across_sampling() {
+        use rtc_core::room::LifecycleCounters;
+        use rtc_core::session::SdkKind;
+        let process = ProcessStats::default();
+        let mut reporter = process.reporter();
+        let mut room = LifecycleCounters::default();
+        *room.rtc_labels.connected.entry(SdkKind::Js).or_default() = 1;
+        *room
+            .rtc_labels
+            .success
+            .entry((SdkKind::Go, true))
+            .or_default() = 1;
+        reporter.sample(&snapshot(0, 0), room.clone());
+        reporter.sample(&snapshot(0, 0), room.clone());
+        let s = process.snapshot();
+        assert_eq!(
+            s.lifecycle.rtc_labels.connected.get(&SdkKind::Js).copied(),
+            Some(1),
+            "the second identical sample adds nothing"
+        );
+        assert_eq!(
+            s.lifecycle
+                .rtc_labels
+                .success
+                .get(&(SdkKind::Go, true))
+                .copied(),
+            Some(1)
+        );
+        // A new generation of the same room continues from the recorded previous,
+        // so only the growth adds to the process child.
+        *room.rtc_labels.connected.entry(SdkKind::Js).or_default() = 3;
+        reporter.sample(&snapshot(0, 0), room);
+        let s = process.snapshot();
+        assert_eq!(
+            s.lifecycle.rtc_labels.connected.get(&SdkKind::Js).copied(),
+            Some(3)
         );
     }
 }

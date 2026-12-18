@@ -1,6 +1,47 @@
 //! Process-projectable cumulative source lifecycle outcomes. These are actual
 //! room state transitions, never counts of HTTP/API calls or stored labels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use std::collections::BTreeMap;
+
+use crate::session::SdkKind;
+
+/// Per-`(sdk, warp)` decomposition of the three RTC join outcomes exported by
+/// `livekit_participant_join_total`. `connected` carries no warp dimension
+/// (upstream records it with an empty `warp` label), so it is keyed by SDK only;
+/// `success` and `canceled` carry the resolved per-session warp bit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RtcJoinLabels {
+    pub connected: BTreeMap<SdkKind, u64>,
+    pub success: BTreeMap<(SdkKind, bool), u64>,
+    pub canceled: BTreeMap<(SdkKind, bool), u64>,
+}
+
+impl RtcJoinLabels {
+    fn fold<K: Ord>(
+        self_map: &mut BTreeMap<K, u64>,
+        current: &BTreeMap<K, u64>,
+        previous: &BTreeMap<K, u64>,
+    ) where
+        K: Clone,
+    {
+        for (key, value) in current {
+            let delta = value.saturating_sub(*previous.get(key).unwrap_or(&0));
+            if delta != 0 {
+                *self_map.entry(key.clone()).or_default() += delta;
+            }
+        }
+    }
+
+    /// Add the growth of `current` over `previous` for every label key. Counter
+    /// maps only grow within an actor, so keys absent from `current` contribute
+    /// nothing and a retiring actor can never subtract an earlier outcome.
+    pub fn accumulate_from(&mut self, current: &Self, previous: &Self) {
+        Self::fold(&mut self.connected, &current.connected, &previous.connected);
+        Self::fold(&mut self.success, &current.success, &previous.success);
+        Self::fold(&mut self.canceled, &current.canceled, &previous.canceled);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LifecycleCounters {
     pub track_publish_attempts: u64,
     pub track_publish_success: u64,
@@ -13,6 +54,9 @@ pub struct LifecycleCounters {
     pub participant_rtc_connected: u64,
     pub participant_rtc_canceled: u64,
     pub participant_rtc_active: u64,
+    /// Label decomposition of the RTC counters above; the scalar totals remain
+    /// the protobuf-projection source and must equal the sums of these maps.
+    pub rtc_labels: RtcJoinLabels,
 }
 impl LifecycleCounters {
     /// Each actor is sampled independently. Retiring it cannot subtract its
@@ -34,6 +78,8 @@ impl LifecycleCounters {
             participant_rtc_canceled,
             participant_rtc_active
         );
+        self.rtc_labels
+            .accumulate_from(&current.rtc_labels, &previous.rtc_labels);
         *previous = current;
     }
 }

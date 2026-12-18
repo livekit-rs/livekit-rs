@@ -896,6 +896,12 @@ impl RoomManager {
             return Err(JoinError::RoomNotFound);
         }
         self.inner.process_stats.record_rtc_init();
+        // Capture the join label dimensions before `params` moves into the room.
+        // `warp` mirrors the room's per-participant resolution
+        // (`config.RTC.EnableWarp && !one_shot`); failed admissions never enter the
+        // room, so their `rtc_canceled` is attributed here, once per producer.
+        let sdk = params.client.sdk;
+        let warp = self.config().rtc.enable_warp && !params.capabilities.one_shot;
         let result = self.join_accepted(params, session_started_at).await;
         if let Err(error) = &result {
             // Fixed room.Join failure closes the just-created participant with
@@ -908,7 +914,9 @@ impl RoomManager {
             } else {
                 1
             };
-            self.inner.process_stats.record_rtc_canceled(count);
+            self.inner
+                .process_stats
+                .record_rtc_canceled(count, sdk, warp);
         }
         result
     }
@@ -1532,8 +1540,15 @@ impl RoomManager {
     pub fn record_rtc_init(&self) {
         self.inner.process_stats.record_rtc_init();
     }
-    pub fn record_rtc_canceled(&self, count: u64) {
-        self.inner.process_stats.record_rtc_canceled(count);
+    pub fn record_rtc_canceled(
+        &self,
+        count: u64,
+        sdk: rtc_core::session::SdkKind,
+        warp: bool,
+    ) {
+        self.inner
+            .process_stats
+            .record_rtc_canceled(count, sdk, warp);
     }
     pub fn record_signal_connected(&self) {
         self.inner.process_stats.record_signal_connected();

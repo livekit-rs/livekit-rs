@@ -22,6 +22,29 @@ fn accepted_join_active_resume_and_pending_publish_have_distinct_outcomes() {
     room.join(resume, now).unwrap();
     assert_eq!(room.lifecycle_counters().participant_rtc_connected, 1);
     assert_eq!(room.lifecycle_counters().participant_rtc_active, 2);
+    // The label decomposition is independent of `rtc_active`: the first primary
+    // connection yields exactly one `rtc_success`, and the in-place resume adds a
+    // second active without manufacturing another success or another connected.
+    let labels = room.lifecycle_counters().rtc_labels;
+    assert_eq!(
+        labels.connected,
+        [(crate::session::SdkKind::Js, 1)].into_iter().collect(),
+        "one session-start connected, warp not carried on this state"
+    );
+    assert_eq!(
+        labels.success,
+        [(
+            (crate::session::SdkKind::Js, false),
+            1
+        )]
+        .into_iter()
+        .collect(),
+        "success is the first primary connect only, never reused from active"
+    );
+    assert!(
+        labels.canceled.is_empty(),
+        "no cancellation before the ICE-connected removal below"
+    );
     let generation = room.participant_generation(&participant.sid).unwrap();
     for _ in 0..2 {
         room.handle_request(
@@ -58,6 +81,13 @@ fn accepted_join_active_resume_and_pending_publish_have_distinct_outcomes() {
         0,
         "ICE-connected removal is not canceled RTC admission"
     );
+    let after = room.lifecycle_counters().rtc_labels;
+    assert!(
+        after.canceled.is_empty(),
+        "an ICE-connected participant emits no rtc_canceled child"
+    );
+    assert_eq!(after.success.values().sum::<u64>(), 1);
+    assert_eq!(after.connected.values().sum::<u64>(), 1);
 }
 
 #[test]
@@ -91,6 +121,17 @@ fn cancellation_uses_source_close_reason_and_short_signal_lifetime() {
             canceled,
             "{reason:?} elapsed={elapsed}"
         );
+        let labels = room.lifecycle_counters().rtc_labels;
+        // Every cancellation is a Js participant on a non-warp (one_shot off,
+        // enable_warp off) session, and the labelled map sums to the scalar.
+        assert_eq!(
+            labels.canceled.get(&(crate::session::SdkKind::Js, false)).copied(),
+            (canceled > 0).then_some(canceled),
+            "{reason:?} elapsed={elapsed} labelled cancellation"
+        );
+        assert_eq!(labels.canceled.values().sum::<u64>(), canceled);
+        assert_eq!(labels.connected.values().sum::<u64>(), 1);
+        assert_eq!(labels.success.values().sum::<u64>(), 0);
     }
 }
 
@@ -125,14 +166,62 @@ fn delta_accumulation_preserves_retired_generations_and_transport_totals() {
         participant_rtc_init: 4,
         ..Default::default()
     };
-    let first = LifecycleCounters {
+    let mut previous = LifecycleCounters::default();
+    let mut first = LifecycleCounters {
         track_publish_attempts: 3,
         track_publish_success: 2,
         ..Default::default()
     };
-    let mut previous = LifecycleCounters::default();
-    process.accumulate_delta(first, &mut previous);
-    process.accumulate_delta(first, &mut previous);
+    // Give the first actor a labelled RTC history so the delta fold is exercised
+    // per `(sdk, warp)` key, not only on the scalar counters.
+    *first.rtc_labels.connected.entry(crate::session::SdkKind::Js).or_default() = 2;
+    *first
+        .rtc_labels
+        .success
+        .entry((crate::session::SdkKind::Js, false))
+        .or_default() = 1;
+    *first
+        .rtc_labels
+        .canceled
+        .entry((crate::session::SdkKind::Unknown, false))
+        .or_default() = 3;
+    process.accumulate_delta(first.clone(), &mut previous);
+    process.accumulate_delta(first.clone(), &mut previous);
+    assert_eq!(process.rtc_labels, first.rtc_labels);
+    assert_eq!(
+        process.rtc_labels.connected.get(&crate::session::SdkKind::Js).copied(),
+        Some(2),
+        "re-reporting the same snapshot adds nothing to a label key"
+    );
+    let mut second = first.clone();
+    *second.rtc_labels.connected.entry(crate::session::SdkKind::Js).or_default() = 5;
+    *second
+        .rtc_labels
+        .success
+        .entry((crate::session::SdkKind::Js, false))
+        .or_default() = 2;
+    *second
+        .rtc_labels
+        .canceled
+        .entry((crate::session::SdkKind::Unknown, false))
+        .or_default() = 7;
+    process.accumulate_delta(second, &mut previous);
+    assert_eq!(
+        process.rtc_labels.connected.get(&crate::session::SdkKind::Js).copied(),
+        Some(5)
+    );
+    assert_eq!(
+        process.rtc_labels.success.get(&(crate::session::SdkKind::Js, false)).copied(),
+        Some(2)
+    );
+    assert_eq!(
+        process
+            .rtc_labels
+            .canceled
+            .get(&(crate::session::SdkKind::Unknown, false))
+            .copied(),
+        Some(7)
+    );
     let mut replacement = LifecycleCounters::default();
     process.accumulate_delta(
         LifecycleCounters {
@@ -232,6 +321,10 @@ fn slow_owner_preparation_is_included_in_short_signal_cancel_boundary() {
         room.lifecycle_counters().participant_rtc_canceled,
         0,
         "four seconds before actor execution is an actual failed connection, not quick user cancel"
+    );
+    assert!(
+        room.lifecycle_counters().rtc_labels.canceled.is_empty(),
+        "the labelled map stays consistent with the un-counted scalar"
     );
 }
 
