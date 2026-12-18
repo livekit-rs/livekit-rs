@@ -188,6 +188,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_packet_bytes(&mut out, &st.node_id, &s);
     append_rtcp_nack(&mut out, &st.node_id, &s);
     append_track_kinds(&mut out, &st.node_id, &s);
+    append_participant_join(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
     (
         StatusCode::OK,
@@ -220,6 +221,42 @@ fn append_room_included(out: &mut String, node_id: &str, included: u32) {
     out.push_str(&format!(
         "# HELP livekit_room_included_total Number of active rooms whose name does not match prometheus.room_exclude_regex\n# TYPE livekit_room_included_total gauge\nlivekit_room_included_total{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {included}\n# EOF\n"
     ));
+}
+
+fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {
+    let samples = [
+        ("signal_connected", s.lifecycle.participant_signal_connected),
+        ("signal_failed", s.participant_signal_failed),
+        (
+            "signal_validation_failed",
+            s.participant_signal_validation_failed,
+        ),
+        (
+            "signal_validation_server_failed",
+            s.participant_signal_validation_server_failed,
+        ),
+    ];
+    if samples.iter().all(|(_, count)| *count == 0) {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = node_id
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    out.push_str(
+        "# HELP livekit_participant_join_total \n# TYPE livekit_participant_join_total counter\n",
+    );
+    for (state, count) in samples {
+        if count > 0 {
+            out.push_str(&format!(
+                "livekit_participant_join_total{{node_id=\"{node_id}\",node_type=\"SERVER\",sdk=\"\",state=\"{state}\",warp=\"\"}} {count}\n"
+            ));
+        }
+    }
+    out.push_str("# EOF\n");
 }
 
 fn append_forward_histogram(
@@ -424,6 +461,86 @@ fn append_webhook(out: &mut String, node_id: &str, s: &WebhookSnapshot) {
         ));
     }
     out.push_str(&format!("livekit_webhook_queue_length_sum{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\nlivekit_webhook_queue_length_count{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\n# EOF\n",s.queue_sum,s.queue_count));
+}
+
+#[cfg(test)]
+mod participant_join_tests {
+    use super::*;
+    use rtc_runtime::api::NodeStats;
+
+    #[test]
+    fn inactive_signal_children_leave_the_family_absent() {
+        let mut out = "# EOF\n".to_owned();
+        append_participant_join(&mut out, "ND_join", &NodeStats::default());
+        assert_eq!(out, "# EOF\n");
+    }
+
+    #[test]
+    fn successful_first_write_exports_only_its_existing_counter() {
+        let mut stats = NodeStats::default();
+        stats.lifecycle.participant_signal_connected = 2;
+        stats.participants = 99;
+        let mut out = "# EOF\n".to_owned();
+        append_participant_join(&mut out, "ND_join", &stats);
+        assert_eq!(
+            out,
+            concat!(
+                "# HELP livekit_participant_join_total \n",
+                "# TYPE livekit_participant_join_total counter\n",
+                "livekit_participant_join_total{node_id=\"ND_join\",node_type=\"SERVER\",sdk=\"\",state=\"signal_connected\",warp=\"\"} 2\n",
+                "# EOF\n",
+            )
+        );
+        assert_eq!(stats.participants, 99);
+    }
+
+    #[test]
+    fn four_signal_children_keep_cumulative_counts_and_five_labels() {
+        let mut stats = NodeStats {
+            participant_signal_failed: 3,
+            participant_signal_validation_failed: 4,
+            participant_signal_validation_server_failed: 5,
+            ..Default::default()
+        };
+        stats.lifecycle.participant_signal_connected = 2;
+        stats.lifecycle.participant_rtc_init = 100;
+        for _ in 0..2 {
+            let mut out = "# EOF\n".to_owned();
+            append_participant_join(&mut out, "ND_join", &stats);
+            let samples = out
+                .lines()
+                .filter(|line| line.starts_with("livekit_participant_join_total{"))
+                .collect::<Vec<_>>();
+            assert_eq!(samples.len(), 4);
+            for (line, state, count) in [
+                (samples[0], "signal_connected", 2),
+                (samples[1], "signal_failed", 3),
+                (samples[2], "signal_validation_failed", 4),
+                (samples[3], "signal_validation_server_failed", 5),
+            ] {
+                assert_eq!(
+                    line,
+                    format!(
+                        "livekit_participant_join_total{{node_id=\"ND_join\",node_type=\"SERVER\",sdk=\"\",state=\"{state}\",warp=\"\"}} {count}"
+                    )
+                );
+            }
+            assert!(!out.contains("rtc_init"));
+            assert!(!out.contains("upgrade_failed"));
+            assert!(!out.contains("write_initial_response_failed"));
+            assert_eq!(out.matches("# EOF\n").count(), 1);
+        }
+    }
+
+    #[test]
+    fn node_identity_is_escaped_without_extra_labels_or_lines() {
+        let mut stats = NodeStats::default();
+        stats.lifecycle.participant_signal_connected = 1;
+        let mut out = String::new();
+        append_participant_join(&mut out, "ND_\\\"\n", &stats);
+        assert_eq!(out.lines().count(), 4);
+        assert!(out.contains("node_id=\"ND_\\\\\\\"\\n\""));
+    }
 }
 
 #[cfg(test)]

@@ -1538,6 +1538,14 @@ impl RoomManager {
     pub fn record_signal_connected(&self) {
         self.inner.process_stats.record_signal_connected();
     }
+    pub fn record_signal_validation_failed(&self, server_error: bool) {
+        self.inner
+            .process_stats
+            .record_signal_validation_failed(server_error);
+    }
+    pub fn record_signal_failed(&self) {
+        self.inner.process_stats.record_signal_failed();
+    }
     pub fn record_signaling(&self, bytes: usize, outgoing: bool) {
         self.inner.process_stats.record_signaling(bytes, outgoing);
     }

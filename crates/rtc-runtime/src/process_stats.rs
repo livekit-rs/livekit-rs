@@ -28,6 +28,20 @@ impl ProcessStats {
             .lifecycle
             .participant_signal_connected += 1;
     }
+    pub(crate) fn record_signal_validation_failed(&self, server_error: bool) {
+        let mut stats = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if server_error {
+            stats.participant_signal_validation_server_failed += 1;
+        } else {
+            stats.participant_signal_validation_failed += 1;
+        }
+    }
+    pub(crate) fn record_signal_failed(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .participant_signal_failed += 1;
+    }
     pub(crate) fn snapshot(&self) -> NodeStats {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -139,6 +153,52 @@ mod nack_direction_tests {
             probe_failures: 0,
             congestion_events: 0,
         }
+    }
+
+    #[test]
+    fn signal_join_counts_are_independent_and_survive_room_reporters() {
+        let process = ProcessStats::default();
+        process.record_signal_connected();
+        process.record_signal_connected();
+        process.record_signal_validation_failed(false);
+        process.record_signal_validation_failed(true);
+        process.record_signal_failed();
+        for _ in 0..2 {
+            let mut reporter = process.reporter();
+            reporter.sample(&snapshot(0, 0), Default::default());
+            drop(reporter);
+            let stats = process.snapshot();
+            assert_eq!(stats.lifecycle.participant_signal_connected, 2);
+            assert_eq!(stats.participant_signal_validation_failed, 1);
+            assert_eq!(stats.participant_signal_validation_server_failed, 1);
+            assert_eq!(stats.participant_signal_failed, 1);
+        }
+    }
+
+    #[test]
+    fn shared_process_signal_counters_do_not_lose_concurrent_updates() {
+        let process = ProcessStats::default();
+        let threads = (0..4)
+            .map(|_| {
+                let process = process.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        process.record_signal_connected();
+                        process.record_signal_validation_failed(false);
+                        process.record_signal_validation_failed(true);
+                        process.record_signal_failed();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let stats = process.snapshot();
+        assert_eq!(stats.lifecycle.participant_signal_connected, 400);
+        assert_eq!(stats.participant_signal_validation_failed, 400);
+        assert_eq!(stats.participant_signal_validation_server_failed, 400);
+        assert_eq!(stats.participant_signal_failed, 400);
     }
 
     /// Upstream keeps the two `livekit_nack_total` directions as separate children

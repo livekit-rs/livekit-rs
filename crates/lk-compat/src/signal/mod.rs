@@ -251,7 +251,12 @@ async fn connect(
     let query = crate::auth::first_query_values(query.as_deref().unwrap_or_default());
     let params = match prepare(&state, remote, &headers, &query, v1, false).await {
         Ok(p) => p,
-        Err(r) => return r,
+        Err(r) => {
+            state
+                .manager
+                .record_signal_validation_failed(r.status().as_u16() >= 500);
+            return r;
+        }
     };
     // Validation passed; a plain HTTP request is answered with an empty 404.
     let ws = match ws {
@@ -287,6 +292,9 @@ async fn connect(
         start::attempt(&state, params.clone(), tracks.clone(), budget)
     })
     .await;
+    if started.is_err() {
+        state.manager.record_signal_failed();
+    }
     let (handle, first) = match started {
         Ok(None) => {
             return ws.on_upgrade(move |socket| send_empty_initial(socket, state.manager.clone()));
@@ -494,6 +502,225 @@ mod signal_http_integration_tests {
         let cors = resp.headers().get("access-control-allow-origin").is_some();
         let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned(), cors)
+    }
+
+    #[tokio::test]
+    async fn signal_join_validation_excludes_preflight_auth_and_non_websocket_requests() {
+        let (state, net) = crate::test_support::state().await;
+        for uri in ["/rtc/validate", "/rtc/v1/validate"] {
+            let jwt = make_join_jwt("", "alice");
+            assert_eq!(
+                get_validate(&state, uri, Some(&jwt)).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        for (uri, token, websocket, expected) in [
+            ("/rtc", "garbage".to_owned(), true, StatusCode::UNAUTHORIZED),
+            (
+                "/rtc",
+                make_join_jwt("", "alice"),
+                false,
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let mut request = Request::get(uri)
+                .extension(remote_addr())
+                .header("authorization", format!("Bearer {token}"));
+            if websocket {
+                request = request
+                    .header("connection", "Upgrade")
+                    .header("upgrade", "websocket");
+            }
+            let response = crate::http::router(state.clone())
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let stats = state.manager.node_stats();
+        assert_eq!(stats.participant_signal_validation_failed, 0);
+        assert_eq!(stats.participant_signal_validation_server_failed, 0);
+        assert_eq!(stats.participant_signal_failed, 0);
+        assert_eq!(stats.lifecycle.participant_signal_connected, 0);
+        for uri in ["/rtc", "/rtc/v1"] {
+            let token = make_join_jwt("", "alice");
+            let request = Request::get(uri)
+                .extension(remote_addr())
+                .header("authorization", format!("Bearer {token}"))
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .body(Body::empty())
+                .unwrap();
+            let response = crate::http::router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let stats = state.manager.node_stats();
+        assert_eq!(stats.participant_signal_validation_failed, 2);
+        assert_eq!(stats.participant_signal_validation_server_failed, 0);
+        assert_eq!(stats.participant_signal_failed, 0);
+        assert_eq!(stats.lifecycle.participant_signal_connected, 0);
+        state.manager.close_all().await;
+        net.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn signal_join_validation_uses_the_rendered_server_status_only_on_connect() {
+        #[derive(Debug)]
+        struct FullNode;
+        impl crate::routing::NodeStatsProvider for FullNode {
+            fn poll_system(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn sample(&self, started_at: i64, updated_at: i64) -> Result<pb::NodeStats, String> {
+                Ok(pb::NodeStats {
+                    started_at,
+                    updated_at,
+                    num_tracks_in: 1,
+                    ..Default::default()
+                })
+            }
+        }
+        let (mut state, net) = crate::test_support::state().await;
+        let now = rtc_core::util::unix_s();
+        let node = std::sync::Arc::new(
+            crate::routing::LocalNode::serving(
+                "ND_signal_join".into(),
+                "127.0.0.1".into(),
+                String::new(),
+                1,
+                now,
+            )
+            .unwrap(),
+        );
+        node.set_stats_provider(std::sync::Arc::new(FullNode));
+        assert!(node.update_stats(now));
+        state.enable_node(node);
+        state
+            .enable_local_allocation_selector(crate::room_control::selector::Config {
+                kind: "any".into(),
+                sort_by: "random".into(),
+                algorithm: "random".into(),
+                cpu_limit: 0.,
+                sysload_limit: 0.,
+                region: String::new(),
+                regions: vec![],
+                track_limit: 1,
+                bytes_limit: 0.,
+            })
+            .unwrap();
+        let token = make_join_jwt("signal_join", "alice");
+        assert_eq!(
+            get_validate(&state, "/rtc/validate", Some(&token)).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            state
+                .manager
+                .node_stats()
+                .participant_signal_validation_server_failed,
+            0
+        );
+        let request = Request::get("/rtc")
+            .extension(remote_addr())
+            .header("authorization", format!("Bearer {token}"))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::http::router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let stats = state.manager.node_stats();
+        assert_eq!(stats.participant_signal_validation_server_failed, 1);
+        assert_eq!(stats.participant_signal_validation_failed, 0);
+        assert_eq!(stats.participant_signal_failed, 0);
+        assert_eq!(stats.lifecycle.participant_signal_connected, 0);
+        state.manager.close_all().await;
+        net.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn signal_join_terminal_start_failure_counts_once_after_three_attempts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn headers(address: SocketAddr, token: &str) -> (tokio::net::TcpStream, u16) {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(format!("GET /rtc?protocol=15 HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).await.unwrap();
+            let mut bytes = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    bytes.push(stream.read_u8().await.unwrap());
+                }
+            })
+            .await
+            .unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            let code = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+            (stream, code)
+        }
+        let (_, net) = crate::test_support::state().await;
+        let mut config = crate::test_support::config();
+        config.room.max_participants = 1;
+        let state = crate::state::CompatServices::new(std::sync::Arc::new(config))
+            .with_signal_connect_attempts(3)
+            .assemble(net.clone(), std::sync::Arc::new(rtc_core::events::NullSink));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = crate::http::router(state.clone());
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
+        let (first, status) = headers(address, &make_join_jwt("signal_join", "first")).await;
+        assert_eq!(status, 101);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state
+                .manager
+                .node_stats()
+                .lifecycle
+                .participant_signal_connected
+                != 1
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (second, status) = headers(address, &make_join_jwt("signal_join", "second")).await;
+        assert_eq!(status, 500);
+        let stats = state.manager.node_stats();
+        assert_eq!(stats.participant_signal_failed, 1);
+        assert_eq!(stats.lifecycle.participant_signal_connected, 1);
+        assert_eq!(stats.lifecycle.participant_rtc_init, 4);
+        assert_eq!(stats.participant_signal_validation_failed, 0);
+        assert_eq!(stats.participant_signal_validation_server_failed, 0);
+        drop(first);
+        drop(second);
+        state.manager.close_all().await;
+        let _ = shutdown.send(());
+        server.await.unwrap();
+        net.shutdown_and_wait().await;
+        assert_eq!(state.manager.node_stats().participant_signal_failed, 1);
+        assert_eq!(
+            state
+                .manager
+                .node_stats()
+                .lifecycle
+                .participant_signal_connected,
+            1
+        );
     }
 
     async fn get_rtc_no_ws(state: &AppState, uri: &str) -> StatusCode {
