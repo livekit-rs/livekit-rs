@@ -99,6 +99,10 @@ fn accepted_join_active_resume_and_pending_publish_have_distinct_outcomes() {
         after.canceled.is_empty(),
         "an ICE-connected participant emits no rtc_canceled child"
     );
+    assert!(
+        after.failure.is_empty(),
+        "nor an rtc_failure one: upstream returns at `p.HasICEConnected()` before the branch"
+    );
     assert_eq!(after.success.values().sum::<u64>(), 1);
     assert_eq!(after.connected.values().sum::<u64>(), 1);
 }
@@ -181,15 +185,23 @@ fn active_labels_key_on_the_resolved_warp_bit_for_activation_and_resume() {
 
 #[test]
 fn cancellation_uses_source_close_reason_and_short_signal_lifetime() {
-    for (reason, elapsed, canceled) in [
-        (DisconnectReason::ClientInitiated, 10, 1),
-        (DisconnectReason::DuplicateIdentity, 10, 1),
-        (DisconnectReason::ParticipantRemoved, 1, 0),
-        (DisconnectReason::ConnectionTimeout, 1, 0),
-        (DisconnectReason::MediaFailure, 1, 0),
-        (DisconnectReason::SignalClose, 2, 1),
-        (DisconnectReason::SignalClose, 3, 0),
-        (DisconnectReason::JoinFailure, 60, 0),
+    // `(reason, session seconds, rtc_canceled, rtc_failure)`. Upstream decides exactly
+    // one outcome for a session that never connected ICE (`participant.go:1652-1658`), so
+    // every row is either 1/0 or 0/1: the whitelist half is canceled, everything else
+    // including the >=3s signal close is failure.
+    for (reason, elapsed, canceled, failure) in [
+        (DisconnectReason::ClientInitiated, 10, 1, 0),
+        (DisconnectReason::DuplicateIdentity, 10, 1, 0),
+        (DisconnectReason::RoomClosed, 10, 1, 0),
+        (DisconnectReason::Migration, 10, 1, 0),
+        (DisconnectReason::SignalClose, 2, 1, 0),
+        (DisconnectReason::ParticipantRemoved, 1, 0, 1),
+        (DisconnectReason::RoomDeleted, 10, 0, 1),
+        (DisconnectReason::ServerShutdown, 10, 0, 1),
+        (DisconnectReason::ConnectionTimeout, 1, 0, 1),
+        (DisconnectReason::MediaFailure, 1, 0, 1),
+        (DisconnectReason::SignalClose, 3, 0, 1),
+        (DisconnectReason::JoinFailure, 60, 0, 1),
     ] {
         let (mut room, now) = room();
         let joined = room.join(params("alice", 16, true), now).unwrap();
@@ -211,7 +223,7 @@ fn cancellation_uses_source_close_reason_and_short_signal_lifetime() {
             "{reason:?} elapsed={elapsed}"
         );
         let labels = room.lifecycle_counters().rtc_labels;
-        // Every cancellation is a Js participant on a non-warp (one_shot off,
+        // Every outcome is a Js participant on a non-warp (one_shot off,
         // enable_warp off) session, and the labelled map sums to the scalar.
         assert_eq!(
             labels.canceled.get(&(crate::session::SdkKind::Js, false)).copied(),
@@ -219,11 +231,64 @@ fn cancellation_uses_source_close_reason_and_short_signal_lifetime() {
             "{reason:?} elapsed={elapsed} labelled cancellation"
         );
         assert_eq!(labels.canceled.values().sum::<u64>(), canceled);
+        assert_eq!(
+            labels.failure.get(&(crate::session::SdkKind::Js, false)).copied(),
+            (failure > 0).then_some(failure),
+            "{reason:?} elapsed={elapsed} labelled failure"
+        );
+        assert_eq!(labels.failure.values().sum::<u64>(), failure);
+        assert_eq!(
+            labels.canceled.values().sum::<u64>() + labels.failure.values().sum::<u64>(),
+            1,
+            "{reason:?} elapsed={elapsed} emits one mutually exclusive outcome"
+        );
         assert_eq!(labels.connected.values().sum::<u64>(), 1);
         assert_eq!(labels.success.values().sum::<u64>(), 0);
         assert!(
             labels.active.is_empty(),
             "{reason:?} elapsed={elapsed} never reached ACTIVE, so no activation is labelled"
+        );
+    }
+}
+
+/// The failure bucket must not drag the neighbouring accounting with it: Go reads the
+/// same `IsConnectionCanceled` for both, Rust historically gated pending-publish cancels on
+/// the broader list, and this batch's constraint is that those counts do not move.
+#[test]
+fn failure_classification_leaves_publish_cancel_accounting_untouched() {
+    // `(reason, track_publish_cancels)`. The first two rows are the reasons this batch
+    // moves out of the cancellation bucket: their publish-cancel accounting must stay where
+    // it was. The third was never inside either gate's whitelist, so it stays at zero.
+    for (reason, cancels) in [
+        (DisconnectReason::RoomDeleted, 1),
+        (DisconnectReason::ServerShutdown, 1),
+        (DisconnectReason::ParticipantRemoved, 0),
+    ] {
+        let (mut room, now) = room();
+        let joined = room.join(params("alice", 16, true), now).unwrap();
+        let generation = room.participant_generation(&joined.sid).unwrap();
+        room.handle_request(
+            &joined.sid,
+            generation,
+            SessionRequest::AddTrack(add_track(
+                "pending-cid",
+                TrackKind::Audio,
+                TrackSource::Microphone,
+            )),
+            now,
+        );
+        room.remove_participant(&joined.sid, reason, false, now + Duration::from_secs(10));
+        let counters = room.lifecycle_counters();
+        assert_eq!(
+            counters.track_publish_cancels, cancels,
+            "{reason:?} keeps the pre-existing publish-cancel gate"
+        );
+        assert_eq!(counters.participant_rtc_canceled, 0, "{reason:?}");
+        assert!(counters.rtc_labels.canceled.is_empty(), "{reason:?}");
+        assert_eq!(
+            counters.rtc_labels.failure.values().sum::<u64>(),
+            1,
+            "{reason:?} lands on failure instead"
         );
     }
 }
@@ -278,6 +343,11 @@ fn delta_accumulation_preserves_retired_generations_and_transport_totals() {
         .canceled
         .entry((crate::session::SdkKind::Unknown, false))
         .or_default() = 3;
+    *first
+        .rtc_labels
+        .failure
+        .entry((crate::session::SdkKind::Js, true))
+        .or_default() = 1;
     *first.rtc_labels.active.entry(true).or_default() = 2;
     process.accumulate_delta(first.clone(), &mut previous);
     process.accumulate_delta(first.clone(), &mut previous);
@@ -304,6 +374,11 @@ fn delta_accumulation_preserves_retired_generations_and_transport_totals() {
         .canceled
         .entry((crate::session::SdkKind::Unknown, false))
         .or_default() = 7;
+    *second
+        .rtc_labels
+        .failure
+        .entry((crate::session::SdkKind::Js, true))
+        .or_default() = 4;
     *second.rtc_labels.active.entry(true).or_default() = 3;
     *second.rtc_labels.active.entry(false).or_default() = 1;
     process.accumulate_delta(second, &mut previous);
@@ -327,6 +402,15 @@ fn delta_accumulation_preserves_retired_generations_and_transport_totals() {
             .get(&(crate::session::SdkKind::Unknown, false))
             .copied(),
         Some(7)
+    );
+    assert_eq!(
+        process
+            .rtc_labels
+            .failure
+            .get(&(crate::session::SdkKind::Js, true))
+            .copied(),
+        Some(4),
+        "the failure bucket folds its own deltas and keeps the warp bit it was counted under"
     );
     let mut replacement = LifecycleCounters::default();
     process.accumulate_delta(
@@ -431,6 +515,15 @@ fn slow_owner_preparation_is_included_in_short_signal_cancel_boundary() {
     assert!(
         room.lifecycle_counters().rtc_labels.canceled.is_empty(),
         "the labelled map stays consistent with the un-counted scalar"
+    );
+    assert_eq!(
+        room.lifecycle_counters()
+            .rtc_labels
+            .failure
+            .values()
+            .sum::<u64>(),
+        1,
+        "and that failed connection is exactly the rtc_failure half upstream records"
     );
 }
 

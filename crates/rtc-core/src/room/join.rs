@@ -562,9 +562,12 @@ impl Room {
             return;
         }
         if let Some(p) = self.participants.get(sid) {
-            // Go IsConnectionCanceled's close-reason classification is separate
-            // from an ICE/media failure; do not classify every aborted join as cancel.
-            let canceled = matches!(
+            // Upstream reads one predicate (`IsConnectionCanceled`) for two decisions:
+            // the RTC outcome child (`participant.go:1652-1658`) and the pending-publish
+            // accounting (`participant.go:1712`). Rust keeps its historically broader
+            // gate for the publish side so those counts do not move, and applies
+            // upstream's own list to the outcome side only.
+            let publish_canceled = matches!(
                 reason,
                 DisconnectReason::ClientInitiated
                     | DisconnectReason::DuplicateIdentity
@@ -574,16 +577,42 @@ impl Room {
                     | DisconnectReason::Migration
             ) || (reason == DisconnectReason::SignalClose
                 && now.saturating_duration_since(p.session_started_at) < Duration::from_secs(3));
-            if canceled {
-                if !p.ice_connected_once {
+            // `participant.go:1661-1670`: RoomDeleted and ServerShutdown are absent
+            // from that whitelist, and the join-deadline close is Go's `JoinTimeout`
+            // (`room.go:524`) rather than `JoinFailed` (`roommanager.go:593`), which
+            // Rust already counts at the manager (`manager.rs:905-920`).
+            let state_canceled = matches!(
+                reason,
+                DisconnectReason::ClientInitiated
+                    | DisconnectReason::DuplicateIdentity
+                    | DisconnectReason::RoomClosed
+                    | DisconnectReason::Migration
+            ) || (reason == DisconnectReason::SignalClose
+                && now.saturating_duration_since(p.session_started_at) < Duration::from_secs(3));
+            // A session that connected ICE records neither outcome (`p.HasICEConnected()`
+            // returns before the branch), and the member is out of the map by the end of
+            // this function, so a repeat close cannot emit a second child.
+            if !p.ice_connected_once {
+                if state_canceled {
                     self.lifecycle.participant_rtc_canceled += 1;
                     *self
                         .lifecycle
                         .rtc_labels
                         .canceled
                         .entry((p.client.sdk, p.rtc_warp))
-                        .or_default() += 1;
+                        .or_default()
+                        += 1;
+                } else {
+                    *self
+                        .lifecycle
+                        .rtc_labels
+                        .failure
+                        .entry((p.client.sdk, p.rtc_warp))
+                        .or_default()
+                        += 1;
                 }
+            }
+            if publish_canceled {
                 self.lifecycle.track_publish_cancels +=
                     p.pending.len() as u64 + p.queued.values().map(|q| q.len() as u64).sum::<u64>();
             }

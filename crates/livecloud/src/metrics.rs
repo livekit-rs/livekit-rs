@@ -244,6 +244,7 @@ fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api
         && labels.connected.is_empty()
         && labels.success.is_empty()
         && labels.canceled.is_empty()
+        && labels.failure.is_empty()
         && labels.active.is_empty()
     {
         return;
@@ -266,8 +267,8 @@ fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api
         }
     }
     // Upstream `rtc_connected` is the session-start telemetry-worker event, whose
-    // `warp` label is empty; `rtc_success` and `rtc_canceled` carry the resolved
-    // per-session warp bit and the `participant_sdk.Sdk` enum name for `sdk`.
+    // `warp` label is empty; `rtc_success`, `rtc_canceled` and `rtc_failure` carry the
+    // resolved per-session warp bit and the `participant_sdk.Sdk` enum name for `sdk`.
     for (sdk, count) in &labels.connected {
         if *count > 0 {
             let sdk = sdk.prom_label();
@@ -291,6 +292,20 @@ fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api
             let warp = warp.to_string();
             out.push_str(&format!(
                 "livekit_participant_join_total{{node_id=\"{node_id}\",node_type=\"SERVER\",sdk=\"{sdk}\",state=\"rtc_canceled\",warp=\"{warp}\"}} {count}\n"
+            ));
+        }
+    }
+    // `rtc_failure` is the other half of the same exclusive decision
+    // (`participant.go:1652-1658`): a session that never connected ICE and whose close
+    // reason is outside `IsConnectionCanceled`. Like `rtc_canceled` it accumulates under
+    // the resolved `(sdk, warp)` pair, and it has no `NodeStats` protobuf counterpart
+    // upstream, so it exists only as this series.
+    for ((sdk, warp), count) in &labels.failure {
+        if *count > 0 {
+            let sdk = sdk.prom_label();
+            let warp = warp.to_string();
+            out.push_str(&format!(
+                "livekit_participant_join_total{{node_id=\"{node_id}\",node_type=\"SERVER\",sdk=\"{sdk}\",state=\"rtc_failure\",warp=\"{warp}\"}} {count}\n"
             ));
         }
     }
@@ -578,6 +593,7 @@ mod participant_join_tests {
             // `rtc_active` has its own label shape and its own source counter, so an
             // init-only snapshot must not manufacture an active child.
             assert!(!out.contains("rtc_active"));
+            assert!(!out.contains("rtc_failure"));
             assert!(!out.contains("upgrade_failed"));
             assert!(!out.contains("write_initial_response_failed"));
             assert_eq!(out.matches("# EOF\n").count(), 1);
@@ -653,6 +669,40 @@ mod participant_join_tests {
         assert_eq!(
             samples[4],
             "livekit_participant_join_total{node_id=\"ND_join\",node_type=\"SERVER\",sdk=\"\",state=\"rtc_active\",warp=\"true\"} 2"
+        );
+    }
+
+    /// Upstream has no `NodeStats` protobuf counterpart for the failure category, so the
+    /// label vector is its only projection: a failure-only snapshot must still create the
+    /// family, once per resolved `(sdk, warp)` pair.
+    #[test]
+    fn rtc_failure_alone_creates_the_family_under_its_resolved_labels() {
+        use rtc_core::session::SdkKind;
+        let mut stats = NodeStats::default();
+        *stats
+            .lifecycle
+            .rtc_labels
+            .failure
+            .entry((SdkKind::Js, false))
+            .or_default() = 1;
+        *stats
+            .lifecycle
+            .rtc_labels
+            .failure
+            .entry((SdkKind::Go, true))
+            .or_default() = 2;
+        let mut out = String::new();
+        append_participant_join(&mut out, "ND_fail", &stats);
+        assert_eq!(
+            out,
+            concat!(
+                "# HELP livekit_participant_join_total \n",
+                "# TYPE livekit_participant_join_total counter\n",
+                "livekit_participant_join_total{node_id=\"ND_fail\",node_type=\"SERVER\",sdk=\"JS\",state=\"rtc_failure\",warp=\"false\"} 1\n",
+                "livekit_participant_join_total{node_id=\"ND_fail\",node_type=\"SERVER\",sdk=\"GO\",state=\"rtc_failure\",warp=\"true\"} 2\n",
+                "# EOF\n",
+            ),
+            "the accumulator is additive across close reasons, so one key per warp bit"
         );
     }
 
