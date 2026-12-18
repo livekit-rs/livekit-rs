@@ -1,6 +1,6 @@
 [package]
 name = "lk-protocol"
-description = "Types generated from the pinned LiveKit protobuf schema (protocol 9bb708cdb819)"
+description = "Types generated from the pinned LiveKit protobuf schema (protocol 9bb708cdb819, agent paths 74479d5d92ba)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

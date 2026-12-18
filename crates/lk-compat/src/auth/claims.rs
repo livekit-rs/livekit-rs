@@ -198,6 +198,8 @@ pub fn room_agent_from_proto(agent: &pb::RoomAgentDispatch) -> RoomAgentDispatch
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
+        thread_id: agent.thread_id.clone(),
+        thread_session_channel: agent.thread_session_channel,
     }
 }
 
@@ -212,6 +214,8 @@ fn room_agent_to_proto(agent: &RoomAgentDispatchOptions) -> pb::RoomAgentDispatc
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
+        thread_id: agent.thread_id.clone(),
+        thread_session_channel: agent.thread_session_channel,
     }
 }
 
@@ -440,6 +444,8 @@ mod tests {
                 restart_policy: 1,
                 deployment: "東京-prod".into(),
                 attributes: [("language".into(), "日本語".into())].into_iter().collect(),
+                thread_id: "AT_23456789ABCD".into(),
+                thread_session_channel: 6,
             }],
             ..Default::default()
         };

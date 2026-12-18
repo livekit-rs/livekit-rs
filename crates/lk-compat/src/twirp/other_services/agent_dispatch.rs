@@ -63,6 +63,8 @@ pub fn prepare(
                     ),
                 ));
             }
+            validate_thread_id(&req.thread_id)?;
+            validate_thread_session_channel(req.thread_session_channel)?;
             Ok(DispatchRequest::Create(req))
         }
         "DeleteDispatch" => {
@@ -112,6 +114,29 @@ pub fn validate_deployment(deployment: &str) -> Result<(), TwirpError> {
     Ok(())
 }
 
+pub fn validate_thread_id(thread_id: &str) -> Result<(), TwirpError> {
+    if !thread_id.is_empty() && !rtc_core::ids::is_valid_agent_thread_id(thread_id) {
+        return Err(TwirpError::invalid_argument_arg(
+            "thread_id",
+            &format!(
+                "thread id must be an {} agent thread id",
+                rtc_core::ids::AGENT_THREAD_PREFIX
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_thread_session_channel(channel: i32) -> Result<(), TwirpError> {
+    if pb::ThreadSessionChannel::try_from(channel).is_err() {
+        return Err(TwirpError::invalid_argument_arg(
+            "thread_session_channel",
+            &format!("unknown thread session channel {channel}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Execute against the room task's shared dispatch registry. No agent worker or
 /// successful job is inferred from accepting a dispatch record.
 pub async fn call(
@@ -151,6 +176,8 @@ pub async fn call(
                         restart_policy: req.restart_policy,
                         deployment: req.deployment,
                         attributes: req.attributes,
+                        thread_id: req.thread_id,
+                        thread_session_channel: req.thread_session_channel,
                         ..Default::default()
                     })
                     .await
@@ -182,6 +209,8 @@ pub async fn call(
                     restart_policy: req.restart_policy,
                     deployment: req.deployment,
                     attributes: req.attributes,
+                    thread_id: req.thread_id,
+                    thread_session_channel: req.thread_session_channel,
                     ..Default::default()
                 })
                 .await

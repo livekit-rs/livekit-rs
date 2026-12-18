@@ -137,6 +137,10 @@ pub struct RoomAgentDispatchOptions {
     pub restart_policy: i32,
     pub deployment: String,
     pub attributes: BTreeMap<String, String>,
+    /// `AT_` agent thread the dispatched job's call reads and writes; empty keeps no thread.
+    pub thread_id: String,
+    /// `ThreadSessionChannel` number the thread session runs on.
+    pub thread_session_channel: i32,
 }
 
 /// Room options a token may carry (`roomConfig`) or CreateRoom may set.

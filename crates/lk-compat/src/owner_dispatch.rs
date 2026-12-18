@@ -266,6 +266,8 @@ async fn create(
             restart_policy: request.restart_policy,
             deployment: request.deployment,
             attributes: request.attributes.into_iter().collect(),
+            thread_id: request.thread_id,
+            thread_session_channel: request.thread_session_channel,
         })
         .await
         .map(to_proto)
@@ -324,6 +326,8 @@ fn to_proto(dispatch: AgentDispatchRecord) -> pb::AgentDispatch {
         restart_policy: dispatch.restart_policy,
         deployment: dispatch.deployment,
         attributes: dispatch.attributes.into_iter().collect(),
+        thread_id: dispatch.thread_id,
+        thread_session_channel: dispatch.thread_session_channel,
         state: Some(pb::AgentDispatchState {
             jobs: dispatch
                 .jobs
@@ -332,6 +336,8 @@ fn to_proto(dispatch: AgentDispatchRecord) -> pb::AgentDispatch {
                 .collect(),
             created_at: dispatch.created_at_ns,
             deleted_at: 0,
+            // The pinned Go server leaves the trigger unspecified.
+            trigger: 0,
         }),
     }
 }

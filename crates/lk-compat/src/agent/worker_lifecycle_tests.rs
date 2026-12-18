@@ -475,6 +475,7 @@ fn update_job(job_id: &str, status: i32, error: &str) -> pb::WorkerMessage {
             job_id: job_id.into(),
             status,
             error: error.into(),
+            join_timing: None,
         },
     ))
 }
@@ -1707,6 +1708,7 @@ async fn worker_message_migrate_job_stays_the_pinned_oss_no_op() {
         .send_proto(&message(pb::worker_message::Message::MigrateJob(
             pb::MigrateJobRequest {
                 job_ids: vec![job_id.clone()],
+                jobs: Vec::new(),
             },
         )))
         .await;

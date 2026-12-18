@@ -710,6 +710,7 @@ impl Registry {
                 } else {
                     String::new()
                 },
+                join_timing: None,
             },
             now_ns,
         )?;

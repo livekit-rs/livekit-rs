@@ -65,6 +65,10 @@ pub struct AgentDispatchRecord {
     pub restart_policy: i32,
     pub deployment: String,
     pub attributes: BTreeMap<String, String>,
+    /// `AT_` agent thread carried to every job this dispatch assigns.
+    pub thread_id: String,
+    /// `ThreadSessionChannel` number carried to every job this dispatch assigns.
+    pub thread_session_channel: i32,
     /// Upstream AgentDispatchState uses Unix nanoseconds, unlike room timestamps.
     pub created_at_ns: i64,
 }
@@ -95,6 +99,9 @@ pub struct AgentJobRecord {
     pub attributes: BTreeMap<String, String>,
     pub enable_recording: bool,
     pub enable_redaction: bool,
+    /// Thread fields the dispatch carried onto this assignment.
+    pub thread_id: String,
+    pub thread_session_channel: i32,
     pub state: AgentJobState,
 }
 /// A bounded adapter bridge consumes effects. No launch effect is a successful job.
@@ -143,6 +150,8 @@ pub struct AgentDispatchOptions {
     pub restart_policy: i32,
     pub deployment: String,
     pub attributes: BTreeMap<String, String>,
+    pub thread_id: String,
+    pub thread_session_channel: i32,
 }
 
 /// `UpdateParticipant`: only non-empty name/metadata are applied; attributes merge

@@ -1244,6 +1244,8 @@ impl RoomTask {
             restart_policy: options.restart_policy,
             deployment: options.deployment,
             attributes: options.attributes,
+            thread_id: options.thread_id,
+            thread_session_channel: options.thread_session_channel,
             created_at_ns,
         };
         self.agent_dispatches
@@ -1284,6 +1286,8 @@ impl RoomTask {
                 restart_policy: agent.restart_policy,
                 deployment: agent.deployment.clone(),
                 attributes: agent.attributes.clone(),
+                thread_id: agent.thread_id.clone(),
+                thread_session_channel: agent.thread_session_channel,
             });
         }
     }
@@ -2103,6 +2107,8 @@ mod tests {
             restart_policy: 1,
             deployment: "prod".into(),
             attributes: [("key".into(), "value".into())].into_iter().collect(),
+            thread_id: "AT_23456789ABCD".into(),
+            thread_session_channel: 6,
         };
         let before_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2120,6 +2126,8 @@ mod tests {
         assert_eq!(created.room, "same-name");
         assert_eq!(created.restart_policy, 1);
         assert_eq!(created.attributes, options.attributes);
+        assert_eq!(created.thread_id, options.thread_id);
+        assert_eq!(created.thread_session_channel, options.thread_session_channel);
         let other_defaults = manager
             .list_agent_dispatches(&other_key, None)
             .await
@@ -2271,6 +2279,8 @@ mod tests {
             attributes: BTreeMap::new(),
             enable_recording: false,
             enable_redaction: false,
+            thread_id: String::new(),
+            thread_session_channel: 0,
             state: crate::api::AgentJobState {
                 status: 2, // JS_SUCCESS
                 error: String::new(),
@@ -2440,6 +2450,8 @@ mod tests {
             attributes: BTreeMap::new(),
             enable_recording: false,
             enable_redaction: false,
+            thread_id: String::new(),
+            thread_session_channel: 0,
             state: crate::api::AgentJobState {
                 status: 1, // JS_RUNNING
                 error: String::new(),
@@ -2577,6 +2589,8 @@ mod tests {
             restart_policy: 1,
             deployment: "東京-prod".into(),
             attributes: [("k".into(), "v".into())].into_iter().collect(),
+            thread_id: "AT_23456789ABCD".into(),
+            thread_session_channel: 6,
         };
         let invalid = RoomAgentDispatchOptions {
             deployment: "bad_name".into(),
@@ -2598,6 +2612,8 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].agent_name, good.agent_name);
         assert_eq!(records[0].attributes, good.attributes);
+        assert_eq!(records[0].thread_id, good.thread_id);
+        assert_eq!(records[0].thread_session_channel, good.thread_session_channel);
         assert_eq!(records[0].restart_policy, 1);
         manager.delete_room(&key).await.unwrap();
         manager
@@ -2640,6 +2656,8 @@ mod tests {
             attributes: BTreeMap::new(),
             enable_recording: false,
             enable_redaction: false,
+            thread_id: String::new(),
+            thread_session_channel: 0,
             state: crate::api::AgentJobState {
                 status: 2,
                 error: String::new(),
@@ -3200,6 +3218,8 @@ mod room_playout_consumer_tests {
             attributes: BTreeMap::new(),
             enable_recording: false,
             enable_redaction: false,
+            thread_id: String::new(),
+            thread_session_channel: 0,
             state: crate::api::AgentJobState {
                 status: 1,
                 error: String::new(),

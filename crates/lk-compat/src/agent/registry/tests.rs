@@ -139,6 +139,7 @@ async fn availability_accept_then_assignment_registers_running_before_worker_upd
                 job_id: "AJ_test".into(),
                 status: 2,
                 error: String::new(),
+                join_timing: None,
             },
             500,
         )

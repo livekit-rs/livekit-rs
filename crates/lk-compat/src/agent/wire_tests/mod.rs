@@ -1371,6 +1371,7 @@ async fn migrate_and_simulate_are_wired_through_the_real_dispatch_loop() {
     peer.send_proto(&worker_message(pb::worker_message::Message::MigrateJob(
         pb::MigrateJobRequest {
             job_ids: vec![job.id.clone()],
+            jobs: Vec::new(),
         },
     )))
     .await;

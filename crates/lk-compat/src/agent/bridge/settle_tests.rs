@@ -49,6 +49,8 @@ fn dispatch(id: &str, agent_name: &str) -> AgentDispatchRecord {
         deployment: String::new(),
         attributes: std::collections::BTreeMap::new(),
         created_at_ns: 1,
+        thread_id: String::new(),
+        thread_session_channel: 0,
     }
 }
 

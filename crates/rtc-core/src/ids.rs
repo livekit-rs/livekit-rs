@@ -37,6 +37,16 @@ pub fn new_sid(prefix: &str) -> String {
     out
 }
 
+/// `guid.AgentThreadPrefix`. An agent thread id is this prefix plus `SID_SIZE` alphabet characters.
+pub const AGENT_THREAD_PREFIX: &str = "AT_";
+
+pub fn is_valid_agent_thread_id(id: &str) -> bool {
+    let Some(body) = id.strip_prefix(AGENT_THREAD_PREFIX) else {
+        return false;
+    };
+    body.len() == SID_SIZE && body.bytes().all(|byte| SID_ALPHABET.contains(&byte))
+}
+
 macro_rules! string_id {
     ($(#[$m:meta])* $name:ident) => {
         $(#[$m])*
@@ -190,5 +200,32 @@ mod tests {
     #[test]
     fn counter_ids_are_unique() {
         assert_ne!(TransportId::next(), TransportId::next());
+    }
+
+    #[test]
+    fn agent_thread_id_predicate_matches_upstream_guid_validator() {
+        assert!(is_valid_agent_thread_id("AT_23456789ABCD"));
+        assert!(is_valid_agent_thread_id(&new_sid(AGENT_THREAD_PREFIX)));
+        for rejected in [
+            "",
+            "AT_",
+            "at_23456789ABCD",
+            "A_23456789ABCDE",
+            "AT_23456789ABC",
+            "AT_23456789ABCDE",
+            "AT_23456789ABCDEF",
+            "AT_023456789ABC",
+            "AT_O23456789ABC",
+            "AT_I23456789ABC",
+            "AT_l23456789ABC",
+            "AT_123456789ABC",
+            "AT_23456789AB-C",
+            "AT_23456789ABCÄ",
+        ] {
+            assert!(
+                !is_valid_agent_thread_id(rejected),
+                "accepted {rejected:?} as an agent thread id"
+            );
+        }
     }
 }

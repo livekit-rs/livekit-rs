@@ -212,6 +212,7 @@ mod wire_roundtrip_tests {
                     job_id: "job-456".into(),
                     status: pb::JobStatus::JsRunning as i32,
                     error: String::new(),
+                    join_timing: None,
                 },
             )),
         };
@@ -261,6 +262,7 @@ mod wire_roundtrip_tests {
             message: Some(pb::worker_message::Message::MigrateJob(
                 pb::MigrateJobRequest {
                     job_ids: vec!["job-1".into(), "job-2".into(), "job-3".into()],
+                    jobs: Vec::new(),
                 },
             )),
         };
@@ -461,6 +463,7 @@ mod wire_roundtrip_tests {
                 message: Some(pb::worker_message::Message::MigrateJob(
                     pb::MigrateJobRequest {
                         job_ids: vec!["x".into()],
+                        jobs: Vec::new(),
                     },
                 )),
             },

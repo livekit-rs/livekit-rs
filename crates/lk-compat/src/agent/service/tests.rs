@@ -86,6 +86,8 @@ async fn room_dispatch_only_stores_a_real_accepted_assignment_and_delete_sends_t
             AgentDispatchOptions {
                 id: "AD_unit".into(),
                 agent_name: "unit-agent".into(),
+                thread_id: "AT_23456789ABCD".into(),
+                thread_session_channel: 6,
                 ..Default::default()
             },
         )
@@ -101,6 +103,19 @@ async fn room_dispatch_only_stores_a_real_accepted_assignment_and_delete_sends_t
     assert!(job.enable_recording);
     assert!(job.enable_redaction);
     assert_eq!(job.dispatch_id, "AD_unit");
+    assert_eq!(job.thread_id, "AT_23456789ABCD");
+    assert_eq!(job.thread_session_channel, 6);
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyJob {
+        #[prost(string, tag = "1")]
+        id: String,
+        #[prost(string, tag = "9")]
+        dispatch_id: String,
+    }
+    use prost::Message;
+    let legacy = LegacyJob::decode(job.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(legacy.id, job.id);
+    assert_eq!(legacy.dispatch_id, job.dispatch_id);
     let _ = offer.written.send(Ok(()));
     service
         .registry
@@ -118,6 +133,8 @@ async fn room_dispatch_only_stores_a_real_accepted_assignment_and_delete_sends_t
     let Some(pb::server_message::Message::Assignment(assigned)) = assignment.message.message else {
         panic!("assignment required")
     };
+    assert_eq!(assigned.job.as_ref().unwrap().thread_id, job.thread_id);
+    assert_eq!(assigned.job.as_ref().unwrap().thread_session_channel, 6);
     let auth = crate::auth::authenticate_token(&keys, Some(&assigned.token))
         .unwrap()
         .unwrap();
@@ -132,6 +149,9 @@ async fn room_dispatch_only_stores_a_real_accepted_assignment_and_delete_sends_t
                 .unwrap();
             if values[0].jobs.len() == 1 {
                 assert_eq!(values[0].jobs[0].id, job.id);
+                let projected = crate::agent::bridge::to_proto(&values[0].jobs[0]);
+                assert_eq!(projected.thread_id, job.thread_id);
+                assert_eq!(projected.thread_session_channel, 6);
                 break;
             }
             tokio::task::yield_now().await;
@@ -1085,6 +1105,8 @@ async fn delete_during_in_flight_launch_terminates_late_job_and_drains() {
         attributes: Default::default(),
         enable_recording: false,
         enable_redaction: false,
+        thread_id: String::new(),
+        thread_session_channel: 0,
         state: rtc_runtime::api::AgentJobState {
             status: 2,
             error: String::new(),

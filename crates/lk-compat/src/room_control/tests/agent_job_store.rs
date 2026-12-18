@@ -51,6 +51,9 @@ fn assigned_job(room: &str, job_id: &str, worker_id: &str) -> pb::Job {
         deployment: "bl-prod".into(),
         attributes: [("tier".to_owned(), "gold".to_owned())].into(),
         enable_redaction: true,
+        thread_id: "AT_23456789ABCD".into(),
+        thread_session_channel: 6,
+        created_at: 0,
     }
 }
 
@@ -152,6 +155,8 @@ fn stored_agent_job_value_drops_the_room_and_keeps_only_the_identity() {
         Some("gold")
     );
     assert!(stored.enable_redaction);
+    assert_eq!(stored.thread_id, live.thread_id);
+    assert_eq!(stored.thread_session_channel, 6);
     let state = stored.state.expect("the live state is stored");
     assert_eq!(state.status, pb::JobStatus::JsRunning as i32);
     assert_eq!(state.started_at, 1_700_000_001_000_000_000);

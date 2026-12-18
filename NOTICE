@@ -4,7 +4,10 @@ This project is licensed under the Apache License, Version 2.0.
 
 The protobuf schemas under crates/lk-protocol/protos/ contain material from
 https://github.com/livekit/protocol, commit
-9bb708cdb81918a6c63dd25e915b4644310b45b6.
+9bb708cdb81918a6c63dd25e915b4644310b45b6, except livekit_agent.proto and
+livekit_agent_dispatch.proto, which come from commit
+74479d5d92bae40496828f67c087c3257312748c. crates/lk-protocol/protos/schema-lock.json pins every
+path to its own commit.
 Copyright LiveKit, Inc. Licensed under the Apache License, Version 2.0.
 Original copyright and license headers are preserved in the schema files.
 

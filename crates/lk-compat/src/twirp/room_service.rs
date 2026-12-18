@@ -348,6 +348,11 @@ async fn create_room(
     for agent in &req.agents {
         check_metadata(state, &agent.metadata)?;
         check_attributes(state, &agent.attributes)?;
+        // roomservice.go:116-121, per agent entry and in this order.
+        crate::twirp::other_services::agent_dispatch::validate_thread_id(&agent.thread_id)?;
+        crate::twirp::other_services::agent_dispatch::validate_thread_session_channel(
+            agent.thread_session_channel,
+        )?;
     }
 
     if let Some(router) = &state.room_control {

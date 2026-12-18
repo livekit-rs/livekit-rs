@@ -1,10 +1,14 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "repository": "https://github.com/livekit/protocol",
   "commit": "9bb708cdb81918a6c63dd25e915b4644310b45b6",
+  "path_commits": {
+    "livekit_agent.proto": "74479d5d92bae40496828f67c087c3257312748c",
+    "livekit_agent_dispatch.proto": "74479d5d92bae40496828f67c087c3257312748c"
+  },
   "sha256": {
-    "livekit_agent.proto": "60b189a51a1b2701bab7b5319fd2d81fcb824aa4f2ed2287f628f7f828327aa5",
-    "livekit_agent_dispatch.proto": "d7d513a303ae4a468d0e70029f464ba5b52065e907f495e25db1e7ef83bd7b59",
+    "livekit_agent.proto": "4cbd63dbb85c01f7b281d841da8eca3e2f70858fda5c460164c24c3530dd459d",
+    "livekit_agent_dispatch.proto": "78c1b3de2337f3b4dd2f266586552a0a5824d35acedc1c622733190776f8241b",
     "livekit_analytics.proto": "a828ff2a4e6428785765feac265d55b017a9b93c612c62581c4b2e6b16d1b692",
     "livekit_egress.proto": "20c87b9d0a798fe4176720af0acb5471d6fd7bf654c0b15b11a9cbe765bc4290",
     "livekit_ingress.proto": "c04ed0c0deb05c76c1d9ac1dc64e4284ec88b92441ec08be846173cf7dceb86b",

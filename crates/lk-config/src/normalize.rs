@@ -370,6 +370,8 @@ fn preset(p: &RoomConfiguration) -> RoomPreset {
                         restart_policy: agent.restart_policy,
                         deployment: agent.deployment,
                         attributes: agent.attributes,
+                        thread_id: String::new(),
+                        thread_session_channel: 0,
                     }
                 })
                 .collect()

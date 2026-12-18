@@ -90,6 +90,8 @@ fn stored_agent_dispatch_value_strips_only_the_job_list() {
         restart_policy: pb::JobRestartPolicy::JrpNever as i32,
         deployment: "prod".into(),
         attributes,
+        thread_id: "AT_23456789ABCD".into(),
+        thread_session_channel: 6,
         state: Some(pb::AgentDispatchState {
             jobs: vec![
                 pb::Job {
@@ -103,6 +105,7 @@ fn stored_agent_dispatch_value_strips_only_the_job_list() {
             ],
             created_at: 1_700_000_000_123_456_789,
             deleted_at: 42,
+            trigger: 0,
         }),
     };
     let stored = pb::AgentDispatch::decode(stored_dispatch_value(&live).as_slice()).unwrap();
@@ -122,6 +125,8 @@ fn stored_agent_dispatch_value_strips_only_the_job_list() {
     assert_eq!(stored.metadata, "context");
     assert_eq!(stored.restart_policy, pb::JobRestartPolicy::JrpNever as i32);
     assert_eq!(stored.deployment, "prod");
+    assert_eq!(stored.thread_id, live.thread_id);
+    assert_eq!(stored.thread_session_channel, 6);
     assert_eq!(
         stored.attributes.get("tier").map(String::as_str),
         Some("gold")

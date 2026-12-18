@@ -274,6 +274,8 @@ impl Bridge {
                     agent_name: dispatch.agent_name.clone(),
                     deployment: dispatch.deployment.clone(),
                     attributes: dispatch.attributes.clone().into_iter().collect(),
+                    thread_id: dispatch.thread_id.clone(),
+                    thread_session_channel: dispatch.thread_session_channel,
                     enable_recording: self.enable_recording,
                     enable_redaction: self.enable_redaction,
                     ..Default::default()
@@ -692,6 +694,8 @@ pub(crate) fn to_proto(job: &AgentJobRecord) -> pb::Job {
         attributes: job.attributes.clone().into_iter().collect(),
         enable_recording: job.enable_recording,
         enable_redaction: job.enable_redaction,
+        thread_id: job.thread_id.clone(),
+        thread_session_channel: job.thread_session_channel,
         state: Some(pb::JobState {
             status: job.state.status,
             error: job.state.error.clone(),
@@ -701,7 +705,9 @@ pub(crate) fn to_proto(job: &AgentJobRecord) -> pb::Job {
             participant_identity: job.state.participant_identity.clone(),
             worker_id: job.state.worker_id.clone(),
             agent_id: job.state.agent_id.clone(),
+            ..Default::default()
         }),
+        created_at: 0,
     }
 }
 fn to_record(job: &pb::Job) -> AgentJobRecord {
@@ -722,6 +728,8 @@ fn to_record(job: &pb::Job) -> AgentJobRecord {
         attributes: job.attributes.clone().into_iter().collect(),
         enable_recording: job.enable_recording,
         enable_redaction: job.enable_redaction,
+        thread_id: job.thread_id.clone(),
+        thread_session_channel: job.thread_session_channel,
         state: AgentJobState {
             status: state.status,
             error: state.error.clone(),

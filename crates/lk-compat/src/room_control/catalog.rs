@@ -1035,6 +1035,8 @@ fn apply_config(req: &mut pb::CreateRoomRequest, c: &RoomConfig) {
                 restart_policy: a.restart_policy,
                 deployment: a.deployment.clone(),
                 attributes: a.attributes.clone().into_iter().collect(),
+                thread_id: a.thread_id.clone(),
+                thread_session_channel: a.thread_session_channel,
             })
             .collect();
     }

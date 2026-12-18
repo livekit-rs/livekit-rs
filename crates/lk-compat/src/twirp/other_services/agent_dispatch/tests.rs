@@ -314,7 +314,7 @@ where
 async fn real_room_dispatch_crud_is_shared_cloned_and_filtered_across_codecs() {
     let (state, net) = state(true).await;
     let token = admin("room");
-    let create = br#"{"room":"room","agentName":"assistant","metadata":"context","restartPolicy":"JRP_NEVER","deployment":"blue","attributes":{"k":"v"}}"#;
+    let create = br#"{"room":"room","agentName":"assistant","metadata":"context","restartPolicy":"JRP_NEVER","deployment":"blue","attributes":{"k":"v"},"threadId":"AT_23456789ABCD","threadSessionChannel":"TSC_PHONE"}"#;
     let first: pb::AgentDispatch = response(
         call(&state, Some(&token), "CreateDispatch", Codec::Json, create)
             .await
@@ -329,6 +329,8 @@ async fn real_room_dispatch_crud_is_shared_cloned_and_filtered_across_codecs() {
     assert_eq!(first.restart_policy, 1);
     assert_eq!(first.deployment, "blue");
     assert_eq!(first.attributes.get("k").map(String::as_str), Some("v"));
+    assert_eq!(first.thread_id, "AT_23456789ABCD");
+    assert_eq!(first.thread_session_channel, 3);
     let first_state = first.state.as_ref().unwrap();
     assert!(first_state.created_at > 1_000_000_000_000_000_000);
     assert_eq!(first_state.deleted_at, 0);
@@ -1191,6 +1193,7 @@ mod http_integration_tests {
                 "exp": 99999999999_u64,
                 "video": {
                     "roomAdmin": true,
+                    "roomCreate": true,
                     "room": room,
                     "canManageAgentSession": true
                 }
@@ -1220,6 +1223,141 @@ mod http_integration_tests {
         let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         (status, json)
+    }
+
+    #[tokio::test]
+    async fn thread_fields_http_contract_across_services_and_codecs() {
+        let (state, net) = state(true).await;
+        for codec in [Codec::Json, Codec::Protobuf] {
+            for service in ["AgentDispatchService", "RoomService"] {
+                for (thread, channel, argument) in [
+                    ("BAD_ID", 7, "thread_id"),
+                    ("AT_23456789ABCD", 7, "thread_session_channel"),
+                    ("AT_23456789ABCD", -1, "thread_session_channel"),
+                    ("", 99, "thread_session_channel"),
+                    ("AT_23456789ABCD", 6, ""),
+                    ("", 0, ""),
+                ] {
+                    let room = format!("thread-{service}-{codec:?}-{channel}-{argument}");
+                    let (method, bytes) = if service == "RoomService" {
+                        let request = pb::CreateRoomRequest {
+                            name: room.clone(),
+                            agents: vec![pb::RoomAgentDispatch {
+                                agent_name: "assistant".into(),
+                                thread_id: thread.into(),
+                                thread_session_channel: channel,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        };
+                        ("CreateRoom", match codec {
+                            Codec::Json => serde_json::to_vec(&serde_json::json!({
+                                "name": room, "agents": [{"agent_name": "assistant",
+                                    "thread_id": thread, "thread_session_channel": channel}]
+                            })).unwrap(),
+                            Codec::Protobuf => request.encode_to_vec(),
+                        })
+                    } else {
+                        let request = pb::CreateAgentDispatchRequest {
+                            room: room.clone(),
+                            agent_name: "assistant".into(),
+                            thread_id: thread.into(),
+                            thread_session_channel: channel,
+                            ..Default::default()
+                        };
+                        ("CreateDispatch", match codec {
+                            Codec::Json => {
+                                serde_json::to_vec(&serde_json::json!({
+                                    "room": room, "agent_name": "assistant",
+                                    "thread_id": thread, "thread_session_channel": channel,
+                                    "unknown_future_field": {"nested": true}
+                                })).unwrap()
+                            },
+                            Codec::Protobuf => request.encode_to_vec(),
+                        })
+                    };
+                    let response = crate::http::router(state.clone()).oneshot(
+                        Request::post(format!("/twirp/livekit.{service}/{method}"))
+                            .header("authorization", format!("Bearer {}", make_admin_jwt(&room)))
+                            .header("content-type", match codec { Codec::Json => "application/json", Codec::Protobuf => "application/protobuf" })
+                            .body(Body::from(bytes)).unwrap()
+                    ).await.unwrap();
+                    let status = response.status();
+                    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                    if !argument.is_empty() {
+                        assert_eq!(status, StatusCode::BAD_REQUEST);
+                        let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let msg = if argument == "thread_id" {
+                            "thread_id thread id must be an AT_ agent thread id".to_owned()
+                        } else {
+                            format!("thread_session_channel unknown thread session channel {channel}")
+                        };
+                        assert_eq!(error, serde_json::json!({
+                            "code": "invalid_argument", "msg": msg,
+                            "meta": {"argument": argument}
+                        }));
+                        assert!(!state.manager.room_exists(&state.room_key(&room)));
+                        continue;
+                    }
+                    assert_eq!(status, StatusCode::OK);
+                    if service == "AgentDispatchService" {
+                        let dispatch: pb::AgentDispatch = decode(codec, &bytes).unwrap();
+                        assert_eq!(dispatch.thread_id, thread);
+                        assert_eq!(dispatch.thread_session_channel, channel);
+                        if matches!(codec, Codec::Json) {
+                            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            assert_eq!(value["thread_id"], thread);
+                            assert_eq!(value["state"]["trigger"], "ADT_UNSPECIFIED");
+                        }
+                    } else {
+                        let created: pb::Room = decode(codec, &bytes).unwrap();
+                        assert_eq!(created.name, room);
+                    }
+                    let list = pb::ListAgentDispatchRequest {
+                        room: room.clone(), ..Default::default()
+                    }.encode_to_vec();
+                    let listed: pb::ListAgentDispatchResponse = super::response(
+                        call(&state, Some(&admin(&room)), "ListDispatch", Codec::Protobuf, &list)
+                            .await.unwrap(), Codec::Protobuf
+                    ).await;
+                    let dispatch = listed.agent_dispatches.iter()
+                        .find(|d| d.agent_name == "assistant").unwrap();
+                    assert_eq!(dispatch.thread_id, thread);
+                    assert_eq!(dispatch.thread_session_channel, channel);
+                }
+            }
+        }
+        state.manager.close_all().await;
+        state.shutdown_workers().await;
+        net.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn thread_validation_preserves_auth_limits_order_and_unknown_enum_policy() {
+        let (state, net) = state(true).await;
+        let jwt = make_admin_jwt("order");
+        let body = serde_json::json!({"room": "order", "deployment": "bad_name",
+            "thread_id": "BAD_ID", "thread_session_channel": 7});
+        let (status, error) = invoke_dispatch(&state, &jwt, "CreateDispatch", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["msg"], "deployment contains reserved character '_'");
+        let (status, _) = invoke_dispatch(&state, &make_admin_jwt("elsewhere"), "CreateDispatch", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for channel in ["TSC_UNSPECIFIED", "TSC_VOICE", "TSC_CHAT", "TSC_PHONE", "TSC_EMAIL", "TSC_SMS", "TSC_A2A", "TSC_NOPE"] {
+            let (status, value) = invoke_dispatch(&state, &jwt, "CreateDispatch",
+                serde_json::json!({"room": "order", "thread_id": "AT_23456789ABCD",
+                    "thread_session_channel": channel})).await;
+            assert_eq!(status, StatusCode::OK, "{channel}: {value}");
+            assert_eq!(value["thread_session_channel"], if channel == "TSC_NOPE" { "TSC_UNSPECIFIED" } else { channel });
+        }
+        let token = admin("order");
+        let error = prepare(Some(&token), "CreateDispatch", Codec::Json,
+            br#"{"room":"order","metadata":"large","thread_id":"BAD_ID","thread_session_channel":7}"#,
+            Some(1), None, None).unwrap_err();
+        assert_eq!(error.msg, "metadata size exceeds limits");
+        state.manager.close_all().await;
+        state.shutdown_workers().await;
+        net.shutdown_and_wait().await;
     }
 
     #[tokio::test]
