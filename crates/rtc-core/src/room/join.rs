@@ -430,6 +430,17 @@ impl Room {
         // Fixed RoomManager.StartSession resume explicitly increments active,
         // without re-counting a new RTC-connected participant.
         self.lifecycle.participant_rtc_active += 1;
+        // `roommanager.go:412` labels that resume activation with the resumed
+        // participant's own `IsWarpEnabled()`, i.e. the same warp bit as the first
+        // activation, and `sdk=""`.
+        if let Some(p) = self.participants.get(sid) {
+            *self
+                .lifecycle
+                .rtc_labels
+                .active
+                .entry(p.rtc_warp)
+                .or_default() += 1;
+        }
         // Everyone, including self, then the room.
         let mut all = Vec::new();
         let sids: Vec<ParticipantSid> = self.participants.keys().cloned().collect();

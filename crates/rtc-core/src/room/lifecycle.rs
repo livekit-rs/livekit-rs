@@ -4,15 +4,19 @@ use std::collections::BTreeMap;
 
 use crate::session::SdkKind;
 
-/// Per-`(sdk, warp)` decomposition of the three RTC join outcomes exported by
+/// Per-`(sdk, warp)` decomposition of the RTC join outcomes exported by
 /// `livekit_participant_join_total`. `connected` carries no warp dimension
 /// (upstream records it with an empty `warp` label), so it is keyed by SDK only;
-/// `success` and `canceled` carry the resolved per-session warp bit.
+/// `success` and `canceled` carry the resolved per-session warp bit. `active` is
+/// the reverse of `connected`: upstream emits it from `IncrementParticipantRtcActive`
+/// with `sdk=""` and the participant's own `IsWarpEnabled()` bit (`events.go:141` via
+/// `room.go:1314`, and `roommanager.go:412` for resume), so it is keyed by warp only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RtcJoinLabels {
     pub connected: BTreeMap<SdkKind, u64>,
     pub success: BTreeMap<(SdkKind, bool), u64>,
     pub canceled: BTreeMap<(SdkKind, bool), u64>,
+    pub active: BTreeMap<bool, u64>,
 }
 
 impl RtcJoinLabels {
@@ -38,6 +42,7 @@ impl RtcJoinLabels {
         Self::fold(&mut self.connected, &current.connected, &previous.connected);
         Self::fold(&mut self.success, &current.success, &previous.success);
         Self::fold(&mut self.canceled, &current.canceled, &previous.canceled);
+        Self::fold(&mut self.active, &current.active, &previous.active);
     }
 }
 

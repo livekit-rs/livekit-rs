@@ -45,6 +45,19 @@ fn accepted_join_active_resume_and_pending_publish_have_distinct_outcomes() {
         labels.canceled.is_empty(),
         "no cancellation before the ICE-connected removal below"
     );
+    // `rtc_active` is the activation event count, so the resume above adds a second
+    // one under the same warp key; the map sums to the scalar (upstream: `events.go:141`
+    // plus `roommanager.go:412`, both labelled by `IsWarpEnabled()`).
+    assert_eq!(
+        labels.active,
+        [(false, 2)].into_iter().collect(),
+        "one activation plus one resume activation on the non-warp key"
+    );
+    assert_eq!(
+        labels.active.values().sum::<u64>(),
+        room.lifecycle_counters().participant_rtc_active,
+        "the warp-labelled map and the projection scalar agree"
+    );
     let generation = room.participant_generation(&participant.sid).unwrap();
     for _ in 0..2 {
         room.handle_request(
@@ -90,6 +103,82 @@ fn accepted_join_active_resume_and_pending_publish_have_distinct_outcomes() {
     assert_eq!(after.connected.values().sum::<u64>(), 1);
 }
 
+/// The shared `room()` helper pins `enable_warp: false`; the warp bit needs its own
+/// policy, matching `RoomPolicy::from_config` (`config.rs:123`).
+fn warp_room(enable_warp: bool) -> (Room, Instant) {
+    let now = Instant::now();
+    let mut policy = test_policy();
+    policy.enable_warp = enable_warp;
+    let mut room = Room::new(
+        RoomKey::new(ProjectId::local(), "r1"),
+        Arc::new(policy),
+        Arc::new(EchoData),
+        &Default::default(),
+        now,
+    );
+    room.take_effects();
+    (room, now)
+}
+
+/// Upstream resolves the warp bit as `!useOneShotSignallingMode && rtc.enable_warp`
+/// (`roommanager.go:510`) and reads it back through `IsWarpEnabled()`
+/// (`participant.go:5228`), so `rtc_active` must key on the session's resolved bit
+/// rather than on the room setting.
+#[test]
+fn active_labels_key_on_the_resolved_warp_bit_for_activation_and_resume() {
+    for (enable_warp, one_shot, expected) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let (mut room, now) = warp_room(enable_warp);
+        let mut first = params("alice", 16, true);
+        first.capabilities.one_shot = one_shot;
+        let joined = room.join(first.clone(), now).unwrap();
+        let transport = transport_of(&room.take_effects(), &joined.sid, PcRole::Single);
+        room.handle_media_event(
+            MediaEvent::TransportConnected {
+                participant: joined.sid.clone(),
+                transport,
+            },
+            now,
+        );
+        let after_connect = room.lifecycle_counters().rtc_labels;
+        assert_eq!(
+            after_connect.active,
+            [(expected, 1)].into_iter().collect(),
+            "warp={enable_warp} one_shot={one_shot} first activation"
+        );
+        assert_eq!(
+            after_connect.success,
+            [((crate::session::SdkKind::Js, expected), 1)]
+                .into_iter()
+                .collect(),
+            "success takes the same resolved bit and stays independent of active"
+        );
+        let mut resume = first.clone();
+        resume.reconnect = true;
+        room.join(resume, now).unwrap();
+        let after_resume = room.lifecycle_counters().rtc_labels;
+        assert_eq!(
+            after_resume.active,
+            [(expected, 2)].into_iter().collect(),
+            "the resume activation lands on the same warp key"
+        );
+        assert_eq!(
+            after_resume.success.values().sum::<u64>(),
+            1,
+            "resume never re-counts success"
+        );
+        assert_eq!(after_resume.connected.values().sum::<u64>(), 1);
+        assert_eq!(
+            after_resume.active.values().sum::<u64>(),
+            room.lifecycle_counters().participant_rtc_active,
+            "scalar and labelled map stay equal for the resume path too"
+        );
+    }
+}
+
 #[test]
 fn cancellation_uses_source_close_reason_and_short_signal_lifetime() {
     for (reason, elapsed, canceled) in [
@@ -132,6 +221,10 @@ fn cancellation_uses_source_close_reason_and_short_signal_lifetime() {
         assert_eq!(labels.canceled.values().sum::<u64>(), canceled);
         assert_eq!(labels.connected.values().sum::<u64>(), 1);
         assert_eq!(labels.success.values().sum::<u64>(), 0);
+        assert!(
+            labels.active.is_empty(),
+            "{reason:?} elapsed={elapsed} never reached ACTIVE, so no activation is labelled"
+        );
     }
 }
 
@@ -185,6 +278,7 @@ fn delta_accumulation_preserves_retired_generations_and_transport_totals() {
         .canceled
         .entry((crate::session::SdkKind::Unknown, false))
         .or_default() = 3;
+    *first.rtc_labels.active.entry(true).or_default() = 2;
     process.accumulate_delta(first.clone(), &mut previous);
     process.accumulate_delta(first.clone(), &mut previous);
     assert_eq!(process.rtc_labels, first.rtc_labels);
@@ -192,6 +286,11 @@ fn delta_accumulation_preserves_retired_generations_and_transport_totals() {
         process.rtc_labels.connected.get(&crate::session::SdkKind::Js).copied(),
         Some(2),
         "re-reporting the same snapshot adds nothing to a label key"
+    );
+    assert_eq!(
+        process.rtc_labels.active.get(&true).copied(),
+        Some(2),
+        "re-reporting the same snapshot adds nothing to the warp key either"
     );
     let mut second = first.clone();
     *second.rtc_labels.connected.entry(crate::session::SdkKind::Js).or_default() = 5;
@@ -205,10 +304,17 @@ fn delta_accumulation_preserves_retired_generations_and_transport_totals() {
         .canceled
         .entry((crate::session::SdkKind::Unknown, false))
         .or_default() = 7;
+    *second.rtc_labels.active.entry(true).or_default() = 3;
+    *second.rtc_labels.active.entry(false).or_default() = 1;
     process.accumulate_delta(second, &mut previous);
     assert_eq!(
         process.rtc_labels.connected.get(&crate::session::SdkKind::Js).copied(),
         Some(5)
+    );
+    assert_eq!(
+        process.rtc_labels.active,
+        [(false, 1), (true, 3)].into_iter().collect(),
+        "the warp dimension folds independently per key and never merges on retirement"
     );
     assert_eq!(
         process.rtc_labels.success.get(&(crate::session::SdkKind::Js, false)).copied(),

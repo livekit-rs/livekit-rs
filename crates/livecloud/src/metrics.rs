@@ -235,12 +235,16 @@ fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api
             "signal_validation_server_failed",
             s.participant_signal_validation_server_failed,
         ),
+        // Upstream counts `rtc_init` before any admission decision (`signal.go:101`,
+        // `roommanager_service.go:86`) and emits it with both variable labels empty.
+        ("rtc_init", s.lifecycle.participant_rtc_init),
     ];
     let labels = &s.lifecycle.rtc_labels;
     if samples.iter().all(|(_, count)| *count == 0)
         && labels.connected.is_empty()
         && labels.success.is_empty()
         && labels.canceled.is_empty()
+        && labels.active.is_empty()
     {
         return;
     }
@@ -287,6 +291,17 @@ fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api
             let warp = warp.to_string();
             out.push_str(&format!(
                 "livekit_participant_join_total{{node_id=\"{node_id}\",node_type=\"SERVER\",sdk=\"{sdk}\",state=\"rtc_canceled\",warp=\"{warp}\"}} {count}\n"
+            ));
+        }
+    }
+    // `rtc_active` is the activation event count (first ACTIVE plus every resume),
+    // so it deliberately has no `sdk` label and its own warp dimension; it must not be
+    // folded into `rtc_success`, which only fires on the first primary connection.
+    for (warp, count) in &labels.active {
+        if *count > 0 {
+            let warp = warp.to_string();
+            out.push_str(&format!(
+                "livekit_participant_join_total{{node_id=\"{node_id}\",node_type=\"SERVER\",sdk=\"\",state=\"rtc_active\",warp=\"{warp}\"}} {count}\n"
             ));
         }
     }
@@ -529,7 +544,7 @@ mod participant_join_tests {
     }
 
     #[test]
-    fn four_signal_children_keep_cumulative_counts_and_five_labels() {
+    fn four_signal_children_and_rtc_init_keep_cumulative_counts_and_five_labels() {
         let mut stats = NodeStats {
             participant_signal_failed: 3,
             participant_signal_validation_failed: 4,
@@ -545,12 +560,13 @@ mod participant_join_tests {
                 .lines()
                 .filter(|line| line.starts_with("livekit_participant_join_total{"))
                 .collect::<Vec<_>>();
-            assert_eq!(samples.len(), 4);
+            assert_eq!(samples.len(), 5);
             for (line, state, count) in [
                 (samples[0], "signal_connected", 2),
                 (samples[1], "signal_failed", 3),
                 (samples[2], "signal_validation_failed", 4),
                 (samples[3], "signal_validation_server_failed", 5),
+                (samples[4], "rtc_init", 100),
             ] {
                 assert_eq!(
                     line,
@@ -559,11 +575,33 @@ mod participant_join_tests {
                     )
                 );
             }
-            assert!(!out.contains("rtc_init"));
+            // `rtc_active` has its own label shape and its own source counter, so an
+            // init-only snapshot must not manufacture an active child.
+            assert!(!out.contains("rtc_active"));
             assert!(!out.contains("upgrade_failed"));
             assert!(!out.contains("write_initial_response_failed"));
             assert_eq!(out.matches("# EOF\n").count(), 1);
         }
+    }
+
+    /// Upstream increments `rtc_init` in `signal.go:101`, before any admission
+    /// decision, so a session that never reaches RTC still produces the family with
+    /// exactly one child and both variable labels empty.
+    #[test]
+    fn rtc_init_alone_creates_the_family_with_empty_sdk_and_warp() {
+        let mut stats = NodeStats::default();
+        stats.lifecycle.participant_rtc_init = 7;
+        let mut out = String::new();
+        append_participant_join(&mut out, "ND_init", &stats);
+        assert_eq!(
+            out,
+            concat!(
+                "# HELP livekit_participant_join_total \n",
+                "# TYPE livekit_participant_join_total counter\n",
+                "livekit_participant_join_total{node_id=\"ND_init\",node_type=\"SERVER\",sdk=\"\",state=\"rtc_init\",warp=\"\"} 7\n",
+                "# EOF\n",
+            )
+        );
     }
 
     #[test]
@@ -583,6 +621,8 @@ mod participant_join_tests {
             .canceled
             .entry((SdkKind::Js, false))
             .or_default() = 3;
+        *stats.lifecycle.rtc_labels.active.entry(false).or_default() = 1;
+        *stats.lifecycle.rtc_labels.active.entry(true).or_default() = 2;
         let mut out = "# EOF\n".to_owned();
         append_participant_join(&mut out, "ND_join", &stats);
         let samples = out
@@ -591,7 +631,7 @@ mod participant_join_tests {
             .collect::<Vec<_>>();
         assert_eq!(
             samples.len(),
-            3,
+            5,
             "the family is present from RTC activity alone, with no signal children"
         );
         assert_eq!(
@@ -605,6 +645,14 @@ mod participant_join_tests {
         assert_eq!(
             samples[2],
             "livekit_participant_join_total{node_id=\"ND_join\",node_type=\"SERVER\",sdk=\"JS\",state=\"rtc_canceled\",warp=\"false\"} 3"
+        );
+        assert_eq!(
+            samples[3],
+            "livekit_participant_join_total{node_id=\"ND_join\",node_type=\"SERVER\",sdk=\"\",state=\"rtc_active\",warp=\"false\"} 1"
+        );
+        assert_eq!(
+            samples[4],
+            "livekit_participant_join_total{node_id=\"ND_join\",node_type=\"SERVER\",sdk=\"\",state=\"rtc_active\",warp=\"true\"} 2"
         );
     }
 
