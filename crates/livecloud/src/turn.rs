@@ -137,6 +137,7 @@ pub async fn start(
             .map(|_| IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)),
         relay_port_range: t.relay_range,
         per_user_allocation_limit: t.per_user_allocation_limit,
+        per_allocation_permission_limit: t.per_allocation_permission_limit,
         allow_restricted_peer_cidrs: t.allow_restricted_peer_cidrs.clone(),
         deny_peer_cidrs: t.deny_peer_cidrs.clone(),
         // PROXY protocol only fronts the TCP (TLS-port) listener, matching
@@ -158,6 +159,9 @@ pub async fn start(
         relay_range_start = t.relay_range.0,
         relay_range_end = t.relay_range.1,
         per_user_relay_allocation_limit = t.per_user_allocation_limit,
+        // Upstream logs both quota leaves beside the relay range
+        // (`pkg/service/turn.go:148-149`), so the effective number is readable at boot.
+        per_allocation_permission_limit = t.per_allocation_permission_limit,
         "Starting TURN server"
     );
     TurnServer::start_embedded(config, auth, local_relay_policy(rtc)?)
@@ -195,6 +199,7 @@ mod tests {
             external_tls: false,
             bind_addresses: vec![],
             per_user_allocation_limit: 12,
+            per_allocation_permission_limit: 32,
             ttl: Duration::from_secs(300),
             allow_restricted_peer_cidrs: vec![],
             deny_peer_cidrs: vec![],

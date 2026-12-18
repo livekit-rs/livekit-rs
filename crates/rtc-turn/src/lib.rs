@@ -19,6 +19,9 @@
 //!   Refresh (lifetime 0 deletes), CreatePermission (300 s), ChannelBind
 //!   (0x4000..=0x7FFE, 600 s, rebind conflicts => 400), Send/Data indications
 //!   and ChannelData in both directions.
+//! * A per-source cap on distinct peer IPs (`TurnServerConfig::per_allocation_permission_limit`,
+//!   403 on CreatePermission and 401 on ChannelBind once hit), mirroring LiveKit's
+//!   `turnPermissionBudget`.
 //! * Peer policy mirroring LiveKit's `isRestrictedPeerIP`: restricted peers
 //!   (loopback, RFC 1918, link-local, CGNAT, multicast, ULA, NAT64, ...) are
 //!   denied (403) unless in `allow_restricted_peer_cidrs`; `deny_peer_cidrs`
@@ -45,6 +48,7 @@ pub mod stun;
 mod allocation;
 mod auth;
 mod nonce;
+mod permission_budget;
 mod policy;
 mod proxy;
 mod server;

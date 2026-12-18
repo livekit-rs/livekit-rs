@@ -1830,6 +1830,7 @@ mod tests {
                 external_tls: false,
                 bind_addresses: vec![],
                 per_user_allocation_limit: 12,
+                per_allocation_permission_limit: 32,
                 ttl: Duration::from_secs(300),
                 allow_restricted_peer_cidrs: vec![],
                 deny_peer_cidrs: vec![],

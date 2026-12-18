@@ -855,6 +855,9 @@ pub struct TurnConfig {
     pub external_tls: bool,
     pub bind_addresses: Vec<IpAddr>,
     pub per_user_allocation_limit: u32,
+    /// Distinct peer IPs one client source may admit while it holds allocations
+    /// (`turn.per_allocation_permission_limit`); 0 disables the limit.
+    pub per_allocation_permission_limit: u32,
     pub ttl: Duration,
     pub allow_restricted_peer_cidrs: Vec<(IpAddr, u8)>,
     pub deny_peer_cidrs: Vec<(IpAddr, u8)>,
@@ -1128,6 +1131,7 @@ mod room_policy_tests {
                 external_tls: false,
                 bind_addresses: vec![],
                 per_user_allocation_limit: 12,
+                per_allocation_permission_limit: 32,
                 ttl: Duration::from_secs(300),
                 allow_restricted_peer_cidrs: vec![],
                 deny_peer_cidrs: vec![],

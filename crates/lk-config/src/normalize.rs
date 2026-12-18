@@ -771,6 +771,10 @@ pub(crate) fn to_server_config(
         bind_addresses: turn_bind,
         per_user_allocation_limit: t.per_user_relay_allocation_limit.clamp(0, u32::MAX as i64)
             as u32,
+        // A non-positive upstream value disables the budget, so clamping to 0 is the disable
+        // form the server reads (`pkg/service/turn.go:126` installs only above zero).
+        per_allocation_permission_limit: t.per_allocation_permission_limit.clamp(0, u32::MAX as i64)
+            as u32,
         ttl: Duration::from_secs(t.ttl_seconds.max(0) as u64),
         allow_restricted_peer_cidrs: if t.enabled {
             peer_cidrs(

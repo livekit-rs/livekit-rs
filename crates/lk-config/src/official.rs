@@ -948,6 +948,14 @@ yaml_struct! { TurnConfig => "config.TURNConfig" {
     /// v1.13.10 (`references/livekit-stable/pkg/config/config.go:63-67`); the wider quota spans
     /// rejoins, so one identity holds roughly three sessions' allocations.
     per_user_relay_allocation_limit: i64 = 24,
+    /// `config.TURNConfig.PerAllocationPermissionLimit`, whose upstream default is 32
+    /// (`pkg/config/config.go:79`, declared at `:356-360`, applied by `DefaultTURNConfig` at
+    /// `:735`). It bounds the distinct peer IPs one client source may admit while it holds
+    /// allocations; allocations sharing a source address share the budget because the TURN
+    /// permission callback omits the destination. A value `<= 0` disables the limit. Absent from
+    /// v1.13.10 (`references/livekit-stable/pkg/config/config.go:321-326` declares only the
+    /// per-user relay quota), so this leaf is new to this tree rather than a moved default.
+    per_allocation_permission_limit: i64 = 32,
     ttl_seconds: i64 = 300,
     allow_restricted_peer_cidrs: Vec<String> = Vec::new(),
     deny_peer_cidrs: Vec<String> = Vec::new(),

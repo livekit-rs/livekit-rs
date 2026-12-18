@@ -13,6 +13,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::auth::UnixProxyAddress;
+use crate::permission_budget::PermissionBudget;
 use crate::policy::unmap;
 use crate::stun::{Class, MessageBuilder, Method, attr};
 
@@ -409,6 +410,8 @@ struct ManagerInner {
     per_user: HashMap<String, u32>,
     /// Allocations + outstanding reservations overall.
     total: usize,
+    /// Distinct peer IPs admitted per client source; `None` when the quota is disabled.
+    budget: Option<PermissionBudget>,
 }
 
 /// The allocation table with quota accounting.
@@ -420,9 +423,18 @@ pub(crate) struct AllocationManager {
 }
 
 impl AllocationManager {
-    pub(crate) fn new(max_allocations: usize, per_user_limit: u32) -> AllocationManager {
+    /// `permission_limit` is `turn.per_allocation_permission_limit`; 0 installs no budget at
+    /// all, which is how the pinned server treats a value `<= 0` (`pkg/service/turn.go:125-143`).
+    pub(crate) fn new(
+        max_allocations: usize,
+        per_user_limit: u32,
+        permission_limit: u32,
+    ) -> AllocationManager {
         AllocationManager {
-            inner: Mutex::new(ManagerInner::default()),
+            inner: Mutex::new(ManagerInner {
+                budget: (permission_limit > 0).then(|| PermissionBudget::new(permission_limit)),
+                ..ManagerInner::default()
+            }),
             deadline_changed: Notify::new(),
             max_allocations,
             per_user_limit,
@@ -488,6 +500,12 @@ impl AllocationManager {
         let alloc = Arc::new(alloc);
         let ft = &alloc.state.five_tuple;
         let mut inner = self.lock();
+        // Charge before the predecessor is released, so a same-5-tuple replacement inherits the
+        // source's peer budget instead of wiping it: the pinned server keeps both lifecycle
+        // references when an allocation is created before the old one's deletion runs.
+        if let Some(budget) = inner.budget.as_mut() {
+            budget.on_created(ft);
+        }
         // Callers check under the same 5-tuple serialisation. Still remove an
         // unexpected predecessor from the deadline and quota tables together.
         Self::remove_locked(&mut inner, ft);
@@ -546,8 +564,22 @@ impl AllocationManager {
         let removed = inner.allocs.remove(ft)?;
         Self::remove_deadline(inner, ft, removed.state.expires_at());
         Self::release_locked(inner, &removed.state.user_id);
+        if let Some(budget) = inner.budget.as_mut() {
+            budget.on_deleted(&removed.state.five_tuple);
+        }
         removed.relay_task.abort();
         Some(removed)
+    }
+
+    /// Takes (or keeps) one of the source's distinct-peer slots for `peer`, as the pinned
+    /// server's permission callback does: no budget installed means always true, and a denial
+    /// charges nothing.
+    pub(crate) fn admit_peer(&self, ft: &FiveTuple, peer: IpAddr) -> bool {
+        let mut inner = self.lock();
+        match inner.budget.as_mut() {
+            None => true,
+            Some(budget) => budget.allow(ft, peer),
+        }
     }
 
     /// Removes an allocation, releasing its quota and stopping the relay.
@@ -595,6 +627,9 @@ impl AllocationManager {
         inner.deadlines.clear();
         inner.per_user.clear();
         inner.total = 0;
+        if let Some(budget) = inner.budget.as_mut() {
+            budget.reset();
+        }
         all
     }
 }
@@ -602,21 +637,30 @@ impl AllocationManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn ft(port: u16) -> FiveTuple {
+        ft_server(port, 3478)
+    }
+
+    fn ft_server(port: u16, server_port: u16) -> FiveTuple {
         FiveTuple {
             client: ClientAddr::Inet(SocketAddr::from(([192, 0, 2, 1], port))),
-            server: SocketAddr::from(([192, 0, 2, 100], 3478)),
+            server: SocketAddr::from(([192, 0, 2, 100], server_port)),
             transport: Transport::Udp,
         }
     }
 
     async fn make_alloc(port: u16, user: &str) -> Allocation {
+        make_alloc_on(port, 3478, user).await
+    }
+
+    async fn make_alloc_on(port: u16, server_port: u16, user: &str) -> Allocation {
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay.local_addr().unwrap();
         let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         Allocation::new(
-            ft(port),
+            ft_server(port, server_port),
             user.to_string(),
             relay,
             relay_addr,
@@ -631,7 +675,7 @@ mod tests {
 
     #[test]
     fn quota_accounting() {
-        let m = AllocationManager::new(3, 2);
+        let m = AllocationManager::new(3, 2, 0);
         assert_eq!(m.reserve("a"), Ok(()));
         assert_eq!(m.reserve("a"), Ok(()));
         assert_eq!(m.reserve("a"), Err(ReserveError::UserQuota));
@@ -643,7 +687,7 @@ mod tests {
 
     #[test]
     fn unlimited_user_quota() {
-        let m = AllocationManager::new(100, 0);
+        let m = AllocationManager::new(100, 0, 0);
         for _ in 0..50 {
             assert_eq!(m.reserve("a"), Ok(()));
         }
@@ -651,7 +695,7 @@ mod tests {
 
     #[tokio::test]
     async fn insert_remove_releases_quota() {
-        let m = AllocationManager::new(10, 1);
+        let m = AllocationManager::new(10, 1, 0);
         m.reserve("a").unwrap();
         m.insert(make_alloc(1000, "a").await);
         assert_eq!(m.len(), 1);
@@ -661,9 +705,123 @@ mod tests {
         assert_eq!(m.reserve("a"), Ok(()));
     }
 
+    fn peer(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, last))
+    }
+
+    /// The budget is only live while the source holds an allocation, and it is released by the
+    /// removal of the last one, whichever path removed it.
+    #[tokio::test]
+    async fn permission_budget_requires_and_dies_with_an_allocation() {
+        let m = AllocationManager::new(10, 0, 1);
+        assert!(!m.admit_peer(&ft(1000), peer(1)), "no allocation, no slot");
+        m.reserve("a").unwrap();
+        m.insert(make_alloc(1000, "a").await);
+        assert!(m.admit_peer(&ft(1000), peer(1)));
+        assert!(m.admit_peer(&ft(1000), peer(1)), "a repeat costs nothing");
+        assert!(
+            !m.admit_peer(&ft(1000), peer(2)),
+            "the second distinct IP is over a limit of 1"
+        );
+        assert!(m.remove(&ft(1000)).is_some());
+        m.reserve("a").unwrap();
+        m.insert(make_alloc(1000, "a").await);
+        assert!(
+            m.admit_peer(&ft(1000), peer(3)),
+            "the fresh allocation starts with an empty budget"
+        );
+    }
+
+    /// A refresh only reschedules the deadline; it neither recharges nor frees peers.
+    #[tokio::test]
+    async fn permission_budget_ignores_refreshes() {
+        let m = AllocationManager::new(10, 0, 2);
+        m.reserve("a").unwrap();
+        m.insert(make_alloc(1000, "a").await);
+        let alloc = m.get(&ft(1000)).unwrap();
+        assert!(m.admit_peer(&ft(1000), peer(1)));
+        for _ in 0..5 {
+            assert!(m.refresh(&alloc, Duration::from_secs(600)));
+        }
+        assert!(m.admit_peer(&ft(1000), peer(2)));
+        assert!(
+            !m.admit_peer(&ft(1000), peer(3)),
+            "refreshes did not hand back a slot"
+        );
+        assert!(m.refresh(&alloc, Duration::ZERO), "lifetime 0 deletes");
+        m.reserve("a").unwrap();
+        m.insert(make_alloc(1000, "a").await);
+        assert!(m.admit_peer(&ft(1000), peer(3)), "and the delete released");
+    }
+
+    /// The expiry path goes through the same accounting as an explicit removal.
+    #[tokio::test]
+    async fn permission_budget_releases_on_expiry() {
+        let m = AllocationManager::new(10, 0, 1);
+        m.reserve("a").unwrap();
+        m.insert(make_alloc(1000, "a").await);
+        let alloc = m.get(&ft(1000)).unwrap();
+        assert!(m.admit_peer(&ft(1000), peer(1)));
+        assert!(m.refresh(&alloc, Duration::from_secs(1)));
+        assert_eq!(m.reap(Instant::now() + Duration::from_secs(2)).len(), 1);
+        m.reserve("a").unwrap();
+        m.insert(make_alloc(1000, "a").await);
+        assert!(
+            m.admit_peer(&ft(1000), peer(2)),
+            "the reaped budget was dropped"
+        );
+    }
+
+    /// Two allocations of one client on two listener addresses share one budget, and it is only
+    /// released when both are gone.
+    #[tokio::test]
+    async fn permission_budget_spans_a_sources_allocations() {
+        let m = AllocationManager::new(10, 0, 1);
+        m.reserve("a").unwrap();
+        m.insert(make_alloc_on(1000, 3478, "a").await);
+        m.reserve("a").unwrap();
+        m.insert(make_alloc_on(1000, 3479, "a").await);
+        assert!(m.admit_peer(&ft(1000), peer(1)));
+        assert!(!m.admit_peer(&ft(1000), peer(2)));
+        assert!(m.remove(&ft_server(1000, 3478)).is_some());
+        assert!(
+            !m.admit_peer(&ft(1000), peer(2)),
+            "the sibling allocation still holds the source open"
+        );
+        assert!(m.remove(&ft_server(1000, 3479)).is_some());
+        assert_eq!(m.len(), 0);
+    }
+
+    /// A replacement over the same 5-tuple inherits the peer set rather than clearing it.
+    #[tokio::test]
+    async fn permission_budget_survives_a_same_tuple_replacement() {
+        let m = AllocationManager::new(10, 0, 1);
+        m.reserve("a").unwrap();
+        m.insert(make_alloc(1000, "a").await);
+        assert!(m.admit_peer(&ft(1000), peer(1)));
+        m.reserve("a").unwrap();
+        m.insert(make_alloc(1000, "a").await);
+        assert_eq!(m.len(), 1);
+        assert!(
+            !m.admit_peer(&ft(1000), peer(2)),
+            "the replacement kept the charged peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_permission_budget_admits_everything_without_accounting() {
+        let m = AllocationManager::new(10, 0, 0);
+        m.reserve("a").unwrap();
+        m.insert(make_alloc(1000, "a").await);
+        for last in 1..=40 {
+            assert!(m.admit_peer(&ft(1000), peer(last)), "peer {last}");
+        }
+        assert_eq!(1, m.clear().len());
+    }
+
     #[tokio::test]
     async fn refresh_replaces_deadline_and_preserves_allocation_identity() {
-        let manager = AllocationManager::new(1, 1);
+        let manager = AllocationManager::new(1, 1, 0);
         let tuple = ft(1000);
         manager.reserve("a").unwrap();
         manager.insert(make_alloc(1000, "a").await);

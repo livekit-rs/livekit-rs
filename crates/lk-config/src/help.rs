@@ -446,6 +446,19 @@ mod tests {
             "the v1.13.10 row must be the one that moves"
         );
         expected[row] = moved;
+        // SPEC-0079 U1e F3 — a new row rather than a value move: `turn.per_allocation_permission_limit`
+        // does not exist in v1.13.10. From the same pinned go114 binary, `help-verbose` yields
+        // `--turn.per_allocation_permission_limit int  generated (default: 32)
+        // [$LIVEKIT_TURN_PER_ALLOCATION_PERMISSION_LIMIT]` (`pkg/config/config.go:356-360`, the
+        // constant at `:79`). A bare `i64` renders the `int` token exactly like its sibling row,
+        // and its 41-char left column is shorter than the shared one, so reusing `col` keeps
+        // every other row byte-identical.
+        let left = "--turn.per_allocation_permission_limit int";
+        let pad = col.saturating_sub(3 + left.chars().count());
+        expected.push(format!(
+            "   {left}{}generated (default: 32) [$LIVEKIT_TURN_PER_ALLOCATION_PERMISSION_LIMIT]",
+            " ".repeat(pad)
+        ));
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any

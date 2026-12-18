@@ -456,6 +456,13 @@ mod tests {
         // [$LIVEKIT_WEBHOOK_BLOCK_PRIVATE_ADDRESSES]`. The historical go-types.json text
         // remains byte-for-byte untouched.
         expected.insert("webhook.block_private_addresses".into(), "bool".into());
+        // SPEC-0079 U1e F3 — the eleventh verified increment: go114 reflects
+        // `PerAllocationPermissionLimit int` (`yaml:"per_allocation_permission_limit,omitempty"`,
+        // `pkg/config/config.go:356-360`, defaulted at `:735`) at yaml path
+        // `turn.per_allocation_permission_limit`, type `int` — the bare signed int rendering its
+        // sibling `turn.per_user_relay_allocation_limit` also uses. The historical
+        // go-types.json text remains byte-for-byte untouched.
+        expected.insert("turn.per_allocation_permission_limit".into(), "int".into());
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);

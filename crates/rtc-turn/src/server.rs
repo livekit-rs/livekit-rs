@@ -62,6 +62,10 @@ pub struct TurnServerConfig {
     pub relay_port_range: (u16, u16),
     /// Concurrent allocations per user id; 0 = unlimited.
     pub per_user_allocation_limit: u32,
+    /// Distinct peer IPs one client source may admit while it holds allocations
+    /// (`turn.per_allocation_permission_limit`); 0 = no limit. Peers stay charged until the
+    /// source's last allocation closes.
+    pub per_allocation_permission_limit: u32,
     /// Restricted peer ranges that are nevertheless allowed.
     pub allow_restricted_peer_cidrs: Vec<(IpAddr, u8)>,
     /// Peer ranges that are always denied.
@@ -91,6 +95,7 @@ impl Default for TurnServerConfig {
             relay_bind_ipv6: None,
             relay_port_range: (30_000, 40_000),
             per_user_allocation_limit: 12,
+            per_allocation_permission_limit: 32,
             allow_restricted_peer_cidrs: Vec::new(),
             deny_peer_cidrs: Vec::new(),
             proxy_trusted_cidrs: None,
@@ -113,6 +118,10 @@ impl fmt::Debug for TurnServerConfig {
             .field("relay_bind_ipv6", &self.relay_bind_ipv6)
             .field("relay_port_range", &self.relay_port_range)
             .field("per_user_allocation_limit", &self.per_user_allocation_limit)
+            .field(
+                "per_allocation_permission_limit",
+                &self.per_allocation_permission_limit,
+            )
             .field(
                 "allow_restricted_peer_cidrs",
                 &self.allow_restricted_peer_cidrs,
@@ -651,6 +660,23 @@ impl ServerCtx {
         Ok(())
     }
 
+    /// Family and address policy first, then the per-source peer budget: the order the pinned
+    /// server's permission callback applies, where the budget is the last check
+    /// (`pkg/service/turn.go:181-204`). A denial reserves nothing and returns 403; the
+    /// ChannelBind path reports that same refusal as 401, as pion does.
+    fn permit_peer(&self, ft: &FiveTuple, peer: SocketAddr, relay_v4: bool) -> Result<(), u16> {
+        self.check_peer(peer, relay_v4)?;
+        if self.allocs.admit_peer(ft, peer.ip()) {
+            return Ok(());
+        }
+        tracing::debug!(
+            client = %ft.client,
+            peer = %unmap(peer.ip()),
+            "TURN peer denied by the per-allocation permission budget"
+        );
+        Err(403)
+    }
+
     fn handle_create_permission(
         &self,
         msg: &Message,
@@ -667,12 +693,14 @@ impl ServerCtx {
         if peers.peek().is_none() {
             return error(400);
         }
-        // The pinned server retains permissions granted before a later peer fails.
+        // The pinned server retains permissions granted before a later peer fails: pion zeroes
+        // its add count, which changes only the response class, and the budget keeps the peers
+        // it already charged (pion/turn v5.1.3 `internal/server/turn.go:379-418`).
         for raw in peers {
             let Ok(peer) = attr::decode_turn_peer_address(raw, msg.transaction_id()) else {
                 return error(400);
             };
-            if let Err(code) = self.check_peer(peer, alloc.state.relay_family_is_v4()) {
+            if let Err(code) = self.permit_peer(ft, peer, alloc.state.relay_family_is_v4()) {
                 return error(code);
             }
             if !alloc.state.add_permission(peer.ip()) {
@@ -703,7 +731,10 @@ impl ServerCtx {
         let Ok(peer) = attr::decode_turn_peer_address(raw, msg.transaction_id()) else {
             return error(400);
         };
-        if let Err(code) = self.check_peer(peer, alloc.state.relay_family_is_v4()) {
+        // The peer is charged before the bind is attempted, so a ChannelBind that then loses the
+        // conflict race (400) still consumes a slot: the pinned server grants the permission
+        // first (pion/turn v5.1.3 `internal/server/turn.go:533`, binding at `:545`).
+        if let Err(code) = self.permit_peer(ft, peer, alloc.state.relay_family_is_v4()) {
             return error(if code == 403 { 401 } else { code });
         }
         let peer = SocketAddr::new(unmap(peer.ip()), peer.port());
@@ -974,6 +1005,7 @@ impl TurnServer {
             allocs: AllocationManager::new(
                 config.max_allocations,
                 config.per_user_allocation_limit,
+                config.per_allocation_permission_limit,
             ),
             policy,
             local_relay_policy,
@@ -1016,6 +1048,7 @@ impl TurnServer {
             relay_range_start = lo,
             relay_range_end = hi,
             per_user_allocation_limit = config.per_user_allocation_limit,
+            per_allocation_permission_limit = config.per_allocation_permission_limit,
             "Starting TURN server"
         );
         Ok(TurnHandle {
@@ -1340,6 +1373,331 @@ mod tests {
             .await;
         assert_eq!(resp.class(), Class::Success);
         assert_eq!(h.allocation_count(), 0);
+        h.shutdown().await;
+    }
+
+    /// `config()` with a peer budget of `limit` and room for the two allocations that
+    /// distinguishing one source from another needs.
+    fn budget_config(limit: u32) -> TurnServerConfig {
+        TurnServerConfig {
+            per_allocation_permission_limit: limit,
+            per_user_allocation_limit: 4,
+            ..config()
+        }
+    }
+
+    /// A loopback peer address; only the IP matters to the budget, so the port is usually one
+    /// nothing listens on.
+    fn loopback_peer(last: u8, port: u16) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::new(127, 0, 0, last), port))
+    }
+
+    /// The quota is on distinct peer IPs, not on requests, and it is per client source.
+    #[tokio::test]
+    async fn create_permission_denies_the_next_distinct_ip_with_403() {
+        let h = TurnServer::start(budget_config(2), Arc::new(StaticAuth))
+            .await
+            .unwrap();
+        let listener = h.local_addrs()[0];
+        let mut c = Client::new(listener, "alice").await;
+        assert_eq!(c.allocate().await.1.class(), Class::Success);
+        for last in [11u8, 12] {
+            let resp = c
+                .roundtrip(c.signed(Method::CreatePermission, |b| {
+                    b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(last, 9));
+                }))
+                .await;
+            assert_eq!(
+                resp.class(),
+                Class::Success,
+                "peer .{last} is inside the budget: {:?}",
+                resp.error_code()
+            );
+        }
+        let resp = c
+            .roundtrip(c.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(11, 7000));
+            }))
+            .await;
+        assert_eq!(
+            resp.class(),
+            Class::Success,
+            "an already charged IP is free, whatever port it names"
+        );
+        let resp = c
+            .roundtrip(c.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(13, 9));
+            }))
+            .await;
+        assert_eq!(
+            resp.error_code().unwrap().unwrap().0,
+            403,
+            "the third distinct IP is over a budget of 2"
+        );
+
+        // A second socket is a second source: the same peer IP is fresh there.
+        let mut other = Client::new(listener, "alice").await;
+        assert_eq!(other.allocate().await.1.class(), Class::Success);
+        let resp = other
+            .roundtrip(other.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(13, 9));
+            }))
+            .await;
+        assert_eq!(
+            resp.class(),
+            Class::Success,
+            "budgets do not leak across sources"
+        );
+        h.shutdown().await;
+    }
+
+    /// The same refusal is reported as 401 on ChannelBind, because the pinned server grants the
+    /// permission before it binds the channel.
+    #[tokio::test]
+    async fn channel_bind_denies_an_over_budget_peer_with_401() {
+        let h = TurnServer::start(budget_config(1), Arc::new(StaticAuth))
+            .await
+            .unwrap();
+        let mut c = Client::new(h.local_addrs()[0], "alice").await;
+        assert_eq!(c.allocate().await.1.class(), Class::Success);
+        let resp = c
+            .roundtrip(c.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(21, 9));
+            }))
+            .await;
+        assert_eq!(resp.class(), Class::Success);
+        let resp = c
+            .roundtrip(c.signed(Method::ChannelBind, |b| {
+                b.add(attr::CHANNEL_NUMBER, &attr::encode_channel_number(0x4000));
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(21, 9));
+            }))
+            .await;
+        assert_eq!(
+            resp.class(),
+            Class::Success,
+            "a charged peer binds: {:?}",
+            resp.error_code()
+        );
+        let resp = c
+            .roundtrip(c.signed(Method::ChannelBind, |b| {
+                b.add(attr::CHANNEL_NUMBER, &attr::encode_channel_number(0x4001));
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(22, 9));
+            }))
+            .await;
+        assert_eq!(
+            resp.error_code().unwrap().unwrap().0,
+            401,
+            "an over-budget ChannelBind answers 401, not 403"
+        );
+        h.shutdown().await;
+    }
+
+    /// A ChannelBind that loses the conflict race (400) was granted its permission first, so it
+    /// still consumed a peer slot. Measured against the pinned Go server at quota 3.
+    #[tokio::test]
+    async fn a_rejected_channel_bind_still_consumes_a_peer_slot() {
+        let h = TurnServer::start(budget_config(2), Arc::new(StaticAuth))
+            .await
+            .unwrap();
+        let mut c = Client::new(h.local_addrs()[0], "alice").await;
+        assert_eq!(c.allocate().await.1.class(), Class::Success);
+        let bind = |c: &Client, number: u16, last: u8| {
+            c.signed(Method::ChannelBind, move |b| {
+                b.add(attr::CHANNEL_NUMBER, &attr::encode_channel_number(number));
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(last, 9));
+            })
+        };
+        assert_eq!(
+            c.roundtrip(bind(&c, 0x4000, 31)).await.class(),
+            Class::Success,
+            "the first bind"
+        );
+        let conflict = c.roundtrip(bind(&c, 0x4000, 32)).await;
+        assert_eq!(
+            conflict.error_code().unwrap().unwrap().0,
+            400,
+            "the channel is already taken"
+        );
+        let resp = c
+            .roundtrip(c.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(33, 9));
+            }))
+            .await;
+        assert_eq!(
+            resp.error_code().unwrap().unwrap().0,
+            403,
+            "the rejected bind kept the slot it took"
+        );
+        h.shutdown().await;
+    }
+
+    /// A refresh leaves the budget alone; closing the last allocation for the source releases it.
+    #[tokio::test]
+    async fn the_budget_closes_with_the_last_allocation() {
+        let h = TurnServer::start(budget_config(1), Arc::new(StaticAuth))
+            .await
+            .unwrap();
+        let listener = h.local_addrs()[0];
+        let mut c = Client::new(listener, "alice").await;
+        assert_eq!(c.allocate().await.1.class(), Class::Success);
+        let permission = |c: &Client, last: u8| {
+            c.signed(Method::CreatePermission, move |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(last, 9));
+            })
+        };
+        assert_eq!(
+            c.roundtrip(permission(&c, 41)).await.class(),
+            Class::Success
+        );
+        let refresh = c.signed(Method::Refresh, |b| {
+            b.add_u32(attr::LIFETIME, 600);
+        });
+        assert_eq!(c.roundtrip(refresh).await.class(), Class::Success);
+        assert_eq!(
+            c.roundtrip(permission(&c, 42))
+                .await
+                .error_code()
+                .unwrap()
+                .unwrap()
+                .0,
+            403,
+            "a refresh neither adds nor gives back a slot"
+        );
+        let delete = c.signed(Method::Refresh, |b| {
+            b.add_u32(attr::LIFETIME, 0);
+        });
+        assert_eq!(c.roundtrip(delete).await.class(), Class::Success);
+        assert_eq!(h.allocation_count(), 0);
+        assert_eq!(c.allocate().await.1.class(), Class::Success);
+        assert_eq!(
+            c.roundtrip(permission(&c, 42)).await.class(),
+            Class::Success,
+            "the closed allocation released the source"
+        );
+        h.shutdown().await;
+    }
+
+    /// One CreatePermission carrying three peers is admitted until the budget runs out; pion
+    /// then answers an error but keeps the peers it already installed and charged.
+    #[tokio::test]
+    async fn a_multi_attribute_denial_keeps_the_earlier_peers() {
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let h = TurnServer::start(budget_config(2), Arc::new(StaticAuth))
+            .await
+            .unwrap();
+        let mut c = Client::new(h.local_addrs()[0], "alice").await;
+        let allocation = c.allocate().await.1;
+        assert_eq!(allocation.class(), Class::Success);
+        let relay = allocation
+            .xor_address(attr::XOR_RELAYED_ADDRESS)
+            .unwrap()
+            .unwrap();
+        let resp = c
+            .roundtrip(c.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, first.local_addr().unwrap());
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(62, 9));
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(63, 9));
+            }))
+            .await;
+        assert_eq!(
+            resp.error_code().unwrap().unwrap().0,
+            403,
+            "the third IP of the request is over the budget"
+        );
+        let mut b = MessageBuilder::new(Method::Send, Class::Indication, rand::random());
+        b.add_xor_address(attr::XOR_PEER_ADDRESS, first.local_addr().unwrap())
+            .add(attr::DATA, b"kept");
+        c.sock
+            .send_to(&b.build(None, false), c.server)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), first.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"kept", "the earlier grant survived");
+        assert_eq!(from, relay);
+        let resp = c
+            .roundtrip(c.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(62, 9));
+            }))
+            .await;
+        assert_eq!(
+            resp.class(),
+            Class::Success,
+            "the second peer of the refused request was charged before it"
+        );
+        let resp = c
+            .roundtrip(c.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(64, 9));
+            }))
+            .await;
+        assert_eq!(
+            resp.error_code().unwrap().unwrap().0,
+            403,
+            "and so the budget holds both of the admitted IPs"
+        );
+        h.shutdown().await;
+    }
+
+    /// A non-positive limit installs no budget at all: every peer IP is admitted, and the
+    /// neighbouring error codes -- policy 403, family 443, conflict 400 -- are untouched.
+    #[tokio::test]
+    async fn a_disabled_budget_admits_peers_and_keeps_the_other_codes() {
+        let h = TurnServer::start(budget_config(0), Arc::new(StaticAuth))
+            .await
+            .unwrap();
+        let mut c = Client::new(h.local_addrs()[0], "alice").await;
+        assert_eq!(c.allocate().await.1.class(), Class::Success);
+        for last in 1u8..=40 {
+            let resp = c
+                .roundtrip(c.signed(Method::CreatePermission, |b| {
+                    b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(last, 9));
+                }))
+                .await;
+            assert_eq!(
+                resp.class(),
+                Class::Success,
+                "no limit means peer .{last} is admitted"
+            );
+        }
+        let resp = c
+            .roundtrip(c.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, "192.168.1.1:1000".parse().unwrap());
+            }))
+            .await;
+        assert_eq!(
+            resp.error_code().unwrap().unwrap().0,
+            403,
+            "the address policy still denies restricted peers"
+        );
+        let resp = c
+            .roundtrip(c.signed(Method::CreatePermission, |b| {
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, "[::1]:9".parse().unwrap());
+            }))
+            .await;
+        assert_eq!(
+            resp.error_code().unwrap().unwrap().0,
+            443,
+            "and the family check still answers 443"
+        );
+        let bind = |c: &Client, number: u16, last: u8| {
+            c.signed(Method::ChannelBind, move |b| {
+                b.add(attr::CHANNEL_NUMBER, &attr::encode_channel_number(number));
+                b.add_xor_address(attr::XOR_PEER_ADDRESS, loopback_peer(last, 9));
+            })
+        };
+        assert_eq!(
+            c.roundtrip(bind(&c, 0x4000, 61)).await.class(),
+            Class::Success
+        );
+        let conflict = c.roundtrip(bind(&c, 0x4000, 62)).await;
+        assert_eq!(
+            conflict.error_code().unwrap().unwrap().0,
+            400,
+            "a conflict is still 400 with the budget off"
+        );
         h.shutdown().await;
     }
 
