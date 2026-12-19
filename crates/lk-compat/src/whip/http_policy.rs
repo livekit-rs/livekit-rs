@@ -58,6 +58,23 @@ pub fn principal(
     }
     Ok(())
 }
+/// The metadata claim of `CheckConnectLimits` (`utils.go:485-486`) at the position the WHIP handler runs
+/// the whole function (`whipservice.go:138`): after auth/identity, one step before the attribute pools,
+/// before the room gate and before the body. `CheckMetadataSize` (`config.go:464-466`) treats a zero
+/// limit as unlimited and passes on equality, so only a strictly larger byte length rejects, and the
+/// answer carries the limit (`fmt.Errorf("%w: max size %d", …)`) as `InvalidArgument` (HTTP 400).
+/// Go measures `len(metadata)` in bytes, which is what `String::len` reports here.
+pub fn metadata(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+    if let Some(max) = limits.max_metadata_size
+        && grants.metadata.len() > max
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("metadata size exceeds limits: max size {max}"),
+        ));
+    }
+    Ok(())
+}
 /// The attribute pools of `CheckConnectLimits` (`utils.go:488-492`) at the position the WHIP handler
 /// runs them (`whipservice.go:138`): after auth/identity, before the room gate and before the body.
 /// Go checks the non-`lk.` pool first and the disjoint `lk.` pool second, each formatted with its own
@@ -204,6 +221,44 @@ mod signed_limit_order_tests {
         assert!(
             attributes(&grants, &limits).is_ok(),
             "an unset limit is unlimited"
+        );
+    }
+
+    /// `CheckMetadataSize` (config.go:464-466) compares a byte length against the limit with `<=`, and a
+    /// zero limit means unlimited; the rejected text carries the limit, unlike the node-side copy.
+    #[test]
+    fn metadata_claim_is_measured_in_bytes_and_reports_its_own_limit() {
+        let mut limits = crate::test_support::config().limits;
+        limits.max_metadata_size = Some(512);
+        let mut grants = Grants {
+            metadata: "m".repeat(512),
+            ..Default::default()
+        };
+        assert!(
+            metadata(&grants, &limits).is_ok(),
+            "exactly the limit is allowed"
+        );
+        grants.metadata.push('m');
+        let over = metadata(&grants, &limits).unwrap_err();
+        assert_eq!(over.status, StatusCode::BAD_REQUEST);
+        assert_eq!(over.message, "metadata size exceeds limits: max size 512");
+        // 257 two-byte characters are 514 bytes, so the byte measure rejects where a character count
+        // would still pass (Go uses len(), config.go:465)
+        grants.metadata = "é".repeat(257);
+        assert_eq!(
+            metadata(&grants, &limits).unwrap_err().message,
+            "metadata size exceeds limits: max size 512"
+        );
+        grants.metadata = "é".repeat(256);
+        assert!(
+            metadata(&grants, &limits).is_ok(),
+            "512 bytes of multi-byte text is still within the limit"
+        );
+        limits.max_metadata_size = None;
+        grants.metadata = "m".repeat(1 << 20);
+        assert!(
+            metadata(&grants, &limits).is_ok(),
+            "an unset limit is unlimited, as Go's zero is"
         );
     }
 }

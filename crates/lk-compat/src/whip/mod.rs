@@ -244,14 +244,23 @@ fn prepare_owner(state: &AppState, grants: &mut Grants) -> Result<(), Failure> {
         state.manager.record_rtc_init();
         return Err(Failure::Internal("metadata size exceeds limits".into()));
     }
-    // The node-side copy of `CheckConnectLimits` (utils.go:488-492), which upstream re-runs inside
+    // The node-side copy of `CheckConnectLimits` (utils.go:485-492), which upstream re-runs inside
     // StartSession (`roommanager.go:323`) after `IncrementParticipantRtcInit`, so this failure is
-    // counted and stays 503 on the owner side. WHIP's own oversized token is answered earlier by
-    // `http_policy::attributes`; the owner path keeps this as its own trust boundary, as upstream does.
+    // counted and stays 503 on the owner side. WHIP's own oversized token is answered earlier and
+    // uncounted by `http_policy::metadata`/`http_policy::attributes`; the owner path keeps this as its
+    // own trust boundary, as upstream does.
     let (general_size, lk_size) = rtc_core::config::split_attributes_size(
-        grants.attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        grants
+            .attributes
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
     );
-    if state.config.limits.max_attributes_size.is_some_and(|max| general_size > max) {
+    if state
+        .config
+        .limits
+        .max_attributes_size
+        .is_some_and(|max| general_size > max)
+    {
         state.manager.record_rtc_init();
         return Err(Failure::Internal("attribute size exceeds limits".into()));
     }
@@ -300,11 +309,16 @@ async fn create(state: AppState, request: Request) -> Response {
         Ok(g) => g.clone(),
         Err(r) => return policy_error(r, Some(CONTENT)),
     };
-    // Upstream runs the attribute pools of `CheckConnectLimits` here (`whipservice.go:138`), before
+    // Upstream runs the whole of `CheckConnectLimits` here (`whipservice.go:138`), before
     // `ValidateCreateRoom` (:142) and before the body is read, so an oversized token answers 400 even
-    // for an absent room or a broken SDP. Measured on v1.14.1 (attr-go1141 legs): `rtc_init` moves +1
-    // only on the accepted sessions, never on a rejection, so this gate stays uncounted. `prepare_owner`
-    // keeps its own copy for the node-side `StartSession` recheck, which runs after the counter.
+    // for an absent room or a broken SDP. Inside that function the metadata claim comes first
+    // (`utils.go:485-486`) and the attribute pools second (:488-492), which is the order the two calls
+    // below keep. Measured on v1.14.1 (meta-go1141 legs): every Go rejection row carries `rtc_init` +0
+    // and no participant, so this gate stays uncounted. `prepare_owner` keeps its own copies for the
+    // node-side `StartSession` recheck, which runs after the counter and therefore stays 503 there.
+    if let Err(e) = http_policy::metadata(&grants, &state.config.limits) {
+        return policy_error(e, Some(CONTENT));
+    }
     if let Err(e) = http_policy::attributes(&grants, &state.config.limits) {
         return policy_error(e, Some(CONTENT));
     }
@@ -855,16 +869,17 @@ mod http_tests {
         finish(&state, net).await;
     }
 
-    /// Go runs the attribute pools of `CheckConnectLimits` at `whipservice.go:138` -- after auth and
-    /// the identity checks, before `ValidateCreateRoom` (:142) and before the body is read -- and
-    /// answers `InvalidArgument` with the limit in the text. Measured against the pinned go1141 on
-    /// loopback (attr-go1141 legs, defaults with `auto_create` off and on plus a small explicit
-    /// `limit:` block): every rejection is 400 and leaves `rtc_init` where it was, while each accepted
-    /// session moves it by exactly one. Before the hoist the candidate reached the node-side copy of
-    /// the check instead, which counted the join and answered 503 -- or 404 when the room gate fired
-    /// first -- and the body checks answered for an oversized token that never got that far.
+    /// Go runs the whole of `CheckConnectLimits` at `whipservice.go:138` -- after auth and the identity
+    /// checks, before `ValidateCreateRoom` (:142) and before the body is read -- and answers
+    /// `InvalidArgument` with the limit in the text. Inside that function the metadata claim precedes the
+    /// attribute pools (`utils.go:485-492`), and the two pools follow each other. Measured against the
+    /// pinned go1141 on loopback (attr-go1141 and meta-go1141 legs, defaults with `auto_create` off and on
+    /// plus a small explicit `limit:` block): every rejection is 400 and leaves `rtc_init` where it was,
+    /// while each accepted session moves it by exactly one. Before the hoist the candidate reached the
+    /// node-side copy of the check instead, which counted the join and answered 503 -- or 404 when the room
+    /// gate fired first -- and the body checks answered for an oversized token that never got that far.
     #[tokio::test]
-    async fn attribute_limits_precede_the_room_gate_and_the_sdp_body() {
+    async fn connect_limits_precede_the_room_gate_and_the_sdp_body() {
         // The official defaults the pinned Go build compiles in: 64 KiB general, 2 KiB `lk.`,
         // each pool counted as len(key) + len(value) per attribute, so `total` below is the byte
         // budget the claim gets measured against.
@@ -985,16 +1000,52 @@ mod http_tests {
                 "{\"error\":\"unsupported content-type: text/plain\"}\n"
             );
 
-            // Metadata keeps its node-side home (§6-A hoists the attribute pools only), so an
-            // oversized claim with valid attributes is still answered by whatever gate the token
-            // reaches next rather than by a 400 about metadata. Go would answer
-            // `metadata size exceeds limits: max size 524288` here; that remaining divergence is
-            // deliberate and is carried in the batch report instead of being widened into this change.
-            let mut heavy = token("absent-room", "small", 6);
-            heavy.metadata = "m".repeat(512 * 1024 + 100);
-            let heavy = root(State(state.clone()), create(heavy)).await;
+            // Metadata sits one claim ahead of the attribute pools inside `CheckConnectLimits`
+            // (`utils.go:485-486`), so a token that overflows both is answered with the metadata text;
+            // measured on the pinned go1141 (meta-go1141-configured legs), where the same token produced
+            // `attribute size exceeds limits: lk. attributes max size 64` once the metadata claim was
+            // small enough (`attrs_over_meta_at_limit`).
+            let mut both = token("absent-room", "lk.big", 4096);
+            both.metadata = "m".repeat(524288 + 1);
+            let both = root(State(state.clone()), create(both)).await;
+            assert_eq!(both.status(), StatusCode::BAD_REQUEST);
             assert_eq!(
-                (heavy.status(), text(heavy).await),
+                text(both).await,
+                "{\"error\":\"metadata size exceeds limits: max size 524288\"}\n",
+                "the metadata claim answers before the pool that is also over its limit"
+            );
+
+            // The hoisted check answers the oversized claim itself instead of letting the room gate or
+            // the body checks answer for it, and it stays uncounted exactly like the pool checks.
+            for heavy_metadata in [
+                "m".repeat(524288 + 1),
+                "é".repeat(262_145), // 524290 bytes from 262145 characters: bytes are over, chars are not
+            ] {
+                let mut heavy = token("absent-room", "small", 6);
+                heavy.metadata = heavy_metadata.clone();
+                let heavy = root(State(state.clone()), create(heavy)).await;
+                assert_eq!(
+                    (heavy.status(), text(heavy).await),
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "{\"error\":\"metadata size exceeds limits: max size 524288\"}\n"
+                            .to_string(),
+                    ),
+                    "byte length is what Go measures, not the character count"
+                );
+            }
+            assert_eq!(
+                init(&state),
+                before,
+                "no counted join was started by any of these"
+            );
+            // exactly at the limit is admitted (`config.go:465` compares with `<=`), and the next gate
+            // upstream then answers on its own terms
+            let mut at_limit = token("absent-room", "small", 6);
+            at_limit.metadata = "m".repeat(524288);
+            let at_limit = root(State(state.clone()), create(at_limit)).await;
+            assert_eq!(
+                (at_limit.status(), text(at_limit).await),
                 if auto_create {
                     (
                         StatusCode::BAD_REQUEST,

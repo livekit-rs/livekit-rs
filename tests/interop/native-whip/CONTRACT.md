@@ -35,7 +35,7 @@ The source ETag is raw ufrag, without added quotes. Location is relative `/whip/
 6. X-Livekit-Ingress is true for any nonempty header, including text `false`.
 7. Actual streamed MaxBytesReader bound1048576. Oversize413 `request body exceeds 1048576 bytes`; read error400 `body does not have SDP offer: <actual error>`; empty400 `body does not have SDP offer`. It is not the WebSocket signaling size limit.
 8. Actual full SDP syntax parse,400 `malformed SDP offer: <source parser error>`. Prepared str0m validator performs real full parse, but exact Pion error text/grammar parity remains a separate oracle gate, not an assumed equivalence.
-9. ParseClientInfo/augment actual HTTP form/query metadata; if protocol0 use17. Do not reuse signaling parse_join blindly: its auth/room/order differs. Name/metadata/attributes/grants/roomPreset/roomConfig are token-sourced. The two attribute pools of `CheckConnectLimits` run at HTTP position (`whipservice.go:138`, before `ValidateCreateRoom` at :142 and before the body), so an oversized token is400 `attribute size exceeds limits: max size N` / `attribute size exceeds limits: lk. attributes max size N` with `rtc_init` unmoved; metadata stays node-only, where StartSession checks it after `IncrementParticipantRtcInit`, so its failure is503 through real create.
+9. ParseClientInfo/augment actual HTTP form/query metadata; if protocol0 use17. Do not reuse signaling parse_join blindly: its auth/room/order differs. Name/metadata/attributes/grants/roomPreset/roomConfig are token-sourced. The metadata claim and the two attribute pools of `CheckConnectLimits` run at HTTP position (`whipservice.go:138`, before `ValidateCreateRoom` at :142 and before the body), metadata first (`utils.go:485-486`), so an oversized token is400 `metadata size exceeds limits: max size N` / `attribute size exceeds limits: max size N` / `attribute size exceeds limits: lk. attributes max size N` with `rtc_init` unmoved, measured byte length (`config.go:464-466`, zero limit unlimited, equality admitted). StartSession rechecks them node-side after `IncrementParticipantRtcInit`, so a join that reaches the owner keeps503 through real create; participant name length (`utils.go:483`) and the token roomConfig metadata (`utils.go:495`, :509) are still not part of the HTTP gate.
 10. ParticipantInit AutoSubscribe=true, AdaptiveStream=false, DisableICELite=true. Room preset and token config must resolve with the same existing room creation semantics; code must not drop agents/playout config.
 
 Room allocation/node failures500, StartSession/WHIP.Create RPC failures503, success201. ClientInfo.clientIp is currently carried by validateCreate but not used in actual WHIPCreateRequest (do not invent a trust policy based on it).
@@ -143,8 +143,8 @@ Two source corrections are included: native WHIP StartSession calls
 getOrCreateRoom directly and does not call ordinary RTC ValidateCreateRoom, so
 `room.auto_create=false` does not prohibit its granted one-shot request. Ordinary
 SDK joins keep their original policy. Unknown roomPreset is node StartSession
-failure (503), after the node-side metadata/attribute recheck (the WHIP attribute
-pools answer 400 at HTTP before any of this), and only consulted on new room
+failure (503), after the node-side metadata/attribute recheck (the WHIP metadata
+claim and attribute pools answer 400 at HTTP before any of this), and only consulted on new room
 creation. Preset application preserves the current agents/playout fields.
 
 ### Remaining acceptance risks (not a feature support claim)
