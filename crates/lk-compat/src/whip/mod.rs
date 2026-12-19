@@ -311,11 +311,15 @@ async fn create(state: AppState, request: Request) -> Response {
     };
     // Upstream runs the whole of `CheckConnectLimits` here (`whipservice.go:138`), before
     // `ValidateCreateRoom` (:142) and before the body is read, so an oversized token answers 400 even
-    // for an absent room or a broken SDP. Inside that function the metadata claim comes first
-    // (`utils.go:485-486`) and the attribute pools second (:488-492), which is the order the two calls
-    // below keep. Measured on v1.14.1 (meta-go1141 legs): every Go rejection row carries `rtc_init` +0
-    // and no participant, so this gate stays uncounted. `prepare_owner` keeps its own copies for the
-    // node-side `StartSession` recheck, which runs after the counter and therefore stays 503 there.
+    // for an absent room or a broken SDP. Inside that function the order is identity (`utils.go:476-477`),
+    // room name (:479-480) -- both already enforced by `principal` above -- then the participant name
+    // (:482-483), the metadata claim (:485-486) and the two attribute pools (:488-492), which is the order
+    // the three calls below keep. Measured on v1.14.1 (name-go1141 legs): every Go rejection row carries
+    // `rtc_init` +0 and no participant, so these gates stay uncounted. `prepare_owner` keeps its own copies
+    // for the node-side `StartSession` recheck, which runs after the counter and therefore stays 503 there.
+    if let Err(e) = http_policy::participant_name(&grants, &state.config.limits) {
+        return policy_error(e, Some(CONTENT));
+    }
     if let Err(e) = http_policy::metadata(&grants, &state.config.limits) {
         return policy_error(e, Some(CONTENT));
     }
@@ -777,6 +781,15 @@ mod http_tests {
 
     /// The graph `test_support::state()` builds, with `room.auto_create` pinned either way.
     async fn state_auto_create(on: bool) -> (AppState, rtc_runtime::net::NetRouter) {
+        state_named(on, None).await
+    }
+
+    /// `name_limit` overrides `limit.max_participant_name_length` so the handler itself is exercised on
+    /// Go's zero-is-unlimited and signed-negative edges, not only the pure predicate.
+    async fn state_named(
+        on: bool,
+        name_limit: Option<i64>,
+    ) -> (AppState, rtc_runtime::net::NetRouter) {
         let local = std::net::Ipv4Addr::LOCALHOST.into();
         let net = rtc_runtime::net::NetRouter::start(rtc_runtime::net::NetConfig {
             udp_enabled: false,
@@ -792,6 +805,9 @@ mod http_tests {
         .unwrap();
         let mut config = crate::test_support::config();
         config.room.auto_create = on;
+        if let Some(max) = name_limit {
+            config.limits.max_participant_name_length = max;
+        }
         let state = crate::state::CompatServices::new(Arc::new(config))
             .assemble(net.clone(), Arc::new(rtc_core::events::NullSink));
         (state, net)
@@ -1086,6 +1102,174 @@ mod http_tests {
             );
             finish(&state, net).await;
         }
+    }
+
+    /// Go tests the participant-name claim inside the same `CheckConnectLimits` call as metadata and the
+    /// attribute pools (`whipservice.go:138`), one step ahead of both (`utils.go:482-483` before
+    /// `:485-486`), and answers `InvalidArgument` with its own limit (`errors.go:29`). Measured against the
+    /// pinned go1141 on loopback (name-go1141 legs, shipped defaults plus a small explicit `limit:` block):
+    /// a name that alone exceeds the limit answers 400 and leaves `rtc_init` where it was, while the same
+    /// token before the hoist answered 201 and started a counted session.
+    #[tokio::test]
+    async fn participant_name_gate_precedes_metadata_and_stays_uncounted() {
+        let token = |room: &str, name: &str| {
+            let mut g = Grants {
+                identity: "whip-pusher".into(),
+                name: name.to_string(),
+                ..Default::default()
+            };
+            g.video.room_join = true;
+            g.video.room = room.into();
+            g
+        };
+        let create =
+            |g: Grants| request("POST", "/whip/v1", Some("application/sdp"), None, Some(g));
+        let init = |state: &AppState| state.manager.node_stats().lifecycle.participant_rtc_init;
+        let rejected =
+            || "{\"error\":\"name length exceeds limits: max length 256\"}\n".to_string();
+
+        for auto_create in [false, true] {
+            let (state, net) = state_auto_create(auto_create).await;
+            let before = init(&state);
+            let next_gate = || {
+                if auto_create {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "{\"error\":\"body does not have SDP offer\"}\n".to_string(),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "{\"error\":\"requested room does not exist\"}\n".to_string(),
+                    )
+                }
+            };
+            // 257 bytes, and 129 two-byte characters (258 bytes) whose character count still fits: the
+            // gate measures bytes, as `len(grants.Name)` does (config.go:461)
+            for heavy_name in ["n".repeat(257), "é".repeat(129)] {
+                let r = root(
+                    State(state.clone()),
+                    create(token("absent-room", &heavy_name)),
+                )
+                .await;
+                assert_eq!(
+                    r.status(),
+                    StatusCode::BAD_REQUEST,
+                    "auto_create {auto_create}"
+                );
+                assert_eq!(
+                    r.headers()[header::CONTENT_TYPE],
+                    "application/sdp",
+                    "the SDP content type is set before validateCreate (`whipservice.go:219`)"
+                );
+                assert_eq!(text(r).await, rejected());
+            }
+            // exactly at the limit is admitted, so the next gate answers on its own terms
+            let at_limit = root(
+                State(state.clone()),
+                create(token("absent-room", &"n".repeat(256))),
+            )
+            .await;
+            assert_eq!((at_limit.status(), text(at_limit).await), next_gate());
+            // an absent name claim is zero bytes, which a positive limit admits
+            let empty_name = root(State(state.clone()), create(token("absent-room", ""))).await;
+            assert_eq!((empty_name.status(), text(empty_name).await), next_gate());
+            // all three claims overflow, so the name text answers (`utils.go:482` first)
+            let mut overflow = token("absent-room", &"n".repeat(300));
+            overflow.metadata = "m".repeat(524288 + 1);
+            overflow
+                .attributes
+                .insert("lk.big".into(), "a".repeat(2049 - "lk.big".len()));
+            let overflow = root(State(state.clone()), create(overflow)).await;
+            assert_eq!(
+                (overflow.status(), text(overflow).await),
+                (StatusCode::BAD_REQUEST, rejected()),
+                "the name claim answers before the metadata and the pool that are also over"
+            );
+            // the gates ahead of it keep their own answers
+            let unauthenticated = root(
+                State(state.clone()),
+                request("POST", "/whip/v1", Some("application/sdp"), None, None),
+            )
+            .await;
+            assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+            let wrong_type = root(
+                State(state.clone()),
+                request(
+                    "POST",
+                    "/whip/v1",
+                    Some("text/plain"),
+                    None,
+                    Some(token("absent-room", &"n".repeat(300))),
+                ),
+            )
+            .await;
+            assert_eq!(
+                (wrong_type.status(), text(wrong_type).await),
+                (
+                    StatusCode::BAD_REQUEST,
+                    "{\"error\":\"unsupported content-type: text/plain\"}\n".to_string(),
+                )
+            );
+            let mut no_identity = token("absent-room", &"n".repeat(300));
+            no_identity.identity.clear();
+            let no_identity = root(State(state.clone()), create(no_identity)).await;
+            assert_eq!(
+                (no_identity.status(), text(no_identity).await),
+                (
+                    StatusCode::BAD_REQUEST,
+                    "{\"error\":\"identity cannot be empty\"}\n".to_string(),
+                )
+            );
+            assert_eq!(
+                init(&state),
+                before,
+                "Go's HTTP gate is uncounted: only the accepted sessions move rtc_init"
+            );
+            // nothing is left behind: the next ordinary token is answered exactly as before
+            let after = root(State(state.clone()), create(token("absent-room", "brief"))).await;
+            assert_eq!((after.status(), text(after).await), next_gate());
+            assert_eq!(
+                init(&state),
+                before,
+                "no counted join was started by any of these"
+            );
+            finish(&state, net).await;
+        }
+
+        // a zero limit means unlimited (config.go:461), so the room gate is what answers
+        let (state, net) = state_named(false, Some(0)).await;
+        let r = root(
+            State(state.clone()),
+            create(token("absent-room", &"n".repeat(4096))),
+        )
+        .await;
+        assert_eq!(
+            (r.status(), text(r).await),
+            (
+                StatusCode::NOT_FOUND,
+                "{\"error\":\"requested room does not exist\"}\n".to_string(),
+            ),
+            "a zero name limit never rejects"
+        );
+        finish(&state, net).await;
+
+        // the signed field rejects every name at a negative limit, including the absent claim
+        let (state, net) = state_named(false, Some(-1)).await;
+        let before = init(&state);
+        for name in ["", "n"] {
+            let r = root(State(state.clone()), create(token("absent-room", name))).await;
+            assert_eq!(
+                (r.status(), text(r).await),
+                (
+                    StatusCode::BAD_REQUEST,
+                    "{\"error\":\"name length exceeds limits: max length -1\"}\n".to_string(),
+                ),
+                "a negative signed limit rejects {name:?}"
+            );
+        }
+        assert_eq!(init(&state), before, "still uncounted");
+        finish(&state, net).await;
     }
 
     #[tokio::test]

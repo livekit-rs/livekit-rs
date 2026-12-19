@@ -58,6 +58,23 @@ pub fn principal(
     }
     Ok(())
 }
+/// The participant-name claim of `CheckConnectLimits` (`utils.go:482-483`) at the position the WHIP handler
+/// runs the whole function (`whipservice.go:138`): after the identity and room-name gates of `principal`
+/// (`utils.go:476-480`) and one claim before the metadata. `CheckParticipantNameLength` (`config.go:460-461`)
+/// treats a zero limit as unlimited and passes on equality, and the field is a signed `int`, so a negative
+/// limit rejects every name including the absent one. Go formats the answer with its own limit
+/// (`fmt.Errorf("%w: max length %d", ErrNameExceedsLimits, …)`, `errors.go:29`) as `InvalidArgument`
+/// (HTTP 400), and measures `len(grants.Name)` in bytes.
+pub fn participant_name(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+    let max = limits.max_participant_name_length;
+    if !rtc_core::config::signed_byte_length_allowed(max, grants.name.len()) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("name length exceeds limits: max length {max}"),
+        ));
+    }
+    Ok(())
+}
 /// The metadata claim of `CheckConnectLimits` (`utils.go:485-486`) at the position the WHIP handler runs
 /// the whole function (`whipservice.go:138`): after auth/identity, one step before the attribute pools,
 /// before the room gate and before the body. `CheckMetadataSize` (`config.go:464-466`) treats a zero
@@ -221,6 +238,89 @@ mod signed_limit_order_tests {
         assert!(
             attributes(&grants, &limits).is_ok(),
             "an unset limit is unlimited"
+        );
+    }
+
+    /// `CheckParticipantNameLength` (config.go:460-461) compares a byte length with `<=`, so equality is
+    /// admitted, a zero limit is unlimited, and the signed field rejects every name at a negative limit --
+    /// including the empty one, which `principal` does not gate for WHIP. The rejected text carries the
+    /// limit (`utils.go:483`), unlike the node-side copies in `room/api.rs` and `twirp/room_service.rs`.
+    #[test]
+    fn participant_name_claim_is_byte_measured_and_reports_its_own_limit() {
+        let mut limits = crate::test_support::config().limits;
+        let mut grants = Grants {
+            name: "n".repeat(64),
+            ..Default::default()
+        };
+        limits.max_participant_name_length = 64;
+        assert!(
+            participant_name(&grants, &limits).is_ok(),
+            "exactly the limit is allowed"
+        );
+        grants.name.push('n');
+        let over = participant_name(&grants, &limits).unwrap_err();
+        assert_eq!(over.status, StatusCode::BAD_REQUEST);
+        assert_eq!(over.message, "name length exceeds limits: max length 64");
+        // 33 two-byte characters are 66 bytes, so the byte measure rejects where a character count of 33
+        // would still pass (Go uses len(), config.go:461)
+        grants.name = "é".repeat(33);
+        assert_eq!(
+            participant_name(&grants, &limits).unwrap_err().message,
+            "name length exceeds limits: max length 64"
+        );
+        grants.name = "é".repeat(32);
+        assert!(
+            participant_name(&grants, &limits).is_ok(),
+            "64 bytes of multi-byte text is still within the limit"
+        );
+        limits.max_participant_name_length = 0;
+        grants.name = "n".repeat(1 << 16);
+        assert!(
+            participant_name(&grants, &limits).is_ok(),
+            "an unset limit is unlimited, as Go's zero is"
+        );
+        limits.max_participant_name_length = -1;
+        let long = "n".repeat(64);
+        for name in ["", "n", long.as_str()] {
+            grants.name = name.to_string();
+            assert_eq!(
+                participant_name(&grants, &limits).unwrap_err().message,
+                "name length exceeds limits: max length -1",
+                "a negative signed limit rejects {name:?}"
+            );
+        }
+    }
+
+    /// Go tests the three claims in a fixed order (`utils.go:482` name, `:485` metadata, `:488-492`
+    /// attributes), so a token that overflows all of them is answered with the name text. Each function
+    /// keeps its own text because the handler calls them in that order.
+    #[test]
+    fn participant_name_claim_precedes_metadata_and_attributes() {
+        let mut limits = crate::test_support::config().limits;
+        limits.max_participant_name_length = 64;
+        limits.max_metadata_size = Some(512);
+        limits.max_attributes_size = Some(1024);
+        limits.max_lk_attributes_size = Some(64);
+        let mut grants = Grants {
+            name: "n".repeat(65),
+            metadata: "m".repeat(513),
+            ..Default::default()
+        };
+        grants
+            .attributes
+            .insert("lk.big".into(), "a".repeat(65 - "lk.big".len()));
+        assert_eq!(
+            participant_name(&grants, &limits).unwrap_err().message,
+            "name length exceeds limits: max length 64",
+            "all three claims overflow, so Go answers with the first one it tests"
+        );
+        assert_eq!(
+            metadata(&grants, &limits).unwrap_err().message,
+            "metadata size exceeds limits: max size 512"
+        );
+        assert_eq!(
+            attributes(&grants, &limits).unwrap_err().message,
+            "attribute size exceeds limits: lk. attributes max size 64"
         );
     }
 
