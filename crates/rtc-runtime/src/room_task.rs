@@ -964,7 +964,6 @@ impl RoomTask {
                     &destination_identities,
                     &destination_sids,
                     &nonce,
-                    now,
                 );
                 self.project_directory();
             }

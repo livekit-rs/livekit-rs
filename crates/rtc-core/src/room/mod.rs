@@ -9,6 +9,7 @@ mod data;
 mod data_blob;
 mod data_track;
 mod debug;
+mod dedup;
 mod error_supervision;
 mod join;
 mod media_events;
@@ -56,9 +57,6 @@ const ROOM_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 const JOIN_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a transport failure the participant is closed unless it resumes.
 const DISCONNECT_CLEANUP: Duration = Duration::from_secs(5);
-/// Duplicate `UserPacket.nonce` suppression window.
-const NONCE_WINDOW: Duration = Duration::from_secs(2);
-const NONCE_CACHE_MAX: usize = 1024;
 /// Recently disconnected participants reported after a resume (v>8).
 const RECENT_DISCONNECT_MEMORY: usize = 64;
 const MAX_PENDING_TRACKS: usize = 20;
@@ -137,7 +135,8 @@ pub struct Room {
         BTreeMap<(ParticipantSid, TrackSid), error_supervision::SubscriptionMonitor>,
     publisher_connected: std::collections::BTreeSet<ParticipantSid>,
     next_error_supervision: Instant,
-    nonces: VecDeque<(Instant, Vec<u8>)>,
+    /// user_packet_deduper.go:28-33 - the room's nonce chain.
+    dedup: dedup::UserPacketDeduper,
     recently_disconnected: VecDeque<(Instant, ParticipantInfo)>,
     sync_streams: bool,
     playout_delay: Option<(u32, u32)>,
@@ -274,7 +273,7 @@ impl Room {
             subscription_monitors: BTreeMap::new(),
             publisher_connected: Default::default(),
             next_error_supervision: now + Duration::from_secs(1),
-            nonces: VecDeque::new(),
+            dedup: dedup::UserPacketDeduper::new(),
             recently_disconnected: VecDeque::new(),
             sync_streams,
             playout_delay,
@@ -445,7 +444,6 @@ impl Room {
                 active: false,
             }]);
         }
-        self.expire_nonces(now);
         self.reconcile_missing_subscriptions(now);
         self.supervise_errors(now);
 
@@ -607,16 +605,6 @@ impl Room {
         self.room_proto_cache = Some(room.clone());
         self.room_refreshed_at = now;
         self.send_room_update(room);
-    }
-
-    fn expire_nonces(&mut self, now: Instant) {
-        while self
-            .nonces
-            .front()
-            .is_some_and(|(t, _)| now.duration_since(*t) >= NONCE_WINDOW)
-        {
-            self.nonces.pop_front();
-        }
     }
 
     fn sid_by_identity(&self, identity: &Identity) -> Option<ParticipantSid> {

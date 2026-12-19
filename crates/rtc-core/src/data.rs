@@ -27,7 +27,7 @@ pub enum DataVerdict {
         destination_sids: Vec<ParticipantSid>,
         /// Reliable sequence number (0 = unsequenced).
         sequence: u32,
-        /// `UserPacket.nonce` for 2 s duplicate suppression.
+        /// `UserPacket.nonce`, inspected by the room's dedupe chain.
         nonce: Option<Vec<u8>>,
     },
     /// The adapter consumed the message (e.g. an RPC response to a server call).

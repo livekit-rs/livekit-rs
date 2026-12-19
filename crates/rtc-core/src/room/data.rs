@@ -1,7 +1,5 @@
 //! Data packet routing (signaling.md §7).
 
-use std::time::Instant;
-
 use super::*;
 use crate::data::{DataSender, DataVerdict};
 use crate::media_api::{DataKind, MediaCommand};
@@ -14,7 +12,6 @@ impl Room {
         kind: DataKind,
         label: &str,
         payload: &[u8],
-        now: Instant,
     ) {
         // Go counts each permitted detached data message before protobuf
         // decoding and replay suppression. A dropped/malformed application
@@ -87,8 +84,8 @@ impl Room {
             }
             p.last_reliable_seq = sequence;
         }
-        if let Some(nonce) = nonce.filter(|n| !n.is_empty())
-            && !self.admit_nonce(&nonce, now)
+        if let Some(nonce) = nonce
+            && !self.admit_nonce(&nonce)
         {
             return;
         }
@@ -231,17 +228,16 @@ impl Room {
         p.can_write_reliable = true;
     }
 
-    /// Room-wide 2 s duplicate suppression of non-empty `UserPacket.nonce`.
-    /// Returns false for a duplicate; otherwise records it.
-    pub(super) fn admit_nonce(&mut self, nonce: &[u8], now: Instant) -> bool {
-        self.expire_nonces(now);
-        if self.nonces.iter().any(|(_, n)| n.as_slice() == nonce) {
-            return false;
+    /// The room-wide nonce gate that both the data-channel and the RoomService
+    /// path share. Upstream applies it inside `BroadcastDataPacketForRoom`
+    /// (room.go:2339-2341) and logs the suppression at info; the decision itself
+    /// is [`dedup::UserPacketDeduper`], so an empty or non-16-byte nonce is not
+    /// deduplicated rather than being special-cased by each caller.
+    pub(super) fn admit_nonce(&mut self, nonce: &[u8]) -> bool {
+        if !self.dedup.is_duplicate(nonce) {
+            return true;
         }
-        if self.nonces.len() >= NONCE_CACHE_MAX {
-            self.nonces.pop_front();
-        }
-        self.nonces.push_back((now, nonce.to_vec()));
-        true
+        tracing::info!(nonce = %dedup::hex(nonce), "dropping duplicate data message");
+        false
     }
 }

@@ -365,7 +365,6 @@ impl Room {
     /// Capture source destination inventory, then admit each operation when its
     /// actual fanout worker starts. Eligibility must not be frozen before an
     /// earlier serial/blocked recipient yields back to the live room owner.
-    #[allow(clippy::too_many_arguments)]
     pub fn api_send_data_tracked(
         &mut self,
         id: u64,
@@ -374,11 +373,10 @@ impl Room {
         identities: &[Identity],
         sids: &[ParticipantSid],
         nonce: &[u8],
-        now: Instant,
     ) {
-        // room.go2128–2131: a repeated non-empty nonce is dropped before any
-        // recipient write; the API call itself still completes successfully.
-        if !nonce.is_empty() && !self.admit_nonce(nonce, now) {
+        // room.go:2339-2341: a repeated nonce is dropped before any recipient
+        // write; the API call itself still completes successfully.
+        if !self.admit_nonce(nonce) {
             self.media(crate::media_api::MediaCommand::SendDataFanout {
                 id,
                 writes: Vec::new(),

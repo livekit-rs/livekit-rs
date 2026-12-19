@@ -321,7 +321,7 @@ fn a_denial_still_routes_data_tracks_to_a_recorder_only() {
         )));
 
         let packet = data_packet(500);
-        r.data_received(&pub_p.sid, DataKind::Lossy, "_data_track", &packet, at);
+        r.data_received(&pub_p.sid, DataKind::Lossy, "_data_track", &packet);
         let forwarded: Vec<ParticipantSid> = r
             .take_effects()
             .iter()

@@ -2509,7 +2509,7 @@ fn consumed_reliable_messages_advance_sequence_before_adapter_side_effects() {
     let alice = room.join(params("alice", 16, true), now).unwrap();
     room.take_effects();
     for seq in [1, 1, 2, 1] {
-        room.data_received(&alice.sid, DataKind::Reliable, "_reliable", &[seq], now);
+        room.data_received(&alice.sid, DataKind::Reliable, "_reliable", &[seq]);
     }
     assert_eq!(data.0.load(Ordering::SeqCst), 2);
     assert_eq!(room.participants[&alice.sid].last_reliable_seq, 2);
@@ -3697,7 +3697,7 @@ fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe
     let mappings = signals_to(&room.take_effects(), &subscriber.sid);
     assert!(mappings.iter().any(|s|matches!(s,SignalEvent::DataTrackSubscriberHandles(h) if h.get(&(handle as u32)).is_some_and(|t|t.track_sid==info.sid && t.publisher_sid==publisher.sid))));
     let packet = data_packet(500);
-    room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &packet, now);
+    room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &packet);
     let effects = room.take_effects();
     let forwarded = effects
         .iter()
@@ -3722,13 +3722,7 @@ fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe
     extended[0] = 0x14;
     extended.extend_from_slice(&[0, 1, 7, 2, 0xaa, 0xbb, 0, 0]);
     extended.extend_from_slice(&[0, 255, 128, 1]);
-    room.data_received(
-        &publisher.sid,
-        DataKind::Lossy,
-        "_data_track",
-        &extended,
-        now,
-    );
+    room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &extended);
     let effects = room.take_effects();
     let mut expected = extended;
     expected[2..4].copy_from_slice(&handle.to_be_bytes());
@@ -3740,13 +3734,7 @@ fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe
         p[13] = 255;
         p
     }] {
-        room.data_received(
-            &publisher.sid,
-            DataKind::Lossy,
-            "_data_track",
-            &malformed,
-            now,
-        );
+        room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &malformed);
         assert!(
             !room
                 .take_effects()
@@ -3765,7 +3753,7 @@ fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe
         now,
     );
     room.take_effects();
-    room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &packet, now);
+    room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &packet);
     assert!(room.take_effects().is_empty());
 }
 
@@ -3814,7 +3802,6 @@ fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops
         DataKind::Lossy,
         "_data_track",
         &data_packet(3),
-        now,
     );
     assert!(room.take_effects().is_empty());
     room.handle_request(
@@ -6946,13 +6933,14 @@ fn actual_go_joining_reliable_queue_five_component_observations() {
 }
 
 #[test]
-fn api_send_data_duplicate_nonce_completes_without_writes() {
-    // room.go2128–2131: a repeated non-empty nonce is dropped room-wide; the
-    // RoomService call still completes (empty fanout batch).
+fn api_send_data_nonce_gate_follows_the_upstream_chain() {
+    // room.go:2339-2341 + user_packet_deduper.go: a repeated nonce writes
+    // nothing but the RoomService call still completes (empty fanout batch), an
+    // empty nonce is never deduplicated, and eviction is bounded by insertion
+    // order rather than by a clock window.
     let (mut room, now) = room();
     room.join(params("nonce-target", 17, true), now).unwrap();
     room.take_effects();
-    let nonce = [9u8; 16];
     let fanouts = |effects: Vec<Effect>| -> Vec<(u64, usize)> {
         effects
             .into_iter()
@@ -6964,20 +6952,134 @@ fn api_send_data_duplicate_nonce_completes_without_writes() {
             })
             .collect()
     };
-    room.api_send_data_tracked(1, DataKind::Reliable, vec![1], &[], &[], &nonce, now);
-    assert_eq!(fanouts(room.take_effects()), vec![(1, 1)]);
-    room.api_send_data_tracked(2, DataKind::Reliable, vec![2], &[], &[], &nonce, now);
+    let mut ids = 0u64;
+    let mut send = |nonce: &[u8], kind: DataKind| -> (u64, usize) {
+        ids += 1;
+        room.api_send_data_tracked(ids, kind, vec![ids as u8], &[], &[], nonce);
+        fanouts(room.take_effects())
+            .pop()
+            .expect("one fanout per call")
+    };
+    let nonce = [9u8; 16];
+    assert_eq!(send(&nonce, DataKind::Reliable), (1, 1));
     assert_eq!(
-        fanouts(room.take_effects()),
-        vec![(2, 0)],
+        send(&nonce, DataKind::Reliable),
+        (2, 0),
         "duplicate nonce writes nothing but completes"
     );
-    // Empty nonce is never deduplicated; the window expires after 2 s.
-    room.api_send_data_tracked(3, DataKind::Reliable, vec![3], &[], &[], &[], now);
-    assert_eq!(fanouts(room.take_effects()), vec![(3, 1)]);
-    let later = now + Duration::from_secs(3);
-    room.api_send_data_tracked(4, DataKind::Reliable, vec![4], &[], &[], &nonce, later);
-    assert_eq!(fanouts(room.take_effects()), vec![(4, 1)]);
+    // The gate is kind-agnostic: the same nonce as a lossy packet is dropped too.
+    assert_eq!(send(&nonce, DataKind::Lossy), (3, 0));
+    // An empty nonce fails uuid.FromBytes, so it is never deduplicated.
+    assert_eq!(send(&[], DataKind::Reliable), (4, 1));
+    assert_eq!(send(&[], DataKind::Reliable), (5, 1));
+    // Nor is a nonce of any other length.
+    assert_eq!(send(&[1u8; 15], DataKind::Reliable), (6, 1));
+    assert_eq!(send(&[1u8; 15], DataKind::Reliable), (7, 1));
+
+    // 99 distinct nonces push the chain to capacity, which unlinks the nil key
+    // rather than the first real nonce, so `nonce` still suppresses.
+    let distinct = |k: u8| {
+        let mut id = [0u8; 16];
+        id[0] = 20 + k;
+        id
+    };
+    for k in 0..99 {
+        assert_eq!(send(&distinct(k), DataKind::Reliable).1, 1, "filler {k}");
+    }
+    assert_eq!(
+        send(&nonce, DataKind::Reliable).1,
+        0,
+        "still retained at 100"
+    );
+
+    // The 101st distinct insert evicts the oldest real nonce, and each admitted
+    // replay consumes another eviction slot, so the freed window slides one step
+    // per re-admit. These are the `cap101` rows the measured legs produced.
+    assert_eq!(send(&distinct(99), DataKind::Reliable).1, 1, "filler 99");
+    assert_eq!(
+        send(&nonce, DataKind::Reliable).1,
+        1,
+        "the first nonce is admitted"
+    );
+    assert_eq!(
+        send(&distinct(0), DataKind::Reliable).1,
+        1,
+        "re-admitting evicted filler 0"
+    );
+    assert_eq!(
+        send(&distinct(1), DataKind::Reliable).1,
+        1,
+        "and admitting it evicted filler 1"
+    );
+    assert_eq!(
+        send(&distinct(2), DataKind::Reliable).1,
+        1,
+        "the cascade continues"
+    );
+    assert_eq!(
+        send(&distinct(4), DataKind::Reliable).1,
+        0,
+        "filler 4 is still retained"
+    );
+}
+
+#[test]
+fn data_channel_nonce_shares_the_room_gate_with_the_api_path() {
+    struct NonceData;
+    impl DataHandler for NonceData {
+        fn inbound(&self, _: &DataSender<'_>, _: DataKind, _: &str, raw: &[u8]) -> DataVerdict {
+            DataVerdict::Forward {
+                payload: raw.to_vec(),
+                destination_identities: Vec::new(),
+                destination_sids: Vec::new(),
+                sequence: 0,
+                nonce: Some(raw.to_vec()),
+            }
+        }
+    }
+    let (mut room, now) = room();
+    room.data = Arc::new(NonceData);
+    let alice = room.join(params("nonce-dc-alice", 16, true), now).unwrap();
+    let bob = room.join(params("nonce-dc-bob", 16, true), now).unwrap();
+    let tb = transport_of(&room.take_effects(), &bob.sid, PcRole::Single);
+    room.handle_media_event(
+        MediaEvent::TransportConnected {
+            participant: bob.sid.clone(),
+            transport: tb,
+        },
+        now,
+    );
+    room.take_effects();
+    let nonce = [3u8; 16];
+    room.data_received(&alice.sid, DataKind::Lossy, "_lossy", &nonce);
+    let writes: Vec<ParticipantSid> = room
+        .take_effects()
+        .iter()
+        .flat_map(|e| match e {
+            Effect::Media(MediaCommand::ForwardData { writes, .. }) => {
+                writes.iter().map(|w| w.to.clone()).collect()
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(writes, vec![bob.sid.clone()]);
+    // Upstream keeps one deduper per room (room.go:307), so a replay on either
+    // call path suppresses, and it never expires.
+    room.data_received(&alice.sid, DataKind::Lossy, "_lossy", &nonce);
+    assert!(
+        room.take_effects()
+            .iter()
+            .all(|e| !matches!(e, Effect::Media(MediaCommand::ForwardData { .. }))),
+        "the data-channel replay writes nobody"
+    );
+    room.api_send_data_tracked(1, DataKind::Reliable, vec![9], &[], &[], &nonce);
+    assert!(
+        room.take_effects().iter().all(
+            |e| !matches!(e, Effect::Media(MediaCommand::SendDataFanout { writes, .. })
+                if !writes.is_empty())
+        ),
+        "the RoomService path shares the same register"
+    );
 }
 
 #[test]
@@ -7042,7 +7144,6 @@ fn data_traffic_counts_permitted_messages_before_decoder_drop_and_survives_close
         DataKind::Reliable,
         "_reliable",
         &malformed,
-        now,
     );
     room.participants
         .get_mut(&joined.sid)
@@ -7050,13 +7151,7 @@ fn data_traffic_counts_permitted_messages_before_decoder_drop_and_survives_close
         .info
         .permission
         .can_publish_data = false;
-    room.data_received(
-        &joined.sid,
-        DataKind::Reliable,
-        "_reliable",
-        &malformed,
-        now,
-    );
+    room.data_received(&joined.sid, DataKind::Reliable, "_reliable", &malformed);
     assert_eq!(room.data_traffic_in(), (0, 0));
     assert_eq!(
         decoded.load(Ordering::SeqCst),
@@ -7069,14 +7164,8 @@ fn data_traffic_counts_permitted_messages_before_decoder_drop_and_survives_close
         .info
         .permission
         .can_publish_data = true;
-    room.data_received(
-        &joined.sid,
-        DataKind::Reliable,
-        "_reliable",
-        &malformed,
-        now,
-    );
-    room.data_received(&joined.sid, DataKind::Lossy, "_lossy", &[], now);
+    room.data_received(&joined.sid, DataKind::Reliable, "_reliable", &malformed);
+    room.data_received(&joined.sid, DataKind::Lossy, "_lossy", &[]);
     assert_eq!(
         room.data_traffic_in(),
         (3, 2),
@@ -7084,13 +7173,7 @@ fn data_traffic_counts_permitted_messages_before_decoder_drop_and_survives_close
     );
     assert_eq!(decoded.load(Ordering::SeqCst), 2);
     room.close(RoomEndReason::ServerShutdown, now);
-    room.data_received(
-        &joined.sid,
-        DataKind::Reliable,
-        "_reliable",
-        &malformed,
-        now,
-    );
+    room.data_received(&joined.sid, DataKind::Reliable, "_reliable", &malformed);
     assert_eq!(
         room.data_traffic_in(),
         (3, 2),
