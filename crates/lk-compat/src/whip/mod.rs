@@ -244,8 +244,10 @@ fn prepare_owner(state: &AppState, grants: &mut Grants) -> Result<(), Failure> {
         state.manager.record_rtc_init();
         return Err(Failure::Internal("metadata size exceeds limits".into()));
     }
-    // CheckConnectLimits (utils.go:488-492, called by whipservice.go:138) checks non-`lk.` then
-    // `lk.` bytes; WHIP surfaces the failure, so keep the bare-base message + lk. qualifier.
+    // The node-side copy of `CheckConnectLimits` (utils.go:488-492), which upstream re-runs inside
+    // StartSession (`roommanager.go:323`) after `IncrementParticipantRtcInit`, so this failure is
+    // counted and stays 503 on the owner side. WHIP's own oversized token is answered earlier by
+    // `http_policy::attributes`; the owner path keeps this as its own trust boundary, as upstream does.
     let (general_size, lk_size) = rtc_core::config::split_attributes_size(
         grants.attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
     );
@@ -298,6 +300,14 @@ async fn create(state: AppState, request: Request) -> Response {
         Ok(g) => g.clone(),
         Err(r) => return policy_error(r, Some(CONTENT)),
     };
+    // Upstream runs the attribute pools of `CheckConnectLimits` here (`whipservice.go:138`), before
+    // `ValidateCreateRoom` (:142) and before the body is read, so an oversized token answers 400 even
+    // for an absent room or a broken SDP. Measured on v1.14.1 (attr-go1141 legs): `rtc_init` moves +1
+    // only on the accepted sessions, never on a rejection, so this gate stays uncounted. `prepare_owner`
+    // keeps its own copy for the node-side `StartSession` recheck, which runs after the counter.
+    if let Err(e) = http_policy::attributes(&grants, &state.config.limits) {
+        return policy_error(e, Some(CONTENT));
+    }
     // `WHIPService.validateCreate` runs `RoomAllocator.ValidateCreateRoom`
     // (`whipservice.go:142-147`, `roomallocator.go:190-199`) before it decodes the client-info header
     // or reads the body, so with `room.auto_create: false` and no `roomCreate` grant a missing room
@@ -843,6 +853,188 @@ mod http_tests {
             "{\"error\":\"body does not have SDP offer\"}\n"
         );
         finish(&state, net).await;
+    }
+
+    /// Go runs the attribute pools of `CheckConnectLimits` at `whipservice.go:138` -- after auth and
+    /// the identity checks, before `ValidateCreateRoom` (:142) and before the body is read -- and
+    /// answers `InvalidArgument` with the limit in the text. Measured against the pinned go1141 on
+    /// loopback (attr-go1141 legs, defaults with `auto_create` off and on plus a small explicit
+    /// `limit:` block): every rejection is 400 and leaves `rtc_init` where it was, while each accepted
+    /// session moves it by exactly one. Before the hoist the candidate reached the node-side copy of
+    /// the check instead, which counted the join and answered 503 -- or 404 when the room gate fired
+    /// first -- and the body checks answered for an oversized token that never got that far.
+    #[tokio::test]
+    async fn attribute_limits_precede_the_room_gate_and_the_sdp_body() {
+        // The official defaults the pinned Go build compiles in: 64 KiB general, 2 KiB `lk.`,
+        // each pool counted as len(key) + len(value) per attribute, so `total` below is the byte
+        // budget the claim gets measured against.
+        let token = |room: &str, key: &str, total: usize| {
+            let mut g = Grants {
+                identity: "whip-pusher".into(),
+                ..Default::default()
+            };
+            g.video.room_join = true;
+            g.video.room = room.into();
+            g.attributes
+                .insert(key.to_string(), "a".repeat(total - key.len()));
+            g
+        };
+        let create =
+            |g: Grants| request("POST", "/whip/v1", Some("application/sdp"), None, Some(g));
+        let init = |state: &AppState| state.manager.node_stats().lifecycle.participant_rtc_init;
+
+        for auto_create in [false, true] {
+            let (state, net) = state_auto_create(auto_create).await;
+            let before = init(&state);
+            let r = root(
+                State(state.clone()),
+                create(token("absent-room", "lk.big", 2049)),
+            )
+            .await;
+            assert_eq!(
+                r.status(),
+                StatusCode::BAD_REQUEST,
+                "auto_create {auto_create}"
+            );
+            assert_eq!(
+                r.headers()[header::CONTENT_TYPE],
+                "application/sdp",
+                "the SDP content type is set before validateCreate (`whipservice.go:219`)"
+            );
+            assert_eq!(
+                text(r).await,
+                "{\"error\":\"attribute size exceeds limits: lk. attributes max size 2048\"}\n",
+                "the absent room and the empty body must not get to answer first"
+            );
+            // the disjoint general pool keeps its own text and its own limit
+            let r = root(
+                State(state.clone()),
+                create(token("absent-room", "big", 65537)),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                text(r).await,
+                "{\"error\":\"attribute size exceeds limits: max size 65536\"}\n"
+            );
+            assert_eq!(
+                init(&state),
+                before,
+                "Go's HTTP gate is uncounted: only the accepted sessions move rtc_init"
+            );
+
+            // Exactly at the limit is admitted, which is what separates the gate from a refusal of the
+            // same room; the next check upstream then answers on its own terms.
+            let r = root(
+                State(state.clone()),
+                create(token("absent-room", "lk.big", 2048)),
+            )
+            .await;
+            assert_eq!(
+                (r.status(), text(r).await),
+                if auto_create {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "{\"error\":\"body does not have SDP offer\"}\n".to_string(),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "{\"error\":\"requested room does not exist\"}\n".to_string(),
+                    )
+                }
+            );
+
+            // Auth and identity still precede the pools: an unverified principal, a token without
+            // `roomJoin` and an empty identity all keep their own answer.
+            let unauthenticated = root(
+                State(state.clone()),
+                request("POST", "/whip/v1", Some("application/sdp"), None, None),
+            )
+            .await;
+            assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+            let mut denied = token("absent-room", "lk.big", 4096);
+            denied.video.room_join = false;
+            assert_eq!(
+                (root(State(state.clone()), create(denied)).await).status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let mut blank = token("absent-room", "lk.big", 4096);
+            blank.identity.clear();
+            let blank = root(State(state.clone()), create(blank)).await;
+            assert_eq!(blank.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                text(blank).await,
+                "{\"error\":\"identity cannot be empty\"}\n"
+            );
+            // content-type is the first thing the handler looks at, ahead of the token claims
+            let wrong_type = root(
+                State(state.clone()),
+                request(
+                    "POST",
+                    "/whip/v1",
+                    Some("text/plain"),
+                    None,
+                    Some(token("absent-room", "lk.big", 4096)),
+                ),
+            )
+            .await;
+            assert_eq!(wrong_type.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                text(wrong_type).await,
+                "{\"error\":\"unsupported content-type: text/plain\"}\n"
+            );
+
+            // Metadata keeps its node-side home (§6-A hoists the attribute pools only), so an
+            // oversized claim with valid attributes is still answered by whatever gate the token
+            // reaches next rather than by a 400 about metadata. Go would answer
+            // `metadata size exceeds limits: max size 524288` here; that remaining divergence is
+            // deliberate and is carried in the batch report instead of being widened into this change.
+            let mut heavy = token("absent-room", "small", 6);
+            heavy.metadata = "m".repeat(512 * 1024 + 100);
+            let heavy = root(State(state.clone()), create(heavy)).await;
+            assert_eq!(
+                (heavy.status(), text(heavy).await),
+                if auto_create {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "{\"error\":\"body does not have SDP offer\"}\n".to_string(),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "{\"error\":\"requested room does not exist\"}\n".to_string(),
+                    )
+                }
+            );
+
+            // The rejections leave nothing behind: the next ordinary offer is answered as before.
+            let ok = root(
+                State(state.clone()),
+                create(token("absent-room", "small", 6)),
+            )
+            .await;
+            assert_eq!(
+                (ok.status(), text(ok).await),
+                if auto_create {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "{\"error\":\"body does not have SDP offer\"}\n".to_string(),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "{\"error\":\"requested room does not exist\"}\n".to_string(),
+                    )
+                }
+            );
+            assert_eq!(
+                init(&state),
+                before,
+                "no counted join was started by any of these"
+            );
+            finish(&state, net).await;
+        }
     }
 
     #[tokio::test]

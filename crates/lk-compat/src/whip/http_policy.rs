@@ -58,6 +58,35 @@ pub fn principal(
     }
     Ok(())
 }
+/// The attribute pools of `CheckConnectLimits` (`utils.go:488-492`) at the position the WHIP handler
+/// runs them (`whipservice.go:138`): after auth/identity, before the room gate and before the body.
+/// Go checks the non-`lk.` pool first and the disjoint `lk.` pool second, each formatted with its own
+/// limit, and answers `InvalidArgument` (HTTP 400) rather than a node-side failure.
+pub fn attributes(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+    let (general_size, lk_size) = rtc_core::config::split_attributes_size(
+        grants
+            .attributes
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    if let Some(max) = limits.max_attributes_size
+        && general_size > max
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("attribute size exceeds limits: max size {max}"),
+        ));
+    }
+    if let Some(max) = limits.max_lk_attributes_size
+        && lk_size > max
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("attribute size exceeds limits: lk. attributes max size {max}"),
+        ));
+    }
+    Ok(())
+}
 pub fn content_type(headers: &HeaderMap, expected: &str) -> Result<(), Failure> {
     let actual = headers
         .get("content-type")
@@ -134,5 +163,47 @@ mod signed_limit_order_tests {
             "participant identity length exceeds limits: max length -1"
         );
         assert!(principal(Some(&grants), true, false, &limits).is_ok());
+    }
+
+    /// `checkAttributesSize` (config.go:478-490) sums len(key) + len(value) per pool, passes on
+    /// equality, and treats a zero limit as unlimited; the general pool is answered before `lk.`.
+    #[test]
+    fn attribute_pools_are_disjoint_and_report_their_own_limit() {
+        let mut limits = crate::test_support::config().limits;
+        limits.max_attributes_size = Some(1024);
+        limits.max_lk_attributes_size = Some(64);
+        let mut grants = Grants::default();
+        grants.attributes.insert("big".into(), "a".repeat(1021));
+        assert!(
+            attributes(&grants, &limits).is_ok(),
+            "exactly the limit is allowed"
+        );
+        grants.attributes.insert("big".into(), "a".repeat(1022));
+        assert_eq!(
+            attributes(&grants, &limits).unwrap_err().message,
+            "attribute size exceeds limits: max size 1024"
+        );
+        // `lk.` bytes are excluded from the general pool, so a heavy non-lk. payload neither fills the
+        // 64-byte lk. allowance nor hides an lk. overflow behind it
+        grants.attributes.insert("lk.k".into(), "b".repeat(61));
+        assert_eq!(
+            attributes(&grants, &limits).unwrap_err().message,
+            "attribute size exceeds limits: max size 1024",
+            "the general pool is checked first, as in utils.go:488-492"
+        );
+        grants.attributes.insert("big".into(), "a".repeat(1021));
+        assert_eq!(
+            attributes(&grants, &limits).unwrap_err().message,
+            "attribute size exceeds limits: lk. attributes max size 64"
+        );
+        grants.attributes.insert("lk.k".into(), "b".repeat(60));
+        assert!(attributes(&grants, &limits).is_ok());
+        limits.max_attributes_size = None;
+        limits.max_lk_attributes_size = None;
+        grants.attributes.insert("big".into(), "a".repeat(1 << 16));
+        assert!(
+            attributes(&grants, &limits).is_ok(),
+            "an unset limit is unlimited"
+        );
     }
 }
