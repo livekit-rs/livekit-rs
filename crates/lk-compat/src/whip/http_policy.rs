@@ -75,15 +75,12 @@ pub fn participant_name(grants: &Grants, limits: &Limits) -> Result<(), Failure>
     }
     Ok(())
 }
-/// The metadata claim of `CheckConnectLimits` (`utils.go:485-486`) at the position the WHIP handler runs
-/// the whole function (`whipservice.go:138`): after auth/identity, one step before the attribute pools,
-/// before the room gate and before the body. `CheckMetadataSize` (`config.go:464-466`) treats a zero
-/// limit as unlimited and passes on equality, so only a strictly larger byte length rejects, and the
-/// answer carries the limit (`fmt.Errorf("%w: max size %d", …)`) as `InvalidArgument` (HTTP 400).
-/// Go measures `len(metadata)` in bytes, which is what `String::len` reports here.
-pub fn metadata(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+/// `CheckMetadataSize` (`config.go:464-466`) for one byte length: a zero (unset) limit is unlimited and
+/// equality passes, so only a strictly larger length rejects, and the answer carries the limit
+/// (`fmt.Errorf("%w: max size %d", …)`) as `InvalidArgument` (HTTP 400).
+fn metadata_size(actual: usize, limits: &Limits) -> Result<(), Failure> {
     if let Some(max) = limits.max_metadata_size
-        && grants.metadata.len() > max
+        && actual > max
     {
         return Err(fail(
             StatusCode::BAD_REQUEST,
@@ -92,16 +89,14 @@ pub fn metadata(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
     }
     Ok(())
 }
-/// The attribute pools of `CheckConnectLimits` (`utils.go:488-492`) at the position the WHIP handler
-/// runs them (`whipservice.go:138`): after auth/identity, before the room gate and before the body.
-/// Go checks the non-`lk.` pool first and the disjoint `lk.` pool second, each formatted with its own
-/// limit, and answers `InvalidArgument` (HTTP 400) rather than a node-side failure.
-pub fn attributes(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+/// `CheckAttributesSize` + `CheckLKAttributesSize` (`utils.go:488-492`, `config.go:478-490`) for one
+/// attribute map: the general pool is answered before the disjoint `lk.` pool, each with its own limit.
+fn attribute_pools(
+    attributes: &std::collections::BTreeMap<String, String>,
+    limits: &Limits,
+) -> Result<(), Failure> {
     let (general_size, lk_size) = rtc_core::config::split_attributes_size(
-        grants
-            .attributes
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str())),
+        attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
     );
     if let Some(max) = limits.max_attributes_size
         && general_size > max
@@ -118,6 +113,63 @@ pub fn attributes(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
             StatusCode::BAD_REQUEST,
             format!("attribute size exceeds limits: lk. attributes max size {max}"),
         ));
+    }
+    Ok(())
+}
+/// The metadata claim of `CheckConnectLimits` (`utils.go:485-486`) at the position the WHIP handler runs
+/// the whole function (`whipservice.go:138`): after auth/identity, one step before the attribute pools,
+/// before the room gate and before the body. Measured in bytes, which is what `String::len` reports.
+pub fn metadata(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+    metadata_size(grants.metadata.len(), limits)
+}
+/// The attribute pools of `CheckConnectLimits` (`utils.go:488-492`) at the position the WHIP handler
+/// runs them (`whipservice.go:138`): after auth/identity, before the room gate and before the body.
+/// Go checks the non-`lk.` pool first and the disjoint `lk.` pool second, each formatted with its own
+/// limit, and answers `InvalidArgument` (HTTP 400) rather than a node-side failure.
+pub fn attributes(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+    attribute_pools(&grants.attributes, limits)
+}
+/// The token `roomConfig` claim of `CheckConnectLimits` (`utils.go:495-501`) runs
+/// `checkTokenRoomConfigLimits` (`utils.go:504-528`): a nil configuration passes (:505-507), then the
+/// room metadata (:508-510), then per agent dispatch in claim order (:511) its metadata (:512), its two
+/// attribute pools (:515-519), its thread id (:521) and its thread session channel (:524). The room layer
+/// reuses the *same* `LimitConfig` checks as the claim layer, so the texts and the zero-is-unlimited and
+/// equality-passes rules are identical, and Go measures every size with `len()` in bytes.
+/// `agent.ValidateThreadID` (protocol `agent/environment.go:33-38`) admits an empty id and otherwise
+/// requires `AT_` plus exactly `guid.Size` alphabet bytes (`utils/guid/id.go:263-274`);
+/// `agent.ValidateThreadSessionChannel` (:43-47) admits any number the pinned protocol enum names,
+/// including `TSC_UNSPECIFIED`, and formats the rejected number verbatim.
+/// The WHIP handler runs this last inside `CheckConnectLimits`, after the claim-level attribute pools and
+/// before the room gate and the body, so an oversized `roomConfig` answers 400 like the claims above.
+pub fn room_config(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+    let Some(config) = grants.room_config.as_ref() else {
+        return Ok(());
+    };
+    metadata_size(config.metadata.as_deref().unwrap_or_default().len(), limits)?;
+    for agent in config.agent_dispatches.iter().flatten() {
+        metadata_size(agent.metadata.len(), limits)?;
+        attribute_pools(&agent.attributes, limits)?;
+        if !agent.thread_id.is_empty() && !rtc_core::ids::is_valid_agent_thread_id(&agent.thread_id)
+        {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "invalid agent thread id: thread id must be an {} agent thread id",
+                    rtc_core::ids::AGENT_THREAD_PREFIX
+                ),
+            ));
+        }
+        if lk_protocol::livekit::ThreadSessionChannel::try_from(agent.thread_session_channel)
+            .is_err()
+        {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "invalid thread session channel: unknown thread session channel {}",
+                    agent.thread_session_channel
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -359,6 +411,256 @@ mod signed_limit_order_tests {
         assert!(
             metadata(&grants, &limits).is_ok(),
             "an unset limit is unlimited, as Go's zero is"
+        );
+    }
+
+    fn room_config_limits() -> Limits {
+        let mut limits = crate::test_support::config().limits;
+        limits.max_metadata_size = Some(1024);
+        limits.max_attributes_size = Some(1024);
+        limits.max_lk_attributes_size = Some(1024);
+        limits
+    }
+    fn dispatch(
+        metadata: &str,
+        attributes: &[(&str, &str)],
+        thread: &str,
+        channel: i32,
+    ) -> rtc_core::permission::RoomAgentDispatchOptions {
+        rtc_core::permission::RoomAgentDispatchOptions {
+            metadata: metadata.into(),
+            attributes: attributes
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            thread_id: thread.into(),
+            thread_session_channel: channel,
+            ..Default::default()
+        }
+    }
+    fn token_room_config(
+        metadata: Option<&str>,
+        agents: Vec<rtc_core::permission::RoomAgentDispatchOptions>,
+    ) -> Grants {
+        Grants {
+            room_config: Some(rtc_core::permission::RoomConfig {
+                metadata: metadata.map(str::to_string),
+                agent_dispatches: (!agents.is_empty()).then_some(agents),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+    const THREAD: &str = "AT_abcdefghijk2";
+
+    /// A token without `roomConfig` (the nil case of utils.go:505-507) and an empty agent list pass, and
+    /// the room-level metadata claim reuses the connect-layer text and byte measure rather than the
+    /// node-side copy that answers 503 after counting the join.
+    #[test]
+    fn absent_room_config_passes_and_room_metadata_reuses_the_claim_text() {
+        let limits = room_config_limits();
+        assert!(room_config(&Grants::default(), &limits).is_ok());
+        assert!(room_config(&token_room_config(None, vec![]), &limits).is_ok());
+        let mut grants = token_room_config(Some(&"m".repeat(1024)), vec![]);
+        assert!(
+            room_config(&grants, &limits).is_ok(),
+            "exactly the limit is allowed"
+        );
+        grants = token_room_config(Some(&"m".repeat(1025)), vec![]);
+        let over = room_config(&grants, &limits).unwrap_err();
+        assert_eq!(over.status, StatusCode::BAD_REQUEST);
+        assert_eq!(over.message, "metadata size exceeds limits: max size 1024");
+        // 513 two-byte characters are 1026 bytes: Go's `len()` measure, not a character count
+        grants = token_room_config(Some(&"é".repeat(513)), vec![]);
+        assert_eq!(
+            room_config(&grants, &limits).unwrap_err().message,
+            "metadata size exceeds limits: max size 1024"
+        );
+        let mut unset = room_config_limits();
+        unset.max_metadata_size = None;
+        unset.max_attributes_size = None;
+        unset.max_lk_attributes_size = None;
+        grants = token_room_config(
+            Some(&"m".repeat(1 << 20)),
+            vec![dispatch("", &[("k", "v")], "", 0)],
+        );
+        assert!(
+            room_config(&grants, &unset).is_ok(),
+            "a zero limit is unlimited on the room layer too"
+        );
+    }
+
+    /// Go walks the dispatches in claim order and returns the first failure, testing room metadata
+    /// before any agent (utils.go:508) and, within one agent, metadata, then the general pool, then
+    /// `lk.`, then the thread id, then the channel (:512-524).
+    #[test]
+    fn room_config_answers_the_first_offender_in_go_clause_order() {
+        let limits = room_config_limits();
+        let mut grants = token_room_config(
+            Some(&"m".repeat(1025)),
+            vec![dispatch(&"m".repeat(1025), &[], "bad", 9)],
+        );
+        assert_eq!(
+            room_config(&grants, &limits).unwrap_err().message,
+            "metadata size exceeds limits: max size 1024",
+            "the room metadata claim precedes every dispatch"
+        );
+        grants = token_room_config(
+            None,
+            vec![
+                dispatch("", &[("k", "v")], "bad", 9),
+                dispatch(&"m".repeat(1025), &[], THREAD, 0),
+            ],
+        );
+        assert_eq!(
+            room_config(&grants, &limits).unwrap_err().message,
+            "invalid agent thread id: thread id must be an AT_ agent thread id",
+            "the first dispatch is answered even though a later one overflows its metadata"
+        );
+        // one dispatch overflowing all four of its own claims: metadata, general pool, then the rest
+        grants = token_room_config(
+            None,
+            vec![dispatch(
+                &"m".repeat(1025),
+                &[("big", &"a".repeat(1025)), ("lk.k", &"b".repeat(1025))],
+                "bad",
+                9,
+            )],
+        );
+        assert_eq!(
+            room_config(&grants, &limits).unwrap_err().message,
+            "metadata size exceeds limits: max size 1024"
+        );
+        grants = token_room_config(
+            None,
+            vec![dispatch(
+                "",
+                &[("big", &"a".repeat(1025)), ("lk.k", &"b".repeat(1025))],
+                "bad",
+                9,
+            )],
+        );
+        assert_eq!(
+            room_config(&grants, &limits).unwrap_err().message,
+            "attribute size exceeds limits: max size 1024",
+            "the general pool precedes the disjoint lk. pool"
+        );
+        grants = token_room_config(
+            None,
+            vec![dispatch("", &[("lk.k", &"b".repeat(1025))], "bad", 9)],
+        );
+        assert_eq!(
+            room_config(&grants, &limits).unwrap_err().message,
+            "attribute size exceeds limits: lk. attributes max size 1024"
+        );
+        grants = token_room_config(None, vec![dispatch("", &[], "bad", 9)]);
+        assert_eq!(
+            room_config(&grants, &limits).unwrap_err().message,
+            "invalid agent thread id: thread id must be an AT_ agent thread id",
+            "the thread id precedes the channel"
+        );
+    }
+
+    /// `ValidateThreadID` (protocol `agent/environment.go:33-38`) admits the empty id, otherwise requires
+    /// the `AT_` prefix plus exactly `guid.Size` alphabet bytes; the alphabet excludes `0 1 I l O`, and a
+    /// multibyte character breaks the byte length even when it is 15 characters wide.
+    #[test]
+    fn agent_thread_id_uses_the_protocol_alphabet_and_byte_length() {
+        let limits = room_config_limits();
+        for id in ["", THREAD, "AT_23456789ABCD", "AT_zzzzzzzzzzzz"] {
+            assert!(
+                room_config(
+                    &token_room_config(None, vec![dispatch("", &[], id, 0)]),
+                    &limits
+                )
+                .is_ok(),
+                "{id:?} is a valid thread id or absent"
+            );
+        }
+        let thread_text = "invalid agent thread id: thread id must be an AT_ agent thread id";
+        for id in [
+            "AT_abcdefghijk1",  // `1` is outside the shortuuid b57 alphabet
+            "AT_abc0efghijk",   // `0`
+            "AT_abcIefghijk",   // `I`
+            "AT_abclEfghijk",   // `l`
+            "AT_abcOefghijk",   // `O`
+            "AT_short",         // too few body bytes
+            "AT_abcdefghijk23", // too many
+            "at_abcdefghijk2",  // the prefix comparison is exact
+            "XT_abcdefghijk2",
+            "AT_",
+            "abcdefghijk2lm",
+            "AT_ abcdefghij",
+            "AT_éhijk2abcdefgh", // 16 bytes: a length check in bytes, not characters
+        ] {
+            let err = room_config(
+                &token_room_config(None, vec![dispatch("", &[], id, 0)]),
+                &limits,
+            )
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{id:?}");
+            assert_eq!(err.message, thread_text, "{id:?}");
+        }
+    }
+
+    /// `ValidateThreadSessionChannel` (protocol `agent/environment.go:43-47`) accepts any number the pinned
+    /// enum names, `TSC_UNSPECIFIED` included, and formats the rejected number verbatim -- including a
+    /// negative one and `int32` max, which Go's `ThreadSessionChannel_name` lookup does not know.
+    #[test]
+    fn thread_session_channel_accepts_the_known_numbers() {
+        let limits = room_config_limits();
+        for channel in 0..=6 {
+            assert!(
+                room_config(
+                    &token_room_config(None, vec![dispatch("", &[], THREAD, channel)]),
+                    &limits
+                )
+                .is_ok(),
+                "channel {channel} is named by the protocol enum"
+            );
+        }
+        for channel in [7, 8, 99, -1, i32::MAX] {
+            let err = room_config(
+                &token_room_config(None, vec![dispatch("", &[], THREAD, channel)]),
+                &limits,
+            )
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                err.message,
+                format!("invalid thread session channel: unknown thread session channel {channel}")
+            );
+        }
+    }
+
+    /// The handler calls the four claim gates in Go's order, so a token that overflows both its own
+    /// metadata and its `roomConfig` is answered with the claim-level text (`utils.go:485`), and the room
+    /// layer only speaks once the earlier pools are within limits.
+    #[test]
+    fn claim_gates_precede_the_room_config_gate() {
+        let limits = room_config_limits();
+        let mut grants = token_room_config(Some(&"m".repeat(4096)), vec![]);
+        grants.metadata = "m".repeat(4096);
+        grants.attributes.insert("k".into(), "v".repeat(4096));
+        assert_eq!(
+            metadata(&grants, &limits).unwrap_err().message,
+            "metadata size exceeds limits: max size 1024"
+        );
+        assert_eq!(
+            attributes(&grants, &limits).unwrap_err().message,
+            "attribute size exceeds limits: max size 1024"
+        );
+        assert_eq!(
+            room_config(&grants, &limits).unwrap_err().message,
+            "metadata size exceeds limits: max size 1024",
+            "the same text as the claim layer, because Go reuses the check"
+        );
+        grants.metadata = "m".into();
+        grants.attributes.clear();
+        assert_eq!(
+            room_config(&grants, &limits).unwrap_err().message,
+            "metadata size exceeds limits: max size 1024",
+            "with the claim layer clean, the room claim is the one refused"
         );
     }
 }

@@ -313,9 +313,10 @@ async fn create(state: AppState, request: Request) -> Response {
     // `ValidateCreateRoom` (:142) and before the body is read, so an oversized token answers 400 even
     // for an absent room or a broken SDP. Inside that function the order is identity (`utils.go:476-477`),
     // room name (:479-480) -- both already enforced by `principal` above -- then the participant name
-    // (:482-483), the metadata claim (:485-486) and the two attribute pools (:488-492), which is the order
-    // the three calls below keep. Measured on v1.14.1 (name-go1141 legs): every Go rejection row carries
-    // `rtc_init` +0 and no participant, so these gates stay uncounted. `prepare_owner` keeps its own copies
+    // (:482-483), the metadata claim (:485-486), the two attribute pools (:488-492) and the token
+    // `roomConfig` claim (:495-501, `utils.go:504-528`), which is the order the four calls below keep.
+    // Measured on v1.14.1 (name-go1141 legs): every Go rejection row carries `rtc_init` +0 and no
+    // participant, so these gates stay uncounted. `prepare_owner` keeps its own copies
     // for the node-side `StartSession` recheck, which runs after the counter and therefore stays 503 there.
     if let Err(e) = http_policy::participant_name(&grants, &state.config.limits) {
         return policy_error(e, Some(CONTENT));
@@ -324,6 +325,9 @@ async fn create(state: AppState, request: Request) -> Response {
         return policy_error(e, Some(CONTENT));
     }
     if let Err(e) = http_policy::attributes(&grants, &state.config.limits) {
+        return policy_error(e, Some(CONTENT));
+    }
+    if let Err(e) = http_policy::room_config(&grants, &state.config.limits) {
         return policy_error(e, Some(CONTENT));
     }
     // `WHIPService.validateCreate` runs `RoomAllocator.ValidateCreateRoom`
@@ -790,6 +794,20 @@ mod http_tests {
         on: bool,
         name_limit: Option<i64>,
     ) -> (AppState, rtc_runtime::net::NetRouter) {
+        state_tuned(on, |config| {
+            if let Some(max) = name_limit {
+                config.limits.max_participant_name_length = max;
+            }
+        })
+        .await
+    }
+
+    /// The graph `test_support::state()` builds, with `room.auto_create` pinned either way and any
+    /// `limit:` overrides applied before the services are assembled.
+    async fn state_tuned(
+        on: bool,
+        tune: impl FnOnce(&mut rtc_core::config::ServerConfig),
+    ) -> (AppState, rtc_runtime::net::NetRouter) {
         let local = std::net::Ipv4Addr::LOCALHOST.into();
         let net = rtc_runtime::net::NetRouter::start(rtc_runtime::net::NetConfig {
             udp_enabled: false,
@@ -805,12 +823,28 @@ mod http_tests {
         .unwrap();
         let mut config = crate::test_support::config();
         config.room.auto_create = on;
-        if let Some(max) = name_limit {
-            config.limits.max_participant_name_length = max;
-        }
+        tune(&mut config);
         let state = crate::state::CompatServices::new(Arc::new(config))
             .assemble(net.clone(), Arc::new(rtc_core::events::NullSink));
         (state, net)
+    }
+
+    /// `limit:` caps for the `roomConfig` gate: tuned small (1 KiB / 1 KiB / 64 B) so the handler is
+    /// exercised on kilobyte payloads rather than the shipped 512 KiB defaults, or all zero, which Go
+    /// reads as unlimited (`config.go:452-466`).
+    async fn state_rc(on: bool, capped: bool) -> (AppState, rtc_runtime::net::NetRouter) {
+        state_tuned(on, |config| {
+            if capped {
+                config.limits.max_metadata_size = Some(1024);
+                config.limits.max_attributes_size = Some(1024);
+                config.limits.max_lk_attributes_size = Some(64);
+            } else {
+                config.limits.max_metadata_size = None;
+                config.limits.max_attributes_size = None;
+                config.limits.max_lk_attributes_size = None;
+            }
+        })
+        .await
     }
 
     /// Go places `RoomAllocator.ValidateCreateRoom` ahead of the body read in `validateCreate`
@@ -1269,6 +1303,188 @@ mod http_tests {
             );
         }
         assert_eq!(init(&state), before, "still uncounted");
+        finish(&state, net).await;
+    }
+
+    /// `checkTokenRoomConfigLimits` is the last thing `CheckConnectLimits` does (`utils.go:495-528`,
+    /// reached at `whipservice.go:138`), so an oversized or malformed token `roomConfig` is refused at the
+    /// HTTP gate -- ahead of the room gate and ahead of the body -- rather than reaching a node. Measured
+    /// against the pinned go1141 (u2f `rc-go1141-*` legs, 294 pairs): every room-layer refusal carried
+    /// `rtc_init` +0 and no participant, while the same tokens before this gate answered 201 on 94 rows
+    /// and 503 `Invalid variant N` on 22, because an unknown channel number only failed when the create
+    /// request was re-encoded (`room_control/mod.rs:140-158`).
+    #[tokio::test]
+    async fn room_config_gate_precedes_the_room_and_body_and_stays_uncounted() {
+        let dispatch = |metadata: &str, attributes: &[(&str, &str)], thread: &str, channel: i32| {
+            rtc_core::permission::RoomAgentDispatchOptions {
+                metadata: metadata.into(),
+                attributes: attributes
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                thread_id: thread.into(),
+                thread_session_channel: channel,
+                ..Default::default()
+            }
+        };
+        let token =
+            |metadata: Option<&str>,
+             agents: Vec<rtc_core::permission::RoomAgentDispatchOptions>| {
+                let mut g = Grants {
+                    identity: "whip-pusher".into(),
+                    room_config: Some(RoomConfig {
+                        metadata: metadata.map(str::to_string),
+                        agent_dispatches: (!agents.is_empty()).then_some(agents),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                g.video.room_join = true;
+                g.video.room = "absent-room".into();
+                g
+            };
+        let create =
+            |g: Grants| request("POST", "/whip/v1", Some("application/sdp"), None, Some(g));
+        let init = |state: &AppState| state.manager.node_stats().lifecycle.participant_rtc_init;
+        let thread = "AT_abcdefghijk2";
+        let thread_text = "invalid agent thread id: thread id must be an AT_ agent thread id";
+
+        for auto_create in [false, true] {
+            let (state, net) = state_rc(auto_create, true).await;
+            let before = init(&state);
+            let next_gate = || {
+                if auto_create {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "{\"error\":\"body does not have SDP offer\"}\n".to_string(),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "{\"error\":\"requested room does not exist\"}\n".to_string(),
+                    )
+                }
+            };
+            let expected = |body: &str| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("{{\"error\":\"{body}\"}}\n"),
+                )
+            };
+            for (grants, want) in [
+                (
+                    token(Some(&"m".repeat(1025)), vec![]),
+                    "metadata size exceeds limits: max size 1024",
+                ),
+                (
+                    token(Some(&"é".repeat(513)), vec![]),
+                    "metadata size exceeds limits: max size 1024",
+                ),
+                (
+                    token(None, vec![dispatch(&"m".repeat(1025), &[], thread, 0)]),
+                    "metadata size exceeds limits: max size 1024",
+                ),
+                (
+                    token(
+                        None,
+                        vec![dispatch("", &[("big", &"a".repeat(1022))], thread, 0)],
+                    ),
+                    "attribute size exceeds limits: max size 1024",
+                ),
+                (
+                    token(
+                        None,
+                        vec![dispatch("", &[("lk.k", &"b".repeat(61))], thread, 0)],
+                    ),
+                    "attribute size exceeds limits: lk. attributes max size 64",
+                ),
+                (
+                    token(None, vec![dispatch("", &[], "AT_abcdefghijk1", 0)]),
+                    thread_text,
+                ),
+                (
+                    token(None, vec![dispatch("", &[], "at_abcdefghijk2", 0)]),
+                    thread_text,
+                ),
+                (
+                    token(None, vec![dispatch("", &[], thread, 7)]),
+                    "invalid thread session channel: unknown thread session channel 7",
+                ),
+                (
+                    token(None, vec![dispatch("", &[], thread, -1)]),
+                    "invalid thread session channel: unknown thread session channel -1",
+                ),
+                (
+                    token(None, vec![dispatch("", &[], thread, i32::MAX)]),
+                    "invalid thread session channel: unknown thread session channel 2147483647",
+                ),
+            ] {
+                let r = root(State(state.clone()), create(grants)).await;
+                assert_eq!(
+                    (r.status(), text(r).await),
+                    expected(want),
+                    "auto_create {auto_create} must answer the roomConfig claim itself"
+                );
+            }
+            // the claim pools are tested before the room layer, so a token overflowing both is answered
+            // with the claim text (`utils.go:488-492` before `:495-501`)
+            let mut both = token(Some(&"m".repeat(1025)), vec![dispatch("", &[], "bad", 9)]);
+            both.attributes.insert("big".into(), "a".repeat(1022));
+            let r = root(State(state.clone()), create(both)).await;
+            assert_eq!(
+                (r.status(), text(r).await),
+                expected("attribute size exceeds limits: max size 1024")
+            );
+            // a `roomConfig` inside every limit is untouched by the gate: an absent claim, an empty
+            // dispatch list, the empty thread id Go admits, and each channel number the enum names
+            for grants in [
+                token(None, vec![]),
+                token(
+                    Some(&"m".repeat(1024)),
+                    vec![dispatch(
+                        &"m".repeat(1024),
+                        &[("lk.k", &"b".repeat(60))],
+                        "",
+                        0,
+                    )],
+                ),
+                token(None, vec![dispatch("", &[], thread, 6)]),
+            ] {
+                let r = root(State(state.clone()), create(grants)).await;
+                assert_eq!(
+                    (r.status(), text(r).await),
+                    next_gate(),
+                    "a legal roomConfig must reach the next gate"
+                );
+            }
+            assert_eq!(init(&state), before, "no refusal counted a join");
+            assert!(
+                !state.manager().room_exists(&state.room_key("absent-room")),
+                "no refusal created a room"
+            );
+            finish(&state, net).await;
+        }
+
+        // every limit unset is Go's zero, which means unlimited rather than refusing the claim
+        let (state, net) = state_rc(false, false).await;
+        let before = init(&state);
+        let r = root(
+            State(state.clone()),
+            create(token(
+                Some(&"m".repeat(1 << 20)),
+                vec![dispatch("", &[], thread, 0)],
+            )),
+        )
+        .await;
+        assert_eq!(
+            (r.status(), text(r).await),
+            (
+                StatusCode::NOT_FOUND,
+                "{\"error\":\"requested room does not exist\"}\n".to_string()
+            ),
+            "an unset limit is unlimited, as Go's zero is"
+        );
+        assert_eq!(init(&state), before);
         finish(&state, net).await;
     }
 
