@@ -319,7 +319,12 @@ async fn connect(
             return ws
                 .on_upgrade(move |socket| send_only_leave(socket, client, state.manager.clone()));
         }
-        Err(start::StartError::Closed) => {
+        // Upstream never sees the media node's cap verdict as an error: the signal
+        // client returns a nil error whatever the node decides
+        // (routing/signal.go:154), so a full room reaches this layer as a closed
+        // source and renders the same body (rtcservice.go:821-823, SPEC-0079 U2 §6-M).
+        Err(start::StartError::Closed)
+        | Err(start::StartError::Join(JoinError::MaxParticipants)) => {
             return plain(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "connection closed by media",
@@ -658,7 +663,7 @@ mod signal_http_integration_tests {
     #[tokio::test]
     async fn signal_join_terminal_start_failure_counts_once_after_three_attempts() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        async fn headers(address: SocketAddr, token: &str) -> (tokio::net::TcpStream, u16) {
+        async fn headers(address: SocketAddr, token: &str) -> (tokio::net::TcpStream, u16, String) {
             let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
             stream.write_all(format!("GET /rtc?protocol=15 HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).await.unwrap();
             let mut bytes = Vec::new();
@@ -671,7 +676,26 @@ mod signal_http_integration_tests {
             .unwrap();
             let text = String::from_utf8(bytes).unwrap();
             let code = text.split_whitespace().nth(1).unwrap().parse().unwrap();
-            (stream, code)
+            let length = text
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                .map(|line| {
+                    line.split_once(':')
+                        .unwrap()
+                        .1
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap()
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            if length > 0 {
+                tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut body))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            (stream, code, String::from_utf8(body).unwrap())
         }
         let (_, net) = crate::test_support::state().await;
         let mut config = crate::test_support::config();
@@ -694,8 +718,10 @@ mod signal_http_integration_tests {
             .await
             .unwrap();
         });
-        let (first, status) = headers(address, &make_join_jwt("signal_join", "first")).await;
+        let (first, status, first_body) =
+            headers(address, &make_join_jwt("signal_join", "first")).await;
         assert_eq!(status, 101);
+        assert_eq!(first_body, "", "an accepted upgrade carries no body");
         tokio::time::timeout(Duration::from_secs(3), async {
             while state
                 .manager
@@ -709,8 +735,15 @@ mod signal_http_integration_tests {
         })
         .await
         .unwrap();
-        let (second, status) = headers(address, &make_join_jwt("signal_join", "second")).await;
+        let (second, status, second_body) =
+            headers(address, &make_join_jwt("signal_join", "second")).await;
         assert_eq!(status, 500);
+        // rtcservice.go:821-823 answers a media-node refusal with this exact 26-byte
+        // body; the room-cap reason stays inside the join error, never on the wire.
+        assert_eq!(
+            second_body, "connection closed by media",
+            "the refused join must carry upstream's exact bytes"
+        );
         let stats = state.manager.node_stats();
         assert_eq!(stats.participant_signal_failed, 1);
         assert_eq!(stats.lifecycle.participant_signal_connected, 1);
