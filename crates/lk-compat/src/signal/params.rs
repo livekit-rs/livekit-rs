@@ -86,7 +86,7 @@ pub fn parse_join(
     v1: bool,
     strict: bool,
 ) -> Result<ParsedJoin, HttpFailure> {
-    let Some(mut grants) = grants else {
+    let Some(grants) = grants else {
         return Err(HttpFailure::new(StatusCode::UNAUTHORIZED, NO_PERMISSION));
     };
 
@@ -224,20 +224,13 @@ pub fn parse_join(
         return Err(HttpFailure::new(StatusCode::BAD_REQUEST, "no room name"));
     }
 
-    // v0 `publish=<suffix>`: publish-only identity.
-    let mut identity = grants.identity.clone();
-    if !single_pc && let Some(suffix) = query.get("publish").filter(|s| !s.is_empty()) {
-        if !grants.video.can_publish.unwrap_or(true) {
-            return Err(HttpFailure::new(StatusCode::UNAUTHORIZED, NO_PERMISSION));
-        }
-        grants.video.can_subscribe = Some(false);
-        identity = format!("{identity}#{suffix}");
-    }
-
+    // The legacy v0 `publish=<suffix>` identity rewrite is retired upstream: Go refuses it at
+    // `utils.go:432` instead of applying it, so nothing here touches `identity` or `can_subscribe`.
+    // `signal::prepare` answers the refusal between the claim merge and the connect gate.
     let name = grants.name.clone();
     let params = JoinParams {
         room: RoomKey::new(ProjectId::local(), room_name),
-        identity: Identity(identity),
+        identity: Identity(grants.identity.clone()),
         name,
         metadata: grants.metadata.clone(),
         attributes: grants.attributes.clone(),
@@ -261,6 +254,14 @@ pub fn parse_join(
         metadata_override: metadata,
         attribute_overrides: attributes,
     })
+}
+
+/// Go's trigger for the retired `publish=<suffix>` clause: the value is read only while the query has
+/// no non-empty `join_request` (`rtcservice.go:161-167`) and refused when non-empty (`utils.go:432`).
+/// `join_request` is already filtered non-empty by [`parse_join`], so `single_pc` *is* that condition —
+/// an absent or empty `join_request` both reach the clause, a valid one suppresses it.
+pub(super) fn publish_suffix_requested(single_pc: bool, query: &HashMap<String, String>) -> bool {
+    !single_pc && query.get("publish").is_some_and(|value| !value.is_empty())
 }
 
 fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
@@ -977,5 +978,169 @@ mod connect_gate_tests {
         let denied = parsed.finish().unwrap_err();
         assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
         assert_eq!(denied.body, NO_PERMISSION);
+    }
+}
+
+/// The legacy v0 `publish=<suffix>` rewrite is retired upstream (§6-J): the value is refused, never
+/// applied. These pin the trigger against the query rules the HTTP surfaces actually use.
+#[cfg(test)]
+mod publish_retirement_tests {
+    use super::*;
+    use rtc_core::permission::VideoGrant;
+
+    fn grants() -> Grants {
+        Grants {
+            identity: "b13-ii".into(),
+            video: VideoGrant {
+                room_join: true,
+                room: "pub-room".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A `join_request` big enough to decode, so a non-empty value really means "single peer connection".
+    fn wrapped_join_request() -> String {
+        let join = pb::WrappedJoinRequest {
+            compression: 0,
+            join_request: pb::JoinRequest {
+                client_info: Some(pb::ClientInfo {
+                    protocol: 16,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        };
+        base64::engine::general_purpose::URL_SAFE.encode(join.encode_to_vec())
+    }
+
+    /// Go reads `publish` only inside `query.Get("join_request") == ""` (`rtcservice.go:161-167`) and
+    /// refuses a non-empty value (`utils.go:432`), so the trigger is emptiness — of both keys — and
+    /// first-wins duplication, which is what `auth::first_query_values` mirrors.
+    #[test]
+    fn retired_publish_suffix_fires_exactly_where_go_reads_the_query() {
+        let jr = wrapped_join_request();
+        for (raw, expected) in [
+            ("protocol=16&publish=x", true),
+            // key without `=`, empty and escaped-empty values are not a suffix.
+            ("protocol=16&publish", false),
+            ("protocol=16&publish=", false),
+            // An invalid escape drops the pair on both engines, so nothing is requested.
+            ("protocol=16&publish=%zz", false),
+            // A decoded space is a non-empty suffix.
+            ("protocol=16&publish=%20", true),
+            ("protocol=16&publish=a%23b", true),
+            // First value wins, so an empty first value suppresses a later non-empty one.
+            ("protocol=16&publish=x&publish=", true),
+            ("protocol=16&publish=&publish=x", false),
+            // `;` segments are skipped, but this build does read the fragment after one (§6.2).
+            ("protocol=16&bad;seg=1&publish=x", true),
+            // An empty `join_request` is absent for Go's read site, and so for `single_pc` (§9.2).
+            ("protocol=16&join_request=&publish=x", true),
+            (
+                "protocol=16&join_request=&join_request={jr}&publish=x",
+                true,
+            ),
+            // A decodable `join_request` moves both engines to the other branch, suppressing the clause.
+            ("protocol=16&join_request={jr}&publish=x", false),
+            ("protocol=16&join_request={jr}&publish=a%23b", false),
+        ] {
+            let raw = raw.replace("{jr}", &jr);
+            let query = crate::auth::first_query_values(&raw);
+            let params = parse_join(Some(grants()), &query, &HeaderMap::new(), None, false, true)
+                .unwrap()
+                .finish()
+                .unwrap();
+            assert_eq!(
+                publish_suffix_requested(params.single_pc, &query),
+                expected,
+                "{raw}"
+            );
+        }
+    }
+
+    /// v1 keeps its own requiredness ahead of the clause (`params.rs:94` vs `rtcservice.go:164`), and an
+    /// empty `join_request` on that path is still "missing", not a legacy request.
+    #[test]
+    fn v1_requiredness_precedes_the_retired_publish_clause() {
+        for raw in [
+            "protocol=16&publish=x",
+            "protocol=16&join_request=&publish=x",
+        ] {
+            let query = crate::auth::first_query_values(raw);
+            let err = parse_join(Some(grants()), &query, &HeaderMap::new(), None, true, true)
+                .err()
+                .expect("v1 needs a usable join request");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{raw}");
+            assert_eq!(err.body, "join_request is required", "{raw}");
+        }
+
+        // Once the requiredness is satisfied the clause is suppressed by that same non-empty value.
+        let jr = wrapped_join_request();
+        let query =
+            crate::auth::first_query_values(&format!("protocol=16&join_request={jr}&publish=x"));
+        let params = parse_join(Some(grants()), &query, &HeaderMap::new(), None, true, true)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert!(params.single_pc);
+        assert!(!publish_suffix_requested(params.single_pc, &query));
+    }
+
+    /// With the rewrite gone, the parser owns no path that touches identity or subscription rights, so
+    /// `signal::prepare`'s refusal is the only answer a non-empty suffix gets.
+    #[test]
+    fn parse_join_applies_no_publish_suffix_to_identity_or_grants() {
+        for raw in [
+            "protocol=16&publish=x",
+            "protocol=16&publish=a%23b",
+            "protocol=16&publish=%20",
+            "protocol=16&publish=&publish=x",
+        ] {
+            let query = crate::auth::first_query_values(raw);
+            let params = parse_join(Some(grants()), &query, &HeaderMap::new(), None, false, true)
+                .unwrap()
+                .finish()
+                .unwrap();
+            assert_eq!(params.identity, Identity("b13-ii".into()), "{raw}");
+            assert!(!params.identity.0.contains('#'), "{raw}");
+            assert_eq!(
+                params.grants.video.can_subscribe, None,
+                "{raw}: the old code set this to false"
+            );
+        }
+        // The retired 401 (`canPublish` false beside a suffix) is gone with the block: Go's clause
+        // answers 400 regardless of the grant, and the parser has no opinion left.
+        let mut denied_publish = grants();
+        denied_publish.video.can_publish = Some(false);
+        let query = crate::auth::first_query_values("protocol=16&publish=x");
+        assert!(
+            parse_join(
+                Some(denied_publish),
+                &query,
+                &HeaderMap::new(),
+                None,
+                false,
+                true
+            )
+            .is_ok()
+        );
+        // A `#` that the token already carries is data, not a suffix, and stays untouched.
+        let mut native = grants();
+        native.identity = "ali#native".into();
+        let params = parse_join(
+            Some(native),
+            &crate::auth::first_query_values("protocol=16"),
+            &HeaderMap::new(),
+            None,
+            false,
+            true,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        assert_eq!(params.identity.0, "ali#native");
     }
 }

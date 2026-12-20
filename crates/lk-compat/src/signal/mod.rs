@@ -151,6 +151,16 @@ async fn prepare(
     // `CheckConnectLimits` on the merged claims (:436) and only then consults the room catalog and
     // node capacity (:441/:453), so `finish` has to precede both the gate and admission.
     let params = parsed.finish().map_err(failure)?;
+    // Go retired the legacy v0 `publish=<suffix>` identity rewrite by refusing it outright
+    // (`utils.go:432-433`), after the claim merge (:427) and ahead of `CheckConnectLimits` (:436),
+    // the room catalog (:441) and node capacity (:453). `params.single_pc` is Go's read-site
+    // condition (`rtcservice.go:161-167`): a present non-empty `join_request` never carries `publish`.
+    if params::publish_suffix_requested(params.single_pc, query) {
+        return Err(failure(HttpFailure {
+            status: StatusCode::BAD_REQUEST,
+            body: "publish identity suffix is no longer supported".into(),
+        }));
+    }
     crate::whip::http_policy::connect_limits(&params, &state.config.limits)
         .map_err(policy_failure)?;
     validate_admission(state, &params).await.map_err(failure)?;
@@ -943,6 +953,181 @@ mod signal_http_integration_tests {
         );
         assert_eq!(stats.lifecycle.participant_signal_connected, 0);
         assert!(!state.manager.room_exists(&state.room_key("gate-room")));
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    /// Go retired the legacy `publish=<suffix>` join by refusing it (`utils.go:432-433`) at the shared
+    /// preflight, ahead of `CheckConnectLimits` (:436), the room catalog (:441) and node capacity (:453).
+    /// Every row below is therefore built to also offend C1 and to name an absent room: a missing clause
+    /// leaks a later answer instead of hiding behind an accept.
+    #[tokio::test]
+    async fn retired_publish_suffix_is_refused_before_every_later_clause_on_all_surfaces() {
+        const RETIREMENT: &str = "publish identity suffix is no longer supported";
+        let mut config = crate::test_support::config();
+        config.limits.max_participant_identity_length = 4;
+        config.room.auto_create = false;
+        let (state, net) = crate::test_support::state_with_config(config).await;
+        let jwt = |identity: &str, can_publish: bool, update_granted: bool| {
+            crate::auth::jwt::tests::make_token(
+                r#"{"alg":"HS256"}"#,
+                &serde_json::json!({
+                    "iss": "devkey", "sub": identity, "exp": 99999999999_u64,
+                    "video": {"roomJoin": true, "room": "pub-room", "canPublish": can_publish,
+                              "canSubscribe": true, "canUpdateOwnMetadata": update_granted},
+                    "name": "ok"
+                })
+                .to_string(),
+                "secret",
+            )
+        };
+        let wrapped = base64::engine::general_purpose::URL_SAFE.encode(
+            pb::WrappedJoinRequest {
+                compression: 0,
+                join_request: pb::JoinRequest {
+                    client_info: Some(pb::ClientInfo {
+                        protocol: 16,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }
+            .encode_to_vec(),
+        );
+        let attrs = base64::engine::general_purpose::URL_SAFE.encode(r#"{"k":"v"}"#);
+        let identity_over_c1 = "participant identity length exceeds limits: max length 4";
+        let ask = |uri: String, token: String, websocket: bool| {
+            let state = state.clone();
+            async move {
+                let mut builder = Request::get(&uri)
+                    .extension(remote_addr())
+                    .header("authorization", format!("Bearer {token}"));
+                if websocket {
+                    builder = builder
+                        .header("connection", "Upgrade")
+                        .header("upgrade", "websocket");
+                }
+                let response = crate::http::router(state)
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let content_type = response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                (
+                    status,
+                    String::from_utf8_lossy(&body).into_owned(),
+                    content_type,
+                )
+            }
+        };
+
+        let granted = jwt("retired", true, true);
+        // The clause wins over C1, the catalog and (on the WS legs) the whole upgrade, on both v0 faces.
+        for (uri, websocket) in [
+            ("/rtc/validate?protocol=16&publish=x".to_string(), false),
+            ("/rtc?protocol=16&publish=a%23b".to_string(), true),
+            (
+                "/rtc/validate?protocol=16&publish=x&publish=".to_string(),
+                false,
+            ),
+            ("/rtc?protocol=16&bad;seg=1&publish=%20".to_string(), true),
+        ] {
+            let (status, body, content_type) = ask(uri.clone(), granted.clone(), websocket).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body, RETIREMENT, "{uri}");
+            assert_eq!(
+                body.len(),
+                46,
+                "{uri}: Go's refusal is 46 bytes, not a prefix of it"
+            );
+            assert_eq!(
+                content_type.as_deref(),
+                Some("text/plain; charset=utf-8"),
+                "{uri}"
+            );
+        }
+        // An empty or absent suffix is not a suffix, so C1 answers again: the clause did not mask it.
+        // Go reads `publish` only while `join_request` is empty, so a decodable one suppresses it too.
+        for (uri, websocket) in [
+            ("/rtc/validate?protocol=16&publish=".to_string(), false),
+            ("/rtc/validate?protocol=16".to_string(), false),
+            (
+                "/rtc/validate?protocol=16&publish=&publish=x".to_string(),
+                false,
+            ),
+            ("/rtc?protocol=16&publish=".to_string(), true),
+            (
+                format!("/rtc/validate?protocol=16&join_request={wrapped}&publish=x"),
+                false,
+            ),
+            (
+                format!("/rtc/v1/validate?protocol=16&join_request={wrapped}&publish=x"),
+                false,
+            ),
+            (
+                format!("/rtc/v1?protocol=16&join_request={wrapped}&publish=x"),
+                true,
+            ),
+        ] {
+            let (status, body, _) = ask(uri.clone(), granted.clone(), websocket).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body, identity_over_c1, "{uri}");
+        }
+        // v1 keeps its own requiredness ahead of the clause (`rtcservice.go:164` before `utils.go:432`),
+        // including for the empty `join_request` that the v0 read site treats as absent.
+        for (uri, websocket) in [
+            ("/rtc/v1/validate?protocol=16&publish=x".to_string(), false),
+            ("/rtc/v1?protocol=16&publish=x".to_string(), true),
+            (
+                "/rtc/v1/validate?protocol=16&join_request=&publish=x".to_string(),
+                false,
+            ),
+        ] {
+            let (status, body, _) = ask(uri.clone(), granted.clone(), websocket).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body, "join_request is required", "{uri}");
+        }
+        // Ordering ahead of the clause is unchanged: the emptiness 400s (`utils.go:387`) and the override
+        // denial (`:408`/`:417`) still answer, while the retired `canPublish` 401 that lived inside the
+        // deleted rewrite is gone — Go refuses the suffix on its own text (§6.5).
+        let (status, body, _) = ask(
+            "/rtc/validate?protocol=16&publish=x".into(),
+            jwt("", true, true),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, "identity cannot be empty");
+        let (status, body, _) = ask(
+            format!("/rtc/validate?protocol=16&attributes={attrs}&publish=x"),
+            jwt("retired", true, false),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body, "no permissions to access the room");
+        let (status, body, _) = ask(
+            format!("/rtc?protocol=16&publish=x&attributes={attrs}"),
+            jwt("retired", false, true),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, RETIREMENT);
+
+        let stats = state.manager.node_stats();
+        assert_eq!(
+            stats.lifecycle.participant_rtc_init, 0,
+            "a refusal is not an init"
+        );
+        assert_eq!(stats.lifecycle.participant_signal_connected, 0);
+        assert!(!state.manager.room_exists(&state.room_key("pub-room")));
         state.manager().close_all().await;
         net.shutdown();
     }
