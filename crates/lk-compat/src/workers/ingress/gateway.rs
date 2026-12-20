@@ -328,6 +328,15 @@ impl IngressGateway {
             .as_deref()
             .ok_or(super::failure::IngressFailure::PanicRecovery)?;
         let mut info = store.load_ingress_wire(&request.message.ingress_id).await?;
+        // The info and its state live under separate keys, so the state can be gone while the info
+        // remains: a concurrent DeleteIngress, or a create whose state write failed. Source substitutes
+        // an empty state here (`ingress.go:337-341`), before the reusable check, and only a missing
+        // store stays an explicit boundary.
+        let status = info
+            .message
+            .state
+            .get_or_insert_with(pb::IngressState::default)
+            .status;
         if !info.message.reusable {
             return Err(RpcError::new(
                 "invalid_argument",
@@ -335,14 +344,6 @@ impl IngressGateway {
             )
             .into());
         }
-        // Source assumes stored state exists. A vanished state is an explicit boundary
-        // requiring the documented integration decision, never fabricated active state.
-        let status = info
-            .message
-            .state
-            .as_ref()
-            .ok_or(super::failure::IngressFailure::PanicRecovery)?
-            .status;
         match status {
             0 | 3 => {
                 if status == 3 {
@@ -407,11 +408,12 @@ impl IngressGateway {
             .as_deref()
             .ok_or(super::failure::IngressFailure::PanicRecovery)?;
         let mut info = store.load_ingress_wire(&request.message.ingress_id).await?;
+        // The same vanished-state shape as `update`: source substitutes an empty state, which reads as
+        // inactive and so skips the live-ingress call entirely (`ingress.go:435-438`).
         let status = info
             .message
             .state
-            .as_ref()
-            .ok_or(super::failure::IngressFailure::PanicRecovery)?
+            .get_or_insert_with(pb::IngressState::default)
             .status;
         if matches!(status, 1 | 2)
             && let Err(error) = self
@@ -781,8 +783,9 @@ mod tests {
         out
     }
 
-    /// The fixture's own isolated database, never a shared instance.
-    async fn owned_store() -> (Arc<IoStore>, redis::aio::MultiplexedConnection) {
+    /// The coordinator's isolated instance, on the database this leg was handed. Each leg needs its own
+    /// number because these fixtures read the whole keyspace and libtest runs them in parallel.
+    async fn owned_store(db: u8) -> (Arc<IoStore>, redis::aio::MultiplexedConnection) {
         assert!(
             matches!(
                 std::env::var("WORKERS_REDIS_ISOLATED").as_deref(),
@@ -790,7 +793,12 @@ mod tests {
             ),
             "test must own a dedicated database"
         );
-        let url = std::env::var("WORKERS_REDIS_URL").expect("WORKERS_REDIS_URL");
+        let url = {
+            let raw = std::env::var("WORKERS_REDIS_URL").expect("WORKERS_REDIS_URL");
+            let scheme = raw.find("://").map(|i| i + 3).unwrap_or(0);
+            let authority = raw[scheme..].split('/').next().unwrap();
+            format!("{}{}/{}", &raw[..scheme], authority, db)
+        };
         let client = redis::Client::open(url.as_str()).unwrap();
         let mut connection = client.get_multiplexed_async_connection().await.unwrap();
         redis::cmd("FLUSHDB")
@@ -815,7 +823,7 @@ mod tests {
     async fn refused_create_and_update_write_nothing() {
         // Go answers the limit before it touches the store, so the record, its state key, the room
         // index and the stream-key index must all still hold exactly what the fixture wrote.
-        let (store, mut redis) = owned_store().await;
+        let (store, mut redis) = owned_store(9).await;
         let fixture = pb::IngressInfo {
             ingress_id: "IN_f5_fixture".into(),
             room_name: "room-f5".into(),
@@ -867,6 +875,230 @@ mod tests {
             snapshot(&mut redis).await,
             before,
             "a refused create or update must leave every ingress key untouched"
+        );
+    }
+    fn local_client() -> Arc<RpcClient> {
+        use crate::service_bus::{
+            local_transport::LocalTransport, redis_transport::TransportLimits, wire,
+        };
+        let bus = LocalTransport::new(TransportLimits {
+            wire: wire::WireLimits {
+                encoded_bytes: 1 << 20,
+                decompressed_bytes: 1 << 20,
+            },
+            compression: wire::CompressionPolicy::default(),
+            inbox_messages: 8,
+            subscriptions: 8,
+            commands: 8,
+            io_timeout: std::time::Duration::from_secs(1),
+        })
+        .unwrap();
+        Arc::new(RpcClient::new(bus, 8).unwrap())
+    }
+
+    fn node_with(store: Option<Arc<IoStore>>, client: Option<Arc<RpcClient>>) -> IngressGateway {
+        IngressGateway::new(
+            IngressConfig {
+                limits: limits(),
+                ..Default::default()
+            },
+            IngressAdapters {
+                client,
+                io: IoInfo::new(store.clone(), Arc::new(Silent), Arc::new(NoSip)),
+                store,
+                events: Arc::new(NoDeleted),
+                urls: Arc::new(FixedGoUrl),
+                ids: Arc::new(FixedGuid),
+            },
+            RpcPolicy::default(),
+        )
+    }
+
+    fn update_request_for(id: &str, room: &str) -> WireValue<pb::UpdateIngressRequest> {
+        WireValue::from_message(pb::UpdateIngressRequest {
+            ingress_id: id.into(),
+            room_name: room.into(),
+            participant_identity: "participant".into(),
+            ..Default::default()
+        })
+    }
+
+    fn delete_request_for(id: &str) -> WireValue<pb::DeleteIngressRequest> {
+        WireValue::from_message(pb::DeleteIngressRequest {
+            ingress_id: id.into(),
+            ..Default::default()
+        })
+    }
+
+    /// A record with no state key is the shape Go substitutes for, so panic recovery is left with the
+    /// only shape it ever stood for: no store behind a live client.
+    #[tokio::test]
+    async fn a_missing_store_remains_the_panic_boundary() {
+        let node = node_with(None, Some(local_client()));
+        let options = CallOptions::new(std::time::Duration::from_secs(1));
+        assert!(
+            matches!(
+                node.update(
+                    Some(&admin()),
+                    update_request_for("IN_none", "room"),
+                    options.clone()
+                )
+                .await,
+                Err(crate::workers::ingress::IngressFailure::PanicRecovery)
+            ),
+            "an update with no store must stay the panic-recovery arm"
+        );
+        assert!(
+            matches!(
+                node.delete(Some(&admin()), delete_request_for("IN_none"), options)
+                    .await,
+                Err(crate::workers::ingress::IngressFailure::PanicRecovery)
+            ),
+            "a delete with no store must stay the panic-recovery arm"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn update_substitutes_a_vanished_state_and_writes_no_state_key() {
+        use prost::Message as _;
+        let (store, mut redis) = owned_store(10).await;
+        let seeded = pb::IngressInfo {
+            ingress_id: "IN_f6_update".into(),
+            room_name: "room-f6".into(),
+            url: "rtmp://host/app".into(),
+            input_type: 1,
+            stream_key: "SK_f6_update".into(),
+            participant_identity: "participant".into(),
+            reusable: true,
+            state: None,
+            ..Default::default()
+        };
+        store
+            .update_ingress_wire(&WireValue::from_message(seeded))
+            .await
+            .unwrap();
+        let before = snapshot(&mut redis).await;
+        assert!(
+            !before
+                .iter()
+                .any(|(key, _, _)| key.ends_with("IN_f6_update")),
+            "the fixture must reach the record without a state key: {before:?}"
+        );
+        let node = node_with(Some(store.clone()), Some(local_client()));
+        let got = node
+            .update(
+                Some(&admin()),
+                update_request_for("IN_f6_update", "room-f6"),
+                CallOptions::new(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .expect("a record whose state key is gone updates like an inactive one");
+        assert_eq!(got.message.state, Some(pb::IngressState::default()));
+        // The typed message alone would pass on a response that drops the field entirely, which is not
+        // what Go's body says.
+        let on_wire =
+            pb::IngressInfo::decode(got.wire.overlay(&got.message).encode_to_vec().as_slice())
+                .expect("the response encodes");
+        assert_eq!(
+            on_wire.state,
+            Some(pb::IngressState::default()),
+            "the substituted state must reach the wire as an empty field"
+        );
+        let after = snapshot(&mut redis).await;
+        assert!(
+            !after
+                .iter()
+                .any(|(key, _, _)| key.ends_with("IN_f6_update")),
+            "an update must not write the state key it never read: {after:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn delete_substitutes_a_vanished_state_and_finishes_the_cleanup() {
+        let (store, mut redis) = owned_store(11).await;
+        let seeded = pb::IngressInfo {
+            ingress_id: "IN_f6_delete".into(),
+            room_name: "room-f6".into(),
+            url: "https://host/live.m3u8".into(),
+            input_type: 2,
+            participant_identity: "participant".into(),
+            reusable: false,
+            state: None,
+            ..Default::default()
+        };
+        store
+            .update_ingress_wire(&WireValue::from_message(seeded))
+            .await
+            .unwrap();
+        assert_eq!(store.list_ingress_wire("").await.unwrap().len(), 1);
+        let node = node_with(Some(store.clone()), Some(local_client()));
+        let got = node
+            .delete(
+                Some(&admin()),
+                delete_request_for("IN_f6_delete"),
+                CallOptions::new(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .expect("a record whose state key is gone still deletes");
+        assert_eq!(got.message.state, Some(pb::IngressState::default()));
+        assert_eq!(got.message.ingress_id, "IN_f6_delete");
+        assert_eq!(
+            store.list_ingress_wire("").await.unwrap().len(),
+            0,
+            "the deleted record must disappear from an unfiltered ListIngress too"
+        );
+        let after = snapshot(&mut redis).await;
+        assert!(
+            !after
+                .iter()
+                .any(|(key, _, value)| key.ends_with("IN_f6_delete")
+                    || value.contains("IN_f6_delete")),
+            "the delete must leave no index behind: {after:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn undecodable_state_bytes_stay_a_store_failure() {
+        let (store, mut redis) = owned_store(12).await;
+        let seeded = pb::IngressInfo {
+            ingress_id: "IN_f6_garbage".into(),
+            room_name: "room-f6".into(),
+            url: "rtmp://host/app".into(),
+            input_type: 1,
+            stream_key: "SK_f6_garbage".into(),
+            participant_identity: "participant".into(),
+            reusable: true,
+            state: None,
+            ..Default::default()
+        };
+        store
+            .update_ingress_wire(&WireValue::from_message(seeded))
+            .await
+            .unwrap();
+        // A state key that exists but does not parse is a store fault, not the absent-key case.
+        redis::cmd("SET")
+            .arg("{ingress}_state:IN_f6_garbage")
+            .arg(&[0xffu8; 8][..])
+            .query_async::<()>(&mut redis)
+            .await
+            .unwrap();
+        let node = node_with(Some(store), Some(local_client()));
+        let error = rpc(node
+            .update(
+                Some(&admin()),
+                update_request_for("IN_f6_garbage", "room-f6"),
+                CallOptions::new(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("undecodable stored state must not be substituted away"));
+        assert_eq!(error.code, "unknown");
+        assert!(
+            error.message.contains("wire-format"),
+            "the store's own decode failure must survive: {}",
+            error.message
         );
     }
 }
