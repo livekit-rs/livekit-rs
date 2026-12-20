@@ -187,6 +187,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_forward_histogram(&mut out, &st.node_id, &s.forward_stats);
     append_packet_bytes(&mut out, &st.node_id, &s);
     append_rtcp_nack(&mut out, &st.node_id, &s);
+    append_rtx_capped(&mut out, &st.node_id, &s);
     append_track_kinds(&mut out, &st.node_id, &s);
     append_participant_join(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
@@ -439,6 +440,44 @@ fn append_rtcp_nack(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeS
     for (direction, value) in samples {
         out.push_str(&format!(
             "livekit_nack_total{{country=\"\",direction=\"{direction}\",node_id=\"{node_id}\",node_type=\"SERVER\"}} {value}\n"
+        ));
+    }
+    out.push_str("# EOF\n");
+}
+
+/// `livekit_rtx_capped_total`, the `kind`-labelled counter of
+/// `pkg/telemetry/prometheus/packets.go:127-133`: `RecordRTXCapped(kind, n)`
+/// (`:341-346`) is the only writer, called once per retransmission batch whose budget ran
+/// out (`pkg/sfu/downtrack.go:2601-2603`), so the family stays absent until a down track has
+/// actually capped a NACK. `kind` is pion's `RTPCodecType.String()`, i.e. lowercase
+/// `audio`/`video` (`rtpcodec.go:28-37`), not the uppercase spelling
+/// `livekit_track_published_total` uses. Written directly for the same reason as
+/// `append_packet_bytes`. Unlike the neighbouring families this one declares `Help`.
+fn append_rtx_capped(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {
+    let mut samples = Vec::new();
+    if s.rtx_capped_audio > 0 {
+        samples.push(("audio", s.rtx_capped_audio));
+    }
+    if s.rtx_capped_video > 0 {
+        samples.push(("video", s.rtx_capped_video));
+    }
+    if samples.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = node_id
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    out.push_str(
+        "# HELP livekit_rtx_capped_total NACKed packets not retransmitted because the down track was over its retransmission budget.\n\
+         # TYPE livekit_rtx_capped_total counter\n",
+    );
+    for (kind, value) in samples {
+        out.push_str(&format!(
+            "livekit_rtx_capped_total{{kind=\"{kind}\",node_id=\"{node_id}\",node_type=\"SERVER\"}} {value}\n"
         ));
     }
     out.push_str("# EOF\n");
@@ -1260,6 +1299,87 @@ mod rtcp_nack_counter_tests {
         assert!(out.contains("node_id=\"ND_\\\"x\""));
         assert_eq!(out.matches("# EOF").count(), 1);
         assert!(out.ends_with("# EOF\n"));
+    }
+}
+
+#[cfg(test)]
+mod rtx_capped_counter_tests {
+    use super::*;
+
+    fn stats(audio: u64, video: u64) -> rtc_runtime::NodeStats {
+        rtc_runtime::NodeStats {
+            rtx_capped_audio: audio,
+            rtx_capped_video: video,
+            ..Default::default()
+        }
+    }
+
+    /// The budget is off by default (`sfu.DefaultRTXBudgetConfig` has no ratio, so
+    /// `newRTXBudget` returns nil) and `RecordRTXCapped` is the only writer, so the Go
+    /// scrape has no such family until a down track actually caps a NACK. The sealed
+    /// paired scrapes of `~/Library/Caches/livekit-artifacts/u1d-432a2-20261217/samples`
+    /// carry `livekit_rtx_capped_total: false` on every Go and Rust sample for the same
+    /// reason.
+    #[test]
+    fn idle_process_omits_the_whole_family_like_the_lazy_go_counter() {
+        let mut out = "# EOF\n".to_string();
+        append_rtx_capped(&mut out, "ND_idle", &stats(0, 0));
+        assert_eq!(out, "# EOF\n", "no HELP, TYPE or sample before any cap");
+    }
+
+    /// `kind` is pion's `RTPCodecType.String()` (`rtpcodec.go:28-37`), which is lowercase,
+    /// and client_golang sorts the label pairs inside each sample
+    /// (`registry.go:972-976`), giving `kind,node_id,node_type`.
+    #[test]
+    fn sample_names_the_kind_in_lower_case_with_labels_in_go_order() {
+        let mut out = "# EOF\n".to_string();
+        append_rtx_capped(&mut out, "ND_x", &stats(3, 17));
+        assert_eq!(
+            out,
+            "# HELP livekit_rtx_capped_total NACKed packets not retransmitted because the down track was over its retransmission budget.\n\
+             # TYPE livekit_rtx_capped_total counter\n\
+             livekit_rtx_capped_total{kind=\"audio\",node_id=\"ND_x\",node_type=\"SERVER\"} 3\n\
+             livekit_rtx_capped_total{kind=\"video\",node_id=\"ND_x\",node_type=\"SERVER\"} 17\n\
+             # EOF\n"
+        );
+        assert!(!out.contains("livekit_rtx_capped_total_total"));
+        assert!(!out.contains("kind=\"VIDEO\""));
+        assert_eq!(out.matches("# EOF").count(), 1);
+    }
+
+    #[test]
+    fn a_video_only_subscriber_exports_one_child_without_an_audio_zero() {
+        let mut out = "# EOF\n".to_string();
+        append_rtx_capped(&mut out, "ND_x", &stats(0, 900));
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with("livekit_rtx_capped_total{"))
+                .count(),
+            1
+        );
+        assert!(out.contains("kind=\"video\""));
+        assert!(!out.contains("kind=\"audio\""));
+    }
+
+    #[test]
+    fn scraping_is_not_a_sampling_event_and_node_id_escapes_once() {
+        let s = stats(41, 144);
+        let mut first = "# EOF\n".to_string();
+        let mut second = "# EOF\n".to_string();
+        append_rtx_capped(&mut first, "ND_x", &s);
+        append_rtx_capped(&mut second, "ND_x", &s);
+        assert_eq!(first, second);
+        let total: u64 = first
+            .lines()
+            .filter(|l| l.starts_with("livekit_rtx_capped_total{"))
+            .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+            .sum();
+        assert_eq!(total, s.rtx_capped_audio + s.rtx_capped_video);
+        let mut out = "livekit_room_total 1\n# EOF\n".to_string();
+        append_rtx_capped(&mut out, "ND_\"x", &stats(0, 1));
+        assert!(out.starts_with("livekit_room_total 1\n"));
+        assert!(out.contains("node_id=\"ND_\\\"x\""));
+        assert_eq!(out.matches("# EOF").count(), 1);
     }
 }
 

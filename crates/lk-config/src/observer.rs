@@ -463,6 +463,24 @@ mod tests {
         // sibling `turn.per_user_relay_allocation_limit` also uses. The historical
         // go-types.json text remains byte-for-byte untouched.
         expected.insert("turn.per_allocation_permission_limit".into(), "int".into());
+        // SPEC-0079 U1d — the twelfth verified increment: the sealed v1.14.1 source
+        // (`8a74bad9`) reflects `RTXBudget sfu.RTXBudgetConfig`
+        // (`yaml:"rtx_budget,omitempty"`, `pkg/config/config.go:168`, defaulted to
+        // `sfu.DefaultRTXBudgetConfig` at `:670`) with `Audio`/`Video` of type
+        // `sfu.RTXBudgetLimit`, whose `MaxRatio float64` and `BurstBytes int`
+        // (`pkg/sfu/rtxbudget.go:25-35`) give the `float64`/`int` renderings above. The
+        // same pinned binary prints the four leaves as two `float` and two `int` help
+        // rows (`help-go1141.txt` rows 48/115/133/253). The historical go-types.json
+        // text remains byte-for-byte untouched.
+        expected.insert("rtc.rtx_budget".into(), "sfu.RTXBudgetConfig".into());
+        for kind in ["audio", "video"] {
+            expected.insert(
+                format!("rtc.rtx_budget.{kind}"),
+                "sfu.RTXBudgetLimit".into(),
+            );
+            expected.insert(format!("rtc.rtx_budget.{kind}.max_ratio"), "float64".into());
+            expected.insert(format!("rtc.rtx_budget.{kind}.burst_bytes"), "int".into());
+        }
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);

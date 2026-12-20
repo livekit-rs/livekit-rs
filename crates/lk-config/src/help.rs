@@ -459,6 +459,33 @@ mod tests {
             "   {left}{}generated (default: 32) [$LIVEKIT_TURN_PER_ALLOCATION_PERMISSION_LIMIT]",
             " ".repeat(pad)
         ));
+        // SPEC-0079 U1d — the next four verified increments: the `rtc.rtx_budget` leaves. From the
+        // same pinned go114 binary (sealed help capture `u2u-u1-help-20261220T215804Z-w4h5fd5i9ja`,
+        // rows 48/115/133/253), `help-verbose` yields
+        // `--rtc.rtx_budget.audio.burst_bytes int  generated (default: 4000)`,
+        // `--rtc.rtx_budget.video.burst_bytes int  generated (default: 64000)` and two
+        // `--rtc.rtx_budget.{audio,video}.max_ratio float  generated (default: 0)` rows
+        // (`pkg/sfu/rtxbudget.go:25-44` consumed at `pkg/config/config.go:168,670`). `float` is the
+        // type token the fixture already uses (`agents.target_load`), and each left column stays
+        // shorter than the shared one, so reusing `col` keeps every other row byte-identical.
+        for (left, row) in [
+            ("--rtc.rtx_budget.audio.burst_bytes int", "4000"),
+            ("--rtc.rtx_budget.audio.max_ratio float", "0"),
+            ("--rtc.rtx_budget.video.burst_bytes int", "64000"),
+            ("--rtc.rtx_budget.video.max_ratio float", "0"),
+        ] {
+            let pad = col.saturating_sub(3 + left.chars().count());
+            let env = left[2..]
+                .split(' ')
+                .next()
+                .unwrap()
+                .to_uppercase()
+                .replace('.', "_");
+            expected.push(format!(
+                "   {left}{}generated (default: {row}) [$LIVEKIT_{env}]",
+                " ".repeat(pad)
+            ));
+        }
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any

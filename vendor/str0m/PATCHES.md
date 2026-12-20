@@ -1335,13 +1335,64 @@ The audio arm is not discriminated by them, because the harness never builds a
 subscriber session with audio on a bound m-line, and it is listed as open
 verification for SPEC-0077 C108 rather than claimed as tested.
 
+## RTX retransmission byte budget and newest-first capping (SPEC-0079 U1d)
+
+`rtx-budget-newest-first-retransmit-cap.patch` carries the upstream per-downtrack
+retransmission budget (`pkg/sfu/rtxbudget.go`) onto the sender. `set_rtx_budget`
+builds a `RtxBudget` only when `max_ratio > 0`, which mirrors `newRTXBudget`
+returning `nil` for a non-positive ratio, so the shipped default - ratio 0 with a
+4 000-byte audio and 64 000-byte video burst - leaves every stream uncapped and
+the resend queue on its historical arrival order. Once a budget exists, primary
+media bytes refill it at `min(burst, tokens + ratio * media_bytes)` and a written
+retransmission drains it by its own header-plus-payload size, matching the
+`onMediaSent(headerSize+len(payload))` feed at `downtrack.go:1227` and the
+`spend(sent)` at `:2596`; padding and probe sends touch neither side. A budgeted
+batch is served newest-first and stops at the first refusal, counting that packet
+plus everything still queued into `[audio, video]` and clearing the queue, which
+is what `downtrack.go:2559-2603` does before
+`prometheus.RecordRTXCapped(d.kind.String(), len(capped))`. The counts leave the
+vendor through `MediaTraffic::{rtx_capped_audio, rtx_capped_video}`, folded across
+live and removed streams so a closed subscriber does not lose them.
+
+Chain position 69 of 69. `python3 scripts/check-str0m-reconstruction.py` exits `0`
+with `sequential_patch_count` 69 and `exact_file_count` 58, and reports
+`reconstructed_sha256 == vendored_sha256` for all four touched files (`src/lib.rs`
+`f67b837a…`, `src/media_telemetry.rs` `6b8b3495…`, `src/streams/mod.rs` `ea6d25fc…`,
+`src/streams/send.rs` `886d0994…`); those files were already patched by earlier chain
+steps, so the patched-file set does not
+move. The gate's `source_sha256` field is the digest of `SOURCE.json` itself, so it is a
+receipt-time value rather than a source identity and is not written back into that
+manifest - the reproducible identities here are the `131b4880…` input tree manifest, the
+`819a547c…` patch digest and the four per-file digests. `CARGO_TARGET_DIR=target/vendor-str0m cargo test --locked --manifest-path
+vendor/str0m/Cargo.toml --lib --no-default-features --features rust-crypto` with the
+existing known-red skip reports `887 passed; 0 failed; 5 ignored; 1 filtered out`,
+against `884 passed; 0 failed; 5 ignored; 1 filtered out` measured on the same tree
+with only those four files rolled back to their committed (68-patch) blobs - which is
+also the state where the gate exits `1` with `reconstructed files differ` over exactly
+those four paths and `cargo check --locked -p rtc-media` stops with three errors
+(`E0609` for `rtx_capped_audio` and `rtx_capped_video` at
+`crates/rtc-media/src/engine.rs:907-908`, `E0599` for `set_rtx_budget` at
+`crates/rtc-media/src/signaling.rs:1071`), so the budget has no upstream seam. The
+patch restores byte-identically (`sha256` matches `source_files`). The three added
+tests are the folded `rtxbudget_test.go` bucket, the newest-first cap batch (asserting
+both the video and the audio slot), and the media-refill / retransmission-drain
+accounting. That cap test paid for itself: the first draft indexed the counter with
+`usize::from(self.is_audio())` against the documented `[audio, video]` layout, and it
+failed `left: [1, 0], right: [0, 1]` - which would have charged every audio cap to the
+video metric.
+
 ## C108/C109/C111/C112/C114 retention receipts
 
-The vendor chain is sixty-eight sequential patches over fifty-eight changed files on top of
+The vendor chain is sixty-nine sequential patches over fifty-eight changed files on top of
 `algesten/str0m 0.24.1 @ 8c4c5284cb11b1e3c82962639cda5b3e95af73e8`.
 `python3 scripts/check-str0m-reconstruction.py` on the finalized tree exits `0` with
 `status: PASS`, `original_file_count: 257`, `exact_file_count: 58`, a
-`source_sha256` of `77b00e1a87c1258eef84b9a6261558b894a5b97db1cb151daca4701a41d9cb73` and
+`source_sha256` of `68c739d42571e4d19d5ea674019ea8bbe8bd678c228ed6f59fc8e4723621cb08`, the
+digest of the `SOURCE.json` the U1d commit carries (that field hashes the manifest, so it is
+a receipt-time value and not a source identity; the 68-patch tree before the SPEC-0079 U1d
+append hashed
+`77b00e1a87c1258eef84b9a6261558b894a5b97db1cb151daca4701a41d9cb73`, reproducible with
+`git show HEAD:vendor/str0m/SOURCE.json | shasum -a 256`) and
 `temporary_directory_removed: true`; the published input tree manifest is unchanged at
 `131b4880f6f3a632601f1473ae5536a03f47d62fff4222824b8ce17cda1c0224` across C108, C109, C111, C112,
 C114 and C115-b, because it hashes the 257 pinned upstream source files and no retirement changes
@@ -1754,7 +1805,8 @@ able to tell whether a patch file implemented it. C109-e2 published 72 rows; C11
 `data-track-writer-budget.patch` from the chain, C112-b removed
 `original-peer-connection-started.patch` and C115-b removed
 `periodic-alr-demand-policy.patch` and `periodic-alr-reset-cooldown.patch`, so the
-surviving rows shifted down and the table now declares 68. Eight names do appear above and
+surviving rows shifted down, and the SPEC-0079 U1d RTX-budget append adds one back, so the
+table now declares 69. Eight names do appear above and
 are *not* in the chain: `go-red-passthrough-on-negotiated-protected-pt.patch` (retired
 from the vendor tree), `data-track-writer-budget.patch` (retired from the vendor tree in
 C111-b), `original-peer-connection-started.patch` (retired from the vendor tree in
@@ -1834,6 +1886,7 @@ C112-b), `periodic-alr-demand-policy.patch` and `periodic-alr-reset-cooldown.pat
 | 66 | `pion-rtp-padding-admission-parity.patch` | `pion_rtp_padding_admission_parity` | IMPLEMENTED |
 | 67 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
 | 68 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
+| 69 | `rtx-budget-newest-first-retransmit-cap.patch` | `rtx_budget_newest_first_retransmit_cap` | IMPLEMENTED |
 
 * 7 entries still carry a not-compiled status while their patch sits in the chain
   above (`ice_nomination_acceptance_waits`, `vp9_temporal_component_packetization`, `vp9_original_reference_translation`, `actual_transport_fallback_observations`, `selected_ice_last_received_observation`, `selected_ice_receive_lifetime_and_restart_epochs`, `selected_ice_timeout_duration_qualification`). Those labels predate the current chain, so each needs a human

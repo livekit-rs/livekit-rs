@@ -146,6 +146,9 @@ pub(crate) struct Streams {
     /// All outgoing encoded streams.
     streams_tx: HashMap<Ssrc, StreamTx>,
 
+    /// RTX capped counts carried out of streams that were removed, `[audio, video]`.
+    retired_rtx_capped: [u64; 2],
+
     /// Non-media padding source. Its sequence counter survives media changes.
     probe_tx: StreamTx,
     probe_media: Option<(Mid, Pt)>,
@@ -208,6 +211,7 @@ impl Streams {
             rx_lookup: Default::default(),
             last_rx_lookup_cleanup: already_happened(),
             streams_tx: Default::default(),
+            retired_rtx_capped: [0, 0],
             probe_tx: StreamTx::new_probe(mtu_warn),
             probe_media: None,
             default_ssrc_tx: 0.into(), // this will be changed
@@ -374,7 +378,27 @@ impl Streams {
     }
 
     pub fn remove_stream_tx(&mut self, ssrc: Ssrc) -> bool {
-        self.streams_tx.remove(&ssrc).is_some()
+        let Some(stream) = self.streams_tx.remove(&ssrc) else {
+            return false;
+        };
+        let capped = stream.rtx_capped();
+        for (total, added) in self.retired_rtx_capped.iter_mut().zip(capped) {
+            *total = total.saturating_add(added);
+        }
+        true
+    }
+
+    /// NACKed packets skipped for want of RTX budget, `[audio, video]`, counting live and
+    /// removed streams. LiveKit Go: `prometheus.RecordRTXCapped` (`pkg/sfu/downtrack.go:2603`).
+    pub(crate) fn rtx_capped(&self) -> [u64; 2] {
+        let mut total = self.retired_rtx_capped;
+        for stream in self.streams_tx.values().chain(std::iter::once(&self.probe_tx)) {
+            let capped = stream.rtx_capped();
+            for (t, c) in total.iter_mut().zip(capped) {
+                *t = t.saturating_add(c);
+            }
+        }
+        total
     }
 
     pub(crate) fn local_sender_ssrcs(&self) -> Vec<Ssrc> {

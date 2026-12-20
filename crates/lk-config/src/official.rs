@@ -333,6 +333,7 @@ yaml_struct! {
         packet_buffer_size_video: i64 = 500,
         packet_buffer_size_audio: i64 = 200,
         pli_throttle: PliThrottleConfig = PliThrottleConfig::default(),
+        rtx_budget: RtxBudgetConfig = RtxBudgetConfig::default(),
         congestion_control: CongestionControlConfig = CongestionControlConfig::default(),
         allow_tcp_fallback: Option<bool> = None,
         tcp_fallback_rtt_threshold: i64 = 0,
@@ -379,6 +380,27 @@ yaml_struct! { PliThrottleConfig => "sfu.PLIThrottleConfig" {
     low_quality: GoDuration = ms(500),
     mid_quality: GoDuration = secs(1),
     high_quality: GoDuration = secs(1),
+}}
+
+// `sfu.RTXBudgetLimit` (`pkg/sfu/rtxbudget.go:30`): the cap for one media kind.
+yaml_struct! { RtxBudgetLimit => "sfu.RTXBudgetLimit" {
+    /// Retransmitted bytes allowed as a fraction of the media bytes sent; 0 turns the cap off.
+    max_ratio: f64 = 0.0,
+    /// Retransmitted bytes allowed at once, above the steady ratio; at least one full packet.
+    burst_bytes: i64 = 0,
+}}
+
+// `sfu.RTXBudgetConfig` (`pkg/sfu/rtxbudget.go:25`). The bursts cover about 250 ms of total
+// loss: a 2 Mbps video stream and a 128 kbps audio stream (`:40-44`).
+yaml_struct! { RtxBudgetConfig => "sfu.RTXBudgetConfig" {
+    audio: RtxBudgetLimit = RtxBudgetLimit {
+        max_ratio: 0.0,
+        burst_bytes: 4_000,
+    },
+    video: RtxBudgetLimit = RtxBudgetLimit {
+        max_ratio: 0.0,
+        burst_bytes: 64_000,
+    },
 }}
 
 yaml_struct! { ForwardStatsConfig => "config.ForwardStatsConfig" {
@@ -1267,6 +1289,10 @@ mod tests {
         assert_eq!(c.rtc.tcp_port, 9000);
         assert_eq!(c.port, 7880);
         assert_eq!(c.rtc.packet_buffer_size_audio, 200);
+        assert_eq!(c.rtc.rtx_budget.audio.max_ratio, 0.0);
+        assert_eq!(c.rtc.rtx_budget.audio.burst_bytes, 4_000);
+        assert_eq!(c.rtc.rtx_budget.video.max_ratio, 0.0);
+        assert_eq!(c.rtc.rtx_budget.video.burst_bytes, 64_000);
         assert!(c.rtc.congestion_control.enabled);
         assert_eq!(c.room.enabled_codecs.len(), 10);
     }
@@ -1332,6 +1358,24 @@ mod tests {
             (
                 "rtc:\n  pli_throttle:\n    low_quality: 5x\n",
                 "yaml: unmarshal errors:\n  line 3: cannot unmarshal !!str `5x` into time.Duration",
+            ),
+            // SPEC-0079 U1d: the v1.14.1 rtx_budget leaves name their Go structs the way
+            // reflection reports them (`pkg/sfu/rtxbudget.go:25-35`).
+            (
+                "rtc:\n  rtx_budget:\n    audio:\n      nope: 1\n",
+                "yaml: unmarshal errors:\n  line 4: field nope not found in type sfu.RTXBudgetLimit",
+            ),
+            (
+                "rtc:\n  rtx_budget:\n    nope:\n      max_ratio: 1\n",
+                "yaml: unmarshal errors:\n  line 3: field nope not found in type sfu.RTXBudgetConfig",
+            ),
+            (
+                "rtc:\n  rtx_budget:\n    audio:\n      max_ratio: abc\n",
+                "yaml: unmarshal errors:\n  line 4: cannot unmarshal !!str `abc` into float64",
+            ),
+            (
+                "rtc:\n  rtx_budget:\n    audio:\n      burst_bytes: 99999999999999999999\n",
+                "yaml: unmarshal errors:\n  line 4: cannot unmarshal !!float `9999999...` into int",
             ),
             (
                 "port: \"\"\n",

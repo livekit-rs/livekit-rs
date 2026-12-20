@@ -35,6 +35,21 @@ fn project_stream_allocator_config(
     }
 }
 
+/// `sfu.RTXBudgetConfig` (`pkg/sfu/rtxbudget.go:25-44`) as the sender sees it.
+fn project_rtx_budget_config(
+    c: &crate::official::RtxBudgetConfig,
+) -> rtc_core::config::RtxBudget {
+    let limit = |l: &crate::official::RtxBudgetLimit| rtc_core::config::RtxBudgetLimit {
+        max_ratio: l.max_ratio,
+        // Go raises the burst to one full packet where the budget is built, not at load.
+        burst_bytes: l.burst_bytes.max(0) as usize,
+    };
+    rtc_core::config::RtxBudget {
+        audio: limit(&c.audio),
+        video: limit(&c.video),
+    }
+}
+
 fn project_remote_bwe_config(
     c: &crate::official::RemoteBweConfig,
 ) -> rtc_core::config::RemoteBweConfig {
@@ -648,6 +663,7 @@ pub(crate) fn to_server_config(
         },
         packet_buffer_size_video: pbv.max(0) as usize,
         packet_buffer_size_audio: pba.max(0) as usize,
+        rtx_budget: project_rtx_budget_config(&r.rtx_budget),
         pli_throttle: PliThrottle {
             low: r.pli_throttle.low_quality.to_std(),
             mid: r.pli_throttle.mid_quality.to_std(),

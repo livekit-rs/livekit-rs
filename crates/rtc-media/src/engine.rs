@@ -70,6 +70,10 @@ pub struct EngineStats {
     pub packets_out: u64,
     pub retransmit_bytes_out: u64,
     pub retransmit_packets_out: u64,
+    /// NACKed packets the sender budget refused, per media kind. Upstream
+    /// `livekit_rtx_capped_total{kind}` (`pkg/sfu/downtrack.go:2602-2603`).
+    pub rtx_capped_audio: u64,
+    pub rtx_capped_video: u64,
     pub data_bytes_out: u64,
     pub data_packets_out: u64,
     /// Socket diagnostics include ICE/DTLS/SRTCP/malformed datagrams and must
@@ -900,6 +904,8 @@ impl MediaEngine {
             packets_out: traffic.packets_out.saturating_add(self.accepted_data_out.1),
             retransmit_bytes_out: traffic.retransmit_bytes_out,
             retransmit_packets_out: traffic.retransmit_packets_out,
+            rtx_capped_audio: traffic.rtx_capped_audio,
+            rtx_capped_video: traffic.rtx_capped_video,
             data_bytes_out: self.accepted_data_out.0,
             data_packets_out: self.accepted_data_out.1,
             raw_bytes_in: self.io.bytes_in,

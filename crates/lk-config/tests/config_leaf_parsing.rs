@@ -3613,3 +3613,147 @@ fn video_dynacast_pause_delay_yaml_env_cli_projection_and_precedence() {
         Duration::from_secs(10)
     );
 }
+
+// ---------------------------------------------------------------------------
+// rtc.rtx_budget.{audio,video}.{max_ratio,burst_bytes}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rtc_rtx_budget_yaml_cli_env_parse_projection_and_precedence() {
+    // sfu.DefaultRTXBudgetConfig (v1.14.1 pkg/sfu/rtxbudget.go:41-44, applied at
+    // pkg/config/config.go:670) sets bursts only: both ratios stay 0, which is the
+    // value newRTXBudget refuses, so the shipped default leaves RTX uncapped.
+    let base = parse(&[], &Env::default());
+    assert_eq!(base.official.rtc.rtx_budget.audio.max_ratio, 0.0);
+    assert_eq!(base.official.rtc.rtx_budget.audio.burst_bytes, 4_000);
+    assert_eq!(base.official.rtc.rtx_budget.video.max_ratio, 0.0);
+    assert_eq!(base.official.rtc.rtx_budget.video.burst_bytes, 64_000);
+    assert_eq!(base.server.rtc.rtx_budget.audio.max_ratio, 0.0);
+    assert_eq!(base.server.rtc.rtx_budget.audio.burst_bytes, 4_000);
+    assert_eq!(base.server.rtc.rtx_budget.video.burst_bytes, 64_000);
+
+    // YAML reaches the effective runtime config the subscriber binder reads.
+    let cfg = parse(
+        &["--config-body", "rtc:\n  rtx_budget:\n    video:\n      max_ratio: 0.5\n      burst_bytes: 2\n"],
+        &Env::default(),
+    );
+    assert_eq!(cfg.official.rtc.rtx_budget.video.max_ratio, 0.5);
+    assert_eq!(cfg.official.rtc.rtx_budget.video.burst_bytes, 2);
+    assert_eq!(cfg.server.rtc.rtx_budget.video.max_ratio, 0.5);
+    assert_eq!(cfg.server.rtc.rtx_budget.video.burst_bytes, 2);
+    // Sibling kind keeps its default pair, not a zeroed struct.
+    assert_eq!(cfg.official.rtc.rtx_budget.audio.burst_bytes, 4_000);
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.burst_bytes, 4_000);
+    assert_ne!(
+        cfg.server.rtc.rtx_budget.video.burst_bytes,
+        base.server.rtc.rtx_budget.video.burst_bytes,
+        "the projected budget actually moved, not just the parsed leaf"
+    );
+
+    // A negative burst stays visible on the official side and clamps to zero on the
+    // effective side; the one-packet floor is newRTXBudget's job (`rtxbudget.go:38`).
+    let cfg = parse(
+        &["--config-body", "rtc:\n  rtx_budget:\n    audio:\n      max_ratio: 1.5\n      burst_bytes: -7\n"],
+        &Env::default(),
+    );
+    assert_eq!(cfg.official.rtc.rtx_budget.audio.burst_bytes, -7);
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.burst_bytes, 0);
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.max_ratio, 1.5);
+
+    // ENV uses the generated name for the four-deep flag path.
+    let env = Env::from_pairs([
+        ("LIVEKIT_RTC_RTX_BUDGET_AUDIO_MAX_RATIO", "0.25"),
+        ("LIVEKIT_RTC_RTX_BUDGET_AUDIO_BURST_BYTES", "1500"),
+    ]);
+    let cfg = parse(&[], &env);
+    assert_eq!(cfg.official.rtc.rtx_budget.audio.max_ratio, 0.25);
+    assert_eq!(cfg.official.rtc.rtx_budget.audio.burst_bytes, 1_500);
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.max_ratio, 0.25);
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.burst_bytes, 1_500);
+
+    // CLI alone.
+    let cfg = parse(
+        &[
+            "--rtc.rtx_budget.video.max_ratio=0.75",
+            "--rtc.rtx_budget.video.burst_bytes=1000",
+        ],
+        &Env::default(),
+    );
+    assert_eq!(cfg.official.rtc.rtx_budget.video.max_ratio, 0.75);
+    assert_eq!(cfg.official.rtc.rtx_budget.video.burst_bytes, 1_000);
+    assert_eq!(cfg.server.rtc.rtx_budget.video.max_ratio, 0.75);
+    assert_eq!(cfg.server.rtc.rtx_budget.video.burst_bytes, 1_000);
+
+    // CLI beats ENV, in the downward direction too.
+    let cfg = parse(
+        &[
+            "--rtc.rtx_budget.audio.max_ratio=0",
+            "--rtc.rtx_budget.audio.burst_bytes=9",
+        ],
+        &env,
+    );
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.max_ratio, 0.0);
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.burst_bytes, 9);
+
+    // ENV beats YAML.
+    let cfg = parse(
+        &["--config-body", "rtc:\n  rtx_budget:\n    audio:\n      max_ratio: 0.9\n      burst_bytes: 3\n"],
+        &env,
+    );
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.max_ratio, 0.25);
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.burst_bytes, 1_500);
+
+    // CLI beats YAML.
+    let cfg = parse(
+        &[
+            "--config-body",
+            "rtc:\n  rtx_budget:\n    audio:\n      max_ratio: 0.9\n",
+            "--rtc.rtx_budget.audio.max_ratio=0.1",
+        ],
+        &Env::default(),
+    );
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.max_ratio, 0.1);
+
+    // Strict YAML follows Go's reflection names and error shapes.
+    let info = ProgramInfo {
+        binary_name: "livecloud".into(),
+        product_version: "fixture".into(),
+        compat_version: "1.13.10",
+    };
+    let rejected = |body: &str| {
+        let argv: Vec<OsString> = ["livecloud", "--dev", "--config-body", body]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        match parse_with_probe(argv, &Env::default(), &info, &NoNetwork) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("strict config must reject {body:?}"),
+        }
+    };
+    assert!(
+        rejected("rtc:\n  rtx_budget:\n    audio:\n      nope: 1\n").contains("sfu.RTXBudgetLimit"),
+        "an unknown leaf names the Go struct that owns it"
+    );
+    assert!(
+        rejected("rtc:\n  rtx_budget:\n    nope:\n      max_ratio: 1\n").contains("sfu.RTXBudgetConfig"),
+        "an unknown kind names the enclosing Go struct"
+    );
+    assert!(
+        rejected("rtc:\n  rtx_budget:\n    audio:\n      max_ratio: abc\n").contains("float64"),
+        "a non-numeric ratio is a Go type error, not a silent zero"
+    );
+    // yaml.v3 truncates a float scalar into an int field
+    // (`decode.go:641-645`, "This used to work in v2, but it's very unfriendly"), so a
+    // fractional burst is a value, not a type error.
+    let cfg = parse(
+        &["--config-body", "rtc:\n  rtx_budget:\n    audio:\n      burst_bytes: 1.5\n"],
+        &Env::default(),
+    );
+    assert_eq!(cfg.server.rtc.rtx_budget.audio.burst_bytes, 1);
+    assert!(
+        rejected("rtc:\n  rtx_budget:\n    audio:\n      burst_bytes: 99999999999999999999\n")
+            .contains("into int"),
+        "a burst above math.MaxInt64 is refused, not truncated"
+    );
+}
+

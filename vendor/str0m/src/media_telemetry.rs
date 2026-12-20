@@ -32,6 +32,12 @@ pub struct MediaTraffic {
     pub padding_bytes_out: u64,
     /// Outgoing blank padding RTP packets, excluding cached RTX probes.
     pub padding_packets_out: u64,
+    /// Audio NACKed packets skipped because the RTX budget was empty.
+    /// LiveKit Go: `livekit_rtx_capped_total{kind="audio"}`.
+    pub rtx_capped_audio: u64,
+    /// Video NACKed packets skipped because the RTX budget was empty.
+    /// LiveKit Go: `livekit_rtx_capped_total{kind="video"}`.
+    pub rtx_capped_video: u64,
 }
 impl MediaTraffic {
     pub(crate) fn receive_rtp(&mut self, bytes: usize) {
@@ -68,7 +74,9 @@ impl AddAssign for MediaTraffic {
             primary_bytes_out,
             primary_packets_out,
             padding_bytes_out,
-            padding_packets_out
+            padding_packets_out,
+            rtx_capped_audio,
+            rtx_capped_video
         );
     }
 }

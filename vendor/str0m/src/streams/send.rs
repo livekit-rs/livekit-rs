@@ -41,6 +41,59 @@ pub const DEFAULT_RTX_CACHE_DURATION: Duration = Duration::from_secs(3);
 
 pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
 
+/// The budget never holds less than one full packet.
+/// LiveKit Go: `pkg/sfu/rtxbudget.go:38` (`minRTXBurstBytes`).
+const MIN_RTX_BURST_BYTES: usize = 1500;
+
+/// A token bucket that caps the bytes one stream retransmits in response to NACKs.
+///
+/// LiveKit Go: `pkg/sfu/rtxbudget.go:57-115`. Filled by `max_ratio * media bytes sent`, drained by
+/// retransmitted bytes, with `burst_bytes` as the ceiling and the initial credit. A retransmission is
+/// allowed while the bucket is above zero and may overdraw it, so the check needs no packet size and can run
+/// before the packet is read out of the cache. Absent (`max_ratio <= 0`) means every retransmission is allowed,
+/// which is Go's default: `DefaultRTXBudgetConfig` sets bursts of 4000 audio / 64000 video bytes and no ratio,
+/// so the cap is off until a deployment asks for one.
+#[derive(Clone, Copy, Debug)]
+struct RtxBudget {
+    ratio: f64,
+    burst: f64,
+    tokens: f64,
+    media_bytes: u64,
+    media_bytes_seen: u64,
+}
+
+impl RtxBudget {
+    fn new(max_ratio: f64, burst_bytes: usize) -> Option<Self> {
+        if max_ratio <= 0.0 {
+            return None;
+        }
+        let burst = burst_bytes.max(MIN_RTX_BURST_BYTES) as f64;
+        Some(RtxBudget {
+            ratio: max_ratio,
+            burst,
+            tokens: burst,
+            media_bytes: 0,
+            media_bytes_seen: 0,
+        })
+    }
+
+    fn on_media_sent(&mut self, size: usize) {
+        self.media_bytes = self.media_bytes.saturating_add(size as u64);
+    }
+
+    /// Refill from the media bytes sent since the last check, capped at the burst.
+    fn allow(&mut self) -> bool {
+        let delta = self.media_bytes.saturating_sub(self.media_bytes_seen);
+        self.media_bytes_seen = self.media_bytes;
+        self.tokens = (self.tokens + self.ratio * delta as f64).min(self.burst);
+        self.tokens > 0.0
+    }
+
+    fn spend(&mut self, size: usize) {
+        self.tokens -= size as f64;
+    }
+}
+
 /// A recently sampled view of an outgoing stream's send queue.
 ///
 /// str0m refreshes this information as part of its regular pacer and bandwidth-estimation
@@ -161,6 +214,13 @@ pub struct StreamTx {
 
     /// Determines retransmitted bytes ratio value to clear queued resends.
     rtx_ratio_cap: Option<f32>,
+
+    /// Per-stream retransmission byte budget, or `None` when uncapped.
+    rtx_budget: Option<RtxBudget>,
+
+    /// NACKed packets dropped because the budget ran out, `[audio, video]`.
+    /// LiveKit Go counts these into `livekit_rtx_capped_total{kind}` (`pkg/sfu/downtrack.go:2602`).
+    rtx_capped: [u64; 2],
 
     /// Ignore incoming NACKs (fixed LiveKit `FlagStopRTXOnPLI`): set when the
     /// application forwards a subscriber PLI, cleared when it sends a keyframe.
@@ -361,6 +421,8 @@ impl StreamTx {
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             retained_opus_nack: false,
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
+            rtx_budget: None,
+            rtx_capped: [0, 0],
             nack_throttled: false,
             last_sender_report: already_happened(),
             pending_request_keyframe: None,
@@ -519,6 +581,26 @@ impl StreamTx {
             self.stats.bytes_retransmitted = None;
         }
         self.rtx_ratio_cap = rtx_ratio_cap;
+    }
+
+    /// Cap the bytes this stream retransmits for NACKs, as a fraction of the media bytes it sends.
+    ///
+    /// LiveKit Go: `newRTXBudget` (`pkg/sfu/rtxbudget.go`). `max_ratio <= 0.0` removes the cap, which is the
+    /// upstream default; `burst_bytes` is the credit available before any media bytes have been sent and is
+    /// floored at one full packet. This is independent of [`StreamTx::set_rtx_cache`], which bounds the cache by
+    /// a ratio of *packet counts* and clears the whole queue when exceeded.
+    pub fn set_rtx_budget(&mut self, max_ratio: f64, burst_bytes: usize) {
+        self.rtx_budget = RtxBudget::new(max_ratio, burst_bytes);
+    }
+
+    /// Whether this stream currently caps retransmissions at all.
+    pub fn rtx_budget_enabled(&self) -> bool {
+        self.rtx_budget.is_some()
+    }
+
+    /// NACKed packets dropped for being over the retransmission budget, `[audio, video]`.
+    pub(crate) fn rtx_capped(&self) -> [u64; 2] {
+        self.rtx_capped
     }
 
     /// Set whether this stream is unpaced or not.
@@ -904,12 +986,27 @@ impl StreamTx {
         }
 
         let seq_no = next.seq_no;
-        let is_retransmission = matches!(next.kind, NextPacketKind::Resend(_));
-        if next.kind == NextPacketKind::Regular {
+        let kind = next.kind;
+        let is_retransmission = matches!(kind, NextPacketKind::Resend(_));
+        if kind == NextPacketKind::Regular {
             self.last_sent_seq_no = seq_no;
             self.rr_rtt.primary(*seq_no);
             self.debug_primary
                 .observe(*seq_no, header.timestamp, header.marker);
+        }
+
+        // The budget is fed and drained with the byte counts Go attributes to the send: header plus payload for
+        // a media packet, and header plus payload including the RTX sequence prefix for the retransmission that
+        // was written. Padding and probe packets never touch it.
+        if !is_padding && !is_probe {
+            let sent = header_len + body_len;
+            if let Some(budget) = &mut self.rtx_budget {
+                match kind {
+                    NextPacketKind::Regular => budget.on_media_sent(sent),
+                    NextPacketKind::Resend(_) => budget.spend(sent),
+                    NextPacketKind::Blank(_) => {}
+                }
+            }
         }
 
         self.last_used = now;
@@ -997,22 +1094,51 @@ impl StreamTx {
             }
         }
 
+        let budgeted = self.rtx_budget.is_some();
         let seq_no = loop {
-            let resend = self.resends.pop_front()?;
+            // With a budget in play the batch runs newest first: the oldest retransmissions are the least
+            // likely to still reach the receiver's jitter buffer (Go sorts the same batch by descending
+            // sequence number for that reason).
+            let take = if budgeted {
+                self.resends
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, r)| r.seq_no)
+                    .map(|(i, _)| i)
+            } else {
+                (!self.resends.is_empty()).then_some(0)
+            };
 
-            let pkt = self.rtx_cache.get_cached_packet_by_seq_no(resend.seq_no);
+            let Some(take) = take else {
+                return None;
+            };
 
-            // The seq_no could simply be too old to exist in the buffer, in which
-            // case we will not do a resend.
-            let Some(pkt) = pkt else {
+            let resend = self.resends.remove(take).expect("index from the same deque");
+
+            let Some(pkt) = self.rtx_cache.get_cached_packet_by_seq_no(resend.seq_no) else {
+                // The seq_no could simply be too old to exist in the buffer, in which
+                // case we will not do a resend and no budget is spent on it.
                 continue;
             };
 
             // Cached packets must be nackable. This is ensured before adding the
             // entry to the self.rtx_cache.
             assert!(pkt.nackable);
+            let seq_no = pkt.seq_no;
 
-            break pkt.seq_no;
+            if let Some(budget) = &mut self.rtx_budget {
+                if !budget.allow() {
+                    // Over budget: this packet and everything still queued are capped for this batch, and the
+                    // next NACK is what queues them again (Go leaves them un-marked in the sequencer instead of
+                    // dropping them, `pkg/sfu/downtrack.go:2601-2603`).
+                    let slot = if self.is_audio() { 0 } else { 1 };
+                    self.rtx_capped[slot] += 1 + self.resends.len() as u64;
+                    self.resends.clear();
+                    return None;
+                }
+            }
+
+            break seq_no;
         };
 
         // Borrow checker gymnastics.
@@ -2264,5 +2390,220 @@ mod test {
             }),
             now + Duration::from_millis(750)
         );
+    }
+
+    /// Mirrors upstream `TestRTXBudget` (`pkg/sfu/rtxbudget_test.go`) on the ported bucket.
+    #[test]
+    fn rtx_budget_is_a_ratio_refilled_token_bucket_with_a_one_packet_floor() {
+        // "no cap without a ratio": a non-positive ratio leaves the sender unbudgeted.
+        assert!(RtxBudget::new(0.0, 100).is_none());
+        assert!(RtxBudget::new(-1.0, 100).is_none());
+
+        // "starts with the burst"
+        let mut b = RtxBudget::new(0.3, 3000).unwrap();
+        assert!(b.allow());
+        b.spend(2999);
+        assert!(b.allow());
+        b.spend(1);
+        assert!(!b.allow());
+
+        // "burst holds at least one full packet"
+        let mut b = RtxBudget::new(0.3, 0).unwrap();
+        b.spend(MIN_RTX_BURST_BYTES - 1);
+        assert!(b.allow());
+
+        // "an overdraw is paid back from media sent at the ratio"
+        let mut b = RtxBudget::new(0.5, 2000).unwrap();
+        b.spend(2900);
+        assert!(!b.allow());
+        b.on_media_sent(1800);
+        assert!(!b.allow());
+        b.on_media_sent(2);
+        assert!(b.allow());
+
+        // "refill stops at the burst"
+        let mut b = RtxBudget::new(0.5, 2000).unwrap();
+        b.on_media_sent(1_000_000);
+        assert!(b.allow());
+        b.spend(2000);
+        assert!(!b.allow());
+    }
+
+    /// A sender with three cached, nackable 1000-byte packets and a resend queued for each.
+    fn nacked_stream(now: Instant, kind: Option<MediaKind>) -> StreamTx {
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("vid"), None),
+            false,
+            1200,
+        );
+        stream.kind = kind;
+        // Keep the ratio-based downsample out of the way; this is about the byte budget.
+        stream.rtx_ratio_cap = None;
+        for seq in 7u64..10 {
+            stream.write_rtp(
+                RtpWrite::new(96.into(), seq.into(), 90_000, now, vec![0x10u8; 1000])
+                    .nackable(true),
+            );
+        }
+        stream.send_queue.handle_timeout(now);
+        while let Some(pkt) = stream.send_queue.pop(now) {
+            stream.rtx_cache.cache_sent_packet(pkt, now);
+        }
+        for seq in 7u64..10 {
+            stream.resends.push_back(Resend {
+                seq_no: seq.into(),
+                queued_at: now,
+                payload_size: 1000,
+            });
+        }
+        stream
+    }
+
+    /// Polls one packet and returns the sequence number it repairs, i.e. the RTX original
+    /// sequence written ahead of the payload (`streams/send.rs` `write_original_sequence_number`).
+    fn next_repair(
+        stream: &mut StreamTx,
+        now: Instant,
+        exts: &ExtensionMap,
+        params: &[PayloadParams],
+        twcc: &mut u64,
+        buf: &mut Vec<u8>,
+    ) -> Option<u16> {
+        buf.clear();
+        let receipt = stream.poll_packet(now, exts, Some(twcc), params, buf)?;
+        assert!(receipt.is_retransmission, "only resends are queued");
+        let head = receipt.header.header_len;
+        assert!(buf.len() > head + 2, "an RTX packet is a header plus the OSN");
+        Some(u16::from_be_bytes([buf[head], buf[head + 1]]))
+    }
+
+    /// Go serves a budgeted batch newest first and stops at the packet the bucket cannot pay
+    /// for, leaving the rest for the next NACK (`pkg/sfu/downtrack.go:2559-2603`).
+    #[test]
+    fn an_exhausted_rtx_budget_caps_the_newest_first_batch() {
+        let now = Instant::now();
+        let exts = ExtensionMap::standard();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut buf = vec![];
+        let mut twcc = 0;
+        let params = codecs.params();
+
+        // Without a budget the queue keeps its arrival order and nothing is capped.
+        let mut plain = nacked_stream(now, None);
+        let mut repaired = Vec::new();
+        while let Some(seq) = next_repair(&mut plain, now, &exts, params, &mut twcc, &mut buf) {
+            repaired.push(seq);
+        }
+        assert_eq!(repaired, vec![7, 8, 9]);
+        assert_eq!(plain.rtx_capped(), [0, 0]);
+
+        // 1000-byte repairs against the one-packet burst floor: the third is already over budget.
+        let mut capped = nacked_stream(now, None);
+        assert!(!capped.rtx_budget_enabled());
+        capped.set_rtx_budget(0.5, 0);
+        assert!(capped.rtx_budget_enabled());
+        assert_eq!(
+            next_repair(&mut capped, now, &exts, params, &mut twcc, &mut buf),
+            Some(9),
+            "a budgeted batch starts at the newest NACKed packet"
+        );
+        assert_eq!(
+            next_repair(&mut capped, now, &exts, params, &mut twcc, &mut buf),
+            Some(8)
+        );
+        assert_eq!(
+            next_repair(&mut capped, now, &exts, params, &mut twcc, &mut buf),
+            None
+        );
+        assert_eq!(capped.rtx_capped(), [0, 1], "video owns the capped packet");
+        assert!(
+            capped.resends.is_empty(),
+            "a capped batch is dropped, not left queued"
+        );
+
+        // The same refusal on an audio stream lands in the audio child of the counter.
+        let mut audio = nacked_stream(now, Some(MediaKind::Audio));
+        audio.set_rtx_budget(0.5, 0);
+        assert_eq!(
+            next_repair(&mut audio, now, &exts, params, &mut twcc, &mut buf),
+            Some(9)
+        );
+        assert_eq!(
+            next_repair(&mut audio, now, &exts, params, &mut twcc, &mut buf),
+            Some(8)
+        );
+        assert_eq!(
+            next_repair(&mut audio, now, &exts, params, &mut twcc, &mut buf),
+            None
+        );
+        assert_eq!(audio.rtx_capped(), [1, 0]);
+    }
+
+    /// Only the primary media a sender produces refills the bucket, and only the retransmission
+    /// it writes drains it. Padding is neither (`pkg/sfu/downtrack.go:1227`, `:2596`).
+    #[test]
+    fn primary_media_refills_and_retransmissions_drain_the_rtx_budget() {
+        let now = Instant::now();
+        let exts = ExtensionMap::standard();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut buf = vec![];
+        let mut twcc = 0;
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("vid"), None),
+            false,
+            1200,
+        );
+        stream.rtx_ratio_cap = None;
+        stream.set_rtx_budget(0.5, 1_000_000);
+        stream.write_rtp(
+            RtpWrite::new(96.into(), 7.into(), 90_000, now, vec![0x10u8; 1000]).nackable(true),
+        );
+        stream.send_queue.handle_timeout(now);
+
+        let packet = stream
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .expect("primary media is sendable");
+        assert!(!packet.is_retransmission && !packet.is_padding);
+        assert!(
+            stream
+                .rtx_cache
+                .get_cached_packet_by_seq_no(7.into())
+                .is_some(),
+            "polling a nackable packet caches it for retransmission"
+        );
+        stream.resends.push_back(Resend {
+            seq_no: 7.into(),
+            queued_at: now,
+            payload_size: 1000,
+        });
+
+        let after_media = {
+            let budget = stream.rtx_budget.as_ref().unwrap();
+            (budget.media_bytes, budget.tokens)
+        };
+        assert!(
+            after_media.0 >= 1000,
+            "the primary send must feed the bucket, saw {}",
+            after_media.0
+        );
+
+        let repair = next_repair(&mut stream, now, &exts, codecs.params(), &mut twcc, &mut buf);
+        assert_eq!(repair, Some(7));
+        let budget = stream.rtx_budget.as_ref().unwrap();
+        assert_eq!(
+            budget.media_bytes,
+            after_media.0,
+            "a retransmission is not media"
+        );
+        assert!(
+            budget.tokens < after_media.1 - 1000.0,
+            "the retransmission drained the bucket by its packet size, saw {}",
+            budget.tokens
+        );
+        assert_eq!(stream.rtx_capped(), [0, 0]);
     }
 }

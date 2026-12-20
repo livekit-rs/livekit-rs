@@ -69,6 +69,7 @@ fn engine_with_audio_interval(now: Instant, interval: Duration) -> MediaEngine {
                 sctp: Default::default(),
                 packet_buffer_size_video: 500,
                 packet_buffer_size_audio: 200,
+                rtx_budget: rtc_core::config::RtxBudget::default(),
                 pli_throttle: PliThrottle {
                     low: Duration::from_millis(500),
                     mid: Duration::from_millis(500),

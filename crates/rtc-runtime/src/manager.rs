@@ -781,6 +781,8 @@ impl RoomManager {
             nacks_outgoing: 0,
             retransmit_bytes_out: 0,
             retransmit_packets_out: 0,
+            rtx_capped_audio: 0,
+            rtx_capped_video: 0,
             estimated_capacity_bps: 0,
             allocated_bps: 0,
             allocation_overshoot_bps: 0,

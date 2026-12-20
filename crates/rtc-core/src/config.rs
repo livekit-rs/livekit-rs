@@ -650,6 +650,49 @@ pub struct SctpConfig {
     pub cwnd_ca_step: i64,
 }
 
+/// `sfu.RTXBudgetConfig` (`pkg/sfu/rtxbudget.go:25`): how many bytes a subscriber
+/// link may retransmit in response to NACKs, per media kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RtxBudget {
+    pub audio: RtxBudgetLimit,
+    pub video: RtxBudgetLimit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RtxBudgetLimit {
+    /// Retransmitted bytes allowed as a fraction of the media bytes sent.
+    /// Zero or negative turns the cap off (`newRTXBudget` returns nil).
+    pub max_ratio: f64,
+    /// Retransmitted bytes allowed at once, above the steady ratio. The sender raises this
+    /// to one full packet (`minRTXBurstBytes`, `pkg/sfu/rtxbudget.go:38`).
+    pub burst_bytes: usize,
+}
+
+impl Default for RtxBudgetLimit {
+    fn default() -> Self {
+        // Upstream ships a burst with no ratio, so the cap is off until a ratio is configured.
+        RtxBudgetLimit {
+            max_ratio: 0.0,
+            burst_bytes: 0,
+        }
+    }
+}
+
+impl Default for RtxBudget {
+    fn default() -> Self {
+        RtxBudget {
+            audio: RtxBudgetLimit {
+                burst_bytes: 4_000,
+                ..Default::default()
+            },
+            video: RtxBudgetLimit {
+                burst_bytes: 64_000,
+                ..Default::default()
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RtcConfig {
     /// Controlling-side ICE nomination waits: host, srflx, prflx, relay.
@@ -734,6 +777,8 @@ pub struct RtcConfig {
     pub packet_buffer_size_video: usize,
     pub packet_buffer_size_audio: usize,
     pub pli_throttle: PliThrottle,
+    /// `rtc.rtx_budget`: caps NACK retransmission bytes per subscriber link, by media kind.
+    pub rtx_budget: RtxBudget,
     pub congestion_control: CongestionControl,
     pub allow_tcp_fallback: bool,
     pub tcp_fallback_rtt_threshold: i64,
@@ -1069,6 +1114,7 @@ mod room_policy_tests {
                 sctp: Default::default(),
                 packet_buffer_size_video: 500,
                 packet_buffer_size_audio: 200,
+                rtx_budget: RtxBudget::default(),
                 pli_throttle: PliThrottle {
                     low: Duration::from_millis(500),
                     mid: Duration::from_secs(1),

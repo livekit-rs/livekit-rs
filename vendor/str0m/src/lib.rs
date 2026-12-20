@@ -1434,6 +1434,9 @@ impl Rtc {
     pub fn media_traffic_stats(&self) -> MediaTraffic {
         let mut traffic = self.session.node_traffic;
         traffic.nacks_sent = self.session.streams.generated_receive_nacks();
+        let [audio, video] = self.session.streams.rtx_capped();
+        traffic.rtx_capped_audio = traffic.rtx_capped_audio.saturating_add(audio);
+        traffic.rtx_capped_video = traffic.rtx_capped_video.saturating_add(video);
         traffic
     }
 
