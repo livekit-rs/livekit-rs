@@ -197,6 +197,51 @@ async fn disconnected_create_checks_grant_then_store_before_request_validation()
     assert_eq!(error.message, "sip not connected (redis required)");
     assert_eq!(rooms.0.load(Ordering::SeqCst), 0);
 }
+#[tokio::test]
+async fn source_call_id_refusal_follows_the_grant_and_precedes_the_store() {
+    let rooms = Arc::new(Rooms(AtomicUsize::new(0)));
+    let gateway = SipGateway::new(None, None, rooms.clone());
+    let mut with_source = request();
+    with_source.message.sip_source_call_id = "SCL_forwarded".into();
+    // The grant is checked first, so a token-less request keeps its 401 class.
+    let error = gateway
+        .create_wire(
+            None,
+            with_source.clone(),
+            CallOptions::new(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "unauthenticated");
+    // Then the refusal, ahead of the disconnected-store error that the same
+    // token-less-catalog request produces without the field.
+    let error = gateway
+        .create_wire(
+            Some(&token()),
+            with_source.clone(),
+            CallOptions::new(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "unimplemented");
+    assert_eq!(error.message, "sip_source_call_id is not supported");
+    // ... and ahead of request validation: the request is otherwise complete.
+    let mut minimal = pb::CreateSipParticipantRequest {
+        sip_source_call_id: "SCL_forwarded".into(),
+        ..Default::default()
+    };
+    upgrade(&mut minimal);
+    let error = gateway
+        .create_wire(
+            Some(&token()),
+            WireValue::from_message(minimal),
+            CallOptions::new(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "unimplemented");
+    assert_eq!(rooms.0.load(Ordering::SeqCst), 0);
+}
 #[test]
 fn timeout_call_policy_no_generic_three_second_override_or_retry() {
     let now = Instant::now();

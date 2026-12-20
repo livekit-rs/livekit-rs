@@ -49,6 +49,19 @@ fn validated(result: domain::ValidationResult) -> Result<()> {
     }
     result.hard.map_or(Ok(()), |error| Err(invalid(error)))
 }
+/// Upstream declares the sensitive-input RPCs as LiveKit Cloud only and returns
+/// `psrpc.ErrUnimplemented` straight after the request decodes: no grant, no store
+/// (pkg/service/sip.go:811-821).
+fn sensitive_input_unimplemented<T>(codec: Codec, body: &[u8]) -> Result<Response>
+where
+    T: prost::Message + prost::Name + Default,
+{
+    let _: T = decode(codec, body)?;
+    Err(TwirpError::new(
+        Code::Unimplemented,
+        "method is not implemented",
+    ))
+}
 // Preserve the fixed Go validator's nil dereference recovery behavior. Nil
 // catalog entries remain legal in ordinary list/Get responses, not conflicts.
 fn conflict_trunks(
@@ -170,7 +183,8 @@ where
 
 /// The fixed 14 configuration methods use decode → SIP admin → catalog ready →
 /// exact method validation and store effects. Call/transfer are not implemented
-/// here: the public dispatcher invokes their actual state-aware SIP gateway.
+/// here: the public dispatcher invokes their actual state-aware SIP gateway. The
+/// three sensitive-input methods are declared upstream and answer its sentinel.
 pub async fn call(
     catalog: Option<&SipCatalog>,
     auth: Option<&VerifiedToken>,
@@ -557,6 +571,15 @@ pub async fn call(
                 info.wire.encode_to_vec(),
             ))
         }
+        "StartSIPSensitiveInput" => {
+            sensitive_input_unimplemented::<pb::StartSipSensitiveInputRequest>(codec, body)
+        }
+        "StopSIPSensitiveInput" => {
+            sensitive_input_unimplemented::<pb::StopSipSensitiveInputRequest>(codec, body)
+        }
+        "ListSIPSensitiveInputs" => {
+            sensitive_input_unimplemented::<pb::ListSipSensitiveInputsRequest>(codec, body)
+        }
         _ => Err(TwirpError::new(Code::BadRoute, "no handler for method")),
     }
 }
@@ -591,7 +614,14 @@ mod tests {
         auth.extra.sip.admin = true;
         let mut covered = 0;
         for &method in SIP_METHODS {
-            if matches!(method, "CreateSIPParticipant" | "TransferSIPParticipant") {
+            if matches!(
+                method,
+                "CreateSIPParticipant"
+                    | "TransferSIPParticipant"
+                    | "StartSIPSensitiveInput"
+                    | "StopSIPSensitiveInput"
+                    | "ListSIPSensitiveInputs"
+            ) {
                 continue;
             }
             for (codec, body) in [(Codec::Json, &b"{}"[..]), (Codec::Protobuf, &b""[..])] {
@@ -629,6 +659,57 @@ mod tests {
             covered += 1;
         }
         assert_eq!(covered, 14);
+    }
+
+    #[tokio::test]
+    async fn sensitive_input_methods_decode_then_answer_upstream_sentinel() {
+        let mut admin = VerifiedToken::default();
+        admin.extra.sip.admin = true;
+        for method in [
+            "StartSIPSensitiveInput",
+            "StopSIPSensitiveInput",
+            "ListSIPSensitiveInputs",
+        ] {
+            for (codec, body) in [(Codec::Json, &b"{}"[..]), (Codec::Protobuf, &b""[..])] {
+                // No token, a token with no grants and a SIP admin all answer the sentinel: the
+                // handlers check neither permission nor catalog, and no catalog is needed.
+                for case in [None, Some(&VerifiedToken::default()), Some(&admin)] {
+                    let error = call(None, case, method, codec, body).await.unwrap_err();
+                    assert_eq!(
+                        (error.code, error.msg.as_str()),
+                        (Code::Unimplemented, "method is not implemented"),
+                        "{method} {codec:?}"
+                    );
+                }
+            }
+            // The twirp gateway decodes before the handler runs, so an undecodable body keeps
+            // its own error class instead of being swallowed by the sentinel.
+            for (codec, body) in [(Codec::Json, &b"[]"[..]), (Codec::Protobuf, &[255u8][..])] {
+                assert_eq!(
+                    call(None, None, method, codec, body)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    Code::Malformed,
+                    "{method} {codec:?}"
+                );
+            }
+        }
+        // The three arms sit before the fallback, so an undeclared method still answers
+        // bad_route: registering them cannot widen the dispatcher into a catch-all 501.
+        assert_eq!(
+            call(
+                None,
+                Some(&admin),
+                "ListSIPSensitiveInputz",
+                Codec::Json,
+                &b"{}"[..]
+            )
+            .await
+            .unwrap_err()
+            .code,
+            Code::BadRoute,
+        );
     }
     #[tokio::test]
     async fn calls_retain_original_preflight_and_do_not_fabricate_worker_success() {

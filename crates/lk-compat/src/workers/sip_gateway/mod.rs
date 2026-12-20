@@ -58,6 +58,14 @@ impl SipGateway {
         mut options: CallOptions,
     ) -> Result<WireValue<pb::SipParticipantInfo>, RpcError> {
         call_permission(auth)?;
+        // Upstream keeps the field in the schema and refuses it right after the call
+        // grant, ahead of the trunk load and request validation (pkg/service/sip.go:651-657).
+        if !value.message.sip_source_call_id.is_empty() {
+            return Err(RpcError::new(
+                "unimplemented",
+                "sip_source_call_id is not supported",
+            ));
+        }
         let catalog = self.catalog.as_ref().ok_or_else(disconnected)?;
         upgrade(&mut value.message);
         let call_id = rtc_core::ids::new_sid("SCL_");

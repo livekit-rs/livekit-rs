@@ -76,6 +76,15 @@ service SIP {
 
   rpc CreateSIPParticipant(CreateSIPParticipantRequest) returns (SIPParticipantInfo);
   rpc TransferSIPParticipant(TransferSIPParticipantRequest) returns (TransferSIPParticipantResponse);
+
+  // LiveKit Cloud only. Requires SIP `call` permission. While a call has a sensitive input, the
+  // caller's voice is silenced and their keypad digits reach only participants that can receive
+  // SC_CALL_INPUT.
+  rpc StartSIPSensitiveInput(StartSIPSensitiveInputRequest) returns (SensitiveInputInfo);
+  // LiveKit Cloud only. Requires SIP `call` permission.
+  rpc StopSIPSensitiveInput(StopSIPSensitiveInputRequest) returns (StopSensitiveInputResponse);
+  // LiveKit Cloud only. Requires SIP `call` permission.
+  rpc ListSIPSensitiveInputs(ListSIPSensitiveInputsRequest) returns (ListSensitiveInputsResponse);
 }
 
 enum SIPStatusCode {
@@ -848,7 +857,17 @@ message CreateSIPParticipantRequest {
     (logger.redact_format) = "<redacted ({{ .Size }} bytes)>"
   ];
   optional Destination destination = 22;
-  // NEXT ID: 28
+
+  // cloud only
+  // LiveKit SIP call ID (SCL_[...]) of a live inbound call in the same project.
+  // This is the ID that LiveKit assigns to the call (sip_call_id on
+  // SIPParticipantInfo), not the SIP Call-ID header from the provider. It is
+  // used for forwarding an inbound call, while keeping the original caller's ID
+  // as the caller ID of this new call.
+  // If sip_from_header is set, its user must match the caller's number. If not,
+  // the caller's number is used.
+  string sip_source_call_id = 29 [(logger.name) = "sipSourceCallID"];
+  // NEXT ID: 30
 }
 
 message SIPParticipantInfo {
@@ -949,6 +968,22 @@ message SIPTransferInfo {
   SIPTransferReason reason = 9;
 
   // NEXT ID: 10
+}
+
+message StartSIPSensitiveInputRequest {
+  // SIPParticipantInfo.sip_call_id or the sip.callID participant attribute.
+  string sip_call_id = 1 [(logger.name) = "sipCallID"];
+}
+
+message StopSIPSensitiveInputRequest {
+  // SIPParticipantInfo.sip_call_id or the sip.callID participant attribute.
+  string sip_call_id = 1 [(logger.name) = "sipCallID"];
+  string sensitive_input_id = 2 [(logger.name) = "sensitiveInputID"];
+}
+
+message ListSIPSensitiveInputsRequest {
+  // SIPParticipantInfo.sip_call_id or the sip.callID participant attribute.
+  string sip_call_id = 1 [(logger.name) = "sipCallID"];
 }
 
 message SIPUri {

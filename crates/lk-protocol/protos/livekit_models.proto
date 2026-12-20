@@ -1005,3 +1005,13 @@ message SubscribedAudioCodec {
   string codec = 1;
   bool enabled = 2;
 }
+
+message SensitiveInputInfo {
+  string sensitive_input_id = 1 [(logger.name) = "sensitiveInputID"];
+}
+
+message StopSensitiveInputResponse {}
+
+message ListSensitiveInputsResponse {
+  repeated SensitiveInputInfo sensitive_inputs = 1;
+}

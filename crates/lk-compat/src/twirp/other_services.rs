@@ -73,6 +73,9 @@ typed_methods!(SIP_METHODS, decode_sip, {
     "DeleteSIPDispatchRule" => DeleteSipDispatchRuleRequest,
     "CreateSIPParticipant" => CreateSipParticipantRequest,
     "TransferSIPParticipant" => TransferSipParticipantRequest,
+    "StartSIPSensitiveInput" => StartSipSensitiveInputRequest,
+    "StopSIPSensitiveInput" => StopSipSensitiveInputRequest,
+    "ListSIPSensitiveInputs" => ListSipSensitiveInputsRequest,
 });
 
 type Auth<'a> = Option<&'a VerifiedToken>;
@@ -235,7 +238,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_thirty_routes_decode_their_request_before_service_auth() {
+    async fn all_thirty_three_routes_decode_their_request_before_service_auth() {
         let (state, net) = test_state().await;
         let mut auth = VerifiedToken::default();
         auth.grants.video.room_record = true;
@@ -247,12 +250,20 @@ mod tests {
             (INGRESS_METHODS, Service::Ingress, "ingress"),
             (SIP_METHODS, Service::Sip, "sip"),
         ];
-        assert_eq!(services.iter().map(|(m, _, _)| m.len()).sum::<usize>(), 30);
+        assert_eq!(services.iter().map(|(m, _, _)| m.len()).sum::<usize>(), 33);
         for &(methods, call, label) in services {
             for method in methods {
-                // Transfer has explicit missing-field preflight before grants.
+                // Transfer has explicit missing-field preflight before grants. The
+                // LiveKit-Cloud-only sensitive-input RPCs answer their sentinel before any
+                // grant check, so even a token-less request reaches 501 rather than 401.
+                let unimplemented = matches!(
+                    *method,
+                    "StartSIPSensitiveInput" | "StopSIPSensitiveInput" | "ListSIPSensitiveInputs"
+                );
                 let empty_code = if *method == "TransferSIPParticipant" {
                     Code::InvalidArgument
+                } else if unimplemented {
+                    Code::Unimplemented
                 } else {
                     Code::Unauthenticated
                 };
@@ -274,6 +285,9 @@ mod tests {
                     if *method == "TransferSIPParticipant" {
                         assert_eq!(error.code, Code::InvalidArgument);
                         assert_eq!(error.msg, "Missing room name");
+                    } else if unimplemented {
+                        assert_eq!(error.code, Code::Unimplemented, "{method}");
+                        assert_eq!(error.msg, "method is not implemented");
                     } else {
                         assert_eq!(error.code, Code::Internal, "{method}");
                         assert_eq!(error.msg, format!("{label} not connected (redis required)"));
@@ -911,6 +925,51 @@ mod http_integration_tests {
         }
 
         server.abort();
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    #[tokio::test]
+    async fn sensitive_input_routes_answer_unimplemented_over_http() {
+        let (state, net) = test_state().await;
+        let jwt = make_sip_jwt();
+        for method in [
+            "StartSIPSensitiveInput",
+            "StopSIPSensitiveInput",
+            "ListSIPSensitiveInputs",
+        ] {
+            let (status, json) =
+                invoke_service(&state, "livekit.SIP", method, &jwt, serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{method}");
+            assert_eq!(json["code"].as_str(), Some("unimplemented"), "{method}");
+            assert_eq!(
+                json["msg"].as_str(),
+                Some("method is not implemented"),
+                "{method}"
+            );
+            // Upstream's middleware accepts a missing Authorization header and these handlers
+            // check no grant, so the sentinel is reachable without credentials.
+            let resp = crate::http::router(state.clone())
+                .oneshot(
+                    Request::post(format!("/twirp/livekit.SIP/{method}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "{method}");
+        }
+        // Adding the routes must not widen bad_route into a catch-all 501.
+        let (status, _) = invoke_service(
+            &state,
+            "livekit.SIP",
+            "ListSIPSensitiveInputz",
+            &jwt,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         state.manager().close_all().await;
         net.shutdown();
     }
