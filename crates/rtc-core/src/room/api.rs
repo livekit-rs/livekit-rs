@@ -317,6 +317,12 @@ impl Room {
                     crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone());
                 self.signal(&sid, SignalEvent::ClaimsChanged(Box::new(claims)));
             }
+            // `SetPermission` fans out `OnParticipantUpdate`, and the room's listener is what marks the
+            // proxy (`room.go:2140` → `:1271` with `MarkDirty(false)`), so a rewritten permission reaches
+            // the stored record and the client push on the room's own cadence. `false` because Go's site
+            // is not the immediate one: `api_update_metadata` below is the `MarkDirty(true)` shape, and
+            // `refresh_room_update` re-anchors the window from the last changed push.
+            self.mark_room_dirty(false, now);
         }
         self.participants
             .get_mut(&sid)

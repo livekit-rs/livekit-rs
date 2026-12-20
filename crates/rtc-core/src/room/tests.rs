@@ -7427,6 +7427,8 @@ mod num_participants_visibility;
 
 mod room_update_interval;
 
+mod permission_hidden_room_update;
+
 mod join_published_room;
 
 mod resume_published_room;
