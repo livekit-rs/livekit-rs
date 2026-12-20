@@ -185,9 +185,10 @@ pub async fn call(
             let catalog = ready(catalog, auth)?;
             validated(domain::validate_create_inbound(&request))?;
             let mut info = request.trunk.unwrap();
-            // Source refuses a URI before it will look at other trunks (pkg/service/sip.go:141):
-            // the number can never match an inbound call, and once stored it collides with every
-            // trunk that shares it.
+            // Source normalizes what it is about to store and only then refuses a URI
+            // (pkg/service/sip.go:140-141): the number can never match an inbound call, and once
+            // stored it collides with every trunk that shares it.
+            info.numbers = domain::normalize_numbers(&info.numbers);
             domain::validate_inbound_numbers_no_uri(&info.numbers, &[]).map_err(invalid)?;
             let mut existing = conflict_trunks(
                 inbound_all(
@@ -234,7 +235,7 @@ pub async fn call(
             ))
         }
         "UpdateSIPInboundTrunk" => {
-            let request: pb::UpdateSipInboundTrunkRequest = decode(codec, body)?;
+            let mut request: pb::UpdateSipInboundTrunkRequest = decode(codec, body)?;
             let request_wire = request_source(codec, body, &request)?;
             let catalog = ready(catalog, auth)?;
             validated(domain::validate_update_inbound(&request))?;
@@ -243,13 +244,19 @@ pub async fn call(
                 .await
                 .map_err(store_error)?
                 .ok_or_else(|| TwirpError::internal("Internal service panic"))?;
+            // Both lists are normalized before anything is compared (pkg/service/sip.go:217-219),
+            // so a Remove finds the entry that is really stored and the URI exemption below sees
+            // the same values on both sides.
+            let mut previous = existing.value.clone();
+            previous.numbers = domain::normalize_numbers(&previous.numbers);
+            domain::normalize_inbound_update(&mut request);
             let (info, result) =
-                domain::apply_inbound_request(&request, &existing).map_err(domain_error)?;
+                domain::apply_inbound_request(&request, &previous).map_err(domain_error)?;
             validated(result)?;
-            // Source runs the same gate after the update is applied and exempts the numbers the
-            // trunk already stores (pkg/service/sip.go:232), so an old URI-bearing trunk stays
-            // editable while a new URI is refused.
-            domain::validate_inbound_numbers_no_uri(&info.numbers, &existing.numbers)
+            // The same gate runs after the update is applied and exempts the numbers the trunk
+            // already stores (pkg/service/sip.go:232), so an old URI-bearing trunk stays editable
+            // while a new URI is refused.
+            domain::validate_inbound_numbers_no_uri(&info.numbers, &previous.numbers)
                 .map_err(invalid)?;
             let mut trunks = conflict_trunks(
                 inbound_all(
@@ -781,7 +788,7 @@ mod uri_gate_tests {
     // Each leg takes its own database: the list legs read the whole keyspace and libtest runs
     // them in parallel. The indexes stay inside Redis's default 0..15 and off both the shared
     // base index and the 9-12 band the ingress gateway legs reserve.
-    async fn owned_catalog(db: u8) -> SipCatalog {
+    pub(super) async fn owned_catalog(db: u8) -> SipCatalog {
         assert!(
             matches!(
                 std::env::var("WORKERS_REDIS_ISOLATED").as_deref(),
@@ -805,12 +812,12 @@ mod uri_gate_tests {
             .await
             .unwrap()
     }
-    fn admin() -> VerifiedToken {
+    pub(super) fn admin() -> VerifiedToken {
         let mut auth = VerifiedToken::default();
         auth.extra.sip.admin = true;
         auth
     }
-    fn trunk(id: &str, numbers: &[&str]) -> pb::SipInboundTrunkInfo {
+    pub(super) fn trunk(id: &str, numbers: &[&str]) -> pb::SipInboundTrunkInfo {
         pb::SipInboundTrunkInfo {
             sip_trunk_id: id.into(),
             numbers: numbers.iter().map(|n| n.to_string()).collect(),
@@ -823,7 +830,7 @@ mod uri_gate_tests {
             .unwrap();
         pb::SipInboundTrunkInfo::decode(&bytes[..]).unwrap()
     }
-    async fn create(
+    pub(super) async fn create(
         catalog: &SipCatalog,
         auth: &VerifiedToken,
         info: pb::SipInboundTrunkInfo,
@@ -838,7 +845,7 @@ mod uri_gate_tests {
         )
         .await
     }
-    async fn update(
+    pub(super) async fn update(
         catalog: &SipCatalog,
         auth: &VerifiedToken,
         id: &str,
@@ -857,7 +864,7 @@ mod uri_gate_tests {
         )
         .await
     }
-    fn add(numbers: &[&str]) -> pb::update_sip_inbound_trunk_request::Action {
+    pub(super) fn add(numbers: &[&str]) -> pb::update_sip_inbound_trunk_request::Action {
         pb::update_sip_inbound_trunk_request::Action::Update(pb::SipInboundTrunkUpdate {
             numbers: Some(pb::ListUpdate {
                 add: numbers.iter().map(|n| n.to_string()).collect(),
@@ -901,27 +908,29 @@ mod uri_gate_tests {
     async fn a_create_accepts_every_non_uri_number_shape() {
         let catalog = owned_catalog(2).await;
         let auth = admin();
+        // `stored` is what the oracle keeps: the URI gate is independent of normalization, which
+        // rewrites only the one shape whose characters it recognizes.
         let shapes = [
-            "+",
-            "*",
-            "+abc",
-            "1.555.123.4569",
-            "＋１５５５",
-            "\t+15550009992",
-            "1 (555) 011 002",
-            "",
+            ("+", "+"),
+            ("*", "*"),
+            ("+abc", "+abc"),
+            ("1.555.123.4569", "1.555.123.4569"),
+            ("＋１５５５", "＋１５５５"),
+            ("\t+15550009992", "\t+15550009992"),
+            ("1 (555) 011 002", "+1555011002"),
+            ("", ""),
         ];
-        for number in shapes {
+        for (number, stored) in shapes {
             let response = create(&catalog, &auth, trunk("", &[number])).await.unwrap();
             let echoed = payload(response).await;
-            assert_eq!(echoed.numbers, [number], "{number:?}");
+            assert_eq!(echoed.numbers, [stored], "{number:?}");
             assert!(echoed.sip_trunk_id.starts_with("ST_"));
-            let stored = catalog
+            let kept = catalog
                 .load_inbound_preserved(&echoed.sip_trunk_id)
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(stored.numbers, [number], "{number:?} stored");
+            assert_eq!(kept.numbers, [stored], "{number:?} stored");
         }
         assert_eq!(
             catalog
@@ -1009,5 +1018,206 @@ mod uri_gate_tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.numbers, echoed.numbers);
+    }
+}
+
+#[cfg(test)]
+mod write_norm_tests {
+    use super::uri_gate_tests::{add, admin, create, owned_catalog, trunk, update};
+    use super::*;
+    use prost::Message;
+
+    async fn echoed<T: Message + Default>(response: Result<Response>) -> T {
+        let bytes = axum::body::to_bytes(response.unwrap().into_body(), 1 << 20)
+            .await
+            .unwrap();
+        T::decode(&bytes[..]).unwrap()
+    }
+    fn set(numbers: &[&str]) -> pb::update_sip_inbound_trunk_request::Action {
+        pb::update_sip_inbound_trunk_request::Action::Update(pb::SipInboundTrunkUpdate {
+            numbers: Some(pb::ListUpdate {
+                set: numbers.iter().map(|n| n.to_string()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+    fn remove(numbers: &[&str]) -> pb::update_sip_inbound_trunk_request::Action {
+        pb::update_sip_inbound_trunk_request::Action::Update(pb::SipInboundTrunkUpdate {
+            numbers: Some(pb::ListUpdate {
+                remove: numbers.iter().map(|n| n.to_string()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    // Explicit external-service tests, not silently skipped inside a passing test. Each leg owns a
+    // database, and the create leg deletes between cases exactly as the §S2 battery did: the
+    // conflict validator would otherwise refuse a later trunk that normalizes onto an earlier one.
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_create_stores_gos_normalized_numbers() {
+        let catalog = owned_catalog(5).await;
+        let auth = admin();
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["5551234567"], &["+5551234567"]),
+            (&["+1 (555) 123-4567"], &["+15551234567"]),
+            (&["  1 555 123 4568  "], &["+15551234568"]),
+            (&["1"], &["+1"]),
+            (
+                &[
+                    "5551234570",
+                    "+15551234570",
+                    "1 (555) 123-4570",
+                    "+15551234570",
+                ],
+                &["+5551234570", "+15551234570"],
+            ),
+            (
+                &["+15550009994", "(555) 000-9994", "+15550009995"],
+                &["+15550009994", "+5550009994", "+15550009995"],
+            ),
+            // The §S2 clauses where the rule changes nothing, so a widened rule is still visible.
+            (&["+15551234567"], &["+15551234567"]),
+            (
+                &["+15550000002", "+15550000001"],
+                &["+15550000002", "+15550000001"],
+            ),
+            (&["1.555.123.4569"], &["1.555.123.4569"]),
+            (&["+abc"], &["+abc"]),
+            (&["＋１５５５"], &["＋１５５５"]),
+            (&["\t+15550009992"], &["\t+15550009992"]),
+            (&["+1\u{a0}5550009993"], &["+1\u{a0}5550009993"]),
+            (&["++15550009991"], &["++15550009991"]),
+            (&["+"], &["+"]),
+            (&["*"], &["*"]),
+            (&[""], &[""]),
+        ];
+        for &(input, want) in cases {
+            let echoed: pb::SipInboundTrunkInfo =
+                echoed(create(&catalog, &auth, trunk("", input)).await).await;
+            assert_eq!(echoed.numbers, want, "{input:?} echo");
+            let stored = catalog
+                .load_inbound_preserved(&echoed.sip_trunk_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.numbers, want, "{input:?} stored");
+            catalog.delete_trunk(&echoed.sip_trunk_id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_patch_normalizes_every_numbers_list() {
+        let catalog = owned_catalog(6).await;
+        let auth = admin();
+        let created = echoed::<pb::SipInboundTrunkInfo>(
+            create(&catalog, &auth, trunk("", &["+15550011001"])).await,
+        )
+        .await;
+        let id = created.sip_trunk_id;
+        // The §S11 sequence on one trunk: set, add with a duplicate, remove by the raw spelling of
+        // a normalized entry, then a set whose order the oracle preserved.
+        for (action, want) in [
+            (set(&["+15550011002"]), vec!["+15550011002".to_string()]),
+            (
+                add(&["+15550011002", "1 (555) 011 002"]),
+                vec!["+15550011002".into(), "+1555011002".into()],
+            ),
+            (
+                remove(&["1(555) 011-002"]),
+                vec!["+15550011002".to_string()],
+            ),
+            (
+                set(&["1 (555) 011 006", "+15550011006"]),
+                vec!["+1555011006".into(), "+15550011006".into()],
+            ),
+        ] {
+            let echoed =
+                echoed::<pb::SipInboundTrunkInfo>(update(&catalog, &auth, &id, action).await).await;
+            assert_eq!(echoed.numbers, want);
+            let stored = catalog.load_inbound_preserved(&id).await.unwrap().unwrap();
+            assert_eq!(stored.numbers, want, "stored after {want:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_replace_normalizes_the_request_numbers() {
+        let catalog = owned_catalog(7).await;
+        let auth = admin();
+        let created = echoed::<pb::SipInboundTrunkInfo>(
+            create(&catalog, &auth, trunk("", &["+15550011001"])).await,
+        )
+        .await;
+        let id = created.sip_trunk_id;
+        let replacement = pb::SipInboundTrunkInfo {
+            numbers: vec![
+                "1 (555) 011 007".into(),
+                "1(555)011-007".into(),
+                "+15550011001".into(),
+            ],
+            allowed_numbers: vec!["1 (555) 222-3333".into()],
+            ..Default::default()
+        };
+        let echoed = echoed::<pb::SipInboundTrunkInfo>(
+            update(
+                &catalog,
+                &auth,
+                &id,
+                pb::update_sip_inbound_trunk_request::Action::Replace(replacement),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(echoed.numbers, vec!["+1555011007", "+15550011001"]);
+        let stored = catalog.load_inbound_preserved(&id).await.unwrap().unwrap();
+        assert_eq!(stored.numbers, echoed.numbers);
+        assert_eq!(stored.allowed_numbers, ["1 (555) 222-3333"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn normalization_stays_off_the_surfaces_go_leaves_raw() {
+        let catalog = owned_catalog(8).await;
+        let auth = admin();
+        let raw = ["+1 (555) 999-8888", "bob@example.com", "  555 999 8888  "];
+        let outbound = pb::SipOutboundTrunkInfo {
+            address: "203.0.113.20".into(),
+            numbers: raw.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        let request = pb::CreateSipOutboundTrunkRequest {
+            trunk: Some(outbound),
+        };
+        let response = call(
+            Some(&catalog),
+            Some(&auth),
+            "CreateSIPOutboundTrunk",
+            Codec::Protobuf,
+            &request.encode_to_vec(),
+        )
+        .await;
+        let outbound: pb::SipOutboundTrunkInfo = echoed(response).await;
+        assert_eq!(
+            outbound.numbers, raw,
+            "outbound numbers are not an inbound axis"
+        );
+        let inbound = pb::SipInboundTrunkInfo {
+            numbers: vec!["+15550005100".into()],
+            allowed_numbers: vec!["1 (555) 222-3333".into()],
+            ..Default::default()
+        };
+        let created: pb::SipInboundTrunkInfo = echoed(create(&catalog, &auth, inbound).await).await;
+        assert_eq!(created.numbers, ["+15550005100"]);
+        assert_eq!(created.allowed_numbers, ["1 (555) 222-3333"]);
+        let stored = catalog
+            .load_inbound_preserved(&created.sip_trunk_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.allowed_numbers, ["1 (555) 222-3333"]);
     }
 }

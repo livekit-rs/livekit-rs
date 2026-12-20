@@ -338,6 +338,145 @@ fn post_load_apply_preserves_typed_psrpc_error_origin_and_does_not_mutate_store_
     assert_eq!(original.numbers, vec!["+123"]);
 }
 #[test]
+fn write_paths_store_gos_normalized_numbers() {
+    // The six §S2 clauses the oracle rewrote, plus dedupe and order: normalization is a write
+    // rule, so the stored list is the normalized one.
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["5551234567"], &["+5551234567"]),
+        (&["+1 (555) 123-4567"], &["+15551234567"]),
+        (&["  1 555 123 4568  "], &["+15551234568"]),
+        (&["1"], &["+1"]),
+        (
+            &[
+                "5551234570",
+                "+15551234570",
+                "1 (555) 123-4570",
+                "+15551234570",
+            ],
+            &["+5551234570", "+15551234570"],
+        ),
+        (
+            &["+15550009994", "(555) 000-9994", "+15550009995"],
+            &["+15550009994", "+5550009994", "+15550009995"],
+        ),
+        // §S2 clauses where the rule is a no-op, kept here so the gate cannot widen.
+        (&["+15551234567"], &["+15551234567"]),
+        (
+            &["+15550000002", "+15550000001"],
+            &["+15550000002", "+15550000001"],
+        ),
+        (&["1.555.123.4569"], &["1.555.123.4569"]),
+        (&["+abc"], &["+abc"]),
+        (&["＋１５５５"], &["＋１５５５"]),
+        (&["\t+15550009992"], &["\t+15550009992"]),
+        (&["+1\u{a0}5550009993"], &["+1\u{a0}5550009993"]),
+        (&["++15550009991"], &["++15550009991"]),
+        (&["+"], &["+"]),
+        (&["*"], &["*"]),
+        (&[""], &[""]),
+        (&[], &[]),
+    ];
+    for &(input, want) in cases {
+        let input: Vec<String> = input.iter().map(|v| (*v).to_string()).collect();
+        let want: Vec<String> = want.iter().map(|v| (*v).to_string()).collect();
+        assert_eq!(normalize_numbers(&input), want, "{input:?}");
+    }
+}
+#[test]
+fn only_the_inbound_numbers_list_is_normalized() {
+    // §S5: outbound numbers, trunk allowed_numbers and dispatch inbound_numbers stay verbatim, so
+    // the write rule must not reach past the one field Go normalizes.
+    let mut request = pb::UpdateSipInboundTrunkRequest {
+        sip_trunk_id: "ST_fixture".into(),
+        action: Some(pb::update_sip_inbound_trunk_request::Action::Update(
+            pb::SipInboundTrunkUpdate {
+                numbers: Some(pb::ListUpdate {
+                    set: vec!["1 (555) 011 006".into(), "+15550011006".into()],
+                    add: vec!["1(555)011-002".into()],
+                    remove: vec!["1 (555) 011 003".into()],
+                    ..Default::default()
+                }),
+                allowed_numbers: Some(pb::ListUpdate {
+                    add: vec!["1 (555) 222-3333".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )),
+    };
+    normalize_inbound_update(&mut request);
+    let pb::update_sip_inbound_trunk_request::Action::Update(diff) =
+        request.action.as_ref().unwrap()
+    else {
+        unreachable!()
+    };
+    let numbers = diff.numbers.as_ref().unwrap();
+    assert_eq!(numbers.set, vec!["+1555011006", "+15550011006"]);
+    assert_eq!(numbers.add, vec!["+1555011002"]);
+    assert_eq!(numbers.remove, vec!["+1555011003"]);
+    assert_eq!(
+        diff.allowed_numbers.as_ref().unwrap().add,
+        ["1 (555) 222-3333"]
+    );
+    let mut replace = pb::UpdateSipInboundTrunkRequest {
+        sip_trunk_id: "ST_fixture".into(),
+        action: Some(pb::update_sip_inbound_trunk_request::Action::Replace(
+            pb::SipInboundTrunkInfo {
+                sip_trunk_id: "ST_fixture".into(),
+                numbers: vec!["1 (555) 011 007".into(), "1(555)011-007".into()],
+                allowed_numbers: vec!["1 (555) 222-3333".into()],
+                ..Default::default()
+            },
+        )),
+    };
+    normalize_inbound_update(&mut replace);
+    let pb::update_sip_inbound_trunk_request::Action::Replace(info) =
+        replace.action.as_ref().unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(info.numbers, ["+1555011007"]);
+    assert_eq!(info.allowed_numbers, ["1 (555) 222-3333"]);
+}
+#[test]
+fn a_remove_finds_an_entry_stored_raw_by_an_older_engine() {
+    // Go :217-219 normalizes the loaded record and the request, which is what lets a patch drop a
+    // number an earlier engine stored unnormalized.
+    let stored = pb::SipInboundTrunkInfo {
+        sip_trunk_id: "ST_fixture".into(),
+        numbers: vec!["1 (555) 011 002".into(), "+15550011009".into()],
+        allowed_addresses: vec!["192.0.2.0/24".into()],
+        ..Default::default()
+    };
+    let mut previous = stored.clone();
+    previous.numbers = normalize_numbers(&previous.numbers);
+    assert_eq!(previous.numbers, vec!["+1555011002", "+15550011009"]);
+    let mut request = pb::UpdateSipInboundTrunkRequest {
+        sip_trunk_id: "ST_fixture".into(),
+        action: Some(pb::update_sip_inbound_trunk_request::Action::Update(
+            pb::SipInboundTrunkUpdate {
+                numbers: Some(pb::ListUpdate {
+                    remove: vec!["1(555)011-002".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )),
+    };
+    normalize_inbound_update(&mut request);
+    let (value, result) = apply_inbound_request(&request, &previous).unwrap();
+    assert!(result.ok());
+    assert_eq!(value.numbers, ["+15550011009"]);
+    // Normalization can never create or destroy a URI shape, so the §F1 exemption keeps working for
+    // a record that predates the rule.
+    let stored = "alice6r@example.com".to_string();
+    assert_eq!(
+        normalize_numbers(std::slice::from_ref(&stored)),
+        std::slice::from_ref(&stored)
+    );
+}
+
+#[test]
 fn inbound_uri_numbers_are_refused_with_gos_text() {
     // Every clause is the shape §S2 measured against the pinned v1.14.1 oracle.
     for (number, want) in [
@@ -407,12 +546,16 @@ fn a_uri_the_trunk_already_stores_stays_editable() {
     // Source exempts the numbers already on the record (sip.go:299-306) so an old trunk can be
     // renamed; the exemption is a literal match, not a normalized one.
     let stored = "alice6r@example.com".to_string();
+    let plain = "＋１５５５".to_string();
     assert_eq!(
-        validate_inbound_numbers_no_uri(&[stored.clone()], &[stored.clone()]),
+        validate_inbound_numbers_no_uri(
+            std::slice::from_ref(&stored),
+            std::slice::from_ref(&stored)
+        ),
         Ok(())
     );
     assert_eq!(
-        validate_inbound_numbers_no_uri(&[stored.clone(), "＋１５５５".into()], &[stored.clone()]),
+        validate_inbound_numbers_no_uri(&[stored.clone(), plain], std::slice::from_ref(&stored)),
         Ok(())
     );
     assert!(validate_inbound_numbers_no_uri(&["Alice6r@example.com".into()], &[stored]).is_err());

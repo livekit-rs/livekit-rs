@@ -246,6 +246,39 @@ fn update_media(
     upgrade_media(media, *legacy);
     *legacy = media.as_ref().and_then(|m| m.encryption).unwrap_or(0);
 }
+/// Go `normalizeNumbers` (pkg/service/sip.go:257). Every entry goes through the normalization the
+/// matcher already applies, and the first occurrence of a normalized value wins. An empty list is
+/// left alone, which is what keeps a `Remove`-only patch from inventing an empty `Set`.
+pub fn normalize_numbers(numbers: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(numbers.len());
+    for number in numbers {
+        let number = normalize_number(number);
+        if !out.contains(&number) {
+            out.push(number);
+        }
+    }
+    out
+}
+
+/// Go `normalizeInboundTrunkUpdate` (pkg/service/sip.go:276). Without it a `Remove` cannot find an
+/// entry that was stored in its normalized form. Only `numbers` is touched: `allowed_numbers`,
+/// outbound numbers and dispatch `inbound_numbers` are surfaces Go leaves verbatim.
+pub fn normalize_inbound_update(request: &mut pb::UpdateSipInboundTrunkRequest) {
+    match request.action.as_mut() {
+        Some(pb::update_sip_inbound_trunk_request::Action::Replace(info)) => {
+            info.numbers = normalize_numbers(&info.numbers)
+        }
+        Some(pb::update_sip_inbound_trunk_request::Action::Update(diff)) => {
+            if let Some(update) = diff.numbers.as_mut() {
+                update.set = normalize_numbers(&update.set);
+                update.add = normalize_numbers(&update.add);
+                update.remove = normalize_numbers(&update.remove);
+            }
+        }
+        None => {}
+    }
+}
+
 /// Go `isSIPURINumber` (pkg/service/sip.go:289). Inbound numbers are matched against the user
 /// part of the called URI, so a number stored as a URI can never route a call.
 fn is_sip_uri_number(number: &str) -> bool {
