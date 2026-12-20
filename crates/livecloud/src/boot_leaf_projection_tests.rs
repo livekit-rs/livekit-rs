@@ -322,7 +322,7 @@ fn psrpc_compression_leaves_project_once_for_both_buses() {
 
 #[test]
 fn ingress_leaves_project_into_the_worker_ingress_config() {
-    let got = worker_ingress_config(&official(&[], &Env::default()).ingress);
+    let got = worker_ingress_config(&official(&[], &Env::default()).ingress, &default_limits());
     assert_eq!(
         (String::new(), String::new(), false),
         (
@@ -332,9 +332,13 @@ fn ingress_leaves_project_into_the_worker_ingress_config() {
         ),
         "C98B2-13 Go declares no ingress defaults (config.go:490-492)"
     );
-
+    // SPEC-0079 U2 F5: CreateIngress/UpdateIngress run CheckConnectLimits, so the limit leaves must
+    // reach the ingress worker too, not only the join path.
     let body = "ingress:\n  rtmp_base_url: rtmp://ingress.local/live\n  whip_base_url: https://ingress.local/w/h\n  enable_udp_url_pull: true\n";
-    let got = worker_ingress_config(&official(&yaml(body), &Env::default()).ingress);
+    let got = worker_ingress_config(
+        &official(&yaml(body), &Env::default()).ingress,
+        &default_limits(),
+    );
     assert_eq!(
         (
             "rtmp://ingress.local/live",
@@ -356,7 +360,7 @@ fn ingress_leaves_project_into_the_worker_ingress_config() {
         ],
         &Env::default(),
     );
-    let got = worker_ingress_config(&flags.ingress);
+    let got = worker_ingress_config(&flags.ingress, &default_limits());
     assert_eq!(
         "rtmp://flag.local/live", got.rtmp_base_url,
         "C98B2-15 the generated flag must project"
@@ -368,11 +372,38 @@ fn ingress_leaves_project_into_the_worker_ingress_config() {
     );
 
     let env = Env::from_pairs([("LIVEKIT_INGRESS_ENABLE_UDP_URL_PULL", "true")]);
-    let got = worker_ingress_config(&official(&[], &env).ingress);
+    let got = worker_ingress_config(&official(&[], &env).ingress, &default_limits());
     assert!(
         got.enable_udp_url_pull,
         "C98B2-15b the UDP opt-in env leaf must project"
     );
+}
+
+#[test]
+fn limit_leaves_project_into_the_worker_ingress_config() {
+    // F5: the same normalized `limit.*` values the join path gates on must gate the ingress API,
+    // including the signed negatives, which reject every value including the empty one.
+    let body = "limit:\n  max_room_name_length: 24\n  max_participant_identity_length: -1\n  max_participant_name_length: 32\n  max_metadata_size: 64\n";
+    let loaded = load(&yaml(body), &Env::default());
+    let got = worker_ingress_config(&loaded.official.ingress, &loaded.server.limits);
+    assert_eq!(
+        (
+            got.limits.max_room_name_length,
+            got.limits.max_participant_identity_length,
+            got.limits.max_participant_name_length,
+            got.limits.max_metadata_size
+        ),
+        (24, -1, 32, Some(64)),
+        "C98B2-15c the four CheckConnectLimits leaves must reach the ingress worker"
+    );
+    assert_eq!(
+        loaded.server.limits.max_room_name_length, got.limits.max_room_name_length,
+        "C98B2-15c the ingress worker and the join path must read one limit set"
+    );
+}
+
+fn default_limits() -> rtc_core::config::Limits {
+    rtc_core::config::Limits::default()
 }
 
 // ---------------------------------------------------------------------------

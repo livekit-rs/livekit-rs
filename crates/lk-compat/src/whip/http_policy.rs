@@ -66,14 +66,48 @@ pub fn principal(
 /// (`fmt.Errorf("%w: max length %d", ErrNameExceedsLimits, …)`, `errors.go:29`) as `InvalidArgument`
 /// (HTTP 400), and measures `len(grants.Name)` in bytes.
 pub fn participant_name(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+    participant_name_length(&grants.name, limits)
+}
+
+fn participant_name_length(name: &str, limits: &Limits) -> Result<(), Failure> {
     let max = limits.max_participant_name_length;
-    if !rtc_core::config::signed_byte_length_allowed(max, grants.name.len()) {
+    if !rtc_core::config::signed_byte_length_allowed(max, name.len()) {
         return Err(fail(
             StatusCode::BAD_REQUEST,
             format!("name length exceeds limits: max length {max}"),
         ));
     }
     Ok(())
+}
+/// The four identity-shaped claims C1–C4 of `CheckConnectLimits` (`utils.go:476-486`) in Go's order and
+/// byte-length caliber, independent of any transport: a caller that carries the claims as strings — the
+/// Ingress API checks them on a token's `Grants` without joining a room (`ingress.go:239-241`) — runs the
+/// same gate as [`connect_limits`] up to the metadata claim. Callers own Go's remaining clauses:
+/// the attribute pools take an attribute map (`attribute_pools`) and `roomConfig` a
+/// [`Grants`]. A refusal is HTTP 400 carrying Go's text, before any store or room access.
+pub fn connect_limits_claims(
+    identity: &str,
+    room_name: &str,
+    name: &str,
+    metadata: &str,
+    limits: &Limits,
+) -> Result<(), Failure> {
+    let max = limits.max_participant_identity_length;
+    if !rtc_core::config::signed_byte_length_allowed(max, identity.len()) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("participant identity length exceeds limits: max length {max}"),
+        ));
+    }
+    let max = limits.max_room_name_length;
+    if !rtc_core::config::signed_byte_length_allowed(max, room_name.len()) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("room name length exceeds limits: max length {max}"),
+        ));
+    }
+    participant_name_length(name, limits)?;
+    metadata_size(metadata.len(), limits)
 }
 /// `CheckMetadataSize` (`config.go:464-466`) for one byte length: a zero (unset) limit is unlimited and
 /// equality passes, so only a strictly larger length rejects, and the answer carries the limit
@@ -183,22 +217,13 @@ pub fn room_config(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
 /// nothing here counts a metric or touches room state.
 pub fn connect_limits(params: &JoinParams, limits: &Limits) -> Result<(), Failure> {
     let grants = &params.grants;
-    let max = limits.max_participant_identity_length;
-    if !rtc_core::config::signed_byte_length_allowed(max, grants.identity.len()) {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            format!("participant identity length exceeds limits: max length {max}"),
-        ));
-    }
-    let max = limits.max_room_name_length;
-    if !rtc_core::config::signed_byte_length_allowed(max, grants.video.room.len()) {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            format!("room name length exceeds limits: max length {max}"),
-        ));
-    }
-    participant_name(grants, limits)?;
-    metadata_size(params.metadata.len(), limits)?;
+    connect_limits_claims(
+        &grants.identity,
+        &grants.video.room,
+        &grants.name,
+        &params.metadata,
+        limits,
+    )?;
     attribute_pools(&params.attributes, limits)?;
     room_config(grants, limits)
 }

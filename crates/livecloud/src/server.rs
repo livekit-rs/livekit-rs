@@ -170,14 +170,16 @@ pub fn psrpc_compression(
     )
 }
 
-/// `ingress.*` as the worker graph hands them to the ingress worker.
+/// `ingress.*` plus `limit.*` as the worker graph hands them to the ingress worker.
 pub fn worker_ingress_config(
     ingress: &lk_config::official::IngressConfig,
+    limits: &rtc_core::config::Limits,
 ) -> lk_compat::workers::ingress::IngressConfig {
     lk_compat::workers::ingress::IngressConfig {
         rtmp_base_url: ingress.rtmp_base_url.clone(),
         whip_base_url: ingress.whip_base_url.clone(),
         enable_udp_url_pull: ingress.enable_udp_url_pull,
+        limits: limits.clone(),
     }
 }
 
@@ -610,7 +612,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
         rpc: psrpc_retry_policy(rpc),
         compression,
         max_decompressed_size,
-        ingress: worker_ingress_config(&loaded.official.ingress),
+        ingress: worker_ingress_config(&loaded.official.ingress, &cfg.limits),
         ingress_legacy_psrpc: cfg
             .extension
             .as_ref()

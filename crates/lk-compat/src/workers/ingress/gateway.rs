@@ -6,6 +6,7 @@ use crate::{
     service_bus::rpc::{
         CallOptions, MethodSpec, RawRequest, RpcClient, RpcError, SelectionOptions,
     },
+    whip::http_policy,
     workers::{
         io_service::IoInfo,
         preserved::WireValue,
@@ -20,6 +21,10 @@ pub struct IngressConfig {
     pub rtmp_base_url: String,
     pub whip_base_url: String,
     pub enable_udp_url_pull: bool,
+    /// `limit.*` as the join path sees them. `CreateIngress`/`UpdateIngress` run the connection limits on
+    /// the request's room, identity, name and metadata, because the ingress participant joins with a token
+    /// minted from exactly those values. A default (all-zero) limit gates nothing.
+    pub limits: rtc_core::config::Limits,
 }
 pub trait IngressDeleted: Send + Sync {
     fn deleted(&self, info: pb::IngressInfo);
@@ -68,6 +73,21 @@ impl IngressGateway {
     }
     fn grant(auth: Option<&VerifiedToken>) -> Result<(), RpcError> {
         ensure_ingress_admin(auth).map_err(|e| RpcError::new("unauthenticated", e.to_string()))
+    }
+    /// `IngressService.checkLimits` (`ingress.go:239-241`): the four request-carried claims Go hands to
+    /// `CheckConnectLimits` (`utils.go:476-486`), measured on the *request* rather than the stored record.
+    /// Go builds a bare `ClaimGrants`, so the attribute pools stay empty and the token `roomConfig` stays
+    /// nil, which is why only these four can refuse here. The refusal keeps Go's `invalid_argument` code
+    /// and text.
+    fn check_limits(
+        &self,
+        room_name: &str,
+        identity: &str,
+        name: &str,
+        metadata: &str,
+    ) -> Result<(), RpcError> {
+        http_policy::connect_limits_claims(identity, room_name, name, metadata, &self.config.limits)
+            .map_err(|f| RpcError::new("invalid_argument", f.message))
     }
     fn store(&self) -> Result<&IoStore, RpcError> {
         self.store
@@ -159,8 +179,16 @@ impl IngressGateway {
             _ => return Err(RpcError::new("invalid_argument", "invalid ingress type")),
         };
         Self::grant(auth)?;
-        self.store()?;
         let req = &request.message;
+        // Source runs the connection limits after the admin grant and before the store guard, so an
+        // over-limit request is refused even where the record could never be written.
+        self.check_limits(
+            &req.room_name,
+            &req.participant_identity,
+            &req.participant_name,
+            &req.participant_metadata,
+        )?;
+        self.store()?;
         if req.input_type == 2 {
             if req.url.is_empty() {
                 return Err(RpcError::new(
@@ -285,6 +313,15 @@ impl IngressGateway {
         options: CallOptions,
     ) -> Result<WireValue<pb::IngressInfo>, super::failure::IngressFailure> {
         Self::grant(auth)?;
+        let req = &request.message;
+        // Source checks the limits before it loads the record, so an over-limit update of an unknown or
+        // non-reusable ingress reports the limit rather than the record.
+        self.check_limits(
+            &req.room_name,
+            &req.participant_identity,
+            &req.participant_name,
+            &req.participant_metadata,
+        )?;
         self.client()?;
         let store = self
             .store
@@ -394,5 +431,442 @@ impl IngressGateway {
         info.message.state.as_mut().unwrap().status = 0;
         self.events.deleted(info.message.clone());
         Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::claims::ExtraGrants;
+    use crate::workers::ingress::{FixedGoUrl, FixedGuid};
+    use crate::workers::io_service::{IoEvent, IoEvents, SipCallbacks};
+    use futures_util::future::BoxFuture;
+
+    struct Silent;
+    impl IoEvents for Silent {
+        fn notify(&self, _: IoEvent) {}
+    }
+    struct NoDeleted;
+    impl IngressDeleted for NoDeleted {
+        fn deleted(&self, _: pb::IngressInfo) {}
+    }
+    struct NoSip;
+    impl SipCallbacks for NoSip {
+        fn authenticate(
+            &self,
+            _: internal::GetSipTrunkAuthenticationRequest,
+        ) -> BoxFuture<'_, Result<WireValue<internal::GetSipTrunkAuthenticationResponse>, RpcError>>
+        {
+            Box::pin(async { Err(RpcError::new("unimplemented", "unused")) })
+        }
+        fn evaluate(
+            &self,
+            _: internal::EvaluateSipDispatchRulesRequest,
+        ) -> BoxFuture<'_, Result<WireValue<internal::EvaluateSipDispatchRulesResponse>, RpcError>>
+        {
+            Box::pin(async { Err(RpcError::new("unimplemented", "unused")) })
+        }
+    }
+
+    /// A gateway with no store and no client: the connection-limit gate must refuse before either
+    /// guard, so the error the caller sees identifies its position.
+    fn gateway_with(
+        limits: rtc_core::config::Limits,
+        store: Option<Arc<IoStore>>,
+    ) -> IngressGateway {
+        IngressGateway::new(
+            IngressConfig {
+                limits,
+                ..Default::default()
+            },
+            IngressAdapters {
+                client: None,
+                io: IoInfo::new(store.clone(), Arc::new(Silent), Arc::new(NoSip)),
+                store,
+                events: Arc::new(NoDeleted),
+                urls: Arc::new(FixedGoUrl),
+                ids: Arc::new(FixedGuid),
+            },
+            RpcPolicy::default(),
+        )
+    }
+
+    fn gateway(limits: rtc_core::config::Limits) -> IngressGateway {
+        gateway_with(limits, None)
+    }
+
+    fn admin() -> VerifiedToken {
+        let mut token = VerifiedToken {
+            grants: rtc_core::permission::Grants::default(),
+            extra: ExtraGrants::default(),
+        };
+        token.grants.video.ingress_admin = true;
+        token
+    }
+
+    /// The battery's configured limits: 24-byte identity/room/name, 64-byte metadata.
+    fn limits() -> rtc_core::config::Limits {
+        rtc_core::config::Limits {
+            max_room_name_length: 24,
+            max_participant_identity_length: 24,
+            max_participant_name_length: 24,
+            max_metadata_size: Some(64),
+            ..Default::default()
+        }
+    }
+
+    fn create_request(
+        room: &str,
+        identity: &str,
+        name: &str,
+        metadata: &str,
+    ) -> WireValue<pb::CreateIngressRequest> {
+        WireValue::from_message(pb::CreateIngressRequest {
+            input_type: 0,
+            room_name: room.into(),
+            participant_identity: identity.into(),
+            participant_name: name.into(),
+            participant_metadata: metadata.into(),
+            ..Default::default()
+        })
+    }
+
+    fn update_request(
+        room: &str,
+        identity: &str,
+        name: &str,
+        metadata: &str,
+    ) -> WireValue<pb::UpdateIngressRequest> {
+        WireValue::from_message(pb::UpdateIngressRequest {
+            ingress_id: "IN_missing".into(),
+            room_name: room.into(),
+            participant_identity: identity.into(),
+            participant_name: name.into(),
+            participant_metadata: metadata.into(),
+            ..Default::default()
+        })
+    }
+
+    fn rpc(failure: crate::workers::ingress::IngressFailure) -> RpcError {
+        match failure {
+            crate::workers::ingress::IngressFailure::Rpc(error) => error,
+            crate::workers::ingress::IngressFailure::PanicRecovery => {
+                panic!("expected an ordinary Twirp error, got panic recovery")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_refuses_each_connect_limit_clause_with_gos_text() {
+        let ok = "a".repeat(24);
+        let long = "b".repeat(25);
+        let big_meta = "c".repeat(65);
+        let cases = [
+            (
+                "identity",
+                create_request(&ok, &long, &ok, ""),
+                "participant identity length exceeds limits: max length 24",
+            ),
+            (
+                "room",
+                create_request(&long, &ok, &ok, ""),
+                "room name length exceeds limits: max length 24",
+            ),
+            (
+                "name",
+                create_request(&ok, &ok, &long, ""),
+                "name length exceeds limits: max length 24",
+            ),
+            (
+                "metadata",
+                create_request(&ok, &ok, &ok, &big_meta),
+                "metadata size exceeds limits: max size 64",
+            ),
+        ];
+        for (clause, request, expected) in cases {
+            let error = gateway(limits())
+                .create(
+                    Some(&admin()),
+                    request,
+                    "req",
+                    CallOptions::new(std::time::Duration::from_secs(1)),
+                )
+                .await
+                .expect_err(&format!("{clause} must be refused"));
+            // Without the gate the next guard answers internal/"ingress not connected".
+            assert_eq!(error.code, "invalid_argument", "{clause}");
+            assert_eq!(error.message, expected, "{clause}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_refuses_every_clause_at_once_in_gos_order() {
+        // Go runs the clauses in sequence, so a request that violates all four reports the identity.
+        let long = "d".repeat(25);
+        let error = gateway(limits())
+            .create(
+                Some(&admin()),
+                create_request(&long, &long, &long, &"e".repeat(65)),
+                "req",
+                CallOptions::new(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("must be refused");
+        assert_eq!(
+            error.message,
+            "participant identity length exceeds limits: max length 24"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_passes_the_boundary_and_an_unset_limit_gates_nothing() {
+        let node = gateway(limits());
+        let error = node
+            .create(
+                Some(&admin()),
+                create_request(
+                    &"f".repeat(24),
+                    &"g".repeat(24),
+                    &"h".repeat(24),
+                    &"i".repeat(64),
+                ),
+                "req",
+                CallOptions::new(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("the gateway under test has no store");
+        assert_eq!(error.code, "internal", "equality passes the clause");
+        assert_eq!(error.message, "ingress not connected (redis required)");
+        let unconfigured = gateway(rtc_core::config::Limits::default());
+        let error = unconfigured
+            .create(
+                Some(&admin()),
+                create_request(
+                    &"j".repeat(4096),
+                    &"k".repeat(4096),
+                    &"l".repeat(4096),
+                    &"m".repeat(4096),
+                ),
+                "req",
+                CallOptions::new(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("the gateway under test has no store");
+        assert_eq!(
+            error.message, "ingress not connected (redis required)",
+            "a zero limit is unlimited, like Go"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_even_empty_values_under_a_negative_clause() {
+        // The signed limits keep Go's semantics: `Max == 0 || len <= Max` rejects every length below zero.
+        let mut limits = rtc_core::config::Limits::default();
+        limits.max_participant_identity_length = -1;
+        let error = gateway(limits)
+            .create(
+                Some(&admin()),
+                create_request("", "", "", ""),
+                "req",
+                CallOptions::new(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("a negative limit rejects the empty identity");
+        assert_eq!(
+            error.message,
+            "participant identity length exceeds limits: max length -1"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_checks_limits_before_loading_the_record() {
+        // Go runs checkLimits before LoadIngress (`ingress.go:322`), so an over-limit update of an
+        // unknown id answers the limit, not the record lookup. Here the store/client guards are the
+        // stand-in for that lookup: they must not be reached first.
+        let error = gateway(limits())
+            .update(
+                Some(&admin()),
+                update_request(
+                    &"n".repeat(25),
+                    &"o".repeat(25),
+                    &"p".repeat(25),
+                    &"q".repeat(65),
+                ),
+                CallOptions::new(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .err()
+            .map(rpc)
+            .expect("must be refused");
+        assert_eq!(error.code, "invalid_argument");
+        assert_eq!(
+            error.message,
+            "participant identity length exceeds limits: max length 24"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_carries_no_connection_limit_check() {
+        // Go's DeleteIngress never calls checkLimits, so F5 must not add a gate there. The request
+        // values are irrelevant to the outcome, which stays the missing-client guard.
+        let error = gateway(limits())
+            .delete(
+                Some(&admin()),
+                WireValue::from_message(pb::DeleteIngressRequest {
+                    ingress_id: "IN_missing".into(),
+                    ..Default::default()
+                }),
+                CallOptions::new(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .err()
+            .map(rpc)
+            .expect("must be refused");
+        assert_eq!(error.code, "internal");
+        assert_eq!(error.message, "ingress not connected (redis required)");
+    }
+
+    /// The whole database, rendered as sorted `(key, kind, value)` triples so a refusal can be shown to
+    /// have written nothing. Values are hex because the ingress records hold protobuf bytes.
+    async fn snapshot(c: &mut redis::aio::MultiplexedConnection) -> Vec<(String, String, String)> {
+        let mut keys: Vec<String> = redis::cmd("KEYS")
+            .arg("*")
+            .query_async(&mut *c)
+            .await
+            .unwrap();
+        keys.sort();
+        let mut out = Vec::new();
+        for key in keys {
+            let kind: String = redis::cmd("TYPE")
+                .arg(&key)
+                .query_async(&mut *c)
+                .await
+                .unwrap();
+            let hex = |bytes: Vec<u8>| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let value = match kind.as_str() {
+                "string" => {
+                    let raw: Option<Vec<u8>> = redis::cmd("GET")
+                        .arg(&key)
+                        .query_async(&mut *c)
+                        .await
+                        .unwrap();
+                    raw.map(hex).unwrap_or_default()
+                }
+                "hash" => {
+                    let mut fields: Vec<(Vec<u8>, Vec<u8>)> = redis::cmd("HGETALL")
+                        .arg(&key)
+                        .query_async(&mut *c)
+                        .await
+                        .unwrap();
+                    fields.sort();
+                    fields
+                        .into_iter()
+                        .map(|(f, v)| format!("{}={}", hex(f), hex(v)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+                "set" => {
+                    let mut members: Vec<String> = redis::cmd("SMEMBERS")
+                        .arg(&key)
+                        .query_async(&mut *c)
+                        .await
+                        .unwrap();
+                    members.sort();
+                    members.join(",")
+                }
+                other => format!("<{other}>"),
+            };
+            out.push((key, kind, value));
+        }
+        out
+    }
+
+    /// The fixture's own isolated database, never a shared instance.
+    async fn owned_store() -> (Arc<IoStore>, redis::aio::MultiplexedConnection) {
+        assert!(
+            matches!(
+                std::env::var("WORKERS_REDIS_ISOLATED").as_deref(),
+                Ok("1" | "true")
+            ),
+            "test must own a dedicated database"
+        );
+        let url = std::env::var("WORKERS_REDIS_URL").expect("WORKERS_REDIS_URL");
+        let client = redis::Client::open(url.as_str()).unwrap();
+        let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+        redis::cmd("FLUSHDB")
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap();
+        let store = Arc::new(
+            IoStore::connect(
+                redis::IntoConnectionInfo::into_connection_info(url)
+                    .unwrap()
+                    .into(),
+                std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap(),
+        );
+        (store, connection)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn refused_create_and_update_write_nothing() {
+        // Go answers the limit before it touches the store, so the record, its state key, the room
+        // index and the stream-key index must all still hold exactly what the fixture wrote.
+        let (store, mut redis) = owned_store().await;
+        let fixture = pb::IngressInfo {
+            ingress_id: "IN_f5_fixture".into(),
+            room_name: "room-f5".into(),
+            stream_key: "SK_f5_fixture".into(),
+            input_type: 1,
+            reusable: true,
+            participant_identity: "participant".into(),
+            state: Some(pb::IngressState::default()),
+            ..Default::default()
+        };
+        store.store_ingress(&fixture).await.unwrap();
+        let before = snapshot(&mut redis).await;
+        // The snapshot must render the fixture's real keys, otherwise "unchanged" proves nothing.
+        assert_eq!(
+            before
+                .iter()
+                .map(|(key, _, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "ingress",
+                "room_{ingress}:room-f5",
+                "{ingress}_state:IN_f5_fixture",
+                "{ingress}_stream_key",
+            ],
+            "the fixture must reach the info hash, the state key, the room index and the stream key"
+        );
+        let node = gateway_with(limits(), Some(store.clone()));
+        let options = CallOptions::new(std::time::Duration::from_secs(1));
+        let error = node
+            .create(
+                Some(&admin()),
+                create_request("room-f5", &"x".repeat(25), "name", ""),
+                "req-f5",
+                options.clone(),
+            )
+            .await
+            .expect_err("an over-limit create must be refused");
+        assert_eq!(error.code, "invalid_argument");
+        let error = rpc(node
+            .update(
+                Some(&admin()),
+                update_request("room-f5", &"y".repeat(25), "name", ""),
+                options,
+            )
+            .await
+            .expect_err("an over-limit update must be refused"));
+        assert_eq!(error.code, "invalid_argument");
+        assert_eq!(
+            snapshot(&mut redis).await,
+            before,
+            "a refused create or update must leave every ingress key untouched"
+        );
     }
 }

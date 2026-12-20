@@ -888,7 +888,9 @@ pub struct WebhookConfig {
     pub block_private_addresses: bool,
 }
 
-#[derive(Clone, Debug)]
+/// A zero/`None` limit is unlimited, so the derived default gates nothing; a negative signed limit
+/// rejects every value including the empty one, exactly like upstream `LimitConfig`.
+#[derive(Clone, Debug, Default)]
 pub struct Limits {
     /// Preserve the signed upstream limit, including negative rejection semantics.
     pub max_data_track_custom_encoding_length: i64,
