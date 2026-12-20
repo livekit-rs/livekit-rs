@@ -18,6 +18,9 @@ pub struct ParticipantPermission {
     pub agent: bool,
     pub can_subscribe_metrics: bool,
     pub can_manage_agent_session: bool,
+    /// Sorted and deduplicated, with `SC_NONE` and unrecognized numbers already dropped:
+    /// the projection of the grant claim by `normalizeSensitivityClasses`.
+    pub can_receive_sensitive_data: Vec<SensitivityClass>,
 }
 
 impl Default for ParticipantPermission {
@@ -33,6 +36,7 @@ impl Default for ParticipantPermission {
             agent: false,
             can_subscribe_metrics: false,
             can_manage_agent_session: false,
+            can_receive_sensitive_data: Vec::new(),
         }
     }
 }
@@ -43,6 +47,51 @@ impl ParticipantPermission {
             return false;
         }
         self.can_publish_sources.is_empty() || self.can_publish_sources.contains(&source)
+    }
+
+    /// The `canReceiveSensitiveData` claim that
+    /// `VideoGrant.SetCanReceiveSensitiveData` writes for this permission.
+    pub fn sensitive_data_claim(&self) -> Vec<String> {
+        normalize_sensitivity_classes(self.can_receive_sensitive_data.iter().copied())
+            .into_iter()
+            .map(|c| c.canonical_name().to_owned())
+            .collect()
+    }
+}
+
+/// `livekit.SensitivityClass` (`livekit_models.proto:103`). Delivery is decided outside
+/// this server, so the engine only carries and echoes the classes. An unrecognized
+/// number is not a class: upstream drops it, so this enum stays closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum SensitivityClass {
+    #[default]
+    None,
+    CallInput,
+}
+
+impl SensitivityClass {
+    /// `SC_NONE` and any value missing from `SensitivityClass_name` yield `None`,
+    /// which is what upstream normalization removes.
+    pub fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            1 => Some(Self::CallInput),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::CallInput => 1,
+        }
+    }
+
+    /// Go `sensitivityClassToString`: the proto name lowercased without its `SC_` prefix.
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::CallInput => "call_input",
+        }
     }
 }
 
@@ -63,6 +112,9 @@ pub struct VideoGrant {
     /// Original JWT source strings. Public enum permission and exact publication
     /// admission deliberately have different projections of these bytes.
     pub can_publish_sources: Vec<String>,
+    /// Original JWT sensitivity-class strings (`canReceiveSensitiveData`), e.g.
+    /// `["call_input"]`. Only the normalized projection reaches `ParticipantPermission`.
+    pub can_receive_sensitive_data: Vec<String>,
     pub can_update_own_metadata: Option<bool>,
     pub ingress_admin: bool,
     pub hidden: bool,
@@ -103,6 +155,11 @@ impl VideoGrant {
             agent: self.agent,
             can_subscribe_metrics: self.can_subscribe_metrics.unwrap_or(false),
             can_manage_agent_session: self.can_manage_agent_session.unwrap_or(false),
+            can_receive_sensitive_data: normalize_sensitivity_classes(
+                self.can_receive_sensitive_data
+                    .iter()
+                    .map(|s| sensitivity_class_permission(s)),
+            ),
         }
     }
 }
@@ -250,6 +307,96 @@ mod room_tag_source_boundaries {
     }
 }
 
+#[cfg(test)]
+mod sensitivity_class_tests {
+    use super::*;
+
+    fn grant(claims: &[&str]) -> VideoGrant {
+        VideoGrant {
+            can_receive_sensitive_data: claims.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Upstream `TestCanReceiveSensitivityClassMatchesGetter` near-miss set: none of these
+    /// is a class, so the whole list projects to empty. Dotless i is the reason this is
+    /// `EqualFold` rather than the `ToUpper` rule `source_permission` uses.
+    #[test]
+    fn near_miss_claims_project_to_no_class() {
+        for raw in [
+            "bogus",
+            "none",
+            "99",
+            "1",
+            "",
+            " call_input",
+            "call_input ",
+            "SC_CALL_INPUT",
+            "call_ınput",
+            "call_input_extra",
+            "call",
+            "call-input",
+        ] {
+            assert_eq!(
+                grant(&[raw]).to_permission().can_receive_sensitive_data,
+                Vec::<SensitivityClass>::new(),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fold_matching_sorts_and_deduplicates_like_normalize() {
+        let p = grant(&[
+            "call_input",
+            "none",
+            "CALL_INPUT",
+            "bogus",
+            "CaLl_InPuT",
+            "call_input",
+        ])
+        .to_permission();
+        assert_eq!(
+            p.can_receive_sensitive_data,
+            vec![SensitivityClass::CallInput]
+        );
+    }
+
+    /// `SetCanReceiveSensitiveData` then `GetCanReceiveSensitiveData` must be a fixed point,
+    /// which is what makes `MatchesPermission` compare equal on the second request.
+    #[test]
+    fn grant_claim_round_trip_is_stable() {
+        let first = grant(&["CALL_INPUT", "call_input", "none"]).to_permission();
+        let claim = first.sensitive_data_claim();
+        assert_eq!(claim, vec!["call_input".to_owned()]);
+        let again = grant(&["CALL_INPUT", "call_input", "none"]).to_permission();
+        assert_eq!(first, again);
+        assert_eq!(
+            grant(&[claim[0].as_str()]).to_permission(),
+            first,
+            "canonical claim re-projects to the same permission"
+        );
+        assert_eq!(
+            ParticipantPermission::default().sensitive_data_claim(),
+            Vec::<String>::new(),
+            "no classes means the omitempty claim stays absent"
+        );
+    }
+
+    #[test]
+    fn unknown_proto_numbers_are_not_classes() {
+        for value in [0, 2, 99, -1, i32::MIN, i32::MAX] {
+            assert_eq!(SensitivityClass::from_i32(value), None, "{value}");
+        }
+        assert_eq!(
+            SensitivityClass::from_i32(1),
+            Some(SensitivityClass::CallInput)
+        );
+        assert_eq!(SensitivityClass::CallInput.as_i32(), 1);
+        assert_eq!(SensitivityClass::None.as_i32(), 0);
+    }
+}
+
 /// Fixed sourceToString for the modeled neutral TrackSource enum.
 pub fn canonical_source(source: TrackSource) -> std::borrow::Cow<'static, str> {
     use std::borrow::Cow;
@@ -283,4 +430,32 @@ fn source_permission(raw: &str) -> TrackSource {
         "SCREEN_SHARE_AUDIO" => TrackSource::ScreenShareAudio,
         _ => TrackSource::Unknown,
     }
+}
+
+/// Go `sensitivityClassToProto` compares with `strings.EqualFold` against every proto
+/// name after trimming `SC_`, and falls back to `SC_NONE`. The `SC_` prefix belongs to
+/// the name only: a claim that carries it does not match. Unlike `source_permission`,
+/// which goes through `strings.ToUpper`, this is `EqualFold`: Go's case cycle for `I` is
+/// `{I, i}`, so dotless i is a near miss, and no rune of `NONE`/`CALL_INPUT` has a
+/// non-ASCII cycle partner. ASCII case-insensitive equality is therefore exact.
+fn sensitivity_class_permission(raw: &str) -> SensitivityClass {
+    if raw.eq_ignore_ascii_case("call_input") {
+        SensitivityClass::CallInput
+    } else {
+        SensitivityClass::None
+    }
+}
+
+/// Go `normalizeSensitivityClasses`: drop `SC_NONE` and unknown values, sort by number,
+/// deduplicate adjacent equal entries.
+pub fn normalize_sensitivity_classes(
+    classes: impl IntoIterator<Item = SensitivityClass>,
+) -> Vec<SensitivityClass> {
+    let mut out: Vec<SensitivityClass> = classes
+        .into_iter()
+        .filter(|c| *c != SensitivityClass::None)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }

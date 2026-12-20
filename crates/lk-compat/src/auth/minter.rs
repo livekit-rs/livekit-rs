@@ -103,6 +103,17 @@ pub fn video_grant_json(v: &VideoGrant, can_manage_agent_session: Option<bool>) 
     put_true(&mut m, "agent", v.agent);
     put_opt(&mut m, "canSubscribeMetrics", v.can_subscribe_metrics);
     put_opt(&mut m, "canManageAgentSession", can_manage_agent_session);
+    if !v.can_receive_sensitive_data.is_empty() {
+        m.insert(
+            "canReceiveSensitiveData".into(),
+            Value::Array(
+                v.can_receive_sensitive_data
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+    }
     put_str(&mut m, "destinationRoom", &v.destination_room);
     Value::Object(m)
 }

@@ -3,10 +3,14 @@
   "repository": "https://github.com/livekit/protocol",
   "commit": "9bb708cdb81918a6c63dd25e915b4644310b45b6",
   "path_commits": {
+    "exposure/options.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_agent.proto": "74479d5d92bae40496828f67c087c3257312748c",
-    "livekit_agent_dispatch.proto": "74479d5d92bae40496828f67c087c3257312748c"
+    "livekit_agent_dispatch.proto": "74479d5d92bae40496828f67c087c3257312748c",
+    "livekit_models.proto": "74479d5d92bae40496828f67c087c3257312748c",
+    "livekit_sip.proto": "74479d5d92bae40496828f67c087c3257312748c"
   },
   "sha256": {
+    "exposure/options.proto": "b35e4bb30b09031beb7b46b918043ee1cafca900c253e1e91e313e87b1ac9c98",
     "livekit_agent.proto": "4cbd63dbb85c01f7b281d841da8eca3e2f70858fda5c460164c24c3530dd459d",
     "livekit_agent_dispatch.proto": "78c1b3de2337f3b4dd2f266586552a0a5824d35acedc1c622733190776f8241b",
     "livekit_analytics.proto": "a828ff2a4e6428785765feac265d55b017a9b93c612c62581c4b2e6b16d1b692",
@@ -14,11 +18,11 @@
     "livekit_ingress.proto": "c04ed0c0deb05c76c1d9ac1dc64e4284ec88b92441ec08be846173cf7dceb86b",
     "livekit_internal.proto": "7b99b4093409e1ad9ce5a7c4849223dce6a4296451e9e5f8cdad85d4385d8814",
     "livekit_metrics.proto": "e36174bc6ac5e6fcd9faab8e9c889edccf630d04af349a85c2e3165fdd4edd22",
-    "livekit_models.proto": "ff577c4b4906511b94c3398f9762cab89bdd350249510c6f7b99959f08daf4e6",
+    "livekit_models.proto": "3c09b372acfabcc6624ea3e224dbb4cf9adfab7060f80b0b6e491fd6ceba36a6",
     "livekit_phone_number.proto": "4ff165cabc33fa2a51ee2e10fa549e32ba847f0fcc43c1598da82abfb0178b0e",
     "livekit_room.proto": "5135d7f8cd0b0c76362448ec3d6a0c52aee6c276a92c128369b15c5dc0393481",
     "livekit_rtc.proto": "b15cdd37f7a3c84caed7c00b8177bd196235ced118e31a64511a9811d56ae928",
-    "livekit_sip.proto": "eab546a338a218b1eb9351265171506654b10b854d17e0f829081035bbc19009",
+    "livekit_sip.proto": "c89448ede32dc62e3614179954d32a6b368e88102f966ddf636d33f5eb90c8ae",
     "livekit_webhook.proto": "55aa4a3e04d219e130b6bcf4b4363d1792784392460c26a86ab000bf3116086f",
     "logger/options.proto": "72fcda94abf7870ac8868f455825787d86a14ff8df8ef8ef131850b9668e1b21",
     "rpc/agent.proto": "24bcb71ccf43fd17dc9d7d8b3ee94950c87e840a98177c0e9a247ad4166b776d",

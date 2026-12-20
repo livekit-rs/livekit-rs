@@ -80,6 +80,15 @@ fn video_grant(video: &serde_json::Value) -> VideoGrant {
         agent: field_bool("agent"),
         can_subscribe_metrics: video.get("canSubscribeMetrics").and_then(|v| v.as_bool()),
         can_manage_agent_session: video.get("canManageAgentSession").and_then(|v| v.as_bool()),
+        can_receive_sensitive_data: video
+            .get("canReceiveSensitiveData")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|s| s.as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 

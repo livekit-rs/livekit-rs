@@ -1,8 +1,21 @@
 Copied unmodified from github.com/livekit/protocol, Apache-2.0.
 
 Each locked path is pinned individually in schema-lock.json. All paths come from commit
-9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the two listed
-under path_commits, livekit_agent.proto and livekit_agent_dispatch.proto, which come from commit
-74479d5d92bae40496828f67c087c3257312748c ("Add thread_session_channel to agent dispatch and job",
-#2054). python3 scripts/check-protocol-schema.py --reference <protocol checkout> verifies every
-digest against the blob of its own commit; the checkout must be able to resolve both commits.
+9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the five listed
+under path_commits, which come from commit 74479d5d92bae40496828f67c087c3257312748c - the protocol
+revision LiveKit Server v1.14.1 depends on (go.mod `v1.56.1-0.20261215180639-74479d5d92ba`):
+
+  livekit_agent.proto, livekit_agent_dispatch.proto - thread fields for dispatch and jobs
+  ("Add thread_session_channel to agent dispatch and job", #2054).
+  livekit_models.proto, livekit_sip.proto - the SIP sensitive-input surface SPEC-0079 U2 answers
+  with 501, plus the rest of that revision. Before this change these two paths were the v1.13.10
+  blob with hand-inserted upstream blocks, which broke this file's contract and the schema gate;
+  they are now the whole upstream blob, which is a superset of those insertions (every non-blank
+  inserted line occurs verbatim in this revision).
+  exposure/options.proto - required by the `(exposure.hide)` field annotations in livekit_sip.proto
+  at that revision. It has no v1.13.10 blob; the option extension is `hide = 1289`.
+
+The remaining paths stay at 9bb708cd until their consumers are reviewed field by field, which is
+the open part of SPEC-0079 U3. python3 scripts/check-protocol-schema.py --reference <protocol
+checkout> --psrpc-reference references/psrpc verifies every digest against the blob of its own
+commit; the checkout must be at 9bb708cdb819 and able to resolve 74479d5d92ba.

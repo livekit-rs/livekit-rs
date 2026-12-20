@@ -36,6 +36,7 @@ const FILES: &[&str] = &[
     "livekit_analytics.proto",
     "livekit_webhook.proto",
     "logger/options.proto",
+    "exposure/options.proto",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

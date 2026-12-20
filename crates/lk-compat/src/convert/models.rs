@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use lk_protocol::livekit as pb;
 use rtc_core::ids::*;
 use rtc_core::model::*;
-use rtc_core::permission::ParticipantPermission;
+use rtc_core::permission::{
+    ParticipantPermission, SensitivityClass, normalize_sensitivity_classes,
+};
 use rtc_core::session::ClientMeta;
 
 use super::enums::*;
@@ -178,7 +180,20 @@ pub fn permission_to_proto(p: &ParticipantPermission) -> pb::ParticipantPermissi
         agent: p.agent,
         can_subscribe_metrics: p.can_subscribe_metrics,
         can_manage_agent_session: p.can_manage_agent_session,
+        can_receive_sensitive_data: p
+            .can_receive_sensitive_data
+            .iter()
+            .map(|c| c.as_i32())
+            .collect(),
     }
+}
+
+/// `SensitivityClass` is closed once normalized: upstream drops `SC_NONE` and every
+/// number missing from `SensitivityClass_name`, then sorts and deduplicates. Unlike the
+/// other permission lists, engine → proto → engine therefore discards unrecognized
+/// numbers, exactly as the grant round trip in `SetPermission` does.
+pub fn sensitivity_classes_from_proto(values: &[i32]) -> Vec<SensitivityClass> {
+    normalize_sensitivity_classes(values.iter().filter_map(|v| SensitivityClass::from_i32(*v)))
 }
 
 pub fn permission_from_proto(p: &pb::ParticipantPermission) -> ParticipantPermission {
@@ -197,6 +212,7 @@ pub fn permission_from_proto(p: &pb::ParticipantPermission) -> ParticipantPermis
         agent: p.agent,
         can_subscribe_metrics: p.can_subscribe_metrics,
         can_manage_agent_session: p.can_manage_agent_session,
+        can_receive_sensitive_data: sensitivity_classes_from_proto(&p.can_receive_sensitive_data),
     }
 }
 
@@ -845,6 +861,36 @@ mod tests {
         assert_eq!(
             subscription_permission_from_proto(&subscription_permission_to_proto(&s)),
             s
+        );
+    }
+
+    /// Go reaches the same shape through `SetPermission` → grants → `ToPermission`:
+    /// `SC_NONE`, duplicates and numbers outside `SensitivityClass_name` never survive
+    /// into an engine permission, so a request carrying them is a no-op change.
+    #[test]
+    fn permission_sensitive_data_projection_drops_unknown_numbers() {
+        let raw = pb::ParticipantPermission {
+            can_receive_sensitive_data: vec![99, 1, 0, -1, 1, 2],
+            ..Default::default()
+        };
+        let p = permission_from_proto(&raw);
+        assert_eq!(
+            p.can_receive_sensitive_data,
+            vec![SensitivityClass::CallInput]
+        );
+        assert_eq!(
+            permission_to_proto(&p).can_receive_sensitive_data,
+            vec![pb::SensitivityClass::ScCallInput as i32]
+        );
+        assert_eq!(permission_from_proto(&permission_to_proto(&p)), p);
+        let none = pb::ParticipantPermission {
+            can_receive_sensitive_data: vec![0, 7],
+            ..Default::default()
+        };
+        assert!(
+            permission_from_proto(&none)
+                .can_receive_sensitive_data
+                .is_empty()
         );
     }
 

@@ -7429,6 +7429,8 @@ mod room_update_interval;
 
 mod permission_hidden_room_update;
 
+mod sensitive_data_permission;
+
 mod join_published_room;
 
 mod resume_published_room;

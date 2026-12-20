@@ -232,6 +232,7 @@ impl Room {
                     p.grants.video.can_subscribe_metrics = Some(new_perm.can_subscribe_metrics);
                     p.grants.video.can_manage_agent_session =
                         Some(new_perm.can_manage_agent_session);
+                    p.grants.video.can_receive_sensitive_data = new_perm.sensitive_data_claim();
                     // Fixed Participant.ToProto reads the authoritative grant's
                     // projection. A newly materialized raw numeric source name
                     // is not an enum NAME and projects back to UNKNOWN here.

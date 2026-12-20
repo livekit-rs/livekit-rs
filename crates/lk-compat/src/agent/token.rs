@@ -39,6 +39,14 @@ pub fn mint_assignment(
             hidden: permissions.hidden,
             can_update_own_metadata: Some(permissions.can_update_metadata),
             can_subscribe_metrics: Some(permissions.can_subscribe_metrics),
+            // protocol/agent/token.go:32: the minted claim is every granted class as its
+            // canonical name, with unknown numbers and SC_NONE dropped.
+            can_receive_sensitive_data: crate::convert::sensitivity_classes_from_proto(
+                &permissions.can_receive_sensitive_data,
+            )
+            .iter()
+            .map(|c| c.canonical_name().to_owned())
+            .collect(),
             ..Default::default()
         }),
         ..Default::default()
@@ -117,5 +125,68 @@ mod tests {
         assert_eq!(auth.grants.video.can_subscribe_metrics, Some(true));
         assert_eq!(auth.grants.attributes["lk.agent_name"], "source-agent");
         assert_eq!(auth.grants.expires_at, now + 3600);
+    }
+
+    /// `BuildAgentToken` calls `SetCanReceiveSensitiveData`
+    /// (`protocol/agent/token.go:32`), so a worker whose allowed permissions name a class
+    /// hands the assignment token that class as a canonical claim — and an unknown number
+    /// or `SC_NONE` contributes nothing.
+    #[test]
+    fn assignment_token_carries_allowed_sensitive_classes_as_canonical_claims() {
+        let keys = Arc::new(crate::auth::KeyStore::new(vec![(
+            "unit-agent-key".into(),
+            "public-unit-fixture-secret".into(),
+        )]));
+        let minter = TokenMinter::new(keys.clone());
+        let registration = Registration::from_request(
+            "AW_sensitive".into(),
+            1,
+            &pb::RegisterWorkerRequest {
+                agent_name: "sensitive-agent".into(),
+                allowed_permissions: Some(pb::ParticipantPermission {
+                    can_receive_sensitive_data: vec![
+                        pb::SensitivityClass::ScCallInput as i32,
+                        0,
+                        1,
+                        99,
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let job = pb::Job {
+            room: Some(pb::Room {
+                name: "unit-room".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let response = pb::AvailabilityResponse {
+            participant_identity: "sensitive-agent-identity".into(),
+            ..Default::default()
+        };
+        let now = rtc_core::util::unix_ms() / 1000;
+        let token = mint_assignment(
+            &minter,
+            "unit-agent-key",
+            &registration,
+            &job,
+            &response,
+            now,
+        )
+        .unwrap();
+        let auth = crate::auth::authenticate_token(&keys, Some(&token))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            auth.grants.video.can_receive_sensitive_data,
+            vec!["call_input".to_owned()]
+        );
+        assert_eq!(
+            auth.permission().can_receive_sensitive_data,
+            vec![rtc_core::permission::SensitivityClass::CallInput]
+        );
     }
 }

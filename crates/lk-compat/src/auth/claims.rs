@@ -68,6 +68,12 @@ fn video_grant(o: GoObject<'_>) -> Result<(VideoGrant, Option<bool>), DecodeErro
     } else {
         o.string_list("canPublishSources")?
     };
+    let can_receive_sensitive_data =
+        if matches!(o.get("canReceiveSensitiveData"), Some(Value::Null)) {
+            Vec::new()
+        } else {
+            o.string_list("canReceiveSensitiveData")?
+        };
     let v = VideoGrant {
         room_create: o.bool("roomCreate")?,
         room_list: o.bool("roomList")?,
@@ -87,6 +93,7 @@ fn video_grant(o: GoObject<'_>) -> Result<(VideoGrant, Option<bool>), DecodeErro
         agent: o.bool("agent")?,
         can_subscribe_metrics: o.opt_bool("canSubscribeMetrics")?,
         can_manage_agent_session: o.opt_bool("canManageAgentSession")?,
+        can_receive_sensitive_data,
     };
     let manage = v.can_manage_agent_session;
     Ok((v, manage))
@@ -308,6 +315,7 @@ pub fn video_grant_with_permission(video: &VideoGrant, p: &ParticipantPermission
     v.recorder = p.recorder;
     v.agent = p.agent;
     v.can_subscribe_metrics = Some(p.can_subscribe_metrics);
+    v.can_receive_sensitive_data = p.sensitive_data_claim();
     v
 }
 
@@ -315,6 +323,7 @@ pub fn video_grant_with_permission(video: &VideoGrant, p: &ParticipantPermission
 mod tests {
     use super::*;
     use rtc_core::model::{ParticipantKind, TrackSource};
+    use rtc_core::permission::SensitivityClass;
     use serde_json::json;
 
     #[test]
@@ -429,6 +438,76 @@ mod tests {
         assert_eq!(u.can_publish, Some(true));
         assert_eq!(u.can_update_own_metadata, Some(false));
         assert_eq!(u.can_subscribe_metrics, Some(false));
+    }
+
+    /// `canReceiveSensitiveData` keeps the raw claim bytes in the grant, projects the
+    /// normalized classes into the permission, and re-mints as canonical names only.
+    #[test]
+    fn sensitive_data_claim_decodes_projects_and_remints() {
+        let claims = json!({
+            "video": {
+                "roomJoin": true,
+                "canReceiveSensitiveData": ["SC_CALL_INPUT", "call_input", "CALL_INPUT",
+                                            "none", "bogus", "call_ınput", ""]
+            }
+        });
+        let g = decode(claims.clone()).unwrap();
+        assert_eq!(g.video.can_receive_sensitive_data.len(), 7);
+        assert_eq!(
+            g.video.to_permission().can_receive_sensitive_data,
+            vec![SensitivityClass::CallInput]
+        );
+        let minted = crate::auth::minter::video_grant_json(&g.video, None);
+        assert_eq!(
+            minted["canReceiveSensitiveData"],
+            json!([
+                "SC_CALL_INPUT",
+                "call_input",
+                "CALL_INPUT",
+                "none",
+                "bogus",
+                "call_ınput",
+                ""
+            ]),
+            "minting echoes the grant bytes, it does not re-derive them"
+        );
+        let rewritten = video_grant_with_permission(&g.video, &g.video.to_permission());
+        assert_eq!(rewritten.can_receive_sensitive_data, vec!["call_input"]);
+        assert_eq!(
+            crate::auth::minter::video_grant_json(&rewritten, None)["canReceiveSensitiveData"],
+            json!(["call_input"])
+        );
+        assert_eq!(
+            decode(json!({"video": {}}))
+                .unwrap()
+                .video
+                .can_receive_sensitive_data,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            decode(json!({"video": {"canReceiveSensitiveData": null}}))
+                .unwrap()
+                .video
+                .to_permission()
+                .can_receive_sensitive_data,
+            Vec::<SensitivityClass>::new()
+        );
+        assert_eq!(
+            decode(json!({"video": {"canReceiveSensitiveData": []}}))
+                .unwrap()
+                .video
+                .to_permission()
+                .can_receive_sensitive_data,
+            Vec::<SensitivityClass>::new()
+        );
+        assert!(decode(json!({"video": {"canReceiveSensitiveData": "call_input"}})).is_err());
+        assert!(decode(json!({"video": {"canReceiveSensitiveData": [1]}})).is_err());
+    }
+
+    #[test]
+    fn sensitive_data_claim_absent_when_permission_has_no_classes() {
+        let minted = crate::auth::minter::video_grant_json(&VideoGrant::default(), None);
+        assert!(minted["canReceiveSensitiveData"].is_null());
     }
 
     #[test]
