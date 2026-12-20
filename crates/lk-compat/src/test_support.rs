@@ -41,6 +41,15 @@ pub(crate) async fn state() -> (crate::state::AppState, rtc_runtime::net::NetRou
 pub(crate) async fn state_with_keys(
     keys: Vec<(String, String)>,
 ) -> (crate::state::AppState, rtc_runtime::net::NetRouter) {
+    let mut config = crate::test_support::config();
+    config.keys = keys;
+    state_with_config(config).await
+}
+
+/// Same graph over an explicit configuration, so a route test can pin its own limits or room flags.
+pub(crate) async fn state_with_config(
+    config: rtc_core::config::ServerConfig,
+) -> (crate::state::AppState, rtc_runtime::net::NetRouter) {
     use rtc_core::events::NullSink;
     use rtc_runtime::net::{LocalInterface, NetConfig, NetRouter};
     use std::sync::Arc;
@@ -57,8 +66,6 @@ pub(crate) async fn state_with_keys(
     })
     .await
     .unwrap();
-    let mut config = crate::test_support::config();
-    config.keys = keys;
     let state = crate::state::CompatServices::new(Arc::new(config))
         .assemble(net.clone(), Arc::new(NullSink));
     (state, net)

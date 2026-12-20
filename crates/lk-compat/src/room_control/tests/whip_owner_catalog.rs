@@ -42,9 +42,8 @@ fn whip_spec(node: &str) -> MethodSpec {
 
 /// Front-side `ParticipantInit.ToStartSession`, including the `CreateRoom` the
 /// pinned WHIP handler puts on the wire for the selected owner.
-fn whip_create(app: &AppState, grants: Grants) -> internal::WhipCreateRequest {
+fn whip_create(grants: Grants) -> internal::WhipCreateRequest {
     let params = crate::signal::params::parse_join(
-        &app.config,
         Some(grants),
         &Default::default(),
         &Default::default(),
@@ -203,7 +202,7 @@ async fn whip_owner_create_serves_the_stored_catalog_generation() {
     let rehydrated = client
         .unary::<_, internal::WhipCreateResponse>(
             &whip_spec(&node),
-            &whip_create(&app, publisher(&stored)),
+            &whip_create(publisher(&stored)),
             options.clone(),
         )
         .await;
@@ -229,11 +228,7 @@ async fn whip_owner_create_serves_the_stored_catalog_generation() {
     });
     assert_eq!(control.select_whip_owner(&fresh).await.unwrap(), node);
     let created = client
-        .unary::<_, internal::WhipCreateResponse>(
-            &whip_spec(&node),
-            &whip_create(&app, grants),
-            options,
-        )
+        .unary::<_, internal::WhipCreateResponse>(&whip_spec(&node), &whip_create(grants), options)
         .await;
 
     let all = launches.lock().unwrap().clone();

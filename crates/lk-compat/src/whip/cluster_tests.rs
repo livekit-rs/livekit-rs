@@ -37,7 +37,6 @@ fn request(room: &str) -> rpc::WhipCreateRequest {
         ..Default::default()
     };
     let params = crate::signal::params::parse_join(
-        &crate::test_support::config(),
         Some(grants),
         &Default::default(),
         &Default::default(),

@@ -5,7 +5,7 @@ pub mod cluster;
 mod fragment;
 #[cfg(test)]
 mod http_envelope_oracle_tests;
-mod http_policy;
+pub(crate) mod http_policy;
 mod notify;
 mod offer;
 #[cfg(test)]

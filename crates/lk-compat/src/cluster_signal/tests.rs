@@ -73,11 +73,7 @@ fn relay_config() -> RelayConfig {
         connect_attempts: 2,
     }
 }
-pub(super) fn join(
-    config: &rtc_core::config::ServerConfig,
-    room: &str,
-    identity: &str,
-) -> JoinParams {
+pub(super) fn join(room: &str, identity: &str) -> JoinParams {
     let grants = rtc_core::permission::Grants {
         identity: identity.into(),
         name: "caller".into(),
@@ -96,7 +92,6 @@ pub(super) fn join(
         ..Default::default()
     };
     crate::signal::params::parse_join(
-        config,
         Some(grants),
         &[
             ("room".into(), room.into()),
@@ -115,8 +110,7 @@ pub(super) fn join(
 }
 #[test]
 fn fixed_start_session_round_trip_keeps_permissions_metadata_reconnect_and_offer() {
-    let config = crate::test_support::config();
-    let mut params = join(&config, "start-room", "participant");
+    let mut params = join("start-room", "participant");
     params.reconnect = true;
     params.reconnect_reason = 3;
     params.participant_sid = Some("PA_resume".into());
@@ -292,7 +286,7 @@ async fn two_node_remote_join_case(
         .cluster_signal
         .as_ref()
         .unwrap()
-        .connect(join(&states[0].config, &room, &identity), vec![])
+        .connect(join(&room, &identity), vec![])
         .await
         .unwrap();
     let SignalConnection::Remote(mut remote) = connection else {

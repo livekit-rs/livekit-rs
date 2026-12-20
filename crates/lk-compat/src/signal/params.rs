@@ -9,7 +9,6 @@ use base64::Engine as _;
 use lk_protocol::livekit as pb;
 #[cfg(test)]
 use prost::Message as _;
-use rtc_core::config::ServerConfig;
 use rtc_core::ids::*;
 use rtc_core::permission::Grants;
 use rtc_core::session::{AddTrack, ClientMeta, JoinParams, SimulcastCodecRequest};
@@ -45,8 +44,9 @@ pub struct ParsedJoin {
 }
 
 impl ParsedJoin {
-    /// The fixed server checks the room catalog and owner capacity before
-    /// applying request metadata and attribute overrides.
+    /// Go denies an unauthorized override (`utils.go:408`/`:417`) and otherwise merges the request
+    /// values into the claims (`:411`/`:427`) before `CheckConnectLimits` (:436) and before the room
+    /// catalog (:441), which is the order `prepare` keeps.
     pub(super) fn finish(self) -> Result<JoinParams, HttpFailure> {
         let mut params = self.params;
         if (!self.metadata_override.is_empty() || !self.attribute_overrides.is_empty())
@@ -75,9 +75,10 @@ fn opt_bool(s: Option<&String>) -> Option<bool> {
 }
 
 /// Build join params. `v1` requires `join_request`; its presence on either path
-/// switches to single peer connection.
+/// switches to single peer connection. No limit is consulted here: the emptiness clauses of
+/// `ValidateConnectRequest` (`utils.go:387`/`:402`) run before the override merge, and every size or
+/// length clause belongs to `CheckConnectLimits`, which `signal::prepare` runs on the merged profile.
 pub fn parse_join(
-    cfg: &ServerConfig,
     grants: Option<Grants>,
     query: &HashMap<String, String>,
     headers: &HeaderMap,
@@ -209,30 +210,18 @@ pub fn parse_join(
             "permissions denied",
         ));
     }
-    let limits = &cfg.limits;
+    // Only the emptiness clauses stay here: Go reaches them at `utils.go:387` and `:402`, ahead of the
+    // override merge, while the *length* clauses are `CheckConnectLimits` C1/C2 (`utils.go:476-480`)
+    // and are answered by `http_policy::connect_limits` after the merge.
     if grants.identity.is_empty() {
         return Err(HttpFailure::new(
             StatusCode::BAD_REQUEST,
             "identity cannot be empty",
         ));
     }
-    let max = limits.max_participant_identity_length;
-    if !rtc_core::config::signed_byte_length_allowed(max, grants.identity.len()) {
-        return Err(HttpFailure::new(
-            StatusCode::BAD_REQUEST,
-            format!("participant identity length exceeds limits: max length {max}"),
-        ));
-    }
     let room_name = grants.video.room.clone();
     if room_name.is_empty() {
         return Err(HttpFailure::new(StatusCode::BAD_REQUEST, "no room name"));
-    }
-    let max = limits.max_room_name_length;
-    if !rtc_core::config::signed_byte_length_allowed(max, room_name.len()) {
-        return Err(HttpFailure::new(
-            StatusCode::BAD_REQUEST,
-            format!("room name length exceeds limits: max length {max}"),
-        ));
     }
 
     // v0 `publish=<suffix>`: publish-only identity.
@@ -511,7 +500,6 @@ mod capability_parse_tests {
 
     #[test]
     fn legacy_and_v1_project_after_actual_user_agent_augmentation() {
-        let cfg = crate::test_support::config();
         for (ua, expected_browser, ice_lite, red) in [
             ("Mozilla/5.0 Firefox/156.0", "Firefox", false, false),
             (
@@ -533,8 +521,7 @@ mod capability_parse_tests {
                 ("protocol".into(), "16".into()),
                 ("sdk".into(), "js".into()),
             ]);
-            let legacy =
-                parse_join(&cfg, Some(grants()), &query, &headers, None, false, true).unwrap();
+            let legacy = parse_join(Some(grants()), &query, &headers, None, false, true).unwrap();
             let jr = pb::JoinRequest {
                 client_info: Some(pb::ClientInfo {
                     sdk: pb::client_info::Sdk::Js as i32,
@@ -551,7 +538,7 @@ mod capability_parse_tests {
                 "join_request".into(),
                 base64::engine::general_purpose::URL_SAFE.encode(wrapped.encode_to_vec()),
             )]);
-            let v1 = parse_join(&cfg, Some(grants()), &query, &headers, None, true, true).unwrap();
+            let v1 = parse_join(Some(grants()), &query, &headers, None, true, true).unwrap();
             assert_eq!(legacy.params.client.browser, expected_browser);
             assert_eq!(v1.params.client.browser, expected_browser);
             assert_eq!(legacy.params.client.sdk, SdkKind::Js);
@@ -567,7 +554,6 @@ mod capability_parse_tests {
 
     #[test]
     fn actual_join_parser_preserves_unknown_protocol_zero_and_rust_request_rules() {
-        let cfg = crate::test_support::config();
         for (sdk, protocol, request_response) in [
             ("unknown", "0", true),
             ("rust", "9", false),
@@ -577,16 +563,8 @@ mod capability_parse_tests {
                 ("sdk".into(), sdk.into()),
                 ("protocol".into(), protocol.into()),
             ]);
-            let parsed = parse_join(
-                &cfg,
-                Some(grants()),
-                &query,
-                &HeaderMap::new(),
-                None,
-                false,
-                true,
-            )
-            .unwrap();
+            let parsed =
+                parse_join(Some(grants()), &query, &HeaderMap::new(), None, false, true).unwrap();
             assert_eq!(
                 parsed.params.capabilities.request_response,
                 request_response
@@ -747,45 +725,257 @@ mod binary_wire_regressions {
 }
 
 #[cfg(test)]
-mod signed_name_order_tests {
+mod connect_gate_tests {
     use super::*;
-    #[test]
-    fn rtc_connect_identity_precedes_room_and_display_name_is_not_new_join_limit() {
+    use crate::whip::http_policy;
+    use rtc_core::permission::VideoGrant;
+
+    fn joined(grants: Grants, query: HashMap<String, String>, v1: bool) -> JoinParams {
+        parse_join(Some(grants), &query, &HeaderMap::new(), None, v1, true)
+            .expect("the parser no longer consults any limit")
+            .finish()
+            .expect("no override to authorize")
+    }
+
+    /// Every clause of `CheckConnectLimits` (`utils.go:475-501`) violated at once, each cap a distinct
+    /// number so an answer names the clause Go would name. C7 offends on an agent thread id because the
+    /// room-level `roomConfig` metadata would otherwise reuse C4's text.
+    fn all_over() -> (rtc_core::config::ServerConfig, Grants) {
         let mut cfg = crate::test_support::config();
-        cfg.limits.max_room_name_length = -1;
-        cfg.limits.max_participant_name_length = -1;
-        let mut grants = Grants::default();
-        grants.video.room_join = true;
-        grants.video.room = "a".into();
+        cfg.limits.max_participant_identity_length = 2;
+        cfg.limits.max_room_name_length = 3;
+        cfg.limits.max_participant_name_length = 4;
+        cfg.limits.max_metadata_size = Some(5);
+        cfg.limits.max_attributes_size = Some(6);
+        cfg.limits.max_lk_attributes_size = Some(7);
+        let grants = Grants {
+            identity: "alice".into(),
+            name: "display".into(),
+            metadata: "metadata".into(),
+            attributes: [
+                ("k".to_string(), "vvvvvvv".to_string()),
+                ("lk.k".to_string(), "vvvvvvvvv".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            video: VideoGrant {
+                room_join: true,
+                room: "alpha".into(),
+                ..Default::default()
+            },
+            room_config: Some(rtc_core::permission::RoomConfig {
+                agent_dispatches: Some(vec![rtc_core::permission::RoomAgentDispatchOptions {
+                    thread_id: "AT_bad".into(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        (cfg, grants)
+    }
+
+    #[test]
+    fn parse_join_answers_only_the_emptiness_clauses() {
+        let (_, mut grants) = all_over();
         let query = HashMap::new();
-        let headers = HeaderMap::new();
-        let error = parse_join(
-            &cfg,
-            Some(grants.clone()),
-            &query,
-            &headers,
-            None,
-            false,
-            false,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.body, "identity cannot be empty");
+        grants.identity = String::new();
+        assert_eq!(
+            parse_join(
+                Some(grants.clone()),
+                &query,
+                &HeaderMap::new(),
+                None,
+                false,
+                false
+            )
+            .err()
+            .unwrap()
+            .body,
+            "identity cannot be empty"
+        );
         grants.identity = "é".into();
-        let error = parse_join(
-            &cfg,
-            Some(grants.clone()),
-            &query,
-            &headers,
-            None,
-            false,
-            false,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.body, "room name length exceeds limits: max length -1");
+        grants.video.room = String::new();
+        assert_eq!(
+            parse_join(
+                Some(grants.clone()),
+                &query,
+                &HeaderMap::new(),
+                None,
+                false,
+                false
+            )
+            .err()
+            .unwrap()
+            .body,
+            "no room name"
+        );
+        // C1/C2 are `CheckConnectLimits` (`utils.go:476-480`), which Go runs after the override merge
+        // (`:406-429`, `:436`), so a negative or tiny length cap must not answer inside the parser.
+        grants.video.room = "alpha".into();
+        assert!(parse_join(Some(grants), &query, &HeaderMap::new(), None, false, false).is_ok());
+    }
+
+    #[test]
+    fn connect_gate_answers_the_go_clauses_in_order_with_their_own_caps() {
+        let (cfg, grants) = all_over();
+        let params = joined(grants, HashMap::new(), false);
+        let mut limits = cfg.limits.clone();
+        let answer = |limits: &rtc_core::config::Limits| {
+            http_policy::connect_limits(&params, limits)
+                .unwrap_err()
+                .message
+        };
+        assert_eq!(
+            answer(&limits),
+            "participant identity length exceeds limits: max length 2"
+        );
+        limits.max_participant_identity_length = 0;
+        assert_eq!(
+            answer(&limits),
+            "room name length exceeds limits: max length 3"
+        );
+        limits.max_room_name_length = 0;
+        assert_eq!(answer(&limits), "name length exceeds limits: max length 4");
+        limits.max_participant_name_length = 0;
+        assert_eq!(answer(&limits), "metadata size exceeds limits: max size 5");
+        limits.max_metadata_size = None;
+        assert_eq!(answer(&limits), "attribute size exceeds limits: max size 6");
+        limits.max_attributes_size = None;
+        assert_eq!(
+            answer(&limits),
+            "attribute size exceeds limits: lk. attributes max size 7"
+        );
+        limits.max_lk_attributes_size = None;
+        assert_eq!(
+            answer(&limits),
+            format!(
+                "invalid agent thread id: thread id must be an {} agent thread id",
+                rtc_core::ids::AGENT_THREAD_PREFIX
+            )
+        );
+        limits.max_participant_identity_length = -1;
+        assert_eq!(
+            answer(&limits),
+            "participant identity length exceeds limits: max length -1",
+            "a negative length cap outranks every other clause, as in Go"
+        );
+    }
+
+    #[test]
+    fn connect_gate_treats_zero_as_unlimited_and_equality_as_passing() {
+        let (mut cfg, mut grants) = all_over();
+        // C7 is not one of the six caps under test here, and its own rejection would mask them.
+        grants.room_config = None;
+        let params = joined(grants, HashMap::new(), false);
+        cfg.limits.max_participant_identity_length = 0;
         cfg.limits.max_room_name_length = 0;
-        grants.name = "display-name-must-not-be-validated-at-connect".into();
-        assert!(parse_join(&cfg, Some(grants), &query, &headers, None, false, false).is_ok());
+        cfg.limits.max_participant_name_length = 0;
+        cfg.limits.max_metadata_size = None;
+        cfg.limits.max_attributes_size = None;
+        cfg.limits.max_lk_attributes_size = None;
+        let mut clear = cfg.clone();
+        clear.limits.max_participant_identity_length = 5;
+        clear.limits.max_room_name_length = 5;
+        clear.limits.max_participant_name_length = 7;
+        clear.limits.max_metadata_size = Some(8);
+        clear.limits.max_attributes_size = Some(8);
+        clear.limits.max_lk_attributes_size = Some(13);
+        assert!(
+            http_policy::connect_limits(&params, &cfg.limits).is_ok(),
+            "an unset cap is unlimited"
+        );
+        assert!(
+            http_policy::connect_limits(&params, &clear.limits).is_ok(),
+            "Go's predicate is `limit == 0 || len <= limit`, so equality passes"
+        );
+        // The measure is bytes, not characters: `ééé` is six bytes against a cap of six.
+        let grants = Grants {
+            identity: "a".into(),
+            name: "ééé".into(),
+            video: VideoGrant {
+                room_join: true,
+                room: "r".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut tight = cfg.clone();
+        tight.limits.max_participant_name_length = 6;
+        assert!(
+            http_policy::connect_limits(
+                &joined(grants.clone(), HashMap::new(), false),
+                &tight.limits
+            )
+            .is_ok()
+        );
+        tight.limits.max_participant_name_length = 5;
+        assert_eq!(
+            http_policy::connect_limits(&joined(grants, HashMap::new(), false), &tight.limits)
+                .unwrap_err()
+                .message,
+            "name length exceeds limits: max length 5"
+        );
+    }
+
+    /// Go gates the claims *after* merging (`utils.go:406-429` then `:436`), so an override that fits no
+    /// claim-sized value still rejects, and the permission denial for it (`:408`/`:417`) answers first.
+    #[test]
+    fn connect_gate_measures_merged_overrides_after_the_permission_denial() {
+        let mut cfg = crate::test_support::config();
+        cfg.limits.max_metadata_size = Some(1024);
+        cfg.limits.max_attributes_size = Some(16);
+        let mut grants = Grants {
+            identity: "alice".into(),
+            video: VideoGrant {
+                room_join: true,
+                room: "room".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let wrapped = pb::WrappedJoinRequest {
+            compression: 0,
+            join_request: pb::JoinRequest {
+                metadata: "m".repeat(1025),
+                participant_attributes: [("k".to_string(), "v".repeat(40))].into_iter().collect(),
+                client_info: Some(pb::ClientInfo {
+                    protocol: 16,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        };
+        let query = HashMap::from([(
+            "join_request".into(),
+            base64::engine::general_purpose::URL_SAFE.encode(wrapped.encode_to_vec()),
+        )]);
+        grants.video.can_update_own_metadata = Some(true);
+        let params = joined(grants.clone(), query.clone(), true);
+        assert_eq!(
+            params.metadata.len(),
+            1025,
+            "the claim metadata stayed empty"
+        );
+        assert_eq!(
+            http_policy::connect_limits(&params, &cfg.limits)
+                .unwrap_err()
+                .message,
+            "metadata size exceeds limits: max size 1024"
+        );
+        cfg.limits.max_metadata_size = None;
+        assert_eq!(
+            http_policy::connect_limits(&params, &cfg.limits)
+                .unwrap_err()
+                .message,
+            "attribute size exceeds limits: max size 16"
+        );
+        // Same payload without the grant: the override denial is 401, and it precedes the gate.
+        grants.video.can_update_own_metadata = None;
+        let parsed = parse_join(Some(grants), &query, &HeaderMap::new(), None, true, true).unwrap();
+        let denied = parsed.finish().unwrap_err();
+        assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(denied.body, NO_PERMISSION);
     }
 }

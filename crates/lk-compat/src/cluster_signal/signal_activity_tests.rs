@@ -90,7 +90,7 @@ async fn decoded_local_signals_refresh_actual_owner_without_fabricating_rtt_and_
     let (state, net) = crate::test_support::state().await;
     let room = "local-signal-activity";
     let identity = "actual-owner";
-    let params = super::tests::join(&state.config, room, identity);
+    let params = super::tests::join(room, identity);
     let handle = state.manager.join(params.clone()).await.unwrap();
     let mut cache = RequestCache::default();
     let mut rtt = 0;
@@ -209,7 +209,7 @@ async fn real_closed_reply_writer_still_attempts_bounded_owner_before_session_cl
         let identity = "real-closed-writer";
         let handle = state
             .manager
-            .join(super::tests::join(&state.config, room, identity))
+            .join(super::tests::join(room, identity))
             .await
             .unwrap();
         let before = owner(&state, room, identity).await;

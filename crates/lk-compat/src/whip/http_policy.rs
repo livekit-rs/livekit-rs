@@ -1,7 +1,7 @@
 //! Source-order HTTP policy, intended for actual axum handlers after auth middleware.
 //! Pure results are NOT a successful media backend or stand-alone nativeWHIP support.
 use axum::http::{HeaderMap, StatusCode};
-use rtc_core::{config::Limits, permission::Grants};
+use rtc_core::{config::Limits, permission::Grants, session::JoinParams};
 #[derive(Clone, Debug)]
 pub struct Failure {
     pub status: StatusCode,
@@ -173,6 +173,36 @@ pub fn room_config(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
     }
     Ok(())
 }
+/// `CheckConnectLimits` (`utils.go:436` -> `:475-501`) for the RTC connect surfaces, measured on the
+/// merged profile: Go folds the query/`join_request` metadata and attributes into the claims
+/// (`utils.go:406-429`, `rtcservice.go:217-218`) *before* it runs the gate, so a caller that holds
+/// `JoinParams` must not reuse the claim-level [`metadata`] and [`attributes`] predicates above.
+/// C1 identity and C2 room keep Go's measured sources (`claims.Identity`, `res.roomName`, which is
+/// `claims.Video.Room` on this path); C3 is the claim name; C7 is the token `roomConfig`, which no
+/// override can change. Every refusal is HTTP 400 with Go's own text, before the room catalog, and
+/// nothing here counts a metric or touches room state.
+pub fn connect_limits(params: &JoinParams, limits: &Limits) -> Result<(), Failure> {
+    let grants = &params.grants;
+    let max = limits.max_participant_identity_length;
+    if !rtc_core::config::signed_byte_length_allowed(max, grants.identity.len()) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("participant identity length exceeds limits: max length {max}"),
+        ));
+    }
+    let max = limits.max_room_name_length;
+    if !rtc_core::config::signed_byte_length_allowed(max, grants.video.room.len()) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("room name length exceeds limits: max length {max}"),
+        ));
+    }
+    participant_name(grants, limits)?;
+    metadata_size(params.metadata.len(), limits)?;
+    attribute_pools(&params.attributes, limits)?;
+    room_config(grants, limits)
+}
+
 pub fn content_type(headers: &HeaderMap, expected: &str) -> Result<(), Failure> {
     let actual = headers
         .get("content-type")

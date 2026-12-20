@@ -118,6 +118,11 @@ fn failure(f: HttpFailure) -> Response {
     plain(f.status, f.body)
 }
 
+/// The connect gate is shared with WHIP, so it reports that module's failure shape.
+fn policy_failure(f: crate::whip::http_policy::Failure) -> Response {
+    plain(f.status, f.message)
+}
+
 /// Authenticate and parse; shared by connect and validate.
 // This HTTP boundary returns Axum's response directly; boxing only the error
 // would add an allocation to every rejected handshake without shrinking state.
@@ -141,20 +146,15 @@ async fn prepare(
     let grants = verified
         .filter(|token| token.extra.has_video)
         .map(|token| token.grants);
-    let parsed = parse_join(
-        &state.config,
-        grants,
-        query,
-        headers,
-        Some(remote),
-        v1,
-        strict,
-    )
-    .map_err(failure)?;
-    validate_admission(state, &parsed.params)
-        .await
-        .map_err(failure)?;
-    parsed.finish().map_err(failure)
+    let parsed = parse_join(grants, query, headers, Some(remote), v1, strict).map_err(failure)?;
+    // Go merges the query/`join_request` overrides into the claims (`utils.go:406-429`), runs
+    // `CheckConnectLimits` on the merged claims (:436) and only then consults the room catalog and
+    // node capacity (:441/:453), so `finish` has to precede both the gate and admission.
+    let params = parsed.finish().map_err(failure)?;
+    crate::whip::http_policy::connect_limits(&params, &state.config.limits)
+        .map_err(policy_failure)?;
+    validate_admission(state, &params).await.map_err(failure)?;
+    Ok(params)
 }
 
 async fn validate(
@@ -458,6 +458,7 @@ mod signal_http_integration_tests {
     use axum::body::{Body, to_bytes};
     use axum::extract::ConnectInfo;
     use axum::http::Request;
+    use base64::Engine as _;
     use tower::ServiceExt;
 
     const TEST_REMOTE: &str = "127.0.0.1:50000";
@@ -809,6 +810,139 @@ mod signal_http_integration_tests {
         assert_eq!(status, StatusCode::OK, "body: {body}");
         assert_eq!(body, "success");
         assert!(cors, "validate must include CORS headers");
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    /// Go runs `CheckConnectLimits` (`utils.go:436`) and the override denial (`:408`/`:417`) before the
+    /// room catalog (`:441`), on the merged claims, and without touching any counter. The same token is
+    /// therefore answered identically on all four RTC surfaces, and a legal token still reaches admission.
+    #[tokio::test]
+    async fn connect_gate_precedes_admission_on_every_rtc_surface_without_side_effects() {
+        let mut config = crate::test_support::config();
+        config.limits.max_participant_name_length = 4;
+        config.limits.max_metadata_size = Some(8);
+        config.room.auto_create = false;
+        let (state, net) = crate::test_support::state_with_config(config).await;
+        let jwt = |update_granted: bool| {
+            crate::auth::jwt::tests::make_token(
+                r#"{"alg":"HS256"}"#,
+                &serde_json::json!({
+                    "iss": "devkey", "sub": "alice", "exp": 99999999999_u64,
+                    "video": {"roomJoin": true, "room": "gate-room", "canPublish": true,
+                              "canSubscribe": true, "canUpdateOwnMetadata": update_granted},
+                    "name": "display-name"
+                })
+                .to_string(),
+                "secret",
+            )
+        };
+        let join_request = |metadata: &str| {
+            base64::engine::general_purpose::URL_SAFE.encode(
+                pb::WrappedJoinRequest {
+                    compression: 0,
+                    join_request: pb::JoinRequest {
+                        metadata: metadata.into(),
+                        client_info: Some(pb::ClientInfo {
+                            protocol: 16,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                }
+                .encode_to_vec(),
+            )
+        };
+        let ask = |uri: String, token: String, websocket: bool| {
+            let state = state.clone();
+            async move {
+                let mut builder = Request::get(&uri)
+                    .extension(remote_addr())
+                    .header("authorization", format!("Bearer {token}"));
+                if websocket {
+                    builder = builder
+                        .header("connection", "Upgrade")
+                        .header("upgrade", "websocket");
+                }
+                let response = crate::http::router(state)
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        // v0 carries its override in the query, v1 in the join request. The oversized name answers 400
+        // even though `gate-room` does not exist, which is the catalog being reached second.
+        let b64 = |s: String| base64::engine::general_purpose::URL_SAFE.encode(s);
+        let surfaces = |metadata: &str| {
+            let jr = join_request(metadata);
+            [
+                (
+                    format!(
+                        "/rtc/validate?protocol=16&attributes={}",
+                        b64(r#"{"k":"v"}"#.into())
+                    ),
+                    false,
+                ),
+                (
+                    format!("/rtc/v1/validate?protocol=16&join_request={jr}"),
+                    false,
+                ),
+                (
+                    format!("/rtc?protocol=16&attributes={}", b64(r#"{"k":"v"}"#.into())),
+                    true,
+                ),
+                (format!("/rtc/v1?protocol=16&join_request={jr}"), true),
+            ]
+        };
+        // Go gates on `len(params.metadata) != 0` (`utils.go:406`), so an empty payload is no override at
+        // all and the name clause answers instead. The payload has to be present and legal-sized.
+        for (uri, websocket) in surfaces("m") {
+            let (status, body) = ask(uri.clone(), jwt(true), websocket).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body, "name length exceeds limits: max length 4", "{uri}");
+            // The override denial (`utils.go:408`) outranks the gate: without
+            // `canUpdateOwnMetadata`, the same request answers 401 instead of measuring the name.
+            let (status, body) = ask(uri.clone(), jwt(false), websocket).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+            assert_eq!(body, "no permissions to access the room", "{uri}");
+        }
+        // A name-sized claim would be answered by C3 first (`utils.go:482`), so isolating the merged
+        // metadata needs a legal name: the claim metadata is empty, the join request carries 16 bytes
+        // against a cap of 8, and `canUpdateOwnMetadata` lets it merge (`:411`).
+        let legal = crate::auth::jwt::tests::make_token(
+            r#"{"alg":"HS256"}"#,
+            &serde_json::json!({
+                "iss": "devkey", "sub": "alice", "exp": 99999999999_u64,
+                "video": {"roomJoin": true, "room": "gate-room", "canPublish": true,
+                          "canSubscribe": true, "canUpdateOwnMetadata": true},
+                "name": "ok"
+            })
+            .to_string(),
+            "secret",
+        );
+        let v1 = format!(
+            "/rtc/v1/validate?protocol=16&join_request={}",
+            join_request(&"m".repeat(16))
+        );
+        let (status, body) = ask(v1, legal.clone(), false).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, "metadata size exceeds limits: max size 8");
+        // A legal request is unaffected by the gate and still reaches admission, which 404s the absent
+        // room because `auto_create` is off.
+        let (status, body) = ask("/rtc/validate?protocol=16".into(), legal, false).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body, "requested room does not exist");
+        let stats = state.manager.node_stats();
+        assert_eq!(
+            stats.lifecycle.participant_rtc_init, 0,
+            "a refusal is not an init"
+        );
+        assert_eq!(stats.lifecycle.participant_signal_connected, 0);
+        assert!(!state.manager.room_exists(&state.room_key("gate-room")));
         state.manager().close_all().await;
         net.shutdown();
     }
