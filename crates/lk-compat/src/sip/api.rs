@@ -185,6 +185,10 @@ pub async fn call(
             let catalog = ready(catalog, auth)?;
             validated(domain::validate_create_inbound(&request))?;
             let mut info = request.trunk.unwrap();
+            // Source refuses a URI before it will look at other trunks (pkg/service/sip.go:141):
+            // the number can never match an inbound call, and once stored it collides with every
+            // trunk that shares it.
+            domain::validate_inbound_numbers_no_uri(&info.numbers, &[]).map_err(invalid)?;
             let mut existing = conflict_trunks(
                 inbound_all(
                     catalog,
@@ -242,6 +246,11 @@ pub async fn call(
             let (info, result) =
                 domain::apply_inbound_request(&request, &existing).map_err(domain_error)?;
             validated(result)?;
+            // Source runs the same gate after the update is applied and exempts the numbers the
+            // trunk already stores (pkg/service/sip.go:232), so an old URI-bearing trunk stays
+            // editable while a new URI is refused.
+            domain::validate_inbound_numbers_no_uri(&info.numbers, &existing.numbers)
+                .map_err(invalid)?;
             let mut trunks = conflict_trunks(
                 inbound_all(
                     catalog,
@@ -757,5 +766,248 @@ mod wire_provenance_tests {
         let request = PreservedMessage::from_message(&replacement);
         let source = update_source(&existing, &request, true, &[]);
         assert_eq!(source.overlay(&info).test_unknown_fields_count(), 0);
+    }
+}
+#[cfg(test)]
+mod uri_gate_tests {
+    use super::*;
+    use prost::Message;
+    use std::time::Duration;
+
+    const URI: &str = "is a URI: only numbers or SIP usernames are accepted";
+
+    // Explicit external-service test, not silently skipped inside a passing test.
+    // Coordinator runs it only against a task-owned Redis URL and records the actual result.
+    // Each leg takes its own database: the list legs read the whole keyspace and libtest runs
+    // them in parallel. The indexes stay inside Redis's default 0..15 and off both the shared
+    // base index and the 9-12 band the ingress gateway legs reserve.
+    async fn owned_catalog(db: u8) -> SipCatalog {
+        assert!(
+            matches!(
+                std::env::var("WORKERS_REDIS_ISOLATED").as_deref(),
+                Ok("1" | "true")
+            ),
+            "test must own a dedicated database"
+        );
+        let url = {
+            let raw = std::env::var("WORKERS_REDIS_URL").expect("WORKERS_REDIS_URL");
+            let scheme = raw.find("://").map(|i| i + 3).unwrap_or(0);
+            let authority = raw[scheme..].split('/').next().unwrap();
+            format!("{}{}/{}", &raw[..scheme], authority, db)
+        };
+        let client = redis::Client::open(url.as_str()).unwrap();
+        let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+        redis::cmd("FLUSHDB")
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap();
+        SipCatalog::connect(&url, Duration::from_secs(5), 8)
+            .await
+            .unwrap()
+    }
+    fn admin() -> VerifiedToken {
+        let mut auth = VerifiedToken::default();
+        auth.extra.sip.admin = true;
+        auth
+    }
+    fn trunk(id: &str, numbers: &[&str]) -> pb::SipInboundTrunkInfo {
+        pb::SipInboundTrunkInfo {
+            sip_trunk_id: id.into(),
+            numbers: numbers.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+    async fn payload(response: Response) -> pb::SipInboundTrunkInfo {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        pb::SipInboundTrunkInfo::decode(&bytes[..]).unwrap()
+    }
+    async fn create(
+        catalog: &SipCatalog,
+        auth: &VerifiedToken,
+        info: pb::SipInboundTrunkInfo,
+    ) -> Result<Response> {
+        let request = pb::CreateSipInboundTrunkRequest { trunk: Some(info) };
+        call(
+            Some(catalog),
+            Some(auth),
+            "CreateSIPInboundTrunk",
+            Codec::Protobuf,
+            &request.encode_to_vec(),
+        )
+        .await
+    }
+    async fn update(
+        catalog: &SipCatalog,
+        auth: &VerifiedToken,
+        id: &str,
+        action: pb::update_sip_inbound_trunk_request::Action,
+    ) -> Result<Response> {
+        let request = pb::UpdateSipInboundTrunkRequest {
+            sip_trunk_id: id.into(),
+            action: Some(action),
+        };
+        call(
+            Some(catalog),
+            Some(auth),
+            "UpdateSIPInboundTrunk",
+            Codec::Protobuf,
+            &request.encode_to_vec(),
+        )
+        .await
+    }
+    fn add(numbers: &[&str]) -> pb::update_sip_inbound_trunk_request::Action {
+        pb::update_sip_inbound_trunk_request::Action::Update(pb::SipInboundTrunkUpdate {
+            numbers: Some(pb::ListUpdate {
+                add: numbers.iter().map(|n| n.to_string()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_create_with_a_uri_number_writes_nothing() {
+        let catalog = owned_catalog(1).await;
+        let auth = admin();
+        for number in [
+            "alice6r@example.com",
+            "tel:+15551234",
+            "SIPS:Bob6R@Example.COM",
+        ] {
+            let error = create(&catalog, &auth, trunk("", &[number]))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, Code::InvalidArgument);
+            assert_eq!(
+                error.msg,
+                format!("inbound trunk number \"{number}\" {URI}")
+            );
+        }
+        assert!(
+            catalog
+                .list_inbound_preserved(&Default::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the gate returns before the store, so no trunk may survive"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_create_accepts_every_non_uri_number_shape() {
+        let catalog = owned_catalog(2).await;
+        let auth = admin();
+        let shapes = [
+            "+",
+            "*",
+            "+abc",
+            "1.555.123.4569",
+            "＋１５５５",
+            "\t+15550009992",
+            "1 (555) 011 002",
+            "",
+        ];
+        for number in shapes {
+            let response = create(&catalog, &auth, trunk("", &[number])).await.unwrap();
+            let echoed = payload(response).await;
+            assert_eq!(echoed.numbers, [number], "{number:?}");
+            assert!(echoed.sip_trunk_id.starts_with("ST_"));
+            let stored = catalog
+                .load_inbound_preserved(&echoed.sip_trunk_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.numbers, [number], "{number:?} stored");
+        }
+        assert_eq!(
+            catalog
+                .list_inbound_preserved(&Default::default())
+                .await
+                .unwrap()
+                .len(),
+            shapes.len()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_new_uri_is_refused_before_the_conflict_scan() {
+        // Two planted trunks already share alice6r@example.com, so the conflict scan is armed for
+        // any edit of either one. Source still names the URI rule (sip.go:232 runs before the
+        // trunk list at :243), which is the ordering §S3 `add-new-uri` could not show here.
+        let catalog = owned_catalog(3).await;
+        let auth = admin();
+        for id in ["ST_plant_a", "ST_plant_b"] {
+            catalog
+                .store_inbound_preserved(&Stored::typed(trunk(id, &["alice6r@example.com"])))
+                .await
+                .unwrap();
+        }
+        let error = update(&catalog, &auth, "ST_plant_a", add(&["bob6r@example.com"]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, Code::InvalidArgument);
+        assert_eq!(
+            error.msg,
+            format!("inbound trunk number \"bob6r@example.com\" {URI}")
+        );
+        let stored = catalog
+            .load_inbound_preserved("ST_plant_a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.numbers, ["alice6r@example.com"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_stored_uri_trunk_stays_editable() {
+        // The exemption is literal, so an old URI-bearing trunk keeps its number on every edit and
+        // still accepts a real number: Go's §S3 `name`, `add-stored-uri` and `add-plain` clauses.
+        let catalog = owned_catalog(4).await;
+        let auth = admin();
+        catalog
+            .store_inbound_preserved(&Stored::typed(trunk(
+                "ST_plant",
+                &["alice6r@example.com", "+15550003002"],
+            )))
+            .await
+            .unwrap();
+        let response = update(
+            &catalog,
+            &auth,
+            "ST_plant",
+            pb::update_sip_inbound_trunk_request::Action::Update(pb::SipInboundTrunkUpdate {
+                name: Some("renamed".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let echoed = payload(response).await;
+        assert_eq!(echoed.name, "renamed");
+        assert_eq!(
+            echoed.numbers,
+            ["alice6r@example.com", "+15550003002"],
+            "an unrelated edit must not drop the stored URI"
+        );
+        let response = update(&catalog, &auth, "ST_plant", add(&["+15550003003"]))
+            .await
+            .unwrap();
+        let echoed = payload(response).await;
+        assert_eq!(
+            echoed.numbers,
+            ["alice6r@example.com", "+15550003002", "+15550003003"]
+        );
+        let stored = catalog
+            .load_inbound_preserved("ST_plant")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.numbers, echoed.numbers);
     }
 }

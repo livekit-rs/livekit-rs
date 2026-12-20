@@ -246,6 +246,33 @@ fn update_media(
     upgrade_media(media, *legacy);
     *legacy = media.as_ref().and_then(|m| m.encryption).unwrap_or(0);
 }
+/// Go `isSIPURINumber` (pkg/service/sip.go:289). Inbound numbers are matched against the user
+/// part of the called URI, so a number stored as a URI can never route a call.
+fn is_sip_uri_number(number: &str) -> bool {
+    let lower = number.to_lowercase();
+    lower.starts_with("sip:")
+        || lower.starts_with("sips:")
+        || lower.starts_with("tel:")
+        || number.contains('@')
+}
+
+/// Go `validateInboundNumbersNoURI` (pkg/service/sip.go:299). `existing` is what the trunk already
+/// stores, so a trunk that saved a URI before the rule existed can still be edited.
+pub fn validate_inbound_numbers_no_uri(
+    numbers: &[String],
+    existing: &[String],
+) -> Result<(), String> {
+    for number in numbers {
+        if is_sip_uri_number(number) && !existing.contains(number) {
+            return Err(format!(
+                "inbound trunk number {} is a URI: only numbers or SIP usernames are accepted",
+                crate::twirp::error::go_quote(number)
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_inbound(info: &pb::SipInboundTrunkInfo) -> ValidationResult {
     if info.auth_username.is_empty()
         && info.auth_password.is_empty()

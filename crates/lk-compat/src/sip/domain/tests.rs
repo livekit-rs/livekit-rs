@@ -337,3 +337,83 @@ fn post_load_apply_preserves_typed_psrpc_error_origin_and_does_not_mutate_store_
     assert_eq!(failure.message, "no trunk numbers specified");
     assert_eq!(original.numbers, vec!["+123"]);
 }
+#[test]
+fn inbound_uri_numbers_are_refused_with_gos_text() {
+    // Every clause is the shape §S2 measured against the pinned v1.14.1 oracle.
+    for (number, want) in [
+        (
+            "alice6r@example.com",
+            "inbound trunk number \"alice6r@example.com\" is a URI: only numbers or SIP usernames are accepted",
+        ),
+        (
+            "12345!@#",
+            "inbound trunk number \"12345!@#\" is a URI: only numbers or SIP usernames are accepted",
+        ),
+        (
+            "sip:alice6r@example.com",
+            "inbound trunk number \"sip:alice6r@example.com\" is a URI: only numbers or SIP usernames are accepted",
+        ),
+        (
+            "SIPS:Bob6R@Example.COM",
+            "inbound trunk number \"SIPS:Bob6R@Example.COM\" is a URI: only numbers or SIP usernames are accepted",
+        ),
+        (
+            "tel:+15551234",
+            "inbound trunk number \"tel:+15551234\" is a URI: only numbers or SIP usernames are accepted",
+        ),
+    ] {
+        assert_eq!(
+            validate_inbound_numbers_no_uri(&[number.into()], &[]),
+            Err(want.into())
+        );
+        assert_eq!(
+            validate_inbound_numbers_no_uri(&["+15551234567".into(), number.into()], &[]),
+            Err(want.into()),
+            "the refusal names the offending entry, not the first one"
+        );
+    }
+    // Case-insensitive prefixes only: an uppercase scheme without an @ is still a URI.
+    assert!(validate_inbound_numbers_no_uri(&["SIP:192.0.2.1".into()], &[]).is_err());
+}
+#[test]
+fn inbound_number_shapes_that_are_not_uris_stay_accepted() {
+    // The accepted half of the §S2 table: the gate must not widen into the number-syntax axis,
+    // which normalization (a separate rule) leaves alone as well.
+    for number in [
+        "",
+        "+",
+        "++15550009991",
+        "*",
+        "+abc",
+        "1.555.123.4569",
+        "＋１５５５",
+        "+1 5550009993",
+        "\t+15550009992",
+        "5551234567",
+        "+15551234567",
+        "+1 (555) 123-4567",
+        "192.0.2.1",
+        "1 (555) 011 002",
+    ] {
+        assert_eq!(
+            validate_inbound_numbers_no_uri(&[number.into()], &[]),
+            Ok(()),
+            "{number:?}"
+        );
+    }
+}
+#[test]
+fn a_uri_the_trunk_already_stores_stays_editable() {
+    // Source exempts the numbers already on the record (sip.go:299-306) so an old trunk can be
+    // renamed; the exemption is a literal match, not a normalized one.
+    let stored = "alice6r@example.com".to_string();
+    assert_eq!(
+        validate_inbound_numbers_no_uri(&[stored.clone()], &[stored.clone()]),
+        Ok(())
+    );
+    assert_eq!(
+        validate_inbound_numbers_no_uri(&[stored.clone(), "＋１５５５".into()], &[stored.clone()]),
+        Ok(())
+    );
+    assert!(validate_inbound_numbers_no_uri(&["Alice6r@example.com".into()], &[stored]).is_err());
+}
