@@ -18,6 +18,8 @@ pub use matching::{
     dispatch_priority, match_address_masks, match_numbers, normalize_number,
     validate_dispatch_conflicts, validate_inbound_conflicts,
 };
+use matching::{parsed_ip, prefix_bits};
+use std::net::IpAddr;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ValidationResult {
@@ -306,7 +308,87 @@ pub fn validate_inbound_numbers_no_uri(
     Ok(())
 }
 
+/// Which of the three refusals Go's `ParseSIPAllowedAddress` (protocol livekit/sip.go:655) gives an
+/// `allowed_addresses` entry. Go also returns the parsed prefix; the RPC layer only needs the
+/// reason, because the matcher parses masks on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressRejection {
+    /// Neither an address nor a CIDR block.
+    NotAnAddress,
+    /// A bare IPv6 address carrying a zone.
+    Zone,
+    /// An IPv4 address spelled in IPv4-mapped IPv6 form.
+    V4In6,
+}
+impl AddressRejection {
+    fn text(self, value: &str) -> String {
+        let quoted = crate::twirp::error::go_quote(value);
+        match self {
+            Self::NotAnAddress => {
+                format!("invalid allowed address {quoted}: must be an IP address or CIDR block")
+            }
+            Self::Zone => format!("invalid allowed address {quoted}: IPv6 zones are not allowed"),
+            Self::V4In6 => format!(
+                "invalid allowed address {quoted}: use the IPv4 form instead of an IPv4-mapped IPv6 address"
+            ),
+        }
+    }
+}
+
+/// Go `ParseSIPAllowedAddress`. A slash makes the entry a prefix, an IPv6 zone is only reachable
+/// through a bare address, and the mapped-IPv4 check applies to whichever form parsed. Rust's
+/// `IpAddr` refuses zones outright, so the zone shape has to be split before parsing: stdlib
+/// `netip.ParseAddr` dispatches on the first of `.` `:` `%` and `parseIPv6` splits the zone at the
+/// first `%`, rejecting an empty one.
+pub fn parse_allowed_address(value: &str) -> Result<(), AddressRejection> {
+    let (head, bits) = match value.split_once('/') {
+        Some((head, bits)) => (Some(head), Some(bits)),
+        None => (None, None),
+    };
+    let (ip, zone) = parsed_ip(head.unwrap_or(value)).ok_or(AddressRejection::NotAnAddress)?;
+    match bits {
+        // A prefix never carries a zone: Go's `ParsePrefix` fails with its own message and the
+        // caller folds every parse failure into the generic refusal.
+        Some(bits) => {
+            if zone.is_some() || prefix_bits(bits, ip).is_none() {
+                return Err(AddressRejection::NotAnAddress);
+            }
+        }
+        None if zone.is_some() => return Err(AddressRejection::Zone),
+        None => {}
+    }
+    if matches!(ip, IpAddr::V6(v) if v.to_ipv4_mapped().is_some()) {
+        return Err(AddressRejection::V4In6);
+    }
+    Ok(())
+}
+
+/// Go `validateAllowedAddresses` (protocol livekit/sip.go:633): every entry is checked and the
+/// refusals are joined, which `errors.Join` renders one per line.
+pub fn validate_allowed_addresses(addresses: &[String]) -> Result<(), String> {
+    let mut refusals = Vec::new();
+    for address in addresses {
+        if let Err(rejection) = parse_allowed_address(address) {
+            refusals.push(rejection.text(address));
+        }
+    }
+    if refusals.is_empty() {
+        Ok(())
+    } else {
+        Err(refusals.join("\n"))
+    }
+}
+
+/// Go's non-enforcing `validateResult(false)`: an entry the caller did not write is a soft error.
 pub fn validate_inbound(info: &pb::SipInboundTrunkInfo) -> ValidationResult {
+    validate_inbound_with(info, false)
+}
+
+/// Go `validateResult` with its `enforceAddressValidation` flag exposed (protocol
+/// livekit/sip.go:688, hard branch :704). Enforcing belongs to whoever received the list: the create request, a
+/// whole-record `Replace` and the `set`/`add` of a patch. A record read back from storage is only
+/// logged, which is what lets a trunk that predates the rule stay editable.
+fn validate_inbound_with(info: &pb::SipInboundTrunkInfo, enforce: bool) -> ValidationResult {
     if info.auth_username.is_empty()
         && info.auth_password.is_empty()
         && info.allowed_addresses.is_empty()
@@ -325,11 +407,21 @@ pub fn validate_inbound(info: &pb::SipInboundTrunkInfo) -> ValidationResult {
             info.ringing_timeout_status
         ));
     }
-    maps(
+    let addresses = validate_allowed_addresses(&info.allowed_addresses).err();
+    if let Some(error) = addresses.as_ref().filter(|_| enforce) {
+        return ValidationResult::fail_invalid(error.clone());
+    }
+    let mut result = maps(
         &info.headers,
         &info.attributes_to_headers,
         &info.headers_to_attributes,
-    )
+    );
+    // Source appends the address failure before the header softs, so a trunk carrying both keeps
+    // that order.
+    if let Some(error) = addresses {
+        result.soft.insert(0, error);
+    }
+    result
 }
 pub fn validate_outbound(info: &pb::SipOutboundTrunkInfo) -> ValidationResult {
     if info.numbers.is_empty() {
@@ -364,7 +456,7 @@ pub fn validate_create_inbound(request: &pb::CreateSipInboundTrunkRequest) -> Va
     if !t.sip_trunk_id.is_empty() {
         return ValidationResult::fail("trunk id must not be set");
     }
-    validate_inbound(t)
+    validate_inbound_with(t, true)
 }
 pub fn validate_create_outbound(request: &pb::CreateSipOutboundTrunkRequest) -> ValidationResult {
     let Some(t) = &request.trunk else {
@@ -378,6 +470,18 @@ pub fn validate_create_outbound(request: &pb::CreateSipOutboundTrunkRequest) -> 
 fn validate_inbound_patch(p: &pb::SipInboundTrunkUpdate) -> Result<(), String> {
     validate_list_update(p.numbers.as_ref())?;
     validate_list_update(p.allowed_addresses.as_ref())?;
+    // Only what the patch writes is checked (protocol livekit/sip.go:742-743, Set and Add only): an entry already on the
+    // trunk stays a soft error and a `Remove` of a bad entry has to keep working.
+    if let Some(update) = p.allowed_addresses.as_ref() {
+        validate_allowed_addresses(
+            &update
+                .set
+                .iter()
+                .chain(update.add.iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+        )?;
+    }
     validate_list_update(p.allowed_numbers.as_ref())?;
     validate_media(p.media.as_ref())
 }
@@ -398,7 +502,7 @@ pub fn validate_update_inbound(request: &pb::UpdateSipInboundTrunkRequest) -> Va
                     "trunk id in the info must be empty or match the id in the update",
                 );
             }
-            validate_inbound(info)
+            validate_inbound_with(info, true)
         }
         Some(pb::update_sip_inbound_trunk_request::Action::Update(diff)) => {
             match validate_inbound_patch(diff) {

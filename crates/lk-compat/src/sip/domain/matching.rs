@@ -35,7 +35,7 @@ pub fn match_numbers(number: &str, allowed: &[String]) -> bool {
 fn valid_mask(mask: &str) -> bool {
     !mask.contains(['(', ')', '+', '*', ';', ',', ' ', '\t', '\n', '\r']) && !mask.contains("://")
 }
-fn parsed_ip(value: &str) -> Option<(IpAddr, Option<&str>)> {
+pub(super) fn parsed_ip(value: &str) -> Option<(IpAddr, Option<&str>)> {
     if let Some((ip, zone)) = value.split_once('%') {
         let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
         if zone.is_empty() {
@@ -46,6 +46,20 @@ fn parsed_ip(value: &str) -> Option<(IpAddr, Option<&str>)> {
         Some((value.parse().ok()?, None))
     }
 }
+/// The bits field of a CIDR, checked the way Go's `netip.ParsePrefix` does it (stdlib
+/// net/netip/netip.go): plain ASCII digits, no leading zero once the field is longer than one
+/// character, and no wider than the family it follows.
+pub(super) fn prefix_bits(bits: &str, ip: IpAddr) -> Option<u8> {
+    if bits.is_empty()
+        || (bits.len() > 1 && bits.starts_with('0'))
+        || !bits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let bits = bits.parse::<u8>().ok()?;
+    (bits <= if ip.is_ipv4() { 32 } else { 128 }).then_some(bits)
+}
+
 fn match_ip_mask(ip: IpAddr, zone: Option<&str>, mask: &str) -> bool {
     if let Some((base, bits)) = mask.split_once('/') {
         if zone.is_some() {
@@ -54,13 +68,7 @@ fn match_ip_mask(ip: IpAddr, zone: Option<&str>, mask: &str) -> bool {
         let Some((base, None)) = parsed_ip(base) else {
             return false;
         };
-        if bits.is_empty()
-            || (bits.len() > 1 && bits.starts_with('0'))
-            || !bits.bytes().all(|b| b.is_ascii_digit())
-        {
-            return false;
-        }
-        let Ok(n) = bits.parse::<u8>() else {
+        let Some(n) = prefix_bits(bits, base) else {
             return false;
         };
         match (ip, base) {

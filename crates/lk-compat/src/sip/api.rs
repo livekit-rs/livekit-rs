@@ -824,7 +824,7 @@ mod uri_gate_tests {
             ..Default::default()
         }
     }
-    async fn payload(response: Response) -> pb::SipInboundTrunkInfo {
+    pub(super) async fn payload(response: Response) -> pb::SipInboundTrunkInfo {
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .unwrap();
@@ -1219,5 +1219,296 @@ mod write_norm_tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.allowed_numbers, ["1 (555) 222-3333"]);
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::uri_gate_tests::{admin, create, owned_catalog, payload, update};
+    use super::*;
+
+    const NOT_AN_ADDRESS: &str = "must be an IP address or CIDR block";
+    const V4_IN_V6: &str = "use the IPv4 form instead of an IPv4-mapped IPv6 address";
+    const ZONE: &str = "IPv6 zones are not allowed";
+
+    fn refusal(value: &str, tail: &str) -> String {
+        format!("invalid allowed address \"{value}\": {tail}")
+    }
+    fn inbound(id: &str, number: &str, addresses: &[&str]) -> pb::SipInboundTrunkInfo {
+        pb::SipInboundTrunkInfo {
+            sip_trunk_id: id.into(),
+            numbers: vec![number.into()],
+            allowed_addresses: addresses.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+    fn patch(update: pb::ListUpdate) -> pb::update_sip_inbound_trunk_request::Action {
+        pb::update_sip_inbound_trunk_request::Action::Update(pb::SipInboundTrunkUpdate {
+            allowed_addresses: Some(update),
+            ..Default::default()
+        })
+    }
+
+    // Explicit external-service tests, not silently skipped inside a passing test. The indexes stay
+    // inside Redis's default 0..15, off the shared base index and the 9-12 band the ingress gateway
+    // legs reserve.
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_create_refuses_the_address_shapes_go_refuses() {
+        // The ten §S4 refusals with their exact text, then the six accepted shapes, each on its own
+        // number because the conflict scan is a separate rule that must stay armed.
+        let catalog = owned_catalog(13).await;
+        let auth = admin();
+        for (value, tail) in [
+            ("sip.twilio.com", NOT_AN_ADDRESS),
+            ("192.0.2.0/33", NOT_AN_ADDRESS),
+            ("192.0.2.1:5060", NOT_AN_ADDRESS),
+            ("", NOT_AN_ADDRESS),
+            ("192.0.2", NOT_AN_ADDRESS),
+            ("sip:192.0.2.1", NOT_AN_ADDRESS),
+            ("192.0.2.01", NOT_AN_ADDRESS),
+            (" 192.0.2.1", NOT_AN_ADDRESS),
+            ("::ffff:192.0.2.1", V4_IN_V6),
+            ("fe80::1%lo0", ZONE),
+        ] {
+            let error = create(&catalog, &auth, inbound("", "+15550005300", &[value]))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, Code::InvalidArgument, "{value:?}");
+            assert_eq!(error.msg, refusal(value, tail), "{value:?}");
+        }
+        assert!(
+            catalog
+                .list_inbound_preserved(&Default::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the gate returns before the store, so no trunk may survive"
+        );
+        for (index, value) in [
+            "192.0.2.1",
+            "192.0.2.0/28",
+            "2001:db8::/32",
+            "0.0.0.0/0",
+            "::/0",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let echoed = payload(
+                create(
+                    &catalog,
+                    &auth,
+                    inbound("", &format!("+1555000531{index}"), &[*value]),
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+            assert_eq!(echoed.allowed_addresses, [*value], "{value:?}");
+            let kept = catalog
+                .load_inbound_preserved(&echoed.sip_trunk_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.allowed_addresses, [*value], "{value:?} stored");
+        }
+        assert_eq!(
+            catalog
+                .list_inbound_preserved(&Default::default())
+                .await
+                .unwrap()
+                .len(),
+            5
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_patch_refuses_only_the_entries_it_writes() {
+        // §S11 `addr-set-host` and `addr-bad` are the two measured rows. The last clause is the
+        // ordering: the request check runs before the load (sip.go:200-202, the 404 only at :213), so a
+        // bad address against an unknown id answers with the address text.
+        let catalog = owned_catalog(14).await;
+        let auth = admin();
+        let created = payload(
+            create(
+                &catalog,
+                &auth,
+                inbound("", "+15550005320", &["192.0.2.0/28"]),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let id = created.sip_trunk_id;
+        for (list, value, tail) in [
+            (
+                pb::ListUpdate {
+                    set: vec!["sip.twilio.com".into()],
+                    ..Default::default()
+                },
+                "sip.twilio.com",
+                NOT_AN_ADDRESS,
+            ),
+            (
+                pb::ListUpdate {
+                    add: vec!["fe80::1%lo0".into()],
+                    ..Default::default()
+                },
+                "fe80::1%lo0",
+                ZONE,
+            ),
+        ] {
+            let error = update(&catalog, &auth, &id, patch(list)).await.unwrap_err();
+            assert_eq!(error.code, Code::InvalidArgument, "{value:?}");
+            assert_eq!(error.msg, refusal(value, tail), "{value:?}");
+        }
+        let echoed = payload(
+            update(
+                &catalog,
+                &auth,
+                &id,
+                patch(pb::ListUpdate {
+                    add: vec!["2001:db8::/32".into()],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(echoed.allowed_addresses, ["192.0.2.0/28", "2001:db8::/32"]);
+        let kept = catalog.load_inbound_preserved(&id).await.unwrap().unwrap();
+        assert_eq!(kept.allowed_addresses, echoed.allowed_addresses);
+        let error = update(
+            &catalog,
+            &auth,
+            "ST_never-created",
+            patch(pb::ListUpdate {
+                add: vec!["sip.twilio.com".into()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, Code::InvalidArgument, "{:?}", error.msg);
+        assert_eq!(error.msg, refusal("sip.twilio.com", NOT_AN_ADDRESS));
+        assert!(
+            matches!(
+                catalog.load_inbound_preserved("ST_never-created").await,
+                Err(CatalogError::TrunkNotFound)
+            ),
+            "the gate answers before the load, so the trunk stays absent"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn a_trunk_that_already_stores_a_bad_address_stays_editable() {
+        // Go's comment at sip.go:224-225 is the whole rule: entries already on the trunk stay soft,
+        // so a trunk that predates the gate can be renamed and cleaned up, and only gains a new bad
+        // entry is refused. §S11 planted nothing, so this leg is the storage-side witness.
+        let catalog = owned_catalog(15).await;
+        let auth = admin();
+        catalog
+            .store_inbound_preserved(&Stored::typed(inbound(
+                "ST_legacy_addr",
+                "+15550005330",
+                &["sip.twilio.com", "192.0.2.0/28"],
+            )))
+            .await
+            .unwrap();
+        let renamed = payload(
+            update(
+                &catalog,
+                &auth,
+                "ST_legacy_addr",
+                pb::update_sip_inbound_trunk_request::Action::Update(pb::SipInboundTrunkUpdate {
+                    name: Some("renamed".into()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(renamed.name, "renamed");
+        assert_eq!(
+            renamed.allowed_addresses,
+            ["sip.twilio.com", "192.0.2.0/28"]
+        );
+        let dropped = payload(
+            update(
+                &catalog,
+                &auth,
+                "ST_legacy_addr",
+                patch(pb::ListUpdate {
+                    remove: vec!["sip.twilio.com".into()],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(dropped.allowed_addresses, ["192.0.2.0/28"]);
+        let error = update(
+            &catalog,
+            &auth,
+            "ST_legacy_addr",
+            patch(pb::ListUpdate {
+                add: vec!["192.0.2.1:5060".into()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.msg, refusal("192.0.2.1:5060", NOT_AN_ADDRESS));
+        let replaced = payload(
+            update(
+                &catalog,
+                &auth,
+                "ST_legacy_addr",
+                pb::update_sip_inbound_trunk_request::Action::Replace(pb::SipInboundTrunkInfo {
+                    name: "replaced".into(),
+                    numbers: vec!["+15550005330".into()],
+                    allowed_addresses: vec!["192.0.2.0/28".into()],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(replaced.allowed_addresses, ["192.0.2.0/28"]);
+        assert_eq!(replaced.name, "replaced");
+        // The good Replace proves the wire path; this one proves the whole-record gate itself, which
+        // is the only place the `Replace` wiring is visible at the RPC boundary.
+        let error = update(
+            &catalog,
+            &auth,
+            "ST_legacy_addr",
+            pb::update_sip_inbound_trunk_request::Action::Replace(pb::SipInboundTrunkInfo {
+                name: "still-there".into(),
+                numbers: vec!["+15550005330".into()],
+                allowed_addresses: vec!["192.0.2.0/28".into(), "sip.twilio.com".into()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, Code::InvalidArgument, "{:?}", error.msg);
+        assert_eq!(error.msg, refusal("sip.twilio.com", NOT_AN_ADDRESS));
+        let kept = catalog
+            .load_inbound_preserved("ST_legacy_addr")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.value.allowed_addresses, ["192.0.2.0/28"]);
+        assert_eq!(
+            kept.value.name, "replaced",
+            "a refused Replace writes nothing"
+        );
     }
 }

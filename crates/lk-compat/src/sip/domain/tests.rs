@@ -120,14 +120,15 @@ fn security_presence_unknown_status_and_hostname_validation_match_fixed_source()
         })
         .ok()
     );
-    // No extra parser invented for masks or E.164 numbers in trunk info validation.
-    assert!(
-        validate_inbound(&pb::SipInboundTrunkInfo {
-            allowed_addresses: vec!["arbitrary-mask".into()],
-            ..Default::default()
-        })
-        .ok()
-    );
+    // Only the enforcement flag parses a mask: a loaded record keeps an unusable entry soft, and
+    // E.164 syntax is a separate axis that no validator here touches.
+    let arbitrary = pb::SipInboundTrunkInfo {
+        allowed_addresses: vec!["arbitrary-mask".into()],
+        ..Default::default()
+    };
+    let soft = validate_inbound(&arbitrary);
+    assert!(soft.ok());
+    assert_eq!(soft.soft.len(), 1);
     let mut info = inbound("");
     info.ringing_timeout_status = 399;
     assert_eq!(
@@ -337,6 +338,182 @@ fn post_load_apply_preserves_typed_psrpc_error_origin_and_does_not_mutate_store_
     assert_eq!(failure.message, "no trunk numbers specified");
     assert_eq!(original.numbers, vec!["+123"]);
 }
+#[test]
+fn allowed_addresses_reject_the_shapes_the_oracle_refuses() {
+    // Every row is the §S4 clause measured against the pinned v1.14.1 oracle, which refused 10 of
+    // the 16 entries and kept 6. The message is the whole observation: a wrong reason is a wrong
+    // answer even when the status agrees.
+    for (value, want) in [
+        ("192.0.2.1", None),
+        ("192.0.2.0/28", None),
+        ("2001:db8::/32", None),
+        ("0.0.0.0/0", None),
+        ("::/0", None),
+        ("192.0.2.1/32", None),
+        (
+            "sip.twilio.com",
+            Some("must be an IP address or CIDR block"),
+        ),
+        ("192.0.2.0/33", Some("must be an IP address or CIDR block")),
+        (
+            "192.0.2.1:5060",
+            Some("must be an IP address or CIDR block"),
+        ),
+        ("", Some("must be an IP address or CIDR block")),
+        ("192.0.2", Some("must be an IP address or CIDR block")),
+        ("sip:192.0.2.1", Some("must be an IP address or CIDR block")),
+        (
+            "::ffff:192.0.2.1",
+            Some("use the IPv4 form instead of an IPv4-mapped IPv6 address"),
+        ),
+        ("fe80::1%lo0", Some("IPv6 zones are not allowed")),
+        ("192.0.2.01", Some("must be an IP address or CIDR block")),
+        (" 192.0.2.1", Some("must be an IP address or CIDR block")),
+    ] {
+        let result = parse_allowed_address(value);
+        match want {
+            None => assert_eq!(result, Ok(()), "{value:?}"),
+            Some(tail) => assert_eq!(
+                result.map_err(|r| r.text(value)).unwrap_err(),
+                format!("invalid allowed address \"{value}\": {tail}"),
+                "{value:?}"
+            ),
+        }
+    }
+}
+#[test]
+fn address_parsing_keeps_the_edges_the_battery_could_not_measure() {
+    // Source-derived edges, not §S4 rows: `netip.ParsePrefix` rejects a zone inside a prefix, a
+    // bits field with a leading zero, and a width past the family, all folded into the generic
+    // refusal. Go's `Is4In6` is `addr.hi == 0 && addr.lo>>32 == 0xffff`, which looks only at the
+    // mapped prefix, so a zero embedded address is still refused.
+    for (value, want) in [
+        ("fe80::1%lo0/64", "must be an IP address or CIDR block"),
+        ("192.0.2.0/028", "must be an IP address or CIDR block"),
+        ("192.0.2.0/255", "must be an IP address or CIDR block"),
+        ("2001:db8::/129", "must be an IP address or CIDR block"),
+        ("1.2.3.4%eth0", "must be an IP address or CIDR block"),
+        ("fe80::1%", "must be an IP address or CIDR block"),
+        ("%lo0", "must be an IP address or CIDR block"),
+        ("::ffff:192.0.2.1/128", "use the IPv4 form instead"),
+    ] {
+        let error = parse_allowed_address(value)
+            .map_err(|r| r.text(value))
+            .unwrap_err();
+        assert!(error.contains(want), "{value:?}: {error}");
+    }
+    assert_eq!(
+        parse_allowed_address("::ffff:0:0"),
+        Err(AddressRejection::V4In6)
+    );
+    assert_eq!(parse_allowed_address("::1.2.3.4"), Ok(()));
+    assert_eq!(parse_allowed_address("64:ff9b::192.0.2.1"), Ok(()));
+    assert_eq!(
+        parse_allowed_address("192.0.2.0/24/24").unwrap_err(),
+        AddressRejection::NotAnAddress
+    );
+    // Go joins one error per entry, so a list with two bad entries carries both lines. §S4 sent
+    // one entry per clause, which is why the join shape is asserted here rather than measured.
+    let joined = validate_allowed_addresses(&[
+        "sip.twilio.com".into(),
+        "192.0.2.1".into(),
+        "fe80::1%lo0".into(),
+    ])
+    .unwrap_err();
+    let lines: Vec<_> = joined.lines().collect();
+    assert_eq!(lines.len(), 2, "{joined}");
+    assert!(lines[0].contains("sip.twilio.com"));
+    assert!(lines[1].contains("fe80::1%lo0"));
+    assert_eq!(
+        validate_allowed_addresses(&["192.0.2.0/28".into(), "::/0".into()]),
+        Ok(())
+    );
+}
+#[test]
+fn only_a_written_address_list_is_enforced() {
+    // The flag decides Go's layer: the create request and a whole-record Replace refuse, a record
+    // loaded from storage keeps the entry as a soft error, and a patch refuses `set` and `add`
+    // while `remove` and `clear` stay available so an old trunk can be cleaned up.
+    let bad = pb::SipInboundTrunkInfo {
+        numbers: vec!["+15550005200".into()],
+        allowed_addresses: vec!["sip.twilio.com".into()],
+        ..Default::default()
+    };
+    let soft = validate_inbound(&bad);
+    assert!(soft.ok());
+    assert_eq!(
+        soft.soft,
+        ["invalid allowed address \"sip.twilio.com\": must be an IP address or CIDR block"]
+    );
+    let hard = validate_create_inbound(&pb::CreateSipInboundTrunkRequest {
+        trunk: Some(bad.clone()),
+    });
+    assert_eq!(hard.hard, Some(soft.soft[0].clone()));
+    let mut header = bad.clone();
+    header.headers.insert("To".into(), "not-a-uri".into());
+    let combined = validate_inbound(&header);
+    assert!(combined.ok());
+    assert!(
+        combined.soft[0].contains("allowed address"),
+        "the address soft comes first: {:?}",
+        combined.soft
+    );
+    let patch = |update: pb::ListUpdate| {
+        validate_update_inbound(&pb::UpdateSipInboundTrunkRequest {
+            sip_trunk_id: "ST_fixture".into(),
+            action: Some(pb::update_sip_inbound_trunk_request::Action::Update(
+                pb::SipInboundTrunkUpdate {
+                    allowed_addresses: Some(update),
+                    ..Default::default()
+                },
+            )),
+        })
+    };
+    assert_eq!(
+        patch(pb::ListUpdate {
+            set: vec!["sip.twilio.com".into()],
+            ..Default::default()
+        })
+        .hard
+        .as_deref(),
+        Some("invalid allowed address \"sip.twilio.com\": must be an IP address or CIDR block")
+    );
+    assert_eq!(
+        patch(pb::ListUpdate {
+            add: vec!["fe80::1%lo0".into()],
+            ..Default::default()
+        })
+        .hard
+        .as_deref(),
+        Some("invalid allowed address \"fe80::1%lo0\": IPv6 zones are not allowed")
+    );
+    for action in [
+        pb::ListUpdate {
+            remove: vec!["sip.twilio.com".into()],
+            ..Default::default()
+        },
+        pb::ListUpdate {
+            clear: true,
+            ..Default::default()
+        },
+        pb::ListUpdate {
+            add: vec!["192.0.2.0/28".into()],
+            ..Default::default()
+        },
+    ] {
+        assert!(patch(action.clone()).ok(), "{action:?}");
+    }
+    assert_eq!(
+        validate_update_inbound(&pb::UpdateSipInboundTrunkRequest {
+            sip_trunk_id: "ST_fixture".into(),
+            action: Some(pb::update_sip_inbound_trunk_request::Action::Replace(bad)),
+        })
+        .hard
+        .as_deref(),
+        Some("invalid allowed address \"sip.twilio.com\": must be an IP address or CIDR block")
+    );
+}
+
 #[test]
 fn write_paths_store_gos_normalized_numbers() {
     // The six §S2 clauses the oracle rewrote, plus dedupe and order: normalization is a write
