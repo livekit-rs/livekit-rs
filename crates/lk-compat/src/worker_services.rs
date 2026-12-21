@@ -978,6 +978,7 @@ impl rtc_runtime::automatic_recording::RecordingLauncher for AutomaticRecordingA
             };
             if let Err(error) = &result {
                 failure.error = error.clone();
+                crate::workers::auto_egress_policy::redact_auto_failure_request(&mut failure);
                 // Go's auto-launch failure is `NotifyEgressEvent` alone
                 // (`pkg/rtc/egress.go:55`, `:116`): the `egress_ended` webhook with no
                 // analytics record, since no recording ever existed to report on.
@@ -1037,6 +1038,40 @@ fn automatic_recording_request(
             (
                 egress::wrap_track_wire(WireValue::from_message(request.clone()), String::new()),
                 pb::egress_info::Request::Track(request),
+            )
+        }
+        RecordingLaunch::ParticipantConfig {
+            room_sid,
+            identity,
+            policy: options,
+            ..
+        } => {
+            if room_sid != room.sid {
+                return Err("automatic recording room generation mismatch".into());
+            }
+            // `egress/auto.go:42-64`: the v2 leg is a plain `StartEgressRequest`, so it travels in the
+            // `egress` arm rather than the v1 `participant` arm.
+            let request = policy::auto_participant_request_v2(&options, &room.name.0, &identity.0);
+            (
+                egress::wrap_start_wire(WireValue::from_message(request.clone()), String::new()),
+                pb::egress_info::Request::Egress(request),
+            )
+        }
+        RecordingLaunch::TrackConfig {
+            room_sid,
+            track_sid,
+            audio,
+            policy: options,
+            ..
+        } => {
+            if room_sid != room.sid {
+                return Err("automatic recording room generation mismatch".into());
+            }
+            let request =
+                policy::auto_track_request_v2(&options, &room.name.0, &track_sid.0, audio);
+            (
+                egress::wrap_start_wire(WireValue::from_message(request.clone()), String::new()),
+                pb::egress_info::Request::Egress(request),
             )
         }
     };
@@ -1111,7 +1146,76 @@ mod automatic_recording_adapter_tests {
             panic!("source DirectFile request missing")
         };
         assert_eq!(file.filepath, "dir-{track_id}.with.dot/file.ogg");
-        assert!(!file.disable_manifest);
+        assert!(
+            file.disable_manifest,
+            "AutoTrackRequest copies the whole AutoTrackEgress switch, manifest flag included"
+        );
+    }
+    #[tokio::test]
+    async fn failed_launch_webhook_masks_the_credentials_the_wire_request_keeps() {
+        use rtc_runtime::automatic_recording::RecordingLauncher;
+        #[derive(Default)]
+        struct Captured(std::sync::Mutex<Vec<lk_protocol::livekit::EgressInfo>>);
+        impl crate::workers::io_service::IoEvents for Captured {
+            fn notify(&self, _: crate::workers::io_service::IoEvent) {
+                panic!("a recording that never launched must not produce an analytics event")
+            }
+            fn notify_without_analytics(&self, event: crate::workers::io_service::IoEvent) {
+                let crate::workers::io_service::IoEvent::EgressEndedWithoutAnalytics(info) = event
+                else {
+                    panic!("the auto-launch failure is the egress_ended webhook alone")
+                };
+                self.0.lock().unwrap().push(*info);
+            }
+        }
+        let events = Arc::new(Captured::default());
+        // A dead `Weak` is the source nil-launcher path, so the launch fails exactly as
+        // `StartAutoEgress` does when no egress worker answers, with no broker involved.
+        let launcher = AutomaticRecordingAdapter {
+            services: std::sync::Weak::new(),
+            events: events.clone(),
+        };
+        let room = room();
+        let action = RecordingLaunch::Track {
+            room_sid: room.sid.clone(),
+            participant_sid: "PA_publisher".into(),
+            identity: "human".into(),
+            track_sid: "TR_source".into(),
+            policy: TrackRecordingPolicy {
+                filepath: "t/ali.mp4".into(),
+                destination: Some(UploadDestination::AliOss(AliOssDestination {
+                    access_key: "SYN-ALI-AK".into(),
+                    secret: "SYN-ALI-SK".into(),
+                    region: "cn-hangzhou".into(),
+                    bucket: "syn-bucket".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        };
+        // `launch` takes the room by value, so keep the expected name aside first.
+        let room_name = room.name.0.clone();
+        assert_eq!(
+            launcher.launch(room, action).await.unwrap_err(),
+            "egress launcher not found"
+        );
+        let captured = events.0.lock().unwrap();
+        assert_eq!(captured.len(), 1, "one failed launch, one webhook");
+        let Some(lk_protocol::livekit::egress_info::Request::Track(request)) = &captured[0].request
+        else {
+            panic!("real source track request missing from the failure notice")
+        };
+        let body = format!("{request:?}");
+        assert!(
+            !body.contains("SYN-ALI-AK") && !body.contains("SYN-ALI-SK"),
+            "the webhook copy must not carry the upload credentials: {body}"
+        );
+        assert!(
+            body.contains("{access_key}") && body.contains("{secret}"),
+            "upstream names each masked field in its placeholder: {body}"
+        );
+        assert_eq!(request.room_name, room_name);
+        assert_eq!(request.track_id, "TR_source");
     }
     #[test]
     fn stale_room_action_cannot_be_rebound_by_same_room_name() {

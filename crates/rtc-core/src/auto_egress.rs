@@ -123,8 +123,9 @@ pub struct ParticipantRecordingPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrackRecordingPolicy {
     pub filepath: String,
-    /// Retain configuration for token/preset roundtrip. The fixed source's
-    /// auto-track request builder does NOT copy this to DirectFileOutput.
+    /// `AutoTrackEgress.disable_manifest`, copied by the auto-track builder like the
+    /// other four switch fields (`egress/auto.go:142-155`). Retained through the
+    /// token/preset roundtrip.
     pub disable_manifest: bool,
     pub destination: Option<UploadDestination>,
 }
@@ -197,6 +198,48 @@ pub struct RoomCompositeRecordingPolicy {
     pub images: Vec<ImageRecordingPolicy>,
     pub webhooks: Vec<RecordingWebhook>,
 }
+/// `livekit.FileOutput`: the v2 file target. Unlike the v1 `EncodedFileOutput`, its storage lives on
+/// the carrier `Output`, so this mirror has no destination field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigFilePolicy {
+    pub file_type: i32,
+    pub filepath: String,
+    pub disable_manifest: bool,
+}
+/// One `livekit.Output` of a v2 config. Upstream moves the list verbatim into the launch request, so
+/// the mirror keeps a single ordered list instead of the v1 per-kind vectors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigOutput {
+    pub kind: ConfigOutputKind,
+    pub storage: Option<UploadDestination>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigOutputKind {
+    File(ConfigFilePolicy),
+    Stream(StreamRecordingPolicy),
+    Segments(SegmentedFilePolicy),
+    Images(ImageRecordingPolicy),
+    /// The carrier was stored with no oneof case. Upstream counts it as an output, so the entry stays.
+    Empty,
+}
+/// `livekit.ParticipantEgressConfig`, the v2 alternative stored in `RoomInternal` field 9.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParticipantConfigPolicy {
+    pub prefer_screen_share: bool,
+    pub capture_data: bool,
+    pub encoding: Option<RecordingEncoding>,
+    pub outputs: Vec<ConfigOutput>,
+    pub storage: Option<UploadDestination>,
+    pub webhooks: Vec<RecordingWebhook>,
+}
+/// `livekit.TrackEgressConfig`, the v2 alternative stored in `RoomInternal` field 10.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackConfigPolicy {
+    pub encoding: Option<RecordingEncoding>,
+    pub outputs: Vec<ConfigOutput>,
+    pub storage: Option<UploadDestination>,
+    pub webhooks: Vec<RecordingWebhook>,
+}
 /// This is RoomInternal's recording subset. RoomComposite is a create-only
 /// request and must be resolved separately before obtaining the actual owner.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -204,6 +247,10 @@ pub struct AutomaticRecording {
     pub room: Option<RoomCompositeRecordingPolicy>,
     pub participant: Option<ParticipantRecordingPolicy>,
     pub tracks: Option<TrackRecordingPolicy>,
+    /// The v2 legs of the same record. `egress/auto.go:42,93` prefers them over the v1 pair, so a
+    /// generation holding both shapes must launch only these.
+    pub participant_config: Option<ParticipantConfigPolicy>,
+    pub track_config: Option<TrackConfigPolicy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,21 +268,41 @@ pub enum RecordingLaunch {
         track_sid: TrackSid,
         policy: TrackRecordingPolicy,
     },
+    ParticipantConfig {
+        room_sid: RoomSid,
+        participant_sid: ParticipantSid,
+        identity: Identity,
+        policy: ParticipantConfigPolicy,
+    },
+    TrackConfig {
+        room_sid: RoomSid,
+        participant_sid: ParticipantSid,
+        identity: Identity,
+        track_sid: TrackSid,
+        /// `egress/auto.go:100` splits on AUDIO alone: every other track kind, including a kind this
+        /// port cannot name, becomes a `video_track_id` source.
+        audio: bool,
+        policy: TrackConfigPolicy,
+    },
 }
 struct Publisher {
     sid: ParticipantSid,
-    has_published: bool,
     tracks: HashSet<TrackSid>,
 }
 /// Exactly one room generation owns this object; never a name-only global map.
 /// Attempts are marked synchronously before the returned launch is scheduled.
-/// A failure does not undo dedupe; leave/replacement/room close clear ownership.
+/// A failure does not undo dedupe; leave/room close clear ownership, and a
+/// duplicate-identity replacement clears only the session-scoped track memo.
 /// No retry/result queue is hidden here: the runtime must consume both returned
 /// launches reliably and route actual failure events through the adapter.
 pub struct RecordingLifecycle {
     room_sid: RoomSid,
     policy: AutomaticRecording,
     publishers: HashMap<Identity, Publisher>,
+    /// Go `room.go:1169 launchedParticipantEgress`, keyed by identity rather than session because
+    /// the job records the identity and survives a duplicate-identity replacement
+    /// (`room.go:1487-1495`). The track memo is session-scoped and lives in `Publisher`.
+    participant_launched: HashSet<Identity>,
     closed: bool,
 }
 impl RecordingLifecycle {
@@ -244,6 +311,7 @@ impl RecordingLifecycle {
             room_sid,
             policy,
             publishers: HashMap::new(),
+            participant_launched: HashSet::new(),
             closed: false,
         }
     }
@@ -260,13 +328,14 @@ impl RecordingLifecycle {
             identity,
             Publisher {
                 sid,
-                has_published: false,
                 tracks: HashSet::new(),
             },
         );
     }
     /// Call only after actual media publication, not AddTrack/TrackPublished
     /// acknowledgement and not data-track publication. At most two actions.
+    /// `egress/auto.go:42,93` prefer the v2 config of a leg over its v1 pair, so a generation
+    /// carrying both shapes launches the v2 arm only.
     pub fn published(
         &mut self,
         room_sid: &RoomSid,
@@ -274,6 +343,7 @@ impl RecordingLifecycle {
         sid: &ParticipantSid,
         kind: ParticipantKind,
         track_sid: TrackSid,
+        audio: bool,
     ) -> Vec<RecordingLaunch> {
         if self.closed || room_sid != &self.room_sid {
             return Vec::new();
@@ -282,9 +352,18 @@ impl RecordingLifecycle {
             return Vec::new();
         };
         let mut actions = Vec::with_capacity(2);
-        if !p.has_published {
-            p.has_published = true;
-            if let Some(policy) = &self.policy.participant {
+        if !self.participant_launched.contains(identity) {
+            // Upstream claims the identity memo on every publish, whether or not the room has a
+            // participant config, so a later leave is what releases it (`room.go:1169-1170`).
+            self.participant_launched.insert(identity.clone());
+            if let Some(policy) = &self.policy.participant_config {
+                actions.push(RecordingLaunch::ParticipantConfig {
+                    room_sid: self.room_sid.clone(),
+                    participant_sid: sid.clone(),
+                    identity: identity.clone(),
+                    policy: policy.clone(),
+                });
+            } else if let Some(policy) = &self.policy.participant {
                 actions.push(RecordingLaunch::Participant {
                     room_sid: self.room_sid.clone(),
                     participant_sid: sid.clone(),
@@ -296,31 +375,60 @@ impl RecordingLifecycle {
         // Upstream excludes EGRESS only for auto-track. Do not accidentally
         // apply that predicate to the independent auto-participant branch.
         if kind != ParticipantKind::Egress
-            && let Some(policy) = &self.policy.tracks
+            && (self.policy.track_config.is_some() || self.policy.tracks.is_some())
             && p.tracks.insert(track_sid.clone())
         {
-            actions.push(RecordingLaunch::Track {
-                room_sid: self.room_sid.clone(),
-                participant_sid: sid.clone(),
-                identity: identity.clone(),
-                track_sid,
-                policy: policy.clone(),
-            });
+            if let Some(policy) = &self.policy.track_config {
+                actions.push(RecordingLaunch::TrackConfig {
+                    room_sid: self.room_sid.clone(),
+                    participant_sid: sid.clone(),
+                    identity: identity.clone(),
+                    track_sid,
+                    audio,
+                    policy: policy.clone(),
+                });
+            } else if let Some(policy) = &self.policy.tracks {
+                actions.push(RecordingLaunch::Track {
+                    room_sid: self.room_sid.clone(),
+                    participant_sid: sid.clone(),
+                    identity: identity.clone(),
+                    track_sid,
+                    policy: policy.clone(),
+                });
+            }
         }
         actions
     }
-    pub fn left(&mut self, room_sid: &RoomSid, identity: &Identity, sid: &ParticipantSid) {
+    /// `duplicate_identity` is Go's `reason == ParticipantCloseReasonDuplicateIdentity`: the
+    /// identity stays in the room under a new session, so its running participant job keeps the
+    /// memo. Every other delete clears it, and a stale leave deletes nothing at all
+    /// (`room.go:1470-1495`).
+    pub fn left(
+        &mut self,
+        room_sid: &RoomSid,
+        identity: &Identity,
+        sid: &ParticipantSid,
+        duplicate_identity: bool,
+    ) {
         if room_sid != &self.room_sid {
             return;
         }
-        if self.publishers.get(identity).is_some_and(|p| &p.sid == sid) {
-            self.publishers.remove(identity);
+        let Some(p) = self.publishers.get(identity) else {
+            return;
+        };
+        if &p.sid != sid {
+            return;
+        }
+        self.publishers.remove(identity);
+        if !duplicate_identity {
+            self.participant_launched.remove(identity);
         }
     }
     pub fn closed(&mut self, room_sid: &RoomSid) {
         if room_sid == &self.room_sid {
             self.closed = true;
             self.publishers.clear();
+            self.participant_launched.clear();
         }
     }
 }
@@ -328,12 +436,20 @@ impl RecordingLifecycle {
 /// not filepath.Ext or the final basename. Known awkward directory-dot behavior
 /// remains observable and must not be silently corrected by this compatibility layer.
 pub fn auto_track_filepath(path: &str) -> String {
-    if path.is_empty() || path.ends_with('/') || path.contains("{track_id}") {
+    track_id_filepath(path, "{track_id}")
+}
+/// `protocol@74479d5d egress/auto.go:165-175 trackFilepath`. The v1 auto-track source passes the
+/// token itself as the id, which makes a templated path a no-op; the v2 source passes a real track SID.
+pub fn track_id_filepath(path: &str, track_id: &str) -> String {
+    if path.contains("{track_id}") {
+        return path.replace("{track_id}", track_id);
+    }
+    if path.is_empty() || path.ends_with('/') {
         return path.into();
     }
     match path.find('.') {
-        Some(i) => format!("{}-{{track_id}}{}", &path[..i], &path[i..]),
-        None => format!("{path}-{{track_id}}"),
+        Some(i) => format!("{}-{}{}", &path[..i], track_id, &path[i..]),
+        None => format!("{path}-{track_id}"),
     }
 }
 
@@ -356,25 +472,60 @@ mod tests {
         let mut life = RecordingLifecycle::new(room.clone(), policy());
 
         assert!(
-            life.published(&room, &id, &sid, ParticipantKind::Standard, "TR_a".into())
-                .is_empty()
+            life.published(
+                &room,
+                &id,
+                &sid,
+                ParticipantKind::Standard,
+                "TR_a".into(),
+                false
+            )
+            .is_empty()
         );
         life.registered(&room, id.clone(), sid.clone());
-        let first = life.published(&room, &id, &sid, ParticipantKind::Standard, "TR_a".into());
+        let first = life.published(
+            &room,
+            &id,
+            &sid,
+            ParticipantKind::Standard,
+            "TR_a".into(),
+            false,
+        );
         assert_eq!(first.len(), 2);
         assert!(
-            life.published(&room, &id, &sid, ParticipantKind::Standard, "TR_a".into())
-                .is_empty()
+            life.published(
+                &room,
+                &id,
+                &sid,
+                ParticipantKind::Standard,
+                "TR_a".into(),
+                false
+            )
+            .is_empty()
         );
         // Returning an actual RPC error must not reset source attempt state.
-        let next = life.published(&room, &id, &sid, ParticipantKind::Standard, "TR_b".into());
+        let next = life.published(
+            &room,
+            &id,
+            &sid,
+            ParticipantKind::Standard,
+            "TR_b".into(),
+            false,
+        );
         assert!(
             matches!(next.as_slice(),[RecordingLaunch::Track{track_sid,..}]if track_sid.0=="TR_b")
         );
         life.registered(&room, id.clone(), sid.clone()); // resume preserves attempts
         assert!(
-            life.published(&room, &id, &sid, ParticipantKind::Standard, "TR_b".into())
-                .is_empty()
+            life.published(
+                &room,
+                &id,
+                &sid,
+                ParticipantKind::Standard,
+                "TR_b".into(),
+                false
+            )
+            .is_empty()
         );
     }
     #[test]
@@ -384,47 +535,160 @@ mod tests {
         let mut life = RecordingLifecycle::new(room.clone(), policy());
         life.registered(&room, id.clone(), old.clone());
         assert_eq!(
-            life.published(&room, &id, &old, ParticipantKind::Standard, "TR_a".into())
-                .len(),
+            life.published(
+                &room,
+                &id,
+                &old,
+                ParticipantKind::Standard,
+                "TR_a".into(),
+                false
+            )
+            .len(),
             2
         );
         life.registered(&room, id.clone(), new.clone());
-        life.left(&room, &id, &old);
+        life.left(&room, &id, &old, false);
         assert!(
-            life.published(&room, &id, &old, ParticipantKind::Standard, "TR_a".into())
-                .is_empty()
+            life.published(
+                &room,
+                &id,
+                &old,
+                ParticipantKind::Standard,
+                "TR_a".into(),
+                false
+            )
+            .is_empty()
         );
-        assert_eq!(
-            life.published(&room, &id, &new, ParticipantKind::Standard, "TR_a".into())
+        // The stale leave was fenced, so this only shows that replacing the session does not
+        // re-open the identity-scoped participant memo the old session had already claimed.
+        assert!(matches!(
+            life.published(
+                &room,
+                &id,
+                &new,
+                ParticipantKind::Standard,
+                "TR_a".into(),
+                false
+            )
+            .as_slice(),
+            [RecordingLaunch::Track { .. }]
+        ));
+        life.left(&room, &id, &new, false);
+        assert!(
+            life.published(
+                &room,
+                &id,
+                &new,
+                ParticipantKind::Standard,
+                "TR_b".into(),
+                false
+            )
+            .is_empty()
+        );
+    }
+    /// Go `room.go:1487-1495`: a duplicate-identity eviction keeps the participant memo because
+    /// the recorded identity stays in the room, so the replacement session must not start a
+    /// second job over the same tracks. An ordinary departure clears it and the next session
+    /// of that identity records again.
+    #[test]
+    fn duplicate_identity_eviction_keeps_the_participant_memo() {
+        let (room, id, old) = ids();
+        let new: ParticipantSid = "PA_new".into();
+        for replace_first in [false, true] {
+            let mut life = RecordingLifecycle::new(room.clone(), policy());
+            life.registered(&room, id.clone(), old.clone());
+            assert_eq!(
+                life.published(
+                    &room,
+                    &id,
+                    &old,
+                    ParticipantKind::Standard,
+                    "TR_a".into(),
+                    false
+                )
                 .len(),
-            2
-        );
-        life.left(&room, &id, &new);
-        assert!(
-            life.published(&room, &id, &new, ParticipantKind::Standard, "TR_b".into())
-                .is_empty()
-        );
+                2
+            );
+            if replace_first {
+                life.registered(&room, id.clone(), new.clone());
+                life.left(&room, &id, &old, true);
+            } else {
+                life.left(&room, &id, &old, true);
+                life.registered(&room, id.clone(), new.clone());
+            }
+            assert!(
+                matches!(
+                    life.published(
+                        &room,
+                        &id,
+                        &new,
+                        ParticipantKind::Standard,
+                        "TR_a".into(),
+                        false
+                    )
+                    .as_slice(),
+                    [RecordingLaunch::Track { .. }]
+                ),
+                "replace_first {replace_first}"
+            );
+            life.left(&room, &id, &new, false);
+            life.registered(&room, id.clone(), "PA_third".into());
+            assert_eq!(
+                life.published(
+                    &room,
+                    &id,
+                    &"PA_third".into(),
+                    ParticipantKind::Standard,
+                    "TR_a".into(),
+                    false
+                )
+                .len(),
+                2,
+                "an ordinary leave lets the next session launch both legs"
+            );
+        }
     }
     #[test]
     fn egress_exclusion_is_only_track_and_other_room_cannot_clear() {
         let (room, id, sid) = ids();
         let mut life = RecordingLifecycle::new(room.clone(), policy());
         life.registered(&room, id.clone(), sid.clone());
-        let actions = life.published(&room, &id, &sid, ParticipantKind::Egress, "TR_a".into());
+        let actions = life.published(
+            &room,
+            &id,
+            &sid,
+            ParticipantKind::Egress,
+            "TR_a".into(),
+            false,
+        );
         assert!(matches!(
             actions.as_slice(),
             [RecordingLaunch::Participant { .. }]
         ));
         life.closed(&RoomSid("RM_new".into()));
         assert!(
-            life.published(&room, &id, &sid, ParticipantKind::Egress, "TR_b".into())
-                .is_empty()
+            life.published(
+                &room,
+                &id,
+                &sid,
+                ParticipantKind::Egress,
+                "TR_b".into(),
+                false
+            )
+            .is_empty()
         );
         life.closed(&room);
         life.registered(&room, id.clone(), sid.clone());
         assert!(
-            life.published(&room, &id, &sid, ParticipantKind::Standard, "TR_b".into())
-                .is_empty()
+            life.published(
+                &room,
+                &id,
+                &sid,
+                ParticipantKind::Standard,
+                "TR_b".into(),
+                false
+            )
+            .is_empty()
         );
     }
     #[test]
@@ -440,6 +704,119 @@ mod tests {
         ] {
             assert_eq!(auto_track_filepath(input), output);
         }
+    }
+    #[test]
+    fn v2_config_legs_prefer_their_arm_over_the_v1_pair_of_the_same_leg() {
+        let (room, id, sid) = ids();
+        let mut life = RecordingLifecycle::new(
+            room.clone(),
+            AutomaticRecording {
+                participant: Some(Default::default()),
+                tracks: Some(Default::default()),
+                participant_config: Some(Default::default()),
+                track_config: Some(Default::default()),
+                ..Default::default()
+            },
+        );
+        life.registered(&room, id.clone(), sid.clone());
+        assert!(matches!(
+            life.published(
+                &room,
+                &id,
+                &sid,
+                ParticipantKind::Standard,
+                "TR_a".into(),
+                true
+            )
+            .as_slice(),
+            [
+                RecordingLaunch::ParticipantConfig { .. },
+                RecordingLaunch::TrackConfig { audio: true, .. }
+            ]
+        ));
+        // A second track of the same publisher is only the track leg, and a non-audio
+        // publication keeps the `video_track_id` source that `auto.go:100` gives it.
+        assert!(matches!(
+            life.published(&room, &id, &sid, ParticipantKind::Standard, "TR_b".into(), false)
+                .as_slice(),
+            [RecordingLaunch::TrackConfig { audio: false, track_sid, .. }]
+                if track_sid.0 == "TR_b"
+        ));
+    }
+    #[test]
+    fn v2_config_legs_alone_are_enough_and_egress_kind_still_skips_only_the_track() {
+        let (room, id, sid) = ids();
+        let mut life = RecordingLifecycle::new(
+            room.clone(),
+            AutomaticRecording {
+                participant_config: Some(Default::default()),
+                track_config: Some(Default::default()),
+                ..Default::default()
+            },
+        );
+        life.registered(&room, id.clone(), sid.clone());
+        assert!(matches!(
+            life.published(
+                &room,
+                &id,
+                &sid,
+                ParticipantKind::Egress,
+                "TR_a".into(),
+                true
+            )
+            .as_slice(),
+            [RecordingLaunch::ParticipantConfig { .. }]
+        ));
+    }
+    #[test]
+    fn no_leg_of_either_shape_leaves_the_track_memo_untouched() {
+        // `room.go:1183-1195` only records a track SID once a builder returned a request, so an
+        // unconfigured generation must not consume the SID it saw.
+        let (room, id, sid) = ids();
+        let mut life = RecordingLifecycle::new(room.clone(), AutomaticRecording::default());
+        life.registered(&room, id.clone(), sid.clone());
+        assert!(
+            life.published(
+                &room,
+                &id,
+                &sid,
+                ParticipantKind::Standard,
+                "TR_a".into(),
+                true
+            )
+            .is_empty()
+        );
+        assert!(
+            life.published(
+                &room,
+                &id,
+                &sid,
+                ParticipantKind::Standard,
+                "TR_a".into(),
+                true
+            )
+            .is_empty()
+        );
+    }
+    #[test]
+    fn track_id_filepath_substitutes_the_actual_sid_on_every_v2_shape() {
+        for (input, output) in [
+            ("", ""),
+            ("t/dir/", "t/dir/"),
+            ("t/{track_id}.mcap", "t/TR_1.mcap"),
+            ("t/noext", "t/noext-TR_1"),
+            ("t/plain.mp4", "t/plain-TR_1.mp4"),
+            ("dir.with.dot/x", "dir-TR_1.with.dot/x"),
+            ("{track_id}", "TR_1"),
+        ] {
+            assert_eq!(track_id_filepath(input, "TR_1"), output);
+        }
+        // The v1 source passes the token as the id, which makes a templated path a no-op.
+        assert_eq!(
+            auto_track_filepath("t/{track_id}.mcap"),
+            "t/{track_id}.mcap"
+        );
+        assert_eq!(auto_track_filepath("t/plain.mp4"), "t/plain-{track_id}.mp4");
     }
     #[test]
     fn config_keeps_optional_zero_and_sensitive_debug_redacts() {

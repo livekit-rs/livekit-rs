@@ -45,12 +45,16 @@ pub fn to_webhook_event(event: &EngineEvent, full_room_in_track_events: bool) ->
             out.room = Some(room_info_to_proto(room));
             out.participant = Some(participant_info_to_proto(participant));
         }
-        EngineEvent::ParticipantLeft { room, participant } => {
+        EngineEvent::ParticipantLeft {
+            room, participant, ..
+        } => {
             out.event = PARTICIPANT_LEFT.into();
             out.room = Some(room_info_to_proto(room));
             out.participant = Some(participant_info_to_proto(participant));
         }
-        EngineEvent::ParticipantConnectionAborted { room, participant } => {
+        EngineEvent::ParticipantConnectionAborted {
+            room, participant, ..
+        } => {
             out.event = PARTICIPANT_CONNECTION_ABORTED.into();
             out.room = Some(room_info_to_proto(room));
             out.participant = Some(participant_info_to_proto(participant));

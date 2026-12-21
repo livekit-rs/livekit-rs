@@ -1071,13 +1071,19 @@ pub fn runtime_config(room: &SharedRoom) -> RoomConfig {
     RoomConfig {
         tags: Default::default(),
         automatic_recording: i.and_then(|v| {
-            if v.participant_egress.is_none() && v.track_egress.is_none() {
+            if v.participant_egress.is_none()
+                && v.track_egress.is_none()
+                && v.participant_egress_config.is_none()
+                && v.track_egress_config.is_none()
+            {
                 None
             } else {
                 Some(crate::workers::auto_egress_policy::room_egress_in(
                     &pb::RoomEgress {
                         participant: v.participant_egress.clone(),
                         tracks: v.track_egress.clone(),
+                        participant_egress: v.participant_egress_config.clone(),
+                        track_egress: v.track_egress_config.clone(),
                         ..Default::default()
                     },
                 ))

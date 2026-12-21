@@ -733,11 +733,13 @@ impl Room {
             EngineEvent::ParticipantLeft {
                 room,
                 participant: gone,
+                reason,
             }
         } else {
             EngineEvent::ParticipantConnectionAborted {
                 room,
                 participant: gone,
+                reason,
             }
         };
         self.event(event);

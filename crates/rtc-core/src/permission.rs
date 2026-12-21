@@ -254,6 +254,8 @@ mod automatic_recording_inheritance_tests {
                 room: Some(Default::default()),
                 participant: Some(Default::default()),
                 tracks: Some(Default::default()),
+                participant_config: Some(Default::default()),
+                track_config: Some(Default::default()),
             }),
             metadata: Some("preset".into()),
             ..Default::default()

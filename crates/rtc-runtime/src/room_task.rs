@@ -1396,6 +1396,7 @@ impl RoomTask {
                                 &participant.sid,
                                 participant.kind,
                                 track.sid.clone(),
+                                matches!(track.kind, rtc_core::model::TrackKind::Audio),
                             ) {
                                 executor.submit(room.clone(), action);
                             }
@@ -1404,13 +1405,22 @@ impl RoomTask {
                             self.launch_agent_targets(None, Some(participant.clone()), 1);
                         }
                     }
-                    EngineEvent::ParticipantLeft { participant, .. }
-                    | EngineEvent::ParticipantConnectionAborted { participant, .. } => {
+                    EngineEvent::ParticipantLeft {
+                        participant,
+                        reason,
+                        ..
+                    }
+                    | EngineEvent::ParticipantConnectionAborted {
+                        participant,
+                        reason,
+                        ..
+                    } => {
                         if let Some(recording) = self.recording.as_mut() {
                             recording.left(
                                 &self.room.info().sid,
                                 &participant.identity,
                                 &participant.sid,
+                                *reason == rtc_core::model::DisconnectReason::DuplicateIdentity,
                             );
                         }
                         self.agent_signal_retirements.remove(&participant.sid);
@@ -4215,6 +4225,7 @@ mod automatic_recording_owner_tests {
                 room: None,
                 participant: Some(Default::default()),
                 tracks: Some(Default::default()),
+                ..Default::default()
             }),
             executor.clone(),
         );
@@ -4690,7 +4701,18 @@ mod automatic_recording_owner_tests {
         no_intent(&mut received).await;
         let media = video_ack(&mut task, &new, "video-new-owner", "0");
         accepted_video(&mut task, media.clone(), "replacement-owner");
-        two_intents(&mut received, &new.participant_sid).await;
+        // `room.go:1169` keys the participant memo by identity and `room.go:1487-1495` keeps it
+        // through a duplicate-identity eviction, while `launchedTrackEgresses` is deleted. So the
+        // replacement session publishes with the track launch only.
+        let action = tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(action,RecordingLaunch::Track {participant_sid,..} if participant_sid==new.participant_sid),
+            "the replacement session must not re-launch participant egress for the same identity"
+        );
+        no_intent(&mut received).await;
         task.room.handle_media_event(media, Instant::now());
         task.settle(Instant::now());
         no_intent(&mut received).await;

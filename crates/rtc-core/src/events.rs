@@ -27,14 +27,20 @@ pub enum EngineEvent {
         participant: ParticipantInfo,
     },
     /// Participant left after having been ACTIVE.
+    ///
+    /// The reason distinguishes the automatic-recording memo rules: a duplicate-identity
+    /// eviction replaces a session of an identity that stays in the room, so the identity's
+    /// participant-egress memo survives it (`room.go:1487-1495`).
     ParticipantLeft {
         room: RoomInfo,
         participant: ParticipantInfo,
+        reason: DisconnectReason,
     },
     /// Participant closed without ever becoming ACTIVE.
     ParticipantConnectionAborted {
         room: RoomInfo,
         participant: ParticipantInfo,
+        reason: DisconnectReason,
     },
     TrackPublished {
         room: RoomInfo,

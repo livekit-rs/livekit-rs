@@ -223,6 +223,7 @@ async fn whip_owner_create_serves_the_stored_catalog_generation() {
                 filepath: "fresh-{time}".into(),
                 ..Default::default()
             }),
+            ..Default::default()
         }),
         ..Default::default()
     });

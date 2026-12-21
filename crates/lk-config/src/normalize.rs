@@ -1768,6 +1768,11 @@ fn recording_preset(
                 })
                 .collect(),
         }),
+        // `crate::official::RecordingRoomEgress` models the three v1 keys only, so a
+        // `RoomConfiguration` carrying `participantEgressConfig`/`trackEgressConfig` has nothing to
+        // project here. Go accepts those legs and stores them: that is the measured token-side gap.
+        participant_config: None,
+        track_config: None,
     }
 }
 

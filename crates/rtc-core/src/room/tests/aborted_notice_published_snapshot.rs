@@ -62,12 +62,13 @@ fn with_recorder(mut p: JoinParams) -> JoinParams {
 /// the aborted branch to the left branch (or the reverse) and still pass.
 fn departure(effects: &[Effect]) -> (&'static str, RoomInfo, ParticipantInfo) {
     let mut found = effects.iter().filter_map(|e| match e {
-        Effect::Event(crate::events::EngineEvent::ParticipantLeft { room, participant }) => {
-            Some(("participant_leave", room.clone(), participant.clone()))
-        }
+        Effect::Event(crate::events::EngineEvent::ParticipantLeft {
+            room, participant, ..
+        }) => Some(("participant_leave", room.clone(), participant.clone())),
         Effect::Event(crate::events::EngineEvent::ParticipantConnectionAborted {
             room,
             participant,
+            ..
         }) => Some((
             "participant_connection_aborted",
             room.clone(),

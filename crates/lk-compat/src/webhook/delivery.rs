@@ -79,7 +79,7 @@ pub(crate) fn redact_url(raw: &str) -> String {
 
 /// `utils.RedactUrlQueryValues` (`utils/redact.go:47-60`): each `key=value` with a non-empty value
 /// becomes `key={...}`. A parameter with no `=`, or an empty query, is left as it was written.
-fn redact_query_values(raw: &str) -> String {
+pub(crate) fn redact_query_values(raw: &str) -> String {
     let Some((base, query)) = raw.split_once('?') else {
         return raw.to_owned();
     };

@@ -2,7 +2,9 @@
 //! boundary. Not yet installed in public RoomConfig/presets/JWT/runtime hooks.
 use lk_protocol::livekit as pb;
 use pb::{auto_track_egress, encoded_file_output, segmented_file_output};
+use regex::Regex;
 use rtc_core::auto_egress as core;
+use std::sync::LazyLock;
 
 fn proxy_in(p: &pb::ProxyConfig) -> core::UploadProxy {
     core::UploadProxy {
@@ -236,8 +238,13 @@ pub fn participant_out(v: &core::ParticipantRecordingPolicy) -> pb::AutoParticip
         segment_outputs: v.segments.iter().map(segments_out).collect(),
     }
 }
-/// Build only the actual fixed-source auto-track public request. No success or
+/// Build only the actual fixed-source auto-track request. No success or
 /// IO entry is created. The caller must use the genuine internal launcher.
+///
+/// `egress/auto.go:142-155` is the only upstream builder of this variant, so it
+/// carries the whole `AutoTrackEgress` switch: all four destinations and
+/// `disable_manifest`. The public `StartTrackEgress` handler merely forwards the
+/// client request and never builds a `DirectFileOutput`.
 pub fn track_request(
     policy: &core::TrackRecordingPolicy,
     room: &str,
@@ -251,8 +258,10 @@ pub fn track_request(
         Some(core::UploadDestination::Azure(v)) => {
             Some(pb::direct_file_output::Output::Azure(azure_out(v)))
         }
-        // Exact fixed startTrackEgress switch does not copy AliOSS or manifest.
-        Some(core::UploadDestination::AliOss(_)) | None => None,
+        Some(core::UploadDestination::AliOss(v)) => {
+            Some(pb::direct_file_output::Output::AliOss(ali_out(v)))
+        }
+        None => None,
     };
     pb::TrackEgressRequest {
         room_name: room.into(),
@@ -260,8 +269,8 @@ pub fn track_request(
         output: Some(pb::track_egress_request::Output::File(
             pb::DirectFileOutput {
                 filepath: core::auto_track_filepath(&policy.filepath),
+                disable_manifest: policy.disable_manifest,
                 output,
-                ..Default::default()
             },
         )),
         ..Default::default()
@@ -437,15 +446,187 @@ pub fn composite_out(v: &core::RoomCompositeRecordingPolicy) -> pb::RoomComposit
             .collect(),
     }
 }
-/// The v2 `room_egress`/`participant_egress`/`track_egress` alternatives of `RoomEgress` have no
-/// core model yet, so `room_egress_in` projects the v1 pair only and `room_egress_out` leaves the
-/// v2 fields empty. `CreateRoom` still rejects the combinations upstream rejects
-/// (`validate_room_egress`), so a v2 request cannot silently look configured.
+fn storage_config_in(v: &pb::StorageConfig) -> Option<core::UploadDestination> {
+    match v.provider.as_ref() {
+        Some(pb::storage_config::Provider::S3(v)) => {
+            Some(core::UploadDestination::S3(Box::new(s3_in(v))))
+        }
+        Some(pb::storage_config::Provider::Gcp(v)) => Some(core::UploadDestination::Gcp(gcp_in(v))),
+        Some(pb::storage_config::Provider::Azure(v)) => {
+            Some(core::UploadDestination::Azure(azure_in(v)))
+        }
+        Some(pb::storage_config::Provider::AliOss(v)) => {
+            Some(core::UploadDestination::AliOss(ali_in(v)))
+        }
+        None => None,
+    }
+}
+fn storage_config_out(v: &core::UploadDestination) -> pb::StorageConfig {
+    pb::StorageConfig {
+        provider: Some(match v {
+            core::UploadDestination::S3(v) => pb::storage_config::Provider::S3(s3_out(v)),
+            core::UploadDestination::Gcp(v) => pb::storage_config::Provider::Gcp(gcp_out(v)),
+            core::UploadDestination::Azure(v) => pb::storage_config::Provider::Azure(azure_out(v)),
+            core::UploadDestination::AliOss(v) => pb::storage_config::Provider::AliOss(ali_out(v)),
+        }),
+    }
+}
+fn webhook_in(v: &pb::WebhookConfig) -> core::RecordingWebhook {
+    core::RecordingWebhook {
+        url: v.url.clone(),
+        signing_key: v.signing_key.clone(),
+        filter: v
+            .filter_params
+            .as_ref()
+            .map(|f| core::RecordingEventFilter {
+                include_events: f.include_events.clone(),
+                exclude_events: f.exclude_events.clone(),
+            }),
+    }
+}
+fn webhook_out(v: &core::RecordingWebhook) -> pb::WebhookConfig {
+    pb::WebhookConfig {
+        url: v.url.clone(),
+        signing_key: v.signing_key.clone(),
+        filter_params: v.filter.as_ref().map(|f| pb::FilterParams {
+            include_events: f.include_events.clone(),
+            exclude_events: f.exclude_events.clone(),
+        }),
+    }
+}
+/// `livekit.FileOutput`. The deprecated per-message `output` oneof of the other shapes is mirrored
+/// through their own `destination`, exactly as the v1 legs already do.
+fn config_file_in(v: &pb::FileOutput) -> core::ConfigFilePolicy {
+    core::ConfigFilePolicy {
+        file_type: v.file_type,
+        filepath: v.filepath.clone(),
+        disable_manifest: v.disable_manifest,
+    }
+}
+fn config_file_out(v: &core::ConfigFilePolicy) -> pb::FileOutput {
+    pb::FileOutput {
+        file_type: v.file_type,
+        filepath: v.filepath.clone(),
+        disable_manifest: v.disable_manifest,
+    }
+}
+fn output_in(v: &pb::Output) -> core::ConfigOutput {
+    core::ConfigOutput {
+        kind: match v.config.as_ref() {
+            Some(pb::output::Config::File(x)) => core::ConfigOutputKind::File(config_file_in(x)),
+            Some(pb::output::Config::Stream(x)) => core::ConfigOutputKind::Stream(stream_in(x)),
+            Some(pb::output::Config::Segments(x)) => {
+                core::ConfigOutputKind::Segments(segments_in(x))
+            }
+            Some(pb::output::Config::Images(x)) => core::ConfigOutputKind::Images(image_in(x)),
+            // `validate_room_egress` only counts outputs, so an `Output{}` with no case reaches the
+            // durable record upstream. The mirror keeps the entry in place instead of dropping it.
+            None => core::ConfigOutputKind::Empty,
+        },
+        storage: v.storage.as_ref().and_then(storage_config_in),
+    }
+}
+fn output_out(v: &core::ConfigOutput) -> pb::Output {
+    pb::Output {
+        config: Some(match &v.kind {
+            core::ConfigOutputKind::File(x) => pb::output::Config::File(config_file_out(x)),
+            core::ConfigOutputKind::Stream(x) => pb::output::Config::Stream(stream_out(x)),
+            core::ConfigOutputKind::Segments(x) => pb::output::Config::Segments(segments_out(x)),
+            core::ConfigOutputKind::Images(x) => pb::output::Config::Images(image_out(x)),
+            core::ConfigOutputKind::Empty => {
+                return pb::Output {
+                    config: None,
+                    storage: v.storage.as_ref().map(storage_config_out),
+                };
+            }
+        }),
+        storage: v.storage.as_ref().map(storage_config_out),
+    }
+}
+fn outputs_in(list: &[pb::Output]) -> Vec<core::ConfigOutput> {
+    list.iter().map(output_in).collect()
+}
+fn outputs_out(list: &[core::ConfigOutput]) -> Vec<pb::Output> {
+    list.iter().map(output_out).collect()
+}
+fn participant_config_in(v: &pb::ParticipantEgressConfig) -> core::ParticipantConfigPolicy {
+    core::ParticipantConfigPolicy {
+        prefer_screen_share: v.prefer_screen_share,
+        capture_data: v.capture_data,
+        encoding: match v.encoding.as_ref() {
+            Some(pb::participant_egress_config::Encoding::Preset(p)) => {
+                Some(core::RecordingEncoding::Preset(*p))
+            }
+            Some(pb::participant_egress_config::Encoding::Advanced(a)) => {
+                Some(core::RecordingEncoding::Advanced(advanced_in(a)))
+            }
+            None => None,
+        },
+        outputs: outputs_in(&v.outputs),
+        storage: v.storage.as_ref().and_then(storage_config_in),
+        webhooks: v.webhooks.iter().map(webhook_in).collect(),
+    }
+}
+fn participant_config_out(v: &core::ParticipantConfigPolicy) -> pb::ParticipantEgressConfig {
+    pb::ParticipantEgressConfig {
+        prefer_screen_share: v.prefer_screen_share,
+        capture_data: v.capture_data,
+        encoding: v.encoding.as_ref().map(|e| match e {
+            core::RecordingEncoding::Preset(p) => {
+                pb::participant_egress_config::Encoding::Preset(*p)
+            }
+            core::RecordingEncoding::Advanced(a) => {
+                pb::participant_egress_config::Encoding::Advanced(advanced_out(a))
+            }
+        }),
+        outputs: outputs_out(&v.outputs),
+        storage: v.storage.as_ref().map(storage_config_out),
+        webhooks: v.webhooks.iter().map(webhook_out).collect(),
+    }
+}
+fn track_config_in(v: &pb::TrackEgressConfig) -> core::TrackConfigPolicy {
+    core::TrackConfigPolicy {
+        encoding: match v.encoding.as_ref() {
+            Some(pb::track_egress_config::Encoding::Preset(p)) => {
+                Some(core::RecordingEncoding::Preset(*p))
+            }
+            Some(pb::track_egress_config::Encoding::Advanced(a)) => {
+                Some(core::RecordingEncoding::Advanced(advanced_in(a)))
+            }
+            None => None,
+        },
+        outputs: outputs_in(&v.outputs),
+        storage: v.storage.as_ref().and_then(storage_config_in),
+        webhooks: v.webhooks.iter().map(webhook_in).collect(),
+    }
+}
+fn track_config_out(v: &core::TrackConfigPolicy) -> pb::TrackEgressConfig {
+    pb::TrackEgressConfig {
+        encoding: v.encoding.as_ref().map(|e| match e {
+            core::RecordingEncoding::Preset(p) => pb::track_egress_config::Encoding::Preset(*p),
+            core::RecordingEncoding::Advanced(a) => {
+                pb::track_egress_config::Encoding::Advanced(advanced_out(a))
+            }
+        }),
+        outputs: outputs_out(&v.outputs),
+        storage: v.storage.as_ref().map(storage_config_out),
+        webhooks: v.webhooks.iter().map(webhook_out).collect(),
+    }
+}
+/// The v2 `participant_egress`/`track_egress` alternatives are mirrored (`RoomInternal` fields 9/10
+/// are what the publish-time builders read). The v2 `room_egress` alternative is a whole
+/// `StartEgressRequest`, which has no core model, so `room_egress_out` leaves that field empty and
+/// only a request that arrives with the config in hand can launch it.
+///
+/// A present-but-empty `StorageConfig` collapses to unset here, as it already does on the v1 legs
+/// through `storage_in!`; every other field of the mirrored pair round-trips.
 pub fn room_egress_in(v: &pb::RoomEgress) -> core::AutomaticRecording {
     core::AutomaticRecording {
         room: v.room.as_ref().map(composite_in),
         participant: v.participant.as_ref().map(participant_in),
         tracks: v.tracks.as_ref().map(track_in),
+        participant_config: v.participant_egress.as_ref().map(participant_config_in),
+        track_config: v.track_egress.as_ref().map(track_config_in),
     }
 }
 pub fn room_egress_out(v: &core::AutomaticRecording) -> pb::RoomEgress {
@@ -454,8 +635,131 @@ pub fn room_egress_out(v: &core::AutomaticRecording) -> pb::RoomEgress {
         participant: v.participant.as_ref().map(participant_out),
         tracks: v.tracks.as_ref().map(track_out),
         room_egress: None,
-        participant_egress: None,
-        track_egress: None,
+        participant_egress: v.participant_config.as_ref().map(participant_config_out),
+        track_egress: v.track_config.as_ref().map(track_config_out),
+    }
+}
+
+/// `protocol@74479d5d egress/auto.go:42-64`, the v2 branch of `AutoParticipantRequest`: the config's
+/// outputs, storage and webhooks move onto the request verbatim, and `participantSource`
+/// (`auto.go:81-91`) is the only invented part.
+pub fn auto_participant_request_v2(
+    cfg: &core::ParticipantConfigPolicy,
+    room_name: &str,
+    identity: &str,
+) -> pb::StartEgressRequest {
+    let media = pb::MediaSource {
+        video: Some(pb::media_source::Video::ParticipantVideo(
+            pb::ParticipantVideo {
+                identity: identity.into(),
+                prefer_screen_share: cfg.prefer_screen_share,
+            },
+        )),
+        audio: Some(pb::AudioConfig {
+            routes: vec![pb::AudioRoute {
+                r#match: Some(pb::audio_route::Match::ParticipantIdentity(identity.into())),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        data: cfg.capture_data.then(|| pb::DataConfig {
+            selectors: vec![pb::DataSelector {
+                r#match: Some(pb::data_selector::Match::ParticipantIdentity(
+                    identity.into(),
+                )),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    };
+    start_egress_v2(
+        room_name,
+        media,
+        outputs_out(&cfg.outputs),
+        cfg.storage.as_ref(),
+        &cfg.webhooks,
+        cfg.encoding.as_ref(),
+    )
+}
+
+/// `protocol@74479d5d egress/auto.go:93-133`, the v2 branch of `AutoTrackRequest`. The published
+/// track's SID is the substitution value (the v1 branch keeps the token), and it lands in four path
+/// fields across the four output shapes.
+pub fn auto_track_request_v2(
+    cfg: &core::TrackConfigPolicy,
+    room_name: &str,
+    track_id: &str,
+    audio: bool,
+) -> pb::StartEgressRequest {
+    let media = if audio {
+        pb::MediaSource {
+            audio: Some(pb::AudioConfig {
+                routes: vec![pb::AudioRoute {
+                    r#match: Some(pb::audio_route::Match::TrackId(track_id.into())),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    } else {
+        pb::MediaSource {
+            video: Some(pb::media_source::Video::VideoTrackId(track_id.into())),
+            ..Default::default()
+        }
+    };
+    let outputs: Vec<pb::Output> = cfg
+        .outputs
+        .iter()
+        .map(|o| {
+            let mut out = output_out(o);
+            match out.config.as_mut() {
+                Some(pb::output::Config::File(f)) => {
+                    f.filepath = core::track_id_filepath(&f.filepath, track_id)
+                }
+                Some(pb::output::Config::Segments(s)) => {
+                    s.filename_prefix = core::track_id_filepath(&s.filename_prefix, track_id);
+                    s.playlist_name = core::track_id_filepath(&s.playlist_name, track_id);
+                    s.live_playlist_name = core::track_id_filepath(&s.live_playlist_name, track_id);
+                }
+                Some(pb::output::Config::Images(i)) => {
+                    i.filename_prefix = core::track_id_filepath(&i.filename_prefix, track_id)
+                }
+                _ => {}
+            }
+            out
+        })
+        .collect();
+    start_egress_v2(
+        room_name,
+        media,
+        outputs,
+        cfg.storage.as_ref(),
+        &cfg.webhooks,
+        cfg.encoding.as_ref(),
+    )
+}
+
+fn start_egress_v2(
+    room_name: &str,
+    media: pb::MediaSource,
+    outputs: Vec<pb::Output>,
+    storage: Option<&core::UploadDestination>,
+    webhooks: &[core::RecordingWebhook],
+    encoding: Option<&core::RecordingEncoding>,
+) -> pb::StartEgressRequest {
+    pb::StartEgressRequest {
+        room_name: room_name.into(),
+        source: Some(pb::start_egress_request::Source::Media(media)),
+        encoding: encoding.map(|e| match e {
+            core::RecordingEncoding::Preset(p) => pb::start_egress_request::Encoding::Preset(*p),
+            core::RecordingEncoding::Advanced(a) => {
+                pb::start_egress_request::Encoding::Advanced(advanced_out(a))
+            }
+        }),
+        outputs,
+        storage: storage.map(storage_config_out),
+        webhooks: webhooks.iter().map(webhook_out).collect(),
     }
 }
 
@@ -472,7 +776,188 @@ pub fn auto_room_request_v2(
     req
 }
 
-/// `protocol@74479d5d egress/auto.go:181 ValidateRoomEgress`, called by
+/// `egress/redact.go` reaches the upload oneof of four carrier messages through Go's `UploadRequest`
+/// interface; the variant paths differ per message, so each is named at the call site.
+macro_rules! redact_upload {
+    ($value:expr, $m:ident, $f:ident) => {
+        match $value {
+            Some(pb::$m::$f::S3(v)) => redact_s3(v),
+            Some(pb::$m::$f::Gcp(v)) => redact_gcp(v),
+            Some(pb::$m::$f::Azure(v)) => redact_azure(v),
+            Some(pb::$m::$f::AliOss(v)) => redact_ali(v),
+            None => {}
+        }
+    };
+}
+
+/// `pkg/rtc/egress.go:55-66`: the automatic-launch failure webhook carries the request the egress
+/// service was handed, after `egress/redact.go` has replaced every upload secret in it. The wire
+/// request keeps its credentials (the RPC was already attempted with them); only the copy that goes
+/// to the customer's webhook endpoint is masked, and the arms Go does not name stay verbatim.
+pub fn redact_auto_failure_request(info: &mut pb::EgressInfo) {
+    let Some(request) = info.request.as_mut() else {
+        return;
+    };
+    match request {
+        pb::egress_info::Request::Egress(v2) => redact_start_egress_request(v2),
+        pb::egress_info::Request::Participant(v1) => redact_participant_request(v1),
+        pb::egress_info::Request::Track(v1) => redact_track_request(v1),
+        _ => {}
+    }
+}
+
+/// `egress/redact.go:23-31 RedactStartEgressRequest`.
+fn redact_start_egress_request(req: &mut pb::StartEgressRequest) {
+    redact_storage(req.storage.as_mut());
+    for output in &mut req.outputs {
+        redact_storage(output.storage.as_mut());
+        if let Some(pb::output::Config::Stream(stream)) = output.config.as_mut() {
+            redact_stream_keys(stream);
+        }
+    }
+}
+
+/// `egress/redact.go:75-95 RedactEncodedOutputs` for the one automatic arm that reaches it.
+/// Upstream masks a plural list only when it holds exactly one entry, so a room configured with two
+/// file targets reports both verbatim; that quirk is part of the observable body.
+fn redact_participant_request(req: &mut pb::ParticipantEgressRequest) {
+    if req.file_outputs.len() == 1 {
+        redact_upload!(
+            req.file_outputs[0].output.as_mut(),
+            encoded_file_output,
+            Output
+        );
+    }
+    if req.segment_outputs.len() == 1 {
+        redact_upload!(
+            req.segment_outputs[0].output.as_mut(),
+            segmented_file_output,
+            Output
+        );
+    }
+    if req.stream_outputs.len() == 1 {
+        redact_stream_keys(&mut req.stream_outputs[0]);
+    }
+    if req.image_outputs.len() == 1 {
+        redact_upload!(req.image_outputs[0].output.as_mut(), image_output, Output);
+    }
+    // `EncodedOutputDeprecated` is a singular file/stream/segments carrier, which a
+    // `ParticipantEgressRequest` is not, so Go's last branch is inert on this arm.
+}
+
+/// `egress/redact.go:96-105 RedactDirectOutputs`.
+fn redact_track_request(req: &mut pb::TrackEgressRequest) {
+    match req.output.as_mut() {
+        Some(pb::track_egress_request::Output::File(file)) => {
+            redact_upload!(file.output.as_mut(), direct_file_output, Output)
+        }
+        Some(pb::track_egress_request::Output::WebsocketUrl(url)) => {
+            *url = crate::webhook::delivery::redact_query_values(url);
+        }
+        None => {}
+    }
+}
+
+/// `egress/redact.go:33-64 RedactUpload`, over the `StorageConfig` carrier. The first named provider
+/// wins, as upstream's if-chain returns.
+fn redact_storage(storage: Option<&mut pb::StorageConfig>) {
+    let Some(config) = storage else {
+        return;
+    };
+    redact_upload!(config.provider.as_mut(), storage_config, Provider);
+}
+
+fn redact_s3(v: &mut pb::S3Upload) {
+    redact_field(&mut v.access_key, "{access_key}");
+    redact_field(&mut v.secret, "{secret}");
+    redact_field(&mut v.assume_role_external_id, "{external_id}");
+    redact_field(&mut v.session_token, "{session_token}");
+    if let Some(proxy) = v.proxy.as_mut() {
+        redact_field(&mut proxy.password, "{proxy_password}");
+    }
+}
+
+fn redact_gcp(v: &mut pb::GcpUpload) {
+    redact_field(&mut v.credentials, "{credentials}");
+    if let Some(proxy) = v.proxy.as_mut() {
+        redact_field(&mut proxy.password, "{proxy_password}");
+    }
+}
+
+fn redact_azure(v: &mut pb::AzureBlobUpload) {
+    redact_field(&mut v.account_name, "{account_name}");
+    redact_field(&mut v.account_key, "{account_key}");
+}
+
+fn redact_ali(v: &mut pb::AliOssUpload) {
+    redact_field(&mut v.access_key, "{access_key}");
+    redact_field(&mut v.secret, "{secret}");
+}
+
+/// `utils.Redact`: a set value becomes the placeholder name, an empty one stays empty.
+fn redact_field(value: &mut String, name: &str) {
+    if !value.is_empty() {
+        *value = name.to_string();
+    }
+}
+
+/// `egress/redact.go:107-115 RedactStreamKeys`.
+fn redact_stream_keys(stream: &mut pb::StreamOutput) {
+    for url in &mut stream.urls {
+        if let Some(masked) = redact_stream_key(url) {
+            *url = masked;
+        }
+    }
+    for destination in &mut stream.destinations {
+        if let Some(masked) = redact_stream_key(&destination.url) {
+            destination.url = masked;
+        }
+    }
+}
+
+/// `utils.RedactStreamKey` (`utils/redact.go:29-45`), which reports "nothing was masked" by
+/// returning false, leaving the URL exactly as it arrived.
+fn redact_stream_key(url: &str) -> Option<String> {
+    static SHORT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(mux|twitch)://(\S+)$").expect("static shorthand pattern"));
+    static RTMP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(rtmps?://)(.*/)(.*/)(\S*)( live=1)?$").expect("static rtmp pattern")
+    });
+    if let Some(caps) = SHORT.captures(url) {
+        return Some(format!("{}://{}", &caps[1], redact_identifier(&caps[2])));
+    }
+    if let Some(caps) = RTMP.captures(url) {
+        // Go joins the five groups after replacing the fourth, and a group that did not
+        // participate joins as the empty string it holds there.
+        let tail = caps.get(5).map_or("", |m| m.as_str());
+        return Some(format!(
+            "{}{}{}{}{}",
+            &caps[1],
+            &caps[2],
+            &caps[3],
+            redact_identifier(&caps[4]),
+            tail
+        ));
+    }
+    let masked = crate::webhook::delivery::redact_query_values(url);
+    (masked != url).then_some(masked)
+}
+
+/// `utils.RedactIdentifier` (`utils/redact.go:62-73`): keep up to three leading and trailing
+/// characters once the value is at least three times that long, otherwise keep none. Go slices
+/// bytes, which splits a multibyte value; this walks characters so the port cannot panic.
+fn redact_identifier(identifier: &str) -> String {
+    let chars: Vec<char> = identifier.chars().collect();
+    for keep in (1..=3).rev() {
+        if chars.len() >= keep * 3 {
+            let prefix: String = chars[..keep].iter().collect();
+            let suffix: String = chars[chars.len() - keep..].iter().collect();
+            return format!("{{{}...{}}}", prefix, suffix);
+        }
+    }
+    "{...}".into()
+}
+
 /// `pkg/service/roomallocator.go:99` before the room is stored. Each case is a distinct message,
 /// so the rejection text is part of the parity, and the v2 shape checks come after the
 /// mutual-exclusion ones.
@@ -543,8 +1028,11 @@ mod tests {
             panic!("actual source DirectFile variant missing")
         };
         assert_eq!(file.filepath, "dir-{track_id}.with.dot/a.ogg");
-        assert!(!file.disable_manifest);
-        assert!(file.output.is_none());
+        assert!(file.disable_manifest);
+        assert!(matches!(
+            file.output,
+            Some(pb::direct_file_output::Output::AliOss(_))
+        ));
         let participant = pb::AutoParticipantEgress {
             options: Some(pb::auto_participant_egress::Options::Preset(0)),
             file_outputs: vec![pb::EncodedFileOutput {
@@ -564,6 +1052,65 @@ mod tests {
         ));
         assert!(!request.screen_share);
         assert!(request.stream_outputs.is_empty());
+    }
+
+    /// `egress/auto.go:142-155` copies the destination *and* `disable_manifest` from
+    /// `AutoTrackEgress` into the launched `DirectFileOutput`. Dropping an arm silently
+    /// records to the egress worker's default destination, and dropping the flag uploads
+    /// a manifest the room policy disabled.
+    #[test]
+    fn auto_track_request_carries_every_destination_arm_and_the_manifest_flag() {
+        let s3 = || pb::S3Upload {
+            bucket: "bucket".into(),
+            region: "region".into(),
+            ..Default::default()
+        };
+        let gcp = || pb::GcpUpload {
+            bucket: "bucket".into(),
+            ..Default::default()
+        };
+        let azure = || pb::AzureBlobUpload {
+            container_name: "container".into(),
+            ..Default::default()
+        };
+        let ali = || pb::AliOssUpload {
+            bucket: "bucket".into(),
+            ..Default::default()
+        };
+        let arms = [
+            (
+                auto_track_egress::Output::S3(s3()),
+                pb::direct_file_output::Output::S3(s3()),
+            ),
+            (
+                auto_track_egress::Output::Gcp(gcp()),
+                pb::direct_file_output::Output::Gcp(gcp()),
+            ),
+            (
+                auto_track_egress::Output::Azure(azure()),
+                pb::direct_file_output::Output::Azure(azure()),
+            ),
+            (
+                auto_track_egress::Output::AliOss(ali()),
+                pb::direct_file_output::Output::AliOss(ali()),
+            ),
+        ];
+        for (source, expected) in arms {
+            let policy = track_in(&pb::AutoTrackEgress {
+                filepath: "a/b".into(),
+                disable_manifest: true,
+                output: Some(source),
+            });
+            let request = track_request(&policy, "room", "TR_1");
+            let Some(pb::track_egress_request::Output::File(file)) = request.output else {
+                panic!("auto-track launch always emits the file variant")
+            };
+            // `egress/auto.go:143` hands `trackFilepath` the token itself instead of the track SID,
+            // so a v1 auto-track launch never resolves `{track_id}`; the egress service does.
+            assert_eq!(file.filepath, "a/b-{track_id}");
+            assert!(file.disable_manifest);
+            assert_eq!(file.output, Some(expected));
+        }
     }
 
     /// A room auto-create launch rebuilds the composite from the neutral policy
@@ -995,5 +1542,311 @@ mod tests {
             vec![1, 3, 16],
             "wrapper ids plus the v2 arm, never room_composite"
         );
+    }
+
+    fn s3() -> pb::S3Upload {
+        pb::S3Upload {
+            access_key: "AKIA".into(),
+            secret: "s3cret".into(),
+            session_token: "TOKEN".into(),
+            assume_role_external_id: "EXT".into(),
+            proxy: Some(pb::ProxyConfig {
+                url: "http://proxy.invalid".into(),
+                password: "p@ss".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+    fn storage(provider: pb::storage_config::Provider) -> pb::StorageConfig {
+        pb::StorageConfig {
+            provider: Some(provider),
+        }
+    }
+
+    /// `pkg/rtc/egress.go:56-60` + `egress/redact.go:23-31`: the v2 body loses the request storage,
+    /// every output's storage and each stream key, and unlike the v1 plural lists this runs on all
+    /// outputs rather than only a single-entry list.
+    #[test]
+    fn failure_webhook_masks_v2_storage_and_stream_keys_on_every_output() {
+        let mut info = pb::EgressInfo {
+            request: Some(pb::egress_info::Request::Egress(pb::StartEgressRequest {
+                room_name: "room".into(),
+                storage: Some(storage(pb::storage_config::Provider::S3(s3()))),
+                outputs: vec![
+                    pb::Output {
+                        config: Some(pb::output::Config::File(pb::FileOutput {
+                            filepath: "a.mp4".into(),
+                            ..Default::default()
+                        })),
+                        storage: Some(storage(pb::storage_config::Provider::Gcp(pb::GcpUpload {
+                            credentials: "{}".into(),
+                            bucket: "b".into(),
+                            ..Default::default()
+                        }))),
+                    },
+                    pb::Output {
+                        config: Some(pb::output::Config::Stream(pb::StreamOutput {
+                            protocol: pb::StreamProtocol::Rtmp as i32,
+                            urls: vec!["rtmp://host/app/KEY123456789".into()],
+                            destinations: vec![pb::StreamDestination {
+                                id: "d".into(),
+                                url: "mux://abcdefghij".into(),
+                            }],
+                        })),
+                        storage: Some(storage(pb::storage_config::Provider::AliOss(
+                            pb::AliOssUpload {
+                                access_key: "ALI-AK".into(),
+                                secret: "ALI-SK".into(),
+                                ..Default::default()
+                            },
+                        ))),
+                    },
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        redact_auto_failure_request(&mut info);
+        let Some(pb::egress_info::Request::Egress(req)) = info.request else {
+            panic!("v2 arm expected")
+        };
+        let Some(pb::storage_config::Provider::S3(v)) = &req.storage.as_ref().unwrap().provider
+        else {
+            panic!("s3 provider expected")
+        };
+        assert_eq!(
+            (v.access_key.as_str(), v.secret.as_str()),
+            ("{access_key}", "{secret}")
+        );
+        assert_eq!(
+            (v.session_token.as_str(), v.assume_role_external_id.as_str()),
+            ("{session_token}", "{external_id}")
+        );
+        assert_eq!(v.proxy.as_ref().unwrap().password, "{proxy_password}");
+        let first = &req.outputs[0];
+        let Some(pb::storage_config::Provider::Gcp(gcp)) =
+            &first.storage.as_ref().unwrap().provider
+        else {
+            panic!("gcp provider expected")
+        };
+        assert_eq!(gcp.credentials, "{credentials}");
+        assert_eq!(gcp.bucket, "b", "only the secret fields are masked");
+        let second = &req.outputs[1];
+        let Some(pb::output::Config::Stream(stream)) = &second.config else {
+            panic!("stream output expected")
+        };
+        assert_eq!(stream.urls, vec!["rtmp://host/app/{KEY...789}"]);
+        assert_eq!(stream.destinations[0].url, "mux://{abc...hij}");
+        let Some(pb::storage_config::Provider::AliOss(ali)) =
+            &second.storage.as_ref().unwrap().provider
+        else {
+            panic!("aliOSS provider expected")
+        };
+        assert_eq!(
+            (ali.access_key.as_str(), ali.secret.as_str()),
+            ("{access_key}", "{secret}")
+        );
+    }
+
+    /// `egress/redact.go:75-95` masks a plural list only when it holds exactly one entry, so a
+    /// two-target room reports both bodies verbatim. Reproducing the quirk keeps the webhook bytes
+    /// comparable; "improving" it would be a new divergence.
+    #[test]
+    fn failure_webhook_masks_a_single_v1_participant_output_but_not_two() {
+        for count in [1, 2] {
+            let mut info = pb::EgressInfo {
+                request: Some(pb::egress_info::Request::Participant(
+                    pb::ParticipantEgressRequest {
+                        room_name: "room".into(),
+                        identity: "alice".into(),
+                        file_outputs: (0..count)
+                            .map(|_| pb::EncodedFileOutput {
+                                filepath: format!("f{count}.mp4"),
+                                output: Some(pb::encoded_file_output::Output::S3(s3())),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        segment_outputs: vec![pb::SegmentedFileOutput {
+                            playlist_name: "p.m3u8".into(),
+                            output: Some(pb::segmented_file_output::Output::Azure(
+                                pb::AzureBlobUpload {
+                                    account_name: "acct".into(),
+                                    account_key: "key".into(),
+                                    ..Default::default()
+                                },
+                            )),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            redact_auto_failure_request(&mut info);
+            let Some(pb::egress_info::Request::Participant(req)) = info.request else {
+                panic!("participant arm expected")
+            };
+            let Some(pb::encoded_file_output::Output::S3(v)) = &req.file_outputs[0].output else {
+                panic!("s3 carrier expected")
+            };
+            assert_eq!(
+                v.access_key == "{access_key}",
+                count == 1,
+                "the len==1 guard decides"
+            );
+        }
+    }
+
+    /// `egress/redact.go:96-105 RedactDirectOutputs`: the v1 track arm masks the `DirectFileOutput`
+    /// carrier and the websocket URL's query values, and never the webhook signing keys.
+    #[test]
+    fn failure_webhook_masks_v1_track_credentials_and_websocket_query() {
+        let mut info = pb::EgressInfo {
+            request: Some(pb::egress_info::Request::Track(pb::TrackEgressRequest {
+                room_name: "room".into(),
+                track_id: "TR_1".into(),
+                output: Some(pb::track_egress_request::Output::File(
+                    pb::DirectFileOutput {
+                        filepath: "t/TR_1.mp4".into(),
+                        disable_manifest: true,
+                        output: Some(pb::direct_file_output::Output::AliOss(pb::AliOssUpload {
+                            access_key: "SYN-ALI-AK".into(),
+                            secret: "SYN-ALI-SK".into(),
+                            bucket: "s68-ali".into(),
+                            ..Default::default()
+                        })),
+                    },
+                )),
+                webhooks: vec![pb::WebhookConfig {
+                    url: "https://hook.invalid".into(),
+                    signing_key: "whsec_keep".into(),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        };
+        redact_auto_failure_request(&mut info);
+        let Some(pb::egress_info::Request::Track(req)) = info.request else {
+            panic!("track arm expected")
+        };
+        let Some(pb::track_egress_request::Output::File(file)) = &req.output else {
+            panic!("file output expected")
+        };
+        assert_eq!(file.filepath, "t/TR_1.mp4");
+        assert!(file.disable_manifest);
+        let Some(pb::direct_file_output::Output::AliOss(ali)) = &file.output else {
+            panic!("aliOSS carrier expected")
+        };
+        assert_eq!(
+            (ali.access_key.as_str(), ali.secret.as_str()),
+            ("{access_key}", "{secret}")
+        );
+        assert_eq!(ali.bucket, "s68-ali");
+        assert_eq!(req.webhooks[0].signing_key, "whsec_keep");
+
+        let mut ws = pb::EgressInfo {
+            request: Some(pb::egress_info::Request::Track(pb::TrackEgressRequest {
+                room_name: "room".into(),
+                track_id: "TR_1".into(),
+                output: Some(pb::track_egress_request::Output::WebsocketUrl(
+                    "wss://ingest.invalid/live?token=SECRET&plain=".into(),
+                )),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        redact_auto_failure_request(&mut ws);
+        let Some(pb::egress_info::Request::Track(req)) = ws.request else {
+            panic!("track arm expected")
+        };
+        let Some(pb::track_egress_request::Output::WebsocketUrl(url)) = &req.output else {
+            panic!("websocket output expected")
+        };
+        assert_eq!(url, "wss://ingest.invalid/live?token={...}&plain=");
+    }
+
+    /// An arm Go's switch does not name keeps its body verbatim, so the port must not over-redact.
+    #[test]
+    fn failure_webhook_leaves_the_arms_upstream_does_not_name() {
+        let mut info = pb::EgressInfo {
+            request: Some(pb::egress_info::Request::RoomComposite(
+                pb::RoomCompositeEgressRequest {
+                    room_name: "room".into(),
+                    output: Some(pb::room_composite_egress_request::Output::File(
+                        pb::EncodedFileOutput {
+                            filepath: "r.mp4".into(),
+                            output: Some(pb::encoded_file_output::Output::S3(s3())),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        redact_auto_failure_request(&mut info);
+        let Some(pb::egress_info::Request::RoomComposite(req)) = info.request else {
+            panic!("composite arm expected")
+        };
+        let Some(pb::room_composite_egress_request::Output::File(file)) = &req.output else {
+            panic!("deprecated file carrier expected")
+        };
+        let Some(pb::encoded_file_output::Output::S3(v)) = &file.output else {
+            panic!("s3 carrier expected")
+        };
+        assert_eq!(
+            (v.access_key.as_str(), v.secret.as_str()),
+            ("AKIA", "s3cret")
+        );
+    }
+
+    /// `utils.RedactStreamKey` (`utils/redact.go:29-45`): shorthand first, then the RTMP form with
+    /// its optional ` live=1` tail, then a query-value fallback that reports "unchanged" as false.
+    #[test]
+    fn stream_key_redaction_covers_each_upstream_shape() {
+        for (input, expected) in [
+            (
+                "rtmp://host/app/KEY123456789",
+                "rtmp://host/app/{KEY...789}",
+            ),
+            ("mux://abcdefghij", "mux://{abc...hij}"),
+            // `utils/redact.go:52-64` takes the widest edge that still leaves len >= i*3, so a
+            // 3-char key keeps one char per edge and a 2-char key keeps none.
+            ("twitch://key", "twitch://{k...y}"),
+            ("twitch://ab", "twitch://{...}"),
+            (
+                "https://ingest.invalid/path?stream=SECRET",
+                "https://ingest.invalid/path?stream={...}",
+            ),
+        ] {
+            assert_eq!(
+                redact_stream_key(input).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+        for plain in [
+            "https://ingest.invalid/path",
+            "srt://host:9997",
+            "rtmp://only-one-slash",
+        ] {
+            assert_eq!(redact_stream_key(plain), None, "{plain}");
+        }
+    }
+
+    /// `utils.RedactIdentifier` keeps 3/2/1 edge characters once the value reaches 9/6/3 bytes.
+    #[test]
+    fn identifier_keeps_up_to_three_edge_characters() {
+        for (input, expected) in [
+            ("", "{...}"),
+            ("ab", "{...}"),
+            ("abc", "{a...c}"),
+            ("abcdef", "{ab...ef}"),
+            ("abcdefghi", "{abc...ghi}"),
+            ("abcdefghijklmnop", "{abc...nop}"),
+        ] {
+            assert_eq!(redact_identifier(input), expected, "{input}");
+        }
     }
 }
