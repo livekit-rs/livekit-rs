@@ -256,6 +256,7 @@ mod automatic_recording_inheritance_tests {
                 tracks: Some(Default::default()),
                 participant_config: Some(Default::default()),
                 track_config: Some(Default::default()),
+                ..Default::default()
             }),
             metadata: Some("preset".into()),
             ..Default::default()

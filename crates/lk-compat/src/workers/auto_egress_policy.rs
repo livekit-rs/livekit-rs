@@ -615,26 +615,35 @@ fn track_config_out(v: &core::TrackConfigPolicy) -> pb::TrackEgressConfig {
 }
 /// The v2 `participant_egress`/`track_egress` alternatives are mirrored (`RoomInternal` fields 9/10
 /// are what the publish-time builders read). The v2 `room_egress` alternative is a whole
-/// `StartEgressRequest`, which has no core model, so `room_egress_out` leaves that field empty and
-/// only a request that arrives with the config in hand can launch it.
+/// `StartEgressRequest`, which has no core model, so it is carried as its own wire encoding and
+/// re-emitted by `room_egress_out`; that keeps it present for the create-only launch that reads it.
 ///
 /// A present-but-empty `StorageConfig` collapses to unset here, as it already does on the v1 legs
 /// through `storage_in!`; every other field of the mirrored pair round-trips.
 pub fn room_egress_in(v: &pb::RoomEgress) -> core::AutomaticRecording {
+    use prost::Message;
     core::AutomaticRecording {
         room: v.room.as_ref().map(composite_in),
         participant: v.participant.as_ref().map(participant_in),
         tracks: v.tracks.as_ref().map(track_in),
         participant_config: v.participant_egress.as_ref().map(participant_config_in),
         track_config: v.track_egress.as_ref().map(track_config_in),
+        room_egress_wire: v.room_egress.as_ref().map(|v| v.encode_to_vec()),
     }
 }
 pub fn room_egress_out(v: &core::AutomaticRecording) -> pb::RoomEgress {
+    use prost::Message;
+    // Carrier bytes are only ever written by `room_egress_in`, so an undecodable blob means a
+    // caller outside this projection supplied it; that reads as no v2 leg rather than a panic.
+    let room_egress = v
+        .room_egress_wire
+        .as_deref()
+        .and_then(|raw| pb::StartEgressRequest::decode(raw).ok());
     pb::RoomEgress {
         room: v.room.as_ref().map(composite_out),
         participant: v.participant.as_ref().map(participant_out),
         tracks: v.tracks.as_ref().map(track_out),
-        room_egress: None,
+        room_egress,
         participant_egress: v.participant_config.as_ref().map(participant_config_out),
         track_egress: v.track_config.as_ref().map(track_config_out),
     }
@@ -1541,6 +1550,101 @@ mod tests {
             arms,
             vec![1, 3, 16],
             "wrapper ids plus the v2 arm, never room_composite"
+        );
+    }
+
+    /// `RoomEgress.room_egress` (field 4) is what a token carries for the join-side room launch, and
+    /// this projection is the only route from a verified claim to `signal_create_request`. Dropping it
+    /// is the measured `b-token-v2-room` gap: the sealed binary sent nothing where Go sends the request.
+    #[test]
+    fn v2_room_leg_survives_the_projection_as_wire_bytes() {
+        use prost::Message;
+        let cfg = pb::StartEgressRequest {
+            room_name: "token-room".into(),
+            source: Some(pb::start_egress_request::Source::Media(pb::MediaSource {
+                video: Some(pb::media_source::Video::VideoTrackId("TR_synthetic".into())),
+                ..Default::default()
+            })),
+            encoding: Some(pb::start_egress_request::Encoding::Preset(
+                pb::EncodingOptionsPreset::H2641080p30 as i32,
+            )),
+            outputs: vec![pb::Output {
+                config: Some(pb::output::Config::File(pb::FileOutput {
+                    file_type: pb::EncodedFileType::Mp4 as i32,
+                    filepath: "r/{time}.mp4".into(),
+                    ..Default::default()
+                })),
+                storage: Some(storage(pb::storage_config::Provider::S3(s3()))),
+            }],
+            ..Default::default()
+        };
+        let value = pb::RoomEgress {
+            room_egress: Some(cfg.clone()),
+            ..Default::default()
+        };
+        let domain = room_egress_in(&value);
+        assert_eq!(domain.room_egress_wire, Some(cfg.encode_to_vec()));
+        assert_eq!(
+            room_egress_out(&domain),
+            value,
+            "field 4 re-emits, including the legs this projection cannot name"
+        );
+        let empty = pb::RoomEgress {
+            room_egress: Some(pb::StartEgressRequest::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            room_egress_out(&room_egress_in(&empty)),
+            empty,
+            "a present-but-empty v2 leg stays present: it is what the builders read"
+        );
+        assert!(
+            room_egress_in(&pb::RoomEgress::default())
+                .room_egress_wire
+                .is_none()
+        );
+        let mut corrupt = room_egress_in(&value);
+        corrupt.room_egress_wire = Some(vec![0xff]);
+        assert!(
+            room_egress_out(&corrupt).room_egress.is_none(),
+            "unreadable carrier bytes read as no v2 leg rather than panicking"
+        );
+    }
+
+    /// The allocator runs `egress/auto.go:181-211 ValidateRoomEgress` on the request's own egress. With
+    /// field 4 preserved, the room-pair and source/output clauses become reachable from a token, which
+    /// is where Go has always applied them; a projection that hid them would silently accept the shape.
+    #[test]
+    fn a_carried_v2_room_leg_reaches_the_allocator_shape_check() {
+        let pair = pb::RoomEgress {
+            room: Some(pb::RoomCompositeEgressRequest {
+                audio_only: true,
+                ..Default::default()
+            }),
+            room_egress: Some(pb::StartEgressRequest {
+                source: Some(pb::start_egress_request::Source::Media(pb::MediaSource {
+                    video: Some(pb::media_source::Video::VideoTrackId("TR_synthetic".into())),
+                    ..Default::default()
+                })),
+                outputs: vec![pb::Output {
+                    config: Some(pb::output::Config::File(pb::FileOutput {
+                        filepath: "r/{time}.mp4".into(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let projected = room_egress_out(&room_egress_in(&pair));
+        assert_eq!(
+            validate_room_egress(&pair),
+            validate_room_egress(&projected)
+        );
+        assert_eq!(
+            validate_room_egress(&projected).unwrap_err(),
+            "room and room_egress are mutually exclusive"
         );
     }
 

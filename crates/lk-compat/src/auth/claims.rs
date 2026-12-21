@@ -688,6 +688,64 @@ mod automatic_recording_token_tests {
             Some(safe)
         );
     }
+
+    /// The measured `b-token-v2-room` gap in the claim layer: a token whose `roomConfig.egress` carries
+    /// only the v2 `roomEgress` leg has to keep it through decode, signing and refresh, because Go reads
+    /// that same leg verbatim when it builds the room's create request (`egress/auto.go:27-32`, and
+    /// `roommanager.go:1220` re-emits the whole configuration on refresh).
+    #[test]
+    fn v2_room_egress_claim_survives_decode_sign_and_refresh() {
+        let raw = serde_json::json!({"roomConfig": {"egress": {"roomEgress": {
+            "roomName": "claimed-room",
+            "media": {"videoTrackId": "TR_synthetic"},
+            "outputs": [{"file": {"fileType": "MP4", "filepath": "r/{time}.mp4"}}]
+        }}}});
+        let decoded = decode_grants(raw.as_object().unwrap()).unwrap();
+        let egress = room_config_to_proto(decoded.room_config.as_ref().unwrap())
+            .egress
+            .clone()
+            .unwrap();
+        let v2 = egress
+            .room_egress
+            .as_ref()
+            .expect("the v2 room leg survives the neutral model");
+        assert_eq!(v2.room_name, "claimed-room");
+        assert!(matches!(
+            v2.source,
+            Some(pb::start_egress_request::Source::Media(ref m))
+                if matches!(m.video, Some(pb::media_source::Video::VideoTrackId(ref id)) if id == "TR_synthetic")
+        ));
+        assert_eq!(v2.outputs.len(), 1);
+        assert!(matches!(
+            v2.outputs[0].config,
+            Some(pb::output::Config::File(ref f))
+                if f.file_type == pb::EncodedFileType::Mp4 as i32 && f.filepath == "r/{time}.mp4"
+        ));
+        let keys = Arc::new(KeyStore::new(vec![("api".into(), "secret".into())]));
+        let minter = TokenMinter::new(keys.clone());
+        let claims = TokenClaims {
+            identity: "publisher".into(),
+            room_config: decoded.room_config.clone(),
+            ..Default::default()
+        };
+        let token = minter
+            .mint("api", &claims, Duration::from_secs(600), 1000)
+            .unwrap();
+        let verified = verify_token(&keys, &token, 1001.0).unwrap();
+        assert_eq!(verified.grants.room_config, decoded.room_config);
+        let refreshed = minter
+            .refresh_token_at(&verified.grants, None, 1002)
+            .unwrap();
+        let reread = verify_token(&keys, &refreshed, 1003.0).unwrap();
+        assert_eq!(
+            room_config_to_proto(reread.grants.room_config.as_ref().unwrap())
+                .egress
+                .unwrap()
+                .room_egress,
+            Some(v2.clone()),
+            "a refreshed token still carries the leg the room launch needs"
+        );
+    }
 }
 
 #[cfg(test)]

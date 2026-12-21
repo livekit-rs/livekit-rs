@@ -251,6 +251,12 @@ pub struct AutomaticRecording {
     /// generation holding both shapes must launch only these.
     pub participant_config: Option<ParticipantConfigPolicy>,
     pub track_config: Option<TrackConfigPolicy>,
+    /// `RoomEgress.room_egress` (field 4): a whole `livekit.StartEgressRequest` kept as its wire
+    /// encoding, the same opaque carrier `model::DataBlob` uses, because this crate cannot name a
+    /// protobuf type. Like `room` it is create-request-only material that `RoomInternal` has no
+    /// field for, and `egress/auto.go:29-32` launches it verbatim with only `room_name` replaced,
+    /// so the adapter must be able to re-emit it byte-for-byte.
+    pub room_egress_wire: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

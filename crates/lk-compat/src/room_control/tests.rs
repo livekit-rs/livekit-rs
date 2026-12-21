@@ -1233,6 +1233,131 @@ async fn actual_delayed_unregister_quarantines_same_authority_retry_before_and_a
     net.shutdown();
 }
 
+/// The join-side seam of `b-token-v2-room`: `create_owner_with_expiry` chooses the v2 launch from
+/// `request.egress.room_egress` and nothing else, so a claim that stops before this request can never
+/// launch. The field survived the carrier and projection tests above while this exact request was still
+/// missing it.
+#[cfg(test)]
+mod token_v2_room_egress_seam {
+    use super::*;
+    use crate::workers::auto_egress_policy::room_egress_in;
+    use rtc_core::{
+        ids::{ProjectId, RoomKey},
+        permission::RoomConfig,
+        session::{ClientCapabilities, ClientMeta, SdkKind},
+    };
+
+    fn join(name: &str, room_config: Option<RoomConfig>) -> JoinParams {
+        JoinParams {
+            room: RoomKey::new(ProjectId::local(), name),
+            grants: Grants {
+                identity: name.into(),
+                video: VideoGrant {
+                    room_join: true,
+                    room: name.into(),
+                    ..Default::default()
+                },
+                room_config,
+                ..Default::default()
+            },
+            identity: name.into(),
+            name: String::new(),
+            metadata: String::new(),
+            attributes: std::collections::BTreeMap::new(),
+            client: ClientMeta {
+                sdk: SdkKind::Js,
+                protocol: 17,
+                ..Default::default()
+            },
+            capabilities: ClientCapabilities {
+                subscriber_primary: true,
+                ..Default::default()
+            },
+            auto_subscribe: true,
+            auto_subscribe_data_track: false,
+            adaptive_stream: false,
+            single_pc: true,
+            disable_ice_lite: false,
+            subscriber_allow_pause: None,
+            reconnect: false,
+            reconnect_reason: 0,
+            participant_sid: None,
+            add_tracks: vec![],
+            publisher_offer: None,
+        }
+    }
+
+    fn claim(egress: pb::RoomEgress) -> RoomConfig {
+        RoomConfig {
+            automatic_recording: Some(room_egress_in(&egress)),
+            empty_timeout_s: Some(30),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_token_carried_v2_leg_reaches_the_signal_create_request_bytes() {
+        let v2 = pb::StartEgressRequest {
+            room_name: "claimed-room".into(),
+            source: Some(pb::start_egress_request::Source::Media(pb::MediaSource {
+                video: Some(pb::media_source::Video::VideoTrackId("TR_synthetic".into())),
+                ..Default::default()
+            })),
+            outputs: vec![pb::Output {
+                config: Some(pb::output::Config::File(pb::FileOutput {
+                    file_type: pb::EncodedFileType::Mp4 as i32,
+                    filepath: "r/{time}.mp4".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = signal_create_request(&join(
+            "allocated-room",
+            Some(claim(pb::RoomEgress {
+                room_egress: Some(v2.clone()),
+                ..Default::default()
+            })),
+        ));
+        assert_eq!(request.name, "allocated-room");
+        assert_eq!(request.empty_timeout, 30);
+        let carried = request
+            .egress
+            .as_ref()
+            .expect("the token's egress config reaches the request")
+            .room_egress
+            .as_ref()
+            .expect("field 4 is the leg the launch selector reads");
+        assert_eq!(
+            carried.encode_to_vec(),
+            v2.encode_to_vec(),
+            "byte identity, including the legs this projection does not name"
+        );
+    }
+
+    #[test]
+    fn an_absent_v2_leg_stays_absent_so_the_selector_takes_the_v1_arm() {
+        let v1_only = signal_create_request(&join(
+            "room",
+            Some(claim(pb::RoomEgress {
+                room: Some(pb::RoomCompositeEgressRequest {
+                    audio_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        ));
+        let egress = v1_only.egress.expect("v1 composite still projects");
+        assert!(egress.room_egress.is_none());
+        assert!(egress.room.is_some());
+        assert!(
+            signal_create_request(&join("room", None)).egress.is_none(),
+            "a token without roomConfig carries no create-only egress at all"
+        );
+    }
+}
+
 mod create_room_policy;
 
 mod create_room_context;

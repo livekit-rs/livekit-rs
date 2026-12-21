@@ -1773,6 +1773,9 @@ fn recording_preset(
         // project here. Go accepts those legs and stores them: that is the measured token-side gap.
         participant_config: None,
         track_config: None,
+        // Same reason: the config mirror cannot name a `StartEgressRequest`, and `RoomInternal` has no
+        // room leg for it either, so a YAML preset carrying `roomEgress` cannot launch it.
+        room_egress_wire: None,
     }
 }
 
