@@ -810,7 +810,8 @@ yaml_struct! { RecordingSegments => "livekit.SegmentedFileOutput" {
  live_playlist_name:String=String::new(), segment_duration:u32=0, filename_suffix:i32=0,
  disable_manifest:bool=false, s3:Option<RecordingS3> = None,gcp:Option<RecordingGcp> = None,azure:Option<RecordingAzure> = None,#[allow(non_snake_case)] aliOSS:Option<RecordingAli> = None,
 }}
-yaml_struct! { RecordingStream => "livekit.StreamOutput" {protocol:i32=0, urls:Vec<String> =Vec::new(),}}
+yaml_struct! { RecordingStream => "livekit.StreamOutput" {protocol:i32=0, urls:Vec<String> =Vec::new(), destinations:Vec<Option<RecordingStreamDestination>> =Vec::new(),}}
+yaml_struct! { RecordingStreamDestination => "livekit.StreamDestination" {id:String=String::new(), url:String=String::new(),}}
 yaml_struct! { RecordingImage => "livekit.ImageOutput" {
  capture_interval:u32=0,width:i32=0,height:i32=0,filename_prefix:String=String::new(),
  filename_suffix:i32=0,image_codec:i32=0,disable_manifest:bool=false,s3:Option<RecordingS3> = None,gcp:Option<RecordingGcp> = None,azure:Option<RecordingAzure> = None,#[allow(non_snake_case)] aliOSS:Option<RecordingAli> = None,
@@ -871,7 +872,7 @@ recording_pointer!(
 go_pointer!(i32);
 // List elements of the validated projection (source `null` elements are
 // already default messages there).
-go_pointer!(RecordingImage, RecordingWebhook);
+go_pointer!(RecordingImage, RecordingWebhook, RecordingStreamDestination);
 impl Walk for Option<i32> {
     fn walk(&mut self, _: &str, _: &mut dyn FnMut(&str, &mut dyn Leaf)) {}
 }

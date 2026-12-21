@@ -1670,6 +1670,17 @@ fn recording_preset(
             destination: recording_destination(&v.s3, &v.gcp, &v.azure, &v.aliOSS),
         }
     };
+    let destinations = |list: &[Option<crate::official::RecordingStreamDestination>]| {
+        list.iter()
+            .map(|d| {
+                let d = d.clone().unwrap_or_default();
+                a::StreamDestinationPolicy {
+                    id: d.id,
+                    url: d.url,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
     a::AutomaticRecording {
         tracks: e.tracks.as_ref().map(|v| a::TrackRecordingPolicy {
             filepath: v.filepath.clone(),
@@ -1700,6 +1711,7 @@ fn recording_preset(
                         a::CompositeLegacyOutput::Stream(a::StreamRecordingPolicy {
                             protocol: x.protocol,
                             urls: x.urls.clone(),
+                            destinations: destinations(&x.destinations),
                         })
                     })
                 })
@@ -1719,6 +1731,7 @@ fn recording_preset(
                     a::StreamRecordingPolicy {
                         protocol: v.protocol,
                         urls: v.urls,
+                        destinations: destinations(&v.destinations),
                     }
                 })
                 .collect(),
@@ -1784,6 +1797,39 @@ mod automatic_recording_yaml_tests {
     fn lowercase_generated_struct_spelling_is_rejected_by_protoyaml() {
         let mut config = crate::official::Config::default();
         assert!(crate::official::decode_yaml("room:\n  room_configurations:\n    record:\n      egress:\n        room:\n          audioonly: true\n",true,&mut config).is_err());
+    }
+    /// `livekit.StreamOutput.destinations` (protocol 74479d5d) is a required-alternative of `urls`,
+    /// so a preset naming one must load and reach the launch policy instead of erroring out as an
+    /// unknown field.
+    #[test]
+    fn named_stream_destinations_project_from_both_yaml_positions() {
+        use rtc_core::auto_egress as a;
+        let mut config = crate::official::Config::default();
+        crate::official::decode_yaml("room:\n  room_configurations:\n    record:\n      egress:\n        room:\n          stream:\n            protocol: 1\n            urls: [rtmp://a.example.invalid/live]\n            destinations:\n              - id: named\n                url: rtmp://b.example.invalid/live\n          stream_outputs:\n            - protocol: 0\n              destinations:\n                - id: only\n                  url: rtmp://c.example.invalid/live\n",true,&mut config).unwrap();
+        let room = preset(config.room.room_configurations["record"].as_ref().unwrap())
+            .automatic_recording
+            .unwrap()
+            .room
+            .unwrap();
+        let Some(a::CompositeLegacyOutput::Stream(legacy)) = room.legacy_output else {
+            panic!("legacy stream output lost")
+        };
+        assert_eq!(legacy.urls, ["rtmp://a.example.invalid/live"]);
+        assert_eq!(
+            legacy.destinations,
+            vec![a::StreamDestinationPolicy {
+                id: "named".into(),
+                url: "rtmp://b.example.invalid/live".into(),
+            }]
+        );
+        assert_eq!(
+            room.streams[0].destinations,
+            vec![a::StreamDestinationPolicy {
+                id: "only".into(),
+                url: "rtmp://c.example.invalid/live".into(),
+            }]
+        );
+        assert!(room.streams[0].urls.is_empty());
     }
 }
 

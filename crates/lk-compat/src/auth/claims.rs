@@ -577,6 +577,10 @@ mod automatic_recording_token_tests {
                         pb::StreamOutput {
                             protocol: 3,
                             urls: vec!["wss://synthetic.invalid".into()],
+                            destinations: vec![pb::StreamDestination {
+                                id: "signed-dest".into(),
+                                url: "wss://synthetic.invalid/alt".into(),
+                            }],
                         },
                     )),
                     options: Some(pb::room_composite_egress_request::Options::Preset(0)),
@@ -614,6 +618,7 @@ mod automatic_recording_token_tests {
                         ..Default::default()
                     })),
                 }),
+                ..Default::default()
             }),
             ..Default::default()
         };

@@ -60,6 +60,9 @@ pub enum CatalogError {
     /// A nil preset (`name: ~`): applyNamedRoomConfiguration dereferences it.
     #[error("Internal service panic")]
     PresetNil,
+    /// `egress.ValidateRoomEgress` runs after the named configuration is applied.
+    #[error("{0}")]
+    EgressShape(String),
     #[error("{0}")]
     Registry(#[from] RegistryError),
     #[error("{0}")]
@@ -901,6 +904,7 @@ impl RoomAllocator {
             Err(e) => return Err(e),
         };
         let mut replace_agents = !req.agents.is_empty();
+        let requested_egress = req.egress.clone();
         if !req.room_preset.is_empty() {
             let preset = self
                 .config
@@ -916,6 +920,15 @@ impl RoomAllocator {
             // preset even when its agent list is omitted.
             replace_agents = true;
             apply_config(&mut req, &projected);
+        }
+        // roomallocator.go:95-99: the named configuration is applied first, then an
+        // impossible v1/v2 shape is rejected before anything is stored. `apply_config`
+        // re-encodes the request's own message through the v1-only core model, so the
+        // request's raw shape is what the check needs to see.
+        if let Some(egress) = requested_egress.as_ref().or(req.egress.as_ref())
+            && let Err(reason) = crate::workers::auto_egress_policy::validate_room_egress(egress)
+        {
+            return Err(CatalogError::EgressShape(reason));
         }
         let room = &mut shared.room.message;
         if req.empty_timeout > 0 {
@@ -1092,6 +1105,7 @@ impl From<CatalogError> for crate::service_bus::rpc::RpcError {
         let code = match &error {
             CatalogError::NotFound | CatalogError::ParticipantNotFound => "not_found",
             CatalogError::PresetUnknown => "invalid_argument",
+            CatalogError::EgressShape(_) => "invalid_argument",
             CatalogError::PresetNil => "internal",
             // Contention is retryable and must never read as an authority failure: the
             // reconciliation pump only marks the node's routing authority failed for a

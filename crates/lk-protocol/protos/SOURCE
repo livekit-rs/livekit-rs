@@ -1,7 +1,7 @@
 Copied unmodified from github.com/livekit/protocol, Apache-2.0.
 
 Each locked path is pinned individually in schema-lock.json. All paths come from commit
-9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the five listed
+9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the seven listed
 under path_commits, which come from commit 74479d5d92bae40496828f67c087c3257312748c - the protocol
 revision LiveKit Server v1.14.1 depends on (go.mod `v1.56.1-0.20261215180639-74479d5d92ba`):
 
@@ -12,6 +12,16 @@ revision LiveKit Server v1.14.1 depends on (go.mod `v1.56.1-0.20261215180639-744
   blob with hand-inserted upstream blocks, which broke this file's contract and the schema gate;
   they are now the whole upstream blob, which is a superset of those insertions (every non-blank
   inserted line occurs verbatim in this revision).
+  livekit_egress.proto, livekit_room.proto - the v2 automatic-recording surface
+  ("Add v2 auto-egress configs", RoomEgress.room_egress/participant_egress/track_egress). The room
+  fields reference ParticipantEgressConfig and TrackEgressConfig, which only exist in the egress blob
+  of this revision, so both paths move together. The egress drift is additive at field level (new
+  messages VideoConfig, VideoSelector, StreamDestination, ParticipantEgressConfig, TrackEgressConfig;
+  new fields MediaSource.videos 5, MediaSource.data 4 (previously a TODO comment), StreamOutput
+  .destinations 3, AudioRoute.track_name 5 / .exclude 6, DataSelector.track_name 3 / .exclude 4,
+  StreamInfo.id 9 and UpdateStreamRequest.add_destinations 4; HLS_FMP4_PROTOCOL = 2;
+  EncodedFileType_MCAP = 4; `(exposure.hide)` annotations on the storage secrets and on
+  StreamOutput.urls plus their import), so no existing consumer loses a field.
   exposure/options.proto - required by the `(exposure.hide)` field annotations in livekit_sip.proto
   at that revision. It has no v1.13.10 blob; the option extension is `hide = 1289`.
 

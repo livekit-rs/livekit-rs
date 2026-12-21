@@ -283,6 +283,109 @@ async fn public_create_room_on_a_live_room_never_reaches_the_allocator() {
     net.shutdown_and_wait().await;
 }
 
+/// Go's allocator runs `egress.ValidateRoomEgress` between the named configuration and
+/// `StoreRoom` (`roomallocator.go:95-99`), so an impossible v1/v2 shape is refused before any
+/// durable room exists, and the rejection text is the caller's only diagnostic.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; real allocator and durable record"]
+async fn public_create_room_refuses_the_egress_shapes_upstream_refuses() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut app = crate::state::CompatServices::new(Arc::new(loaded(1, "10s", &node)))
+        .assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let mcap = || pb::Output {
+        config: Some(pb::output::Config::File(pb::FileOutput {
+            file_type: pb::EncodedFileType::Mcap as i32,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let rows = [
+        (
+            "shape-participant",
+            pb::RoomEgress {
+                participant: Some(pb::AutoParticipantEgress::default()),
+                participant_egress: Some(pb::ParticipantEgressConfig {
+                    outputs: vec![mcap()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "participant and participant_egress are mutually exclusive",
+        ),
+        (
+            "shape-track-no-output",
+            pb::RoomEgress {
+                track_egress: Some(pb::TrackEgressConfig::default()),
+                ..Default::default()
+            },
+            "track_egress requires an output",
+        ),
+        (
+            "shape-capture-data",
+            pb::RoomEgress {
+                participant_egress: Some(pb::ParticipantEgressConfig {
+                    capture_data: true,
+                    outputs: vec![pb::Output::default()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "participant_egress capture_data requires a single MCAP file output",
+        ),
+    ];
+    for (prefix, egress, want) in rows {
+        let room = format!("{prefix}-{}", rtc_core::ids::new_sid("shape-"));
+        let error = control
+            .create_room(pb::CreateRoomRequest {
+                name: room.clone(),
+                node_id: node.clone(),
+                egress: Some(egress),
+                ..Default::default()
+            })
+            .await
+            .expect_err("the allocator rejects the shape");
+        assert_eq!(error.code, "invalid_argument", "{prefix}");
+        assert_eq!(error.message, want, "{prefix}");
+        assert!(
+            !app.manager.room_exists(&app.room_key(&room)),
+            "{prefix}: rejected before the owner exists"
+        );
+        assert!(
+            matches!(
+                control.allocator.catalog.load(&room).await,
+                Err(crate::room_control::catalog::CatalogError::NotFound)
+            ),
+            "{prefix}: nothing durable is written"
+        );
+    }
+    // The gate is a shape check only: a well-formed v1 create still lands.
+    let ok = rtc_core::ids::new_sid("shape-ok-");
+    let room = control
+        .create_room(pb::CreateRoomRequest {
+            name: ok.clone(),
+            node_id: node.clone(),
+            egress: Some(auto_recording("ok.mp4", "ok-track")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(room.name, ok);
+    control
+        .delete_room(pb::DeleteRoomRequest { room: ok })
+        .await
+        .unwrap();
+    control.shutdown().await.unwrap();
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; actual request expiry, no synthetic timeout error"]
 async fn public_create_room_timeout_applies_to_each_real_rpc_attempt_and_releases_handlers() {

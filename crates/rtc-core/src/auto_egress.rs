@@ -128,10 +128,19 @@ pub struct TrackRecordingPolicy {
     pub disable_manifest: bool,
     pub destination: Option<UploadDestination>,
 }
+/// `livekit.StreamDestination`: a named stream target the egress service resolves
+/// `StreamOutput.add_destinations` against.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamDestinationPolicy {
+    pub id: String,
+    pub url: String,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamRecordingPolicy {
     pub protocol: i32,
     pub urls: Vec<String>,
+    /// Named destinations; empty means the plain `urls` form.
+    pub destinations: Vec<StreamDestinationPolicy>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageRecordingPolicy {

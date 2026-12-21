@@ -64,6 +64,25 @@ fn lost_retirement_contention_maps_to_the_code_the_pump_retries() {
     );
 }
 
+/// The allocator's egress shape rejection is a caller error with Go's message intact
+/// (`egress/auto.go:181`), not an internal failure.
+#[test]
+fn egress_shape_rejection_maps_to_invalid_argument_with_its_own_message() {
+    let error = RpcError::from(CatalogError::EgressShape(
+        "tracks and track_egress are mutually exclusive".into(),
+    ));
+    assert_eq!(error.code, "invalid_argument");
+    assert_eq!(
+        error.message,
+        "tracks and track_egress are mutually exclusive"
+    );
+    assert_eq!(
+        RpcError::from(CatalogError::PresetUnknown).code,
+        "invalid_argument",
+        "the neighbouring allocator rejection is untouched"
+    );
+}
+
 /// The owner's final store moving the record must not decide whether the room disappears.
 #[tokio::test]
 #[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; real retirement CAS contention"]

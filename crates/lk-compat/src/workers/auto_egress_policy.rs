@@ -294,12 +294,28 @@ fn stream_in(v: &pb::StreamOutput) -> core::StreamRecordingPolicy {
     core::StreamRecordingPolicy {
         protocol: v.protocol,
         urls: v.urls.clone(),
+        destinations: v
+            .destinations
+            .iter()
+            .map(|d| core::StreamDestinationPolicy {
+                id: d.id.clone(),
+                url: d.url.clone(),
+            })
+            .collect(),
     }
 }
 fn stream_out(v: &core::StreamRecordingPolicy) -> pb::StreamOutput {
     pb::StreamOutput {
         protocol: v.protocol,
         urls: v.urls.clone(),
+        destinations: v
+            .destinations
+            .iter()
+            .map(|d| pb::StreamDestination {
+                id: d.id.clone(),
+                url: d.url.clone(),
+            })
+            .collect(),
     }
 }
 fn image_in(v: &pb::ImageOutput) -> core::ImageRecordingPolicy {
@@ -421,6 +437,10 @@ pub fn composite_out(v: &core::RoomCompositeRecordingPolicy) -> pb::RoomComposit
             .collect(),
     }
 }
+/// The v2 `room_egress`/`participant_egress`/`track_egress` alternatives of `RoomEgress` have no
+/// core model yet, so `room_egress_in` projects the v1 pair only and `room_egress_out` leaves the
+/// v2 fields empty. `CreateRoom` still rejects the combinations upstream rejects
+/// (`validate_room_egress`), so a v2 request cannot silently look configured.
 pub fn room_egress_in(v: &pb::RoomEgress) -> core::AutomaticRecording {
     core::AutomaticRecording {
         room: v.room.as_ref().map(composite_in),
@@ -433,7 +453,60 @@ pub fn room_egress_out(v: &core::AutomaticRecording) -> pb::RoomEgress {
         room: v.room.as_ref().map(composite_out),
         participant: v.participant.as_ref().map(participant_out),
         tracks: v.tracks.as_ref().map(track_out),
+        room_egress: None,
+        participant_egress: None,
+        track_egress: None,
     }
+}
+
+/// `protocol@74479d5d egress/auto.go:181 ValidateRoomEgress`, called by
+/// `pkg/service/roomallocator.go:99` before the room is stored. Each case is a distinct message,
+/// so the rejection text is part of the parity, and the v2 shape checks come after the
+/// mutual-exclusion ones.
+pub fn validate_room_egress(cfg: &pb::RoomEgress) -> Result<(), String> {
+    if cfg.room.is_some() && cfg.room_egress.is_some() {
+        return Err("room and room_egress are mutually exclusive".into());
+    }
+    if cfg.participant.is_some() && cfg.participant_egress.is_some() {
+        return Err("participant and participant_egress are mutually exclusive".into());
+    }
+    if cfg.tracks.is_some() && cfg.track_egress.is_some() {
+        return Err("tracks and track_egress are mutually exclusive".into());
+    }
+    if let Some(re) = &cfg.room_egress {
+        if re.source.is_none() {
+            return Err("room_egress requires a source".into());
+        }
+        if re.outputs.is_empty() {
+            return Err("room_egress requires an output".into());
+        }
+    }
+    if let Some(pe) = &cfg.participant_egress {
+        if pe.outputs.is_empty() {
+            return Err("participant_egress requires an output".into());
+        }
+        // Go reads it through the getters: a non-file output has no file type, and the zero
+        // value is not MCAP, so both cases fail this check.
+        let single_mcap = pe.outputs.len() == 1
+            && matches!(
+                pe.outputs[0].config.as_ref().and_then(|c| match c {
+                    pb::output::Config::File(f) => Some(f),
+                    _ => None,
+                }),
+                Some(f) if f.file_type == pb::EncodedFileType::Mcap as i32
+            );
+        if pe.capture_data && !single_mcap {
+            return Err(
+                "participant_egress capture_data requires a single MCAP file output".into(),
+            );
+        }
+    }
+    if let Some(te) = &cfg.track_egress
+        && te.outputs.is_empty()
+    {
+        return Err("track_egress requires an output".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -563,6 +636,10 @@ mod tests {
                     "rtmp://a.example.invalid/live".into(),
                     "rtmp://b.example.invalid/live".into(),
                 ],
+                destinations: vec![pb::StreamDestination {
+                    id: "named-dest".into(),
+                    url: "rtmp://c.example.invalid/live".into(),
+                }],
             }],
             segment_outputs: vec![segments(Some(segmented_file_output::Output::Azure(
                 pb::AzureBlobUpload {
@@ -618,6 +695,10 @@ mod tests {
             pb::room_composite_egress_request::Output::Stream(pb::StreamOutput {
                 protocol: 1,
                 urls: vec!["rtsps://example.invalid/live".into()],
+                destinations: vec![pb::StreamDestination {
+                    id: "legacy-dest".into(),
+                    url: "rtsps://example.invalid/alt".into(),
+                }],
             }),
         ] {
             let mut value = composite.clone();
@@ -661,10 +742,190 @@ mod tests {
             room: Some(composite),
             participant: Some(pb::AutoParticipantEgress::default()),
             tracks: tracks_only.tracks.clone(),
+            ..Default::default()
         };
         assert_eq!(
             room_egress_out(&room_egress_in(&container)).encode_to_vec(),
             container.encode_to_vec()
         );
+        // Named stream destinations reach the worker request: `composite_out` is what
+        // `launch_room`/`create_local_owner` wrap, and upstream clones the whole
+        // RoomCompositeEgressRequest (`egress/auto.go:28-40`), so a lost field is a lost target.
+        let domain = composite_in(container.room.as_ref().unwrap());
+        assert_eq!(
+            domain.streams[0].destinations,
+            vec![core::StreamDestinationPolicy {
+                id: "named-dest".into(),
+                url: "rtmp://c.example.invalid/live".into(),
+            }]
+        );
+        assert_eq!(
+            composite_out(&domain).stream_outputs[0].destinations,
+            container.room.as_ref().unwrap().stream_outputs[0].destinations
+        );
+    }
+
+    /// `protocol@74479d5d egress/auto.go:181 ValidateRoomEgress`, run by
+    /// `pkg/service/roomallocator.go:99` before `StoreRoom`. Each clause has its own message and the
+    /// mutual-exclusion switch precedes the shape checks, so both the text and the order are parity.
+    #[test]
+    fn create_room_egress_shape_gate_matches_upstream_clauses() {
+        type ShapeRow = (&'static str, pb::RoomEgress, Option<&'static str>);
+        let file = |kind: i32| pb::Output {
+            config: Some(pb::output::Config::File(pb::FileOutput {
+                file_type: kind,
+                filepath: "out".into(),
+                disable_manifest: false,
+            })),
+            ..Default::default()
+        };
+        let stream = || pb::Output {
+            config: Some(pb::output::Config::Stream(pb::StreamOutput {
+                protocol: 1,
+                urls: vec!["rtmp://d.example.invalid/live".into()],
+                destinations: vec![],
+            })),
+            ..Default::default()
+        };
+        let mcap = || file(pb::EncodedFileType::Mcap as i32);
+        let room = |source: bool, outputs: Vec<pb::Output>| pb::StartEgressRequest {
+            source: source.then_some(pb::start_egress_request::Source::Media(
+                pb::MediaSource::default(),
+            )),
+            outputs,
+            ..Default::default()
+        };
+        let participant =
+            |capture_data: bool, outputs: Vec<pb::Output>| pb::ParticipantEgressConfig {
+                capture_data,
+                outputs,
+                ..Default::default()
+            };
+        let rows: Vec<ShapeRow> = vec![
+            ("empty", pb::RoomEgress::default(), None),
+            (
+                "v1 three kinds",
+                pb::RoomEgress {
+                    room: Some(pb::RoomCompositeEgressRequest::default()),
+                    participant: Some(pb::AutoParticipantEgress::default()),
+                    tracks: Some(pb::AutoTrackEgress::default()),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                "v2 three kinds valid",
+                pb::RoomEgress {
+                    room_egress: Some(room(true, vec![mcap()])),
+                    participant_egress: Some(participant(true, vec![mcap()])),
+                    track_egress: Some(pb::TrackEgressConfig {
+                        outputs: vec![stream()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                "room pair wins over the other pairs",
+                pb::RoomEgress {
+                    room: Some(pb::RoomCompositeEgressRequest::default()),
+                    room_egress: Some(room(true, vec![mcap()])),
+                    tracks: Some(pb::AutoTrackEgress::default()),
+                    track_egress: Some(pb::TrackEgressConfig::default()),
+                    ..Default::default()
+                },
+                Some("room and room_egress are mutually exclusive"),
+            ),
+            (
+                "participant pair",
+                pb::RoomEgress {
+                    participant: Some(pb::AutoParticipantEgress::default()),
+                    participant_egress: Some(participant(false, vec![mcap()])),
+                    ..Default::default()
+                },
+                Some("participant and participant_egress are mutually exclusive"),
+            ),
+            (
+                "tracks pair",
+                pb::RoomEgress {
+                    tracks: Some(pb::AutoTrackEgress::default()),
+                    track_egress: Some(pb::TrackEgressConfig::default()),
+                    ..Default::default()
+                },
+                Some("tracks and track_egress are mutually exclusive"),
+            ),
+            (
+                "room_egress source",
+                pb::RoomEgress {
+                    room_egress: Some(room(false, vec![mcap()])),
+                    ..Default::default()
+                },
+                Some("room_egress requires a source"),
+            ),
+            (
+                "room_egress output",
+                pb::RoomEgress {
+                    room_egress: Some(room(true, vec![])),
+                    ..Default::default()
+                },
+                Some("room_egress requires an output"),
+            ),
+            (
+                "participant_egress output precedes capture_data",
+                pb::RoomEgress {
+                    participant_egress: Some(participant(true, vec![])),
+                    ..Default::default()
+                },
+                Some("participant_egress requires an output"),
+            ),
+            (
+                "capture_data needs exactly one file",
+                pb::RoomEgress {
+                    participant_egress: Some(participant(true, vec![mcap(), mcap()])),
+                    ..Default::default()
+                },
+                Some("participant_egress capture_data requires a single MCAP file output"),
+            ),
+            (
+                "capture_data rejects a non-file output",
+                pb::RoomEgress {
+                    participant_egress: Some(participant(true, vec![stream()])),
+                    ..Default::default()
+                },
+                Some("participant_egress capture_data requires a single MCAP file output"),
+            ),
+            (
+                "capture_data rejects the default file type",
+                pb::RoomEgress {
+                    participant_egress: Some(participant(true, vec![file(0)])),
+                    ..Default::default()
+                },
+                Some("participant_egress capture_data requires a single MCAP file output"),
+            ),
+            (
+                "capture_data without the flag",
+                pb::RoomEgress {
+                    participant_egress: Some(participant(false, vec![stream(), file(0)])),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                "track_egress output",
+                pb::RoomEgress {
+                    track_egress: Some(pb::TrackEgressConfig::default()),
+                    ..Default::default()
+                },
+                Some("track_egress requires an output"),
+            ),
+        ];
+        for (name, cfg, want) in rows {
+            let got = validate_room_egress(&cfg);
+            match want {
+                None => assert_eq!(got, Ok(()), "{name}"),
+                Some(msg) => assert_eq!(got.unwrap_err(), msg, "{name}"),
+            }
+        }
     }
 }

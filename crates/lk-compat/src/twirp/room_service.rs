@@ -410,6 +410,14 @@ async fn create_local_owner(
     deadline: std::time::Instant,
     expiry_ns: i64,
 ) -> TwirpResult<pb::Room> {
+    // Same allocator clause as the shared-catalog path (`catalog::create_locked`): an
+    // owner-local preset is already core-projected, so the request carries every shape
+    // `ValidateRoomEgress` can reject here.
+    if let Some(egress) = req.egress.as_ref()
+        && let Err(reason) = crate::workers::auto_egress_policy::validate_room_egress(egress)
+    {
+        return Err(TwirpError::new(Code::InvalidArgument, reason));
+    }
     let config = room_config_from_request(&req);
     let lease = manager
         .create_room_lease_with_preset(key, CreateRoomOptions { config }, &req.room_preset)
@@ -2121,3 +2129,114 @@ mod future_size_tests;
 #[cfg(test)]
 #[path = "room_service_record_read_tests.rs"]
 mod record_read_tests;
+
+#[cfg(test)]
+mod create_room_egress_shape_tests {
+    use super::*;
+
+    /// The standalone owner is this port's allocator, so the shape check belongs at its entry:
+    /// upstream runs `egress.ValidateRoomEgress` after the named configuration and before the room
+    /// is stored (`roomallocator.go:95-99`), and each clause's text is the caller's only diagnostic.
+    #[tokio::test]
+    async fn local_owner_refuses_the_egress_shapes_the_allocator_refuses() {
+        let (state, net) = crate::test_support::state().await;
+        let mcap = || pb::Output {
+            config: Some(pb::output::Config::File(pb::FileOutput {
+                file_type: pb::EncodedFileType::Mcap as i32,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let sourced = pb::StartEgressRequest {
+            source: Some(pb::start_egress_request::Source::Media(
+                pb::MediaSource::default(),
+            )),
+            outputs: vec![mcap()],
+            ..Default::default()
+        };
+        let rows = [
+            (
+                pb::RoomEgress {
+                    room: Some(pb::RoomCompositeEgressRequest::default()),
+                    room_egress: Some(sourced.clone()),
+                    ..Default::default()
+                },
+                "room and room_egress are mutually exclusive",
+            ),
+            (
+                pb::RoomEgress {
+                    room_egress: Some(pb::StartEgressRequest {
+                        source: None,
+                        ..sourced.clone()
+                    }),
+                    ..Default::default()
+                },
+                "room_egress requires a source",
+            ),
+            (
+                pb::RoomEgress {
+                    room_egress: Some(pb::StartEgressRequest {
+                        outputs: vec![],
+                        ..sourced.clone()
+                    }),
+                    ..Default::default()
+                },
+                "room_egress requires an output",
+            ),
+            (
+                pb::RoomEgress {
+                    tracks: Some(pb::AutoTrackEgress::default()),
+                    track_egress: Some(pb::TrackEgressConfig::default()),
+                    ..Default::default()
+                },
+                "tracks and track_egress are mutually exclusive",
+            ),
+        ];
+        for (egress, want) in rows {
+            let name = rtc_core::ids::new_sid("shape-");
+            let error = create_local_owner(
+                state.manager().clone(),
+                None,
+                state.room_key(&name),
+                pb::CreateRoomRequest {
+                    name: name.clone(),
+                    egress: Some(egress),
+                    ..Default::default()
+                },
+                std::time::Instant::now(),
+                i64::MAX,
+            )
+            .await
+            .expect_err("the shape is refused");
+            assert_eq!(error.code, Code::InvalidArgument, "{want}");
+            assert_eq!(error.msg, want);
+            assert!(
+                !state.manager().room_exists(&state.room_key(&name)),
+                "{want}: refused before an owner exists"
+            );
+        }
+        // The gate is a shape check only: a well-formed v1 config still creates the owner.
+        let ok = rtc_core::ids::new_sid("shape-ok-");
+        let room = create_local_owner(
+            state.manager().clone(),
+            None,
+            state.room_key(&ok),
+            pb::CreateRoomRequest {
+                name: ok.clone(),
+                egress: Some(pb::RoomEgress {
+                    participant: Some(pb::AutoParticipantEgress::default()),
+                    tracks: Some(pb::AutoTrackEgress::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            std::time::Instant::now(),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(room.name, ok);
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+}
