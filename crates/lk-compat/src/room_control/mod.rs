@@ -684,19 +684,34 @@ impl RoomControl {
         // Go RoomManager launches a composite only when this allocation created
         // the catalog generation. Creating an actor for an existing RoomSID
         // after ownership handoff must not launch the create-only policy again.
-        if catalog_created
-            && lease.created()
-            && let Some(policy) = lease.composite_policy()
-        {
+        let auto_room = if catalog_created && lease.created() {
+            match effective.egress.as_ref().and_then(|e| e.room_egress.as_ref()) {
+                // `protocol@74479d5d egress/auto.go:29-32`: the v2 config is the whole request.
+                Some(v2) => Some(crate::workers::egress::wrap_start_wire(
+                    WireValue::from_message(
+                        crate::workers::auto_egress_policy::auto_room_request_v2(
+                            v2,
+                            &shared.room.message.name,
+                        ),
+                    ),
+                    rtc_core::ids::new_sid("EG_"),
+                )),
+                None => lease.composite_policy().map(|policy| {
+                    let mut composite = crate::workers::auto_egress_policy::composite_out(policy);
+                    composite.room_name = shared.room.message.name.clone();
+                    crate::workers::egress::wrap_room_wire(
+                        WireValue::from_message(composite),
+                        rtc_core::ids::new_sid("EG_"),
+                    )
+                }),
+            }
+        } else {
+            None
+        };
+        if let Some(mut start) = auto_room {
             let services = self.state.worker_services.as_ref().ok_or_else(|| {
                 RpcError::new("internal", "egress not connected (redis required)")
             })?;
-            let mut composite = crate::workers::auto_egress_policy::composite_out(policy);
-            composite.room_name = shared.room.message.name.clone();
-            let mut start = crate::workers::egress::wrap_room_wire(
-                WireValue::from_message(composite),
-                rtc_core::ids::new_sid("EG_"),
-            );
             start.message.room_id = lease.snapshot().sid.0.clone();
             let mut options = services.automatic_options();
             options.deadline = deadline;

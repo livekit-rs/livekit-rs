@@ -1,7 +1,7 @@
 Copied unmodified from github.com/livekit/protocol, Apache-2.0.
 
 Each locked path is pinned individually in schema-lock.json. All paths come from commit
-9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the seven listed
+9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the eight listed
 under path_commits, which come from commit 74479d5d92bae40496828f67c087c3257312748c - the protocol
 revision LiveKit Server v1.14.1 depends on (go.mod `v1.56.1-0.20261215180639-74479d5d92ba`):
 
@@ -24,6 +24,14 @@ revision LiveKit Server v1.14.1 depends on (go.mod `v1.56.1-0.20261215180639-744
   StreamOutput.urls plus their import), so no existing consumer loses a field.
   exposure/options.proto - required by the `(exposure.hide)` field annotations in livekit_sip.proto
   at that revision. It has no v1.13.10 blob; the option extension is `hide = 1289`.
+  livekit_internal.proto - RoomInternal.participant_egress_config 9 / track_egress_config 10, which
+  is where Go's allocator durably carries the v2 auto-egress configs ("Add v2 auto-egress config and
+  egress request builders" #2018); without them Rust cannot express either the carry or the sibling
+  clearing that SPEC-0079 U3 measures. The rest of this blob's drift is additive at field level -
+  NodeType.SIGNAL = 9 (#1979), NodeStats.forward_processing_per_write 57 (#1891/#1895/#1897, which
+  replaced forward_scheduling_delay before this lock's revision, so no number is reused) and
+  StartSession.api_key 27 / .candidate_protocol 28 / .last_pong_timestamp 29 (#1886/#2014/#2025) -
+  and removes or renames no field, so no existing consumer loses one.
 
 The remaining paths stay at 9bb708cd until their consumers are reviewed field by field, which is
 the open part of SPEC-0079 U3. python3 scripts/check-protocol-schema.py --reference <protocol

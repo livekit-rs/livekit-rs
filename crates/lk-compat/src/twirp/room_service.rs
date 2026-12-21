@@ -422,23 +422,37 @@ async fn create_local_owner(
     let lease = manager
         .create_room_lease_with_preset(key, CreateRoomOptions { config }, &req.room_preset)
         .await?;
-    let auto_room = lease
-        .composite_policy()
-        .map(crate::workers::auto_egress_policy::composite_out);
-    if lease.created()
-        && let Some(mut composite) = auto_room
-    {
+    // `roommanager.go:766-778` launches only for a creation, and
+    // `protocol@74479d5d egress/auto.go:29-38` prefers the v2 `room_egress` over the v1 composite.
+    let auto_room = if lease.created() {
+        match req.egress.as_ref().and_then(|e| e.room_egress.as_ref()) {
+            Some(v2) => Some(crate::workers::egress::wrap_start_wire(
+                crate::workers::preserved::WireValue::from_message(
+                    crate::workers::auto_egress_policy::auto_room_request_v2(v2, &req.name),
+                ),
+                rtc_core::ids::new_sid("EG_"),
+            )),
+            None => lease
+                .composite_policy()
+                .map(crate::workers::auto_egress_policy::composite_out)
+                .map(|mut composite| {
+                    // Use the original room's identity, never a second room lookup after
+                    // awaiting a worker. Source overwrites a supplied conflicting room name.
+                    composite.room_name = req.name.clone();
+                    crate::workers::egress::wrap_room_wire(
+                        crate::workers::preserved::WireValue::from_message(composite),
+                        rtc_core::ids::new_sid("EG_"),
+                    )
+                }),
+        }
+    } else {
+        None
+    };
+    if let Some(mut start) = auto_room {
         let room = lease.snapshot();
-        // Use the original room's identity, never a second room lookup after
-        // awaiting a worker. Source overwrites a supplied conflicting room name.
-        composite.room_name = req.name;
         let services = workers
             .as_ref()
             .ok_or_else(|| TwirpError::internal("egress not connected (redis required)"))?;
-        let mut start = crate::workers::egress::wrap_room_wire(
-            crate::workers::preserved::WireValue::from_message(composite),
-            rtc_core::ids::new_sid("EG_"),
-        );
         start.message.room_id = room.sid.0.clone();
         // Direct CreateRoom retains its accepted RPC attempt expiry. Global
         // automatic cancellation remains in force; background Track/Participant

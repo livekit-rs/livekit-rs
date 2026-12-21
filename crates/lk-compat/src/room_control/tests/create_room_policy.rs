@@ -386,6 +386,442 @@ async fn public_create_room_refuses_the_egress_shapes_upstream_refuses() {
     net.shutdown_and_wait().await;
 }
 
+/// `roomallocator.go:115-127` carries both shapes into `RoomInternal` and clears the sibling of the
+/// leg a new config replaces, because the publish-time builders prefer v2
+/// (`pkg/rtc/room.go:1177-1195`): a stale sibling is the wrong recording later, not an untidy
+/// record. Inventory numbers are RoomInternal track_egress 1, participant_egress 2,
+/// participant_egress_config 9, track_egress_config 10.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; real allocator carry into room_internal"]
+async fn public_create_room_carries_both_egress_shapes_and_clears_their_siblings() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut app = crate::state::CompatServices::new(Arc::new(loaded(1, "10s", &node)))
+        .assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let mcap = || pb::Output {
+        config: Some(pb::output::Config::File(pb::FileOutput {
+            file_type: pb::EncodedFileType::Mcap as i32,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let pe = |path: &str| pb::ParticipantEgressConfig {
+        outputs: vec![pb::Output {
+            config: Some(pb::output::Config::File(pb::FileOutput {
+                filepath: path.into(),
+                file_type: pb::EncodedFileType::Mcap as i32,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let te = || pb::TrackEgressConfig {
+        outputs: vec![mcap()],
+        ..Default::default()
+    };
+    let rows = [
+        (
+            "v1-participant",
+            None,
+            pb::RoomEgress {
+                participant: Some(leg("request-participant.mp4")),
+                ..Default::default()
+            },
+            pb::RoomInternal {
+                participant_egress: Some(leg("request-participant.mp4")),
+                ..Default::default()
+            },
+        ),
+        (
+            "v2-participant",
+            None,
+            pb::RoomEgress {
+                participant_egress: Some(pe("request-participant.mcap")),
+                ..Default::default()
+            },
+            pb::RoomInternal {
+                participant_egress_config: Some(pe("request-participant.mcap")),
+                ..Default::default()
+            },
+        ),
+        (
+            "v1-participant-v2-track",
+            None,
+            pb::RoomEgress {
+                participant: Some(leg("mixed-participant.mp4")),
+                track_egress: Some(te()),
+                ..Default::default()
+            },
+            pb::RoomInternal {
+                participant_egress: Some(leg("mixed-participant.mp4")),
+                track_egress_config: Some(te()),
+                ..Default::default()
+            },
+        ),
+        (
+            "v2-both",
+            None,
+            pb::RoomEgress {
+                participant_egress: Some(pe("both-participant.mcap")),
+                track_egress: Some(te()),
+                ..Default::default()
+            },
+            pb::RoomInternal {
+                participant_egress_config: Some(pe("both-participant.mcap")),
+                track_egress_config: Some(te()),
+                ..Default::default()
+            },
+        ),
+        // A v1 config retires the stored v2 sibling of the same leg and keeps the other leg.
+        (
+            "seed-v2-create-v1",
+            Some(pb::RoomInternal {
+                participant_egress_config: Some(pe("stale-participant.mcap")),
+                track_egress_config: Some(te()),
+                ..Default::default()
+            }),
+            pb::RoomEgress {
+                participant: Some(leg("new-participant.mp4")),
+                ..Default::default()
+            },
+            pb::RoomInternal {
+                participant_egress: Some(leg("new-participant.mp4")),
+                track_egress_config: Some(te()),
+                ..Default::default()
+            },
+        ),
+        // The other way round: v2 retires the stored v1 pair it replaces.
+        (
+            "seed-v1-create-v2",
+            Some(pb::RoomInternal {
+                participant_egress: Some(leg("stale-participant.mp4")),
+                track_egress: Some(pb::AutoTrackEgress {
+                    filepath: "stale-track".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            pb::RoomEgress {
+                participant_egress: Some(pe("new-participant.mcap")),
+                track_egress: Some(te()),
+                ..Default::default()
+            },
+            pb::RoomInternal {
+                participant_egress_config: Some(pe("new-participant.mcap")),
+                track_egress_config: Some(te()),
+                ..Default::default()
+            },
+        ),
+        // `roomallocator.go:115`: a request that names neither shape of a leg leaves the pair alone.
+        (
+            "seed-v1-request-names-nothing",
+            Some(pb::RoomInternal {
+                participant_egress: Some(leg("kept-participant.mp4")),
+                ..Default::default()
+            }),
+            pb::RoomEgress::default(),
+            pb::RoomInternal {
+                participant_egress: Some(leg("kept-participant.mp4")),
+                ..Default::default()
+            },
+        ),
+    ];
+    for (prefix, seed, egress, want) in rows {
+        let name = rtc_core::ids::new_sid(&format!("carry-{prefix}-"));
+        if let Some(seed) = seed {
+            control
+                .allocator
+                .catalog
+                .store(&catalog::SharedRoom {
+                    room: WireValue::from_message(pb::Room {
+                        sid: rtc_core::ids::new_sid("RM_"),
+                        name: name.clone(),
+                        creation_time: unix_now(),
+                        creation_time_ms: unix_now() * 1000,
+                        ..Default::default()
+                    }),
+                    internal: Some(WireValue::from_message(seed)),
+                })
+                .await
+                .unwrap();
+        }
+        control
+            .create_room(pb::CreateRoomRequest {
+                name: name.clone(),
+                node_id: node.clone(),
+                egress: Some(egress),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let stored = control.allocator.catalog.load(&name).await.unwrap();
+        let bytes = stored.internal.as_ref().unwrap().encode();
+        let carried = pb::RoomInternal::decode(bytes.as_slice()).unwrap();
+        assert_eq!(
+            carried.participant_egress, want.participant_egress,
+            "{prefix}: participant_egress"
+        );
+        assert_eq!(
+            carried.participant_egress_config, want.participant_egress_config,
+            "{prefix}: participant_egress_config"
+        );
+        assert_eq!(
+            carried.track_egress, want.track_egress,
+            "{prefix}: track_egress"
+        );
+        assert_eq!(
+            carried.track_egress_config, want.track_egress_config,
+            "{prefix}: track_egress_config"
+        );
+        // The bytes themselves, not just this schema's view of them: a cleared sibling must be
+        // absent, and a carried one must be present exactly once.
+        let mut got: Vec<u32> = crate::test_support::wire_field_numbers(&bytes)
+            .into_iter()
+            .filter(|f| matches!(f, 1 | 2 | 9 | 10))
+            .collect();
+        let mut want_fields = vec![];
+        for (field, present) in [
+            (1, want.track_egress.is_some()),
+            (2, want.participant_egress.is_some()),
+            (9, want.participant_egress_config.is_some()),
+            (10, want.track_egress_config.is_some()),
+        ] {
+            if present {
+                want_fields.push(field);
+            }
+        }
+        got.sort_unstable();
+        want_fields.sort_unstable();
+        assert_eq!(got, want_fields, "{prefix}: durable field inventory");
+        control
+            .delete_room(pb::DeleteRoomRequest { room: name })
+            .await
+            .unwrap();
+    }
+    control.shutdown().await.unwrap();
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
+
+/// `roommanager.go:766-778` starts a room-level recording through
+/// `protocol@74479d5d egress/auto.go:29-38`, which puts a v2 `room_egress` in the wrapper's
+/// `egress` arm (`rpc/egress.proto:58-70`: egress 16, the deprecated room_composite 5) with only
+/// the room name rewritten and `roommanager.go:773`'s room id attached. Measured against the sealed
+/// Go node: a v2 create publishes on `EgressInternal|StartEgress|REQ`; before this fix Rust
+/// published nothing at all and answered in 15 ms where Go took 10 s.
+#[tokio::test]
+#[ignore = "requires exclusive owned CLUSTER_CONTROL_REDIS_URL; real owner plus a capturing Egress worker"]
+async fn public_create_room_launches_the_v2_room_egress_in_the_egress_arm() {
+    use crate::{
+        service_bus::rpc::{MethodSpec, RpcServer, ServerLimits},
+        worker_services::{WorkerConfig, WorkerServices},
+        workers::{
+            ingress::IngressConfig,
+            io_service::{IoEvent, IoEvents},
+            retry::RpcPolicy,
+        },
+    };
+    use lk_protocol::rpc as internal;
+    use std::sync::Mutex as StdMutex;
+    struct SilentEvents;
+    impl IoEvents for SilentEvents {
+        fn notify(&self, _: IoEvent) {}
+    }
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("dedicated owned broker");
+    assert!(
+        url.starts_with("redis://127.0.0.1:") && !url.contains('@'),
+        "local credential-free isolated broker only"
+    );
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut app = crate::state::CompatServices::new(Arc::new(loaded(1, "10s", &node)))
+        .assemble(net.clone(), Arc::new(NullSink));
+    app.worker_services = Some(
+        WorkerServices::connect(
+            WorkerConfig {
+                redis: redis::IntoConnectionInfo::into_connection_info(url.clone())
+                    .unwrap()
+                    .into(),
+                rpc: RpcPolicy::from_raw(1, 3_000_000_000, 0, 1000),
+                compression: crate::service_bus::wire::CompressionPolicy::default(),
+                max_decompressed_size: 1 << 20,
+                ingress: IngressConfig::default(),
+                ingress_legacy_psrpc: false,
+            },
+            app.manager.clone(),
+            None,
+            Arc::new(SilentEvents),
+        )
+        .await
+        .unwrap(),
+    );
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let launches: Arc<StdMutex<Vec<internal::StartEgressRequest>>> = Default::default();
+    let worker = RpcServer::register::<internal::StartEgressRequest, pb::EgressInfo, _, _>(
+        actual_bus(&url).await,
+        MethodSpec {
+            service: "EgressInternal".into(),
+            method: "StartEgress".into(),
+            topics: vec![String::new()],
+            require_claim: true,
+            queue: false,
+        },
+        ServerLimits {
+            concurrent: 4,
+            max_request_duration: Duration::MAX,
+            allow_skip_claim: false,
+        },
+        {
+            let observed = launches.clone();
+            move |_, request| {
+                let observed = observed.clone();
+                async move {
+                    let room_name = match request.request.as_ref() {
+                        Some(internal::start_egress_request::Request::Egress(egress)) => {
+                            egress.room_name.clone()
+                        }
+                        Some(internal::start_egress_request::Request::RoomComposite(composite)) => {
+                            composite.room_name.clone()
+                        }
+                        _ => String::new(),
+                    };
+                    let egress_id = request.egress_id.clone();
+                    observed.lock().unwrap().push(request);
+                    Ok(pb::EgressInfo {
+                        egress_id,
+                        room_name,
+                        status: pb::EgressStatus::EgressStarting as i32,
+                        ..Default::default()
+                    })
+                }
+            }
+        },
+        Some(Arc::new(|_| 1.0)),
+    )
+    .await
+    .unwrap();
+    let mcap = || pb::Output {
+        config: Some(pb::output::Config::File(pb::FileOutput {
+            file_type: pb::EncodedFileType::Mcap as i32,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+
+    // v2: the whole request is the config, so only the room name is rewritten.
+    let v2_room = rtc_core::ids::new_sid("launch-v2-");
+    let v2_config = pb::StartEgressRequest {
+        room_name: "caller-supplied-room".into(),
+        source: Some(pb::start_egress_request::Source::Media(pb::MediaSource {
+            video: Some(pb::media_source::Video::VideoTrackId("camera".into())),
+            ..Default::default()
+        })),
+        outputs: vec![mcap()],
+        ..Default::default()
+    };
+    let room = control
+        .create_room(pb::CreateRoomRequest {
+            name: v2_room.clone(),
+            node_id: node.clone(),
+            egress: Some(pb::RoomEgress {
+                room_egress: Some(v2_config.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let v2_launch = launches
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.room_id == room.sid)
+        .expect("the create publishes its own v2 room_egress")
+        .clone();
+    let internal::start_egress_request::Request::Egress(egress) =
+        v2_launch.request.clone().expect("oneof arm set")
+    else {
+        panic!("a v2 config must use the egress arm, not the deprecated v1 ones");
+    };
+    assert_eq!(
+        egress.room_name, v2_room,
+        "upstream overwrites the caller's room name"
+    );
+    assert_eq!(
+        egress.source, v2_config.source,
+        "the source survives the clone"
+    );
+    assert_eq!(
+        egress.outputs, v2_config.outputs,
+        "the outputs survive the clone"
+    );
+    assert!(
+        v2_launch.egress_id.starts_with("EG_"),
+        "a generated egress id"
+    );
+    assert_eq!(
+        v2_launch.room_id, room.sid,
+        "roommanager.go:773 assigns the allocated sid"
+    );
+
+    // v1 control: the same entry point keeps publishing the stored composite in its own arm.
+    let v1_room = rtc_core::ids::new_sid("launch-v1-");
+    let room = control
+        .create_room(pb::CreateRoomRequest {
+            name: v1_room.clone(),
+            node_id: node.clone(),
+            egress: Some(pb::RoomEgress {
+                room: Some(pb::RoomCompositeEgressRequest {
+                    file_outputs: vec![pb::EncodedFileOutput {
+                        filepath: "room.mp4".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let v1_launch = launches
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.room_id == room.sid)
+        .expect("the create publishes its own v1 composite")
+        .clone();
+    assert!(
+        matches!(
+            v1_launch.request,
+            Some(internal::start_egress_request::Request::RoomComposite(_))
+        ),
+        "a v1 request keeps the arm Go uses for it"
+    );
+
+    for name in [v2_room, v1_room] {
+        control
+            .delete_room(pb::DeleteRoomRequest { room: name })
+            .await
+            .unwrap();
+    }
+    worker.shutdown().await;
+    control.shutdown().await.unwrap();
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; actual request expiry, no synthetic timeout error"]
 async fn public_create_room_timeout_applies_to_each_real_rpc_attempt_and_releases_handlers() {

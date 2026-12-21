@@ -30,6 +30,41 @@ pub(crate) fn config() -> rtc_core::config::ServerConfig {
     }
 }
 
+/// Top-level protobuf field numbers as they appear in the bytes, repeats included. A typed
+/// projection answers "what does this schema think is in the record?", which is not the durable
+/// fact: a value retained from the record's previous bytes still decodes as `Some`, and the
+/// cross-engine battery reads the same bytes, so carry assertions are graded here too.
+pub(crate) fn wire_field_numbers(bytes: &[u8]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let varint = |i: &mut usize| -> u64 {
+        let (mut value, mut shift) = (0u64, 0);
+        loop {
+            let b = bytes[*i];
+            *i += 1;
+            value |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    };
+    while i < bytes.len() {
+        let key = varint(&mut i);
+        out.push((key >> 3) as u32);
+        match key & 7 {
+            0 => {
+                varint(&mut i);
+            }
+            1 => i += 8,
+            2 | 7 => i += varint(&mut i) as usize,
+            5 => i += 4,
+            w => panic!("wire type {w} at offset {i} is not a protobuf encoding this crate writes"),
+        }
+    }
+    out
+}
+
 /// Actual no-broker application graph with an owned socket-free media router.
 /// The caller must shut down the returned router after its assertions.
 pub(crate) async fn state() -> (crate::state::AppState, rtc_runtime::net::NetRouter) {

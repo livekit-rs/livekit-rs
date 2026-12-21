@@ -459,6 +459,19 @@ pub fn room_egress_out(v: &core::AutomaticRecording) -> pb::RoomEgress {
     }
 }
 
+/// `protocol@74479d5d egress/auto.go:29-32`, the v2 branch of `AutoRoomRequest`: the `room_egress`
+/// alternative already *is* a whole `StartEgressRequest`, so upstream clones it and overwrites only
+/// `room_name`. The wrapper ids come later, exactly as in Go: `pkg/service/roommanager.go:773`
+/// assigns `RoomId`, and `pkg/service/egress.go:253` fills an empty `EgressId`.
+pub fn auto_room_request_v2(
+    cfg: &pb::StartEgressRequest,
+    room_name: &str,
+) -> pb::StartEgressRequest {
+    let mut req = cfg.clone();
+    req.room_name = room_name.to_string();
+    req
+}
+
 /// `protocol@74479d5d egress/auto.go:181 ValidateRoomEgress`, called by
 /// `pkg/service/roomallocator.go:99` before the room is stored. Each case is a distinct message,
 /// so the rejection text is part of the parity, and the v2 shape checks come after the
@@ -927,5 +940,60 @@ mod tests {
                 Some(msg) => assert_eq!(got.unwrap_err(), msg, "{name}"),
             }
         }
+    }
+
+    /// The v2 create-time launch must lose nothing but the room name
+    /// (`protocol@74479d5d egress/auto.go:29-32` clones the whole message) and must reach the
+    /// worker in the wrapper's `egress` arm: `rpc/egress.proto:58-70` puts a v2 config at field 16
+    /// and the deprecated v1 composite at 5, and the Go bus frame for a v2 create carries 16.
+    #[test]
+    fn auto_room_request_v2_replaces_only_the_room_name_and_uses_the_egress_arm() {
+        use crate::workers::egress::wrap_start_wire;
+        use crate::workers::preserved::WireValue;
+        use prost::Message;
+        let cfg = pb::StartEgressRequest {
+            room_name: "requested-room".into(),
+            source: Some(pb::start_egress_request::Source::Media(pb::MediaSource {
+                video: Some(pb::media_source::Video::VideoTrackId("camera".into())),
+                audio: Some(pb::AudioConfig {
+                    capture_all: true,
+                    ..Default::default()
+                }),
+                data: Some(pb::DataConfig {
+                    capture_all: true,
+                    ..Default::default()
+                }),
+            })),
+            outputs: vec![pb::Output {
+                config: Some(pb::output::Config::File(pb::FileOutput {
+                    file_type: pb::EncodedFileType::Mcap as i32,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }],
+            webhooks: vec![pb::WebhookConfig {
+                url: "https://hook.example.invalid".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let built = auto_room_request_v2(&cfg, "allocated-room");
+        let mut only_the_name_changed = cfg.clone();
+        only_the_name_changed.room_name = "allocated-room".into();
+        assert_eq!(built.room_name, "allocated-room");
+        assert_eq!(
+            built.encode_to_vec(),
+            only_the_name_changed.encode_to_vec(),
+            "source, outputs and webhooks survive the clone"
+        );
+        let mut start = wrap_start_wire(WireValue::from_message(built), "EG_test".into());
+        start.message.room_id = "RM_test".into();
+        let mut arms = crate::test_support::wire_field_numbers(&start.encode());
+        arms.sort_unstable();
+        assert_eq!(
+            arms,
+            vec![1, 3, 16],
+            "wrapper ids plus the v2 arm, never room_composite"
+        );
     }
 }

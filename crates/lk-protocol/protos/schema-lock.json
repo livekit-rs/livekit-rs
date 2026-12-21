@@ -7,6 +7,7 @@
     "livekit_agent.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_agent_dispatch.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_egress.proto": "74479d5d92bae40496828f67c087c3257312748c",
+    "livekit_internal.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_models.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_room.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_sip.proto": "74479d5d92bae40496828f67c087c3257312748c"
@@ -18,7 +19,7 @@
     "livekit_analytics.proto": "a828ff2a4e6428785765feac265d55b017a9b93c612c62581c4b2e6b16d1b692",
     "livekit_egress.proto": "713dfcb3d57a4538649e8ccb9d6a565a01f6a066d2c9031c842f077963fa55e7",
     "livekit_ingress.proto": "c04ed0c0deb05c76c1d9ac1dc64e4284ec88b92441ec08be846173cf7dceb86b",
-    "livekit_internal.proto": "7b99b4093409e1ad9ce5a7c4849223dce6a4296451e9e5f8cdad85d4385d8814",
+    "livekit_internal.proto": "862aa4bff59c63034a29a4043c704c0c0c8bec5e17716074e6a6463fbdd9315c",
     "livekit_metrics.proto": "e36174bc6ac5e6fcd9faab8e9c889edccf630d04af349a85c2e3165fdd4edd22",
     "livekit_models.proto": "3c09b372acfabcc6624ea3e224dbb4cf9adfab7060f80b0b6e491fd6ceba36a6",
     "livekit_phone_number.proto": "4ff165cabc33fa2a51ee2e10fa549e32ba847f0fcc43c1598da82abfb0178b0e",

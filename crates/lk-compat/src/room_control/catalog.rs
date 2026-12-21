@@ -947,11 +947,22 @@ impl RoomAllocator {
             .internal
             .get_or_insert_with(|| WireValue::from_message(pb::RoomInternal::default()));
         if let Some(egress) = &req.egress {
+            // roomallocator.go:115-127: the egress builders prefer v2 config, so a stored
+            // config of the other shape must not outlive a new one. A request that names
+            // neither shape leaves the stored pair alone.
             if egress.participant.is_some() {
                 internal.message.participant_egress = egress.participant.clone();
+                internal.message.participant_egress_config = None;
+            } else if egress.participant_egress.is_some() {
+                internal.message.participant_egress = None;
+                internal.message.participant_egress_config = egress.participant_egress.clone();
             }
             if egress.tracks.is_some() {
                 internal.message.track_egress = egress.tracks.clone();
+                internal.message.track_egress_config = None;
+            } else if egress.track_egress.is_some() {
+                internal.message.track_egress = None;
+                internal.message.track_egress_config = egress.track_egress.clone();
             }
         }
         if replace_agents {
