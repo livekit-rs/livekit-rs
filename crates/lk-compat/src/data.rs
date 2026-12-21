@@ -1,5 +1,8 @@
 //! Inbound data-channel policy (signaling.md §7, participant.go:2491-2713).
 //!
+//! Those line numbers are the v1.13.10 reference tree; the `data_stream_*` and speaker clauses
+//! below cite the sealed v1.14.1 tree, where the same handler is participant.go:2739-2932.
+//!
 //! The room calls [`LiveKitDataHandler::inbound`] for every message a participant
 //! publishes. Enforcement that needs room state stays in the engine:
 //! `canPublishData`, the per-publisher reliable sequence check
@@ -46,8 +49,17 @@ impl LiveKitDataHandler {
             sender.identity.0.clone()
         };
 
+        // v1.14.1 participant.go:2756-2761: an agent may name the participant it speaks for in
+        // data_stream_on_behalf_of_identity instead of participant_identity. Folding it in before
+        // the per-payload checks makes both spellings take the same path; the field itself is
+        // always recomputed below.
+        if sender.is_agent && dp.participant_identity.is_empty() {
+            dp.participant_identity = dp.data_stream_on_behalf_of_identity.clone();
+        }
+
         let mut forward = true;
         let mut override_identity = true;
+        let mut sent_on_behalf = false;
         let mut nonce = None;
         let on_behalf = sender.is_agent
             && !dp.participant_identity.is_empty()
@@ -79,6 +91,7 @@ impl LiveKitDataHandler {
                 if on_behalf {
                     override_identity = false;
                     c.generated = true;
+                    sent_on_behalf = true;
                 }
             }
             Some(Value::Metrics(_)) => {
@@ -116,12 +129,37 @@ impl LiveKitDataHandler {
                 Some(pb::data_stream::header::ContentHeader::TextHeader(t)) => {
                     t.generated = true;
                     override_identity = false;
+                    sent_on_behalf = true;
                 }
                 _ => override_identity = true,
             },
-            // rpc_request, stream chunk/trailer, sip_dtmf, encrypted packets,
-            // deprecated speaker updates and unknown payloads: forwarded as-is.
+            // v1.14.1 participant.go:2881-2891: the payload can't be inspected, so an agent's
+            // encrypted packet sent for another participant keeps the agent's identity (the
+            // override below still runs) and records who it was meant for below.
+            Some(Value::EncryptedPacket(_)) => {
+                sent_on_behalf = on_behalf;
+            }
+            // v1.14.1 participant.go:2892-2894: speaker updates are server-generated, so a client
+            // that sends one is dropped (upstream's own leg: participant_internal_test.go:2436).
+            // v1.13.10 had no case and fell through to the default warn-and-forward, which is what
+            // this adapter did before.
+            Some(Value::Speaker(_)) => {
+                forward = false;
+            }
+            // rpc_request, stream chunk/trailer, sip_dtmf and unknown payloads: forwarded as-is.
             _ => {}
+        }
+
+        // v1.14.1 participant.go:2899-2913: the SFU owns both data_stream identity fields, so
+        // anything a client put there is replaced on every packet. The pair is recorded before the
+        // sender identity is overwritten, which still happens for encrypted packets.
+        dp.data_stream_on_behalf_of_identity.clear();
+        dp.data_stream_actual_sender_identity.clear();
+        if sent_on_behalf {
+            dp.data_stream_on_behalf_of_identity = dp.participant_identity.clone();
+            if !sender.hidden {
+                dp.data_stream_actual_sender_identity = sender_identity.clone();
+            }
         }
 
         if !forward {
@@ -574,5 +612,364 @@ mod tests {
         assert_eq!(dp.participant_identity, "alice");
         assert_eq!(dp.participant_sid, "PA_s");
         assert!(matches!(dp.value, Some(Value::User(u)) if u.payload == b"x"));
+    }
+
+    /// Upstream's own oracle table for `handleReceivedDataMessage`
+    /// (`pkg/rtc/participant_data_on_behalf_test.go:28 TestDataPacketOnBehalfOf`, rows 72-262,
+    /// assertions 273-283, v1.14.1). The publisher is `SD` ("sender") and the participant an
+    /// agent may speak for is `US` ("user"). Row columns are (name, sender is_agent/hidden,
+    /// inbound packet, expected participant_identity / data_stream_on_behalf_of_identity /
+    /// data_stream_actual_sender_identity, generated).
+    #[test]
+    fn data_stream_identity_fields_follow_the_upstream_on_behalf_table() {
+        use pb::data_stream::header::ContentHeader;
+        const SD: &str = "sender";
+        const US: &str = "user";
+        const AG: (bool, bool) = (true, false);
+        const AGH: (bool, bool) = (true, true);
+        const ST: (bool, bool) = (false, false);
+        const STH: (bool, bool) = (false, true);
+        // Payload builders: th/bh text/byte stream header, ck/tr chunk/trailer, ch chat,
+        // up user packet, en encrypted packet, rq rpc request.
+        fn hdr(content: ContentHeader) -> Value {
+            Value::StreamHeader(pb::data_stream::Header {
+                stream_id: "s1".into(),
+                content_header: Some(content),
+                ..Default::default()
+            })
+        }
+        fn th() -> Value {
+            hdr(ContentHeader::TextHeader(
+                pb::data_stream::TextHeader::default(),
+            ))
+        }
+        fn bh() -> Value {
+            hdr(ContentHeader::ByteHeader(pb::data_stream::ByteHeader {
+                name: "f.bin".into(),
+            }))
+        }
+        fn ck() -> Value {
+            Value::StreamChunk(pb::data_stream::Chunk {
+                stream_id: "s1".into(),
+                ..Default::default()
+            })
+        }
+        fn tl() -> Value {
+            Value::StreamTrailer(pb::data_stream::Trailer {
+                stream_id: "s1".into(),
+                ..Default::default()
+            })
+        }
+        fn ch() -> Value {
+            Value::ChatMessage(pb::ChatMessage {
+                id: "m1".into(),
+                ..Default::default()
+            })
+        }
+        fn up() -> Value {
+            Value::User(pb::UserPacket {
+                payload: b"hi".to_vec(),
+                ..Default::default()
+            })
+        }
+        fn en() -> Value {
+            Value::EncryptedPacket(pb::EncryptedPacket {
+                encrypted_value: vec![1, 2, 3],
+                ..Default::default()
+            })
+        }
+        fn rq() -> Value {
+            Value::RpcRequest(pb::RpcRequest {
+                id: "r1".into(),
+                method: "m".into(),
+                ..Default::default()
+            })
+        }
+        fn plain(identity: &str, value: Value) -> pb::DataPacket {
+            pb::DataPacket {
+                participant_identity: identity.into(),
+                value: Some(value),
+                ..Default::default()
+            }
+        }
+        /// A client forging both fields as if the SFU had tagged an agent's on-behalf packet.
+        fn fged(identity: &str, value: Value) -> pb::DataPacket {
+            pb::DataPacket {
+                data_stream_on_behalf_of_identity: "forged-on-behalf-of".into(),
+                data_stream_actual_sender_identity: "forged-sender".into(),
+                ..plain(identity, value)
+            }
+        }
+        /// Names the target only in `data_stream_on_behalf_of_identity`, the v1.14.1 spelling.
+        fn named(value: Value) -> pb::DataPacket {
+            named_as(US, value)
+        }
+        fn named_as(on_behalf: &str, value: Value) -> pb::DataPacket {
+            pb::DataPacket {
+                data_stream_on_behalf_of_identity: on_behalf.into(),
+                data_stream_actual_sender_identity: "forged-sender".into(),
+                ..plain("", value)
+            }
+        }
+        /// (name, sender is_agent/hidden, inbound packet, expected participant_identity /
+        /// data_stream_on_behalf_of_identity / data_stream_actual_sender_identity, generated)
+        type OracleRow = (
+            &'static str,
+            (bool, bool),
+            pb::DataPacket,
+            (&'static str, &'static str, &'static str),
+            bool,
+        );
+        let cases: Vec<OracleRow> = vec![
+            ("agent th on behalf", AG, fged(US, th()), (US, US, SD), true),
+            ("agent ch on behalf", AG, fged(US, ch()), (US, US, SD), true),
+            (
+                "agent en on behalf keeps agent id",
+                AG,
+                fged(US, en()),
+                (SD, US, SD),
+                false,
+            ),
+            (
+                "hidden agent th on behalf",
+                AGH,
+                plain(US, th()),
+                (US, US, ""),
+                true,
+            ),
+            (
+                "hidden agent en on behalf",
+                AGH,
+                plain(US, en()),
+                ("", US, ""),
+                false,
+            ),
+            (
+                "agent bh cannot be on behalf",
+                AG,
+                fged(US, bh()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "agent ck cannot be on behalf",
+                AG,
+                fged(US, ck()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "agent tr cannot be on behalf",
+                AG,
+                fged(US, tl()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "agent up cannot be on behalf",
+                AG,
+                fged(US, up()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "agent th under its own id",
+                AG,
+                fged(SD, th()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "agent en without an identity",
+                AG,
+                plain("", en()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "agent th named only in on_behalf",
+                AG,
+                named(th()),
+                (US, US, SD),
+                true,
+            ),
+            (
+                "agent ch named only in on_behalf",
+                AG,
+                named(ch()),
+                (US, US, SD),
+                true,
+            ),
+            (
+                "agent en named only in on_behalf",
+                AG,
+                named(en()),
+                (SD, US, SD),
+                false,
+            ),
+            (
+                "hidden agent th named only",
+                AGH,
+                named(th()),
+                (US, US, ""),
+                true,
+            ),
+            (
+                "agent bh named only in on_behalf",
+                AG,
+                named(bh()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "agent ck named only in on_behalf",
+                AG,
+                named(ck()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "agent naming itself is not on behalf",
+                AG,
+                named_as(SD, th()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "agent identity wins over on_behalf",
+                AG,
+                fged(US, th()),
+                (US, US, SD),
+                true,
+            ),
+            (
+                "regular cannot claim via on_behalf",
+                ST,
+                named(th()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "regular th cannot claim",
+                ST,
+                fged(US, th()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "regular ch cannot claim",
+                ST,
+                fged(US, ch()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "regular en cannot claim",
+                ST,
+                fged(US, en()),
+                (SD, "", ""),
+                false,
+            ),
+            (
+                "regular rpc request",
+                ST,
+                fged("", rq()),
+                (SD, "", ""),
+                false,
+            ),
+            ("regular chunk", ST, fged("", ck()), (SD, "", ""), false),
+            (
+                "hidden own packets carry no id",
+                STH,
+                fged(US, th()),
+                ("", "", ""),
+                false,
+            ),
+        ];
+        for (name, (agent, hidden), in_packet, (identity, on_behalf, actual), generated) in cases {
+            let (h, _) = handler();
+            let w = Who {
+                sid: ParticipantSid("PA_s".into()),
+                identity: Identity(SD.into()),
+            };
+            let (out, ..) = forwarded(h.inbound(
+                &sender(&w, hidden, agent),
+                DataKind::Reliable,
+                RELIABLE_LABEL,
+                &in_packet.encode_to_vec(),
+            ));
+            assert_eq!(
+                (
+                    out.participant_identity.as_str(),
+                    out.data_stream_on_behalf_of_identity.as_str(),
+                    out.data_stream_actual_sender_identity.as_str()
+                ),
+                (identity, on_behalf, actual),
+                "{name}"
+            );
+            match &out.value {
+                Some(Value::ChatMessage(c)) => assert_eq!(c.generated, generated, "{name}"),
+                Some(Value::StreamHeader(hdr)) => {
+                    if let Some(ContentHeader::TextHeader(t)) = &hdr.content_header {
+                        assert_eq!(t.generated, generated, "{name}");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The clear has to reach the wire, not only the typed struct: fields 20/21 are known to the
+    /// pinned descriptor now, so the unknown-field restoration must not re-add a client's bytes.
+    #[test]
+    fn forged_data_stream_identity_fields_leave_the_forwarded_wire() {
+        let (h, _) = handler();
+        let w = who();
+        let dp = pb::DataPacket {
+            data_stream_on_behalf_of_identity: "forged-on-behalf-of".into(),
+            data_stream_actual_sender_identity: "forged-sender".into(),
+            value: Some(Value::User(pb::UserPacket {
+                payload: b"hi".to_vec(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let DataVerdict::Forward { payload, .. } = h.inbound(
+            &sender(&w, false, false),
+            DataKind::Reliable,
+            RELIABLE_LABEL,
+            &dp.encode_to_vec(),
+        ) else {
+            panic!("expected forward");
+        };
+        assert!(
+            !payload.windows(b"forged".len()).any(|win| win == b"forged"),
+            "forged field bytes must not survive re-encode: {payload:02x?}"
+        );
+    }
+
+    /// v1.14.1 participant.go:2892-2894 drops a client's speaker update instead of relaying it
+    /// (v1.13.10 had no case and warned through to the forward). The reliable sequence is read
+    /// separately, so a drop still consumes it like upstream's pre-switch bookkeeping.
+    #[test]
+    fn client_speaker_update_drops() {
+        let (h, _) = handler();
+        let w = who();
+        let speaker = pb::DataPacket {
+            sequence: 5,
+            value: Some(Value::Speaker(pb::ActiveSpeakerUpdate::default())),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(
+            h.inbound(
+                &sender(&w, false, true),
+                DataKind::Reliable,
+                RELIABLE_LABEL,
+                &speaker
+            ),
+            DataVerdict::Drop
+        );
+        assert_eq!(h.reliable_sequence(RELIABLE_LABEL, &speaker), 5);
     }
 }

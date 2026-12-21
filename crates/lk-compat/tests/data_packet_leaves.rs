@@ -1068,3 +1068,89 @@ fn consumed_rpc_ack_advances_the_reliable_window_and_shadows_a_replayed_response
     assert_eq!(resp_rx.try_recv(), Ok(RpcOutcome::Payload("late".into())));
     assert_eq!(h.rpc.pending_count(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// DATA_PACKET:data_stream identities and the speaker drop (v1.14.1)
+//
+// Anchors for this section are the sealed v1.14.1 tree
+// (`~/Library/Caches/livekit-artifacts/u1f-v1141-review-20261218/src/v1.14.1`), where
+// `handleReceivedDataMessage` is participant.go:2739-2932. Upstream's own legs are
+// `participant_data_on_behalf_test.go:28` (the identity triple) and
+// `participant_internal_test.go:2436` (the speaker drop). The v1.13.10 anchors in the
+// module header have no `data_stream_*` fields and no speaker arm at all.
+// ---------------------------------------------------------------------------
+
+/// participant.go:2899-2913: when an agent's text stream header is treated as sent on
+/// behalf, the SFU writes the claimed identity into `data_stream_on_behalf_of_identity`
+/// and its own identity into `data_stream_actual_sender_identity`, on the forwarded copy.
+#[test]
+fn agent_on_behalf_text_header_tags_both_data_stream_identities_at_the_room() {
+    let mut h = Harness::new();
+    let agent = h.join_agent("agent1", ParticipantKind::Agent);
+    let wire = pb::DataPacket {
+        participant_identity: "alice".into(),
+        value: Some(pb::data_packet::Value::StreamHeader(
+            pb::data_stream::Header {
+                stream_id: "s1".into(),
+                content_header: Some(pb::data_stream::header::ContentHeader::TextHeader(
+                    pb::data_stream::TextHeader::default(),
+                )),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    h.inbound(&agent, DataKind::Reliable, RELIABLE_LABEL, &wire);
+    let out = h.forward_to(&[&h.alice.clone(), &h.bob.clone(), &h.carol.clone()]);
+    assert_eq!(out.participant_identity, "alice");
+    assert_eq!(out.data_stream_on_behalf_of_identity, "alice");
+    assert_eq!(
+        out.data_stream_actual_sender_identity, "agent1",
+        "the agent that actually sent it is recorded beside the claimed identity"
+    );
+}
+
+/// participant.go:2899-2901: the clear is unconditional, so a standard participant cannot
+/// plant either field. The identity override also means its spoofed `participant_identity`
+/// never survives, so the forwarded frame carries no claim about anybody else.
+#[test]
+fn non_agent_data_stream_identities_are_cleared_before_fanout() {
+    let mut h = Harness::new();
+    let wire = pb::DataPacket {
+        participant_identity: "mallory".into(),
+        data_stream_on_behalf_of_identity: "alice".into(),
+        data_stream_actual_sender_identity: "agent1".into(),
+        value: Some(pb::data_packet::Value::User(pb::UserPacket {
+            payload: b"hi".to_vec(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    h.inbound(&h.bob.clone(), DataKind::Reliable, RELIABLE_LABEL, &wire);
+    let out = h.forward_to(&[&h.alice.clone(), &h.carol.clone()]);
+    assert_eq!(out.participant_identity, "bob");
+    assert_eq!(out.data_stream_on_behalf_of_identity, "");
+    assert_eq!(out.data_stream_actual_sender_identity, "");
+}
+
+/// participant.go:2892-2894: speaker updates are server-generated, so a client frame with
+/// that payload is dropped instead of falling through to the default forward. Upstream's own
+/// leg is `participant_internal_test.go:2436 TestClientSpeakerDataPacketIsNotForwarded`.
+/// The proto keeps the payload with `[deprecated = true]`, hence the local allow.
+#[test]
+#[allow(deprecated)]
+fn client_speaker_update_reaches_no_recipient() {
+    let mut h = Harness::new();
+    let wire = pb::DataPacket {
+        sequence: 1,
+        value: Some(pb::data_packet::Value::Speaker(
+            pb::ActiveSpeakerUpdate::default(),
+        )),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    h.inbound(&h.alice.clone(), DataKind::Reliable, RELIABLE_LABEL, &wire);
+    h.assert_no_forward();
+}
