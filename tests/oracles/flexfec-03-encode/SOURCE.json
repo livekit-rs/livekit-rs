@@ -1,0 +1,93 @@
+{
+  "fixed_go_commit": "8a74bad9688b94282ffb8f511a1f6645738886d1",
+  "fixed_go_release": "v1.14.1",
+  "corpus_provenance": "NEWLY AUTHORED producer over sealed code, the sibling of ../flexfec-03 (which seals the receive side). The media plan (sequence numbers, timestamps, payload lengths, marker/padding/extension layouts), the virtual-clock script and the receiver-report script are authored in main.go and encode.go; every expected value - the repair packets with their wire bytes, the protection factors, the group state, the overhead percents, the telemetry callback counts, the filtered loss and the table lookups - is read back from the sealed livekit-server v1.14.1 pkg/sfu/flexfec sender, copied verbatim into ./lkflex and compiled against two protocol stubs. No expected value is hand-computed.",
+  "sealed_inputs": {
+    "pkg/sfu/flexfec/encoder.go": "b7c238f2ca366292fb5848fcbd805f6ffee06c97987fd1a72904e881dd212700",
+    "pkg/sfu/flexfec/protection.go": "10955189e2e6b2d9a8b5c0a46f7f32e26eb57d9df46ef2d2ef95bd14dc97758a",
+    "pkg/sfu/flexfec/loss_aggregator.go": "06949e8f762b23920f1639a3f80a0c9d5f821c7a0e93c9b157281038675e011d",
+    "pkg/sfu/flexfec/fec_rate_table.go": "10945b46c7719c8edadcd415b2709b346e985b250328b1bf9dfec2735de5884f",
+    "pkg/sfu/flexfec/decoder.go": "64fc5265b5a37ddb05f362cd5890aee0ddbd2662fb685446d17fde916a94872b"
+  },
+  "sender_shim": {
+    "export.go": "516b9c7281809dc273fb252d4cb87600ccd60f5e40f2d37f0c952dea756cef08"
+  },
+  "helpers": {
+    "main.go": "badccfb7e0c4bf087b89455a4eff80a6dcd62d55e17ab30c426ec5ab4025e3d8",
+    "encode.go": "c6515de2b79247236db6279cd5c5700a30ad08e93e7ce7292940b6df2f3ea3c4",
+    "go.mod": "ba6d44c404f9f7ccac5d1b10e5f23dce22bf58fd51dac64dce4758fdc56098b1",
+    "go.sum": "f0de768782e47c8d9b5cb12d16a92dcc13b8a8cd2607ae5cf6c2587eefa192a7",
+    "prepare.py": "32a5135e4bbe24204419f1349188cae6700cf3845d4ffd4f333caed1e8e584ce",
+    "protocolstub/go.mod": "e0d922e5c166f410ab05f2af0d79156a846d2023134a271a3bc5283cbdd2bcad",
+    "protocolstub/logger/logger.go": "bda448f1761f429f3b3074358bdd5bb279098f4bc28a481c8b9e2c66dfce874d",
+    "protocolstub/utils/mono/mono.go": "c89cc9519bfe4708e9ef1624f8d69f715aa9c1f5d2ba09ca8816e687e089ed94"
+  },
+  "corpus": {
+    "vectors.jsonl": "9d921a556ae233ee7fc41da902c0763d5b2367d33be52dc3389e9119f813c9e3",
+    "rows": 144,
+    "kinds": [
+      "bits-per-frame",
+      "constants",
+      "coverage",
+      "encode",
+      "expfilter",
+      "factor-conv",
+      "factors",
+      "factors-sweep",
+      "lossagg",
+      "lossfilter",
+      "percent",
+      "roundtrip",
+      "table"
+    ],
+    "encode_rows": 74,
+    "roundtrip_rows": 59,
+    "roundtrip_rows_ok": 59,
+    "roundtrip_rows_erasing_extensions": 23,
+    "encoder_steps": 2086,
+    "repair_packets": 675,
+    "protection_cells": 24192,
+    "protection_rows": 134,
+    "coverage_sets": 98,
+    "rate_table_bytes": 6450,
+    "bytes": 1377675,
+    "row_encoding": "an encode row is {name, fec_ssrc, media_ssrc, fec_pt, media_pt, seed_sn, start_ns, steps, obs, repairs}. steps is the authored drive; obs is columnar, every present column being an array of exactly len(steps) entries and an absent column meaning the zero value of its type at every step; repairs is a positional column of per-step repair lists, so a step with no repair carries []. A roundtrip row is the decoder's verdict for the same drive, with no wire bytes of its own."
+  },
+  "producer_modules": {
+    "github.com/pion/interceptor": "v0.1.51",
+    "github.com/pion/rtp": "v1.10.6",
+    "github.com/pion/rtcp": "v1.2.20 (indirect)",
+    "github.com/pion/logging": "v0.2.4 (indirect)",
+    "github.com/pion/randutil": "v0.1.0 (indirect)",
+    "go.uber.org/atomic": "v1.12.0",
+    "go.uber.org/zap": "v1.28.0 (zapcore, for EncoderState.MarshalLogObject)",
+    "github.com/livekit/protocol": "replaced by ./protocolstub (logger, utils/mono only)"
+  },
+  "go_toolchain": "go1.27.4 (/opt/homebrew/bin/go), GOFLAGS=-mod=mod GOTOOLCHAIN=local, resolved offline from GOPROXY=file:///Users/brian/go/pkg/mod/cache/download with GOSUMDB=off",
+  "determinism": "Two producer runs over the same stage give the same SHA-256 for vectors.jsonl. Determinism comes from two seams and nothing else: mono.UnixNano reads an atomic clock the producer sets per step, and NewEncoder's randomised first repair sequence number is replaced by SeedState for the row's own repair SSRC before any media is forwarded. No sealed line is edited.",
+  "verify_leg": {
+    "mode": "-mode=verify",
+    "reads": "Rust-written JSONL rows {name, media_ssrc, fec_ssrc, fec_pt, mutable_ext_ids[], media_wire[], drops[], repair_wire[]}",
+    "grades": "two decoder passes over the same arrival order (all media, then the repairs generated from them). The first declares the row's mutable_ext_ids, so the decoder clears those extension values in every packet it reads from the store, and the recovered packet must equal the original with the same clearing applied; the second declares none and must reproduce the original wire bytes exactly. Both passes must reconstruct every dropped sequence number, and the DecoderStats counters of both are reported.",
+    "exit": "non-zero when any row fails to recover a dropped sequence number, or recovers bytes that differ beyond the declared mutable extension values",
+    "self_check": "driving -mode=verify with the corpus's own Go repair packets and Go-rebuilt media gives 59 rows, 0 failures, so the leg is proven against its own producer before any Rust output is graded by it."
+  },
+  "behavior_findings": [
+    "Pion's constant repair timestamp (54243243) and its fixed initial sequence number (1000) never reach the wire: encoder.go:214-219 overwrites the timestamp with the last media packet's and renumbers the block continuously from the encoder's own seed, so a repair stream is indistinguishable from a media stream in both fields.",
+    "numRepair = max(1, (count*factor+128)>>8), so a one-packet frame is protected at every preset and 15/25/35 % of a 48-packet group gives 7/12/17 repairs rather than a rounded 48*0.15.",
+    "bitRateTooLowForFec reads the encoder's *self-measured* 500 ms rate window, so an adaptive or minimum-mode track that has not yet forwarded media has delta = key = 0 and produces nothing at all; a mode-normalization row stays repair-free until enough steps advance the virtual clock (adaptive-lifecycle row shows the same silent start).",
+    "Protection storage is allocated on the first packet that will actually be protected (encoder.go:168) and never freed: defaults-no-protection shows storage_allocated false after 100 forwarded packets with protection off, and every later row keeps the allocation through a Close.",
+    "Overhead is measured against *all* media bytes (padding and empty payloads excepted) even when only key frames are protected, and the percent only refreshes once per second: measured-overhead holds 118 % across 20 steps that send 20 240 more media bytes, then settles to 26 %.",
+    "RecordSent fires the telemetry callback for its packet count even when protection is disabled or the accounting is refused (record-sent-edge-cases: callbacks grow while sent_repair_bytes stays 0).",
+    "SetProtection normalisation: an out-of-range mode becomes the zero value (disabled) and Factor is cleared unless the mode is Fixed or Minimum; SetProtectionPercent(0) is the disabled path, so 0 % and 'no preset' are the same state, and a percent above 100 clamps to factor 255.",
+    "A group is discarded - not partially protected - on a sequence gap, a duplicate, an out-of-order packet, a codec or SSRC switch, a timestamp change, an age over 200 ms, a size over maxEncoderMediaPacketSize (1452), a padding packet or an empty payload, and the next eligible packet starts a fresh block; the reset-* rows prove each by the repair count of the frame that follows.",
+    "A 48-packet group at the reserved limit with two-byte extensions yields 1476- and 1484-byte repairs, i.e. the 16-byte reservation keeps every repair inside the 1500-byte maxMediaPacketSize that the receiver's own buffer uses, and the third packet-mask chunk is emitted for the wide-spanning blocks.",
+    "EncoderState round-trips only the repair SSRC and the next sequence number: a partial group is dropped by design, so re-binding a track after an interruption can never replay a half-protected block.",
+    "The sealed sender protects the bytes it is handed: it never clears abs-send-time or transport-wide-cc (nothing in encoder.go touches extensions), while the sealed decoder clears whatever its caller declares mutable. A receiver that declares the IDs therefore recovers the group's XOR of those values rather than the originals - the 23 roundtrip rows with mask_erases true show the erasure happening, and every row is byte-exact once the same clearing is applied on both sides. LiveKit is safe only because the pacer writes those extensions after the encoder has run.",
+    "A withheld sequence number must be genuinely absent from the packet store: a repair whose covered media are all present is dropped at insertion (decoder.go countMissingPackets == 0) and never contributes, which is why the roundtrip leg refuses the lookup for the dropped numbers instead of just hiding them from the caller.",
+    "pion/rtp v1.10.6 uses 0x1000 as the two-byte header extension profile (packet.go:59) instead of RFC 8285's 0xABAC, and Packet.MarshalTo appends a padding block of Header.PaddingSize bytes on top of a payload that already carries pad filler, so a padded plan marshals to payload_len + 2*pad payload-region bytes with only the final byte non-zero."
+  ],
+  "scope": "Proves the sealed v1.14.1 sender-side FlexFEC-03 contract byte-for-byte: the libwebrtc protection port (rate table, protectionFactor, adaptiveProtectionFactors, convertFECRate, bitsPerFrame, the 10 x 1 s max-window loss filter, the exponential packet-per-frame filter), pion's interleaved coverage map and its three wire mask chunks, the LiveKit Encoder group rules (48-packet cap, 200 ms age, ten reset causes, lazy storage), repair timestamp and sequence renumbering, overhead measurement and the allocator-facing OverheadEstimate, SeedState/EncoderState reuse, and the LossAggregator that turns RTCP reports into samples. The corpus is 1.34 MB because a repair packet is carried as its exact wire bytes; that is the value under test and it is what the Rust encoder is graded against. Does NOT prove: that the repairs reach a peer (the pacer, SRTP and the str0m egress are graded by the Rust-side tests and the SDK battery), the subscriber-side SDP negotiation, RTX/NACK interaction with a repair stream, or cross-CPU float reproducibility beyond the IEEE-754 bit patterns the corpus itself carries.",
+  "media_plan_encoding": "A media step carries the plan, not the bytes: {seq, ts, pt, ssrc, payload_len, marker, pad?, ext_ids?, ext_len?, two_byte?, csrc?}. A consumer rebuilds the wire with: pt defaulting to 96 and ssrc to 0x2468ace1 when zero; first byte 0x80|0x20 if pad|0x10 if ext_ids|cc; second byte 0x80 if marker|pt; ext_ids decoded from base64 and written in ascending id order, each value byte k being (0xa0 + seq%7 + k) repeated ext_len times, in RFC 8285 one-byte form (id<<4|len-1) under profile 0xBEDE or two-byte form (id, len) under profile 0x1000 - pion/rtp v1.10.6 declares the two-byte profile as 0x1000, not the RFC's 0xABAC - with the block padded with 0x00 up to a 4-byte word; payload byte k being (seq + 7k + 3) & 0xff for k < payload_len; and when pad > 0, pad filler bytes of value pad (which the producer's own payload buffer already carries) followed by pion's padding block of pad bytes whose last byte is pad. wire_hash is the first 16 hex characters of SHA-256 over that marshalled packet, so a rebuild bug is distinguishable from an encoder bug. All 1946 plans of the committed corpus rebuild hash-identical under this rule.",
+  "rebuild_mode": "-mode=rebuild reads one media plan per line and writes {seq, wire} with the exact bytes Go's builder marshals; it is how the plan encoding above was checked and how a Rust rebuild can be diffed without trusting a re-reading of the format."
+}
