@@ -22,6 +22,7 @@ struct MetricsState {
     basic_auth: Option<(String, String)>,
     node_id: String,
     webhook: Arc<WebhookStats>,
+    twirp: Arc<lk_compat::twirp::stats::TwirpStats>,
 }
 
 pub fn router(
@@ -29,6 +30,7 @@ pub fn router(
     basic_auth: Option<(String, String)>,
     node_id: String,
     webhook: Arc<WebhookStats>,
+    twirp: Arc<lk_compat::twirp::stats::TwirpStats>,
 ) -> Router {
     // `pkg/service/server.go:153-168` hands the exposition handler (`:154`) straight to
     // `&http.Server{Handler: promHandler}` (`:165-167`), with the optional negroni BasicAuth stack
@@ -41,6 +43,7 @@ pub fn router(
         basic_auth,
         node_id,
         webhook,
+        twirp,
     })
 }
 
@@ -186,11 +189,13 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     }
     append_forward_histogram(&mut out, &st.node_id, &s.forward_stats);
     append_packet_bytes(&mut out, &st.node_id, &s);
+    append_fec(&mut out, &st.node_id, &s);
     append_rtcp_nack(&mut out, &st.node_id, &s);
     append_rtx_capped(&mut out, &st.node_id, &s);
     append_track_kinds(&mut out, &st.node_id, &s);
     append_participant_join(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
+    append_twirp(&mut out, &st.node_id, &st.twirp.snapshot());
     (
         StatusCode::OK,
         [(
@@ -399,6 +404,43 @@ fn append_packet_bytes(out: &mut String, node_id: &str, s: &rtc_runtime::api::No
     out.push_str("# EOF\n");
 }
 
+/// `livekit_fec_total` / `livekit_fec_bytes` (`pkg/telemetry/prometheus/packets.go:103-120`).
+/// Upstream resolves all six children at `Init` through `WithLabelValues` (`:115-120`), so — unlike
+/// the lazily created `livekit_node_twirp_*` pair — an idle node exports them at zero. Measured on
+/// the pinned v1.14.1 binary's idle scrape
+/// (`~/Library/Caches/livekit-artifacts/f8-twirp-metrics-20261223/go_idle.txt:94-103`).
+fn append_fec(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = node_id
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let fec = &s.fec;
+    out.push_str("# HELP livekit_fec_bytes \n# TYPE livekit_fec_bytes counter\n");
+    for (direction, kind, value) in [
+        ("incoming", "received", fec.bytes_received),
+        ("outgoing", "sent", fec.bytes_sent),
+    ] {
+        out.push_str(&format!(
+            "livekit_fec_bytes{{direction=\"{direction}\",node_id=\"{node_id}\",node_type=\"SERVER\",type=\"{kind}\"}} {value}\n"
+        ));
+    }
+    out.push_str("# HELP livekit_fec_total \n# TYPE livekit_fec_total counter\n");
+    for (direction, kind, value) in [
+        ("incoming", "discarded", fec.packets_discarded),
+        ("incoming", "received", fec.packets_received),
+        ("incoming", "recovered", fec.packets_recovered),
+        ("outgoing", "sent", fec.packets_sent),
+    ] {
+        out.push_str(&format!(
+            "livekit_fec_total{{direction=\"{direction}\",node_id=\"{node_id}\",node_type=\"SERVER\",type=\"{kind}\"}} {value}\n"
+        ));
+    }
+    out.push_str("# EOF\n");
+}
+
 /// `livekit_nack_total` as the fixed Go server exposes it: a `direction`/`country`
 /// labelled counter: `promRTCPLabels` is `{"direction", "country"}` (`packets.go:58`) and the
 /// family is the `livekit_nack_total` `CounterVec` of `packets.go:88-93`, registered at
@@ -564,6 +606,72 @@ fn append_webhook(out: &mut String, node_id: &str, s: &WebhookSnapshot) {
         ));
     }
     out.push_str(&format!("livekit_webhook_queue_length_sum{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\nlivekit_webhook_queue_length_count{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\n# EOF\n",s.queue_sum,s.queue_count));
+}
+
+/// `livekit_node_twirp_request_status` and `livekit_node_twirp_request_latency_ms`
+/// (upstream `pkg/telemetry/prometheus/node.go:75-93`, recorded per response by
+/// `pkg/service/twirp.go:152` and `:237`). Both vectors are `*Vec` collectors, so a family with no
+/// child is absent from the exposition: an idle node scrapes without either family, which the
+/// pinned binary reproduces (`u1c-metrics-20261217/go_idle.txt`). Children sort by their label
+/// pairs in name order (`code, method, service, status` and `method, service, status`), with `le`
+/// last, and the histogram ends `_sum` then `_count`.
+/// Upstream registers `twirp_request_status` before `twirp_request_latency_ms`
+/// (`pkg/telemetry/prometheus/node.go:75-93`) but exports them in the other order: paired
+/// v1.14.1 scrapes put the family blocks in metric-name order, so the histogram comes first.
+fn append_twirp(
+    out: &mut String,
+    node_id: &str,
+    snapshot: &lk_compat::twirp::stats::TwirpSnapshot,
+) {
+    if snapshot.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = node_id
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    out.push_str("# HELP livekit_node_twirp_request_latency_ms \n# TYPE livekit_node_twirp_request_latency_ms histogram\n");
+    for child in &snapshot.latency {
+        let bounds = lk_compat::twirp::stats::LATENCY_BUCKETS_MS
+            .iter()
+            .map(|bound| bound.to_string())
+            .chain(std::iter::once("+Inf".to_owned()));
+        let (method, service, status) = (
+            escape(&child.method),
+            escape(&child.service),
+            escape(&child.status),
+        );
+        for (le, count) in bounds.zip(&child.buckets) {
+            out.push_str(&format!(
+                "livekit_node_twirp_request_latency_ms_bucket{{method=\"{method}\",node_id=\"{node_id}\",node_type=\"SERVER\",service=\"{service}\",status=\"{status}\",le=\"{le}\"}} {count}\n"
+            ));
+        }
+        out.push_str(&format!("livekit_node_twirp_request_latency_ms_sum{{method=\"{method}\",node_id=\"{node_id}\",node_type=\"SERVER\",service=\"{service}\",status=\"{status}\"}} {}\nlivekit_node_twirp_request_latency_ms_count{{method=\"{method}\",node_id=\"{node_id}\",node_type=\"SERVER\",service=\"{service}\",status=\"{status}\"}} {}\n",child.sum_ms, child.count));
+    }
+    out.push_str("# HELP livekit_node_twirp_request_status \n# TYPE livekit_node_twirp_request_status counter\n");
+    for child in &snapshot.status {
+        out.push_str(&format!("livekit_node_twirp_request_status{{code=\"{}\",method=\"{}\",node_id=\"{node_id}\",node_type=\"SERVER\",service=\"{}\",status=\"{}\"}} {}\n",
+            escape(&child.code), escape(&child.method), escape(&child.service), escape(&child.status), child.count));
+    }
+    out.push_str("# EOF\n");
+}
+
+/// A `metricLabels` value can only come from the service/method tables or from
+/// `httpStatusFamily`, so this is defensive rather than reachable.
+fn escape(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.contains(['\\', '"', '\n']) {
+        Cow::Owned(
+            value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n"),
+        )
+    } else {
+        Cow::Borrowed(value)
+    }
 }
 
 #[cfg(test)]
@@ -1690,6 +1798,223 @@ mod track_kind_gauge_tests {
             "{out}"
         );
         assert!(out.contains("node_id=\"ND_\\\"x\",node_type=\"SERVER\""));
+        assert_eq!(out.matches("# EOF").count(), 1);
+        assert!(out.ends_with("# EOF\n"));
+    }
+}
+
+#[cfg(test)]
+mod twirp_metric_tests {
+    use super::*;
+    use lk_compat::twirp::stats::{LATENCY_BUCKETS_MS, TwirpStats};
+    use std::time::Duration;
+
+    #[test]
+    fn an_idle_node_leaves_both_twirp_families_absent() {
+        let stats = TwirpStats::new();
+        let mut out = "livekit_room_total 1\n# EOF\n".to_string();
+        append_twirp(&mut out, "ND_idle", &stats.snapshot());
+        assert_eq!(out, "livekit_room_total 1\n# EOF\n");
+    }
+
+    /// Line shape comes straight from the pinned v1.14.1 scrape
+    /// (`u1c-metrics-20261217/go_loaded.txt:151-205`): empty help with a trailing space,
+    /// alphabetical labels with `le` last, `_sum` before `_count`.
+    #[test]
+    fn rendered_children_match_the_go_line_shape() {
+        let stats = TwirpStats::new();
+        stats.record(
+            "RoomService",
+            Some("CreateRoom"),
+            200,
+            "",
+            Duration::from_micros(900),
+        );
+        stats.record(
+            "RoomService",
+            Some("CreateRoom"),
+            200,
+            "",
+            Duration::from_millis(7),
+        );
+        stats.record(
+            "RoomService",
+            None,
+            404,
+            "bad_route",
+            Duration::from_millis(40),
+        );
+        let mut out = "# EOF\n".to_string();
+        append_twirp(&mut out, "ND_bKCDf4dja9Ck", &stats.snapshot());
+        let lines: Vec<&str> = out.trim_end().split('\n').collect();
+        let node = "node_id=\"ND_bKCDf4dja9Ck\",node_type=\"SERVER\"";
+        // The histogram block comes first, exactly as upstream gathers it.
+        assert_eq!(lines[0], "# HELP livekit_node_twirp_request_latency_ms ");
+        assert_eq!(
+            lines[1],
+            "# TYPE livekit_node_twirp_request_latency_ms histogram"
+        );
+        let per_child = LATENCY_BUCKETS_MS.len() + 3; // buckets, _sum, _count
+        let unrouted = 2;
+        assert_eq!(
+            lines[unrouted],
+            format!(
+                "livekit_node_twirp_request_latency_ms_bucket{{method=\"\",{node},service=\"RoomService\",status=\"4xx\",le=\"5\"}} 0"
+            )
+        );
+        assert_eq!(
+            lines[unrouted + 1],
+            format!(
+                "livekit_node_twirp_request_latency_ms_bucket{{method=\"\",{node},service=\"RoomService\",status=\"4xx\",le=\"10\"}} 0"
+            )
+        );
+        assert_eq!(
+            lines[unrouted + LATENCY_BUCKETS_MS.len() + 1],
+            format!(
+                "livekit_node_twirp_request_latency_ms_sum{{method=\"\",{node},service=\"RoomService\",status=\"4xx\"}} 40"
+            )
+        );
+        assert_eq!(
+            lines[unrouted + LATENCY_BUCKETS_MS.len() + 2],
+            format!(
+                "livekit_node_twirp_request_latency_ms_count{{method=\"\",{node},service=\"RoomService\",status=\"4xx\"}} 1"
+            )
+        );
+        let create = unrouted + per_child;
+        assert_eq!(
+            lines[create],
+            format!(
+                "livekit_node_twirp_request_latency_ms_bucket{{method=\"CreateRoom\",{node},service=\"RoomService\",status=\"200\",le=\"5\"}} 1"
+            )
+        );
+        assert_eq!(
+            lines[create + 1],
+            format!(
+                "livekit_node_twirp_request_latency_ms_bucket{{method=\"CreateRoom\",{node},service=\"RoomService\",status=\"200\",le=\"10\"}} 2"
+            )
+        );
+        assert_eq!(
+            lines[create + LATENCY_BUCKETS_MS.len() + 2],
+            format!(
+                "livekit_node_twirp_request_latency_ms_count{{method=\"CreateRoom\",{node},service=\"RoomService\",status=\"200\"}} 2"
+            )
+        );
+        let status = 2 + 2 * per_child;
+        assert_eq!(lines[status], "# HELP livekit_node_twirp_request_status ");
+        assert_eq!(
+            lines[status + 1],
+            "# TYPE livekit_node_twirp_request_status counter"
+        );
+        assert_eq!(
+            lines[status + 2],
+            format!(
+                "livekit_node_twirp_request_status{{code=\"\",method=\"CreateRoom\",{node},service=\"RoomService\",status=\"200\"}} 2"
+            )
+        );
+        assert_eq!(
+            lines[status + 3],
+            format!(
+                "livekit_node_twirp_request_status{{code=\"bad_route\",method=\"\",{node},service=\"RoomService\",status=\"4xx\"}} 1"
+            )
+        );
+        assert_eq!(lines.last().copied(), Some("# EOF"));
+        assert_eq!(out.matches("# EOF").count(), 1);
+        // 900 us truncates into 0 ms like Go's `Duration.Milliseconds()`.
+        assert_eq!(stats.snapshot().latency[1].sum_ms, 7);
+    }
+
+    #[test]
+    fn bucket_labels_are_integers_and_the_last_is_infinity() {
+        let stats = TwirpStats::new();
+        stats.record(
+            "Egress",
+            Some("ListEgress"),
+            500,
+            "internal",
+            Duration::from_millis(80_000),
+        );
+        let mut out = String::new();
+        append_twirp(&mut out, "ND_b", &stats.snapshot());
+        let les: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("livekit_node_twirp_request_latency_ms_bucket"))
+            .map(|l| l.split_once("le=\"").unwrap().1.split_once('"').unwrap().0)
+            .collect();
+        assert_eq!(
+            les,
+            vec![
+                "5", "10", "25", "50", "100", "250", "500", "1000", "2500", "5000", "10000",
+                "30000", "60000", "+Inf"
+            ]
+        );
+        assert!(out.contains("livekit_node_twirp_request_status{code=\"internal\",method=\"ListEgress\",node_id=\"ND_b\",node_type=\"SERVER\",service=\"Egress\",status=\"5xx\"} 1"));
+    }
+}
+
+#[cfg(test)]
+mod fec_metric_tests {
+    use super::*;
+    use rtc_runtime::FecCounters;
+
+    fn stats(fec: FecCounters) -> rtc_runtime::NodeStats {
+        rtc_runtime::NodeStats {
+            fec,
+            ..Default::default()
+        }
+    }
+
+    fn rendered(node_id: &str, fec: FecCounters) -> Vec<String> {
+        let mut out = "# EOF\n".to_string();
+        append_fec(&mut out, node_id, &stats(fec));
+        out.lines().map(str::to_string).collect()
+    }
+
+    /// Upstream pre-creates every child, so an idle node exports the family at zero.
+    #[test]
+    fn an_idle_node_still_exports_all_six_children() {
+        assert_eq!(
+            rendered("ND_idle", FecCounters::default()),
+            vec![
+                "# HELP livekit_fec_bytes ",
+                "# TYPE livekit_fec_bytes counter",
+                "livekit_fec_bytes{direction=\"incoming\",node_id=\"ND_idle\",node_type=\"SERVER\",type=\"received\"} 0",
+                "livekit_fec_bytes{direction=\"outgoing\",node_id=\"ND_idle\",node_type=\"SERVER\",type=\"sent\"} 0",
+                "# HELP livekit_fec_total ",
+                "# TYPE livekit_fec_total counter",
+                "livekit_fec_total{direction=\"incoming\",node_id=\"ND_idle\",node_type=\"SERVER\",type=\"discarded\"} 0",
+                "livekit_fec_total{direction=\"incoming\",node_id=\"ND_idle\",node_type=\"SERVER\",type=\"received\"} 0",
+                "livekit_fec_total{direction=\"incoming\",node_id=\"ND_idle\",node_type=\"SERVER\",type=\"recovered\"} 0",
+                "livekit_fec_total{direction=\"outgoing\",node_id=\"ND_idle\",node_type=\"SERVER\",type=\"sent\"} 0",
+                "# EOF",
+            ],
+            "the incoming children sort discarded, received, recovered as Go sorts label values"
+        );
+    }
+
+    #[test]
+    fn counters_are_exported_verbatim_and_the_marker_appears_once() {
+        let out = {
+            let mut buf = "# HELP livekit_room_total \n# EOF\n".to_string();
+            append_fec(
+                &mut buf,
+                "ND_bKCDf4dja9Ck",
+                &stats(FecCounters {
+                    packets_received: 41,
+                    packets_recovered: 7,
+                    packets_discarded: 3,
+                    bytes_received: 12_300,
+                    packets_sent: 18,
+                    bytes_sent: 5_400,
+                }),
+            );
+            buf
+        };
+        assert!(out.starts_with("# HELP livekit_room_total \n"));
+        assert!(out.contains(
+            "livekit_fec_bytes{direction=\"incoming\",node_id=\"ND_bKCDf4dja9Ck\",node_type=\"SERVER\",type=\"received\"} 12300"
+        ));
+        assert!(out.contains("type=\"recovered\"} 7"));
+        assert!(out.contains("livekit_fec_total{direction=\"outgoing\",node_id=\"ND_bKCDf4dja9Ck\",node_type=\"SERVER\",type=\"sent\"} 18"));
         assert_eq!(out.matches("# EOF").count(), 1);
         assert!(out.ends_with("# EOF\n"));
     }

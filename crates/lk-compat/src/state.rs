@@ -34,6 +34,9 @@ pub struct AppState {
     /// (`wire_gen.go:303-322`): one handle serves both roles, and it stays disabled until the
     /// binary installs a store, so every existing harness keeps Go's disabled default.
     pub(crate) revocations: Arc<crate::token_revocation::TokenRevocation>,
+    /// `TwirpRequestStatusReporter` + `TwirpLogger` (`pkg/service/server.go:109-113`): the
+    /// per-request `livekit_node_twirp_request_*` observations, read by the metrics listener.
+    pub(crate) twirp_stats: Arc<crate::twirp::stats::TwirpStats>,
     pub(crate) rpc: Arc<RpcRegistry>,
     pub(crate) tokens: Arc<TokenMinter>,
     pub(crate) turn_auth: Arc<TurnAuth>,
@@ -235,6 +238,7 @@ impl CompatServices {
             config: self.config,
             keys: self.keys,
             revocations: Arc::new(crate::token_revocation::TokenRevocation::default()),
+            twirp_stats: Arc::new(crate::twirp::stats::TwirpStats::new()),
             rpc: self.rpc,
             tokens: self.tokens,
             turn_auth: self.turn_auth,
@@ -276,6 +280,12 @@ impl AppState {
     /// (`server.go:200` hands the store to `NewWebTransportHandler`).
     pub fn token_revocations(&self) -> Arc<crate::token_revocation::TokenRevocation> {
         self.revocations.clone()
+    }
+
+    /// The per-request twirp counters, handed to the metrics listener the way Go's process-wide
+    /// `promTwirpRequest*` vectors are shared between the API server and `promhttp.Handler()`.
+    pub fn twirp_stats(&self) -> Arc<crate::twirp::stats::TwirpStats> {
+        self.twirp_stats.clone()
     }
 
     /// Install the fixed single-node allocation consumer after the node exists.

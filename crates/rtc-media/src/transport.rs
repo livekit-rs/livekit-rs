@@ -160,6 +160,9 @@ pub(crate) struct Transport {
     /// Cumulative FlexFEC counters of this transport, the Go equivalent of
     /// `rtpStats.UpdateFEC` per feed (`pkg/sfu/buffer/buffer_base.go:1195-1202`).
     pub fec_stats: crate::flexfec::FecStats,
+    /// Repairs this transport sent to its subscribers, i.e. the arguments of
+    /// `prometheus.RecordFECDownstream` (`pkg/rtc/subscribedtrack.go:173`).
+    pub fec_send_stats: crate::fec_send_flow::FecSendStats,
     /// Repair streams this server offered per sending video m-line, as `(media, repair, pt)`.
     /// Go has pion allocate the FEC SSRC when the flexfec-03 codec is registered
     /// (`pkg/rtc/mediaengine.go:139-147`) and reports it back through the transceiver; str0m has no
@@ -401,6 +404,7 @@ impl Transport {
             fec_pairs: Default::default(),
             fec_flows: Default::default(),
             fec_stats: Default::default(),
+            fec_send_stats: Default::default(),
             fec_send_offers: Default::default(),
             fec_send_answered: Default::default(),
             fec_send: Default::default(),
@@ -689,6 +693,19 @@ impl Transport {
     /// Go protects inside the pacer write (`pkg/sfu/pacer/base.go:84-136`), so a repair immediately
     /// follows the media of its group; the drive calls this after each transmit and the next poll
     /// writes the repairs before anything else is due.
+    /// The engine-facing view of this transport's FlexFEC legs: the receive totals the decoder
+    /// reported and the repairs the send flows handed to the pacer.
+    pub(crate) fn fec_counters(&self) -> crate::engine::FecCounters {
+        crate::engine::FecCounters {
+            packets_received: self.fec_stats.fec_packets_received,
+            packets_recovered: self.fec_stats.packets_recovered,
+            packets_discarded: self.fec_stats.fec_packets_discarded,
+            bytes_received: self.fec_stats.fec_bytes_received,
+            packets_sent: self.fec_send_stats.packets_sent,
+            bytes_sent: self.fec_send_stats.bytes_sent,
+        }
+    }
+
     pub(crate) fn drain_fec_send(&mut self) -> bool {
         if self.fec_send.is_empty() || !self.rtc.is_alive() {
             return false;
@@ -699,12 +716,14 @@ impl Transport {
         }
         let now = rtc_core::util::unix_ns();
         let mut repairs = Vec::new();
+        let mut sent = crate::fec_send_flow::FecSendStats::default();
         for flow in self.fec_send.values_mut() {
-            repairs.extend(flow.protect(&samples, now));
+            repairs.extend(flow.protect(&samples, now, &mut sent));
             if flow.take_alloc_due() {
                 self.fec_alloc_due = true;
             }
         }
+        self.fec_send_stats += sent;
         if repairs.is_empty() {
             return false;
         }

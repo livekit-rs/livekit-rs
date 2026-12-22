@@ -10,9 +10,10 @@ pub mod codec;
 pub mod error;
 pub mod other_services;
 pub mod room_service;
+pub mod stats;
 
 use std::panic::AssertUnwindSafe;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
@@ -66,6 +67,13 @@ impl Service {
         }
     }
 
+    /// The `service` label of the twirp request metrics: the generated handler stores
+    /// `WithServiceName(ctx, "RoomService")` (`livekit_room.twirp.go:1555`), i.e. the service
+    /// name without its package, while routing matches the qualified name.
+    fn metric_name(self) -> &'static str {
+        self.name().strip_prefix("livekit.").unwrap_or(self.name())
+    }
+
     /// Mux registration `/twirp/livekit.<Service>/` (prefix match).
     fn for_path(path: &str) -> Option<Service> {
         Self::ALL.into_iter().find(|s| {
@@ -102,12 +110,46 @@ fn not_found() -> Response {
 pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let Some(service) = Service::for_path(&path) else {
-        // Not one of the registered prefixes: Go mux default handler.
+        // Not one of the registered prefixes: Go mux default handler. Upstream records no
+        // twirp metric here because no hook of the service ran.
         return not_found();
     };
-    match Box::pin(serve(&state, service, &path, req)).await {
-        Ok(resp) => resp,
-        Err(e) => e.into_response(),
+    // `twirpLogger.startedAt` is stamped in `RequestReceived`, before the POST check
+    // (`pkg/service/twirp.go:95`), so the whole handler span is measured.
+    let started = Instant::now();
+    let mut trace = Trace::default();
+    let (resp, status, code) = match Box::pin(serve(&state, service, &path, req, &mut trace)).await
+    {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            (resp, status, String::new())
+        }
+        Err(e) => {
+            let status = e.code.http_status();
+            let code = e.code.as_str().to_owned();
+            (e.into_response(), status, code)
+        }
+    };
+    state.twirp_stats.record(
+        service.metric_name(),
+        trace.method(),
+        status,
+        &code,
+        started.elapsed(),
+    );
+    resp
+}
+
+/// What the hooks knew about a request when `ResponseSent` fired.
+#[derive(Default)]
+struct Trace {
+    /// Set once routing reached the per-method Content-Type switch.
+    routed_method: Option<String>,
+}
+
+impl Trace {
+    fn method(&self) -> Option<&str> {
+        self.routed_method.as_deref()
     }
 }
 
@@ -116,6 +158,7 @@ async fn serve(
     service: Service,
     path: &str,
     req: Request,
+    trace: &mut Trace,
 ) -> Result<Response, TwirpError> {
     let method = req.method().clone();
     if method != Method::POST {
@@ -169,6 +212,10 @@ async fn serve(
             path,
         ));
     };
+    // `WithMethodName` + `callRequestRouted` run at the head of the chosen sub-handler
+    // (`livekit_room.twirp.go:1653-1656`), so this — not the method name alone — is what makes
+    // the `method` label non-empty.
+    trace.routed_method = Some(rpc.clone());
 
     let timeout = req
         .headers()
@@ -282,6 +329,222 @@ async fn serve(
     match result {
         Ok(r) => r,
         Err(_) => Err(TwirpError::internal("Internal service panic")),
+    }
+}
+
+#[cfg(test)]
+mod request_metrics {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn jwt(key: &(String, String), grants: serde_json::Value) -> String {
+        crate::auth::jwt::tests::make_token(
+            r#"{"alg":"HS256"}"#,
+            &serde_json::json!({"iss": key.0, "sub": "caller", "exp": 99999999999_u64, "video": grants})
+                .to_string(),
+            &key.1,
+        )
+    }
+
+    async fn ask(state: &AppState, builder: Request<Body>, token: Option<&str>) -> (u16, String) {
+        let mut builder = builder;
+        if let Some(jwt) = token {
+            builder.headers_mut().insert(
+                header::AUTHORIZATION,
+                axum::http::HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+            );
+        }
+        let resp = crate::http::router(state.clone())
+            .oneshot(builder)
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let bytes = BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn json_post(path: &str, body: &str) -> Request<Body> {
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// `pkg/service/twirp.go:174-237` counts one request per response that reached a registered
+    /// service, and the `method` label only exists once the generated sub-handler set it.
+    #[tokio::test]
+    async fn routed_and_unrouted_api_calls_split_into_gos_label_sets() {
+        let (state, net) = crate::test_support::state().await;
+        let key = state.config.keys[0].clone();
+        let admin = jwt(
+            &key,
+            serde_json::json!({"roomAdmin": true, "roomList": true, "room": "r"}),
+        );
+        let member = jwt(&key, serde_json::json!({"room": "r"}));
+
+        // Unrouted: the POST check, the Content-Type switch and the method switch all fail
+        // before `WithMethodName`, so they share one empty-method child.
+        let (status, _) = ask(
+            &state,
+            Request::get("/twirp/livekit.RoomService/ListRooms")
+                .header("content-type", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, 404);
+        let (status, _) = ask(
+            &state,
+            Request::post("/twirp/livekit.RoomService/ListRooms")
+                .header("content-type", "text/plain")
+                .body(Body::from("{}"))
+                .unwrap(),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, 404);
+        let (status, _) = ask(
+            &state,
+            json_post("/twirp/livekit.RoomService/NoSuchMethod", "{}"),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        // Routed: a success and a handler-level permission failure.
+        let (status, _) = ask(
+            &state,
+            json_post("/twirp/livekit.RoomService/ListRooms", "{}"),
+            Some(&member),
+        )
+        .await;
+        assert_eq!(status, 401);
+        let (status, _) = ask(
+            &state,
+            json_post("/twirp/livekit.RoomService/ListRooms", "{}"),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let snapshot = state.twirp_stats.snapshot();
+        assert_eq!(
+            snapshot.status,
+            vec![
+                stats::StatusChild {
+                    code: String::new(),
+                    method: "ListRooms".into(),
+                    service: "RoomService".into(),
+                    status: "200".into(),
+                    count: 1,
+                },
+                stats::StatusChild {
+                    code: "bad_route".into(),
+                    method: String::new(),
+                    service: "RoomService".into(),
+                    status: "4xx".into(),
+                    count: 3,
+                },
+                stats::StatusChild {
+                    code: "unauthenticated".into(),
+                    method: "ListRooms".into(),
+                    service: "RoomService".into(),
+                    status: "4xx".into(),
+                    count: 1,
+                },
+            ],
+            "sorted by (code, method, service, status) like the exposition's label sort"
+        );
+        assert_eq!(
+            snapshot
+                .latency
+                .iter()
+                .map(|child| (
+                    child.method.clone(),
+                    child.service.clone(),
+                    child.status.clone(),
+                    child.count
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (String::new(), "RoomService".into(), "4xx".into(), 3),
+                ("ListRooms".into(), "RoomService".into(), "200".into(), 1),
+                ("ListRooms".into(), "RoomService".into(), "4xx".into(), 1),
+            ]
+        );
+        // Exactly one sample per counted request, and every bucket is cumulative.
+        assert_eq!(
+            snapshot.latency.iter().map(|c| c.count).sum::<u64>(),
+            snapshot.status.iter().map(|c| c.count).sum::<u64>()
+        );
+        assert!(
+            snapshot
+                .latency
+                .iter()
+                .all(|c| c.buckets.len() == stats::LATENCY_BUCKETS_MS.len() + 1
+                    && c.buckets.last() == Some(&c.count)
+                    && c.buckets.windows(2).all(|pair| pair[0] <= pair[1])),
+            "buckets are cumulative and the +Inf slot is the count"
+        );
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    /// A request with neither an Authorization header nor `access_token` reaches the handler
+    /// unauthenticated (`auth.go:71-85` leaves `authToken` empty and calls next), so the twirp
+    /// metric is the service's, not the middleware's. A prefix the mux never mounted records
+    /// nothing because no hook ran.
+    #[tokio::test]
+    async fn refusals_outside_the_service_record_nothing() {
+        let (state, net) = crate::test_support::state().await;
+        let key = state.config.keys[0].clone();
+        let admin = jwt(&key, serde_json::json!({"roomList": true}));
+        let (status, body) = ask(
+            &state,
+            json_post("/twirp/livekit.RoomService/ListRooms", "{}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert_eq!(
+            body,
+            "{\"code\":\"unauthenticated\",\"msg\":\"permissions denied\"}"
+        );
+        let snapshot = state.twirp_stats.snapshot();
+        assert_eq!(
+            snapshot.status,
+            vec![stats::StatusChild {
+                code: "unauthenticated".into(),
+                method: "ListRooms".into(),
+                service: "RoomService".into(),
+                status: "4xx".into(),
+                count: 1,
+            }]
+        );
+        let (status, body) = ask(
+            &state,
+            json_post("/twirp/livekit.UnknownService/ListRooms", "{}"),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(body, "404 page not found\n");
+        assert_eq!(state.twirp_stats.snapshot().status, snapshot.status);
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    #[test]
+    fn metric_service_labels_drop_the_package() {
+        assert_eq!(Service::Room.metric_name(), "RoomService");
+        assert_eq!(Service::AgentDispatch.metric_name(), "AgentDispatchService");
+        assert_eq!(Service::Egress.metric_name(), "Egress");
+        assert_eq!(Service::Ingress.metric_name(), "Ingress");
+        assert_eq!(Service::Sip.metric_name(), "SIP");
     }
 }
 

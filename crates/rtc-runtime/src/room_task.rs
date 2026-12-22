@@ -177,6 +177,9 @@ pub(crate) struct RoomSnapshot {
     pub nacks_outgoing: u64,
     pub retransmit_bytes_out: u64,
     pub retransmit_packets_out: u64,
+    /// Cumulative FlexFEC counters of this room's transports, for the node's
+    /// `livekit_fec_*` families.
+    pub fec: rtc_media::FecCounters,
     /// Cumulative `livekit_rtx_capped_total{kind}` children for this room's senders.
     pub rtx_capped_audio: u64,
     pub rtx_capped_video: u64,
@@ -1641,6 +1644,7 @@ impl RoomTask {
             nacks_outgoing: stats.nacks_outgoing,
             retransmit_bytes_out: stats.retransmit_bytes_out,
             retransmit_packets_out: stats.retransmit_packets_out,
+            fec: stats.fec,
             rtx_capped_audio: stats.rtx_capped_audio,
             rtx_capped_video: stats.rtx_capped_video,
             estimated_capacity_bps: stats.estimated_capacity_bps,
@@ -1732,6 +1736,7 @@ mod tests {
 
     pub(super) fn test_config() -> ServerConfig {
         ServerConfig {
+            token_revocation: Default::default(),
             http: HttpConfig {
                 port: 7880,
                 bind_addresses: None,
@@ -1997,6 +2002,7 @@ mod tests {
             nacks_outgoing: 0,
             retransmit_bytes_out: 0,
             retransmit_packets_out: 0,
+            fec: Default::default(),
             rtx_capped_audio: 0,
             rtx_capped_video: 0,
             estimated_capacity_bps: 0,
@@ -3189,6 +3195,7 @@ mod room_playout_consumer_tests {
                 nacks_outgoing: 0,
                 retransmit_bytes_out: 0,
                 retransmit_packets_out: 0,
+                fec: Default::default(),
                 rtx_capped_audio: 0,
                 rtx_capped_video: 0,
                 estimated_capacity_bps: 0,
@@ -3970,6 +3977,7 @@ mod automatic_recording_owner_tests {
             nacks_outgoing: 0,
             retransmit_bytes_out: 0,
             retransmit_packets_out: 0,
+            fec: Default::default(),
             rtx_capped_audio: 0,
             rtx_capped_video: 0,
             estimated_capacity_bps: 0,
@@ -4257,6 +4265,7 @@ mod automatic_recording_owner_tests {
             nacks_outgoing: 0,
             retransmit_bytes_out: 0,
             retransmit_packets_out: 0,
+            fec: Default::default(),
             rtx_capped_audio: 0,
             rtx_capped_video: 0,
             estimated_capacity_bps: 0,

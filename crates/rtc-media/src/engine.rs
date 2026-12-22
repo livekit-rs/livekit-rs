@@ -82,6 +82,8 @@ pub struct EngineStats {
     pub raw_bytes_out: u64,
     pub raw_packets_in: u64,
     pub raw_packets_out: u64,
+    /// Cumulative FlexFEC counters, including the transports that have closed.
+    pub fec: FecCounters,
     /// NACKs the engine generated for streams it receives, i.e. sent to publishers.
     /// Upstream `livekit_nack_total{direction="incoming"}` (`telemetry/stats.go:67-70`,
     /// counted per sequence number at `buffer/buffer_base.go:1600-1607`).
@@ -100,6 +102,78 @@ pub struct EngineStats {
     pub probe_successes: u64,
     pub probe_failures: u64,
     pub congestion_events: u64,
+}
+
+/// Cumulative FlexFEC activity of one engine, i.e. the six children upstream pre-creates for
+/// `livekit_fec_total` and `livekit_fec_bytes` (`pkg/telemetry/prometheus/packets.go:103-120`).
+/// The incoming leg is what a publisher's decoder saw, the outgoing leg what a subscriber's
+/// encoder actually sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FecCounters {
+    /// `{direction="incoming",type="received"}`: repair packets fed to a decoder.
+    pub packets_received: u64,
+    /// `{direction="incoming",type="recovered"}`: media packets a repair group reconstructed.
+    pub packets_recovered: u64,
+    /// `{direction="incoming",type="discarded"}`: repair packets the decoder could not use.
+    pub packets_discarded: u64,
+    /// `livekit_fec_bytes{direction="incoming",type="received"}`: their RTP payload bytes.
+    pub bytes_received: u64,
+    /// `{direction="outgoing",type="sent"}`: repair packets this node sent.
+    pub packets_sent: u64,
+    /// `livekit_fec_bytes{direction="outgoing",type="sent"}`: their RTP payload bytes.
+    pub bytes_sent: u64,
+}
+
+impl FecCounters {
+    /// Fold one room sample into a process-lifetime total: only what moved since that room's
+    /// previous sample counts, so a room that closes cannot erase what it already reported.
+    pub fn accumulate_delta(&mut self, room: &Self, previous: &mut Self) {
+        let field = |total: &mut u64, now: u64, prev: &mut u64| {
+            *total = total.saturating_add(now.saturating_sub(*prev));
+            *prev = now;
+        };
+        field(
+            &mut self.packets_received,
+            room.packets_received,
+            &mut previous.packets_received,
+        );
+        field(
+            &mut self.packets_recovered,
+            room.packets_recovered,
+            &mut previous.packets_recovered,
+        );
+        field(
+            &mut self.packets_discarded,
+            room.packets_discarded,
+            &mut previous.packets_discarded,
+        );
+        field(
+            &mut self.bytes_received,
+            room.bytes_received,
+            &mut previous.bytes_received,
+        );
+        field(
+            &mut self.packets_sent,
+            room.packets_sent,
+            &mut previous.packets_sent,
+        );
+        field(
+            &mut self.bytes_sent,
+            room.bytes_sent,
+            &mut previous.bytes_sent,
+        );
+    }
+}
+
+impl std::ops::AddAssign for FecCounters {
+    fn add_assign(&mut self, rhs: Self) {
+        self.packets_received += rhs.packets_received;
+        self.packets_recovered += rhs.packets_recovered;
+        self.packets_discarded += rhs.packets_discarded;
+        self.bytes_received += rhs.bytes_received;
+        self.packets_sent += rhs.packets_sent;
+        self.bytes_sent += rhs.bytes_sent;
+    }
 }
 
 pub struct MediaEngine {
@@ -134,6 +208,7 @@ pub struct MediaEngine {
     pub(crate) dirty: Vec<TransportId>,
     pub(crate) io: IoCounters,
     pub(crate) retired_media_traffic: str0m::MediaTraffic,
+    pub(crate) retired_fec: FecCounters,
     pub(crate) accepted_data_out: (u64, u64),
     /// Children of Go's `livekit_track_subscribed_total` GaugeVec, latched when a downtrack
     /// first emits SubscriptionBound and never dropped (`prometheus/rooms.go:90-95,360-374`).
@@ -195,6 +270,7 @@ impl MediaEngine {
             dirty: Vec::new(),
             io: IoCounters::default(),
             retired_media_traffic: Default::default(),
+            retired_fec: Default::default(),
             accepted_data_out: (0, 0),
             subscribed_kinds: Default::default(),
             data_fanout: Vec::new(),
@@ -312,6 +388,7 @@ impl MediaEngine {
         }
         if let Some(previous) = self.transports.insert(tid, t) {
             self.retired_media_traffic += previous.rtc.media_traffic_stats();
+            self.retired_fec += previous.fec_counters();
         }
         self.participants
             .entry(participant.clone())
@@ -957,8 +1034,16 @@ impl MediaEngine {
                 total += t.rtc.media_traffic_stats();
                 total
             });
+        let fec = self
+            .transports
+            .values()
+            .fold(self.retired_fec, |mut total, t| {
+                total += t.fec_counters();
+                total
+            });
         EngineStats {
             transports: self.transports.len(),
+            fec,
             uptracks: self.ups.len(),
             downtracks: self.downs.len(),
             subscribed_tracks: self.downs.iter().filter(|(_, d)| d.bound_emitted).count(),
@@ -1480,6 +1565,7 @@ impl MediaEngine {
             return;
         };
         self.retired_media_traffic += t.rtc.media_traffic_stats();
+        self.retired_fec += t.fec_counters();
         if let Some(list) = self.participants.get_mut(&t.spec.participant) {
             list.retain(|x| *x != tid);
             if list.is_empty() {

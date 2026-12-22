@@ -193,6 +193,9 @@ pub struct NodeStats {
     pub nacks_outgoing: u64,
     pub retransmit_bytes_out: u64,
     pub retransmit_packets_out: u64,
+    /// Process-lifetime FlexFEC totals: the six children of Go's `livekit_fec_total` and
+    /// `livekit_fec_bytes` (`pkg/telemetry/prometheus/packets.go:103-120`).
+    pub fec: rtc_media::FecCounters,
     /// Process-lifetime `livekit_rtx_capped_total{kind="audio"|"video"}` children: NACKed
     /// packets the subscriber's retransmission budget refused (`pkg/sfu/rtxbudget.go`).
     pub rtx_capped_audio: u64,

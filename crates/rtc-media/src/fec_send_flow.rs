@@ -57,6 +57,24 @@ pub(crate) struct FecSendCfg {
     pub(crate) fec_twcc_ext_id: u8,
 }
 
+/// Repairs a transport actually handed to the send path, i.e. the arguments Go's
+/// `OnFECSent` sink receives (`pkg/rtc/subscribedtrack.go:173` ->
+/// `pkg/telemetry/prometheus/packets.go:293-301`). The byte count is the RTP payload, not the
+/// datagram, exactly as `(*Encoder).RecordSent` passes it to `onSent`
+/// (`pkg/sfu/flexfec/encoder.go:395-415`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FecSendStats {
+    pub(crate) packets_sent: u64,
+    pub(crate) bytes_sent: u64,
+}
+
+impl std::ops::AddAssign for FecSendStats {
+    fn add_assign(&mut self, rhs: Self) {
+        self.packets_sent += rhs.packets_sent;
+        self.bytes_sent += rhs.bytes_sent;
+    }
+}
+
 /// One protected down track's send-side FlexFEC state.
 pub(crate) struct FecSendFlow {
     cfg: FecSendCfg,
@@ -90,10 +108,11 @@ impl FecSendFlow {
             cfg.payload_type,
             cfg.repair,
             FecEncoder::random_initial_sequence_number(),
-            // Go's `OnFECSent` only exists when the server passes the callback
-            // (`downtrack_fec.go:37`); repair telemetry has no consumer in this port yet, so the
-            // count is not booked off the encoder.
-            false,
+            // Go wires the sink unconditionally for every subscriber track
+            // (`pkg/rtc/subscribedtrack.go:173` -> `downtrack_fec.go:37`), so a bound encoder
+            // always reports its repairs; `livekit_fec_{total,bytes}{direction="outgoing"}`
+            // consume them.
+            true,
             now_ns,
         );
         if let Some(state) = seed {
@@ -162,7 +181,16 @@ impl FecSendFlow {
     /// abs-send-time and the transport-wide sequence number in, and a receiver zeroes both before
     /// recovery, so protecting them as zeros is what makes a recovered packet byte-identical to the
     /// original (`pkg/sfu/pacer/base.go:92-105`).
-    pub(crate) fn protect(&mut self, samples: &[FecSendSample], now_ns: i64) -> Vec<Vec<u8>> {
+    ///
+    /// Every repair that leaves is booked into `sent`, the transport's downstream
+    /// `livekit_fec_*` counters, because Go's `onSent` runs outside the protection-mode gate
+    /// (`pkg/sfu/flexfec/encoder.go:395-415`).
+    pub(crate) fn protect(
+        &mut self,
+        samples: &[FecSendSample],
+        now_ns: i64,
+        sent: &mut FecSendStats,
+    ) -> Vec<Vec<u8>> {
         if !self.enabled() {
             return Vec::new();
         }
@@ -192,8 +220,13 @@ impl FecSendFlow {
         }
         // Go books exactly the repairs that left the pacer (`base.go:118-135`); here every repair
         // handed back is queued on the send path, so it counts as sent.
-        self.encoder
-            .record_sent_at(now_ns, out.len(), payload_bytes, rtp_bytes);
+        if let Some((packets, bytes)) =
+            self.encoder
+                .record_sent_at(now_ns, out.len(), payload_bytes, rtp_bytes)
+        {
+            sent.packets_sent += packets as u64;
+            sent.bytes_sent += bytes as u64;
+        }
         // Go: `onFECSent` re-checks the estimate for every repair that left
         // (`downtrack_fec.go:107-117`).
         if !out.is_empty() {
@@ -423,7 +456,10 @@ mod tests {
         let mut flow = FecSendFlow::new(cfg(), None, Protection::default(), 0, 0);
         assert!(!flow.enabled());
         let drive = [media(1, 1000, true, b"abc"), media(2, 1000, true, b"def")];
-        assert!(flow.protect(&drive, 0).is_empty());
+        assert!(
+            flow.protect(&drive, 0, &mut FecSendStats::default())
+                .is_empty()
+        );
         assert!(
             flow.set_protection(Protection {
                 mode: ProtectionMode::Adaptive,
@@ -462,7 +498,8 @@ mod tests {
             media(2, 1000, false, &[2u8; 400]),
             media(3, 1000, true, &[3u8; 400]),
         ];
-        let repairs = flow.protect(&drive, 0);
+        let mut sent = FecSendStats::default();
+        let repairs = flow.protect(&drive, 0, &mut sent);
         // numRepair = max(1, (3*255+128)>>8) = 3 for a three packet block at 100 %.
         assert_eq!(repairs.len(), 3, "a three packet block at factor 255");
         for wire in &repairs {
@@ -481,6 +518,15 @@ mod tests {
                 wire.len()
             );
         }
+        // The same numbers Go hands to `RecordFECDownstream`: one count per repair and the RTP
+        // payload bytes, not the datagram (`pkg/sfu/flexfec/encoder.go:411-413`).
+        assert_eq!(sent.packets_sent, repairs.len() as u64);
+        assert_eq!(
+            sent.bytes_sent,
+            repairs.iter().map(|w| w.len() as u64 - 24).sum::<u64>(),
+            "the metric leg counts payload bytes only"
+        );
+
         // One repair per block member round, continuously numbered from the encoder's seed, and
         // stamped with the media packet's own timestamp rather than pion's constant
         // (`encoder.go:214-219`).
@@ -546,7 +592,10 @@ mod tests {
         flow.note_frame(1000, true);
         let mut other = media(1, 1000, true, b"abc");
         other.ssrc = 2002u32.into();
-        assert!(flow.protect(&[other], 0).is_empty());
+        assert!(
+            flow.protect(&[other], 0, &mut FecSendStats::default())
+                .is_empty()
+        );
         assert_eq!(
             flow.state(),
             seed,
@@ -597,7 +646,11 @@ mod tests {
         let seed = flow.state();
         assert_eq!(seed.ssrc, 5000);
         flow.note_frame(1000, true);
-        let repairs = flow.protect(&[media(1, 1000, true, &[1u8; 400])], 0);
+        let repairs = flow.protect(
+            &[media(1, 1000, true, &[1u8; 400])],
+            0,
+            &mut FecSendStats::default(),
+        );
         assert!(!repairs.is_empty());
         let state = flow.close();
         assert_eq!(

@@ -73,6 +73,7 @@ async fn listener(auth: Option<(String, String)>) -> Router {
         auth,
         "owned-route-policy-node".into(),
         Arc::new(WebhookStats::new()),
+        Arc::new(lk_compat::twirp::stats::TwirpStats::new()),
     )
 }
 

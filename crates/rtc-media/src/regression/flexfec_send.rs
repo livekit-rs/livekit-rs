@@ -22,7 +22,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::fec_send_flow::{FecSendCfg, FecSendFlow, protection_from_proto};
+use crate::fec_send_flow::{FecSendCfg, FecSendFlow, FecSendStats, protection_from_proto};
 use crate::flexfec::{FlexFecDecoder, zero_extensions};
 use crate::net::Datagram;
 use crate::sdp_munge::{FecSendDecl, map_sections};
@@ -128,6 +128,8 @@ struct Loopback {
     order: Vec<(&'static str, u16)>,
     /// Headers of the repair datagrams that left for the subscriber.
     repairs: Vec<crate::flexfec_tx::RtpHeader>,
+    /// `(header bytes, datagram bytes)` of every repair datagram that left, for the payload caliber.
+    repair_frames: Vec<(usize, usize)>,
     /// Timestamps keyed by sequence number for every media datagram that left, withheld one included.
     media_ts: HashMap<u16, u32>,
     /// Cleartext wire of the media the subscriber authenticated, keyed by sequence number.
@@ -150,6 +152,8 @@ struct Loopback {
     egress: Vec<(u32, u8)>,
     /// Datagrams written to the subscriber.
     datagrams_out: usize,
+    /// The subscriber transport's FEC telemetry after the run, i.e. what `livekit_fec_*` exports.
+    fec_sent: crate::engine::FecCounters,
     /// Whether each peer finished its DTLS handshake.
     connected: (bool, bool),
 }
@@ -378,6 +382,7 @@ fn loopback(protect: bool) -> Loopback {
         stamped: HashSet::new(),
         order: Vec::new(),
         repairs: Vec::new(),
+        repair_frames: Vec::new(),
         media_ts: HashMap::new(),
         media_wire: HashMap::new(),
         repair_wire: HashMap::new(),
@@ -389,6 +394,7 @@ fn loopback(protect: bool) -> Loopback {
         frames: 0,
         egress: Vec::new(),
         datagrams_out: 0,
+        fec_sent: crate::engine::FecCounters::default(),
         connected: (false, false),
     };
     let mut datagrams: HashMap<(u32, u16), Vec<u8>> = HashMap::new();
@@ -504,6 +510,7 @@ fn loopback(protect: bool) -> Loopback {
             let source = (header.ssrc, header.sequence_number);
             let delivered = if header.ssrc == decl.repair && header.payload_type == decl.pt {
                 out.order.push(("repair", header.sequence_number));
+                out.repair_frames.push((header.consumed, bytes.len()));
                 out.repairs.push(header);
                 false
             } else if header.ssrc == decl.media {
@@ -564,6 +571,7 @@ fn loopback(protect: bool) -> Loopback {
             .is_some();
     }
     out.connected = (publisher.is_connected(), subscriber.is_connected());
+    out.fec_sent = engine.transports[&sub_tid].fec_counters();
     let down = engine.downs.get(di).unwrap();
     if std::env::var_os("FLEXFEC_SEND_DEBUG").is_some() {
         eprintln!(
@@ -828,6 +836,26 @@ fn protected_downlink_frames_put_repair_on_the_wire_and_recover_the_loss() {
     );
     assert_eq!(recovered[0].seq, dropped.sequence_number);
     assert_eq!(stats.packets_recovered, 1);
+
+    // The same run must feed the outgoing telemetry leg: `livekit_fec_total{direction="outgoing",
+    // type="sent"}` counts the repairs that left, and `livekit_fec_bytes` their RTP payload bytes
+    // (`pkg/telemetry/prometheus/packets.go:292-301`, `pkg/sfu/pacer/base.go:129-136`).
+    assert_eq!(
+        hit.fec_sent.packets_sent,
+        hit.repair_frames.len() as u64,
+        "each repair datagram that left the server is booked once"
+    );
+    let payload: u64 = hit
+        .repair_frames
+        .iter()
+        .map(|(header, len)| (len - header - hit.tag) as u64)
+        .sum();
+    assert_eq!(
+        hit.fec_sent.bytes_sent, payload,
+        "the byte leg counts the payload between the header and the SRTP tag, not the datagram \
+         (repairs {:?}, tag {})",
+        hit.repair_frames, hit.tag
+    );
 }
 
 /// A subscriber that never asked for protection gets no encoder traffic at all: the same plan must
@@ -848,6 +876,11 @@ fn an_unprotected_subscriber_gets_media_and_no_repair_packets() {
         hit.order
     );
     assert_eq!(hit.overhead_percent, 0, "no repairs, no measured overhead");
+    assert_eq!(
+        (hit.fec_sent.packets_sent, hit.fec_sent.bytes_sent),
+        (0, 0),
+        "the outgoing FEC telemetry stays empty while the gate refuses protection"
+    );
     assert_eq!(hit.percents, [0; 3], "the ladder reserves nothing");
     assert!(
         !hit.pair_declared,
@@ -951,7 +984,7 @@ fn flow_rows() -> Vec<(
                 seq,
                 wire,
             };
-            repairs.extend(flow.protect(&[sample], 0));
+            repairs.extend(flow.protect(&[sample], 0, &mut FecSendStats::default()));
         }
         assert!(
             !repairs.is_empty(),

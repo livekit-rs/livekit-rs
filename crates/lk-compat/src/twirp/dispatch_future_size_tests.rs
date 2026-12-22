@@ -15,12 +15,16 @@ fn production_http_twirp_and_worker_future_sizes_without_construction() {
             Request::new(axum::body::Body::empty()),
         )
     });
+    // The routed-method slot has to outlive the closure: the guard measures the future's
+    // size and never polls it, so one leaked Trace keeps the borrow 'static.
+    let trace: &'static mut Trace = Box::leak(Box::new(Trace::default()));
     let serve = size(|state: &'static AppState| {
         serve(
             state,
             Service::Room,
             "/twirp/livekit.RoomService/CreateRoom",
             Request::new(axum::body::Body::empty()),
+            trace,
         )
     });
     let room = size(|state: &'static AppState| {

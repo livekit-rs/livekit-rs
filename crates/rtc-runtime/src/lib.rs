@@ -17,6 +17,6 @@ pub use manager::{
 };
 
 /// Validate a one-shot full offer using the same actual native RTC parser.
-pub use rtc_media::validate_native_offer;
+pub use rtc_media::{FecCounters, validate_native_offer};
 
 mod forward_stats;

@@ -102,6 +102,9 @@ impl Reporter {
             probe_failures,
             congestion_events
         );
+        total
+            .fec
+            .accumulate_delta(&room.fec, &mut self.previous.fec);
     }
 }
 
@@ -150,6 +153,7 @@ mod nack_direction_tests {
             nacks_outgoing,
             retransmit_bytes_out: 0,
             retransmit_packets_out: 0,
+            fec: Default::default(),
             rtx_capped_audio: 0,
             rtx_capped_video: 0,
             estimated_capacity_bps: 0,
@@ -289,6 +293,89 @@ mod nack_direction_tests {
             "warp is a distinct child from non-warp"
         );
         assert_eq!(stats.lifecycle.rtc_labels.canceled.values().sum::<u64>(), 9);
+    }
+
+    fn fec(
+        packets_received: u64,
+        packets_recovered: u64,
+        packets_discarded: u64,
+        bytes_received: u64,
+        packets_sent: u64,
+        bytes_sent: u64,
+    ) -> rtc_media::FecCounters {
+        rtc_media::FecCounters {
+            packets_received,
+            packets_recovered,
+            packets_discarded,
+            bytes_received,
+            packets_sent,
+            bytes_sent,
+        }
+    }
+
+    /// `livekit_fec_*` is a process-lifetime counter pair, so each of the six fields folds
+    /// through its own delta: growth adds exactly the growth, an unchanged sample adds nothing,
+    /// and a snapshot reset — a transport replaced or a room's last sample — cannot erase what
+    /// the node already forwarded.
+    #[test]
+    fn fec_fields_fold_independently_and_survive_a_reset() {
+        let process = ProcessStats::default();
+        let mut room = snapshot(0, 0);
+        room.fec = fec(5, 2, 1, 300, 4, 220);
+        let mut reporter = process.reporter();
+        reporter.sample(&room, Default::default());
+        let s = process.snapshot();
+        assert_eq!(
+            (
+                s.fec.packets_received,
+                s.fec.packets_recovered,
+                s.fec.packets_discarded,
+                s.fec.bytes_received,
+                s.fec.packets_sent,
+                s.fec.bytes_sent
+            ),
+            (5, 2, 1, 300, 4, 220),
+            "the first sample books the whole room value"
+        );
+        reporter.sample(&room, Default::default());
+        assert_eq!(
+            (
+                process.snapshot().fec.packets_received,
+                process.snapshot().fec.bytes_sent
+            ),
+            (5, 220),
+            "re-reporting an unchanged snapshot adds nothing"
+        );
+        room.fec = fec(8, 3, 1, 480, 6, 340);
+        reporter.sample(&room, Default::default());
+        let s = process.snapshot();
+        assert_eq!(
+            (
+                s.fec.packets_received,
+                s.fec.packets_recovered,
+                s.fec.packets_discarded,
+                s.fec.bytes_received,
+                s.fec.packets_sent,
+                s.fec.bytes_sent
+            ),
+            (8, 3, 1, 480, 6, 340),
+            "only the growth is added to each field"
+        );
+        room.fec = Default::default();
+        reporter.sample(&room, Default::default());
+        let s = process.snapshot();
+        assert_eq!(
+            (
+                s.fec.packets_received,
+                s.fec.packets_recovered,
+                s.fec.packets_discarded,
+                s.fec.bytes_received,
+                s.fec.packets_sent,
+                s.fec.bytes_sent
+            ),
+            (8, 3, 1, 480, 6, 340),
+            "a reset sample must not retreat the exported counters"
+        );
     }
 
     /// A room's labelled lifecycle folds into the process through the reporter by
