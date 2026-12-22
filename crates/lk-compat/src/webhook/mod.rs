@@ -26,9 +26,10 @@
 //! `http/1.1` the way upstream's `ForceAttemptHTTP2` transport does, so an
 //! HTTP/2-only endpoint gets the event instead of a request line it cannot parse.
 //! Like that transport it also bounds the TLS handshake on every hop at 10 s
-//! (`cleanhttp.go:33`), so a listener that accepts and never answers costs one
-//! handshake expiry rather than the request total. Per-attempt requests stay bounded
-//! at the documented 30 s connect / 30 s total, unlike upstream's unbounded client.
+//! (`cleanhttp.go:33`), so a listener that accepts and never finishes negotiating costs one
+//! handshake expiry per attempt. The exchange itself carries the same 10 s total upstream sets
+//! (`REQUEST_TOTAL`), so an endpoint that accepts and never answers is cut off and retried rather than
+//! waited out, which is what the pinned notifier does.
 //! A chain the verifier rejects is terminal, so one event costs one connection
 //! instead of five identical rejections; a handshake expiry is not, because an
 //! endpoint that was slow to negotiate may answer the next attempt.
@@ -62,13 +63,15 @@ pub const QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Bound on distinct queues per URL (≈ concurrently active rooms).
 pub const MAX_QUEUES_PER_URL: usize = 10_000;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// The oracle puts no total over a webhook attempt: the notifier's client comes from
-/// `cleanhttp.DefaultPooledClient()`, which carries a transport and no `http.Client.Timeout`
-/// (`cleanhttp.go:54-58`), and `resource_url_notifier.go:134-135` applies a total only when
-/// `ClientTimeout > 0` - a field no caller in the server sets. The dial bound above is the transport's
-/// own (`cleanhttp.go:26-30`), so an attempt is bounded by connectivity and not by patience, and an
-/// endpoint that takes a minute to answer is answered rather than retried five times.
-pub const REQUEST_TOTAL: Option<Duration> = None;
+/// The oracle puts a total over every webhook attempt: `defaultClientTimeout` is assigned to
+/// `rhc.HTTPClient.Timeout` unconditionally (`webhook/resource_url_notifier.go:46`, `:154`), and the one
+/// override - `params.ClientTimeout > 0` at `:155-156` - is set by no caller in the server. The client
+/// itself is `retryablehttp.NewClient()`'s `cleanhttp.DefaultPooledClient()`
+/// (`go-retryablehttp@v0.7.8/client.go:442`, `cleanhttp.go:54-58`), whose transport bounds come from
+/// `cleanhttp.go:23-39`, so the dial bound above is the transport's own and this is the outer bound over
+/// the whole exchange: an endpoint that accepts and never answers is cut off at 10 s per attempt and
+/// retried, which is the five arrivals the baseline's hung receiver reports.
+pub const REQUEST_TOTAL: Option<Duration> = Some(Duration::from_secs(10));
 
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookError {

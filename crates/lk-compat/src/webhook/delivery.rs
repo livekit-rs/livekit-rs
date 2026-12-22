@@ -743,14 +743,12 @@ mod tests {
     }
 
     /// An endpoint that is slow rather than broken must be waited out, and it must be handed the event
-    /// once. The oracle cannot do otherwise: `cleanhttp.DefaultPooledClient()` gives its client a
-    /// transport and no `http.Client.Timeout` (`cleanhttp.go:54-58`), and the notifier applies a total
-    /// only when `ClientTimeout > 0` (`webhook/resource_url_notifier.go:134-135`), which no caller in
-    /// the server sets. The clients come from `WebhookNotifier::attempt_clients`, the constructor the
-    /// notifier itself uses, so this grades the wiring rather than a locally built client that happens
-    /// to be patient: re-introduce a total below the endpoint's patience and the attempt is cut, retried
-    /// against the same event, and the receiver processes it twice — which is what the arrival count
-    /// below counts.
+    /// once — as long as its patience fits inside the attempt total. The notifier carries the baseline's
+    /// 10 s (`webhook/resource_url_notifier.go:46`, assigned unconditionally at `:154`; the
+    /// `ClientTimeout` override at `:155-156` is set by no caller in the server), and 1.2 s stays inside
+    /// it, which is the S6 `w11-hang9` control: one arrival on both engines. The clients come from
+    /// `WebhookNotifier::attempt_clients`, the constructor the notifier itself uses, so this grades the
+    /// wiring rather than a locally built client that happens to be patient.
     #[tokio::test]
     async fn a_patient_endpoint_is_waited_out_and_takes_the_event_once() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -800,6 +798,80 @@ mod tests {
         assert_eq!(
             requests, 1,
             "one event reached the endpoint {requests} times"
+        );
+    }
+
+    /// The bound itself is the parity claim, so it is asserted where the attempts read it: 10 s, the
+    /// baseline's `defaultClientTimeout` (`webhook/resource_url_notifier.go:46`), assigned unconditionally
+    /// at `:154` because no caller sets `params.ClientTimeout` (`:155-156`). `None` is the shape the
+    /// older pin had, and the S6 `w5-hang` cell grades the difference as five arrivals versus one.
+    #[test]
+    fn the_attempt_total_is_the_pinned_default_client_timeout() {
+        assert_eq!(
+            crate::webhook::REQUEST_TOTAL,
+            Some(Duration::from_secs(10)),
+            "protocol@74479d5d bounds every webhook attempt at defaultClientTimeout"
+        );
+    }
+
+    /// The other half of the bound: an attempt the total cuts is a *timeout*, and a timeout is the
+    /// retryable class, so a receiver that accepts the connection and never answers is asked again
+    /// instead of being waited out. The terminal half - a chain the verifier rejects - is graded by the
+    /// rejection leg above, which stays one connection. The total is shortened to 250 ms so the leg stays
+    /// fast; what is graded is the class of the error, not its length.
+    #[tokio::test]
+    async fn an_endpoint_that_never_answers_is_cut_and_asked_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/hook",
+            listener.local_addr().unwrap().port()
+        );
+        let took = Arc::new(AtomicUsize::new(0));
+        let served = took.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buffer = [0; 1024];
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                served.fetch_add(1, Ordering::SeqCst);
+                loop {
+                    match tcp.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+        let delivery = tokio::spawn(async move {
+            let plain = reqwest::Client::builder()
+                .connect_timeout(crate::webhook::CONNECT_TIMEOUT)
+                .timeout(Duration::from_millis(250))
+                .build()
+                .unwrap();
+            let https = rtc_tls::http::HttpsClient::with_optional_request_total(
+                crate::webhook::CONNECT_TIMEOUT,
+                Some(Duration::from_millis(250)),
+            )
+            .unwrap();
+            deliver_with_https(
+                &plain,
+                &https,
+                &url,
+                "eyJhbGciOiJIUzI1NiJ9.e30.signature",
+                Bytes::from_static(br#"{"event":"room_started"}"#),
+                DialGuard::OFF,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let requests = took.load(Ordering::SeqCst);
+        eprintln!("webhook cut witness {{\"requests\":{requests}}}");
+        delivery.abort();
+        assert!(
+            requests >= 2,
+            "an attempt the total cuts must be retryable, so one event is asked for again: {requests}"
         );
     }
 

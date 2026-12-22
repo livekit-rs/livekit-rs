@@ -811,10 +811,10 @@ async fn a_slow_response_is_not_reported_as_a_handshake_timeout() {
 }
 
 /// What a request total still does when a caller asks for one: it is the outer bound, so a handshake
-/// bound longer than it cannot stretch the attempt. The webhook notifier no longer asks for one
-/// (`webhook::REQUEST_TOTAL` is `None`, matching an `http.Client` with no `Timeout`), which is the
-/// deviation this line used to retain; the constructor below still honours a total for the callers that
-/// pass one, and this is what that means.
+/// bound longer than it cannot stretch the attempt. The webhook notifier asks for exactly this shape at
+/// 10 s (`webhook::REQUEST_TOTAL`, the baseline's `defaultClientTimeout` at
+/// `webhook/resource_url_notifier.go:46`, `:154`), so the constructor path below is the one the notifier
+/// uses; the test shrinks the total so the leg stays fast and grades which bound wins the race.
 #[tokio::test]
 async fn the_request_total_still_bounds_a_handshake_longer_than_it() {
     let server = StalledTls::start(true, Duration::from_secs(0)).await;
@@ -891,9 +891,11 @@ async fn a_request_total_still_cuts_an_exchange_the_endpoint_has_not_answered() 
     );
 }
 
-/// The shape the oracle's webhook client has: the dial bound stays, the exchange does not get a timer,
-/// and an endpoint that answers late is therefore answered once. With a total in front of it the same
-/// endpoint is asked twice for the same event - the customer's receiver sees a duplicate, not a delay.
+/// The counterfactual for the two tests above: a client built with `None` keeps only the dial bound, so
+/// an endpoint that answers late is answered once. The notifier no longer builds that shape - it passes
+/// the baseline's 10 s (`webhook/resource_url_notifier.go:46`, `:154`) - and this leg is what shows the
+/// two shapes differ: with a total in front of the same endpoint the customer is asked again instead of
+/// being waited out.
 #[tokio::test]
 async fn without_a_request_total_a_patient_endpoint_is_answered_and_asks_once() {
     let (url, took) = stalling_http(Duration::from_millis(1_200)).await;

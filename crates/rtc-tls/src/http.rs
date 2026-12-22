@@ -109,11 +109,14 @@ pub struct HttpsClient {
     plain: Client<GuardedConnector, Full<Bytes>>,
     tls: Arc<OnceLock<Result<VerifiedClient, String>>>,
     connect_timeout: Duration,
-    /// A total over one exchange, which is what `http.Client.Timeout` is. `None` is the shape the
-    /// webhook notifier's client actually has: `cleanhttp.DefaultPooledClient()` builds a client with
-    /// a transport and no total (`cleanhttp.go:54-58`), and the notifier applies one only when
-    /// `ClientTimeout > 0` (`webhook/resource_url_notifier.go:134-135`) - a field no caller in the
-    /// server sets. Without a total an endpoint that answers late is answered rather than retried, so
+    /// A total over one exchange, which is what `http.Client.Timeout` is. The webhook notifier always
+    /// has one: `defaultClientTimeout` is 10 s (`webhook/resource_url_notifier.go:46`) and is assigned
+    /// unconditionally at `:154`, with the `params.ClientTimeout > 0` override at `:155-156` set by no
+    /// caller in the server. The transport underneath it is still the pooled one, because the client
+    /// comes from `retryablehttp.NewClient()`'s `cleanhttp.DefaultPooledClient()`
+    /// (`go-retryablehttp@v0.7.8/client.go:442`, `go-cleanhttp@v0.5.2/cleanhttp.go:54-58`), whose
+    /// `http.Client` carries no total of its own until `:154` puts one on it. `None` remains available
+    /// for a caller that wants the unbounded shape: an endpoint that answers late is then waited out, so
     /// one event reaches the customer once.
     total: Option<Duration>,
     limits: TransportLimits,
@@ -362,10 +365,11 @@ impl HttpsClient {
         Self::build(config, connect_timeout, Some(timeout), limits, None)
     }
 
-    /// A client that bounds the exchange by `total`, or by nothing at all when it is `None` — which is
-    /// the shape of the oracle's webhook transport: `cleanhttp.DefaultPooledClient()` carries a
-    /// transport and no `http.Client.Timeout` (`cleanhttp.go:54-58`). A patient endpoint is then waited
-    /// out and one event is delivered once, instead of once per timed-out attempt.
+    /// A client that bounds the exchange by `total`, or by nothing at all when it is `None`. The
+    /// webhook notifier passes 10 s, which is the only total the oracle's client has
+    /// (`webhook/resource_url_notifier.go:46`, `:154`); with it a patient endpoint is cut off per
+    /// attempt and the attempt is retried, without it the endpoint is waited out and one event is
+    /// delivered once.
     pub fn with_optional_request_total(
         connect_timeout: Duration,
         total: Option<Duration>,
@@ -622,9 +626,10 @@ impl HttpsClient {
             Some(total) => tokio::time::timeout(total, exchange)
                 .await
                 .map_err(|_| HttpsError::Timeout)?,
-            // `http.Client.Timeout` is zero, so net/http arms no timer over the round trip at all:
-            // the exchange runs to whatever the transport's own dial and handshake bounds allow
-            // (`transport.go:1546-1560`), which is why a patient endpoint gets one request.
+            // A caller that passes `None` gets net/http's zero-`Timeout` shape: no timer over the
+            // round trip, so the exchange runs to whatever the transport's own dial and handshake
+            // bounds allow (`transport.go:1546-1560`) and a patient endpoint gets one request. The
+            // webhook notifier does not use this arm; it carries the baseline's 10 s total.
             None => exchange.await,
         }
     }
