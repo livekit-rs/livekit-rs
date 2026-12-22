@@ -398,9 +398,21 @@ impl MediaEngine {
                 }
                 if codec == Codec::Vp9 {
                     up.svc = true;
-                    up.on_frame(info.spatial, None, data.logical_rtp_bytes, now);
+                    up.on_frame(
+                        info.spatial,
+                        None,
+                        usize::from(info.temporal),
+                        data.logical_rtp_bytes,
+                        now,
+                    );
                 } else {
-                    up.on_frame(info.spatial, None, packet.payload.len(), now);
+                    up.on_frame(
+                        info.spatial,
+                        None,
+                        usize::from(info.temporal),
+                        packet.payload.len(),
+                        now,
+                    );
                 }
             }
             if up.muted {
@@ -471,7 +483,7 @@ impl MediaEngine {
                 }
                 let before = (d.current, d.forwarded_temporal_cap());
                 let was_active = d.current >= 0;
-                let max_temporal = d.subscriber_temporal_limit(up, d.max_spatial);
+                let max_temporal = d.forwarded_temporal_limit(up, d.max_spatial);
                 let selected = if trigger {
                     false
                 } else {

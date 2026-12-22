@@ -26,6 +26,21 @@ use crate::quality;
 use crate::transport::{IoCounters, Transport};
 use crate::uptrack::UpTrack;
 
+/// Go `BufferBase` stamps each packet with the temporal id its payload descriptor
+/// carries (`buffer_base.go:1362-1427`): VP8 the partition `TID`, VP9 the layer
+/// octet `TID`. VP8/H264/AV1-without-DD keep the default temporal 0.
+fn frame_temporal(data: &MediaData) -> usize {
+    match (data.params.spec().codec, data.codec_extra) {
+        (str0m::format::Codec::Vp8, str0m::format::CodecExtra::Vp8(extra)) => {
+            usize::from(extra.layer_index)
+        }
+        (str0m::format::Codec::Vp9, str0m::format::CodecExtra::Vp9(extra)) => {
+            usize::from(extra.tid.unwrap_or(0))
+        }
+        _ => 0,
+    }
+}
+
 /// Request a PLI from the publisher for `spatial`, honouring the per-layer throttle.
 pub(crate) fn request_pli(
     transports: &mut HashMap<TransportId, Transport>,
@@ -648,6 +663,7 @@ impl MediaEngine {
                 up.on_frame(
                     spatial,
                     data.rid,
+                    frame_temporal(&data),
                     data.logical_rtp_bytes().unwrap_or(data.data.len()),
                     now,
                 );
@@ -708,7 +724,7 @@ impl MediaEngine {
                 d.refresh_target(available, configured_layers);
                 let before = d.current;
                 let verdict = if let Some(picture) = &av1 {
-                    let temporal_limit = d.subscriber_temporal_limit(up, d.max_spatial);
+                    let temporal_limit = d.forwarded_temporal_limit(up, d.max_spatial);
                     d.on_svc_frame(
                         if up.svc { picture.highest } else { spatial },
                         picture.temporal,
@@ -716,7 +732,7 @@ impl MediaEngine {
                         temporal_limit,
                     )
                 } else if let Some(svc) = svc {
-                    let temporal_limit = d.subscriber_temporal_limit(up, d.max_spatial);
+                    let temporal_limit = d.forwarded_temporal_limit(up, d.max_spatial);
                     d.on_vp9_frame(
                         svc.highest(),
                         svc.temporal,
@@ -1919,6 +1935,7 @@ impl MediaEngine {
         // `costs` in the debug record below is the only per-layer view of what the allocator asked
         // for; tests/interop/run.mjs parses it into the allocation rows the congestion leg scores.
         let mut cost_dbg: Vec<([u64; 3], [u64; 3], [u64; 3])> = Vec::new();
+        let mut ladder_dbg: Vec<crate::allocator::CostMatrix> = Vec::new();
         // `caps` is positional over the managed video tracks, so a transport carrying two of them
         // cannot say which track a rank belongs to. The leg needs that to credit a layer grant to
         // the track it measured, so the slot order is published alongside it (same index, `tracks`
@@ -1929,6 +1946,7 @@ impl MediaEngine {
             .filter_map(|&di| {
                 let d = downs.get(di)?;
                 let u = ups.get(d.up)?;
+                let temporal_cap = i32::from(d.subscriber_temporal_limit);
                 Some(AllocTrack {
                     priority: if u.is_screenshare() {
                         PRIORITY_SCREENSHARE
@@ -1947,6 +1965,7 @@ impl MediaEngine {
                             d.max_spatial.min(0)
                         }
                     },
+                    max_temporal: temporal_cap,
                     bitrates: {
                         let mut declared = [0u64; 3];
                         for layer in &u.layers {
@@ -1954,9 +1973,16 @@ impl MediaEngine {
                                 declared[spatial] = declared[spatial].max(u64::from(layer.bitrate));
                             }
                         }
-                        let obs = u.bitrate_observation_for(d.subscriber_temporal_limit);
-                        let resolved = t.layer_bitrates.resolve(&u.sid, obs, declared, now);
-                        cost_dbg.push((obs.bitrates, declared, resolved));
+                        let obs = u.bitrate_observation();
+                        let resolved =
+                            t.layer_bitrates
+                                .resolve(&u.sid, obs, declared, temporal_cap, now);
+                        cost_dbg.push((
+                            allocator::spatial_costs(&obs.bitrates),
+                            declared,
+                            allocator::spatial_costs(&resolved),
+                        ));
+                        ladder_dbg.push(resolved);
                         slot_dbg.push((
                             d.mid.map(|mid| mid.to_string()).unwrap_or_default(),
                             d.spec.track_sid.to_string(),
@@ -2070,7 +2096,7 @@ impl MediaEngine {
                         .and_then(|d| d.mid)
                         .map(|mid| crate::feedback::MediaDemand {
                             mid,
-                            desired: track.max_spatial,
+                            desired: track.cap(),
                             priority: track.priority,
                             exempt: track.exempt,
                             rates: track.bitrates,
@@ -2078,17 +2104,14 @@ impl MediaEngine {
                 })
                 .collect();
             if demands.len() == plan.caps.len() {
-                plan.caps =
-                    remote.media_caps(&demands, &plan.caps, connected, t.bw_override_bps > 0, now);
-                plan.allocated_bps = tracks.iter().zip(&plan.caps).fold(
+                let grants: Vec<_> = (0..plan.caps.len()).map(|k| plan.grant(k)).collect();
+                let grants =
+                    remote.media_caps(&demands, &grants, connected, t.bw_override_bps > 0, now);
+                plan.caps = grants.iter().map(|grant| grant.spatial).collect();
+                plan.temporals = grants.iter().map(|grant| grant.temporal).collect();
+                plan.allocated_bps = tracks.iter().zip(&grants).fold(
                     audio_count.saturating_mul(allocator::AUDIO_ALLOWANCE_BPS),
-                    |sum, (track, cap)| {
-                        sum.saturating_add(if *cap >= 0 {
-                            track.bitrates[*cap as usize]
-                        } else {
-                            0
-                        })
-                    },
+                    |sum, (track, grant)| sum.saturating_add(track.cost(*grant)),
                 );
                 plan.overshoot_bps = plan.video_budget_bps.map_or(0, |budget| {
                     plan.allocated_bps
@@ -2109,14 +2132,14 @@ impl MediaEngine {
         // still below its desired layer leaves the channel Deficient, and only a
         // fully served set is Stable. An exempt (unmanaged) track always has its
         // optimal layer, so it can never make the channel deficient.
-        t.allocator_deficient = tracks.iter().zip(&plan.caps).any(|(track, cap)| {
-            !track.exempt && track.max_spatial >= 0 && *cap < track.max_spatial
-        });
+        t.allocator_deficient =
+            (0..tracks.len()).any(|k| allocator::is_deficient(&tracks[k], plan.grant(k)));
         tracing::debug!(transport=%tid, capacity_bps=?t.capacity(), constrained_bps=?capacity,
             allocated_bps=plan.allocated_bps, video_budget_bps=?plan.video_budget_bps,
-            caps=?plan.caps, slots=?slot_dbg, deficient=t.allocator_deficient, congested,
+            caps=?plan.caps, temporals=?plan.temporals, slots=?slot_dbg,
+            deficient=t.allocator_deficient, congested,
             next_probe_wire_bps=?allocator::next_probe_budget(&tracks, &plan),
-            costs=?cost_dbg, "alloc cost sample");
+            costs=?cost_dbg, ladder=?ladder_dbg, "alloc cost sample");
         if tracks.len() == video.len() && !tracks.is_empty() {
             let caps = &plan.caps;
             for (k, &di) in video.iter().enumerate() {
@@ -2146,11 +2169,20 @@ impl MediaEngine {
                     d.restart_acquisition(now);
                 }
                 // A cap at or above the desired layer does not constrain later
-                // settings upgrades.
+                // settings upgrades. Same rule per axis of the granted layer.
                 d.alloc_cap = if capacity.is_none() || cap >= tracks[k].max_spatial {
                     MAX_SPATIAL
                 } else {
                     cap
+                };
+                let temporal = plan.temporals[k];
+                d.alloc_temporal_cap = if capacity.is_none()
+                    || temporal >= tracks[k].max_temporal
+                    || temporal >= crate::layers::MAX_TEMPORAL
+                {
+                    crate::layers::MAX_TEMPORAL as u8
+                } else {
+                    temporal.max(0) as u8
                 };
             }
         }

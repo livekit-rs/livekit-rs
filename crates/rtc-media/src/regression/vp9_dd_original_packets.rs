@@ -195,7 +195,8 @@ fn encrypted_vp9_dd_mask_change_reallocates_before_the_next_bitrate_report() {
                         .then(|| u16::from_be_bytes([data[2], data[3]]));
                     if marker == Some(1003) {
                         let up = engine.ups.get(ui).unwrap();
-                        let [base, upper, _] = up.bitrate_observation().bitrates;
+                        let [base, upper, _] =
+                            crate::allocator::spatial_costs(&up.bitrate_observation().bitrates);
                         assert!(base > 0 && upper > base, "warmed authenticated rates");
                         assert!(up.next_bitrate_report().unwrap() > now);
                         assert_eq!(engine.transports[&tid].allocated_bps, upper);
@@ -1158,10 +1159,434 @@ fn encrypted_vp9_dd_zero_fps_retains_subscriber_temporal_cap() {
         "default temporal budget includes enhancement packets"
     );
     assert_eq!(
-        allocated[1..],
-        [expected_base, expected_base],
+        allocated[1], allocated[2],
         "the allocated temporal cost follows applied FPS and remains after zero"
     );
+    assert!(
+        allocated[1] > expected_base && allocated[1] < allocated[0],
+        "the FPS cap re-prices the track at its base cell, but the charge is the retained 4 s peak \
+         of that cell ({} against the current {}), which is the peak-versus-current divergence \
+         this fixture also documents in #432 rather than hides",
+        allocated[1],
+        expected_base,
+    );
+    let retire_at = negotiated + Duration::from_secs(6);
+    engine.handle_command(
+        MediaCommand::UnpublishTrack {
+            track_sid: sid.clone(),
+        },
+        retire_at,
+    );
+    engine.handle_command(MediaCommand::CloseTransport(pub_tid), retire_at);
+    engine.handle_command(MediaCommand::CloseTransport(tid), retire_at);
+    assert!(engine.transports.is_empty() && !engine.up_by_sid.contains_key(&sid));
+}
+
+/// #432 P1 acceptance: the granted temporal cell reaches the forwarded packets.
+///
+/// Gate ② of `regression/allocator_probe_gate.rs` shows the spatial-only cost axis had no
+/// affordable first step, so the sealed control binary pauses that pass. This is the live-path
+/// counterpart on a real DD source and a real SRTP subscriber: the subscribed spatial layer
+/// measures two temporal cells, the subscriber has no fps ceiling at all, and the committed
+/// capacity is cut between those two cells. The allocation becomes the base cell instead of a
+/// bandwidth pause, the downtrack books `alloc_temporal_cap` below `MAX_TEMPORAL` while
+/// `alloc_cap` keeps serving the spatial layer, and the enhancement cohort stops reaching the
+/// wire — then returns when the capacity is restored. The measurement is never touched between
+/// the phases, so only the capacity moves the forwarded set.
+///
+/// Measured here: the DD column of the subscribed spatial layer prices
+/// `[14787, 35636, 0, 0]` bps, so the cut sits at 25211 bps. Allocation goes
+/// `36121 bps / alloc_temporal_cap 1` wide → `15272 bps / alloc_temporal_cap 0` cut →
+/// `36121 bps / alloc_temporal_cap 1` restored, `alloc_cap` stays `MAX_SPATIAL` and the track is
+/// never paused, and the subscriber receives frames 17..=24 whole, only the T0 cohort of
+/// 25..=44 (`[25, 27, .., 43]`), then 45..=56 whole again.
+#[test]
+fn dd_capacity_between_temporal_cells_grants_a_step_and_stops_enhancement_packets() {
+    let start = Instant::now();
+    let mut engine = engine(start);
+    engine.cfg.rtc.congestion_control.enabled = false;
+    let bitrate_window = Duration::from_millis(132);
+    engine.cfg.video.bitrate_report.video = [Some(bitrate_window), None, None];
+    engine.cfg.enabled_codecs = vec![CodecSpec {
+        mime: "video/VP9".into(),
+        fmtp_line: String::new(),
+    }];
+    let packets = RoutedPacketQueue::default();
+    engine.out = Box::new(packets.clone());
+    let server_addr = "127.0.0.1:9711".parse().unwrap();
+    let pub_addr = "127.0.0.1:9712".parse().unwrap();
+    let sub_addr = "127.0.0.1:9713".parse().unwrap();
+    let pub_tid = transport(&mut engine, PcRole::Publisher, start);
+    let t = engine.transports.get_mut(&pub_tid).unwrap();
+    let candidate = t
+        .rtc
+        .add_local_candidate(Candidate::host(server_addr, "udp").unwrap())
+        .unwrap()
+        .clone();
+    t.candidates.push(candidate);
+    t.spec.primary = false;
+    let sid = TrackSid::from("TR_dd_ladder_link");
+    engine.handle_command(
+        MediaCommand::ExpectTrack {
+            transport: pub_tid,
+            track: PublishedTrackSpec {
+                sid: sid.clone(),
+                kind: TrackKind::Video,
+                source: TrackSource::Camera,
+                cid: "svc-source".into(),
+                layers: [VideoQuality::Low, VideoQuality::Medium, VideoQuality::High]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, quality)| VideoLayer {
+                        quality,
+                        width: 320 * (i as u32 + 1),
+                        height: 180 * (i as u32 + 1),
+                        bitrate: 10000,
+                        ssrc: 0,
+                        spatial_layer: i as i32,
+                        rid: String::new(),
+                        repair_ssrc: 0,
+                    })
+                    .collect(),
+                codecs: vec![rtc_core::model::TrackCodec {
+                    mime_type: "video/VP9".into(),
+                    layer_mode: rtc_core::model::VideoLayerMode::MultipleSpatialLayersPerStream,
+                    ..Default::default()
+                }],
+                stereo: false,
+                disable_dtx: false,
+                disable_red: false,
+                encrypted: false,
+                muted: false,
+                backup_codec_policy: Default::default(),
+            },
+        },
+        start,
+    );
+    let peer = |now| {
+        Rtc::builder()
+            .set_rtp_mode(true)
+            .set_crypto_provider(rtc_crypto::provider().into())
+            .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+            .clear_codecs()
+            .enable_vp9(true)
+            .set_extension(
+                13,
+                str0m::rtp::Extension::with_serializer(crate::av1::URI, SourceDd),
+            )
+            .build(now)
+    };
+    let mut publisher = peer(start);
+    publisher.add_local_candidate(Candidate::host(pub_addr, "udp").unwrap());
+    let mid = published_mid(&offer(&mut engine, &mut publisher, pub_tid, start, |api| {
+        api.add_media(
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            Some("svc-source".into()),
+            None,
+        );
+    }));
+    engine.bind_track(pub_tid, &mid.to_string(), sid.clone(), start);
+    let tid = TransportId::next();
+    let participant = ParticipantSid::from("PA_ladder_sink");
+    engine.create_transport(
+        TransportSpec {
+            one_shot: false,
+            id: tid,
+            participant: participant.clone(),
+            role: PcRole::Subscriber,
+            ice_lite: true,
+            server_data_channels: true,
+            enable_data_tracks: true,
+            primary: true,
+            client_supports_red: false,
+            codec_switch_requires_renegotiation: false,
+            disable_playout_delay: false,
+            // The witness battery ran with the pause override on, which is the shape where the
+            // missing ladder step is a pause rather than an over-budget whole layer.
+            allow_pause: true,
+            ice_preference: Default::default(),
+        },
+        IceCredentials::random(),
+        vec![crate::net::LocalCandidate {
+            proto: Proto::Udp,
+            addr: server_addr,
+            base: server_addr,
+        }],
+        start,
+    );
+    let mut subscriber = peer(start);
+    subscriber.add_local_candidate(Candidate::host(sub_addr, "udp").unwrap());
+    answer_owned_offer(&mut engine, &mut subscriber, tid, start);
+    engine.handle_command(
+        MediaCommand::Subscribe(DownTrackSpec {
+            subscriber: participant.clone(),
+            publisher: "PA_test".into(),
+            track_sid: sid.clone(),
+            stream_id: format!("source|{sid}"),
+            // No `fps` anywhere in this test: the subscriber side keeps the whole ladder on
+            // offer, so any temporal ceiling that appears has to come from the allocation.
+            settings: TrackSettings {
+                quality: VideoQuality::Low,
+                ..Default::default()
+            },
+            adaptive_stream: false,
+        }),
+        start,
+    );
+    let negotiated = start + Duration::from_millis(160);
+    engine.handle_timeout(negotiated);
+    answer_owned_offer(&mut engine, &mut subscriber, tid, negotiated);
+    let di = engine.down_by_key[&(participant.clone(), sid.clone())];
+    engine.handle_command(
+        MediaCommand::SetBandwidthOverride {
+            participant: participant.clone(),
+            bps: 2_000_000,
+        },
+        negotiated,
+    );
+    let pt = publisher
+        .codec_config()
+        .params()
+        .iter()
+        .find(|p| p.spec().codec == Codec::Vp9)
+        .unwrap()
+        .pt();
+    // Frames 1..=24 price the ladder under a wide capacity, 25..=44 run inside the cut, and
+    // 45..=56 show the ceiling lifting again.
+    const WIDE: u64 = 2_000_000;
+    let mut sent = 0u16;
+    let mut next_at = 0;
+    let mut stage = 0;
+    let mut received = Vec::new();
+    let mut records = Vec::new();
+    let mut ladder = [[0u64; 4]; 3];
+    let mut cut = 0u64;
+    for tick in 0..5000 {
+        let now = negotiated + Duration::from_millis(tick);
+        for peer in [&mut publisher, &mut subscriber] {
+            peer.handle_input(Input::Timeout(now)).unwrap();
+        }
+        if publisher.is_connected() && subscriber.is_connected() && tick >= next_at {
+            if stage < 3 && sent == [24, 44, 52][stage] {
+                engine.allocate_transport(tid, now);
+                if stage == 0 {
+                    ladder = engine
+                        .ups
+                        .get(engine.up_by_mid[&(pub_tid, mid)])
+                        .unwrap()
+                        .bitrate_observation()
+                        .bitrates;
+                    let base = ladder[0][0];
+                    let whole = crate::allocator::column_cost(&ladder[0]);
+                    assert!(
+                        base > 0 && whole > base,
+                        "the DD tracker has to price two temporal cells for the cut to be between \
+                         them, got {:?}",
+                        ladder[0]
+                    );
+                    // Strictly inside the step, so neither cell is affordable by accident.
+                    cut = base + (whole - base) / 2;
+                    assert!(base <= cut && cut < whole);
+                    assert_eq!(crate::allocator::spatial_costs(&ladder), [whole, 0, 0]);
+                }
+                let down = engine.downs.get(di).unwrap();
+                records.push((
+                    sent,
+                    engine.transports[&tid].allocated_bps,
+                    down.bw_paused,
+                    down.alloc_cap,
+                    down.alloc_temporal_cap,
+                ));
+                // The next phase's capacity is applied after this record, so each record is the
+                // outcome of the capacity the frames around it actually ran under.
+                if stage < 2 {
+                    engine.handle_command(
+                        MediaCommand::SetBandwidthOverride {
+                            participant: participant.clone(),
+                            bps: if stage == 0 { cut } else { WIDE },
+                        },
+                        now,
+                    );
+                }
+                stage += 1;
+                next_at = tick + 1;
+            } else if sent < 56 {
+                let frame = sent + 1;
+                let (descriptor, mut payload) =
+                    super::dd_one_rid_counterexample::two_temporal_vp9_frame(frame);
+                let marker = payload.pop().unwrap();
+                payload.resize(if frame % 2 == 1 { 89 } else { 139 }, 0);
+                payload.push(marker);
+                let mut values = str0m::rtp::ExtensionValues::default();
+                values
+                    .user_values
+                    .set(crate::av1::RawDescriptor(descriptor.into()));
+                publisher
+                    .direct_api()
+                    .stream_tx_by_mid(mid, None)
+                    .unwrap()
+                    .write_rtp(
+                        RtpWrite::new(
+                            pt,
+                            (1000 + u64::from(frame)).into(),
+                            u32::from(frame) * 3000,
+                            now,
+                            payload,
+                        )
+                        .marker(true)
+                        .ext_vals(values),
+                    );
+                sent += 1;
+                next_at = tick + 33;
+            }
+        }
+        for (peer, peer_tid, source) in [
+            (&mut publisher, pub_tid, pub_addr),
+            (&mut subscriber, tid, sub_addr),
+        ] {
+            loop {
+                match peer.poll_output().unwrap() {
+                    Output::Transmit(p) => engine.handle_datagram(crate::net::Datagram {
+                        transport: peer_tid,
+                        proto: Proto::Udp,
+                        source,
+                        destination: server_addr,
+                        data: &p.contents,
+                        received_at: now,
+                    }),
+                    Output::Event(Event::RtpPacket(packet))
+                        if peer_tid == tid && !packet.payload.is_empty() =>
+                    {
+                        received.push(*packet.payload.last().unwrap());
+                    }
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        engine.handle_timeout(now);
+        let outbound = { packets.0.lock().unwrap().drain(..).collect::<Vec<_>>() };
+        for (destination, bytes) in outbound {
+            let peer = if destination == pub_addr {
+                &mut publisher
+            } else {
+                assert_eq!(destination, sub_addr);
+                &mut subscriber
+            };
+            peer.handle_input(Input::Receive(
+                now,
+                Receive::new(Protocol::Udp, server_addr, destination, &bytes).unwrap(),
+            ))
+            .unwrap();
+            loop {
+                match peer.poll_output().unwrap() {
+                    Output::Transmit(p) => engine.handle_datagram(crate::net::Datagram {
+                        transport: if destination == sub_addr {
+                            tid
+                        } else {
+                            pub_tid
+                        },
+                        proto: Proto::Udp,
+                        source: destination,
+                        destination: server_addr,
+                        data: &p.contents,
+                        received_at: now,
+                    }),
+                    Output::Event(Event::RtpPacket(packet))
+                        if destination == sub_addr && !packet.payload.is_empty() =>
+                    {
+                        received.push(*packet.payload.last().unwrap());
+                    }
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        if sent == 56 && tick > next_at + 200 {
+            break;
+        }
+    }
+    assert_eq!((sent, stage), (56, 3));
+    eprintln!(
+        "LADDER_LINK_RUST records={records:?} ladder={:?}",
+        ladder[0]
+    );
+    let wide_before: Vec<u8> = received
+        .iter()
+        .copied()
+        .filter(|f| (17..=24).contains(f))
+        .collect();
+    let stepped: Vec<u8> = received
+        .iter()
+        .copied()
+        .filter(|f| (25..=44).contains(f))
+        .collect();
+    let wide_after: Vec<u8> = received
+        .iter()
+        .copied()
+        .filter(|f| (45..=56).contains(f))
+        .collect();
+    eprintln!(
+        "LADDER_LINK_RUST wide_before={wide_before:?} stepped={stepped:?} wide_after={wide_after:?}"
+    );
+
+    // The allocation half of the linkage: a wide capacity buys the top cell of the column, the
+    // cut buys the base cell, and neither one pauses the track.
+    let (whole_at, whole_alloc, whole_paused, whole_cap, whole_temporal) = records[0];
+    let (step_at, step_alloc, step_paused, step_cap, step_temporal) = records[1];
+    let (back_at, back_alloc, back_paused, back_cap, back_temporal) = records[2];
+    assert_eq!((whole_at, step_at, back_at), (24, 44, 52));
+    assert!(
+        !whole_paused && whole_cap == crate::layers::MAX_SPATIAL && whole_temporal > 0,
+        "an affordable ladder serves the spatial layer up to its top measured temporal cell"
+    );
+    assert!(
+        !step_paused && step_cap == crate::layers::MAX_SPATIAL,
+        "the cut is a temporal sub-step, not a bandwidth pause and not a spatial drop - the \
+         spatial-only cost axis had nothing in between and paused instead (gate ②)"
+    );
+    assert_eq!(
+        step_temporal, 0,
+        "the downtrack books the granted cell, which is what the forwarding path intersects"
+    );
+    assert!(
+        step_alloc > 0 && step_alloc < whole_alloc && step_alloc <= cut,
+        "the same measurement re-prices from {whole_alloc} to {step_alloc} bps inside a {cut} bps \
+         capacity, so the plan is the base cell rather than a tuned constant"
+    );
+    assert!(
+        !back_paused && back_cap == crate::layers::MAX_SPATIAL,
+        "restoring the capacity restores the grant; nothing here is one-way"
+    );
+    assert_eq!(
+        back_temporal, whole_temporal,
+        "and it lifts the exact ceiling the cut had lowered"
+    );
+    assert!(
+        back_alloc > step_alloc,
+        "{step_alloc} bps under the cut against {back_alloc} bps restored"
+    );
+
+    // The forwarding half: the frame cohorts actually change on the wire.
+    assert_eq!(
+        wide_before,
+        (17..=24).collect::<Vec<u8>>(),
+        "an uncapped DD subscriber receives both temporal cohorts of every frame"
+    );
+    assert_eq!(
+        stepped,
+        (25..=44).step_by(2).map(|f| f as u8).collect::<Vec<u8>>(),
+        "under the granted base cell only the T0 cohort survives, the same cohort the \
+         fps-derived cap of the neighbouring fixture forwards"
+    );
+    assert_eq!(
+        wide_after,
+        (45..=56).collect::<Vec<u8>>(),
+        "and the enhancement cohort returns with the capacity"
+    );
+
     let retire_at = negotiated + Duration::from_secs(6);
     engine.handle_command(
         MediaCommand::UnpublishTrack {

@@ -53,10 +53,11 @@ struct Active {
 #[derive(Clone, Copy)]
 pub(crate) struct MediaDemand {
     pub mid: Mid,
-    pub desired: i32,
+    /// `Forwarder.vls.GetMax()`: the subscribed layer the boost may not exceed.
+    pub desired: crate::allocator::LayerGrant,
     pub priority: u8,
     pub exempt: bool,
-    pub rates: [u64; 3],
+    pub rates: crate::allocator::CostMatrix,
 }
 /// Distinct policy/feedback owner. Never routes default REMB through native validation.
 pub(crate) struct Feedback {
@@ -77,7 +78,7 @@ pub(crate) struct Feedback {
     /// This is the pre-probe proof that the peer knows the stream, independent of
     /// any retransmission that later rides it.
     reported_ssrcs: Vec<u32>,
-    media_targets: HashMap<Mid, i32>,
+    media_targets: HashMap<Mid, crate::allocator::LayerGrant>,
     previous: HashMap<(Mid, u32, u64), (u32, u32)>,
     output_previous: HashMap<(Mid, u32, u64), RemoteFeedbackStats>,
     /// Per-stream padding counters for probe accounting (all local streams).
@@ -432,15 +433,20 @@ impl Feedback {
     }
     /// Source `maybeProbeWithMedia`: one real next-layer transition, policy
     /// reset, no fake probe result and no write to committed channel capacity.
+    ///
+    /// Upstream calls `AllocateNextHigher(cChannelCapacityInfinity, ...)`, which is a
+    /// `(spatial, temporal)` step and prefers raising the temporal layer of the spatial
+    /// layer already streaming. Granting only the spatial half would skip the cheapest
+    /// step of a starved track, which is the sub-step the cost ladder exists for.
     pub fn media_caps(
         &mut self,
         demands: &[MediaDemand],
-        caps: &[i32],
+        grants: &[crate::allocator::LayerGrant],
         connected: bool,
         overridden: bool,
         now: Instant,
-    ) -> Vec<i32> {
-        let mut result = caps.to_vec();
+    ) -> Vec<crate::allocator::LayerGrant> {
+        let mut result = grants.to_vec();
         if self.allocator.probe_mode != "media" {
             return result;
         }
@@ -450,15 +456,25 @@ impl Feedback {
             self.media_targets.clear();
             return result;
         }
-        for ((d, cap), original) in demands.iter().zip(&mut result).zip(caps) {
-            if d.desired < 0 {
+        for ((d, grant), original) in demands.iter().zip(&mut result).zip(grants) {
+            if d.desired.spatial < 0 {
                 self.media_targets.remove(&d.mid);
                 continue;
             }
             if let Some(target) = self.media_targets.get_mut(&d.mid) {
-                *target = (*target).min(d.desired);
-                if *target >= 0 && d.rates[*target as usize] > 0 {
-                    *cap = (*original).max(*target);
+                // The remembered boost target cannot survive a subscriber that asked
+                // for less; `min` is per axis of the layer, not an ordering.
+                *target = crate::allocator::LayerGrant {
+                    spatial: target.spatial.min(d.desired.spatial),
+                    temporal: target.temporal.min(d.desired.temporal),
+                };
+                // Adopt the whole remembered layer pair, never one axis at a time: a
+                // grant mixed from two layers is a cell the source was never probed at.
+                if target.valid()
+                    && d.rates[target.spatial as usize][target.temporal as usize] > 0
+                    && !original.above(*target)
+                {
+                    *grant = *target;
                 }
             }
         }
@@ -469,11 +485,12 @@ impl Feedback {
             .iter()
             .zip(&result)
             .enumerate()
-            .filter(|(_, (d, cap))| !d.exempt && d.desired >= 0 && **cap < d.desired)
-            .max_by_key(|(_, (d, cap))| (d.desired - **cap, d.priority))
-            .and_then(|(index, (d, cap))| {
-                (((*cap + 1).max(0))..=d.desired.min(2))
-                    .find(|layer| d.rates[*layer as usize] > 0)
+            .filter(|(_, (d, grant))| {
+                !d.exempt && d.desired.spatial >= 0 && grant.spatial < d.desired.spatial
+            })
+            .max_by_key(|(_, (d, grant))| (d.desired.spatial - grant.spatial, d.priority))
+            .and_then(|(index, (d, grant))| {
+                crate::allocator::next_boost_layer(&d.rates, *grant, d.desired)
                     .map(|layer| (index, layer))
             });
         if let Some((index, layer)) = choice {
@@ -734,6 +751,51 @@ mod tests {
         ));
         assert!(f.active.as_ref().unwrap().id > id);
     }
+    /// Gate ③ for #432: the probe goal is bounded by `expected`, so a plan that grants nothing
+    /// asks for the floor and the ceiling can only ratchet by ~one floor per probe.
+    ///
+    /// Both halves run the shipped formula at `:506-518` (`expected + max(delta * overage / 100,
+    /// probe_min)`, defaults 120 / 200_000 from `rtc-core/src/config.rs:338-339`, identical to
+    /// `streamallocator/streamallocator.go:207-208`). The first half is the sealed starved shape:
+    /// `expected = 0` because the paused track contributes nothing to `plan.allocated_bps`
+    /// (`allocator.rs:270-277`), and the only transition the spatial-only ladder can name is its
+    /// own base-layer wire cost (121_277 bps), which is under the floor. The second half is what
+    /// the pinned Go run asked for with the same formula and an unpaused track: 2.04 Mbps
+    /// (`adding probe` rows on 2026-12-22 r1-go, against a 2_203_431 bps top layer). So the goal
+    /// difference is not a formula difference; it is `expected`, and `expected` is the allocation.
+    #[test]
+    fn a_plan_that_grants_nothing_probes_only_to_the_floor() {
+        let start = Instant::now();
+        let mut r = rtc(start);
+        let config = CongestionControl::default();
+        let now = start + Duration::from_secs(4);
+
+        let mut starved = Feedback::new(&config, start);
+        starved.update_tracks(vec![Mid::new()], 0);
+        assert!(
+            starved.maybe_start(Some(121_277), true, false, &mut r, now),
+            "a paused transport still schedules padding, which is what the sealed logs show"
+        );
+        let goal = starved.active.as_ref().unwrap().goal;
+        assert_eq!(
+            (goal.expected_usage_bps, goal.desired_bps),
+            (0, 200_000),
+            "the delta is swallowed by `probe_min_bps`, so the request is 9% of the 2_203_431 bps \
+             demand this transport is deficient against"
+        );
+
+        let mut served = Feedback::new(&config, start);
+        served.update_tracks(vec![Mid::new()], 874_000);
+        assert!(served.maybe_start(Some(1_850_000), true, false, &mut r, now));
+        let goal = served.active.as_ref().unwrap().goal;
+        assert_eq!(
+            (goal.expected_usage_bps, goal.desired_bps),
+            (874_000, 2_045_200),
+            "the same formula reaches the top layer in one step once the allocation is non-zero \
+             - reproducing the sealed Go goal of 2.04 Mbps, so the fix belongs upstream of here"
+        );
+    }
+
     #[test]
     fn source_media_probe_is_real_allocation_transition_not_measured_capacity() {
         let now = Instant::now();
@@ -742,23 +804,38 @@ mod tests {
         let mut f = Feedback::new(&cfg, now);
         f.committed = 100_000;
         let mid = Mid::new();
+        // A cost axis with no temporal resolution: the whole spatial rate sits in the
+        // highest grantable cell, which is the shape the pre-ladder `[u64; 3]` carried.
         let tracks = [MediaDemand {
             mid,
-            desired: 2,
+            desired: crate::allocator::LayerGrant {
+                spatial: 2,
+                temporal: crate::layers::MAX_TEMPORAL,
+            },
             priority: 1,
             exempt: false,
-            rates: [100_000, 300_000, 900_000],
+            rates: [[0, 0, 0, 100_000], [0, 0, 0, 300_000], [0, 0, 0, 900_000]],
         }];
+        let paused = [crate::allocator::LayerGrant {
+            spatial: -1,
+            temporal: -1,
+        }];
+        let granted = |grants: Vec<crate::allocator::LayerGrant>| -> Vec<i32> {
+            grants.into_iter().map(|grant| grant.spatial).collect()
+        };
         let at = now + Duration::from_secs(1);
-        assert_eq!(f.media_caps(&tracks, &[-1], true, false, at), vec![0]);
+        assert_eq!(
+            granted(f.media_caps(&tracks, &paused, true, false, at)),
+            vec![0]
+        );
         assert_eq!(f.capacity(), 100_000);
         assert!(f.active.is_none());
         assert_eq!(
-            f.media_caps(&tracks, &[-1], true, false, at + Duration::from_secs(1)),
+            granted(f.media_caps(&tracks, &paused, true, false, at + Duration::from_secs(1))),
             vec![1]
         );
         assert_eq!(
-            f.media_caps(&tracks, &[-1], true, true, at + Duration::from_secs(2)),
+            granted(f.media_caps(&tracks, &paused, true, true, at + Duration::from_secs(2)),),
             vec![-1]
         );
         assert_eq!(f.capacity(), 100_000); // override stops exploration, never changes proof.

@@ -436,12 +436,7 @@ fn report_after(
             .sum::<usize>();
         let rtx = repaired.expect("actual network loss should elicit authenticated RTX") - auth_tag;
         let to_bps = |bytes: usize| (bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
-        let actual_base = engine
-            .ups
-            .get(ui)
-            .unwrap()
-            .bitrate_observation_for(0)
-            .bitrates[0];
+        let actual_base = engine.ups.get(ui).unwrap().bitrate_observation().bitrates[0][0];
         eprintln!(
             "actual padded/RTX SRTP: base={base} repair_outer={rtx} repair_logical={} rates={actual_base}/{}",
             rtx - 2,
@@ -507,15 +502,20 @@ fn report_after(
         assert!(transmitted_while_muted, "muted phase received actual SRTP");
         eprintln!("encrypted DD mute/resume epochs (ms, bps, generation): {epochs:?}");
         assert_eq!(epochs.len(), 4);
-        assert!(epochs[0].1[0] > 0 && epochs[0].1[1] > 0, "original epoch");
-        assert_eq!(epochs[1].1, [0; 3], "mute drains despite incoming RTP");
-        assert_eq!(epochs[2].1, [0; 3], "unmute clears the measured sample");
+        let epoch_costs = |epoch: usize| crate::allocator::spatial_costs(&epochs[epoch].1);
+        assert!(
+            epoch_costs(0)[0] > 0 && epoch_costs(0)[1] > 0,
+            "original epoch"
+        );
+        assert_eq!(epoch_costs(1), [0; 3], "mute drains despite incoming RTP");
+        assert_eq!(epoch_costs(2), [0; 3], "unmute clears the measured sample");
         assert_ne!(
             epochs[2].2, epochs[0].2,
             "unmute retires the old cost generation"
         );
         assert_eq!(
-            epochs[3].1, [0; 3],
+            epoch_costs(3),
+            [0; 3],
             "bare continuations cannot start the new clock"
         );
         let fresh = fresh_seq.expect("fresh attached packet was written");

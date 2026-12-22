@@ -77,7 +77,12 @@ impl MediaEngine {
                 && let Some(up) = self.ups.get_mut(ui)
                 && let Some(layer) = up.ordinary_vp9_bitrate_layer(data.rid)
             {
-                up.record_bitrate_bytes(layer, data.logical_rtp_bytes, data.packet.timestamp);
+                up.record_bitrate_bytes(
+                    layer,
+                    crate::temporal_packet::vp9_temporal(&data.packet.payload),
+                    data.logical_rtp_bytes,
+                    data.packet.timestamp,
+                );
             }
             return;
         }
@@ -273,7 +278,7 @@ impl MediaEngine {
                 if d.target < 0 {
                     continue;
                 }
-                let max_temporal = d.subscriber_temporal_limit(up, d.max_spatial);
+                let max_temporal = d.forwarded_temporal_limit(up, d.max_spatial);
                 // Before a target has received its first frame, do not turn a
                 // high subscription into S0/S1 merely because those independent
                 // packets arrived earlier in this same SVC picture. Original DD

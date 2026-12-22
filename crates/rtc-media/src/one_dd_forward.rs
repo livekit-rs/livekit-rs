@@ -204,7 +204,13 @@ impl MediaEngine {
                 });
             }
             // The independent Go tracker charges the complete logical RTP packet.
-            up.on_frame(spatial, data.rid, data.logical_rtp_bytes, now);
+            up.on_frame(
+                spatial,
+                data.rid,
+                usize::from(temporal),
+                data.logical_rtp_bytes,
+                now,
+            );
         }
         if up.muted {
             return;
@@ -309,7 +315,7 @@ impl MediaEngine {
                     .reset(sequence, *stream.next_seq_no());
                 down.one_dd.start_source(data.source_id, spatial);
             }
-            let cap = down.subscriber_temporal_limit(up, spatial);
+            let cap = down.forwarded_temporal_limit(up, spatial);
             let selected = if !down.one_dd.disabled {
                 match &parsed {
                     Some(parsed) => down.one_dd.select(

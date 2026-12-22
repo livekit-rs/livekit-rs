@@ -1554,7 +1554,8 @@ mod tests {
         let mut tracks = [crate::allocator::AllocTrack {
             priority: 1,
             max_spatial: 2,
-            bitrates: [154_136, 489_816, 1_876_324],
+            max_temporal: crate::layers::MAX_TEMPORAL,
+            bitrates: [[0, 0, 0, 154_136], [0, 0, 0, 489_816], [0, 0, 0, 1_876_324]],
             exempt: false,
         }];
         let before = crate::allocator::plan(Some(615_352), &tracks, 1, true);
@@ -1567,11 +1568,11 @@ mod tests {
         let result = c.tick(requested, total, before.allocated_bps, None, true, false);
         assert_eq!(result.start_validation_bps, goal);
         c.validation_started(Some(7), requested);
-        tracks[0].bitrates[0] = 149_497;
+        tracks[0].bitrates[0][3] = 149_497;
         // The re-measured L1 must be unaffordable inside the capacity itself:
         // the oracle gives the allocator `committedChannelCapacity` with no
         // wire or audio reservation taken out first.
-        tracks[0].bitrates[1] = 649_541;
+        tracks[0].bitrates[1][3] = 649_541;
         let intermediate = crate::allocator::plan(Some(615_352), &tracks, 1, true);
         assert_eq!(intermediate.caps, [0]);
         let next = crate::allocator::next_probe_budget(&tracks, &intermediate);

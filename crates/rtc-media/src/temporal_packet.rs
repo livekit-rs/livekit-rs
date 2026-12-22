@@ -26,6 +26,29 @@ pub(crate) fn vp9_spatial(payload: &[u8]) -> Option<usize> {
         .map(|layer| usize::from((layer >> 1) & 7))
 }
 
+/// VP9 layer octet `| TID | U | SID | D |`: the temporal id of a packet that
+/// never reaches a frame-level `CodecExtra`. 0 when the descriptor has no layer
+/// information, matching Go's default `ExtPacket.Temporal = 0`
+/// (`buffer_base.go:1362`).
+pub(crate) fn vp9_temporal(payload: &[u8]) -> usize {
+    let Some(&flags) = payload.first() else {
+        return 0;
+    };
+    if flags & 0x20 == 0 {
+        return 0;
+    }
+    let mut index = 1;
+    if flags & 0x80 != 0 {
+        let Some(&picture) = payload.get(index) else {
+            return 0;
+        };
+        index += if picture & 0x80 != 0 { 2 } else { 1 };
+    }
+    payload
+        .get(index)
+        .map_or(0, |&layer| usize::from(layer >> 5))
+}
+
 fn vp9_header(payload: &[u8]) -> Option<(u16, usize, usize)> {
     let flags = *payload.first()?;
     if flags & 0x80 == 0 {

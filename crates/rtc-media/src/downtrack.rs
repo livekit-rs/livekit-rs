@@ -121,6 +121,10 @@ pub(crate) struct DownTrack {
     pub max_spatial: i32,
     /// Allocator cap (-1 = BW paused).
     pub alloc_cap: i32,
+    /// Temporal layer the allocator granted, `MAX_TEMPORAL` when unconstrained.
+    /// This is the ladder step that turns a granted `(spatial, temporal)` cost into
+    /// packets that are actually forwarded.
+    pub alloc_temporal_cap: u8,
     pub sub_muted: bool,
     pub pub_muted: bool,
     pub bw_paused: bool,
@@ -208,6 +212,7 @@ impl DownTrack {
                 0
             },
             alloc_cap: MAX_SPATIAL,
+            alloc_temporal_cap: crate::layers::MAX_TEMPORAL as u8,
             pub_muted: false,
             bw_paused: false,
             target: INVALID_SPATIAL,
@@ -283,6 +288,15 @@ impl DownTrack {
                 up.svc_temporal_cap_for_spatial(spatial, self.settings.fps);
         }
         self.subscriber_temporal_limit
+    }
+
+    /// The temporal ceiling this downtrack may forward: the subscriber's own
+    /// fps-derived limit ∧ the allocator's granted layer. Go intersects the same three
+    /// maxima (`forwarder.go:2603-2605`: subscribed, seen, available), and `alloc_cap`
+    /// is the spatial half of that intersection.
+    pub(crate) fn forwarded_temporal_limit(&mut self, up: &UpTrack, spatial: i32) -> u8 {
+        self.subscriber_temporal_limit(up, spatial)
+            .min(self.alloc_temporal_cap)
     }
 
     /// UpdateTrackSettings with 100 ms debounce, immediate on disabled→enabled.

@@ -3265,7 +3265,13 @@ fn send_side_twcc_reports_are_the_allocation_authority_for_the_stream_allocator(
     let capacity_before = engine.transports[&tid].capacity();
     assert_eq!(capacity_before, Some(0));
     let down = engine.downs.get(di).unwrap();
-    let forwarding_before = (down.bw_paused, down.alloc_cap, down.target, down.current);
+    let forwarding_before = (
+        down.bw_paused,
+        down.alloc_cap,
+        down.alloc_temporal_cap,
+        down.target,
+        down.current,
+    );
     let mut sequence = 0u16;
     for step in 0..30u16 {
         sequence += 1;
@@ -3367,7 +3373,13 @@ fn send_side_twcc_reports_are_the_allocation_authority_for_the_stream_allocator(
     );
     let down = engine.downs.get(di).unwrap();
     assert_eq!(
-        (down.bw_paused, down.alloc_cap, down.target, down.current),
+        (
+            down.bw_paused,
+            down.alloc_cap,
+            down.alloc_temporal_cap,
+            down.target,
+            down.current,
+        ),
         forwarding_before,
         "the frame-forwarding state is untouched because production ships \
          `AllowPause: false` (`pkg/config/config.go:591`): a starved managed track \
@@ -3441,7 +3453,13 @@ fn send_side_twcc_reports_are_the_allocation_authority_for_the_stream_allocator(
         ),
     );
     let down = engine.downs.get(di).unwrap();
-    let forwarding_after_cut = (down.bw_paused, down.alloc_cap, down.target, down.current);
+    let forwarding_after_cut = (
+        down.bw_paused,
+        down.alloc_cap,
+        down.alloc_temporal_cap,
+        down.target,
+        down.current,
+    );
     assert_eq!(
         forwarding_after_cut, forwarding_before,
         "the forwarding state is not what this stimulus moves: with `AllowPause: false` \
@@ -10270,3 +10288,6 @@ mod media_counting_boundary;
 
 #[path = "regression/batch_io_lb_threshold.rs"]
 mod batch_io_lb_threshold;
+
+#[path = "regression/allocator_probe_gate.rs"]
+mod allocator_probe_gate;

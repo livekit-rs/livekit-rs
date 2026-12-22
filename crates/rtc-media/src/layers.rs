@@ -12,6 +12,9 @@ pub(crate) const INVALID_SPATIAL: i32 = -1;
 /// Highest spatial index the SFU handles.
 pub(crate) const MAX_SPATIAL: i32 = 2;
 
+/// Highest temporal index the SFU handles (`buffer.DefaultMaxLayerTemporal`).
+pub(crate) const MAX_TEMPORAL: i32 = 3;
+
 const RIDS_QHF: [&str; 3] = ["q", "h", "f"];
 const RIDS_210: [&str; 3] = ["2", "1", "0"];
 

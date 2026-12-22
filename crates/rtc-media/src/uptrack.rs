@@ -35,16 +35,43 @@ fn temporal_layer_for_spatial_fps(rates: [f32; 4], fps: u32) -> u8 {
         .map_or(3, |layer| layer as u8)
 }
 
+/// `StreamTracker.BitrateTemporalCumulative` (`streamtracker.go:233-260`): every
+/// measured temporal cell carries the cells below it, and the first unmeasured cell
+/// clears everything above it, because a stream cannot forward a higher temporal layer
+/// of a gap it never saw.
+fn temporal_cumulative(raw: [u64; 4]) -> [u64; 4] {
+    let mut column = raw;
+    for i in (1..column.len()).rev() {
+        if column[i] != 0 {
+            column[i] = column[..i]
+                .iter()
+                .fold(column[i], |sum, lower| sum.saturating_add(*lower));
+        }
+    }
+    if let Some(first_zero) = column.iter().position(|&rate| rate == 0) {
+        for rate in &mut column[first_zero..] {
+            *rate = 0;
+        }
+    }
+    column
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct LayerStat {
     pub last_seen: Option<Instant>,
     /// Actual rid seen for this spatial layer (used for PLI targeting).
     pub rid: Option<Rid>,
     window_bytes: u64,
+    /// `StreamTracker.bytesForBitrate`: the same window split by temporal layer,
+    /// which is what makes a spatial layer a ladder instead of one price.
+    window_bytes_t: [u64; 4],
     dd_window_bytes: [u64; 4],
     dd_bitrates: [u64; 4],
     /// Bitrate of the last complete measurement window (bps).
     pub bitrate_bps: u64,
+    /// Per-temporal rates of the last complete window for a non-dependency-
+    /// descriptor stream, before Go's cumulative prefix is applied.
+    bitrate_bps_t: [u64; 4],
     last_pli: Option<Instant>,
 }
 
@@ -339,9 +366,11 @@ impl UpTrack {
         self.window_start = now;
         for layer in &mut self.stats {
             layer.window_bytes = 0;
+            layer.window_bytes_t = [0; 4];
             layer.dd_window_bytes = [0; 4];
             layer.dd_bitrates = [0; 4];
             layer.bitrate_bps = 0;
+            layer.bitrate_bps_t = [0; 4];
         }
     }
 
@@ -447,9 +476,16 @@ impl UpTrack {
     }
 
     /// Record frame availability and its cost when no packet path owns the cost.
-    pub(crate) fn on_frame(&mut self, spatial: i32, rid: Option<Rid>, len: usize, now: Instant) {
+    pub(crate) fn on_frame(
+        &mut self,
+        spatial: i32,
+        rid: Option<Rid>,
+        temporal: usize,
+        len: usize,
+        now: Instant,
+    ) {
         self.observe_frame(spatial, rid, now);
-        self.record_bitrate_bytes(spatial, len, now);
+        self.record_bitrate_bytes(spatial, temporal, len, now);
     }
 
     pub(crate) fn observe_frame(&mut self, spatial: i32, rid: Option<Rid>, now: Instant) {
@@ -460,7 +496,13 @@ impl UpTrack {
         }
     }
 
-    pub(crate) fn record_bitrate_bytes(&mut self, spatial: i32, len: usize, now: Instant) {
+    pub(crate) fn record_bitrate_bytes(
+        &mut self,
+        spatial: i32,
+        temporal: usize,
+        len: usize,
+        now: Instant,
+    ) {
         let i = spatial.clamp(0, 2) as usize;
         let record = match self.configured_bitrate_intervals() {
             // Once an aggregate DD worker exists, descriptor-free frames may
@@ -480,6 +522,11 @@ impl UpTrack {
         if record {
             let s = &mut self.stats[i];
             s.window_bytes = s.window_bytes.saturating_add(len as u64);
+            // `StreamTracker.Observe`: the same bytes also land in the temporal
+            // cell they were sent at (`bytesForBitrate[temporalLayer] += pktSize`).
+            if let Some(bytes) = s.window_bytes_t.get_mut(temporal) {
+                *bytes = bytes.saturating_add(len as u64);
+            }
         }
     }
 
@@ -505,7 +552,7 @@ impl UpTrack {
         self.svc = true;
         for (spatial, end) in layers.ends.iter().enumerate() {
             if let Some(end) = end {
-                self.on_frame(spatial as i32, None, *end, now);
+                self.on_frame(spatial as i32, None, layers.temporal as usize, *end, now);
             }
         }
         self.svc_base_rate.observe(layers.temporal, keyframe, time);
@@ -540,6 +587,7 @@ impl UpTrack {
             self.on_frame(
                 0,
                 None,
+                picture.temporal as usize,
                 picture.cumulative_bytes(picture.highest as usize),
                 now,
             );
@@ -548,6 +596,7 @@ impl UpTrack {
                 self.on_frame(
                     spatial,
                     None,
+                    picture.temporal as usize,
                     picture.cumulative_bytes(spatial as usize),
                     now,
                 );
@@ -646,11 +695,17 @@ impl UpTrack {
         }
         self.svc = !stream_spatial;
         if stream_spatial {
-            self.on_frame(0, None, payload_bytes, now);
+            self.on_frame(0, None, packet.temporal() as usize, payload_bytes, now);
         } else if per_spatial_packet {
             // Go only uses the aggregate DD tracker for declared MULTIPLE.
             // Unknown VP9 observes the packet's own spatial layer.
-            self.on_frame(i32::from(packet.spatial()), None, logical_rtp_bytes, now);
+            self.on_frame(
+                i32::from(packet.spatial()),
+                None,
+                packet.temporal() as usize,
+                logical_rtp_bytes,
+                now,
+            );
         } else {
             if start_dd_bitrate {
                 self.dd_bitrate_aggregated = true;
@@ -699,6 +754,9 @@ impl UpTrack {
                     }
                 } else if !std::mem::replace(&mut legacy_counted[spatial], true) {
                     layer.window_bytes = layer.window_bytes.saturating_add(payload_bytes as u64);
+                    if let Some(bytes) = layer.window_bytes_t.get_mut(temporal) {
+                        *bytes = bytes.saturating_add(payload_bytes as u64);
+                    }
                 }
             }
         }
@@ -1094,9 +1152,12 @@ impl UpTrack {
             self.bitrate_report_pending |= stat.dd_bitrates != rates;
             stat.dd_bitrates = rates;
         } else {
+            let rates = std::mem::take(&mut stat.window_bytes_t)
+                .map(|bytes| (bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64);
             let rate = (stat.window_bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
-            self.bitrate_report_pending |= stat.bitrate_bps != rate;
+            self.bitrate_report_pending |= stat.bitrate_bps != rate || stat.bitrate_bps_t != rates;
             stat.bitrate_bps = rate;
+            stat.bitrate_bps_t = rates;
         }
         stat.window_bytes = 0;
         self.bitrate_started_at[layer] = Some(now);
@@ -1143,36 +1204,40 @@ impl UpTrack {
         }
         for s in &mut self.stats {
             s.bitrate_bps = (s.window_bytes as f64 * 8.0 / elapsed) as u64;
+            s.bitrate_bps_t = std::mem::take(&mut s.window_bytes_t)
+                .map(|bytes| (bytes as f64 * 8.0 / elapsed) as u64);
             s.window_bytes = 0;
         }
         self.window_start = now;
         self.cost_completed_at = [Some(now); 3];
     }
 
-    pub(crate) fn bitrate_observation_for(
-        &self,
-        temporal_limit: u8,
-    ) -> crate::allocator::LayerBitrateObservation {
-        let dd_temporal_limit = self.dd_bitrate_aggregated.then_some(temporal_limit.min(3));
+    /// `StreamTrackerManager.getLayeredBitrateLocked` (`streamtrackermanager.go:491-524`)
+    /// for this source: the dependency-descriptor tracker reports the raw per-cell
+    /// rates it counted, the packet tracker reports each temporal cell accumulated with
+    /// the lower ones, and the subscriber ceiling is *not* applied here — Go clamps the
+    /// search, not the measurement (`forwarder.go:1137`, `:2524-2545`).
+    pub(crate) fn bitrate_observation(&self) -> crate::allocator::LayerBitrateObservation {
         let dd_active_layers = self
             .tracks_vp9_dd_activity()
             .then(|| std::array::from_fn(|spatial| self.vp9_dd_layer_active(spatial)));
         crate::allocator::LayerBitrateObservation {
             generation: self.cost_generation,
             completed_at: self.cost_completed_at,
-            dd_temporal_limit,
             dd_active_layers,
-            bitrates: std::array::from_fn(|spatial| match dd_temporal_limit {
-                Some(_) if dd_active_layers.is_some_and(|active| !active[spatial]) => 0,
-                // Fixed Go Forwarder.getOptimalBandwidthNeeded searches the
-                // highest measured temporal cell at or below the subscriber cap.
-                Some(limit) => self.stats[spatial].dd_bitrates[..=usize::from(limit)]
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&rate| rate > 0)
-                    .unwrap_or(0),
-                None => self.stats[spatial].bitrate_bps,
+            bitrates: std::array::from_fn(|spatial| {
+                // An inactive DD mask hides the layer's rate entirely, which is what
+                // makes a shrunk mask reallocate before the next report.
+                if self.dd_bitrate_aggregated
+                    && dd_active_layers.is_some_and(|active| !active[spatial])
+                {
+                    return [0; 4];
+                }
+                if self.dd_bitrate_aggregated {
+                    self.stats[spatial].dd_bitrates
+                } else {
+                    temporal_cumulative(self.stats[spatial].bitrate_bps_t)
+                }
             }),
         }
     }
@@ -1183,13 +1248,8 @@ impl UpTrack {
     }
 
     #[cfg(test)]
-    pub(crate) fn bitrate_observation(&self) -> crate::allocator::LayerBitrateObservation {
-        self.bitrate_observation_for(3)
-    }
-
-    #[cfg(test)]
     pub(crate) fn bitrates(&self) -> [u64; 3] {
-        self.bitrate_observation().bitrates
+        crate::allocator::spatial_costs(&self.bitrate_observation().bitrates)
     }
 
     /// Per-layer upstream PLI throttle (`rtc.pli_throttle`, §8.1). Returns the rid to
@@ -1648,7 +1708,7 @@ mod svc_tests {
         let now = Instant::now();
         let mut up = track(now);
         let generation = up.bitrate_observation().generation;
-        up.on_frame(0, None, 1000, now);
+        up.on_frame(0, None, 0, 1000, now);
         up.roll_bitrate_window(now + Duration::from_millis(499));
         assert!(
             up.bitrate_observation()
@@ -1662,7 +1722,7 @@ mod svc_tests {
             completed.completed_at,
             [Some(now + Duration::from_secs(1)); 3]
         );
-        assert_eq!(completed.bitrates, [8000, 0, 0]);
+        assert_eq!(completed.bitrates, [[8000, 0, 0, 0], [0; 4], [0; 4]]);
         assert_eq!(completed.generation, generation);
         let mut spec = up.spec.clone();
         spec.layers = up.layers.clone();
@@ -1680,17 +1740,53 @@ mod svc_tests {
         assert_eq!(up.bitrates(), [8000, 0, 0]);
     }
 
+    /// Go `StreamTracker.BitrateTemporalCumulative` (streamtracker.go:233-260): the
+    /// reported column is the cumulative prefix of the measured temporal cells, and the
+    /// first unmeasured cell clears every layer above it.
+    #[test]
+    fn temporal_cells_are_reported_as_cumulative_prefixes_with_a_gap_clearing_above() {
+        assert_eq!(temporal_cumulative([0; 4]), [0; 4]);
+        assert_eq!(temporal_cumulative([100, 0, 0, 0]), [100, 0, 0, 0]);
+        assert_eq!(
+            temporal_cumulative([100, 60, 30, 10]),
+            [100, 160, 190, 200],
+            "T2 is the rate of the stream through T2, not the rate of the T2 cell"
+        );
+        assert_eq!(temporal_cumulative([0, 80, 0, 0]), [0; 4]);
+        assert_eq!(temporal_cumulative([100, 0, 30, 0]), [100, 0, 0, 0]);
+    }
+
+    /// The producer half of the ladder: bytes land in the temporal cell they were sent
+    /// at, so a stream measured across two temporal layers prices two distinct steps.
+    #[test]
+    fn a_frame_charges_the_temporal_cell_it_was_sent_at() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.record_bitrate_bytes(0, 0, 5_000, now);
+        up.record_bitrate_bytes(0, 1, 3_000, now);
+        up.roll_bitrate_window(now + Duration::from_secs(1));
+        let observed = up.bitrate_observation().bitrates;
+        assert_eq!(observed[0], [40_000, 64_000, 0, 0]);
+        assert_eq!(crate::allocator::spatial_costs(&observed), [64_000, 0, 0]);
+    }
+
     #[test]
     fn same_sid_codec_rid_and_source_rebinding_clear_completed_old_measurements() {
         let now = Instant::now();
         let mut up = track(now);
         let sid = up.sid.clone();
         let mut cache = crate::allocator::LayerBitrateCache::default();
-        up.on_frame(0, None, 50_000, now);
+        up.on_frame(0, None, 0, 50_000, now);
         up.roll_bitrate_window(now + Duration::from_secs(1));
         let old = up.bitrate_observation();
         assert_eq!(
-            cache.resolve(&sid, old, [0; 3], now + Duration::from_secs(1))[0],
+            crate::allocator::spatial_costs(&cache.resolve(
+                &sid,
+                old,
+                [0; 3],
+                crate::layers::MAX_TEMPORAL,
+                now + Duration::from_secs(1),
+            ))[0],
             400_000
         );
         let changed = now + Duration::from_millis(1100);
@@ -1704,10 +1800,16 @@ mod svc_tests {
         );
         assert_eq!(up.bitrates(), [0; 3]);
         assert_eq!(
-            cache.resolve(&sid, up.bitrate_observation(), [80_000, 0, 0], changed)[0],
+            crate::allocator::spatial_costs(&cache.resolve(
+                &sid,
+                up.bitrate_observation(),
+                [80_000, 0, 0],
+                crate::layers::MAX_TEMPORAL,
+                changed,
+            ))[0],
             80_000
         );
-        up.on_frame(0, None, 10_000, changed);
+        up.on_frame(0, None, 0, 10_000, changed);
         up.roll_bitrate_window(now + Duration::from_millis(2100));
         assert_eq!(up.bitrates()[0], 80_000);
         let before_rid = up.bitrate_observation().generation;

@@ -6,6 +6,23 @@ use rtc_core::{
 use std::sync::Arc;
 use str0m::{media::Frequency, rtp::ExtensionValues};
 
+/// The subscriber-side cost read: a temporal cap of `MAX_TEMPORAL` is the shape a
+/// subscriber with no fps ceiling gets, which keeps the whole ladder on offer.
+fn resolve(
+    up: &UpTrack,
+    cache: &mut crate::allocator::LayerBitrateCache,
+    declared: [u64; 3],
+    at: Instant,
+) -> crate::allocator::CostMatrix {
+    cache.resolve(
+        &up.sid,
+        up.bitrate_observation(),
+        declared,
+        crate::layers::MAX_TEMPORAL,
+        at,
+    )
+}
+
 #[test]
 fn active_vp9_dd_mask_controls_layer_availability_and_reported_cost() {
     let start = Instant::now();
@@ -48,6 +65,7 @@ fn active_vp9_dd_mask_controls_layer_availability_and_reported_cost() {
         let tracks = [crate::allocator::AllocTrack {
             priority: crate::allocator::PRIORITY_DEFAULT,
             max_spatial: 2,
+            max_temporal: crate::layers::MAX_TEMPORAL,
             bitrates,
             exempt: false,
         }];
@@ -60,8 +78,8 @@ fn active_vp9_dd_mask_controls_layer_availability_and_reported_cost() {
             plan.allocated_bps
         );
     };
-    let active = warm.resolve(&up.sid, up.bitrate_observation(), declared, report);
-    assert_eq!(active, [8192, 8192, 0]);
+    let active = resolve(&up, &mut warm, declared, report);
+    assert_eq!(crate::allocator::spatial_costs(&active), [8192, 8192, 0]);
     check_plan("attached", active, 1);
 
     let shrunk = report + Duration::from_millis(1);
@@ -69,8 +87,8 @@ fn active_vp9_dd_mask_controls_layer_availability_and_reported_cost() {
     assert_eq!(up.available(shrunk), [true, false, false], "mask shrank");
     assert_eq!(up.bitrates()[1], 0, "inactive upper cost must be hidden");
     for cache in [&mut warm, &mut cold] {
-        let bitrates = cache.resolve(&up.sid, up.bitrate_observation(), declared, shrunk);
-        assert_eq!(bitrates, [8192, 0, 0]);
+        let bitrates = resolve(&up, cache, declared, shrunk);
+        assert_eq!(crate::allocator::spatial_costs(&bitrates), [8192, 0, 0]);
         check_plan("shrunk", bitrates, 0);
     }
 
@@ -79,7 +97,7 @@ fn active_vp9_dd_mask_controls_layer_availability_and_reported_cost() {
     assert_eq!(up.available(restored), [true, true, false], "mask restored");
     assert_eq!(up.bitrates()[1], upper_rate, "restore the completed cost");
     for cache in [&mut warm, &mut cold] {
-        let bitrates = cache.resolve(&up.sid, up.bitrate_observation(), declared, restored);
+        let bitrates = resolve(&up, cache, declared, restored);
         assert_eq!(
             bitrates, active,
             "a completed window remains eligible after the layer is reactivated"
