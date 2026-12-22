@@ -607,6 +607,15 @@ pub struct SubscribedAudioCodec {
     pub enabled: bool,
 }
 
+/// Subscriber's requested FlexFEC protection (Go `livekit.FECProtection`). The enum numbers are
+/// carried as sent: the SFU maps an unknown mode to disabled and an unknown level to unspecified
+/// (`pkg/sfu/downtrack_fec.go:199-213`), so the mapping must happen after transport decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FecProtection {
+    pub mode: i32,
+    pub level: i32,
+}
+
 /// Subscriber's requested settings for a subscribed track (adaptive stream / manual).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackSettings {
@@ -616,6 +625,9 @@ pub struct TrackSettings {
     pub height: u32,
     pub fps: u32,
     pub priority: u32,
+    /// `None` means the client omitted the field, which keeps the previous protection rather than
+    /// disabling it (`pkg/rtc/subscribedtrack_fec.go:28-31`).
+    pub fec: Option<FecProtection>,
 }
 
 impl Default for TrackSettings {
@@ -627,6 +639,7 @@ impl Default for TrackSettings {
             height: 0,
             fps: 0,
             priority: 0,
+            fec: None,
         }
     }
 }

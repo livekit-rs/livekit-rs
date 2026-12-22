@@ -710,6 +710,66 @@ impl MediaEngine {
         self.run(now);
     }
 
+    /// Go hands each media SSRC's reception reports to that track's FlexFEC loss history
+    /// (`pkg/sfu/downtrack.go:2192-2202`); the adaptive estimate needs the published dimensions of
+    /// the layer now forwarded (`pkg/sfu/downtrack_fec.go:249-280`), and an overhead that moved past
+    /// the threshold asks the allocator to reserve it again (`downtrack_fec.go:121-137`).
+    fn drain_fec_feedback(&mut self, tid: TransportId, now: Instant) {
+        let Self {
+            transports,
+            ups,
+            downs,
+            ..
+        } = self;
+        let Some(t) = transports.get_mut(&tid) else {
+            return;
+        };
+        if t.fec_send.is_empty() {
+            return;
+        }
+        // The flow is keyed by the media SSRC str0m sends with, so the down track is found through
+        // the bound sender rather than by `mid` alone.
+        let mut bound: Vec<(u32, usize)> = Vec::new();
+        {
+            let mut direct = t.rtc.direct_api();
+            for (di, d) in downs.iter() {
+                if d.transport != Some(tid) || !d.is_video() {
+                    continue;
+                }
+                let Some(mid) = d.mid else {
+                    continue;
+                };
+                if let Some(stream) = direct.stream_tx_by_mid(mid, None) {
+                    bound.push((*stream.ssrc(), di));
+                }
+            }
+        }
+        let dims = |media: u32| -> (u32, u32) {
+            let Some(&(_, di)) = bound.iter().find(|(ssrc, _)| *ssrc == media) else {
+                return (0, 0);
+            };
+            let Some(d) = downs.get(di) else {
+                return (0, 0);
+            };
+            if d.current < 0 {
+                return (0, 0);
+            }
+            let Some(up) = ups.get(d.up) else {
+                return (0, 0);
+            };
+            let quality = crate::layers::quality_for_spatial(&up.layers, d.current);
+            up.layers
+                .iter()
+                .find(|layer| layer.quality == quality)
+                .map(|layer| (layer.width, layer.height))
+                .unwrap_or((0, 0))
+        };
+        let dirty = t.drain_fec_reports(dims);
+        if dirty {
+            self.allocate_transport(tid, now);
+        }
+    }
+
     pub fn handle_datagram(&mut self, d: Datagram<'_>) {
         tracing::trace!(transport = %d.transport, proto = ?d.proto, source = %d.source,
             destination = %d.destination, len = d.data.len(), first_octet = d.data.first(),
@@ -745,6 +805,7 @@ impl MediaEngine {
         // FlexFEC recoveries have to land before this datagram's outputs are polled, so that a
         // recovered sequence number is already out of the NACK list when str0m builds RTCP.
         t.drain_fec(now);
+        self.drain_fec_feedback(d.transport, now);
         self.mark_dirty(d.transport);
         self.run(now);
     }
@@ -981,7 +1042,7 @@ impl MediaEngine {
                     transport: tid,
                 });
             }
-            std::mem::take(&mut t.remote_allocation_dirty)
+            std::mem::take(&mut t.remote_allocation_dirty) | std::mem::take(&mut t.fec_alloc_due)
         } else {
             false
         };

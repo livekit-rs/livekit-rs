@@ -3321,6 +3321,7 @@ dependencies = [
  "rtc-crypto",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "str0m",
  "str0m-proto",
  "thiserror",

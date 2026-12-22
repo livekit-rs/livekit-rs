@@ -28,3 +28,6 @@ serde.workspace = true
 
 # Exact vendored pacer private tests use the already locked test-only RNG.
 fastrand = "=2.5.0"
+# The sealed sender corpus carries a SHA-256 prefix per media plan and per rate table, so the
+# replay can tell a wrong wire rebuild from a wrong encoder.
+sha2.workspace = true

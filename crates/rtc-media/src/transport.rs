@@ -160,6 +160,28 @@ pub(crate) struct Transport {
     /// Cumulative FlexFEC counters of this transport, the Go equivalent of
     /// `rtpStats.UpdateFEC` per feed (`pkg/sfu/buffer/buffer_base.go:1195-1202`).
     pub fec_stats: crate::flexfec::FecStats,
+    /// Repair streams this server offered per sending video m-line, as `(media, repair, pt)`.
+    /// Go has pion allocate the FEC SSRC when the flexfec-03 codec is registered
+    /// (`pkg/rtc/mediaengine.go:139-147`) and reports it back through the transceiver; str0m has no
+    /// flexfec-03 codec, so the pair is minted while the offer text is munged and applied at bind.
+    /// An entry survives a renegotiation (the repair SSRC must not move under a live encoder) and
+    /// is dropped when its section stops offering protection.
+    pub fec_send_offers: HashMap<Mid, crate::sdp_munge::FecSendDecl>,
+    /// flexfec-03 payload types the peer accepted per m-line, i.e. Go's
+    /// `negotiatedCodecParameters` gate in `bindFEC` (`pkg/sfu/downtrack_fec.go:38-40`).
+    pub fec_send_answered: HashMap<Mid, u8>,
+    /// The live send-side flow of each protected media SSRC: encoder, loss history and the
+    /// protection the subscriber asked for. Go keeps this on the `DownTrack`
+    /// (`pkg/sfu/downtrack_fec.go:29-52`); a media SSRC is stable across the renegotiations of one
+    /// track, which is the same lifetime.
+    pub fec_send: HashMap<u32, crate::fec_send_flow::FecSendFlow>,
+    /// Repair sequence state saved when a flow closed, i.e. Go's `d.fecState`
+    /// (`pkg/sfu/downtrack_fec.go:71-79`). Keyed by media SSRC, so a rebind of the same stream
+    /// continues its sequence space and a new stream does not inherit one.
+    pub fec_send_states: HashMap<u32, crate::flexfec_tx::EncoderState>,
+    /// A protected flow's reserved overhead moved, i.e. Go's pending `OnSubscriptionChanged`
+    /// (`pkg/sfu/downtrack_fec.go:135-137`). Consumed by the drive that produced it.
+    pub fec_alloc_due: bool,
     pub queued_remote_candidates: Vec<Candidate>,
 
     // ---- connection ----
@@ -379,6 +401,11 @@ impl Transport {
             fec_pairs: Default::default(),
             fec_flows: Default::default(),
             fec_stats: Default::default(),
+            fec_send_offers: Default::default(),
+            fec_send_answered: Default::default(),
+            fec_send: Default::default(),
+            fec_send_states: Default::default(),
+            fec_alloc_due: false,
             queued_remote_candidates: Vec::new(),
             connected: false,
             established_reported: false,
@@ -656,6 +683,279 @@ impl Transport {
         }
     }
 
+    /// Protect the primary media str0m wrote since the last call and queue the repairs it produced.
+    /// Returns whether anything joined the queue.
+    ///
+    /// Go protects inside the pacer write (`pkg/sfu/pacer/base.go:84-136`), so a repair immediately
+    /// follows the media of its group; the drive calls this after each transmit and the next poll
+    /// writes the repairs before anything else is due.
+    pub(crate) fn drain_fec_send(&mut self) -> bool {
+        if self.fec_send.is_empty() || !self.rtc.is_alive() {
+            return false;
+        }
+        let samples = self.rtc.take_fec_send_samples();
+        if samples.is_empty() {
+            return false;
+        }
+        let now = rtc_core::util::unix_ns();
+        let mut repairs = Vec::new();
+        for flow in self.fec_send.values_mut() {
+            repairs.extend(flow.protect(&samples, now));
+            if flow.take_alloc_due() {
+                self.fec_alloc_due = true;
+            }
+        }
+        if repairs.is_empty() {
+            return false;
+        }
+        self.rtc.push_fec_repairs(repairs);
+        true
+    }
+
+    /// Tell a flow that a packet of the frame at this timestamp left, whether the frame is a key
+    /// frame, and which spatial layer the munger now forwards. Go reads `IsKeyFrame` off the packet
+    /// handed to the pacer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence numbers inside
+    /// its send stream, so the write site reports the frame identity instead and the flow matches it
+    /// back by timestamp. A layer that moved on the packet path re-attributes the overhead
+    /// (`downtrack.go:1252-1254`).
+    pub(crate) fn note_fec_frame(
+        &mut self,
+        mid: Mid,
+        timestamp: u32,
+        key_frame: bool,
+        spatial: i32,
+    ) {
+        if self.fec_send.is_empty() {
+            return;
+        }
+        let Some(media) = self.fec_send_offers.get(&mid).map(|d| d.media) else {
+            return;
+        };
+        if let Some(flow) = self.fec_send.get_mut(&media) {
+            flow.note_frame(timestamp, key_frame);
+            flow.set_measurement_layer(spatial);
+            if flow.take_alloc_due() {
+                self.fec_alloc_due = true;
+            }
+        }
+    }
+
+    /// Bind a subscriber's send-side FlexFEC flow for one m-line, i.e. Go's `bindFEC`
+    /// (`pkg/sfu/downtrack_fec.go:29-52`) plus the pacer's view of it. Nothing happens unless the
+    /// offer declared a repair stream, the peer answered with the flexfec-03 codec, and the live
+    /// sender still has the SSRC the offer named; that mirrors pion refusing a pair whose FEC SSRC
+    /// is zero (`pkg/sfu/downtrack.go:872-874`).
+    ///
+    /// Returns the media SSRC that is now protected, so the caller can book the overhead.
+    pub(crate) fn bind_fec_send(
+        &mut self,
+        mid: Mid,
+        mode: rtc_core::config::FeedbackMode,
+        protection: crate::flexfec_tx::Protection,
+        measurement_layer: i32,
+    ) -> Option<u32> {
+        let decl = *self.fec_send_offers.get(&mid)?;
+        let answered = *self.fec_send_answered.get(&mid)?;
+        if answered != decl.pt {
+            // The peer answered with a different type than the offer carried (a renegotiated
+            // section, or a type it invented): protecting on the offered type would send repairs a
+            // decoder keyed elsewhere cannot match.
+            return None;
+        }
+        let media = self
+            .rtc
+            .direct_api()
+            .stream_tx_by_mid(mid, None)
+            .map(|s| *s.ssrc())?;
+        if media != decl.media {
+            tracing::debug!(transport = %self.spec.id, %mid, media, offered = decl.media, "flexfec sender ssrc moved");
+            return None;
+        }
+        // Go freezes the ids off the sender's negotiated header extensions (`pkg/sfu/downtrack.go:876-930`):
+        // `absSendTimeExtID` and `transportWideExtID` under their own bandwidth-estimation gates, plus the
+        // negotiated transport-cc id recorded whether or not anything writes it. Here the writer is str0m
+        // rather than Go's pacer, so abs-send-time follows str0m's own condition
+        // (`vendor/str0m/src/streams/send.rs:903`): a stream that participates in estimation stamps it
+        // whenever the section negotiated it. Protecting a stamped value instead of zeros would leave the
+        // receiver unable to match the packet it recovers, because a FlexFEC receiver zeroes both mutable
+        // entries of a media packet before comparing (`pkg/sfu/pacer/base.go:96-104`).
+        let exts = self
+            .rtc
+            .media(mid)
+            .map(|m| m.remote_extmap().clone())
+            .unwrap_or_else(str0m::rtp::ExtensionMap::empty);
+        let estimated = self
+            .rtc
+            .direct_api()
+            .stream_tx_by_mid(mid, None)
+            .is_some_and(|s| s.bwe_participating());
+        let negotiated_twcc = exts
+            .id_of(str0m::rtp::Extension::TransportSequenceNumber)
+            .unwrap_or(0);
+        let mut cfg = crate::fec_send_flow::FecSendCfg {
+            media,
+            repair: decl.repair,
+            payload_type: decl.pt,
+            abs_send_time_ext_id: 0,
+            twcc_ext_id: 0,
+            fec_twcc_ext_id: negotiated_twcc,
+        };
+        if estimated {
+            cfg.abs_send_time_ext_id = exts
+                .id_of(str0m::rtp::Extension::AbsoluteSendTime)
+                .unwrap_or(0);
+        }
+        if mode == rtc_core::config::FeedbackMode::InterceptorEstimate {
+            cfg.twcc_ext_id = negotiated_twcc;
+        }
+        // Go: `bindFEC` closes whatever the previous binding left first, so its sequence state is
+        // saved before the new encoder seeds from it (`pkg/sfu/downtrack_fec.go:31`).
+        self.close_fec_send(media);
+        let seed = self.fec_send_states.get(&media).copied();
+        let flow = crate::fec_send_flow::FecSendFlow::new(
+            cfg,
+            seed,
+            protection,
+            measurement_layer,
+            rtc_core::util::unix_ns(),
+        );
+        self.fec_send.insert(media, flow);
+        self.sync_fec_send_pair(media);
+        Some(media)
+    }
+
+    /// Keep str0m's declared pair in step with the flow that consumes it: while protection is off,
+    /// Go's `getActiveFECEncoder` returns nil, so the media never reaches an encoder at all
+    /// (`pkg/sfu/downtrack.go:1139`). Undeclaring drops the queued samples of a stream that just
+    /// stopped being protected.
+    pub(crate) fn sync_fec_send_pair(&mut self, media: u32) {
+        let Some(flow) = self.fec_send.get(&media) else {
+            self.rtc.clear_fec_send_pair(media.into());
+            return;
+        };
+        if !flow.enabled() {
+            if self.rtc.fec_send_pair(media.into()).is_some() {
+                self.rtc.clear_fec_send_pair(media.into());
+            }
+            return;
+        }
+        let cfg = *flow.cfg();
+        if self.rtc.fec_send_pair(media.into())
+            == Some(str0m::FecSendPair {
+                media: cfg.media.into(),
+                repair: cfg.repair.into(),
+                payload_type: cfg.payload_type.into(),
+                twcc_ext_id: cfg.twcc_ext_id,
+            })
+        {
+            return;
+        }
+        self.rtc.set_fec_send_pair(
+            cfg.media.into(),
+            cfg.repair.into(),
+            cfg.payload_type.into(),
+            cfg.twcc_ext_id,
+        );
+    }
+
+    /// Stop protecting a stream for good, saving the repair sequence state the next bind of the
+    /// same media SSRC seeds from. Go closes the encoder and stores `d.fecState`
+    /// (`pkg/sfu/downtrack_fec.go:71-79`).
+    pub(crate) fn close_fec_send(&mut self, media: u32) {
+        let Some(mut flow) = self.fec_send.remove(&media) else {
+            return;
+        };
+        let state = flow.close();
+        self.fec_send_states.insert(media, state);
+        self.rtc.clear_fec_send_pair(media.into());
+    }
+
+    /// The media SSRC currently protected for `mid`, following the offered declaration. A stream
+    /// whose sender is already gone is still closed under the key its flow was bound with.
+    pub(crate) fn fec_media(&mut self, mid: Mid) -> Option<u32> {
+        let decl = *self.fec_send_offers.get(&mid)?;
+        Some(
+            self.rtc
+                .direct_api()
+                .stream_tx_by_mid(mid, None)
+                .map_or(decl.media, |stream| *stream.ssrc()),
+        )
+    }
+
+    /// Apply one subscriber's protection request to its own flow, returning whether it changed.
+    /// Go re-runs allocation for the track whose protection moved
+    /// (`pkg/sfu/downtrack_fec.go:216-240`), which the caller does through the allocator.
+    pub(crate) fn set_fec_protection(
+        &mut self,
+        mid: Mid,
+        protection: crate::flexfec_tx::Protection,
+    ) -> bool {
+        let Some(media) = self.fec_media(mid) else {
+            return false;
+        };
+        let Some(flow) = self.fec_send.get_mut(&media) else {
+            return false;
+        };
+        if !flow.set_protection(protection) {
+            return false;
+        }
+        self.sync_fec_send_pair(media);
+        true
+    }
+
+    /// Go: `getLayeredBitrateWithFEC` asks the live encoder for the repair percent of each spatial
+    /// layer, which is the measured overhead on the forwarded one and the configured percent on the
+    /// others (`pkg/sfu/downtrack_fec.go:162-180`). A track with no flow reserves nothing.
+    pub(crate) fn fec_overhead_percents(&mut self, mid: Mid) -> [u32; 3] {
+        let Some(media) = self.fec_media(mid) else {
+            return [0; 3];
+        };
+        let Some(flow) = self.fec_send.get(&media) else {
+            return [0; 3];
+        };
+        [
+            flow.percent_for_layer(0),
+            flow.percent_for_layer(1),
+            flow.percent_for_layer(2),
+        ]
+    }
+
+    /// Drain one str0m reception-report block per protected media SSRC into the adaptive loss
+    /// history of its flow, and report whether any flow now wants a re-allocation because its
+    /// measured repair overhead moved.
+    ///
+    /// Go feeds every block of a report matching the track SSRC into `d.fecLoss` and then recomputes
+    /// adaptive protection with the current RTT and the forwarded layer's dimensions
+    /// (`pkg/sfu/downtrack.go:2192-2205`); the overhead is what triggers the allocation pass
+    /// (`downtrack_fec.go:112-118`).
+    pub(crate) fn drain_fec_reports(&mut self, mut dims: impl FnMut(u32) -> (u32, u32)) -> bool {
+        let reports = self.rtc.take_receiver_report_counters();
+        if reports.is_empty() {
+            return false;
+        }
+        let rtt = self.rtt.map(|d| d.as_nanos() as i64).unwrap_or(0);
+        let now = rtc_core::util::unix_ns();
+        let mut dirty = false;
+        for report in &reports {
+            let media = report.ssrc;
+            let Some(flow) = self.fec_send.get_mut(&media) else {
+                continue;
+            };
+            let (width, height) = dims(*media);
+            if flow.on_receiver_report(
+                report.extended_highest,
+                report.cumulative_lost,
+                rtt,
+                width,
+                height,
+                now,
+            ) {
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
     /// Drain str0m output until it reports a future timeout: transmits go straight to
     /// the socket layer, events are queued for the engine (processed after the drain,
     /// so this `Rtc` is at rest before any cross-transport mutation). When str0m's
@@ -702,6 +1002,10 @@ impl Transport {
                             t.destination,
                             &t.contents,
                         );
+                        // Go protects inside the pacer write, so a group's repairs leave right
+                        // behind the media that completed them (`pkg/sfu/pacer/base.go:84-136`).
+                        // The repair queue is drained by the next `poll_output` of this same loop.
+                        self.drain_fec_send();
                     }
                     Ok(Output::Event(e)) => sink.push_back((id, e)),
                     Ok(Output::Timeout(t)) => break Some(t),

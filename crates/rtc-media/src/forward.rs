@@ -194,6 +194,15 @@ impl MediaEngine {
         let Some(d) = self.downs.remove(di) else {
             return;
         };
+        // Go's unbind path closes the FlexFEC encoder so its repair sequence state is saved for the
+        // next bind of this track (`pkg/sfu/downtrack.go:746-752`).
+        if let (Some(tid), Some(mid)) = (d.transport, d.mid) {
+            if let Some(t) = self.transports.get_mut(&tid) {
+                if let Some(media) = t.fec_media(mid) {
+                    t.close_fec_send(media);
+                }
+            }
+        }
         self.down_by_key
             .remove(&(d.spec.subscriber.clone(), d.spec.track_sid.clone()));
         if let Some(u) = self.ups.get_mut(d.up) {
@@ -381,7 +390,7 @@ impl MediaEngine {
 
     /// Settings were applied (immediately or after the debounce).
     pub(crate) fn on_settings_applied(&mut self, di: usize, now: Instant) {
-        let ui = {
+        let (ui, fec_alloc) = {
             let Self {
                 ups,
                 downs,
@@ -394,6 +403,24 @@ impl MediaEngine {
             let Some(d) = downs.get_mut(di) else { return };
             let Some(up) = ups.get_mut(d.up) else { return };
             let was_stopped = d.current < 0;
+            // Go applies the subscriber's protection before the mute/layer changes, and only when
+            // the settings actually carry an FEC message (`pkg/rtc/subscribedtrack.go:411-414`).
+            // A live encoder additionally asks for a re-allocation
+            // (`pkg/sfu/downtrack_fec.go:225-240`).
+            let mut fec_alloc: Option<TransportId> = None;
+            if let Some(fec) = d.settings.fec {
+                let protection = crate::fec_send_flow::protection_from_proto(fec.mode, fec.level);
+                if protection != d.fec_protection {
+                    d.fec_protection = protection;
+                    if let (Some(tid), Some(mid)) = (d.transport, d.mid) {
+                        if let Some(t) = transports.get_mut(&tid) {
+                            if t.set_fec_protection(mid, protection) {
+                                fec_alloc = Some(tid);
+                            }
+                        }
+                    }
+                }
+            }
             d.apply_settings_layers(&up.layers);
             d.subscriber_temporal_limit(up, d.max_spatial);
             tracing::debug!(
@@ -431,9 +458,14 @@ impl MediaEngine {
                     now,
                 );
             }
-            d.up
+            (d.up, fec_alloc)
         };
         self.update_dynacast(ui, now);
+        // Go's `OnSubscriptionChanged` from a protection change re-runs the allocation for the
+        // transport whose reserved repair overhead moved.
+        if let Some(tid) = fec_alloc {
+            self.allocate_transport(tid, now);
+        }
     }
 
     /// Publisher layers changed (bind / spec update): re-derive subscriber max layers.
@@ -986,6 +1018,10 @@ impl MediaEngine {
                     },
                 };
                 if written {
+                    // The send-side encoder reads the frame flag off the packet, which Go gets from
+                    // the forwarding layer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence
+                    // numbers inside its send stream, so the identity travels by RTP timestamp.
+                    t.note_fec_frame(mid, rtp_time.numer() as u32, keyframe, d.current);
                     let reference = if let Some(svc) = svc {
                         svc.ends.iter().position(Option::is_some).map(|s| s as i32)
                     } else if up.svc {
@@ -1974,9 +2010,24 @@ impl MediaEngine {
                             }
                         }
                         let obs = u.bitrate_observation();
-                        let resolved =
+                        let mut resolved =
                             t.layer_bitrates
                                 .resolve(&u.sid, obs, declared, temporal_cap, now);
+                        // Go reserves the repair overhead on every allocator input of the track, so
+                        // a protected ladder costs more than the encoder's media rate
+                        // (`pkg/sfu/downtrack_fec.go:162-180`).
+                        if let Some(mid) = d.mid {
+                            for (spatial, percent) in
+                                t.fec_overhead_percents(mid).into_iter().enumerate()
+                            {
+                                if percent == 0 {
+                                    continue;
+                                }
+                                for temporal in resolved[spatial].iter_mut() {
+                                    *temporal += *temporal * u64::from(percent) / 100;
+                                }
+                            }
+                        }
                         cost_dbg.push((
                             allocator::spatial_costs(&obs.bitrates),
                             declared,

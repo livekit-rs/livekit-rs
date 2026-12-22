@@ -994,6 +994,7 @@ impl MediaEngine {
         }
         self.apply_queued_candidates(tid, now);
         self.note_remote_red_pts(tid, sdp);
+        self.note_fec_answered(tid, sdp);
 
         // Down tracks of the answered offer are now negotiated.
         let offered: Vec<Mid> = self
@@ -1092,7 +1093,29 @@ impl MediaEngine {
             mid: mid.to_string(),
         });
         self.bind_receiver_report_source(di);
+        self.bind_fec_send_track(di);
         self.update_dynacast(up, now);
+    }
+
+    /// Go: `bindFEC` for the track's transceiver (`pkg/sfu/downtrack_fec.go:29-52`), which runs on
+    /// every bind and replaces any encoder the previous one left. A flow only appears where this
+    /// server offered a repair stream and the peer answered with the codec; the protection is the one
+    /// the subscriber last asked for, which is normally disabled until it says otherwise.
+    fn bind_fec_send_track(&mut self, di: usize) {
+        let Some(d) = self.downs.get(di) else {
+            return;
+        };
+        if !d.is_video() {
+            return;
+        }
+        let (Some(tid), Some(mid)) = (d.transport, d.mid) else {
+            return;
+        };
+        let (protection, layer) = (d.fec_protection, d.current);
+        let mode = self.cfg.rtc.congestion_control.effective_feedback_mode();
+        if let Some(t) = self.transports.get_mut(&tid) {
+            t.bind_fec_send(mid, mode, protection, layer);
+        }
     }
 
     /// Keep negotiated RED available for a RED source. Active encoding of
@@ -1146,6 +1169,19 @@ impl MediaEngine {
         }
         for (mid, pts) in advertised {
             t.remote_red_pts.entry(mid).or_insert(pts);
+        }
+    }
+
+    /// Record the flexfec-03 payload types a peer accepted per video m-line. Go reads the same
+    /// facts out of the transceiver's negotiated codec list when it binds a track
+    /// (`pkg/sfu/downtrack_fec.go:33-41`), and a subscriber that answers without the type never gets
+    /// a repair stream. A later description replaces the type, since that is what pion renegotiates.
+    fn note_fec_answered(&mut self, tid: TransportId, sdp: &str) {
+        let Some(t) = self.transports.get_mut(&tid) else {
+            return;
+        };
+        for (mid, pt) in sdp_munge::video_flexfec_pts(sdp) {
+            t.fec_send_answered.insert(Mid::from(mid.as_str()), pt);
         }
     }
 
@@ -1282,6 +1318,7 @@ impl MediaEngine {
             down_by_mid,
             events,
             dirty,
+            cfg,
             ..
         } = self;
         let Some(t) = transports.get_mut(&tid) else {
@@ -1407,12 +1444,40 @@ impl MediaEngine {
             return;
         };
 
-        let sdp = sdp_munge::map_sections(&offer.to_sdp_string(), |mid_str, sec| {
+        // Registering flexfec-03 in the subscriber media engine is what makes pion allocate a
+        // repair SSRC per video sender and write `a=ssrc-group:FEC-FR` into the offer
+        // (`pkg/rtc/mediaengine.go:139-147`, `pkg/rtc/transport.go:364-372`). str0m has no codec
+        // slot for the type, so the group is munged here and the numbers are remembered for the
+        // bind; an existing declaration for the mid survives so a renegotiation does not move the
+        // repair sequence space out from under a live encoder.
+        let protect_video = cfg.rtc.flexfec.downstream_enabled;
+        let offer_text = offer.to_sdp_string();
+        let mut used_ssrcs: std::collections::HashSet<u32> =
+            sdp_munge::sdp_ssrcs(&offer_text).into_iter().collect();
+        let mut fec_declared: Vec<(Mid, sdp_munge::FecSendDecl)> = Vec::new();
+        let sdp = sdp_munge::map_sections(&offer_text, |mid_str, sec| {
             let mid = Mid::from(mid_str?);
             let d = downs.get(*down_by_mid.get(&(tid, mid))?)?;
+            if d.is_video() && protect_video {
+                let mint = || loop {
+                    let mut b = [0u8; 4];
+                    rtc_core::util::fill_random(&mut b);
+                    let ssrc = u32::from_be_bytes(b);
+                    if ssrc != 0 && used_ssrcs.insert(ssrc) {
+                        break ssrc;
+                    }
+                };
+                if let Some((munged, decl)) = sdp_munge::offer_fec_send(sec, mint) {
+                    fec_declared.push((mid, decl));
+                    return Some(munged);
+                }
+            }
             let stereo = !d.is_video() && ups.get(d.up).is_some_and(|u| u.spec.stereo);
             stereo.then(|| sdp_munge::add_opus_sprop_stereo(sec))
         });
+        for (mid, decl) in fec_declared {
+            t.fec_send_offers.insert(mid, decl);
+        }
         let trickle_only =
             !t.spec.one_shot && (!t.local_description_sent || restart_ufrag.is_some());
 

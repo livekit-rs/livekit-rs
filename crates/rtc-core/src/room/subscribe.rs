@@ -552,20 +552,27 @@ impl Room {
                 if !sub.desired {
                     sub.keep_until = Some(now + Duration::from_secs(60));
                 }
-                p.track_settings.insert(t.clone(), settings.clone());
+                let mut merged = settings.clone();
+                if merged.fec.is_none() {
+                    // Go merges the optional FEC field with the settings it cached for this track
+                    // before storing the update, so an update that omits it keeps the previous
+                    // protection (`pkg/rtc/subscribedtrack_fec.go:22-33`).
+                    merged.fec = p.track_settings.get(&t).and_then(|s| s.fec);
+                }
+                p.track_settings.insert(t.clone(), merged.clone());
                 if p.subscriptions
                     .get(&t)
                     .is_some_and(|s| s.requested || s.closing)
                 {
-                    to_media.push(t);
+                    to_media.push((t, merged));
                 }
             }
         }
-        for t in to_media {
+        for (t, settings) in to_media {
             self.media(MediaCommand::UpdateTrackSettings {
                 subscriber: sid.clone(),
                 track_sid: t,
-                settings: settings.clone(),
+                settings,
             });
         }
     }

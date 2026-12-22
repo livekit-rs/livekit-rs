@@ -1381,11 +1381,59 @@ accounting. That cap test paid for itself: the first draft indexed the counter w
 failed `left: [1, 0], right: [0, 1]` - which would have charged every audio cap to the
 video metric.
 
+## Downstream FlexFEC-03 repair-stream egress (SPEC-0079 U1d)
+
+`flexfec-repair-stream-ingest.patch` (#70) moved the upstream receive seam in. Its downlink
+counterpart, `flexfec-repair-stream-egress.patch`, gives the media engine the outbound half of a
+FlexFEC-03 flow, because upstream str0m has no way to write a second SSRC on an existing m-line:
+`Session::poll_packet_on` only emits packets a negotiated send stream produced, and the SRTP
+context is keyed by the caller's extended sequence number rather than by SSRC. Go needs nothing of
+the sort - the pacer hands the media packet to `WriteRTP` and then hands the encoder output to
+`b.SendPacket` through the *same* writer, so a repair inherits the sender's real abs-send-time and
+transport-wide sequence number and immediately follows the group it protects
+(`pkg/sfu/pacer/base.go:78-146`).
+
+The seam is three queues plus one write path. `Rtc::set_fec_send_pair`/`clear_fec_send_pair`
+declare a media/repair SSRC pair with the negotiated transport-wide id (crates/rtc-media/src/
+transport.rs:847, frozen by `bind_fec_send` from the m-line's negotiated extension map exactly like
+`d.absSendTimeExtID`/`d.transportWideExtID`/`d.fecTransportWideExtID` at
+`pkg/sfu/downtrack.go:871-936`); `poll_write_stream` copies the cleartext wire of each *primary,
+non-padding* media packet out for a declared pair only, which is the `p.FEC != nil && written > 0 &&
+!p.IsRTX && !p.IsProbe` condition at `base.go:89`; `Rtc::push_fec_repairs` accepts whole repair
+packets the engine built (the engine reserves the extension entries and zeroes them, mirroring the
+`zeroHeaderExtension` pair before `Encode`), and `poll_fec_repair` stamps a real send time and a
+real transport-wide counter into those entries, protects with the repair stream's own SRTP index,
+registers the TWCC packet, charges the media m-line's pacer budget, counts the bytes as media-plane
+egress and emits the datagram after any pending feedback and before any media. Adaptive protection
+also reads the cumulative counters of *every* report block of a protected sender
+(`pkg/sfu/downtrack.go:2187-2206`), which is a separate observation from the RTT telemetry gates -
+Go's `DownTrack` collects it on a peer connection that may not have RTT reporting enabled at all -
+so `take_receiver_report_counters` is gated on `fec_egress.has_pair()` alone.
+
+Chain position 71 of 71. The gate exits `0` with `sequential_patch_count` 71 and
+`exact_file_count` 60 (`src/fec_egress.rs` is the only new file; `src/lib.rs` and `src/session.rs`
+were already patched) and reports `reconstructed_sha256 == vendored_sha256` for all three. The
+input tree manifest stays `131b4880f6f3a632601f1473ae5536a03f47d62fff4222824b8ce17cda1c0224`: no new
+published input was needed, and the gate's `source_sha256` is again a receipt-time value that cannot
+be sealed in the manifest it hashes. Single-patch ablation - the two HEAD blobs plus deleting
+`src/fec_egress.rs`, which reproduces the declared `base_files` byte-for-byte - makes the gate exit
+`1` with `FileNotFoundError` on that file, `cargo check --locked -p rtc-media` stop with 11 errors
+(`E0432` for `str0m::FecSendSample`, `E0422` for `str0m::FecSendPair`, nine `E0599` for
+`Rtc::{set_fec_send_pair, clear_fec_send_pair, fec_send_pair, take_fec_send_samples,
+push_fec_repairs, take_receiver_report_counters}`), and the vendor leg drop from 894 to 890
+passed; restoring the patch is byte-identical and both legs return to `894 passed; 0 failed` and
+exit `0`. Logs: `~/Library/Caches/livekit-artifacts/flexfec-send-loopback-20261223/ablate/`.
+Acceptance of what the seam is *for* lives above the vendor tree: the three
+`regression::flexfec_send` tests (a real subscriber offer over a loopback UDP pair, an injected
+loss recovered from the repair datagrams, and the unprotected control), plus the sealed Go decoder
+leg over the cleared pacer bytes the flow records.
+
 ## C108/C109/C111/C112/C114 retention receipts
 
-The vendor chain is sixty-nine sequential patches over fifty-eight changed files on top of
-`algesten/str0m 0.24.1 @ 8c4c5284cb11b1e3c82962639cda5b3e95af73e8`.
-`python3 scripts/check-str0m-reconstruction.py` on the finalized tree exits `0` with
+The vendor chain is seventy-one sequential patches over sixty changed files on top of
+`algesten/str0m 0.24.1 @ 8c4c5284cb11b1e3c82962639cda5b3e95af73e8`. The sixty-nine-patch,
+fifty-eight-file tree that the SPEC-0079 U1d commit carried was finalized as:
+`python3 scripts/check-str0m-reconstruction.py` exits `0` with
 `status: PASS`, `original_file_count: 257`, `exact_file_count: 58`, a
 `source_sha256` of `68c739d42571e4d19d5ea674019ea8bbe8bd678c228ed6f59fc8e4723621cb08`, the
 digest of the `SOURCE.json` the U1d commit carries (that field hashes the manifest, so it is
@@ -1888,6 +1936,7 @@ C112-b), `periodic-alr-demand-policy.patch` and `periodic-alr-reset-cooldown.pat
 | 68 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
 | 69 | `rtx-budget-newest-first-retransmit-cap.patch` | `rtx_budget_newest_first_retransmit_cap` | IMPLEMENTED |
 | 70 | `flexfec-repair-stream-ingest.patch` | `flexfec_repair_stream_ingest` | IMPLEMENTED |
+| 71 | `flexfec-repair-stream-egress.patch` | `flexfec_repair_stream_egress` | IMPLEMENTED |
 
 * 7 entries still carry a not-compiled status while their patch sits in the chain
   above (`ice_nomination_acceptance_waits`, `vp9_temporal_component_packetization`, `vp9_original_reference_translation`, `actual_transport_fallback_observations`, `selected_ice_last_received_observation`, `selected_ice_receive_lifetime_and_restart_epochs`, `selected_ice_timeout_duration_qualification`). Those labels predate the current chain, so each needs a human

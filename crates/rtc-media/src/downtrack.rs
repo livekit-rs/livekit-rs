@@ -113,6 +113,10 @@ pub(crate) struct DownTrack {
     pub(crate) one_dd: crate::av1::OneSelector,
     pub(crate) dd_fallback: crate::dd_fallback::Selector,
     pub red_disabled: bool,
+    /// The subscriber's requested downlink protection, kept whether or not an encoder exists.
+    /// Go: `d.fecProtection` (`pkg/sfu/downtrack_fec.go:186-212`), which `bindFEC` applies to each
+    /// new encoder and `SetFECProtection` stores before touching a live one.
+    pub fec_protection: crate::flexfec_tx::Protection,
 
     // settings
     pub settings: TrackSettings,
@@ -186,6 +190,14 @@ impl DownTrack {
                 settings.disabled = false;
             }
         }
+        // Go runs `applySettings` for the cached subscription settings as soon as the down track
+        // exists (`pkg/rtc/subscribedtrack.go:246`), so protection that arrived before the bind is
+        // already in force at creation.
+        let spec_fec_protection = settings
+            .fec
+            .map_or_else(crate::flexfec_tx::Protection::default, |fec| {
+                crate::fec_send_flow::protection_from_proto(fec.mode, fec.level)
+            });
         Self {
             sub_muted: settings.disabled,
             settings,
@@ -205,6 +217,10 @@ impl DownTrack {
             one_dd: Default::default(),
             dd_fallback: Default::default(),
             red_disabled: false,
+            // Go runs `applySettings` for the cached subscription settings as soon as the down
+            // track exists (`pkg/rtc/subscribedtrack.go:246`), so protection that arrived before
+            // the bind is already in force at creation.
+            fec_protection: spec_fec_protection,
             pending_settings: None,
             max_spatial: if kind == TrackKind::Video {
                 MAX_SPATIAL
@@ -252,6 +268,9 @@ impl DownTrack {
         );
         replacement.settings = self.settings.clone();
         replacement.pending_settings = self.pending_settings.take();
+        // Go keeps the DownTrack across a rebind, so the subscriber's protection
+        // choice (`pkg/sfu/downtrack_fec.go:226-232`) survives it too.
+        replacement.fec_protection = self.fec_protection;
         replacement.pub_muted = up.muted;
         replacement.apply_settings_layers(&up.layers);
         replacement.subscriber_temporal_limit(up, replacement.max_spatial);

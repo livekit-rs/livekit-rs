@@ -81,7 +81,7 @@ const EXP_MASK: u64 = 0x7ff;
 const EXP_SHIFT: u64 = 52;
 
 /// `normalize` from `src/math/bits.go`: pull a subnormal into the normal range.
-fn go_normalize(x: f64) -> (f64, i32) {
+pub(crate) fn go_normalize(x: f64) -> (f64, i32) {
     const SMALLEST_NORMAL: f64 = f64::from_bits(0x0010_0000_0000_0000);
     if x.abs() < SMALLEST_NORMAL {
         (x * (1u64 << 52) as f64, -52)
@@ -92,7 +92,7 @@ fn go_normalize(x: f64) -> (f64, i32) {
 
 /// `math.Frexp` as upstream computes it, so the exponent split is the same
 /// bit surgery on every host instead of a libm call.
-fn go_frexp(x: f64) -> (f64, i32) {
+pub(crate) fn go_frexp(x: f64) -> (f64, i32) {
     if x == 0.0 || !x.is_finite() {
         return (x, 0);
     }
@@ -106,10 +106,10 @@ fn go_frexp(x: f64) -> (f64, i32) {
 
 /// The word Go's `math.NaN()` hands back. Its payload is 1, not the quiet-NaN
 /// zero that `f64::NAN` carries, so the negative-input branch returns this.
-const GO_NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0001);
+pub(crate) const GO_NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0001);
 
 /// `math.Log` as upstream computes it.
-fn go_log(x: f64) -> f64 {
+pub(crate) fn go_log(x: f64) -> f64 {
     const L1: f64 = f64::from_bits(0x3fe5_5555_5555_5593);
     const L2: f64 = f64::from_bits(0x3fd9_9999_9997_fa04);
     const L3: f64 = f64::from_bits(0x3fd2_4924_9422_9359);
@@ -172,7 +172,7 @@ fn go_log10(x: f64) -> f64 {
 /// The fused sites are written in the assembly text itself rather than chosen
 /// by a compiler, and the scaling step is an inlined `Ldexp` that skips the
 /// `Inf`/`NaN`/`Zero` checks `math.Ldexp` makes.
-fn go_exp(x: f64) -> f64 {
+pub(crate) fn go_exp(x: f64) -> f64 {
     const P1: f64 = f64::from_bits(0x3fc5_5555_5555_5555);
     const P2: f64 = f64::from_bits(0xbf66_c16c_16be_bd93);
     const P3: f64 = f64::from_bits(0x3f11_566a_af25_de2c);

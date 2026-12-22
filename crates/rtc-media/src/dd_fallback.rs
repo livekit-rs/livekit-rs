@@ -528,6 +528,10 @@ impl MediaEngine {
                     continue;
                 };
                 let time = d.out_original_packet_time(packet.time, packet.timestamp, late);
+                // The sender-side FlexFEC encoder needs the frame flag of each packet it protects;
+                // the stream borrow owns the transport until the writes are done, so the timestamp is
+                // recorded here and handed over below (`pkg/sfu/downtrack.go:1140`).
+                let mut fec_frame: Option<u32> = None;
                 match slot {
                     crate::av1::PacketSlot::Media(sequence) if selected => {
                         let mut extensions = packet.header.ext_vals.clone();
@@ -581,6 +585,7 @@ impl MediaEngine {
                         let layer = dd_layer.unwrap_or((info.spatial, info.temporal));
                         d.observe_reference_layer(layer.0);
                         admissions.accepted(layer.0, layer.1, layer.0);
+                        fec_frame = Some(time.numer() as u32);
                         if !was_active {
                             events.push(MediaEvent::StreamState {
                                 subscriber: d.spec.subscriber.clone(),
@@ -599,6 +604,9 @@ impl MediaEngine {
                         ))
                     }
                     _ => {}
+                }
+                if let Some(timestamp) = fec_frame {
+                    t.note_fec_frame(mid, timestamp, info.key, d.current);
                 }
                 if !dirty.contains(&target) {
                     dirty.push(target);

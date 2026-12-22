@@ -10297,8 +10297,14 @@ mod allocator_probe_gate;
 #[path = "regression/flexfec_answer.rs"]
 mod flexfec_answer;
 
+#[path = "regression/flexfec_encode.rs"]
+mod flexfec_encode;
+
 #[path = "regression/flexfec_decode.rs"]
 mod flexfec_decode;
 
 #[path = "regression/flexfec_receive.rs"]
 mod flexfec_receive;
+
+#[path = "regression/flexfec_send.rs"]
+mod flexfec_send;

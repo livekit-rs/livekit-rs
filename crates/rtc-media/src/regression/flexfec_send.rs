@@ -1,0 +1,1083 @@
+//! FlexFEC-03 下行编码走真实 DTLS/SRTP 的双 PC 回环（SPEC-0079 U1d 阶段二·发送侧）。
+//!
+//! 上游那一半（`flexfec_receive.rs`）证明发布端送来的 repair 能被本引擎解回完整帧。这一半证明的是
+//! 订阅下行：服务器**自己**保护下行媒体、repair 作为独立数据包**真的离开了**订阅传输、并且被
+//! 保护的就是那条丢掉的媒体。三件事分别只能这样证明：
+//!
+//! 1. 协商：`PcRole::Subscriber` 的服务器 offer 文本里必须出现 `a=ssrc-group:FEC-FR`。发送侧 munge
+//!    只在 `create_offer` 的角色门后跑（非订阅 PC 直接早退），所以只能用真 offer 文本判定，手写
+//!    section 的单元测试挡不住 munge 根本没接上。参照 Go `pkg/rtc/mediaengine.go:139-147` 与
+//!    addSenderSDP 写回的 FEC SSRC。
+//! 2. 发包：`engine.out` 收到的下行数据报，其 RTP 头是线路明文（SRTP 只加密负载；str0m 复原受保护
+//!    线路用的正是 `&buf[..header.header_len]`）。repair 数据报的 SSRC/PT 必须等于 offer 声明的那对，
+//!    时间戳等于它保护的那一帧，SN 连续，并且同组媒体之后还有后续媒体——这就是 Go pacer
+//!    `pkg/sfu/pacer/base.go:84-136` 的写出次序。
+//! 3. 恢复：故意扣掉一个下行媒体数据报，再用订阅端**真实解密**出来的媒体与 repair 明文跑本仓库的
+//!    pion 端口解码器（`crate::flexfec::FlexFecDecoder`）。恢复包头必须与被扣数据报的明文头逐字节
+//!    相同（可变扩展按发送侧清零口径），包长必须等于被扣数据报去掉 SRTP 认证标签后的长度。
+//!
+//! 与 pion 的字节一致性由封存 Go 语料判定（`regression/flexfec_encode.rs` 的 `-mode=verify` 腿）；
+//! 本文件在 `FecSendFlow` 层次提供同形状的写入器，覆盖 pacer 的扩展清零/预留那一段。
+
+use std::collections::{HashMap, HashSet};
+
+use super::*;
+use crate::fec_send_flow::{FecSendCfg, FecSendFlow, protection_from_proto};
+use crate::flexfec::{FlexFecDecoder, zero_extensions};
+use crate::net::Datagram;
+use crate::sdp_munge::{FecSendDecl, map_sections};
+use rtc_core::media_api::{DownTrackSpec, MediaCommand, PublishedTrackSpec};
+use rtc_core::model::{
+    FecProtection, TrackKind, TrackSettings, TrackSource, VideoLayer, VideoQuality,
+};
+use str0m::format::{Codec, FormatParams};
+use str0m::media::Frequency;
+use str0m::net::{Protocol, Receive};
+use str0m::rtp::{RawPacket, RtpWrite};
+use str0m::{Candidate, Event, Input, Output};
+
+/// `livekit.FECProtection`: FIXED + HIGH is 35 % (`pkg/sfu/downtrack_fec.go:171-190`), so the
+/// repairs of one frame cover a single loss anywhere inside it.
+const PROTECTION: FecProtection = FecProtection { mode: 2, level: 3 };
+/// The forwarding pass hands each completed source frame to the subscriber as one RTP packet
+/// (`forward.rs:on_media_data` -> `Writer::write`), so one downlink FlexFEC group is one frame and
+/// the loss under test is one frame's packet. Six frames gives the plan a group before and after the
+/// hole, which is what makes the write order an assertion rather than a tautology.
+const FRAMES: usize = 6;
+/// Index of the downlink frame whose packet is withheld from the subscriber.
+const DROPPED: usize = 3;
+const MEDIA_TS: u32 = 3000;
+/// The sequence number the first downlink frame starts at.
+const FIRST_SEQ: u16 = 1000;
+/// The repair payload type the server offers, i.e. Go's `protoCodecs.FlexFEC03CodecParameters`.
+const OFFERED_PT: u8 = crate::sdp_munge::FLEXFEC03_OFFER_PT;
+
+/// A VP8 key frame the way a publisher sends one: descriptor with S=1, then the 0x9d,1,0x2a
+/// signature the engine reads to recognise a resync point (`video_dimensions.rs`), then body bytes
+/// that differ per frame so a recovered packet cannot match by accident.
+fn keyframe_payload(frame: usize) -> Vec<u8> {
+    let mut payload = vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0x68, 0x01];
+    payload.extend((0..300u16).map(|b| (b as u8).wrapping_add(frame as u8 * 7)));
+    payload
+}
+
+/// Where the payload starts in a wire packet, at pion's header walk — the same split the decoder
+/// takes (`decode_fec(header, payload, …)`).
+fn payload_at(raw: &[u8]) -> usize {
+    crate::flexfec_tx::RtpHeader::unmarshal(raw)
+        .expect("a datagram the server wrote carries a parseable RTP header")
+        .consumed
+}
+
+/// Answer a subscriber offer the way a WebRTC client that accepted the offered repair codec does.
+/// str0m has no flexfec-03 codec slot, so it drops the type from its own answer; the payload type
+/// goes back onto the m-line with its `a=rtpmap:` line, which is what
+/// `sdp_munge::video_flexfec_pts` reads out of an applied answer (`pkg/sfu/downtrack_fec.go:38-40`).
+fn answer_accepting_fec(
+    engine: &mut MediaEngine,
+    client: &mut Rtc,
+    tid: TransportId,
+    mid: &Mid,
+    pt: u8,
+    now: Instant,
+) {
+    let mut events = Vec::new();
+    engine.drain_events(&mut events);
+    let position = events.iter().position(|event| matches!(event, MediaEvent::LocalDescription{transport, kind: SdpType::Offer, ..} if *transport == tid))
+        .expect("subscriber transport emits a serialized server offer");
+    let MediaEvent::LocalDescription { sdp, id, .. } = events.remove(position) else {
+        unreachable!()
+    };
+    engine.events.extend(events);
+    let answer = client
+        .sdp_api()
+        .accept_offer(str0m::change::SdpOffer::from_sdp_string(&sdp).unwrap())
+        .unwrap();
+    let text = map_sections(&answer.to_sdp_string(), |section_mid, section| {
+        (section_mid == Some(&mid.to_string())).then(|| {
+            let head = section.find("\r\n").expect("m-line is CRLF terminated");
+            let mut out = String::with_capacity(section.len() + 120);
+            out.push_str(&section[..head]);
+            if !section[..head]
+                .split_whitespace()
+                .any(|token| token == pt.to_string())
+            {
+                out.push(' ');
+                out.push_str(&pt.to_string());
+            }
+            out.push_str(&section[head..]);
+            out.push_str(&format!("a=rtpmap:{pt} flexfec-03/90000\r\n"));
+            out
+        })
+    });
+    engine.on_remote_description(tid, SdpType::Answer, text, id, now);
+    engine.run(now);
+}
+
+/// What one real loopback put on the wire.
+struct Loopback {
+    /// The pair the offer declared.
+    decl: FecSendDecl,
+    /// The extension ids the flow protects as zeros, i.e. what a receiver must erase too.
+    mutable: Vec<u8>,
+    /// The mutable ids the sender negotiated, whether or not the flow clears them.
+    negotiated_mutable: Vec<u8>,
+    /// Every RTP header extension id that appeared on a forwarded media packet.
+    stamped: HashSet<u8>,
+    /// Outbound datagram order of the two protected frames.
+    order: Vec<(&'static str, u16)>,
+    /// Headers of the repair datagrams that left for the subscriber.
+    repairs: Vec<crate::flexfec_tx::RtpHeader>,
+    /// Timestamps keyed by sequence number for every media datagram that left, withheld one included.
+    media_ts: HashMap<u16, u32>,
+    /// Cleartext wire of the media the subscriber authenticated, keyed by sequence number.
+    media_wire: HashMap<u16, Vec<u8>>,
+    /// Cleartext wire of the repairs the subscriber authenticated.
+    repair_wire: HashMap<u16, Vec<u8>>,
+    /// The withheld datagram, exactly as it left the server.
+    withheld: Vec<u8>,
+    /// SRTP authentication tag length, measured from a delivered media packet.
+    tag: usize,
+    /// The repair overhead the flow reported.
+    overhead_percent: u32,
+    /// What the allocator was told to reserve per spatial layer.
+    percents: [u32; 3],
+    /// Whether str0m still has the pair declared, i.e. media reaches the encoder.
+    pair_declared: bool,
+    /// Frames the subscriber assembled.
+    frames: usize,
+    /// Every distinct `(ssrc, payload type)` the server wrote to the subscriber.
+    egress: Vec<(u32, u8)>,
+    /// Datagrams written to the subscriber.
+    datagrams_out: usize,
+    /// Whether each peer finished its DTLS handshake.
+    connected: (bool, bool),
+}
+
+/// One real DTLS/SRTP round trip over the production downlink. `protect` is the subscriber's own
+/// request, which is the gate Go's `getActiveFECEncoder` reads.
+fn loopback(protect: bool) -> Loopback {
+    let start = Instant::now();
+    let mut engine = engine(start);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "video/vp8".into(),
+        fmtp_line: String::new(),
+    });
+    engine.cfg.rtc.flexfec = FlexFec {
+        upstream_enabled: false,
+        downstream_enabled: true,
+    };
+    // The claim here is the repair path, not the estimator: with the send-side budget cold the
+    // downlink stops after its first packets, exactly as in `svc_forward_timing.rs`.
+    engine.cfg.rtc.congestion_control.enabled = false;
+    let packets = RoutedPacketQueue::default();
+    engine.out = Box::new(packets.clone());
+
+    let server_addr: std::net::SocketAddr = "127.0.0.1:9741".parse().unwrap();
+    let pub_addr: std::net::SocketAddr = "127.0.0.1:9742".parse().unwrap();
+    let sub_addr: std::net::SocketAddr = "127.0.0.1:9743".parse().unwrap();
+
+    // The publishing leg: a real VP8 publisher on its own PC.
+    let pub_tid = transport(&mut engine, PcRole::Publisher, start);
+    let track = TrackSid::from("TR_flexfec_send");
+    {
+        let t = engine.transports.get_mut(&pub_tid).unwrap();
+        t.spec.primary = false;
+        let candidate = t
+            .rtc
+            .add_local_candidate(Candidate::host(server_addr, "udp").unwrap())
+            .unwrap()
+            .clone();
+        t.candidates.push(candidate);
+    }
+    engine.handle_command(
+        MediaCommand::ExpectTrack {
+            transport: pub_tid,
+            track: PublishedTrackSpec {
+                sid: track.clone(),
+                kind: TrackKind::Video,
+                source: TrackSource::Camera,
+                cid: "flexfec-source".into(),
+                layers: vec![VideoLayer {
+                    quality: VideoQuality::High,
+                    width: 1280,
+                    height: 720,
+                    bitrate: 1_200_000,
+                    ssrc: 0,
+                    spatial_layer: 0,
+                    rid: String::new(),
+                    repair_ssrc: 0,
+                }],
+                codecs: vec![],
+                stereo: false,
+                disable_dtx: false,
+                disable_red: false,
+                encrypted: false,
+                muted: false,
+                backup_codec_policy: Default::default(),
+            },
+        },
+        start,
+    );
+    let mut publisher = client(start);
+    publisher.add_local_candidate(Candidate::host(pub_addr, "udp").unwrap());
+    let pub_mid = published_mid(&offer(
+        &mut engine,
+        &mut publisher,
+        pub_tid,
+        start,
+        |change| {
+            change.add_media(
+                MediaKind::Video,
+                Direction::SendOnly,
+                None,
+                Some("flexfec-source".into()),
+                None,
+            );
+        },
+    ));
+    engine.bind_track(pub_tid, &pub_mid.to_string(), track.clone(), start);
+    let publisher_pt = publisher
+        .writer(pub_mid)
+        .unwrap()
+        .payload_params()
+        .find(|p| p.spec().codec == Codec::Vp8)
+        .unwrap()
+        .pt();
+
+    // The subscribing leg: the server offers, the client answers.
+    let sub_tid = TransportId::next();
+    let sink = ParticipantSid::from("PA_sink");
+    engine.create_transport(
+        TransportSpec {
+            ice_preference: Default::default(),
+            one_shot: false,
+            id: sub_tid,
+            participant: sink.clone(),
+            role: PcRole::Subscriber,
+            ice_lite: true,
+            server_data_channels: true,
+            enable_data_tracks: true,
+            primary: true,
+            client_supports_red: false,
+            codec_switch_requires_renegotiation: false,
+            disable_playout_delay: false,
+            allow_pause: true,
+        },
+        IceCredentials::random(),
+        vec![crate::net::LocalCandidate {
+            proto: Proto::Udp,
+            addr: server_addr,
+            base: server_addr,
+        }],
+        start,
+    );
+    let mut subscriber = {
+        let mut config = Rtc::builder()
+            .set_crypto_provider(rtc_crypto::provider().into())
+            .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+            .enable_raw_packets(true);
+        // The receiving stack has to know the repair type the way a browser's media engine does;
+        // str0m has no flexfec-03 codec, so an unknown video type stands in for that entry.
+        config.codec_config().add_config(
+            str0m::media::Pt::from(OFFERED_PT),
+            None,
+            Codec::Unknown,
+            Frequency::NINETY_KHZ,
+            None,
+            FormatParams::default(),
+        );
+        config.build(start)
+    };
+    subscriber.add_local_candidate(Candidate::host(sub_addr, "udp").unwrap());
+    answer_server_offer(&mut engine, &mut subscriber, sub_tid, start);
+    engine.handle_command(
+        MediaCommand::Subscribe(DownTrackSpec {
+            subscriber: sink.clone(),
+            publisher: ParticipantSid::from("PA_test"),
+            track_sid: track.clone(),
+            stream_id: format!("PA_test|{track}"),
+            settings: TrackSettings {
+                quality: VideoQuality::High,
+                fec: protect.then_some(PROTECTION),
+                ..Default::default()
+            },
+            adaptive_stream: false,
+        }),
+        start,
+    );
+    let negotiated = start + Duration::from_millis(160);
+    engine.handle_timeout(negotiated);
+    let di = engine.down_by_key[&(sink.clone(), track.clone())];
+    let sub_mid = engine
+        .downs
+        .get(di)
+        .expect("the subscription exists")
+        .mid
+        .expect("the subscriber offer assigns a mid");
+    let decl = *engine.transports[&sub_tid]
+        .fec_send_offers
+        .get(&sub_mid)
+        .expect("a subscriber video section declares a repair stream");
+    assert_eq!(
+        decl.pt, OFFERED_PT,
+        "Go offers the type its media engine registered"
+    );
+    answer_accepting_fec(
+        &mut engine,
+        &mut subscriber,
+        sub_tid,
+        &sub_mid,
+        decl.pt,
+        negotiated,
+    );
+
+    // A FlexFEC repair carries no `mid` extension (the encoder copies the media's timestamp and
+    // nothing else), and str0m maps inbound sources from that extension, so the test names the
+    // second source the way a stack that read `a=ssrc-group:FEC-FR` would.
+    subscriber.direct_api().expect_stream_rx(
+        str0m::rtp::Ssrc::from(decl.repair),
+        None,
+        sub_mid,
+        None,
+    );
+
+    let (mutable_negotiated, declared_ssrc) = {
+        let t = engine.transports.get_mut(&sub_tid).unwrap();
+        let exts = t
+            .rtc
+            .media(sub_mid)
+            .map(|m| m.remote_extmap().clone())
+            .unwrap_or_else(str0m::rtp::ExtensionMap::empty);
+        let ids = [
+            exts.id_of(str0m::rtp::Extension::AbsoluteSendTime)
+                .unwrap_or(0),
+            exts.id_of(str0m::rtp::Extension::TransportSequenceNumber)
+                .unwrap_or(0),
+        ];
+        let ssrc = t
+            .rtc
+            .direct_api()
+            .stream_tx_by_mid(sub_mid, None)
+            .map(|s| *s.ssrc());
+        (
+            ids.into_iter().filter(|id| *id != 0).collect::<Vec<u8>>(),
+            ssrc,
+        )
+    };
+    assert_eq!(
+        declared_ssrc,
+        Some(decl.media),
+        "the offer named the sender's own media SSRC, as pion's FEC allocation does"
+    );
+
+    let mut out = Loopback {
+        decl,
+        mutable: Vec::new(),
+        negotiated_mutable: mutable_negotiated,
+        stamped: HashSet::new(),
+        order: Vec::new(),
+        repairs: Vec::new(),
+        media_ts: HashMap::new(),
+        media_wire: HashMap::new(),
+        repair_wire: HashMap::new(),
+        withheld: Vec::new(),
+        tag: 0,
+        overhead_percent: 0,
+        percents: [0; 3],
+        pair_declared: false,
+        frames: 0,
+        egress: Vec::new(),
+        datagrams_out: 0,
+        connected: (false, false),
+    };
+    let mut datagrams: HashMap<(u32, u16), Vec<u8>> = HashMap::new();
+    let mut seen_media = 0usize;
+    let mut frames_sent = 0usize;
+    let mut pub_sent: Vec<u16> = Vec::new();
+
+    for tick in 0..1500u64 {
+        let now = negotiated + Duration::from_millis(tick);
+        publisher.handle_input(Input::Timeout(now)).unwrap();
+        subscriber.handle_input(Input::Timeout(now)).unwrap();
+        if publisher.is_connected()
+            && subscriber.is_connected()
+            && frames_sent < FRAMES
+            && (frames_sent == 0 || tick % 40 == 0)
+        {
+            let mut api = publisher.direct_api();
+            api.stream_tx_by_mid(pub_mid, None)
+                .expect("the negotiated publisher stream")
+                .write_rtp(
+                    RtpWrite::new(
+                        publisher_pt,
+                        (u64::from(FIRST_SEQ) + frames_sent as u64).into(),
+                        MEDIA_TS * (frames_sent as u32 + 1),
+                        now,
+                        keyframe_payload(frames_sent),
+                    )
+                    .marker(true),
+                );
+            frames_sent += 1;
+        }
+        for idx in 0..2 {
+            let (peer, tid, addr) = if idx == 0 {
+                (&mut publisher, pub_tid, pub_addr)
+            } else {
+                (&mut subscriber, sub_tid, sub_addr)
+            };
+            loop {
+                match peer.poll_output().unwrap() {
+                    Output::Transmit(p) => {
+                        if tid == pub_tid {
+                            let parsed = crate::flexfec_tx::RtpHeader::unmarshal(&p.contents);
+                            if let Some(h) = parsed {
+                                if h.payload_type == *publisher_pt {
+                                    pub_sent.push(h.sequence_number);
+                                }
+                            }
+                        }
+                        engine.handle_datagram(Datagram {
+                            transport: tid,
+                            proto: Proto::Udp,
+                            source: addr,
+                            destination: server_addr,
+                            data: &p.contents,
+                            received_at: now,
+                        })
+                    }
+                    Output::Event(Event::RawPacket(packet)) if tid == sub_tid => match &*packet {
+                        RawPacket::RtpRx(header, payload) => {
+                            if header.has_padding {
+                                continue;
+                            }
+                            let Some(raw) = datagrams.get(&(*header.ssrc, header.sequence_number))
+                            else {
+                                continue;
+                            };
+                            let wire = [&raw[..header.header_len], &payload[..]].concat();
+                            if *header.ssrc == decl.repair {
+                                out.repair_wire.insert(header.sequence_number, wire);
+                            } else if *header.ssrc == decl.media {
+                                out.media_wire.insert(header.sequence_number, wire);
+                                out.tag =
+                                    raw.len().saturating_sub(header.header_len + payload.len());
+                            }
+                        }
+                        _ => {}
+                    },
+                    Output::Event(Event::MediaData(data))
+                        if tid == sub_tid && data.mid == sub_mid =>
+                    {
+                        out.frames += 1;
+                    }
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        engine.handle_timeout(now);
+        let outbound: Vec<_> = packets.0.lock().unwrap().drain(..).collect();
+        for (destination, bytes) in outbound {
+            if destination == pub_addr {
+                publisher
+                    .handle_input(Input::Receive(
+                        now,
+                        Receive::new(Protocol::Udp, server_addr, pub_addr, &bytes).unwrap(),
+                    ))
+                    .unwrap();
+                continue;
+            }
+            assert_eq!(destination, sub_addr, "only the two test peers are served");
+            out.datagrams_out += 1;
+            let Some(header) = crate::flexfec_tx::RtpHeader::unmarshal(&bytes) else {
+                deliver(&mut subscriber, server_addr, sub_addr, &bytes, now);
+                continue;
+            };
+            if !out
+                .egress
+                .iter()
+                .any(|(ssrc, pt)| *ssrc == header.ssrc && *pt == header.payload_type)
+            {
+                out.egress.push((header.ssrc, header.payload_type));
+            }
+            let source = (header.ssrc, header.sequence_number);
+            let delivered = if header.ssrc == decl.repair && header.payload_type == decl.pt {
+                out.order.push(("repair", header.sequence_number));
+                out.repairs.push(header);
+                false
+            } else if header.ssrc == decl.media {
+                out.order.push(("media", header.sequence_number));
+                out.stamped
+                    .extend(header.extensions.iter().map(|(id, _)| *id));
+                out.media_ts
+                    .insert(header.sequence_number, header.timestamp);
+                seen_media += 1;
+                if seen_media == DROPPED + 1 && out.withheld.is_empty() {
+                    out.withheld = bytes.clone();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            datagrams.insert(source, bytes.clone());
+            if delivered {
+                continue;
+            }
+            deliver(&mut subscriber, server_addr, sub_addr, &bytes, now);
+        }
+        let done = if protect {
+            !out.withheld.is_empty() && out.repair_wire.len() >= 2 && out.media_wire.len() > DROPPED
+        } else {
+            frames_sent == FRAMES && tick > 400
+        };
+        if done {
+            break;
+        }
+    }
+
+    if let Some(flow) = engine
+        .transports
+        .get(&sub_tid)
+        .unwrap()
+        .fec_send
+        .get(&decl.media)
+    {
+        let cfg = *flow.cfg();
+        out.mutable = [
+            cfg.abs_send_time_ext_id,
+            cfg.twcc_ext_id,
+            cfg.fec_twcc_ext_id,
+        ]
+        .into_iter()
+        .filter(|id| *id != 0)
+        .collect::<Vec<u8>>();
+        out.mutable.sort_unstable();
+        out.mutable.dedup();
+        let overhead = flow.overhead();
+        out.overhead_percent = overhead.layer_percent.max(overhead.configured_percent);
+        out.pair_declared = engine.transports[&sub_tid]
+            .rtc
+            .fec_send_pair(decl.media.into())
+            .is_some();
+    }
+    out.connected = (publisher.is_connected(), subscriber.is_connected());
+    let down = engine.downs.get(di).unwrap();
+    if std::env::var_os("FLEXFEC_SEND_DEBUG").is_some() {
+        eprintln!(
+            "flexfec_send[{protect}] connected={:?} egress={:?} datagrams={} order={:?} media={} repairs={} wire={} withheld={} decl={:?} negotiated={:?} frames_sent={frames_sent} seen_media={seen_media} pub_sent={pub_sent:?}",
+            out.connected,
+            out.egress,
+            out.datagrams_out,
+            out.order,
+            out.media_wire.len(),
+            out.repairs.len(),
+            out.repair_wire.len(),
+            out.withheld.len(),
+            decl,
+            out.negotiated_mutable,
+        );
+        eprintln!(
+            "  down: negotiated={} bw_paused={} alloc_cap={} temporal={:?} max_spatial={} current={} mid={:?} pair={:?} egress_packets={} pub_in={} sub_out={}",
+            down.negotiated,
+            down.bw_paused,
+            down.alloc_cap,
+            down.forwarded_temporal_cap(),
+            down.max_spatial,
+            down.current,
+            down.mid,
+            engine.transports[&sub_tid]
+                .rtc
+                .fec_send_pair(decl.media.into())
+                .map(|p| (*p.media, *p.repair, *p.payload_type, p.twcc_ext_id))
+                .is_some(),
+            down.egress_packets,
+            engine.io.packets_in,
+            engine.io.packets_out,
+        );
+        let up = engine
+            .ups
+            .get(*engine.up_by_sid.get(&track).unwrap())
+            .unwrap();
+        eprintln!(
+            "  up: started={} svc={} mime={} ingress={:?} seen={} subs={:?}",
+            up.started,
+            up.svc,
+            up.mime,
+            up.ingress_packets.clone(),
+            up.stats[0].last_seen.is_some(),
+            up.subscribers,
+        );
+    }
+    out.percents = engine
+        .transports
+        .get_mut(&sub_tid)
+        .unwrap()
+        .fec_overhead_percents(sub_mid);
+    out
+}
+
+/// Hand a datagram to the subscriber, which is how every packet the test does not deliberately
+/// lose reaches its SRTP context.
+fn deliver(
+    subscriber: &mut Rtc,
+    server_addr: std::net::SocketAddr,
+    sub_addr: std::net::SocketAddr,
+    bytes: &[u8],
+    now: Instant,
+) {
+    subscriber
+        .handle_input(Input::Receive(
+            now,
+            Receive::new(Protocol::Udp, server_addr, sub_addr, bytes).unwrap(),
+        ))
+        .unwrap();
+}
+
+/// The repair must actually leave the server on its own SSRC, in its own sequence space, after the
+/// group it protects — and the subscriber must be able to rebuild the withheld packet from the
+/// bytes it authenticated.
+#[test]
+fn protected_downlink_frames_put_repair_on_the_wire_and_recover_the_loss() {
+    let hit = loopback(true);
+    assert!(
+        !hit.withheld.is_empty(),
+        "the plan must withhold exactly one downlink media packet"
+    );
+    assert!(
+        !hit.repairs.is_empty(),
+        "a protected frame must put repairs on the subscriber wire"
+    );
+    let dropped = crate::flexfec_tx::RtpHeader::unmarshal(&hit.withheld).unwrap();
+    for repair in &hit.repairs {
+        assert_eq!(repair.ssrc, hit.decl.repair, "the pair's repair SSRC");
+        assert_eq!(
+            repair.payload_type, hit.decl.pt,
+            "the negotiated flexfec-03 type"
+        );
+        assert_eq!(repair.version, 2);
+        assert!(!repair.marker, "a repair is not a frame end");
+        assert!(!repair.padding, "the pacer does not pad a repair");
+    }
+    // The sender writes a repair from inside the pacer call of the media packet that closed its
+    // group, so a repair shares the timestamp of the media packet directly before it on the wire.
+    let mut last_media: Option<u32> = None;
+    let mut groups = 0usize;
+    for (kind, seq) in &hit.order {
+        if *kind == "media" {
+            last_media = hit.media_ts.get(seq).copied();
+        } else {
+            let repair = hit
+                .repairs
+                .iter()
+                .find(|r| r.sequence_number == *seq)
+                .expect("the repair in the order list");
+            assert_eq!(
+                Some(repair.timestamp),
+                last_media,
+                "repair {seq} does not carry the timestamp of the media packet it follows"
+            );
+            groups += 1;
+        }
+    }
+    assert_eq!(
+        groups,
+        hit.repairs.len(),
+        "every repair on the wire follows a media packet"
+    );
+    assert!(
+        hit.repairs.iter().any(|r| r.timestamp == dropped.timestamp),
+        "the withheld packet's own group is protected"
+    );
+    let seqs: Vec<u16> = hit.repairs.iter().map(|r| r.sequence_number).collect();
+    for pair in seqs.windows(2) {
+        assert_eq!(
+            pair[1],
+            pair[0].wrapping_add(1),
+            "one continuous repair sequence space: {seqs:?}"
+        );
+    }
+    // Go writes a repair from inside the pacer call of the media that completed its group, so the
+    // first group's repairs precede the second group's media rather than trailing the whole burst.
+    let first_repair = hit
+        .order
+        .iter()
+        .position(|(kind, _)| *kind == "repair")
+        .expect("a repair was written");
+    let media_after = hit
+        .order
+        .iter()
+        .skip(first_repair + 1)
+        .filter(|(kind, _)| *kind == "media")
+        .count();
+    assert!(
+        media_after > 0,
+        "repairs interleave with their groups: {:?}",
+        hit.order
+    );
+    assert!(
+        hit.overhead_percent > 0,
+        "the repairs that left are measured as overhead"
+    );
+    assert!(
+        hit.percents.iter().any(|p| *p > 0),
+        "the allocator reserves the overhead of the forwarded layer: {:?}",
+        hit.percents
+    );
+    assert!(
+        hit.pair_declared,
+        "a live protected flow keeps its str0m pair declared"
+    );
+    let leaked: Vec<u8> = hit
+        .stamped
+        .iter()
+        .copied()
+        .filter(|id| hit.negotiated_mutable.contains(id) && !hit.mutable.contains(id))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "the sender stamps {leaked:?}, which the flow protects as-is instead of as zeros (cleared {:?}, negotiated {:?})",
+        hit.mutable,
+        hit.negotiated_mutable
+    );
+    // Go freezes the negotiated transport-cc id whatever writes it, and each other id under its own
+    // bandwidth-estimation gate (`pkg/sfu/downtrack.go:876-930`, `pkg/sfu/pacer/base.go:100-104`).
+    // Here the writer is str0m, so the flow must cover exactly the ids this transport's send path
+    // stamps: abs-send-time for an estimated stream, and the negotiated transport-cc id.
+    assert_eq!(
+        hit.mutable, hit.negotiated_mutable,
+        "the flow protects every mutable id the sender's writer touches"
+    );
+    // The media packet went out before anything was cleared, as in Go's "the media is already
+    // written", so the wire keeps real values and only the encoder input is zeros.
+    let real = crate::flexfec_tx::RtpHeader::unmarshal(&hit.withheld).unwrap();
+    let mut stamped = 0usize;
+    for (id, value) in &real.extensions {
+        if hit.negotiated_mutable.contains(id) {
+            assert!(
+                value.iter().any(|b| *b != 0),
+                "extension id {id} must keep a real value on the wire, got {value:?}"
+            );
+            stamped += 1;
+        }
+    }
+    assert!(
+        stamped > 0,
+        "the injected loss must carry a mutable extension for the zeroing to be observable: {:?}",
+        real.extensions
+    );
+
+    // Recovery of the injected loss, from the bytes the subscriber really authenticated.
+    assert!(
+        !hit.repair_wire.is_empty(),
+        "the subscriber authenticates the repair stream, so its cleartext reaches the test"
+    );
+    let max_media = hit.media_wire.keys().copied().max().unwrap_or(0);
+    assert!(
+        max_media > dropped.sequence_number,
+        "media after the hole still decrypts, so the SRTP index survived the injection"
+    );
+    let mut store = hit.media_wire.clone();
+    let mut decoder = FlexFecDecoder::new(hit.decl.repair, hit.decl.media, hit.mutable.clone());
+    let mut media: Vec<u16> = store.keys().copied().collect();
+    media.sort_unstable();
+    let mut recovered = Vec::new();
+    for seq in media {
+        let wire = store[&seq].clone();
+        let at = payload_at(&wire);
+        recovered.extend(decoder.decode_fec(&wire[..at], &wire[at..], &mut store));
+    }
+    let mut repairs: Vec<u16> = hit.repair_wire.keys().copied().collect();
+    repairs.sort_unstable();
+    for seq in repairs {
+        let wire = hit.repair_wire[&seq].clone();
+        let at = payload_at(&wire);
+        recovered.extend(decoder.decode_fec(&wire[..at], &wire[at..], &mut store));
+    }
+    let stats = decoder.stats();
+    assert_eq!(
+        stats.fec_packets_received as usize,
+        hit.repair_wire.len(),
+        "every repair on the wire reached the decoder"
+    );
+    assert_eq!(
+        recovered.len(),
+        1,
+        "the withheld packet is the only loss this plan can repair (mutable {:?}, stats {stats:?})",
+        hit.mutable
+    );
+    let want = {
+        let mut raw = hit.withheld.clone();
+        zero_extensions(&mut raw, &hit.mutable);
+        raw
+    };
+    let at = payload_at(&want);
+    let got = recovered[0].wire();
+    assert_eq!(
+        &got[..at],
+        &want[..at],
+        "the recovered header is the withheld header byte for byte"
+    );
+    assert_eq!(
+        got.len(),
+        hit.withheld.len() - hit.tag,
+        "the recovered packet is as long as the one that was lost (tag {})",
+        hit.tag
+    );
+    assert_eq!(recovered[0].seq, dropped.sequence_number);
+    assert_eq!(stats.packets_recovered, 1);
+}
+
+/// A subscriber that never asked for protection gets no encoder traffic at all: the same plan must
+/// forward media, produce zero repairs and reserve nothing
+/// (`pkg/sfu/downtrack.go:1139` -> `downtrack_fec.go:59-66`).
+#[test]
+fn an_unprotected_subscriber_gets_media_and_no_repair_packets() {
+    let hit = loopback(false);
+    assert!(!hit.withheld.is_empty(), "the same loss was injected");
+    assert!(
+        !hit.media_wire.is_empty(),
+        "the leg really forwarded media: {:?}",
+        hit.order
+    );
+    assert!(
+        hit.repairs.is_empty(),
+        "nothing may be protected while the subscriber asked for none: {:?}",
+        hit.order
+    );
+    assert_eq!(hit.overhead_percent, 0, "no repairs, no measured overhead");
+    assert_eq!(hit.percents, [0; 3], "the ladder reserves nothing");
+    assert!(
+        !hit.pair_declared,
+        "an inactive flow undeclares its pair so media never reaches an encoder"
+    );
+    assert!(
+        hit.frames > 0,
+        "the unprotected leg still assembles frames, so the empty repair set is a gate and not a stall"
+    );
+}
+
+/// A media packet shaped like str0m's outbound write: one-byte extension block with the
+/// transport-wide counter then abs-send-time, both with live values the sender stamps after
+/// protection (`pkg/sfu/pacer/base.go:92-105`).
+fn rtp_sample(
+    ssrc: u32,
+    seq: u16,
+    ts: u32,
+    marker: bool,
+    payload: &[u8],
+    abs_id: u8,
+    twcc_id: u8,
+) -> Vec<u8> {
+    let mut wire = vec![
+        0b1001_0000,
+        if marker { 0x80 | 98 } else { 98 },
+        (seq >> 8) as u8,
+        seq as u8,
+        (ts >> 24) as u8,
+        (ts >> 16) as u8,
+        (ts >> 8) as u8,
+        ts as u8,
+        (ssrc >> 24) as u8,
+        (ssrc >> 16) as u8,
+        (ssrc >> 8) as u8,
+        ssrc as u8,
+        0xbe,
+        0xde,
+        0,
+        2,
+        ((twcc_id - 1) << 4) | 1,
+        0x11,
+        0x22,
+        ((abs_id - 1) << 4) | 2,
+        0xaa,
+        0xbb,
+        0xcc,
+        0,
+    ];
+    wire.extend_from_slice(payload);
+    wire
+}
+
+/// Frame shape for the flow-level leg: `(name, packet count, protection level, dropped sequence)`.
+const FLOW_CASES: [(&str, usize, i32, u16); 3] = [
+    ("flow-keyframe", 6, 3, 102),
+    ("flow-small-frame", 3, 1, 102),
+    ("flow-long-frame", 12, 2, 105),
+];
+
+/// The pacer path: real flow bytes, with the cleartext of the dropped member available because
+/// nothing was ever encrypted. Synthetic media is deliberate — a receiver cannot supply the bytes
+/// of the packet it never got, which is what the sealed Go verify leg compares against.
+fn flow_rows() -> Vec<(
+    &'static str,
+    FecSendCfg,
+    Vec<Vec<u8>>,
+    Vec<u16>,
+    Vec<Vec<u8>>,
+)> {
+    let mut rows = Vec::new();
+    for (name, packets, level, dropped) in FLOW_CASES {
+        let cfg = FecSendCfg {
+            media: 4_200_001,
+            repair: 4_200_002,
+            payload_type: OFFERED_PT,
+            abs_send_time_ext_id: 4,
+            twcc_ext_id: 3,
+            fec_twcc_ext_id: 3,
+        };
+        let mut flow = FecSendFlow::new(cfg, None, protection_from_proto(2, level), 0, 0);
+        flow.note_frame(MEDIA_TS, true);
+        let mut media = Vec::new();
+        let mut repairs = Vec::new();
+        for i in 0..packets {
+            let seq = 100 + i as u16;
+            let wire = rtp_sample(
+                cfg.media,
+                seq,
+                MEDIA_TS,
+                i == packets - 1,
+                &(0..200u8)
+                    .map(|b| b.wrapping_add(i as u8))
+                    .collect::<Vec<u8>>(),
+                cfg.abs_send_time_ext_id,
+                cfg.twcc_ext_id,
+            );
+            media.push(wire.clone());
+            let sample = str0m::FecSendSample {
+                ssrc: cfg.media.into(),
+                seq,
+                wire,
+            };
+            repairs.extend(flow.protect(&[sample], 0));
+        }
+        assert!(
+            !repairs.is_empty(),
+            "{name}: a protected frame must generate repairs"
+        );
+        assert!(
+            media.iter().any(|w| payload_at(w) == 24),
+            "{name}: the sample header must be the shape the flow was written for"
+        );
+        rows.push((name, cfg, media, vec![dropped], repairs));
+    }
+    rows
+}
+
+/// The flow-level half of the stage, graded by this repo's port of Go's decoder: the repairs the
+/// pacer path produces rebuild the withheld member byte for byte, with the sender's mutable
+/// extension values erased the way the sender protected them.
+#[test]
+fn flow_repairs_rebuild_the_member_the_sender_protected_as_zeros() {
+    for (name, cfg, media, drops, repairs) in flow_rows() {
+        let mut store: HashMap<u16, Vec<u8>> = HashMap::new();
+        for wire in &media {
+            store.insert(u16::from_be_bytes([wire[2], wire[3]]), wire.clone());
+        }
+        let dropped = drops[0];
+        let mutable = vec![cfg.abs_send_time_ext_id, cfg.twcc_ext_id];
+        let mut want = store[&dropped].clone();
+        // A receiver erases the mutable values before comparing, which is what makes a recovered
+        // packet usable rather than merely similar.
+        zero_extensions(&mut want, &mutable);
+        store.remove(&dropped);
+        let mut decoder = FlexFecDecoder::new(cfg.repair, cfg.media, mutable);
+        let mut recovered = Vec::new();
+        let mut seqs: Vec<u16> = store.keys().copied().collect();
+        seqs.sort_unstable();
+        for seq in seqs {
+            let wire = store[&seq].clone();
+            let at = payload_at(&wire);
+            recovered.extend(decoder.decode_fec(&wire[..at], &wire[at..], &mut store));
+        }
+        for wire in &repairs {
+            let at = payload_at(wire);
+            recovered.extend(decoder.decode_fec(&wire[..at], &wire[at..], &mut store));
+        }
+        assert_eq!(
+            recovered.len(),
+            1,
+            "{name}: exactly the withheld member is recoverable (stats {:?})",
+            decoder.stats()
+        );
+        assert_eq!(
+            recovered[0].seq, dropped,
+            "{name}: the repair describes the lost sequence number"
+        );
+        assert_eq!(
+            recovered[0].wire(),
+            want,
+            "{name}: a recovered packet carries the wire of the one that was lost"
+        );
+    }
+}
+
+/// The pacer half of the stage, graded by the sealed Go decoder.
+///
+/// `media_wire` carries the bytes the *encoder* was handed, i.e. after the flow cleared the
+/// mutable extensions, exactly as the pacer hands them in `pkg/sfu/pacer/base.go:100-104`. That is
+/// the contract `-mode=verify` can grade: its unmasked pass demands a recovery that equals the
+/// stored media byte for byte, which holds only for the group the sender actually XORed. The
+/// real-value variant is the encoder corpus's job — `regression/flexfec_encode.rs` drives 59 rows
+/// whose media carry live abs-send-time and transport-cc values, and the sealed encoder protects
+/// them unchanged. Here the Rust-side tests pin the clearing instead:
+/// `flow_repairs_rebuild_the_member_the_sender_protected_as_zeros` and the loopback's byte-exact
+/// recovery of a packet whose wire values were live.
+#[test]
+#[ignore = "writes FLEXFEC_SEND_VERIFY_OUT for the sealed Go decoder leg"]
+fn rust_send_flow_rows_for_the_go_verify_leg() {
+    use std::io::Write;
+    let path = std::env::var_os("FLEXFEC_SEND_VERIFY_OUT").expect("FLEXFEC_SEND_VERIFY_OUT");
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .unwrap();
+    let tohex = |raw: &[u8]| raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut rows = 0;
+    for (name, cfg, media, drops, repairs) in flow_rows() {
+        let cleared: Vec<String> = media
+            .iter()
+            .map(|w| {
+                let mut raw = w.clone();
+                zero_extensions(&mut raw, &flow_mutable_ids(&cfg));
+                tohex(&raw)
+            })
+            .collect();
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "name": name,
+                "media_ssrc": cfg.media,
+                "fec_ssrc": cfg.repair,
+                "fec_pt": cfg.payload_type,
+                "mutable_ext_ids": [],
+                "media_wire": cleared,
+                "drops": drops,
+                "repair_wire": repairs.iter().map(|w| tohex(w)).collect::<Vec<_>>(),
+            })
+        )
+        .unwrap();
+        rows += 1;
+    }
+    out.sync_all().unwrap();
+    assert_eq!(rows, FLOW_CASES.len());
+}
+
+/// The extension ids the flow protects as zeros for this configuration.
+fn flow_mutable_ids(cfg: &FecSendCfg) -> Vec<u8> {
+    let mut ids = std::collections::BTreeSet::new();
+    for id in [
+        cfg.abs_send_time_ext_id,
+        cfg.twcc_ext_id,
+        cfg.fec_twcc_ext_id,
+    ] {
+        if id != 0 {
+            ids.insert(id);
+        }
+    }
+    ids.into_iter().collect()
+}

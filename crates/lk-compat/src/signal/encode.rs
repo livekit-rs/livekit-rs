@@ -229,6 +229,13 @@ pub fn decode_request(req: pb::SignalRequest, cache: &mut RequestCache) -> Inbou
                 height: s.height,
                 fps: s.fps,
                 priority: s.priority,
+                // Go rebuilds the message field by field so the client's track list and unknown
+                // fields are not pinned, and a nil `fec` stays nil rather than becoming an empty
+                // message (`pkg/rtc/subscriptionmanager.go:458-472`).
+                fec: s.fec.as_ref().map(|f| FecProtection {
+                    mode: f.mode,
+                    level: f.level,
+                }),
             },
         }),
         Req::Leave(l) => Inbound::Forward(SessionRequest::Leave {

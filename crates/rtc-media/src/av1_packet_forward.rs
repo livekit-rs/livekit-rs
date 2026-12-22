@@ -340,6 +340,10 @@ impl MediaEngine {
                     continue;
                 };
                 let rtp_time = d.out_original_packet_time(packet.time, packet.timestamp, late);
+                // The sender-side FlexFEC encoder needs the frame flag of each packet it protects;
+                // the stream borrow owns the transport until the writes are done, so the frame is
+                // recorded here and handed over below (`pkg/sfu/downtrack.go:1140`).
+                let mut fec_frame: Option<(u32, bool)> = None;
                 match (slot, selection) {
                     (PacketSlot::Media(sequence), Some(selection)) => {
                         let mut exts = packet.header.ext_vals.clone();
@@ -379,6 +383,7 @@ impl MediaEngine {
                             Codec::Av1 => crate::dd_fallback::av1_key(&packet.payload),
                             _ => false,
                         };
+                        fec_frame = Some((rtp_time.numer() as u32, keyframe));
                         if keyframe {
                             // Go DownTrack.WriteRTP: a forwarded keyframe packet ends
                             // the FlagStopRTXOnPLI throttle.
@@ -425,6 +430,9 @@ impl MediaEngine {
                         ));
                     }
                     _ => {}
+                }
+                if let Some((timestamp, keyframe)) = fec_frame {
+                    t.note_fec_frame(mid, timestamp, keyframe, d.current);
                 }
                 if !dirty.contains(&target) {
                     dirty.push(target);

@@ -82,7 +82,7 @@ mod prober;
 mod regulator;
 mod time;
 mod tracker;
-mod traffic;
+pub(crate) mod traffic;
 mod trend;
 
 /// Re-exported because the driver builds a goal and reads the probe signal,

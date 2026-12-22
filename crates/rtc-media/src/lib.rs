@@ -25,8 +25,14 @@ mod dynacast;
 mod engine;
 mod error;
 mod fec_flow;
+mod fec_send_flow;
 mod feedback;
 mod flexfec;
+/// Sender-side FlexFEC-03: the sealed v1.14.1 protection logic, group rules and pion port.
+/// Split from the receive-side `flexfec` module because the two halves are graded by
+/// different oracles (`tests/oracles/flexfec-03` and `flexfec-03-encode`).
+mod flexfec_rate_table;
+mod flexfec_tx;
 mod forward;
 mod forward_timing;
 mod ice_fallback;
@@ -44,7 +50,7 @@ mod sdp_munge;
 /// Application-owned send-side BWE for `use_send_side_bwe`, see its module header.
 /// In native mode it is currently the Go-parity estimator observer: it consumes
 /// the real vendor TWCC observations but does not own the allocation yet.
-mod send_side_bwe;
+pub(crate) mod send_side_bwe;
 mod signaling;
 mod slab;
 mod stream_tracker;

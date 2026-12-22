@@ -12,12 +12,30 @@
   "sender_shim": {
     "export.go": "516b9c7281809dc273fb252d4cb87600ccd60f5e40f2d37f0c952dea756cef08"
   },
+  "math_probe": {
+    "file": "powprobe.txt",
+    "sha256": "9e5b4de037fecf9230274b2f0d0bec6b0e78d3a62796650f0c17001c4670ef07",
+    "rows": 7531,
+    "kinds": {
+      "alpha": 7253,
+      "alpha-edge": 192,
+      "resoln": 18,
+      "resoln32": 18,
+      "special": 50
+    },
+    "bytes": 430255,
+    "generator": "powprobe.go",
+    "generator_sha256": "d2700cdbbe8f477e388b634bb4ac811ea2d1f0599674ef55f8b283872fecaca1",
+    "producer": "GOTOOLCHAIN=local GOFLAGS=-mod=mod GOPROXY=off /opt/homebrew/bin/go run powprobe.go > powprobe.txt",
+    "why": "The sealed sender reaches math.Pow twice: protectionFactor's resolution factor and expFilter.apply's packets-per-frame decay. Go has no assembly pow on arm64 (math/stubs.go: haveArchPow is false everywhere but s390x), so the answer comes from the pure-Go algorithm in math/pow.go calling Exp (arm64 assembly, math/exp_asm.go) and Log (pure Go on arm64, math/log_asm.go covers amd64/s390x only). A host libm differs from that at the third decimal: math.Pow(0.9999, 3) is 0x3feffd8aead4fd55 in Go and 0x3feffd8aead4fd54 on this machine's libm, and an ulp of the filter is an ulp of packetsPerFrameKey, which indexes the key-frame rate boost table row. So the Rust port reimplements pow and this table grades it word for word, over the 44 elapsed-millisecond values the sealed drive actually produces plus a deterministic grid and pow's own branch ladder. Swapping in libm is a measured failure, not a tolerance: on the sealing host (macOS 27.2, arm64) 7248 of the 7513 rows the Rust gate grades disagree with the system libm, some by hundreds of ulps, so the gate requires the majority of the probe to diverge rather than pinning a count to a C library version.",
+    "consumed_by": "crates/rtc-media/src/regression/flexfec_encode.rs (include_str! replay), which also asserts the libm substitution disagrees"
+  },
   "helpers": {
     "main.go": "badccfb7e0c4bf087b89455a4eff80a6dcd62d55e17ab30c426ec5ab4025e3d8",
     "encode.go": "c6515de2b79247236db6279cd5c5700a30ad08e93e7ce7292940b6df2f3ea3c4",
     "go.mod": "ba6d44c404f9f7ccac5d1b10e5f23dce22bf58fd51dac64dce4758fdc56098b1",
     "go.sum": "f0de768782e47c8d9b5cb12d16a92dcc13b8a8cd2607ae5cf6c2587eefa192a7",
-    "prepare.py": "32a5135e4bbe24204419f1349188cae6700cf3845d4ffd4f333caed1e8e584ce",
+    "prepare.py": "110250aa658a4a5b533e4daaee82498ff2eb02c48204211a61ab158d739023e8",
     "protocolstub/go.mod": "e0d922e5c166f410ab05f2af0d79156a846d2023134a271a3bc5283cbdd2bcad",
     "protocolstub/logger/logger.go": "bda448f1761f429f3b3074358bdd5bb279098f4bc28a481c8b9e2c66dfce874d",
     "protocolstub/utils/mono/mono.go": "c89cc9519bfe4708e9ef1624f8d69f715aa9c1f5d2ba09ca8816e687e089ed94"
@@ -70,7 +88,8 @@
     "reads": "Rust-written JSONL rows {name, media_ssrc, fec_ssrc, fec_pt, mutable_ext_ids[], media_wire[], drops[], repair_wire[]}",
     "grades": "two decoder passes over the same arrival order (all media, then the repairs generated from them). The first declares the row's mutable_ext_ids, so the decoder clears those extension values in every packet it reads from the store, and the recovered packet must equal the original with the same clearing applied; the second declares none and must reproduce the original wire bytes exactly. Both passes must reconstruct every dropped sequence number, and the DecoderStats counters of both are reported.",
     "exit": "non-zero when any row fails to recover a dropped sequence number, or recovers bytes that differ beyond the declared mutable extension values",
-    "self_check": "driving -mode=verify with the corpus's own Go repair packets and Go-rebuilt media gives 59 rows, 0 failures, so the leg is proven against its own producer before any Rust output is graded by it."
+    "self_check": "driving -mode=verify with the corpus's own Go repair packets and Go-rebuilt media gives 59 rows, 0 failures, so the leg is proven against its own producer before any Rust output is graded by it.",
+    "rust_leg": "crates/rtc-media/src/regression/flexfec_encode.rs (the ignored rust_repair_rows_for_the_go_verify_leg) writes the 59 rows as {name, media_ssrc, fec_ssrc, fec_pt, mutable_ext_ids, media_wire, drops, repair_wire} with the *Rust* encoder's repair bytes and the Rust media-plan rebuild, and the sealed Go decoder accepts them: 59 rows, 59 ok, 0 errors, 284 recoveries, mask_erases true on the same 23 rows. From a fresh stage: FLEXFEC_VERIFY_OUT=$PWD/rust-repairs.jsonl cargo test -p rtc-media --lib flexfec_encode -- --ignored, then go run . -mode=verify -in $PWD/rust-repairs.jsonl. A Rust repair is therefore accepted by Go's receiver, not merely equal to Go's sender output."
   },
   "behavior_findings": [
     "Pion's constant repair timestamp (54243243) and its fixed initial sequence number (1000) never reach the wire: encoder.go:214-219 overwrites the timestamp with the last media packet's and renumbers the block continuously from the encoder's own seed, so a repair stream is indistinguishable from a media stream in both fields.",
@@ -83,7 +102,8 @@
     "A group is discarded - not partially protected - on a sequence gap, a duplicate, an out-of-order packet, a codec or SSRC switch, a timestamp change, an age over 200 ms, a size over maxEncoderMediaPacketSize (1452), a padding packet or an empty payload, and the next eligible packet starts a fresh block; the reset-* rows prove each by the repair count of the frame that follows.",
     "A 48-packet group at the reserved limit with two-byte extensions yields 1476- and 1484-byte repairs, i.e. the 16-byte reservation keeps every repair inside the 1500-byte maxMediaPacketSize that the receiver's own buffer uses, and the third packet-mask chunk is emitted for the wide-spanning blocks.",
     "EncoderState round-trips only the repair SSRC and the next sequence number: a partial group is dropped by design, so re-binding a track after an interruption can never replay a half-protected block.",
-    "The sealed sender protects the bytes it is handed: it never clears abs-send-time or transport-wide-cc (nothing in encoder.go touches extensions), while the sealed decoder clears whatever its caller declares mutable. A receiver that declares the IDs therefore recovers the group's XOR of those values rather than the originals - the 23 roundtrip rows with mask_erases true show the erasure happening, and every row is byte-exact once the same clearing is applied on both sides. LiveKit is safe only because the pacer writes those extensions after the encoder has run.",
+    "The sealed sender protects the bytes it is handed: it never clears abs-send-time or transport-wide-cc (nothing in encoder.go touches extensions), while the sealed decoder clears whatever its caller declares mutable on the packet it hands back (decoder.go:338 calls zeroExtensions on the recovered bytes). Recovery therefore returns those extension values as zero rather than as the originals, and the caller has to apply the same clearing to the original before comparing. The 23 roundtrip rows with mask_erases true are exactly the rows whose media carry the declared ids: the raw recovered wire differs from the stored original there and is byte-identical once the same clearing is applied on both sides; the other 36 rows recover unchanged. LiveKit is safe only because the pacer writes those extensions after the encoder has run.",
+    "Two float semantics the port had to copy rather than assume, both found by replaying the sealed drives: Go's builtin max and min *propagate* a NaN operand (max(NaN, 1) is NaN, in either argument order), unlike Rust's f64::max, which returns the other operand - so protection.go:126/:182/:205 and bitsPerFrame's max(frameRate, 1) need a NaN-forwarding helper. And Pow(x, ±0.5) routes through math.Sqrt (pow.go:96-98), which on arm64 is the hardware FSQRT and answers the *default* NaN 0x7ff8000000000000 for a negative operand, a different word from math.NaN()'s 0x7ff8000000000001: 4 rows of the pinned probe carry that payload-0 word.",
     "A withheld sequence number must be genuinely absent from the packet store: a repair whose covered media are all present is dropped at insertion (decoder.go countMissingPackets == 0) and never contributes, which is why the roundtrip leg refuses the lookup for the dropped numbers instead of just hiding them from the caller.",
     "pion/rtp v1.10.6 uses 0x1000 as the two-byte header extension profile (packet.go:59) instead of RFC 8285's 0xABAC, and Packet.MarshalTo appends a padding block of Header.PaddingSize bytes on top of a payload that already carries pad filler, so a padded plan marshals to payload_len + 2*pad payload-region bytes with only the final byte non-zero."
   ],

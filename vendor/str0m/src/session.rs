@@ -91,6 +91,8 @@ impl LiveKitPublisherTwcc {
 
 /// Maximum number of pending RRTR entries before oldest are dropped.
 const MAX_PENDING_RRTRS: usize = 300;
+/// Bound of the reception-report counter queue an engine that never drains it cannot grow.
+const MAX_RECEIVER_REPORT_COUNTERS: usize = 300;
 
 /// Maximum number of DLRR items to include in a single ExtendedReport.
 const MAX_DLRR_PER_REPORT: usize = 50;
@@ -135,10 +137,16 @@ pub(crate) struct Session {
     pub(crate) require_fir_media_ssrc: bool,
     pub(crate) receiver_report_loss: VecDeque<crate::ReceiverReportLoss>,
     pub(crate) receiver_report_rtt: VecDeque<crate::ReceiverReportRtt>,
+    /// Reception report counters of senders the engine declared a repair flow for, collected
+    /// independently of the RTT telemetry gates because adaptive protection reads them.
+    pub(crate) receiver_report_counters: VecDeque<crate::ReceiverReportCounters>,
     pub(crate) rtp_stream_restart_detection: bool,
     pub(crate) forwarding_timing_enabled: bool,
     /// Declared LiveKit upstream FlexFEC-03 flows and the authenticated packets that feed them.
     pub(crate) fec: crate::fec_repair::FecIngress,
+    /// Declared LiveKit downstream FlexFEC-03 flows, the outbound media offered to the engine and
+    /// the repair packets waiting to be written.
+    pub(crate) fec_egress: crate::fec_egress::FecEgress,
     srtp_rx: Option<SrtpContext>,
     srtp_tx: Option<SrtpContext>,
     last_nack: Instant,
@@ -265,9 +273,11 @@ impl Session {
             require_fir_media_ssrc: false,
             receiver_report_loss: VecDeque::new(),
             receiver_report_rtt: VecDeque::new(),
+            receiver_report_counters: VecDeque::new(),
             rtp_stream_restart_detection: false,
             forwarding_timing_enabled: false,
             fec: crate::fec_repair::FecIngress::default(),
+            fec_egress: crate::fec_egress::FecEgress::default(),
             srtp_rx: None,
             srtp_tx: None,
             last_nack: already_happened(),
@@ -1449,6 +1459,23 @@ impl Session {
             Vec::new()
         };
 
+        // Adaptive FlexFEC protection reads the cumulative counters of every report block of a
+        // protected sender (pkg/sfu/downtrack.go:2203), on a peer connection that may not have
+        // RTT telemetry enabled at all, so this is collected on its own gate.
+        let fec_reports = if self.fec_egress.has_pair() {
+            self.feedback_rx
+                .iter()
+                .filter_map(|packet| match packet {
+                    Rtcp::ReceiverReport(report) => {
+                        Some(report.reports.iter().copied().collect::<Vec<_>>())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+
         for fb in RtcpFb::from_rtcp(self.feedback_rx.drain(..), self.require_fir_media_ssrc) {
             if self.remote_feedback_enabled
                 && let RtcpFb::Remb(report) = fb
@@ -1564,6 +1591,30 @@ impl Session {
                 }
             }
             self.receiver_report_loss.extend(report_losses);
+        }
+
+        for reports in fec_reports {
+            for report in reports {
+                // Go keeps only the blocks whose SSRC is the down track's own media SSRC; an RTX
+                // report carries the RTX stream's counters, not the media stream's loss.
+                let identity = self
+                    .streams
+                    .stream_tx(&report.ssrc)
+                    .filter(|stream| stream.ssrc() == report.ssrc)
+                    .map(|stream| stream.mid());
+                let Some(mid) = identity else { continue };
+                if self.receiver_report_counters.len() >= MAX_RECEIVER_REPORT_COUNTERS {
+                    self.receiver_report_counters.pop_front();
+                }
+                self.receiver_report_counters
+                    .push_back(crate::ReceiverReportCounters {
+                        mid,
+                        ssrc: report.ssrc,
+                        extended_highest: report.max_seq,
+                        cumulative_lost: report.packets_lost,
+                        received_at: now,
+                    });
+            }
         }
 
         // DownTrack.handleRTCP reports at most one final changed RTT per
@@ -1731,6 +1782,7 @@ impl Session {
             self.poll_feedback(now)
         } else {
             None.or_else(|| self.poll_feedback(now))
+                .or_else(|| self.poll_fec_repair(now))
                 .or_else(|| self.poll_packet(now))
                 .or_else(|| self.poll_remote_padding(now))
         };
@@ -1882,6 +1934,20 @@ impl Session {
 
         let primary = header.ssrc == stream.ssrc() && !is_retransmission;
         let plain_size = buf.len();
+        // Go's pacer hands every primary media packet to the track's FlexFEC encoder after writing
+        // it, and the encoder protects the bytes that actually went out
+        // (`pkg/sfu/pacer/base.go:84-110`). A padding packet and a retransmission are excluded by
+        // the same `!p.IsRTX` condition, so the engine only ever sees the primary media stream.
+        if primary && !is_padding && self.fec_egress.protects(header.ssrc) {
+            self.fec_egress.push_media(
+                crate::fec_egress::FecSendSample {
+                    ssrc: header.ssrc,
+                    seq: header.sequence_number,
+                    wire: buf[..plain_size].to_vec(),
+                },
+                midrid,
+            );
+        }
         let pion_payload_size =
             plain_size
                 .saturating_sub(header.header_len)
@@ -1997,6 +2063,116 @@ impl Session {
         }
 
         Some(protected.into())
+    }
+
+    /// Write one downstream FlexFEC repair packet that the engine queued. Go hands the encoder
+    /// output to the *same* writer as the media it protects, re-adding the sender-owned extension
+    /// entries to each repair so the header lengths of a block agree
+    /// (`pkg/sfu/pacer/base.go:92-136`). A repair therefore carries a real transport-wide sequence
+    /// number, is registered with the TWCC sender, is charged to the pacer budget of the queue its
+    /// media came from, and counts as media-plane wire bytes.
+    ///
+    /// The engine builds the whole packet, extension entries included, because a repair XORs against
+    /// the header bytes it actually has; this function only stamps the counter value in place.
+    fn poll_fec_repair(&mut self, now: Instant) -> Option<DatagramSend> {
+        if !self.fec_egress.has_repair() {
+            return None;
+        }
+        let srtp_tx = self.srtp_tx.as_mut()?;
+        while let Some(mut wire) = self.fec_egress.pop_repair() {
+            // A repair whose pair or media queue disappeared mid-block describes a stream that no
+            // longer has a budget to be charged to, so it never reaches the wire.
+            let Some(ssrc) = crate::fec_egress::wire_ssrc(&wire) else {
+                continue;
+            };
+            let Some(pair) = self.fec_egress.pair_by_repair(ssrc).copied() else {
+                continue;
+            };
+            let Some(route) = self.fec_egress.route_for(pair.media) else {
+                continue;
+            };
+            let Some(media) = self.medias.iter().find(|m| m.mid() == route.mid()) else {
+                continue;
+            };
+            let Some(mut header) = RtpHeader::parse(&wire, media.remote_extmap()) else {
+                continue;
+            };
+            let exts = media.remote_extmap();
+            let bwe_participating = self
+                .streams
+                .stream_tx_by_midrid(route)
+                .is_some_and(|s| s.bwe_participating());
+            // Go's pacer patches abs-send-time into every packet it writes, repairs included
+            // (`pkg/sfu/pacer/base.go:148-163`), under the same m-line gate the media path uses
+            // (`streams/send.rs:902-908`), so the entry the engine reserved carries a real send time.
+            if bwe_participating && let Some(id) = exts.id_of(Extension::AbsoluteSendTime) {
+                header.ext_vals.abs_send_time = Some(now);
+                let mut stamped = [0u8; 3];
+                if !Extension::AbsoluteSendTime
+                    .write_to(&mut stamped, &header.ext_vals)
+                    .is_some_and(|_| {
+                        crate::fec_egress::set_extension_value(&mut wire, id, &stamped)
+                    })
+                {
+                    header.ext_vals.abs_send_time = None;
+                }
+            }
+            let twcc_enabled = self.send_transport_cc && bwe_participating && pair.twcc_ext_id != 0;
+            let mut transport_seq = None;
+            if twcc_enabled {
+                let seq = self.twcc;
+                if crate::fec_egress::set_extension_value(
+                    &mut wire,
+                    pair.twcc_ext_id,
+                    &(seq as u16).to_be_bytes(),
+                ) {
+                    self.twcc += 1;
+                    header.ext_vals.transport_cc = Some(seq as u16);
+                    transport_seq = Some(seq);
+                }
+            }
+            let payload_size = wire.len().saturating_sub(header.header_len);
+            let srtp_index = self.fec_egress.ext_seq_for(ssrc, header.sequence_number);
+            let protected = srtp_tx.protect_rtp(&wire, &header, srtp_index);
+
+            if let Some(raw_packets) = &mut self.raw_packets {
+                raw_packets.push_back(Box::new(RawPacket::RtpTx(header.clone(), wire.clone())));
+            }
+            self.rtp_output_started = true;
+            if let Some(observer) = &mut self.send_side_observer {
+                observer.push(crate::SendSideFeedback::Sent(crate::SendSidePacket {
+                    at: now,
+                    sequence: header.sequence_number,
+                    ssrc: *ssrc,
+                    header_bytes: header.header_len,
+                    payload_bytes: payload_size,
+                    packet_bytes: wire.len(),
+                    is_padding: false,
+                    is_rtx: false,
+                    twcc_negotiated: transport_seq.is_some(),
+                    transport_sequence: header.ext_vals.transport_cc,
+                }));
+            }
+            if !ssrc.is_probe() {
+                self.node_traffic.send_rtp(wire.len(), false, false);
+                self.media_bytes_tx += payload_size as u64;
+            }
+            if let Some(seq) = transport_seq {
+                self.twcc_tx_register.register_seq_with_packet_size(
+                    TwccPacketId::new(seq),
+                    now,
+                    payload_size,
+                    protected.len(),
+                );
+            }
+            if bwe_participating && let Some(bwe) = self.bwe.as_mut() {
+                bwe.on_media_sent(payload_size.into(), false, now);
+            }
+            self.pacer.register_send(now, wire.len().into(), route);
+
+            return Some(protected.into());
+        }
+        None
     }
 
     pub fn poll_timeout(&mut self) -> (Option<Instant>, Reason) {

@@ -716,6 +716,7 @@ pub mod crypto;
 use crypto::Fingerprint;
 
 mod dtls;
+mod fec_egress;
 mod fec_repair;
 mod media_telemetry;
 mod receive_policy;
@@ -725,6 +726,7 @@ use crate::crypto::dtls::DtlsOutput;
 use crate::crypto::{CryptoProvider, DtlsError, from_feature_flags};
 use crate::dtls::is_would_block;
 use dtls::Dtls;
+pub use fec_egress::{FecSendPair, FecSendSample, ReceiverReportCounters};
 pub use fec_repair::{FecInput, FecPair};
 pub use media_telemetry::MediaTraffic;
 pub use receive_traffic::ReceiveTraffic;
@@ -1509,6 +1511,62 @@ impl Rtc {
     /// Returns whether the packet joined the receive pipeline.
     pub fn inject_fec_recovered(&mut self, now: Instant, wire: &[u8]) -> bool {
         self.session.inject_fec_recovered(now, wire)
+    }
+
+    /// Declare a LiveKit downstream FlexFEC-03 repair flow for a stream this agent sends: the
+    /// media SSRC the engine writes, the repair SSRC its encoder writes on, the negotiated
+    /// flexfec-03 payload type and the transport-wide-cc extension id of the m-line (0 when the
+    /// sender does not use transport-wide accounting there). Go pairs the two streams on the
+    /// buffer factory (`pkg/rtc/transport.go:3716-3745`) and hands the repair packets to the same
+    /// pacer write path as the media (`pkg/sfu/pacer/base.go:84-136`). Declaring it makes this
+    /// agent offer every outbound primary media packet to the engine and write the repairs it gets
+    /// back as their own datagrams.
+    pub fn set_fec_send_pair(
+        &mut self,
+        media: Ssrc,
+        repair: Ssrc,
+        payload_type: Pt,
+        twcc_ext_id: u8,
+    ) {
+        self.session.fec_egress.declare(FecSendPair {
+            media,
+            repair,
+            payload_type,
+            twcc_ext_id,
+        });
+    }
+
+    /// Stop protecting a media stream, discarding its queued samples and repairs. The engine calls
+    /// this when a downtrack unbinds or closes, which is where Go replaces the track's encoder
+    /// (`pkg/sfu/downtrack.go:2559-2603`).
+    pub fn clear_fec_send_pair(&mut self, media: Ssrc) {
+        self.session.fec_egress.clear(media);
+    }
+
+    /// The downstream FlexFEC repair flow currently declared for a media SSRC, so the engine can
+    /// tell whether a renegotiation changed the pair before it re-declares the encoder.
+    pub fn fec_send_pair(&self, media: Ssrc) -> Option<FecSendPair> {
+        self.session.fec_egress.pair_for(media).copied()
+    }
+
+    /// Drain the cleartext primary media packets, in send order, that a declared downstream FlexFEC
+    /// flow produced since the last call. The engine protects them and returns the repairs with
+    /// [`Rtc::push_fec_repairs`].
+    pub fn take_fec_send_samples(&mut self) -> Vec<FecSendSample> {
+        self.session.fec_egress.take()
+    }
+
+    /// Queue complete cleartext repair packets for the next polls. Each is written on its own SSRC
+    /// with its own sequence space, exactly as Go sends the encoder's output.
+    pub fn push_fec_repairs(&mut self, repairs: Vec<Vec<u8>>) {
+        self.session.fec_egress.push_repairs(repairs);
+    }
+
+    /// Drain the reception report blocks of senders that have a declared downstream FlexFEC flow,
+    /// with the cumulative counters an adaptive protection algorithm needs. Every block of a
+    /// report is offered, in arrival order, like the loop in `pkg/sfu/downtrack.go:2193-2205`.
+    pub fn take_receiver_report_counters(&mut self) -> Vec<ReceiverReportCounters> {
+        self.session.receiver_report_counters.drain(..).collect()
     }
 
     /// Widen enabled video packet events beyond AV1 and VP9 to all video

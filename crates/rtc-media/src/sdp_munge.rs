@@ -1065,6 +1065,28 @@ fn offered_flexfec(section: &str) -> Vec<FlexFecOffer> {
     out
 }
 
+/// `(a=mid, flexfec-03 payload type)` for every video section that names the codec, in document
+/// order. Go gates `bindFEC` on the negotiated codec list (`pkg/sfu/downtrack_fec.go:38-40`) and
+/// keeps the first match, so only the leading type of a section is reported.
+pub(crate) fn video_flexfec_pts(sdp: &str) -> Vec<(String, u8)> {
+    let mut out = Vec::new();
+    for section in split_sections(sdp).1 {
+        if section_kind(section) != Some("video") {
+            continue;
+        }
+        let Some(mid) = section_mid(section) else {
+            continue;
+        };
+        if let Some(pt) = offered_flexfec(section)
+            .into_iter()
+            .find_map(|o| o.pt.parse::<u8>().ok())
+        {
+            out.push((mid.to_string(), pt));
+        }
+    }
+    out
+}
+
 /// Add the offered repair codecs to a receiving video answer section the way pion orders them:
 /// the payload type follows the last non-`rtx` type of the m-line and its block
 /// (`a=rtpmap`, then `a=fmtp`, then each `a=rtcp-fb`) follows that codec's block
@@ -1153,6 +1175,205 @@ pub(crate) fn negotiate_flexfec(section: &str, offer: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// Go's fixed flexfec-03 payload type (`protoCodecs.FlexFEC03CodecParameters`, registered into
+/// the media engine at `pkg/rtc/mediaengine.go:139-147`), which is what a Go server offers on
+/// every video sender it protects.
+pub(crate) const FLEXFEC03_OFFER_PT: u8 = 115;
+
+/// Offer a downstream FlexFEC-03 repair stream on a sending video section the way pion's
+/// `addSenderSDP` does (`pion/webrtc sdp.go:465-512`): the repair payload type joins the m-line,
+/// `a=ssrc-group:FEC-FR <media> <repair>` pairs the two streams and the repair SSRC gets the same
+/// `cname`/`msid` as the media it protects. Registering the codec is what makes pion allocate the
+/// FEC SSRC at all (`pkg/rtc/mediaengine.go:139-147`, "makes pion allocate FEC SSRCs for video
+/// senders and emit a=ssrc-group:FEC-FR in offers").
+///
+/// str0m has no codec slot for flexfec-03, so this is a text munge of the offer str0m built,
+/// appended at the section tail: every `a=ssrc:<media>` line of the section is cloned onto the
+/// repair SSRC verbatim, so the mirror is syntax-agnostic and stays canonical whichever spelling the
+/// section uses. The lines str0m already wrote keep their exact order and ending, which is what
+/// makes the result diffable against an unmunged offer.
+/// Returns `None` when the section is not a video sender that has source attributes for `media`,
+/// when the payload type or the repair SSRC is already used there, or when flexfec-03 is offered.
+pub(crate) fn offer_flexfec(section: &str, media: u32, repair: u32, pt: u8) -> Option<String> {
+    if section_kind(section) != Some("video") {
+        return None;
+    }
+    let prefix = format!("a=ssrc:{media} ");
+    let repair_prefix = format!("a=ssrc:{repair} ");
+    // pion gives the repair stream the media stream's own source attributes verbatim, with its own
+    // SSRC (`addSenderSDP` passes the same streamID/trackID for `encoding.FEC.SSRC`), so mirror
+    // whatever `a=ssrc:<media>` lines the section actually has rather than inventing a spelling.
+    let mirror: Vec<String> = section
+        .lines()
+        .filter(|l| l.starts_with(&prefix))
+        .map(|l| format!("a=ssrc:{repair} {}", &l[prefix.len()..]))
+        .collect();
+    if mirror.is_empty()
+        || section
+            .lines()
+            .any(|l| l.starts_with(&repair_prefix) || l.starts_with("a=ssrc-group:FEC-FR"))
+    {
+        return None;
+    }
+    if section_pt_taken(section, pt)
+        || section.lines().any(|l| {
+            rtpmap_body(l).is_some_and(|(_, name, _, _)| name.eq_ignore_ascii_case("flexfec-03"))
+        })
+    {
+        return None;
+    }
+    // Keep each line with its own ending so the munged section cannot grow or lose a trailing
+    // newline relative to str0m's offer.
+    let pt_text = pt.to_string();
+    let mut lines: Vec<(String, &str)> = Vec::new();
+    for line in section.split_inclusive('\n') {
+        let body = strip_eol(line);
+        lines.push((body.to_string(), &line[body.len()..]));
+    }
+    let first = lines.iter().position(|(l, _)| l.starts_with("m=video"))?;
+    lines[first].0 = format!("{} {}", lines[first].0, pt_text);
+
+    let nl = eol(section);
+    let mut tail: Vec<String> = vec![
+        format!("a=rtpmap:{pt} {FLEXFEC03_RTPMAP}"),
+        format!("a=fmtp:{pt} repair-window=10000000"),
+        format!("a=rtcp-fb:{pt} transport-cc"),
+    ];
+    tail.extend(mirror);
+    tail.push(format!("a=ssrc-group:FEC-FR {media} {repair}"));
+
+    let mut out = String::with_capacity(section.len() + 128);
+    for (line, ending) in &lines {
+        out.push_str(line);
+        out.push_str(if ending.is_empty() { nl } else { ending });
+    }
+    for line in tail {
+        out.push_str(&line);
+        out.push_str(nl);
+    }
+    Some(out)
+}
+
+/// Whether a video section already uses a payload type, in its m-line or in an `a=rtpmap`.
+/// This is the same collision rule `offer_flexfec` refuses on, so a type this says is free can
+/// always be offered there.
+fn section_pt_taken(section: &str, pt: u8) -> bool {
+    let pt_text = pt.to_string();
+    section.lines().any(|l| {
+        l.strip_prefix("m=video")
+            .is_some_and(|f| f.split_whitespace().any(|p| p == pt_text))
+            || rtpmap_body(l).is_some_and(|(cand, _, _, _)| cand == pt_text)
+    })
+}
+
+/// The media stream a sending section protects: the primary of its `a=ssrc-group:FID` when the
+/// sender has an RTX pair, else the first `a=ssrc:` attribute it carries. pion writes the repair
+/// group against `encodings[0].SSRC` (`pion/webrtc sdp.go:465-512`), which is the same stream.
+pub(crate) fn send_section_ssrc(section: &str) -> Option<u32> {
+    let mut first = None;
+    for line in section.lines() {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = line.strip_prefix("a=ssrc-group:FID")
+            && let Some(primary) = rest.split_whitespace().next()
+            && let Ok(id) = primary.parse::<u32>()
+        {
+            return Some(id);
+        }
+        if first.is_none()
+            && let Some(rest) = line.strip_prefix("a=ssrc:")
+            && let Some(id) = rest.split([' ', '\t']).next()
+        {
+            first = id.parse::<u32>().ok();
+        }
+    }
+    first
+}
+
+/// Every SSRC a section names, from `a=ssrc:` attributes and from the members of
+/// `a=ssrc-group:` lines (whose first field is the group semantics, not an SSRC).
+pub(crate) fn section_ssrcs(section: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for line in section.lines() {
+        let line = line.trim_end_matches(['\r', '\n']);
+        let ids: Box<dyn Iterator<Item = &str>> = if let Some(rest) = line.strip_prefix("a=ssrc:") {
+            Box::new(rest.split([' ', '\t']).take(1))
+        } else if let Some(rest) = line.strip_prefix("a=ssrc-group:") {
+            Box::new(rest.split_whitespace().skip(1))
+        } else {
+            continue;
+        };
+        for id in ids {
+            if let Ok(id) = id.parse::<u32>()
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// The payload type to offer flexfec-03 on for a video section: Go's fixed 115
+/// (`protoCodecs.FlexFEC03CodecParameters`), else the first free dynamic type. `offer_flexfec`
+/// refuses a taken type, so this is what keeps an offer that deviates from Go's constant able to
+/// declare a repair stream at all.
+pub(crate) fn flexfec_send_pt(section: &str) -> Option<u8> {
+    std::iter::once(FLEXFEC03_OFFER_PT)
+        .chain(96..=127)
+        .find(|pt| !section_pt_taken(section, *pt))
+}
+
+/// Every SSRC an entire description names, so a minted repair SSRC cannot collide with a stream in
+/// another section of the same peer connection.
+pub(crate) fn sdp_ssrcs(sdp: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for section in split_sections(sdp).1 {
+        for id in section_ssrcs(section) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// The repair stream one offer section declares, i.e. what pion allocates for
+/// `RTPEncodingParameters.FEC.SSRC` once the flexfec-03 codec is registered
+/// (`pkg/rtc/mediaengine.go:139-147`) and `addSenderSDP` writes into the section
+/// (`pion/webrtc sdp.go:465-512`). str0m has no flexfec-03 codec slot, so the numbers are minted
+/// here from the section text instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FecSendDecl {
+    /// The protected media SSRC, i.e. the first member of `a=ssrc-group:FEC-FR`.
+    pub media: u32,
+    /// The repair SSRC, i.e. its second member and Go's `t.SSRCForwardErrorCorrection()`.
+    pub repair: u32,
+    /// The flexfec-03 payload type appended to the m-line.
+    pub pt: u8,
+}
+
+/// Offer a repair stream on a sending video section, or `None` when the section cannot carry one
+/// (not a sendonly video sender, no source attributes, or no payload type left to use). `mint`
+/// hands out a candidate repair SSRC and is asked again while it names a stream the section already
+/// has.
+pub(crate) fn offer_fec_send(
+    section: &str,
+    mut mint: impl FnMut() -> u32,
+) -> Option<(String, FecSendDecl)> {
+    if section_kind(section) != Some("video") || section_direction(section) != Some("sendonly") {
+        return None;
+    }
+    let media = send_section_ssrc(section)?;
+    let pt = flexfec_send_pt(section)?;
+    let used = section_ssrcs(section);
+    let repair = (0..8).find_map(|_| {
+        let candidate = mint();
+        (candidate != 0 && !used.contains(&candidate)).then_some(candidate)
+    })?;
+    let munged = offer_flexfec(section, media, repair, pt)?;
+    Some((munged, FecSendDecl { media, repair, pt }))
 }
 
 #[cfg(test)]
@@ -1282,6 +1503,218 @@ mod flexfec_answer_tests {
         assert_eq!(
             mline(&out),
             "m=video 9 UDP/TLS/RTP/SAVPF 98 99 96 53 115 97"
+        );
+    }
+}
+
+#[cfg(test)]
+mod flexfec_offer_tests {
+    use super::*;
+
+    /// A str0m-shaped sendonly video section: codec block, extension map, then the SSRC
+    /// attributes and the FID group last.
+    fn send_section() -> String {
+        "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:1\r\n\
+         a=sendonly\r\n\
+         a=rtpmap:96 VP8/90000\r\n\
+         a=rtcp-fb:96 nack\r\n\
+         a=rtpmap:97 rtx/90000\r\n\
+         a=fmtp:97 apt=96\r\n\
+         a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n\
+         a=ssrc:1001 cname:stream-1\r\n\
+         a=ssrc:1001 msid:stream-1 track-1\r\n\
+         a=ssrc:2001 cname:stream-1\r\n\
+         a=ssrc:2001 msid:stream-1 track-1\r\n\
+         a=ssrc-group:FID 1001 2001\r\n"
+            .to_string()
+    }
+
+    #[test]
+    fn a_repair_stream_is_added_at_the_section_tail() {
+        let base = send_section();
+        let out = offer_flexfec(&base, 1001, 5_000, FLEXFEC03_OFFER_PT).expect("offered");
+        let lines: Vec<&str> = out.lines().map(str::trim_end).collect();
+        assert_eq!(lines[0], "m=video 9 UDP/TLS/RTP/SAVPF 96 97 115");
+        // Nothing of str0m's own section moved: every original line keeps its place and text.
+        let added = [
+            "a=rtpmap:115 flexfec-03/90000",
+            "a=fmtp:115 repair-window=10000000",
+            "a=rtcp-fb:115 transport-cc",
+            "a=ssrc:5000 cname:stream-1",
+            "a=ssrc:5000 msid:stream-1 track-1",
+            "a=ssrc-group:FEC-FR 1001 5000",
+        ];
+        let kept: Vec<&str> = lines
+            .iter()
+            .skip(1)
+            .copied()
+            .filter(|l| !added.contains(l))
+            .collect();
+        let want: Vec<&str> = base
+            .lines()
+            .map(str::trim_end)
+            .skip(1)
+            .filter(|l| !l.starts_with("m=video"))
+            .collect();
+        assert_eq!(kept, want);
+        assert_eq!(lines.len(), want.len() + 1 + added.len());
+        // The repair stream mirrors the media it protects, so a peer binds it to the same track.
+        assert!(out.contains("a=ssrc:5000 cname:stream-1"));
+        assert!(out.contains("a=ssrc-group:FEC-FR 1001 5000"));
+        // Exactly one newline is added per line, including the last one.
+        assert_eq!(out.split_inclusive('\n').count(), lines.len());
+        assert!(out.ends_with("\r\n"));
+        // The pairs of the munged section are what the receive-side reader reports.
+        assert_eq!(fec_fr_pairs(&out), vec![(5_000, 1001)]);
+        // ... and it is a section the answer-side munge can negotiate from.
+        assert_eq!(offered_flexfec(&out).len(), 1);
+    }
+
+    #[test]
+    fn offering_refuses_a_second_repair_stream_and_a_taken_payload_type() {
+        let once = offer_flexfec(&send_section(), 1001, 5_000, FLEXFEC03_OFFER_PT).unwrap();
+        assert_eq!(
+            offer_flexfec(&once, 1001, 5_001, FLEXFEC03_OFFER_PT),
+            None,
+            "an offer already carrying flexfec-03 is left alone"
+        );
+        assert_eq!(
+            offer_flexfec(&send_section(), 1001, 2001, FLEXFEC03_OFFER_PT),
+            None,
+            "2001 is the rtx SSRC of the same section"
+        );
+        for pt in [96, 97] {
+            assert_eq!(
+                offer_flexfec(&send_section(), 1001, 5_000, pt),
+                None,
+                "{pt} is already offered by the section"
+            );
+        }
+        let other = offer_flexfec(&send_section(), 1001, 5_000, 116).unwrap();
+        assert!(other.contains("a=ssrc-group:FEC-FR 1001 5000"));
+        assert!(other.contains("m=video 9 UDP/TLS/RTP/SAVPF 96 97 116"));
+    }
+
+    #[test]
+    fn only_a_video_sender_of_the_protected_stream_is_offered() {
+        let base = send_section();
+        assert_eq!(offer_flexfec(&base, 9_999, 5_000, FLEXFEC03_OFFER_PT), None);
+        let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=ssrc:7 cname:x\r\n";
+        assert_eq!(offer_flexfec(audio, 7, 5_000, FLEXFEC03_OFFER_PT), None);
+        // A section with no source attributes for the media SSRC cannot be mirrored.
+        let bare = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=sendonly\r\n\
+                    a=rtpmap:96 VP8/90000\r\n";
+        assert_eq!(offer_flexfec(bare, 1001, 5_000, FLEXFEC03_OFFER_PT), None);
+        // Whatever attributes the media stream has are mirrored, in order and verbatim.
+        let no_msid = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ssrc:1001 cname:x\r\n";
+        let out = offer_flexfec(no_msid, 1001, 5_000, FLEXFEC03_OFFER_PT).unwrap();
+        assert!(out.contains("a=ssrc:5000 cname:x"));
+        assert!(!out.contains("a=ssrc:5000 msid"));
+        let full = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ssrc:1001 cname:x\r\n\
+                    a=ssrc:1001 msid:s t\r\na=ssrc:1001 mslabel:s\r\na=ssrc:1001 label:t\r\n";
+        let out = offer_flexfec(full, 1001, 5_000, FLEXFEC03_OFFER_PT).unwrap();
+        let mirrored: Vec<&str> = out
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| l.starts_with("a=ssrc:5000 "))
+            .collect();
+        assert_eq!(
+            mirrored,
+            [
+                "a=ssrc:5000 cname:x",
+                "a=ssrc:5000 msid:s t",
+                "a=ssrc:5000 mslabel:s",
+                "a=ssrc:5000 label:t"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_protected_stream_is_the_fid_primary_then_the_first_source_attribute() {
+        // str0m writes media then rtx, joined by FID: the repair protects the first member.
+        assert_eq!(send_section_ssrc(&send_section()), Some(1001));
+        let reordered = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ssrc-group:FID 7 8\r\n\
+                         a=ssrc:1 cname:x\r\n";
+        assert_eq!(send_section_ssrc(reordered), Some(7));
+        let no_group =
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ssrc:9 cname:x\r\na=ssrc:11 cname:x\r\n";
+        assert_eq!(send_section_ssrc(no_group), Some(9));
+        assert_eq!(
+            send_section_ssrc("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"),
+            None
+        );
+        // A group whose primary is not a number falls through to the attributes.
+        assert_eq!(
+            send_section_ssrc("a=ssrc-group:FID x 8\r\na=ssrc:12 cname:x\r\n"),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn section_ssrcs_cover_attributes_and_group_members() {
+        assert_eq!(section_ssrcs(&send_section()), vec![1001, 2001]);
+        // FEC-FR members count as used, so a renegotiation never re-mints an announced repair SSRC.
+        let offered = offer_flexfec(&send_section(), 1001, 5_000, FLEXFEC03_OFFER_PT).unwrap();
+        assert_eq!(section_ssrcs(&offered), vec![1001, 2001, 5_000]);
+        assert_eq!(
+            section_ssrcs("a=ssrc-group:FID not a-number\r\n"),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn the_offered_type_prefers_go_115_and_otherwise_walks_the_dynamic_range() {
+        assert_eq!(flexfec_send_pt(&send_section()), Some(FLEXFEC03_OFFER_PT));
+        // 115 in the m-line (a peer could not have taken our own offer's m-line, but a static type
+        // mapping could) pushes the choice to the first free dynamic payload type.
+        let taken = "m=video 9 UDP/TLS/RTP/SAVPF 96 115\r\n\
+                     a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\n";
+        assert_eq!(flexfec_send_pt(taken), Some(98));
+        // Every offered type agrees with what `offer_flexfec` accepts.
+        let pt = flexfec_send_pt(&send_section()).unwrap();
+        assert!(offer_flexfec(&send_section(), 1001, 5_000, pt).is_some());
+    }
+
+    #[test]
+    fn offering_a_repair_stream_mints_from_the_section_it_writes() {
+        let mut next = 5_000u32;
+        let (out, decl) = offer_fec_send(&send_section(), || {
+            next += 1;
+            next - 1
+        })
+        .expect("offered");
+        // The protected stream is the section's own primary, the type is Go's 115.
+        assert_eq!(
+            decl,
+            FecSendDecl {
+                media: 1001,
+                repair: 5_000,
+                pt: 115
+            }
+        );
+        assert_eq!(fec_fr_pairs(&out), vec![(decl.repair, decl.media)]);
+        assert_eq!(offered_flexfec(&out).len(), 1);
+        // A minted SSRC that names an existing stream is refused, and the next candidate wins.
+        let mut cands = [1001, 2001, 7_777].into_iter();
+        let (_, decl) = offer_fec_send(&send_section(), || cands.next().unwrap_or(0)).unwrap();
+        assert_eq!(decl.repair, 7_777);
+        // Out of candidates, or on a section with nothing to protect, there is no offer.
+        assert!(offer_fec_send(&send_section(), || 1001).is_none());
+        assert!(offer_fec_send(&send_section(), || 0).is_none());
+        assert!(offer_fec_send("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n", || 1).is_none());
+    }
+
+    #[test]
+    fn ssrc_across_sections_covers_every_group_member() {
+        let sdp = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ssrc:1 cname:x\r\n\
+                   a=ssrc-group:FID 1 2\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+                   a=ssrc:3 cname:x\r\n";
+        assert_eq!(sdp_ssrcs(sdp), vec![1, 2, 3]);
+        assert_eq!(
+            sdp_ssrcs("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"),
+            Vec::<u32>::new()
         );
     }
 }

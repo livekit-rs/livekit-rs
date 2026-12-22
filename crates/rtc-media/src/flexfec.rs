@@ -45,12 +45,13 @@ const MAX_FEC_PACKETS: usize = 100;
 const MAX_MEDIA_PACKET_SIZE: usize = 1500;
 
 /// Go: packet-mask data-bit widths (decoder.go:75-77).
-const FEC_MASK0_BITS: u16 = 15;
-const FEC_MASK1_BITS: u16 = 31;
-const FEC_MASK2_BITS: u16 = 63;
+pub(crate) const FEC_MASK0_BITS: u16 = 15;
+pub(crate) const FEC_MASK1_BITS: u16 = 31;
+pub(crate) const FEC_MASK2_BITS: u16 = 63;
 
 /// Go: `maxProtectedPackets` (decoder.go:62) — sequence numbers represented by the three masks.
-const MAX_PROTECTED_PACKETS: usize = (FEC_MASK0_BITS + FEC_MASK1_BITS + FEC_MASK2_BITS) as usize;
+pub(crate) const MAX_PROTECTED_PACKETS: usize =
+    (FEC_MASK0_BITS + FEC_MASK1_BITS + FEC_MASK2_BITS) as usize;
 
 /// Go: FlexFEC-03 header bit constants (decoder.go:70-72).
 /// <https://datatracker.ietf.org/doc/html/draft-ietf-payload-flexible-fec-scheme-03#section-6.1>
