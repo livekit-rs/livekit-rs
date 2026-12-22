@@ -486,6 +486,22 @@ mod tests {
                 " ".repeat(pad)
             ));
         }
+        // SPEC-0079 U1d — the next two verified increments: the `rtc.flexfec` leaves. From the
+        // same pinned go114 binary (sealed `help-go1141.txt` rows 47/251), `help-verbose` yields
+        // `--rtc.flexfec.downstream_enabled  generated (default: false)` and the matching
+        // upstream row (`pkg/config/config.go:172,270-276`). Both are bare `bool`s, so — as for
+        // `webhook.block_private_addresses` above — the row carries no type token. Each left
+        // column stays shorter than the shared one, so reusing `col` keeps every other row
+        // byte-identical.
+        for key in ["flexfec.downstream_enabled", "flexfec.upstream_enabled"] {
+            let left = format!("--rtc.{key}");
+            let pad = col.saturating_sub(3 + left.chars().count());
+            expected.push(format!(
+                "   {left}{}generated (default: false) [$LIVEKIT_RTC_{}]",
+                " ".repeat(pad),
+                key.to_uppercase().replace('.', "_")
+            ));
+        }
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any

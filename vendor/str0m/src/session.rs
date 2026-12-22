@@ -137,6 +137,8 @@ pub(crate) struct Session {
     pub(crate) receiver_report_rtt: VecDeque<crate::ReceiverReportRtt>,
     pub(crate) rtp_stream_restart_detection: bool,
     pub(crate) forwarding_timing_enabled: bool,
+    /// Declared LiveKit upstream FlexFEC-03 flows and the authenticated packets that feed them.
+    pub(crate) fec: crate::fec_repair::FecIngress,
     srtp_rx: Option<SrtpContext>,
     srtp_tx: Option<SrtpContext>,
     last_nack: Instant,
@@ -265,6 +267,7 @@ impl Session {
             receiver_report_rtt: VecDeque::new(),
             rtp_stream_restart_detection: false,
             forwarding_timing_enabled: false,
+            fec: crate::fec_repair::FecIngress::default(),
             srtp_rx: None,
             srtp_tx: None,
             last_nack: already_happened(),
@@ -713,7 +716,135 @@ impl Session {
             return;
         };
 
+        if self
+            .fec
+            .repair_pair(header.ssrc, header.payload_type)
+            .is_some()
+        {
+            self.handle_fec_repair_rtp(now, header, message);
+            return;
+        }
+
         self.handle_rtp(now, header, message);
+    }
+
+    /// Consume a packet from a declared FlexFEC-03 repair stream.
+    ///
+    /// pion gives the repair stream a buffer that is never bound (`buffer.go:441-446`), so the
+    /// stream exists here only long enough to authenticate it: SRTP against the SSRC's own
+    /// sequence-number watermark, transport-wide feedback so publisher BWE still sees the
+    /// repairs acknowledged, and a hand-off of the plaintext bytes to the decoder the media
+    /// engine runs. No media stream, no NACK register, no node ingress accounting — Go counts
+    /// repair bytes only in the FEC counters (`prometheus/packets.go:274-290`).
+    fn handle_fec_repair_rtp(&mut self, now: Instant, header: RtpHeader, buf: &[u8]) {
+        let Some(media_ssrc) = self.fec.media_of(header.ssrc) else {
+            return;
+        };
+        let Some(srtp) = self.srtp_rx.as_mut() else {
+            trace!("Rejecting SRTP while missing SrtpContext");
+            return;
+        };
+
+        let previous = self.max_rx_seq_lookup.get(&header.ssrc).copied();
+        let seq_no = header.sequence_number(previous);
+
+        let Some(data) = srtp.unprotect_rtp(buf, &header, *seq_no) else {
+            trace!(
+                "Failed to unprotect SRTP for FlexFEC SSRC: {} pt: {} seq_no: {}",
+                header.ssrc, header.payload_type, seq_no
+            );
+            return;
+        };
+
+        let wire = [&buf[..header.header_len], data].concat();
+        update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
+        self.fec.push(crate::fec_repair::FecInput::Repair {
+            ssrc: media_ssrc,
+            wire,
+        });
+
+        // The pair is only declared for a video m-line, so the repair stream is video by
+        // construction; Go's gate is the media buffer having a TWCC extension
+        // (`buffer.go:449-455`).
+        let max_twcc_report_bytes = self.mtu().saturating_sub(100);
+        if self.enable_twcc_feedback
+            && let Some(transport_cc) = header.ext_vals.transport_cc
+            && let Some(profile) = &mut self.livekit_publisher_twcc
+        {
+            profile.record(
+                &mut self.twcc_rx_register,
+                &header,
+                transport_cc,
+                now,
+                max_twcc_report_bytes,
+                &mut self.feedback_tx,
+            );
+        }
+    }
+
+    /// Commit a media packet that FlexFEC rebuilt from a repair packet.
+    ///
+    /// Go writes recovered packets into the primary buffer through the path that does not
+    /// re-enter the decoder, so they are forwarded downstream and stop the NACKs for their
+    /// sequence numbers (`buffer_base.go:1208-1221`, `:1224-1231`). Here they rejoin the same
+    /// receive stream as an ordinary media arrival: the register records the sequence number, the
+    /// depayer assembles the frame, and a real arrival of the same sequence number later is the
+    /// duplicate it would have been in Go.
+    pub fn inject_fec_recovered(&mut self, now: Instant, wire: &[u8]) -> bool {
+        let Some(header) = RtpHeader::parse(wire, &self.exts) else {
+            debug!("Could not parse a FlexFEC recovered packet header");
+            return false;
+        };
+
+        if !self.fec.protects(header.ssrc) {
+            return false;
+        }
+
+        let Some(params) = main_payload_params(&self.codec_config, header.payload_type) else {
+            trace!(
+                "No payload params for a FlexFEC recovered packet: {:?}",
+                header.payload_type
+            );
+            return false;
+        };
+        let clock_rate = params.spec().rtp_clock_rate();
+
+        let Some(stream) = self.streams.stream_rx(&header.ssrc) else {
+            return false;
+        };
+        let mid = stream.mid();
+        if !self.medias.iter().any(|m| m.mid() == mid) {
+            return false;
+        }
+
+        stream.ensure_media_register(false);
+        let seq_no = {
+            let lookup = &self.max_rx_seq_lookup;
+            stream.extend_seq(&header, false, |ssrc| lookup.get(&ssrc).copied())
+        };
+        if !stream.is_new_packet(false, seq_no) {
+            return false;
+        }
+        let receipt = stream.update_register(now, &header, clock_rate, false, seq_no);
+        let rx_bytes = wire.len() - header.header_len;
+        self.media_bytes_rx += rx_bytes as u64;
+
+        let payload: Arc<[u8]> = Arc::from(&wire[header.header_len..]);
+        let packet = stream.handle_rtp(now, header, payload, seq_no, receipt.time, rx_bytes);
+        let rid = stream.rid();
+        let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid) else {
+            return true;
+        };
+        media.depayload(
+            rid,
+            packet,
+            0,
+            self.reordering_size_audio,
+            self.reordering_size_video,
+            false,
+            &self.codec_config,
+        );
+        true
     }
 
     pub fn handle_rtcp_receive(&mut self, now: Instant, message: &[u8]) {
@@ -906,6 +1037,23 @@ impl Session {
         };
 
         let authenticated_rtp_bytes = header.header_len + data.len();
+
+        // FlexFEC protects the wire form of the media packet: everything from the fixed
+        // 12-byte boundary, extension block included (`recoverPacket`, decoder.go:416-460).
+        // Capture it before padding removal and before RED unwapping narrows `data`.
+        let fec_media = if !is_repair && self.fec.protects(header.ssrc) {
+            Some((
+                header.ssrc,
+                [
+                    &buf[..header.header_len],
+                    &data[..authenticated_rtp_bytes - header.header_len],
+                ]
+                .concat(),
+            ))
+        } else {
+            None
+        };
+
         let data = if header.has_padding {
             match RtpHeader::unpad_payload(data) {
                 Some(d) => d,
@@ -1029,6 +1177,13 @@ impl Session {
             stream.reset_detected_source();
             if let Some(media) = self.medias.iter_mut().find(|media| media.mid() == mid) {
                 media.reset_depayloaders_for_rid(stream.rid());
+            }
+            if fec_media.is_some() {
+                // Go drops the decoder and rebuilds it: repair packets retained against the
+                // previous sequence space would recover against the wrong media
+                // (`recreateFECDecoderLocked`, buffer_base.go:1077-1085).
+                self.fec
+                    .push(crate::fec_repair::FecInput::Reset { ssrc: header.ssrc });
             }
         }
 
@@ -1239,6 +1394,16 @@ impl Session {
                 false,
                 &self.codec_config,
             );
+        }
+
+        // Media arrivals feed the FlexFEC decoder after ingestion, exactly like Go: the packet
+        // is already in the bucket and counted before `attemptRecovery` runs
+        // (buffer_base.go:826-834). A packet rejected above never reaches this line, which
+        // matches Go feeding duplicates too: the decoder's own state only moves on a new
+        // sequence number.
+        if let Some((ssrc, wire)) = fec_media {
+            self.fec
+                .push(crate::fec_repair::FecInput::Media { ssrc, wire });
         }
     }
 
@@ -3718,7 +3883,15 @@ mod tests {
 
         // Valid padding-only primary still publishes metadata without starting
         // media (C66 semantics): RtpRx with an empty payload, TWCC acknowledged.
-        send(&mut session, 101, *params.pt(), 0xb0, 100, 399, &[0, 0, 0, 4]);
+        send(
+            &mut session,
+            101,
+            *params.pt(),
+            0xb0,
+            100,
+            399,
+            &[0, 0, 0, 4],
+        );
         assert_eq!(session.twcc_rx_register.max_seq().map(|v| *v), Some(399));
         let raw = session.raw_packets.as_mut().unwrap().pop_front().unwrap();
         assert!(matches!(&*raw, RawPacket::RtpRx(_, payload) if payload.is_empty()));
@@ -3749,7 +3922,15 @@ mod tests {
 
         // The real primary frame at the same SN as the padding still delivers:
         // neither malformed drops nor padding poisoned the replay register.
-        send(&mut session, 101, *params.pt(), 0x80, 100, 401, &[0x10, 0, 1]);
+        send(
+            &mut session,
+            101,
+            *params.pt(),
+            0x80,
+            100,
+            401,
+            &[0x10, 0, 1],
+        );
         assert!(
             session.pending_packet.take().is_some(),
             "real primary initializes and delivers"

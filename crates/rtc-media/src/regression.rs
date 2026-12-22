@@ -2,7 +2,8 @@
 use std::time::{Duration, Instant};
 
 use rtc_core::config::{
-    AudioConfig, CongestionControl, Filter, NodeIp, PliThrottle, RtcConfig, UdpMode, VideoConfig,
+    AudioConfig, CongestionControl, Filter, FlexFec, NodeIp, PliThrottle, RtcConfig, UdpMode,
+    VideoConfig,
 };
 use rtc_core::ids::{ParticipantSid, TrackSid, TransportId};
 use rtc_core::media_api::{DataKind, MediaEvent, PcRole, TransportSpec};
@@ -85,6 +86,7 @@ fn engine_with_audio_interval(now: Instant, interval: Duration) -> MediaEngine {
                     use_send_side_bwe: true,
                     ..CongestionControl::default()
                 },
+                flexfec: FlexFec::default(),
                 allow_tcp_fallback: true,
                 tcp_fallback_rtt_threshold: 0,
                 allow_udp_unstable_fallback: false,
@@ -10291,3 +10293,12 @@ mod batch_io_lb_threshold;
 
 #[path = "regression/allocator_probe_gate.rs"]
 mod allocator_probe_gate;
+
+#[path = "regression/flexfec_answer.rs"]
+mod flexfec_answer;
+
+#[path = "regression/flexfec_decode.rs"]
+mod flexfec_decode;
+
+#[path = "regression/flexfec_receive.rs"]
+mod flexfec_receive;

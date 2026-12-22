@@ -147,6 +147,19 @@ pub(crate) struct Transport {
     /// only knowable from its SDP text. A mid is recorded once, when its first remote
     /// description is applied (an empty list means that description advertised no chain type).
     pub remote_red_pts: std::collections::HashMap<Mid, Vec<u8>>,
+    /// FlexFEC-03 repair flows the peer declared as `a=ssrc-group:FEC-FR`, as
+    /// `repair ssrc -> protected media ssrc`. Go records these only while the same negotiation
+    /// gate that registers the codec is open (`pkg/rtc/transport.go:1819-1822`, `:3132-3149`)
+    /// and hands each pair to the buffer factory.
+    pub fec_pairs: std::collections::HashMap<u32, u32>,
+    /// The live receive flow of each protected media SSRC: decoder plus the media wire bytes it
+    /// may XOR. Go keeps this in the track's `BufferBase` (`pkg/sfu/buffer/buffer_base.go:1053-1071`);
+    /// a flow exists exactly while its pair is declared, and str0m only forwards arrivals whose
+    /// payload type matches the declared repair type (`:1155-1160`).
+    pub fec_flows: std::collections::HashMap<u32, crate::fec_flow::FecFlow>,
+    /// Cumulative FlexFEC counters of this transport, the Go equivalent of
+    /// `rtpStats.UpdateFEC` per feed (`pkg/sfu/buffer/buffer_base.go:1195-1202`).
+    pub fec_stats: crate::flexfec::FecStats,
     pub queued_remote_candidates: Vec<Candidate>,
 
     // ---- connection ----
@@ -363,6 +376,9 @@ impl Transport {
             last_local_first_mid: None,
             remote_description_applied: false,
             remote_red_pts: Default::default(),
+            fec_pairs: Default::default(),
+            fec_flows: Default::default(),
+            fec_stats: Default::default(),
             queued_remote_candidates: Vec::new(),
             connected: false,
             established_reported: false,
@@ -606,6 +622,38 @@ impl Transport {
             .iter()
             .find(|c| c.kind == Some(kind))
             .map(|c| (c.id, kind))
+    }
+
+    /// Run every FlexFEC input str0m collected from the last datagram through the decoder of its
+    /// protected stream and hand each reconstructed packet back to str0m for normal delivery.
+    ///
+    /// This is the order Go uses (`buffer_base.go:826-834`, `:1186-1216`): the arrival is already
+    /// in the bucket and counted, the decoder then runs against it, and a recovery is ingested as
+    /// a received media packet before RTCP is generated — which is what stops a NACK for the
+    /// sequence number that was just recovered. Draining right after `Input::Receive` and before
+    /// the output poll keeps that ordering.
+    pub(crate) fn drain_fec(&mut self, now: Instant) {
+        let inputs = self.rtc.take_fec_inputs();
+        if inputs.is_empty() {
+            return;
+        }
+        for input in &inputs {
+            let media = *input.ssrc();
+            let Some(flow) = self.fec_flows.get_mut(&media) else {
+                continue;
+            };
+            let recovered = flow.ingest(input, &mut self.fec_stats);
+            for wire in recovered {
+                if !self.rtc.inject_fec_recovered(now, &wire) {
+                    tracing::debug!(
+                        transport = %self.spec.id,
+                        media,
+                        seq = u16::from_be_bytes([wire[2], wire[3]]),
+                        "flexfec recovery not accepted by the receive pipeline"
+                    );
+                }
+            }
+        }
     }
 
     /// Drain str0m output until it reports a future timeout: transmits go straight to

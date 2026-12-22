@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rtc_core::config::{
-    AudioConfig, CongestionControl, Filter, NodeIp, PliThrottle, RtcConfig, UdpMode, VideoConfig,
+    AudioConfig, CongestionControl, Filter, FlexFec, NodeIp, PliThrottle, RtcConfig, UdpMode,
+    VideoConfig,
 };
 use rtc_core::ids::{ParticipantSid, TransportId};
 use rtc_core::media_api::{MediaEvent, PcRole, TransportSpec};
@@ -97,6 +98,7 @@ fn engine(now: Instant, enable_warp: bool) -> MediaEngine {
                     use_send_side_bwe: true,
                     ..CongestionControl::default()
                 },
+                flexfec: FlexFec::default(),
                 allow_tcp_fallback: true,
                 tcp_fallback_rtt_threshold: 0,
                 allow_udp_unstable_fallback: false,

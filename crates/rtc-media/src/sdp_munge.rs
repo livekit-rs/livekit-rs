@@ -969,3 +969,571 @@ a=rtpmap:111 opus/48000/2\r\na=rtpmap:122 red/48000/2\r\na=fmtp:122 apt=111\r\n"
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// FlexFEC-03 answer negotiation (SPEC-0079 U1d)
+// ---------------------------------------------------------------------------
+
+/// `protoCodecs.FlexFEC03CodecParameters` (protocol `codecs/codecs.go:177-187`), the only
+/// repair codec Go registers for a publisher (`pkg/rtc/mediaengine.go:140-147`). pion writes
+/// the answer's `a=rtpmap` from this entry, not from the offer, while the payload type stays
+/// the offerer's (measured: Chrome's 53 answers as `53`, not the registry's 115).
+const FLEXFEC03_RTPMAP: &str = "flexfec-03/90000";
+
+/// `SDPFmtpLine` of the same registry entry. Go never parses or enforces `repair-window`
+/// (`pkg/sfu/flexfec/decoder.go` fixes the window), so it only participates in the match.
+const FLEXFEC03_PARAMS: [(&str, &str); 1] = [("repair-window", "10000000")];
+
+/// An offered repair codec that survives the match, with the attribute text Go echoes.
+pub(crate) struct FlexFecOffer {
+    pt: String,
+    fmtp: Option<String>,
+    fb: Vec<String>,
+}
+
+/// One `a=rtpmap` body as `(encoding name, clock rate, channel count)`.
+fn rtpmap_body(line: &str) -> Option<(&str, &str, u32, u32)> {
+    let (pt, enc) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+    let mut parts = enc.split('/');
+    let name = parts.next()?;
+    let clock = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let channels = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    Some((pt, name, clock, channels))
+}
+
+/// pion `internal/fmtp/fmtp.go:91-105 paramsEqual`, reached through
+/// `codecParametersFuzzySearchParsed` (`rtpcodec.go:161-192`): a parameter conflicts only when
+/// the same key is present on both sides with a different value (compared with
+/// `strings.EqualFold`). Measured against Go v1.14.1: a missing `repair-window` and an extra
+/// `apt=98` both match, `repair-window=1000` does not.
+fn flexfec_params_conflict(params: &str) -> bool {
+    split_params(params).any(|(k, v)| {
+        FLEXFEC03_PARAMS
+            .iter()
+            .any(|(key, want)| k.eq_ignore_ascii_case(key) && !v.eq_ignore_ascii_case(want))
+    })
+}
+
+/// The video payload types an offer maps to flexfec-03 and the registry would accept, in
+/// m-line order. Clock-rate and channel equality follow pion's "zero matches anything"
+/// `ClockRateEqual`/`ChannelsEqual`; an unparsable rate is not a zero.
+fn offered_flexfec(section: &str) -> Vec<FlexFecOffer> {
+    let lines: Vec<&str> = section
+        .lines()
+        .map(|l| l.trim_end_matches(['\r', '\n']))
+        .collect();
+    let Some(m_line) = lines.iter().find(|l| l.starts_with("m=video")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pt in m_line.split_whitespace().skip(3) {
+        let mapped = lines.iter().any(|l| {
+            rtpmap_body(l).is_some_and(|(cand, name, clock, channels)| {
+                cand == pt
+                    && name.eq_ignore_ascii_case("flexfec-03")
+                    && (clock == 0 || clock == 90000)
+                    && channels == 0
+            })
+        });
+        if !mapped {
+            continue;
+        }
+        let conflicting = lines.iter().any(|l| {
+            l.strip_prefix(&format!("a=fmtp:{pt} "))
+                .is_some_and(|p| !p.trim().is_empty() && flexfec_params_conflict(p))
+        });
+        if conflicting {
+            continue;
+        }
+        let fmtp = lines
+            .iter()
+            .find_map(|l| l.strip_prefix(&format!("a=fmtp:{pt} ")))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let fb = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix(&format!("a=rtcp-fb:{pt} ")))
+            .map(str::to_string)
+            .collect();
+        out.push(FlexFecOffer {
+            pt: pt.to_string(),
+            fmtp,
+            fb,
+        });
+    }
+    out
+}
+
+/// Add the offered repair codecs to a receiving video answer section the way pion orders them:
+/// the payload type follows the last non-`rtx` type of the m-line and its block
+/// (`a=rtpmap`, then `a=fmtp`, then each `a=rtcp-fb`) follows that codec's block
+/// (measured Go answer `98 96 53 97 99`, with the block between VP8 and the rtx types).
+/// Returns `None` when there is nothing to add or the section already negotiated flexfec-03.
+pub(crate) fn negotiate_flexfec(section: &str, offer: &str) -> Option<String> {
+    if section_kind(section) != Some("video") {
+        return None;
+    }
+    let accepted = offered_flexfec(offer);
+    if accepted.is_empty() {
+        return None;
+    }
+    // Keep each line with its own ending so the munged section cannot grow or lose a
+    // trailing newline relative to str0m's answer.
+    let mut lines: Vec<(String, &str)> = Vec::new();
+    for line in section.split_inclusive('\n') {
+        let body = strip_eol(line);
+        lines.push((body.to_string(), &line[body.len()..]));
+    }
+    let mimes: std::collections::HashMap<String, String> = lines
+        .iter()
+        .filter_map(|(l, _)| rtpmap_body(l))
+        .map(|(pt, name, _, _)| (pt.to_string(), name.to_string()))
+        .collect();
+    if mimes.values().any(|n| n.eq_ignore_ascii_case("flexfec-03")) {
+        return None;
+    }
+    let first = lines.iter().position(|(l, _)| l.starts_with("m=video"))?;
+    let m_line = lines[first].0.clone();
+    let parts: Vec<&str> = m_line.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    // Anchor on the last non-repair payload type: the repair codec Go registers follows the
+    // real video codecs, never the RTX types listed after them.
+    let anchor = parts
+        .iter()
+        .enumerate()
+        .skip(3)
+        .filter(|(_, pt)| {
+            !mimes
+                .get(**pt)
+                .is_some_and(|n| n.eq_ignore_ascii_case("rtx"))
+        })
+        .map(|(i, _)| i)
+        .next_back()?;
+    let anchor_pt = parts[anchor].to_string();
+    let mut rebuilt: Vec<&str> = parts[..=anchor].to_vec();
+    rebuilt.extend(accepted.iter().map(|a| a.pt.as_str()));
+    rebuilt.extend(parts[anchor + 1..].iter().copied());
+    lines[first].0 = rebuilt.join(" ");
+
+    // The block goes after the anchor codec's last own attribute line.
+    let owns = |line: &str| {
+        line.starts_with(&format!("a=rtpmap:{anchor_pt} "))
+            || line.starts_with(&format!("a=fmtp:{anchor_pt} "))
+            || line.starts_with(&format!("a=rtcp-fb:{anchor_pt} "))
+    };
+    let block_end = lines
+        .iter()
+        .enumerate()
+        .skip(first + 1)
+        .filter(|(_, (l, _))| owns(l))
+        .map(|(i, _)| i)
+        .next_back();
+    let at = block_end.map_or(first + 1, |i| i + 1);
+    let nl = eol(section);
+    let mut out = String::with_capacity(section.len() + 64);
+    for (i, (line, ending)) in lines.iter().enumerate() {
+        out.push_str(line);
+        out.push_str(if ending.is_empty() { nl } else { ending });
+        if i == at - 1 {
+            for a in &accepted {
+                out.push_str(&format!("a=rtpmap:{} {}", a.pt, FLEXFEC03_RTPMAP));
+                out.push_str(nl);
+                if let Some(fmtp) = &a.fmtp {
+                    out.push_str(&format!("a=fmtp:{} {}", a.pt, fmtp));
+                    out.push_str(nl);
+                }
+                for fb in &a.fb {
+                    out.push_str(&format!("a=rtcp-fb:{} {}", a.pt, fb));
+                    out.push_str(nl);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod flexfec_answer_tests {
+    use super::*;
+
+    fn video_offer(extra: &str) -> String {
+        format!(
+            "m=video 9 UDP/TLS/RTP/SAVPF 98 99 96 97 53\r\na=mid:1\r\na=sendonly\r\n\
+             a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=0\r\na=rtpmap:99 rtx/90000\r\n\
+             a=fmtp:99 apt=98\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\n\
+             a=fmtp:97 apt=96\r\n{extra}"
+        )
+    }
+
+    fn answer() -> String {
+        "m=video 9 UDP/TLS/RTP/SAVPF 98 99 96 97\r\na=mid:1\r\na=recvonly\r\n\
+         a=rtpmap:98 VP9/90000\r\na=rtcp-fb:98 nack\r\na=fmtp:98 profile-id=0\r\n\
+         a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\na=rtpmap:96 VP8/90000\r\n\
+         a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n"
+            .to_string()
+    }
+
+    fn mline(text: &str) -> &str {
+        text.lines().next().unwrap()
+    }
+
+    #[test]
+    fn offered_pt_is_reused_and_the_block_follows_the_last_non_rtx_codec() {
+        let offer = video_offer(
+            "a=rtpmap:53 flexfec-03/90000\r\na=rtcp-fb:53 transport-cc\r\n\
+             a=fmtp:53 repair-window=10000000\r\n",
+        );
+        let out = negotiate_flexfec(&answer(), &offer).expect("negotiated");
+        assert_eq!(mline(&out), "m=video 9 UDP/TLS/RTP/SAVPF 98 99 96 53 97");
+        let lines: Vec<&str> = out.lines().map(|l| l.trim_end()).collect();
+        let at = lines.iter().position(|l| *l == "a=rtpmap:53 flexfec-03/90000").unwrap();
+        // rtpmap, then the echoed fmtp, then the echoed feedback, before the first rtx block.
+        assert_eq!(lines[at - 1], "a=rtpmap:96 VP8/90000");
+        assert_eq!(lines[at + 1], "a=fmtp:53 repair-window=10000000");
+        assert_eq!(lines[at + 2], "a=rtcp-fb:53 transport-cc");
+        assert_eq!(lines[at + 3], "a=rtpmap:97 rtx/90000");
+        // Only the m-line changes and three lines appear: nothing else of str0m's answer moves.
+        let added = [
+            "a=rtpmap:53 flexfec-03/90000",
+            "a=fmtp:53 repair-window=10000000",
+            "a=rtcp-fb:53 transport-cc",
+        ];
+        let base = answer();
+        let kept: Vec<&str> = out
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !added.contains(l) && !l.starts_with("m=video"))
+            .collect();
+        let want: Vec<&str> = base
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.starts_with("m=video"))
+            .collect();
+        assert_eq!(kept, want);
+        assert_eq!(out.lines().count(), base.lines().count() + added.len());
+    }
+
+    #[test]
+    fn fmtp_and_feedback_are_echoed_verbatim_or_omitted() {
+        // Measured `flexfec-nofmtp`: no parameters of its own means no a=fmtp line at all,
+        // and the registry's transport-cc feedback is never injected.
+        let out = negotiate_flexfec(&answer(), &video_offer("a=rtpmap:53 flexfec-03/90000\r\n"))
+            .expect("negotiated");
+        assert!(out.contains("a=rtpmap:53 flexfec-03/90000"));
+        assert!(!out.contains("a=fmtp:53"));
+        assert!(!out.contains("a=rtcp-fb:53"));
+        // Measured `flexfec-unknown-apt`: an extra apt= is the offerer's text, kept as written.
+        let out = negotiate_flexfec(
+            &answer(),
+            &video_offer("a=rtpmap:53 flexfec-03/90000\r\na=fmtp:53 apt=98;repair-window=10000000\r\n"),
+        )
+        .expect("negotiated");
+        assert!(out.contains("a=fmtp:53 apt=98;repair-window=10000000"));
+    }
+
+    #[test]
+    fn a_conflicting_shared_parameter_rejects_the_codec() {
+        // Measured `flexfec-small-window`: repair-window exists on both sides with a
+        // different value, so pion's match fails and the answer never carries the codec.
+        let offer = video_offer("a=rtpmap:53 flexfec-03/90000\r\na=fmtp:53 repair-window=1000\r\n");
+        assert_eq!(negotiate_flexfec(&answer(), &offer), None);
+        // Case-folded comparison, so the registry value spelled differently still matches.
+        let offer = video_offer("a=rtpmap:53 flexfec-03/90000\r\na=fmtp:53 REPAIR-WINDOW=10000000\r\n");
+        assert!(negotiate_flexfec(&answer(), &offer).is_some());
+    }
+
+    #[test]
+    fn other_repair_codecs_and_clock_mismatches_are_not_negotiated() {
+        // Measured `ulpfec-only`: RFC 5109 ulpfec is not the flexfec-03 clause.
+        let offer = video_offer("a=rtpmap:53 ulpfec/90000\r\n");
+        assert_eq!(negotiate_flexfec(&answer(), &offer), None);
+        // pion's mime+clock match has no fuzziness for a different clock rate.
+        let offer = video_offer("a=rtpmap:53 flexfec-03/45000\r\n");
+        assert_eq!(negotiate_flexfec(&answer(), &offer), None);
+        // Channels make it a different codec too (pion ChannelsEqual).
+        let offer = video_offer("a=rtpmap:53 flexfec-03/90000/2\r\n");
+        assert_eq!(negotiate_flexfec(&answer(), &offer), None);
+        // A payload type listed in the m-line but never mapped is not a codec.
+        assert_eq!(negotiate_flexfec(&answer(), &video_offer("")), None);
+    }
+
+    #[test]
+    fn registration_is_idempotent_and_repairs_only_video() {
+        let offer = video_offer("a=rtpmap:53 flexfec-03/90000\r\n");
+        let once = negotiate_flexfec(&answer(), &offer).expect("negotiated");
+        assert_eq!(negotiate_flexfec(&once, &offer), None);
+        let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n";
+        assert_eq!(negotiate_flexfec(audio, &offer), None);
+        // A section with only repair types has nothing to anchor on.
+        let rtx_only = "m=video 9 UDP/TLS/RTP/SAVPF 99\r\na=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n";
+        assert_eq!(negotiate_flexfec(rtx_only, &offer), None);
+    }
+
+    #[test]
+    fn multiple_offered_repair_types_all_survive_in_offer_order() {
+        let offer = video_offer(
+            "a=rtpmap:115 flexfec-03/90000\r\na=rtpmap:53 flexfec-03/90000\r\n",
+        );
+        let offer = offer.replace("98 99 96 97 53", "98 99 96 97 53 115");
+        let out = negotiate_flexfec(&answer(), &offer).expect("negotiated");
+        assert_eq!(
+            mline(&out),
+            "m=video 9 UDP/TLS/RTP/SAVPF 98 99 96 53 115 97"
+        );
+    }
+}
+
+/// Go `fecPairsFromSDP` (`pkg/rtc/transport.go:3716-3742`): every
+/// `a=ssrc-group:FEC-FR <media ssrc> <fec ssrc>` of a remote description, as
+/// `(fec, protected media)` pairs in document order. The semantic token is compared exactly,
+/// a group must have precisely three whitespace-separated fields, and an unparsable SSRC is
+/// warned about and skipped rather than failing the description.
+pub(crate) fn fec_fr_pairs(sdp: &str) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for line in sdp.lines() {
+        let Some(value) = line.trim_end_matches(['\r', '\n']).strip_prefix("a=ssrc-group:") else {
+            continue;
+        };
+        let fields: Vec<&str> = value.split_whitespace().collect();
+        if fields.len() != 3 || fields[0] != "FEC-FR" {
+            continue;
+        }
+        // `strconv.ParseUint(fields[1], 10, 32)` then `fields[2]`, each `continue`-ing on error.
+        let Ok(base) = fields[1].parse::<u32>() else {
+            tracing::warn!(ssrc = fields[1], "failed to parse SSRC");
+            continue;
+        };
+        let Ok(fec) = fields[2].parse::<u32>() else {
+            tracing::warn!(ssrc = fields[2], "failed to parse SSRC");
+            continue;
+        };
+        out.push((fec, base));
+    }
+    out
+}
+
+/// pion `sdp.TransportCCURI` (`pion/sdp/v3@v3.0.20/extmap.go:21`).
+const TRANSPORT_CC_URI: &str =
+    "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+/// pion `sdp.ABSSendTimeURI` (`pion/sdp/v3@v3.0.20/extmap.go:20`).
+const ABS_SEND_TIME_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
+
+/// One FlexFEC-03 repair flow, resolved with the per-section facts a decoder needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FecFlowDecl {
+    /// The repair SSRC (`a=ssrc-group:FEC-FR <media> <fec>`, third field).
+    pub repair: u32,
+    /// The protected media SSRC (second field).
+    pub media: u32,
+    /// The negotiated flexfec-03 payload type of the section, which Go gates every repair on
+    /// (`pkg/sfu/buffer/buffer_base.go:359-365`, `:1155-1160`).
+    pub payload_type: u8,
+    /// The extension ids the sender writes after generating FEC, in section order
+    /// (`pkg/sfu/buffer/buffer_base.go:392-393`).
+    pub mutable_ext_ids: Vec<u8>,
+}
+
+/// The repair flows of a remote description, in document order.
+///
+/// Go pairs streams from the SDP text alone (`pkg/rtc/transport.go:3716-3742`) but resolves the
+/// payload type and the mutable extension ids per receiving track from the negotiated
+/// `RTPParameters` (`pkg/sfu/buffer/buffer_base.go:359-365`, `:381-394`). Those parameters come
+/// from the media section the track belongs to, so both are read from the section that carries
+/// the `a=ssrc-group:FEC-FR` line here. A section without an accepted flexfec-03 codec yields no
+/// flow: Go leaves `fecPayloadType` at 0, `maybeCreateFECDecoderLocked` never builds a decoder
+/// and the repair stream stays undecoded (`pkg/sfu/buffer/buffer_base.go:1063-1070`).
+///
+/// `consolidated` is the single-peer-connection publisher leg (Go's `getPublisherConfig(true)`,
+/// `pkg/rtc/config.go:150-172`): only that registration list carries `abs-send-time`, so on a WHIP
+/// or dual-PC publisher leg the mutable set is transport-wide congestion control alone.
+pub(crate) fn fec_flows(sdp: &str, consolidated: bool) -> Vec<FecFlowDecl> {
+    let mut out = Vec::new();
+    for section in split_sections(sdp).1 {
+        if section_kind(section) != Some("video") {
+            continue;
+        }
+        let groups: Vec<(u32, u32)> = section
+            .lines()
+            .filter_map(|l| l.trim_end_matches(['\r', '\n']).strip_prefix("a=ssrc-group:"))
+            .filter_map(|value| {
+                let fields: Vec<&str> = value.split_whitespace().collect();
+                if fields.len() != 3 || fields[0] != "FEC-FR" {
+                    return None;
+                }
+                let media = fields[1].parse::<u32>().ok()?;
+                let repair = fields[2].parse::<u32>().ok()?;
+                Some((media, repair))
+            })
+            .collect();
+        if groups.is_empty() {
+            continue;
+        }
+        let Some(payload_type) = offered_flexfec(section)
+            .first()
+            .and_then(|o| o.pt.parse::<u8>().ok())
+        else {
+            continue;
+        };
+        let mutable_ext_ids = fec_mutable_ids(section, consolidated);
+        for (media, repair) in groups {
+            out.push(FecFlowDecl {
+                repair,
+                media,
+                payload_type,
+                mutable_ext_ids: mutable_ext_ids.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// The `a=extmap:` ids of a section for the two URIs Go collects as mutable, in listing order.
+/// The URI comparison is exact because Go's `switch ext.URI` matches the pion constants verbatim,
+/// and the ids are only ever a set for the decoder (`SetMutableExtensionIDs` stores the list it
+/// zeroes with), so Go's randomized map iteration order is not observable.
+fn fec_mutable_ids(section: &str, consolidated: bool) -> Vec<u8> {
+    let mut ids = Vec::new();
+    for line in section.lines() {
+        // `a=extmap:<id>[/<direction>] <uri>`; pion ignores the direction suffix.
+        let Some(rest) = line.trim_end_matches(['\r', '\n']).strip_prefix("a=extmap:") else {
+            continue;
+        };
+        let Some((id, rest)) = rest.split_once(' ') else {
+            continue;
+        };
+        let id = id.split('/').next().unwrap_or(id);
+        let Some(uri) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let keep = uri == TRANSPORT_CC_URI || (consolidated && uri == ABS_SEND_TIME_URI);
+        if keep && let Ok(id) = id.parse::<u8>() {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+#[cfg(test)]
+mod fec_pair_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_three_field_fec_fr_group_declares_a_pair() {
+        let sdp = "m=video 9 UDP/TLS/RTP/SAVPF 96 53\r\n\
+a=ssrc-group:FEC-FR 3056252050 1229968511\r\n\
+a=ssrc-group:FID 3056252050 4269592041\r\n\
+a=ssrc-group:FEC-FR 3056252050\r\n\
+a=ssrc-group:FEC-FR 3056252050 1229968511 999\r\n\
+a=ssrc-group:fid 1 2\r\n\
+a=ssrc-group:FEC-FR 1 2\r\n";
+        // The FID carrier of the same pair of SSRCs is a different semantic token, a short or a
+        // long group is not the clause, and the token comparison is case-sensitive.
+        assert_eq!(
+            fec_fr_pairs(sdp),
+            vec![(1229968511, 3056252050), (2, 1)]
+        );
+    }
+
+    #[test]
+    fn an_unparsable_ssrc_skips_the_group_like_go_warns() {
+        // Measured `flexfec-unparseable`: negotiation still happens, the binding does not.
+        assert_eq!(
+            fec_fr_pairs("a=ssrc-group:FEC-FR 3056252050 notanumber\r\n"),
+            Vec::new()
+        );
+        assert_eq!(fec_fr_pairs("a=ssrc-group:FEC-FR x 1\r\n"), Vec::new());
+        // Outside u32 range is a parse failure for `ParseUint(.., 10, 32)` too.
+        assert_eq!(fec_fr_pairs("a=ssrc-group:FEC-FR 4294967296 1\r\n"), Vec::new());
+        // Whitespace-separated, so a tab or trailing spaces are not a fourth field.
+        assert_eq!(fec_fr_pairs("a=ssrc-group:FEC-FR\t7\t8 \r\n"), vec![(8, 7)]);
+    }
+
+    const TWCC: &str =
+        "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n";
+    const ABS: &str = "a=extmap:4 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n";
+    const FLEXFEC: &str = "a=rtpmap:119 flexfec-03/90000\r\n";
+
+    /// A session part plus an audio and a video section, where only the video one is offered a
+    /// repair codec. `extra` supplies the video section's remaining attribute lines.
+    fn publisher_section(extra: &str) -> String {
+        let mut s = String::from("v=0\r\n");
+        s.push_str("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n");
+        s.push_str(TWCC);
+        s.push_str("a=ssrc-group:FEC-FR 1001 2001\r\n");
+        s.push_str("m=video 9 UDP/TLS/RTP/SAVPF 98 99 96 119\r\n");
+        s.push_str("a=mid:1\r\n");
+        s.push_str("a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=0\r\n");
+        s.push_str("a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n");
+        s.push_str("a=rtpmap:96 VP8/90000\r\n");
+        s.push_str(extra);
+        s
+    }
+
+    #[test]
+    fn a_flow_takes_its_payload_type_and_mutable_ids_from_its_own_section() {
+        let sdp = publisher_section(&format!(
+            "{TWCC}{ABS}{FLEXFEC}a=ssrc-group:FEC-FR 3056252050 1229968511\r\n"
+        ));
+        // The audio section's group is not a repair flow, and the video group resolves against the
+        // video section's attributes rather than the session or the audio extmap ids.
+        assert_eq!(
+            fec_flows(&sdp, true),
+            vec![FecFlowDecl {
+                repair: 1229968511,
+                media: 3056252050,
+                payload_type: 119,
+                mutable_ext_ids: vec![3, 4],
+            }]
+        );
+    }
+
+    #[test]
+    fn flexfec_pt_follows_m_line_order_and_abs_send_time_is_consolidated_only() {
+        // pion builds `RTPParameters.Codecs` in `MediaName.Formats` order (`sdp.go:1131`) and Go
+        // takes the first flexfec-03 of that list, so 119 wins although 120 is declared first.
+        let mut sdp = String::from("m=video 9 UDP/TLS/RTP/SAVPF 98 119 120\r\na=mid:0\r\n");
+        sdp.push_str("a=rtpmap:120 flexfec-03/90000\r\n");
+        sdp.push_str("a=rtpmap:119 flexfec-03/90000\r\n");
+        sdp.push_str("a=rtpmap:98 VP9/90000\r\n");
+        sdp.push_str(TWCC);
+        sdp.push_str(ABS);
+        sdp.push_str("a=ssrc-group:FEC-FR 5 6\r\n");
+        assert_eq!(
+            fec_flows(&sdp, true)[0].payload_type,
+            119,
+            "the first offered type in m-line order is the negotiated one"
+        );
+        // A WHIP or dual-PC publisher leg never registers abs-send-time
+        // (`pkg/rtc/config.go:192-201`), so only the transport-wide sequence number is zeroed.
+        assert_eq!(fec_flows(&sdp, false)[0].mutable_ext_ids, vec![3]);
+    }
+
+    #[test]
+    fn no_flow_without_an_accepted_repair_codec() {
+        // A mapping the registry rejects (wrong clock rate) leaves Go with `fecPayloadType == 0`:
+        // the pair is recorded by `SetFECPair` but no decoder is ever created.
+        let wrong_rate = publisher_section(&format!(
+            "{TWCC}a=rtpmap:119 flexfec-03/45000\r\na=ssrc-group:FEC-FR 5 6\r\n"
+        ));
+        assert_eq!(fec_flows(&wrong_rate, true), Vec::new());
+        // A group with no flexfec mapping in its section at all is equally inert.
+        let bare = publisher_section(&format!("{TWCC}a=ssrc-group:FEC-FR 5 6\r\n"));
+        assert_eq!(fec_flows(&bare, true), Vec::new());
+        // A repair type outside the m-line format list is not negotiated either.
+        let unlisted = publisher_section(&format!(
+            "{TWCC}a=rtpmap:60 flexfec-03/90000\r\na=ssrc-group:FEC-FR 5 6\r\n"
+        ));
+        assert_eq!(fec_flows(&unlisted, true), Vec::new());
+        // Only the exact pion URI counts: an `https` scheme is a different extension for Go.
+        let odd = publisher_section(
+            "a=rtpmap:119 flexfec-03/90000\r\n\
+             a=extmap:3 https://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n\
+             a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+             a=ssrc-group:FEC-FR 5 6\r\n",
+        );
+        assert_eq!(fec_flows(&odd, true)[0].mutable_ext_ids, Vec::<u8>::new());
+    }
+}

@@ -742,6 +742,9 @@ impl MediaEngine {
                 t.rtc.disconnect();
             }
         }
+        // FlexFEC recoveries have to land before this datagram's outputs are polled, so that a
+        // recovered sequence number is already out of the NACK list when str0m builds RTCP.
+        t.drain_fec(now);
         self.mark_dirty(d.transport);
         self.run(now);
     }

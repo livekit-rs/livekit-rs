@@ -1887,6 +1887,7 @@ C112-b), `periodic-alr-demand-policy.patch` and `periodic-alr-reset-cooldown.pat
 | 67 | `send-metering-and-first-packet-padding-drop.patch` | `send_metering_and_first_packet_padding_drop` | IMPLEMENTED |
 | 68 | `probe-padding-binds-the-remb-owner-m-line.patch` | `probe_padding_binds_the_remb_owner_m_line` | IMPLEMENTED |
 | 69 | `rtx-budget-newest-first-retransmit-cap.patch` | `rtx_budget_newest_first_retransmit_cap` | IMPLEMENTED |
+| 70 | `flexfec-repair-stream-ingest.patch` | `flexfec_repair_stream_ingest` | IMPLEMENTED |
 
 * 7 entries still carry a not-compiled status while their patch sits in the chain
   above (`ice_nomination_acceptance_waits`, `vp9_temporal_component_packetization`, `vp9_original_reference_translation`, `actual_transport_fallback_observations`, `selected_ice_last_received_observation`, `selected_ice_receive_lifetime_and_restart_epochs`, `selected_ice_timeout_duration_qualification`). Those labels predate the current chain, so each needs a human

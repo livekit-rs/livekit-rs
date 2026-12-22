@@ -670,6 +670,12 @@ pub(crate) fn to_server_config(
             high: r.pli_throttle.high_quality.to_std(),
         },
         congestion_control: project_congestion_control(&r.congestion_control)?,
+        // `pkg/rtc/config.go:150-152,225`: the two legs stay independent here; the per-PC
+        // union for one-shot signalling is applied when the transport is created.
+        flexfec: rtc_core::config::FlexFec {
+            upstream_enabled: r.flexfec.upstream_enabled,
+            downstream_enabled: r.flexfec.downstream_enabled,
+        },
         allow_tcp_fallback: r.allow_tcp_fallback.unwrap_or(true),
         tcp_fallback_rtt_threshold: r.tcp_fallback_rtt_threshold,
         allow_udp_unstable_fallback: r.allow_udp_unstable_fallback,

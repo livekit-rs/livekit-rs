@@ -1790,6 +1790,7 @@ mod tests {
                     use_send_side_bwe: false,
                     ..CongestionControl::default()
                 },
+                flexfec: FlexFec::default(),
                 allow_tcp_fallback: true,
                 tcp_fallback_rtt_threshold: 0,
                 allow_udp_unstable_fallback: false,

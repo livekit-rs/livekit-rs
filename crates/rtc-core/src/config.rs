@@ -693,6 +693,17 @@ impl Default for RtxBudget {
     }
 }
 
+/// `config.FlexFECConfig` (`pkg/config/config.go:270-276`), consumed at
+/// `pkg/rtc/config.go:150-152` (publisher), `:225` (subscriber) and `:134,146` (buffer factory).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlexFec {
+    /// Negotiate flexfec-03 with publishers and use the repair stream to recover lost upstream
+    /// packets. The only input to the receive-side recovery gate.
+    pub upstream_enabled: bool,
+    /// Negotiate flexfec-03 with subscribers so the SFU may send repair packets downstream.
+    pub downstream_enabled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct RtcConfig {
     /// Controlling-side ICE nomination waits: host, srflx, prflx, relay.
@@ -780,6 +791,8 @@ pub struct RtcConfig {
     /// `rtc.rtx_budget`: caps NACK retransmission bytes per subscriber link, by media kind.
     pub rtx_budget: RtxBudget,
     pub congestion_control: CongestionControl,
+    /// `rtc.flexfec`: per-leg FlexFEC-03 gates, both off unless configured.
+    pub flexfec: FlexFec,
     pub allow_tcp_fallback: bool,
     pub tcp_fallback_rtt_threshold: i64,
     pub allow_udp_unstable_fallback: bool,
@@ -1126,6 +1139,7 @@ mod room_policy_tests {
                     use_send_side_bwe: false,
                     ..CongestionControl::default()
                 },
+                flexfec: FlexFec::default(),
                 allow_tcp_fallback: true,
                 tcp_fallback_rtt_threshold: 0,
                 allow_udp_unstable_fallback: false,

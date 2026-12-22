@@ -716,6 +716,7 @@ pub mod crypto;
 use crypto::Fingerprint;
 
 mod dtls;
+mod fec_repair;
 mod media_telemetry;
 mod receive_policy;
 mod receive_traffic;
@@ -724,6 +725,7 @@ use crate::crypto::dtls::DtlsOutput;
 use crate::crypto::{CryptoProvider, DtlsError, from_feature_flags};
 use crate::dtls::is_would_block;
 use dtls::Dtls;
+pub use fec_repair::{FecInput, FecPair};
 pub use media_telemetry::MediaTraffic;
 pub use receive_traffic::ReceiveTraffic;
 pub use receiver_report_rtt::{ReceiverReportLoss, ReceiverReportRtt};
@@ -770,7 +772,7 @@ mod packet;
 
 #[path = "rtp/mod.rs"]
 mod rtp_;
-use rtp_::{Bitrate, DataSize};
+use rtp_::{Bitrate, DataSize, Ssrc};
 
 /// Low level RTP access.
 pub mod rtp {
@@ -1479,6 +1481,34 @@ impl Rtc {
     /// Disabled by default. Drain output after each input to retain every packet.
     pub fn set_video_packet_events(&mut self, enabled: bool) {
         self.session.video_packet_events = enabled;
+    }
+
+    /// Declare a LiveKit upstream FlexFEC-03 repair flow: the repair SSRC, the media SSRC it
+    /// protects and the payload type the publisher sends repairs with. Go records the same pair
+    /// on the buffer factory from the offer's `a=ssrc-group:FEC-FR` lines
+    /// (`pkg/rtc/transport.go:3716-3745`, applied at `:3142-3149`). Declaring it makes this agent
+    /// authenticate repair packets instead of dropping the unmapped SSRC, and lets
+    /// `take_fec_inputs()` report them together with the protected media arrivals. Go never
+    /// un-declares a pair on renegotiation; it drops the entry when the media buffer closes
+    /// (`pkg/sfu/buffer/factory.go:183-188`), which for this agent is the whole `Rtc` going away.
+    pub fn set_fec_pair(&mut self, repair: Ssrc, media: Ssrc, payload_type: Pt) {
+        self.session.fec.declare(FecPair {
+            repair,
+            media,
+            payload_type,
+        });
+    }
+
+    /// Drain the authenticated repair and protected-media packets, plus the restart markers,
+    /// that the declared FlexFEC flows produced since the last call.
+    pub fn take_fec_inputs(&mut self) -> Vec<FecInput> {
+        self.session.fec.take()
+    }
+
+    /// Commit a media packet the application rebuilt with `str0m`-independent FlexFEC recovery.
+    /// Returns whether the packet joined the receive pipeline.
+    pub fn inject_fec_recovered(&mut self, now: Instant, wire: &[u8]) -> bool {
+        self.session.inject_fec_recovered(now, wire)
     }
 
     /// Widen enabled video packet events beyond AV1 and VP9 to all video

@@ -335,6 +335,7 @@ yaml_struct! {
         pli_throttle: PliThrottleConfig = PliThrottleConfig::default(),
         rtx_budget: RtxBudgetConfig = RtxBudgetConfig::default(),
         congestion_control: CongestionControlConfig = CongestionControlConfig::default(),
+        flexfec: FlexFecConfig = FlexFecConfig::default(),
         allow_tcp_fallback: Option<bool> = None,
         tcp_fallback_rtt_threshold: i64 = 0,
         allow_udp_unstable_fallback: bool = false,
@@ -418,6 +419,15 @@ yaml_struct! { CongestionControlConfig => "config.CongestionControlConfig" {
     use_send_side_bwe: bool = false,
     send_side_bwe_pacer: String = "no-queue".to_string(),
     send_side_bwe: SendSideBweConfig = SendSideBweConfig::default(),
+}}
+
+// `config.FlexFECConfig` (`pkg/config/config.go:270-276` in the sealed v1.14.1 source). Both
+// legs are off by default and there is no `SetDefaults`/`Validate` for them.
+yaml_struct! { FlexFecConfig => "config.FlexFECConfig" {
+    /// Negotiate flexfec-03 with publishers and use it to recover lost upstream packets.
+    upstream_enabled: bool = false,
+    /// Allow repair packets for subscribers that negotiate flexfec-03.
+    downstream_enabled: bool = false,
 }}
 
 yaml_struct! { StreamAllocatorConfig => "streamallocator.StreamAllocatorConfig" {

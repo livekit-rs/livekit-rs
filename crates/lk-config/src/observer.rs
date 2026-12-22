@@ -490,6 +490,17 @@ mod tests {
             expected.insert(format!("rtc.rtx_budget.{kind}.max_ratio"), "float64".into());
             expected.insert(format!("rtc.rtx_budget.{kind}.burst_bytes"), "int".into());
         }
+        // SPEC-0079 U1d — the thirteenth verified increment: the sealed v1.14.1 source
+        // (`8a74bad9`) reflects `FlexFEC FlexFECConfig` (`yaml:"flexfec,omitempty"`,
+        // `pkg/config/config.go:172`) whose two bare `bool` leaves
+        // (`pkg/config/config.go:270-276`) render with no type token, the same spelling as
+        // `webhook.block_private_addresses` above. The pinned binary prints them as
+        // `--rtc.flexfec.{upstream,downstream}_enabled  generated (default: false)`
+        // (`help-go1141.txt` rows 47/251). The historical go-types.json text remains
+        // byte-for-byte untouched.
+        expected.insert("rtc.flexfec".into(), "config.FlexFECConfig".into());
+        expected.insert("rtc.flexfec.upstream_enabled".into(), "bool".into());
+        expected.insert("rtc.flexfec.downstream_enabled".into(), "bool".into());
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);

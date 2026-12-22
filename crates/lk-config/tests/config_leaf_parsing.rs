@@ -3757,3 +3757,131 @@ fn rtc_rtx_budget_yaml_cli_env_parse_projection_and_precedence() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// rtc.flexfec.{upstream_enabled,downstream_enabled}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rtc_flexfec_yaml_cli_env_parse_projection_and_precedence() {
+    // `config.FlexFECConfig` (v1.14.1 pkg/config/config.go:270-276) has no SetDefaults or
+    // Validate step, so both legs ship off and the media engine never registers the codec.
+    let base = parse(&[], &Env::default());
+    assert!(!base.official.rtc.flexfec.upstream_enabled);
+    assert!(!base.official.rtc.flexfec.downstream_enabled);
+    assert!(!base.server.rtc.flexfec.upstream_enabled);
+    assert!(!base.server.rtc.flexfec.downstream_enabled);
+
+    // YAML reaches the engine config that the transport gate reads.
+    let cfg = parse(
+        &["--config-body", "rtc:\n  flexfec:\n    upstream_enabled: true\n"],
+        &Env::default(),
+    );
+    assert!(cfg.official.rtc.flexfec.upstream_enabled);
+    assert!(cfg.server.rtc.flexfec.upstream_enabled);
+    // The legs stay independent here: Go unions them per PC type in `pkg/rtc/transport.go`,
+    // not in the config layer.
+    assert!(!cfg.official.rtc.flexfec.downstream_enabled);
+    assert!(!cfg.server.rtc.flexfec.downstream_enabled);
+
+    let cfg = parse(
+        &["--config-body", "rtc:\n  flexfec:\n    downstream_enabled: true\n"],
+        &Env::default(),
+    );
+    assert!(!cfg.server.rtc.flexfec.upstream_enabled);
+    assert!(cfg.server.rtc.flexfec.downstream_enabled);
+
+    // ENV uses the two-level generated name.
+    let env = Env::from_pairs([
+        ("LIVEKIT_RTC_FLEXFEC_UPSTREAM_ENABLED", "true"),
+        ("LIVEKIT_RTC_FLEXFEC_DOWNSTREAM_ENABLED", "1"),
+    ]);
+    let cfg = parse(&[], &env);
+    assert!(cfg.official.rtc.flexfec.upstream_enabled);
+    assert!(cfg.server.rtc.flexfec.upstream_enabled);
+    assert!(cfg.server.rtc.flexfec.downstream_enabled);
+
+    // CLI alone.
+    let cfg = parse(
+        &[
+            "--rtc.flexfec.upstream_enabled=true",
+            "--rtc.flexfec.downstream_enabled=true",
+        ],
+        &Env::default(),
+    );
+    assert!(cfg.server.rtc.flexfec.upstream_enabled);
+    assert!(cfg.server.rtc.flexfec.downstream_enabled);
+
+    // CLI beats ENV in the downward direction too.
+    let cfg = parse(&["--rtc.flexfec.upstream_enabled=false"], &env);
+    assert!(!cfg.server.rtc.flexfec.upstream_enabled);
+    assert!(cfg.server.rtc.flexfec.downstream_enabled);
+
+    // ENV beats YAML.
+    let cfg = parse(
+        &["--config-body", "rtc:\n  flexfec:\n    upstream_enabled: true\n"],
+        &Env::from_pairs([("LIVEKIT_RTC_FLEXFEC_UPSTREAM_ENABLED", "false")]),
+    );
+    assert!(!cfg.server.rtc.flexfec.upstream_enabled);
+
+    // CLI beats YAML.
+    let cfg = parse(
+        &[
+            "--config-body",
+            "rtc:\n  flexfec:\n    upstream_enabled: true\n",
+            "--rtc.flexfec.upstream_enabled=false",
+        ],
+        &Env::default(),
+    );
+    assert!(!cfg.server.rtc.flexfec.upstream_enabled);
+
+    let info = ProgramInfo {
+        binary_name: "livecloud".into(),
+        product_version: "fixture".into(),
+        compat_version: "1.14.1",
+    };
+    let rejected = |body: &str| {
+        let argv: Vec<OsString> = ["livecloud", "--dev", "--config-body", body]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        match parse_with_probe(argv, &Env::default(), &info, &NoNetwork) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("strict config must reject {body:?}"),
+        }
+    };
+    // Measured against the sealed v1.14.1 binary on the same four bodies: the port reproduces
+    // yaml.v3's message text, not merely a failure.
+    assert!(
+        rejected("rtc:\n  flexfec:\n    nope: true\n")
+            .contains("line 3: field nope not found in type config.FlexFECConfig"),
+        "an unknown leaf names the Go struct that owns it"
+    );
+    // yaml.v3 reports the struct it was filling, exactly as the sealed Go shape does:
+    // "cannot unmarshal !!int `3` into config.FlexFECConfig".
+    assert!(
+        rejected("rtc:\n  flexfec: 3\n").contains("!!int `3` into config.FlexFECConfig"),
+        "a scalar where a struct belongs is a Go type error, not a silent zero"
+    );
+    assert!(
+        rejected("rtc:\n  flexfec:\n    upstream_enabled: 1\n")
+            .contains("line 3: cannot unmarshal !!int `1` into bool"),
+        "yaml.v3 does not widen an int into a bool"
+    );
+    assert!(
+        rejected("rtc:\n  flexfec:\n    upstream_enabled: \"true\"\n")
+            .contains("line 3: cannot unmarshal !!str `true` into bool"),
+        "a quoted bool stays a string and is refused"
+    );
+    // envconfig parses a leg with strconv.ParseBool, so a word is a startup failure rather
+    // than a false.
+    let argv: Vec<OsString> = ["livecloud", "--dev"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let env = Env::from_pairs([("LIVEKIT_RTC_FLEXFEC_UPSTREAM_ENABLED", "enabled")]);
+    assert!(
+        parse_with_probe(argv, &env, &info, &NoNetwork).is_err(),
+        "an unparseable ENV bool must fail like Go's envconfig"
+    );
+}
+

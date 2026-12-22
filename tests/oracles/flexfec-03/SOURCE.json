@@ -1,0 +1,38 @@
+{
+  "fixed_go_commit": "8a74bad9688b94282ffb8f511a1f6645738886d1",
+  "fixed_go_release": "v1.14.1",
+  "corpus_provenance": "NEWLY AUTHORED producer over sealed code. The media packet plan (sequence numbers, timestamps, payload sizes, marker/padding/extension layouts), the loss script and the arrival script are authored in main.go; every repair packet is produced by the pinned github.com/pion/interceptor FlexEncoder03 (the encoder a real Go publisher uses); every expected output (recovered wire bytes, recovery ordering and all four counters) is read back from the sealed livekit-server v1.14.1 pkg/sfu/flexfec/decoder.go, copied verbatim into the stage and compiled against a stub logger. No expected value is hand-computed.",
+  "sealed_inputs": {
+    "pkg/sfu/flexfec/decoder.go": "64fc5265b5a37ddb05f362cd5890aee0ddbd2662fb685446d17fde916a94872b"
+  },
+  "helpers": {
+    "main.go": "ee06be2bdebeb211ac320e36f88fd8cf6de75a1c017129ddf8cb4ccaed8e28b9",
+    "go.mod": "c02ba57800ac9eb6346ccaa43579cedb88ff7e70df16b724f890d7f30cf15797",
+    "go.sum": "5f7296c2e81f6bc443020343fdd8073e7559b8e9ea91d4d0e99aaa92606fc704",
+    "protocolstub/go.mod": "e0d922e5c166f410ab05f2af0d79156a846d2023134a271a3bc5283cbdd2bcad",
+    "protocolstub/logger/logger.go": "bda448f1761f429f3b3074358bdd5bb279098f4bc28a481c8b9e2c66dfce874d"
+  },
+  "corpus": {
+    "vectors.jsonl": "1e1b49e71b730ea7f2b9ad47f96db49bbc01658461b29035d77eb0f331ded0c7",
+    "rows": 12,
+    "recoveries": 15
+  },
+  "producer_modules": {
+    "github.com/pion/interceptor": "v0.1.51",
+    "github.com/pion/rtp": "v1.10.6",
+    "github.com/pion/rtcp": "v1.2.20 (indirect)",
+    "github.com/pion/logging": "v0.2.4 (indirect)",
+    "github.com/pion/randutil": "v0.1.0 (indirect)"
+  },
+  "go_toolchain": "go1.27.4 (/opt/homebrew/bin/go), GOFLAGS=-mod=mod GOTOOLCHAIN=local, resolved offline from GOPROXY=file:///Users/brian/go/pkg/mod/cache/download with GOSUMDB=off",
+  "media_lookup_semantics": "The decoder's MediaPacketLookup is backed by a store that grows only as feed events arrive, and a dropped sequence number is never fed. This mirrors buffer_base.go:1086-1101, which refuses an entry that is absent or was RTX-repaired, so a repair can only close a gap once its own inputs have arrived.",
+  "behavior_findings": [
+    "attemptRecovery runs on every DecodeFEC call, including media arrivals, so a repair whose group only becomes solvable later recovers on the last media arrival (fec-first, ext-mixed-profiles rows).",
+    "recoverPacket XORs each known member's bytes from the fixed 12-byte RTP header boundary (raw[12:]) while the recovered length field is the XOR of MarshalSize-12, so a group whose members carry header extensions reconstructs those octets by XOR arithmetic rather than by copying; the sealed rows are Go's emitted text.",
+    "zeroExtensions applies only to the MediaPacketLookup path, never to packets reused from the in-call recoveredPackets list.",
+    "A repair whose protected packets are all present returns silently and is neither stored nor counted; only parse failure, foreign protected SSRC, an all-zero mask and a duplicate repair sequence number increment fec_packets_discarded (reject-paths row: 6 received, 3 discarded).",
+    "Recovery results are not cached across DecodeFEC calls: re-feeding the same repair after it already recovered re-emits the same packet (reject-paths row emits seq 9001 twice).",
+    "Two repair groups with overlapping coverage chained through recoveredPackets recover in the order 8002 then 8001 within a single call (chained-overlap row); pion's own interleaved coverage never overlaps, so that row uses two encoder instances over sub-ranges and only authors the repair sequence numbers."
+  ],
+  "scope": "Proves the sealed v1.14.1 upstream receive path: FlexFEC-03 header parsing and rejection classes, repair retention/ordering counters, mask expansion across the sequence-number wrap, the single-unknown XOR recovery, the recoveredPackets feedback loop, mutable-extension zeroing and the four DecoderStats counters, graded as wire bytes. Does NOT prove: the downstream encoder (LiveKit protection.go / Go publisher side), real-time arrival or reordering jitter, RTX/NACK interaction with the media store, the maxFECPackets=100 and 0x3fff-span pruning paths (neither increments a counter, so they are not observable here), delivery into an SFU buffer, or any SDK-level playback."
+}

@@ -7,7 +7,9 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use rtc_core::ids::{ParticipantSid, TrackSid, TransportId};
-use rtc_core::media_api::{DataKind, MediaEvent, PcRole, PublishedTrackSpec, RemoteMedia};
+use rtc_core::media_api::{
+    DataKind, MediaEvent, PcRole, PublishedTrackSpec, RemoteMedia, TransportSpec,
+};
 use rtc_core::model::{TrackKind, TrackSource};
 use rtc_core::session::{CandidateInit, SdpType, SubscriptionError};
 use str0m::Rtc;
@@ -19,6 +21,7 @@ use str0m::{Candidate, CandidateKind};
 use crate::codecs;
 use crate::downtrack::DownTrack;
 use crate::engine::MediaEngine;
+use crate::fec_flow::FecFlow;
 use crate::sdp_munge;
 use crate::slab::Slab;
 use crate::transport::{
@@ -719,6 +722,8 @@ impl MediaEngine {
 
         // ---- answer munging ----
         let offered_sections = sdp_munge::split_sections(sdp).1;
+        let flexfec_negotiate = self.flexfec_gate(&self.transports[&tid].spec);
+        self.note_fec_pairs(tid, sdp, flexfec_negotiate);
         {
             let Self {
                 transports,
@@ -790,6 +795,14 @@ impl MediaEngine {
                         |mime| sdp_munge::prioritize_publisher_codec(sec, mime),
                     );
                     let hinted = sdp_munge::preserve_video_bitrate_hints(&ordered, offered);
+                    // Go registers flexfec-03 in the publisher media engine only while its
+                    // direction gate is open (`pkg/rtc/mediaengine.go:140-147`), and pion then
+                    // keeps the payload type the offerer used (`filterCodecs`, `:215-235`).
+                    let hinted = if flexfec_negotiate {
+                        sdp_munge::negotiate_flexfec(&hinted, offered).unwrap_or(hinted)
+                    } else {
+                        hinted
+                    };
                     if let Some(hints) = sdp_munge::capture_video_bitrate_hints(&hinted) {
                         t.publisher_bitrate_hints.insert(mid, hints);
                     } else {
@@ -1133,6 +1146,60 @@ impl MediaEngine {
         }
         for (mid, pts) in advertised {
             t.remote_red_pts.entry(mid).or_insert(pts);
+        }
+    }
+
+    /// The FlexFEC-03 negotiation gate of one peer connection.
+    ///
+    /// Go computes it per direction (`pkg/rtc/config.go:150-152,225`) and then, for a send-side
+    /// PC, unions the subscriber leg into it (`pkg/rtc/transport.go:364-372`) because
+    /// `IsSendSide` is set for one-shot and single-PC signalling
+    /// (`pkg/rtc/transportmanager.go:168`). Measured on Go v1.14.1 WHIP: `upstream_enabled`
+    /// alone, `downstream_enabled` alone and both negotiate identically, while recovery stays
+    /// gated on `upstream_enabled` alone (`pkg/rtc/config.go:134,146`).
+    pub(crate) fn flexfec_gate(&self, spec: &TransportSpec) -> bool {
+        let f = self.cfg.rtc.flexfec;
+        match spec.role {
+            PcRole::Subscriber => f.downstream_enabled,
+            PcRole::Publisher if spec.one_shot => f.upstream_enabled || f.downstream_enabled,
+            PcRole::Publisher => f.upstream_enabled,
+            PcRole::Single => f.upstream_enabled || f.downstream_enabled,
+        }
+    }
+
+    /// Record the offer's `a=ssrc-group:FEC-FR` pairs, exactly where Go calls
+    /// `BufferFactory.SetFECPair` (`pkg/rtc/transport.go:3142-3149`): inside the negotiation
+    /// gate, one entry per repair SSRC, a later declaration of the same repair SSRC winning.
+    ///
+    /// A pair whose section negotiated a flexfec-03 codec also becomes a live decoder: Go creates
+    /// one in `maybeCreateFECDecoderLocked` once the buffer is bound and knows the repair SSRC plus
+    /// the negotiated payload type (`pkg/sfu/buffer/buffer_base.go:1063-1071`). The payload type and
+    /// the mutable extension ids come from the protected track's negotiated `RTPParameters`, i.e.
+    /// the offer's own media section (`:359-365`, `:392-393`), and only a single-peer-connection
+    /// publisher leg registers `abs-send-time` at all (`pkg/rtc/config.go:150-201`).
+    fn note_fec_pairs(&mut self, tid: TransportId, sdp: &str, gate: bool) {
+        if !gate {
+            return;
+        }
+        let Some(t) = self.transports.get_mut(&tid) else {
+            return;
+        };
+        for (fec, base) in sdp_munge::fec_fr_pairs(sdp) {
+            t.fec_pairs.insert(fec, base);
+        }
+        if t.role() != PcRole::Subscriber {
+            let consolidated = t.role() == PcRole::Single;
+            for flow in sdp_munge::fec_flows(sdp, consolidated) {
+                let cfg = crate::fec_flow::FecFlowCfg {
+                    repair: flow.repair,
+                    media: flow.media,
+                    payload_type: flow.payload_type,
+                    mutable_ext_ids: flow.mutable_ext_ids,
+                };
+                t.rtc
+                    .set_fec_pair(cfg.repair.into(), cfg.media.into(), cfg.payload_type.into());
+                t.fec_flows.insert(cfg.media, FecFlow::new(cfg));
+            }
         }
     }
 

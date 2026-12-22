@@ -1,0 +1,286 @@
+//! FlexFEC-03 上游协商走真实 offer/answer 路径（SPEC-0079 U1d 阶段一）。
+//!
+//! 真参照端是 Go v1.14.1（源提交 `8a74bad9`）在同一批 WHIP offer 上的实测答案，证据批次
+//! `s1-flexfec-20261222T111500Z`：答案复用 offered payload type（Chrome 的 53，不是注册表的
+//! 115）、逐字回显该 PT 的 `a=fmtp:` 与 `a=rtcp-fb:`、`repair-window` 值冲突即整体不协商
+//! （pion `paramsEqual`）、以及一次性信令下 `upstream_enabled` 与 `downstream_enabled` 任一都
+//! 放行协商（`pkg/rtc/transport.go:364-372` 的 `IsSendSide` 并集），普通双 PC 发布端只认
+//! upstream。这些向量断言引擎实际写出的答案文本，直接调用 `sdp_munge::negotiate_flexfec`
+//! 的单元测试挡不住门算错或门根本没接上。
+
+use super::*;
+use crate::sdp_munge::{section_mid, split_sections};
+
+const FEC_PT: &str = "53";
+const ULPFEC_PT: &str = "112";
+const MEDIA_SSRC: &str = "3056252050";
+const FEC_SSRC: &str = "1229968511";
+
+/// A publisher PC with one flexfec leg configured, mirroring the shape
+/// `rtc_core::config::FlexFec` is projected from.
+fn publisher(
+    now: Instant,
+    one_shot: bool,
+    flexfec: FlexFec,
+) -> (MediaEngine, TransportId) {
+    let mut engine = engine(now);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "video/vp8".into(),
+        fmtp_line: String::new(),
+    });
+    engine.cfg.rtc.flexfec = flexfec;
+    let tid = TransportId::next();
+    let mut spec = transport_spec(tid, PcRole::Publisher);
+    spec.one_shot = one_shot;
+    engine.create_transport(spec, IceCredentials::random(), vec![], now);
+    (engine, tid)
+}
+
+/// A real str0m publisher offer whose video section additionally declares flexfec-03.
+/// Everything else (ICE, DTLS, the real VP8 payload types) is str0m's own text, so the
+/// answer under test is produced by the production negotiation path.
+struct FecOffer {
+    text: String,
+    mid: String,
+}
+
+fn fec_offer(
+    client: &mut Rtc,
+    pt: &str,
+    encoding: &str,
+    fmtp: Option<&str>,
+    fb: Option<&str>,
+    group: bool,
+) -> FecOffer {
+    let mut change = client.sdp_api();
+    let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let (offer, _) = change.apply().unwrap();
+    let want = mid.to_string();
+    let text = crate::sdp_munge::map_sections(&offer.to_sdp_string(), |m, sec| {
+        (m == Some(want.as_str())).then(|| {
+            let head = sec.find("\r\n").expect("m-line is CRLF terminated");
+            let mut out = String::with_capacity(sec.len() + 160);
+            out.push_str(&sec[..head]);
+            out.push(' ');
+            out.push_str(pt);
+            out.push_str(&sec[head..]);
+            out.push_str(&format!("a=rtpmap:{pt} {encoding}\r\n"));
+            if let Some(fmtp) = fmtp {
+                out.push_str(&format!("a=fmtp:{pt} {fmtp}\r\n"));
+            }
+            if let Some(fb) = fb {
+                out.push_str(&format!("a=rtcp-fb:{pt} {fb}\r\n"));
+            }
+            if group {
+                out.push_str(&format!(
+                    "a=ssrc-group:FEC-FR {MEDIA_SSRC} {FEC_SSRC}\r\n"
+                ));
+            }
+            out
+        })
+    });
+    FecOffer {
+        text,
+        mid: want,
+    }
+}
+
+/// The answer section the server wrote for one m-line.
+fn answer_section(events: &[MediaEvent], mid: &str) -> String {
+    let answer = events
+        .iter()
+        .find_map(|e| match e {
+            MediaEvent::LocalDescription {
+                kind: SdpType::Answer,
+                sdp,
+                ..
+            } => Some(sdp.clone()),
+            _ => None,
+        })
+        .expect("server answers a real publisher offer");
+    split_sections(&answer)
+        .1
+        .into_iter()
+        .find(|s| section_mid(s) == Some(mid))
+        .expect("answer keeps the offered section")
+        .to_string()
+}
+
+fn answer_for(
+    engine: &mut MediaEngine,
+    tid: TransportId,
+    offer: &FecOffer,
+    now: Instant,
+) -> String {
+    engine.on_remote_description(tid, SdpType::Offer, offer.text.clone(), 1, now);
+    let mut events = vec![];
+    engine.drain_events(&mut events);
+    answer_section(&events, &offer.mid)
+}
+#[test]
+fn gate_open_echoes_the_offered_repair_codec_and_gate_closed_does_not() {
+    let now = Instant::now();
+    let mut client = client(now);
+    let offer = fec_offer(
+        &mut client,
+        FEC_PT,
+        "flexfec-03/90000",
+        Some("repair-window=10000000"),
+        Some("transport-cc"),
+        true,
+    );
+    // The mid str0m assigns to the only section it added is not always "0"; take it from
+    // the offer itself so the lookup follows the real text.
+    let mid = offer.mid.clone();
+    let take = |engine: &mut MediaEngine, tid: TransportId| {
+        engine.on_remote_description(tid, SdpType::Offer, offer.text.clone(), 1, now);
+        let mut events = vec![];
+        engine.drain_events(&mut events);
+        answer_section(&events, &mid)
+    };
+
+    let (mut engine, tid) = publisher(
+        now,
+        true,
+        FlexFec {
+            upstream_enabled: true,
+            downstream_enabled: false,
+        },
+    );
+    let up = take(&mut engine, tid);
+    assert!(
+        up.contains(&format!("a=rtpmap:{FEC_PT} flexfec-03/90000\r\n")),
+        "measured Go answer reuses the offerer's PT: {up}"
+    );
+    assert!(up.contains(&format!(
+        "a=fmtp:{FEC_PT} repair-window=10000000\r\n"
+    )));
+    assert!(up.contains(&format!("a=rtcp-fb:{FEC_PT} transport-cc\r\n")));
+    let m_line = up.lines().next().unwrap().to_string();
+    assert!(
+        m_line.split_whitespace().any(|p| p == FEC_PT),
+        "the repair type must be listed in the m-line: {m_line}"
+    );
+    // It is not a second registry number: the answer says 53 because the offer said 53.
+    assert!(!up.contains("115"));
+
+    let (mut engine, tid) = publisher(now, true, FlexFec::default());
+    let off = take(&mut engine, tid);
+    assert!(
+        !off.contains("flexfec"),
+        "both legs off must leave the answer untouched: {off}"
+    );
+}
+
+#[test]
+fn one_shot_unions_both_legs_while_a_plain_publisher_follows_upstream_only() {
+    let now = Instant::now();
+    let mut client = client(now);
+    let offer = fec_offer(
+        &mut client,
+        FEC_PT,
+        "flexfec-03/90000",
+        Some("repair-window=10000000"),
+        None,
+        false,
+    );
+    let mid = offer.mid.clone();
+    let negotiated = |one_shot: bool, flexfec: FlexFec| {
+        let (mut engine, tid) = publisher(now, one_shot, flexfec);
+        engine.on_remote_description(tid, SdpType::Offer, offer.text.clone(), 1, now);
+        let mut events = vec![];
+        engine.drain_events(&mut events);
+        answer_section(&events, &mid).contains("flexfec-03")
+    };
+    let down_only = FlexFec {
+        upstream_enabled: false,
+        downstream_enabled: true,
+    };
+    let up_only = FlexFec {
+        upstream_enabled: true,
+        downstream_enabled: false,
+    };
+    // Measured: on WHIP, down == up == both. `transportmanager.go:168` marks the one-shot PC
+    // as the sending side and `transport.go:364-372` unions the subscriber leg into it.
+    assert!(negotiated(true, down_only));
+    assert!(negotiated(true, up_only));
+    assert!(negotiated(true, FlexFec {
+        upstream_enabled: true,
+        downstream_enabled: true,
+    }));
+    // A dual-PC publisher is not a send-side PC, so its gate stays upstream-only.
+    assert!(!negotiated(false, down_only));
+    assert!(negotiated(false, up_only));
+}
+
+#[test]
+fn a_conflicting_shared_parameter_and_an_unrelated_repair_codec_are_rejected() {
+    let now = Instant::now();
+    let mut client = client(now);
+    let gate = FlexFec {
+        upstream_enabled: true,
+        downstream_enabled: false,
+    };
+    // Measured `flexfec-small-window`: repair-window exists on both sides with different
+    // values, pion's match fails and the codec never reaches the answer.
+    let offer = fec_offer(
+        &mut client,
+        FEC_PT,
+        "flexfec-03/90000",
+        Some("repair-window=1000"),
+        Some("transport-cc"),
+        false,
+    );
+    let (mut engine, tid) = publisher(now, true, gate);
+    let mid = offer.mid.clone();
+    engine.on_remote_description(tid, SdpType::Offer, offer.text.clone(), 1, now);
+    let mut events = vec![];
+    engine.drain_events(&mut events);
+    let section = answer_section(&events, &mid);
+    assert!(!section.contains("flexfec"), "{section}");
+    assert!(!section.contains(&format!(" {FEC_PT}")), "{section}");
+    assert!(
+        !section.contains(&format!("a=rtcp-fb:{FEC_PT}")),
+        "no half-negotiated attribute block either"
+    );
+
+    // Measured `ulpfec-only`: RFC 5109 ulpfec (its registered payload type 112) is not the
+    // flexfec-03 clause. 112 is outside str0m's own video types, so the offer stays parsable.
+    let mut other = super::client(now);
+    let offer = fec_offer(&mut other, ULPFEC_PT, "ulpfec/90000", None, None, false);
+    let (mut engine, tid) = publisher(now, true, gate);
+    let section = answer_for(&mut engine, tid, &offer, now);
+    assert!(!section.contains("ulpfec"), "{section}");
+    assert!(!section.contains("flexfec"), "{section}");
+}
+
+#[test]
+fn fec_fr_pairs_are_recorded_only_behind_the_same_gate_go_binds_them() {
+    let now = Instant::now();
+    let mut client = client(now);
+    let offer = fec_offer(
+        &mut client,
+        FEC_PT,
+        "flexfec-03/90000",
+        Some("repair-window=10000000"),
+        None,
+        true,
+    );
+    let pairs = |gate: FlexFec| {
+        let (mut engine, tid) = publisher(now, true, gate);
+        engine.on_remote_description(tid, SdpType::Offer, offer.text.clone(), 1, now);
+        let mut events = vec![];
+        engine.drain_events(&mut events);
+        engine.transports[&tid].fec_pairs.clone()
+    };
+    // Go's `fecPairsFromSDP` output, handed to `BufferFactory.SetFECPair` inside the
+    // negotiation gate (`pkg/rtc/transport.go:3142-3149`): repair ssrc -> media ssrc.
+    assert_eq!(
+        pairs(FlexFec {
+            upstream_enabled: true,
+            downstream_enabled: false,
+        }),
+        [(1229968511u32, 3056252050u32)].into_iter().collect::<std::collections::HashMap<_, _>>()
+    );
+    assert!(pairs(FlexFec::default()).is_empty());
+}
