@@ -10,6 +10,7 @@
     "livekit_internal.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_models.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_room.proto": "74479d5d92bae40496828f67c087c3257312748c",
+    "livekit_rtc.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_sip.proto": "74479d5d92bae40496828f67c087c3257312748c"
   },
   "sha256": {
@@ -24,7 +25,7 @@
     "livekit_models.proto": "3c09b372acfabcc6624ea3e224dbb4cf9adfab7060f80b0b6e491fd6ceba36a6",
     "livekit_phone_number.proto": "4ff165cabc33fa2a51ee2e10fa549e32ba847f0fcc43c1598da82abfb0178b0e",
     "livekit_room.proto": "086950d2c33e3026e7089efa2df91ca2b7e0c094856409be19acfb2236f47122",
-    "livekit_rtc.proto": "b15cdd37f7a3c84caed7c00b8177bd196235ced118e31a64511a9811d56ae928",
+    "livekit_rtc.proto": "23ebac92e6e6b1622672454d7ee76e897fda9f4d3e6f9b98d22988580033ccdb",
     "livekit_sip.proto": "c89448ede32dc62e3614179954d32a6b368e88102f966ddf636d33f5eb90c8ae",
     "livekit_webhook.proto": "55aa4a3e04d219e130b6bcf4b4363d1792784392460c26a86ab000bf3116086f",
     "logger/options.proto": "72fcda94abf7870ac8868f455825787d86a14ff8df8ef8ef131850b9668e1b21",

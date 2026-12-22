@@ -1,7 +1,7 @@
 Copied unmodified from github.com/livekit/protocol, Apache-2.0.
 
 Each locked path is pinned individually in schema-lock.json. All paths come from commit
-9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the eight listed
+9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the nine listed
 under path_commits, which come from commit 74479d5d92bae40496828f67c087c3257312748c - the protocol
 revision LiveKit Server v1.14.1 depends on (go.mod `v1.56.1-0.20261215180639-74479d5d92ba`):
 
@@ -32,6 +32,15 @@ revision LiveKit Server v1.14.1 depends on (go.mod `v1.56.1-0.20261215180639-744
   replaced forward_scheduling_delay before this lock's revision, so no number is reused) and
   StartSession.api_key 27 / .candidate_protocol 28 / .last_pong_timestamp 29 (#1886/#2014/#2025) -
   and removes or renames no field, so no existing consumer loses one.
+  livekit_rtc.proto - UpdateTrackSettings.fec 9 plus the FECProtection / FECProtectionMode /
+  FECProtectionLevel messages ("feat: fec subscribe presets" #1987), which is the only way a
+  subscriber can select a downstream FlexFEC protection preset: Go reads it at
+  pkg/rtc/subscribedtrack.go:411-412 -> pkg/sfu/downtrack_fec.go:225. Shipping rtc.flexfec
+  .downstream_enabled without this field would be a switch nobody can turn on. The rest of this
+  blob's drift is additive at field level - SignalRequest.data_track_demand_update 32 (#1662),
+  NegotiatedDataChannelID (#1871), ConnectionSettings.candidate_protocol 6 (#2014) and
+  JoinRequest.last_pong_timestamp 11 (#2025) - and the two `(logger.sensitivity)` annotations on
+  SignalResponse.refresh_token 16 and RoomMovedResponse.token 2, so nothing is removed or renamed.
 
 The remaining paths stay at 9bb708cd until their consumers are reviewed field by field, which is
 the open part of SPEC-0079 U3. python3 scripts/check-protocol-schema.py --reference <protocol
