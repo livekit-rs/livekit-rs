@@ -925,6 +925,10 @@ pub(crate) fn to_server_config(
         enable_data_tracks: cfg.enable_data_tracks,
         enable_participant_data_blob: cfg.enable_participant_data_blob,
         enable_psrpc_for_get_list_participants: cfg.api.enable_psrpc_for_get_list_participants,
+        token_revocation: rtc_core::config::TokenRevocationConfig {
+            enabled: cfg.token_revocation.enabled,
+            ttl_nanos: cfg.token_revocation.ttl.0,
+        },
         extension: extras.extension,
     };
     Ok((server, warnings))

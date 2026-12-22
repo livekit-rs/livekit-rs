@@ -587,6 +587,18 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     // `LivekitServer.Node()` is `s.currentNode.Clone()` (`server.go:204-206`), the
     // record the `/` health handler reads in *both* routing modes.
     state.enable_node(current_node.clone());
+    // `getTokenRevocationStore` (`wire_gen.go:303-315`): the gate stays off unless the config
+    // enables it, and the store kind follows the object store — Redis routing shares the process
+    // pool, otherwise the record lives in this node only.
+    if cfg.token_revocation.enabled {
+        let store: Arc<dyn lk_compat::token_revocation::TokenRevocationStore> = match redis_base.as_ref() {
+            Some(base) => Arc::new(lk_compat::token_revocation::RedisRevocationStore::new(
+                base.command_connection(),
+            )),
+            None => Arc::new(lk_compat::token_revocation::LocalRevocationStore::default()),
+        };
+        state.enable_token_revocation(store);
+    }
     if !redis_enabled {
         state.enable_local_allocation_selector(allocation_selector.clone())?;
     }
@@ -1072,6 +1084,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     if let Some(listener) = wt_listener {
         listeners.extend(listener.spawn(
             state.agents().worker_state(),
+            state.token_revocations(),
             crate::webtransport::REGISTER_TIMEOUT,
             stop_rx.clone(),
         ));

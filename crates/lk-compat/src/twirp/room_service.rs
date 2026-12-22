@@ -3,6 +3,8 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use axum::response::Response;
 use lk_protocol::livekit as pb;
 use lk_protocol::twirp_json::livekit as tj;
@@ -325,15 +327,9 @@ async fn create_room(
         ));
     }
 
-    let name_limit = state.config.limits.max_room_name_length;
-    if !rtc_core::config::signed_byte_length_allowed(name_limit, req.name.len()) {
-        // The wrapped sentinel in service/errors.go is psrpc.InvalidArgument.
-        // The installed error conversion unwraps it; wrapping preserves its code.
-        return Err(TwirpError::new(
-            Code::InvalidArgument,
-            format!("room name length exceeds limits: max length {}", name_limit),
-        ));
-    }
+    // The wrapped sentinel in service/errors.go is psrpc.InvalidArgument. The installed error
+    // conversion unwraps it; wrapping preserves its code.
+    check_room_name_limit(state.config.limits.max_room_name_length, &req.name)?;
     check_metadata(state, &req.metadata)?;
     // Upstream roomservice.go:100 `CheckAgentDispatchCount(len(req.Agents))`: the
     // request's agent list must fit the cap (`0` unlimited) before any node is
@@ -570,22 +566,113 @@ async fn remove_participant(
     auth: Auth<'_>,
     req: pb::RoomParticipantIdentity,
 ) -> TwirpResult<pb::RemoveParticipantResponse> {
+    // `roomservice.go:252-260`: both length caps are checked ahead of the admin gate because the
+    // revocation below is written even when the participant does not exist.
+    check_room_name_limit(state.config.limits.max_room_name_length, &req.room)?;
+    check_participant_identity_limit(
+        state.config.limits.max_participant_identity_length,
+        &req.identity,
+    )?;
     ensure_admin(auth, &req.room)?;
-    if let Some(control) = &state.room_control {
-        return control
-            .remove_participant(req)
-            .await
-            .map_err(crate::twirp::worker_error::failure);
-    }
+    let not_before = revocation_cutoff(req.revoke_token_ts)?;
 
-    let key = state.room_key(&req.room);
-    let identity = Identity(req.identity.clone());
-    require_participant(state, &key, &identity).await?;
-    state
-        .local_dispatch
-        .remove_participant(req)
+    let result = if let Some(control) = &state.room_control {
+        control
+            .remove_participant(req.clone())
+            .await
+            .map_err(crate::twirp::worker_error::failure)
+    } else {
+        let key = state.room_key(&req.room);
+        let identity = Identity(req.identity.clone());
+        // The store pre-check answers `ErrParticipantNotFound`, which still revokes (`:275`).
+        match require_participant(state, &key, &identity).await {
+            Ok(()) => state
+                .local_dispatch
+                .remove_participant(req.clone())
+                .await
+                .map_err(crate::twirp::worker_error::failure),
+            Err(error) => Err(error),
+        }
+    };
+    revoke_after_removal(state, &req, not_before, result).await
+}
+
+/// `roomservice.go:252-260` — the two wrapped psrpc sentinels, cap included.
+fn check_room_name_limit(limit: i64, room: &str) -> TwirpResult<()> {
+    if rtc_core::config::signed_byte_length_allowed(limit, room.len()) {
+        Ok(())
+    } else {
+        Err(TwirpError::new(
+            Code::InvalidArgument,
+            format!("room name length exceeds limits: max length {limit}"),
+        ))
+    }
+}
+
+fn check_participant_identity_limit(limit: i64, identity: &str) -> TwirpResult<()> {
+    if rtc_core::config::signed_byte_length_allowed(limit, identity.len()) {
+        Ok(())
+    } else {
+        Err(TwirpError::new(
+            Code::InvalidArgument,
+            format!("participant identity length exceeds limits: max length {limit}"),
+        ))
+    }
+}
+
+/// `roomservice.go:266-274`: `revoke_token_ts` is only accepted within a minute of this node's
+/// clock, and the leeway is added back because the revocation comparison subtracts it. `0` means
+/// "no stamp given", which the source treats as *now* rather than as an absent revocation.
+fn revocation_cutoff(revoke_token_ts: i64) -> TwirpResult<SystemTime> {
+    let now = SystemTime::now();
+    if revoke_token_ts == 0 {
+        return Ok(now);
+    }
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    if revoke_token_ts < now_secs - 60 || revoke_token_ts > now_secs + 60 {
+        return Err(TwirpError::new(
+            Code::InvalidArgument,
+            "revoke_token_ts must be within 60 seconds of current time",
+        ));
+    }
+    Ok(UNIX_EPOCH + Duration::from_secs(revoke_token_ts as u64 + 60))
+}
+
+/// `roomservice.go:275-286`. A removal that failed with anything but not-found never revokes.
+/// When a stamp *was* given, the revoke result replaces the removal result: that is how removing
+/// an absent participant reports success, and how a store failure reports failure.
+async fn revoke_after_removal(
+    state: &AppState,
+    req: &pb::RoomParticipantIdentity,
+    not_before: SystemTime,
+    result: TwirpResult<pb::RemoveParticipantResponse>,
+) -> TwirpResult<pb::RemoveParticipantResponse> {
+    let removable = result.is_ok()
+        || result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.code == Code::NotFound);
+    if !removable || !state.revocations.is_enabled() {
+        return result;
+    }
+    match state
+        .revocations
+        .revoke_token(&req.room, &req.identity, not_before)
         .await
-        .map_err(crate::twirp::worker_error::failure)
+    {
+        // The client already warned; without a stamp the removal outcome stands.
+        Err(_) if req.revoke_token_ts == 0 => result,
+        Err(error) => Err(TwirpError::internal(error.to_string())),
+        Ok(()) if req.revoke_token_ts == 0 => result,
+        // `err = nil`, so the nil response from a not-found removal becomes the empty message.
+        Ok(()) => match result {
+            ok @ Ok(_) => ok,
+            Err(_) => Ok(pb::RemoveParticipantResponse::default()),
+        },
+    }
 }
 
 async fn mute_published_track(
@@ -619,20 +706,31 @@ async fn update_participant(
     check_attributes(state, &req.attributes)?;
     ensure_admin(auth, &req.room)?;
 
-    if let Some(control) = &state.room_control {
-        return control
-            .update_participant(req)
+    let revokes = req.permission.is_some();
+    let result = if let Some(control) = &state.room_control {
+        control
+            .update_participant(req.clone())
             .await
-            .map_err(crate::twirp::worker_error::failure);
+            .map_err(crate::twirp::worker_error::failure)
+    } else {
+        let key = state.room_key(&req.room);
+        let identity = Identity(req.identity.clone());
+        require_participant(state, &key, &identity).await?;
+        state
+            .local_dispatch
+            .update_participant(req.clone())
+            .await
+            .map_err(crate::twirp::worker_error::failure)
+    };
+    // `roomservice.go:354-358`: only a *successful* update that carried a permission revokes the
+    // participant's older tokens, and the revoke failure never changes the response.
+    if revokes && result.is_ok() && state.revocations.is_enabled() {
+        let _ = state
+            .revocations
+            .revoke_token(&req.room, &req.identity, SystemTime::now())
+            .await;
     }
-    let key = state.room_key(&req.room);
-    let identity = Identity(req.identity.clone());
-    require_participant(state, &key, &identity).await?;
-    state
-        .local_dispatch
-        .update_participant(req)
-        .await
-        .map_err(crate::twirp::worker_error::failure)
+    result
 }
 
 async fn update_subscriptions(
@@ -1818,6 +1916,323 @@ mod room_service_api_method_tests {
         assert!(body["msg"].as_str().unwrap().contains("does not exist"));
         state.manager().close_all().await;
         net.shutdown();
+    }
+
+    /// `roomservice.go:252-260`: both caps are checked ahead of the admin gate — the revocation
+    /// below has to be written even for a caller who would otherwise be refused. A member token
+    /// distinguishes the two answers.
+    #[tokio::test]
+    async fn remove_participant_length_caps_precede_the_admin_gate() {
+        let (state, net) = crate::test_support::state().await;
+        let key = state.config.keys[0].clone();
+        let member = make_jwt(&key, serde_json::json!({"room": "api-rp-len", "canPublish": true}));
+        let (status, body) = invoke(
+            &state,
+            &member,
+            "RemoveParticipant",
+            serde_json::json!({"room": "r".repeat(257), "identity": "p"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["msg"].as_str().unwrap(),
+            "room name length exceeds limits: max length 256"
+        );
+        let (status, body) = invoke(
+            &state,
+            &member,
+            "RemoveParticipant",
+            serde_json::json!({"room": "api-rp-len", "identity": "p".repeat(257)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["msg"].as_str().unwrap(),
+            "participant identity length exceeds limits: max length 256"
+        );
+        // `CheckRoomNameLength` is inclusive, so a 256-byte name reaches the admin gate instead
+        // of answering the cap.
+        let (status, _) = invoke(
+            &state,
+            &member,
+            "RemoveParticipant",
+            serde_json::json!({"room": "r".repeat(256), "identity": "p".repeat(256)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    /// `roomservice.go:266-274`: the window is the RPC's own, checked before any store exists.
+    /// With revocation off (`NilRevokeTokenClient.IsRevokeTokenEnabled`,
+    /// `revoketokenclient.go:32-34`) the not-found answer survives an in-window stamp.
+    #[tokio::test]
+    async fn revoke_token_ts_is_validated_even_with_revocation_off() {
+        let (state, net) = crate::test_support::state().await;
+        assert!(!state.token_revocations().is_enabled());
+        let key = state.config.keys[0].clone();
+        let token = make_jwt(&key, admin_grants("api-rp-ts"));
+        invoke(
+            &state,
+            &token,
+            "CreateRoom",
+            serde_json::json!({"name": "api-rp-ts"}),
+        )
+        .await;
+        let now = now_secs();
+        for ts in [now - 61, now + 61] {
+            let (status, body) = invoke(
+                &state,
+                &token,
+                "RemoveParticipant",
+                serde_json::json!({"room": "api-rp-ts", "identity": "nobody", "revoke_token_ts": ts}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "revoke_token_ts {ts}");
+            assert_eq!(
+                body["msg"].as_str().unwrap(),
+                "revoke_token_ts must be within 60 seconds of current time"
+            );
+        }
+        for ts in [now - 60, now + 60] {
+            let (status, body) = invoke(
+                &state,
+                &token,
+                "RemoveParticipant",
+                serde_json::json!({"room": "api-rp-ts", "identity": "nobody", "revoke_token_ts": ts}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "revoke_token_ts {ts}");
+            assert!(body["msg"].as_str().unwrap().contains("does not exist"));
+        }
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    /// `roomservice.go:275-286` with a live store: the cutoff is `revoke_token_ts + leeway`,
+    /// a stamp turns the not-found removal into the empty success, and without a stamp the
+    /// caller keeps learning not-found although the revocation is still written.
+    #[tokio::test]
+    async fn a_stamped_removal_revokes_an_absent_participant_and_answers_success() {
+        use crate::token_revocation::LocalRevocationStore;
+        let (mut state, net) = crate::test_support::state().await;
+        let store = std::sync::Arc::new(LocalRevocationStore::default());
+        state.enable_token_revocation(store);
+        let key = state.config.keys[0].clone();
+        let token = make_jwt(&key, admin_grants("api-rv"));
+        invoke(
+            &state,
+            &token,
+            "CreateRoom",
+            serde_json::json!({"name": "api-rv"}),
+        )
+        .await;
+        let now = now_secs();
+        let (status, body) = invoke(
+            &state,
+            &token,
+            "RemoveParticipant",
+            serde_json::json!({"room": "api-rv", "identity": "ghost", "revoke_token_ts": now - 30}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::Value::Object(serde_json::Map::new()),
+            "Go writes an empty RemoveParticipantResponse"
+        );
+        assert_eq!(
+            state
+                .token_revocations()
+                .revoked_at("ghost", "api-rv")
+                .await
+                .unwrap(),
+            Some(now + 30),
+            "notBefore = time.Unix(ts, 0).Add(tokenRevocationLeeway)"
+        );
+
+        // No stamp: `err` keeps the not-found the caller relies on, yet `notBefore = now`.
+        let (status, body) = invoke(
+            &state,
+            &token,
+            "RemoveParticipant",
+            serde_json::json!({"room": "api-rv", "identity": "unstamped"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body["msg"].as_str().unwrap().contains("does not exist"));
+        let cutoff = state
+            .token_revocations()
+            .revoked_at("unstamped", "api-rv")
+            .await
+            .unwrap()
+            .expect("the revocation is stored even when the participant does not exist");
+        assert!((cutoff - now).abs() <= 2, "cutoff {cutoff}");
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    /// `roomservice.go:277-281`: only a given stamp lets the revoke failure replace the removal
+    /// outcome, so an unstamped caller still learns not-found while the store is down.
+    #[tokio::test]
+    async fn a_failed_revoke_replaces_the_removal_outcome_only_with_a_stamp() {
+        let (mut state, net) = crate::test_support::state().await;
+        state.enable_token_revocation(std::sync::Arc::new(
+            crate::test_support::RevocationStoreStub {
+                fail_revoke: true,
+                ..Default::default()
+            },
+        ));
+        let key = state.config.keys[0].clone();
+        let token = make_jwt(&key, admin_grants("api-rf"));
+        invoke(
+            &state,
+            &token,
+            "CreateRoom",
+            serde_json::json!({"name": "api-rf"}),
+        )
+        .await;
+        let now = now_secs();
+        let (status, _) = invoke(
+            &state,
+            &token,
+            "RemoveParticipant",
+            serde_json::json!({"room": "api-rf", "identity": "ghost"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = invoke(
+            &state,
+            &token,
+            "RemoveParticipant",
+            serde_json::json!({"room": "api-rf", "identity": "ghost", "revoke_token_ts": now}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["code"].as_str().unwrap(), "internal");
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    /// `roomservice.go:354-358`: a successful update revokes the participant's older tokens
+    /// only when the request carried a `permission`, and the revoke failure is discarded.
+    #[tokio::test]
+    async fn update_participant_revokes_only_a_permission_change() {
+        use crate::token_revocation::LocalRevocationStore;
+        let (mut state, net) = crate::test_support::state().await;
+        let store = std::sync::Arc::new(LocalRevocationStore::default());
+        state.enable_token_revocation(store.clone());
+        let key = state.config.keys[0].clone();
+        let token = make_jwt(&key, admin_grants("api-up"));
+        invoke(
+            &state,
+            &token,
+            "CreateRoom",
+            serde_json::json!({"name": "api-up"}),
+        )
+        .await;
+        let session = state
+            .manager
+            .join(join_params("api-up", "alice"))
+            .await
+            .unwrap();
+
+        let (status, _) = invoke(
+            &state,
+            &token,
+            "UpdateParticipant",
+            serde_json::json!({"room": "api-up", "identity": "alice", "metadata": "m1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !store.contains("alice", "api-up"),
+            "a metadata-only update leaves older tokens usable"
+        );
+
+        let (status, _) = invoke(
+            &state,
+            &token,
+            "UpdateParticipant",
+            serde_json::json!({
+                "room": "api-up",
+                "identity": "alice",
+                "permission": {"room": "api-up", "canPublish": false}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            store.contains("alice", "api-up"),
+            "a permission change revokes the previous grants"
+        );
+        let cutoff = state
+            .token_revocations()
+            .revoked_at("alice", "api-up")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!((cutoff - now_secs()).abs() <= 2, "cutoff {cutoff}");
+
+        // The absent participant arms answer not-found, which is not a success: no revocation.
+        let (status, _) = invoke(
+            &state,
+            &token,
+            "UpdateParticipant",
+            serde_json::json!({
+                "room": "api-up",
+                "identity": "nobody",
+                "permission": {"room": "api-up", "canPublish": false}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!store.contains("nobody", "api-up"));
+
+        state.manager().close_all().await;
+        drop(session);
+        net.shutdown();
+    }
+
+    /// A live participant for the update arms, joined through the same room key the RPC reads.
+    fn join_params(room: &str, id: &str) -> rtc_core::session::JoinParams {
+        rtc_core::session::JoinParams {
+            room: RoomKey::new(ProjectId::local(), room),
+            identity: Identity(id.into()),
+            name: String::new(),
+            metadata: String::new(),
+            attributes: BTreeMap::new(),
+            grants: rtc_core::permission::Grants {
+                identity: id.into(),
+                video: rtc_core::permission::VideoGrant {
+                    room_join: true,
+                    room: room.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            client: rtc_core::session::ClientMeta::default(),
+            capabilities: rtc_core::session::ClientCapabilities::default(),
+            auto_subscribe: true,
+            auto_subscribe_data_track: false,
+            adaptive_stream: false,
+            single_pc: true,
+            disable_ice_lite: false,
+            subscriber_allow_pause: None,
+            reconnect: false,
+            reconnect_reason: 0,
+            participant_sid: None,
+            add_tracks: vec![],
+            publisher_offer: None,
+        }
+    }
+
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
     }
 
     #[tokio::test]

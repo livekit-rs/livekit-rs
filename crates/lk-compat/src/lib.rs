@@ -35,6 +35,7 @@ pub mod service_bus;
 pub mod signal;
 pub mod sip;
 pub mod state;
+pub mod token_revocation;
 pub mod turn_auth;
 pub mod twirp;
 pub mod webhook;

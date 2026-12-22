@@ -105,3 +105,60 @@ pub(crate) async fn state_with_config(
         .assemble(net.clone(), Arc::new(NullSink));
     (state, net)
 }
+
+/// `TokenRevocationStore` double answering with fixed outcomes, so the layers around a store
+/// (auth middleware, RoomService) can be graded without a Redis server.
+#[derive(Default)]
+pub(crate) struct RevocationStoreStub {
+    pub fail_revoke: bool,
+    pub fail_check: bool,
+}
+
+impl RevocationStoreStub {
+    /// Text that must never reach a client: Go logs the wrapped error and writes a fixed
+    /// body (`auth.go:116-122`).
+    const ADDRESS: &'static str = "10.0.0.1:6379 unreachable";
+
+    fn error(context: &'static str) -> crate::token_revocation::RevocationError {
+        crate::token_revocation::RevocationError::Redis {
+            context,
+            source: redis::RedisError::from((redis::ErrorKind::InvalidClientConfig, Self::ADDRESS)),
+        }
+    }
+}
+
+impl crate::token_revocation::TokenRevocationStore for RevocationStoreStub {
+    fn revoke_room_participant(
+        &self,
+        _room: String,
+        _identity: String,
+        _not_before: std::time::SystemTime,
+        _ttl: std::time::Duration,
+    ) -> crate::token_revocation::BoxFuture<'_, Result<(), crate::token_revocation::RevocationError>>
+    {
+        let failed = self.fail_revoke;
+        Box::pin(async move {
+            if failed {
+                Err(Self::error("revoke room participant"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn is_room_participant_revoked(
+        &self,
+        _identity: String,
+        _room: String,
+    ) -> crate::token_revocation::BoxFuture<'_, Result<Option<i64>, crate::token_revocation::RevocationError>>
+    {
+        let failed = self.fail_check;
+        Box::pin(async move {
+            if failed {
+                Err(Self::error("is room participant revoked"))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+}

@@ -501,6 +501,8 @@ mod tests {
         let mut token = VerifiedToken {
             grants: rtc_core::permission::Grants::default(),
             extra: ExtraGrants::default(),
+            not_before: None,
+            issued_at: None,
         };
         token.grants.video.ingress_admin = true;
         token

@@ -1,0 +1,716 @@
+//! Participant token revocation (`pkg/service/{revoketokenclient,auth,localstore,redisstore}.go`).
+//!
+//! A revocation is one wall-clock cutoff per (room, participant) pair, kept for a TTL. A token
+//! whose `nbf` (or `iat` when `nbf` is absent) predates the cutoff by more than a minute of leeway
+//! stops authenticating, in every chain that runs the API-key middleware.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::redis_endpoint::{ManagedLease, SharedConnection};
+
+/// `tokenRevocationLeeway` (`auth.go:140`): tolerance for clock skew between issuer and server.
+pub const REVOCATION_LEEWAY_SECS: i64 = 60;
+/// `tokenRevocationDefaultTTL` (`revoketokenclient.go:26`): `tokenDefaultTTL` (10 m,
+/// `roommanager.go:65`) plus 70 s.
+pub const DEFAULT_TTL: Duration = Duration::from_secs(11 * 60 + 10);
+/// `tokenRevocationCleanupInterval` (`localstore.go:31`).
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+/// `participantRevocationPrefix` (`utils.go:545`).
+const REVOCATION_PREFIX: &str = "token_revocation";
+/// Go's `time.Time.Add` saturates at year 9999 rather than wrapping, which is what a TTL that
+/// overflows the clock means for the local store's expiry stamp.
+const GO_MAX_TIME_SECS: u64 = 253_402_300_799;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// `GenRoomParticipantRevocationIdentifier` (`utils.go:547-551`). Both names are query-escaped,
+/// which is what keeps `("b:participant:c", "a")` apart from `("c", "a:participant:b")`.
+pub fn revocation_key(identity: &str, room: &str) -> String {
+    format!(
+        "{REVOCATION_PREFIX}:room:{}:participant:{}",
+        go_query_escape(room),
+        go_query_escape(identity)
+    )
+}
+
+/// Go `net/url.QueryEscape` (`encodeQueryComponent`): alphanumerics and `-_.~` pass through, a
+/// space becomes `+`, every other byte is `%XX` with uppercase hex. Unlike path escaping, `/` and
+/// `:` are escaped, which is the property the key format above relies on.
+fn go_query_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Store failures. The middleware never shows them to the caller (`auth.go:116-122` writes a
+/// fixed body), so this text only reaches the log line.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum RevocationError {
+    #[error("{context}: {source}")]
+    Redis {
+        context: &'static str,
+        source: redis::RedisError,
+    },
+}
+
+/// `TokenRevocationStore` (`interfaces.go:124-127`). `not_before` is truncated to whole seconds
+/// where Go's `LocalStore` does it (`localstore.go:326`); the Redis leg carries seconds either
+/// way because the Lua script stores `ARGV[1]` numerically.
+pub trait TokenRevocationStore: Send + Sync + 'static {
+    fn revoke_room_participant(
+        &self,
+        room: String,
+        identity: String,
+        not_before: SystemTime,
+        ttl: Duration,
+    ) -> BoxFuture<'_, Result<(), RevocationError>>;
+
+    /// `IsRoomParticipantRevoked`'s bool plus time, folded into one option: `Some(cutoff unix
+    /// seconds)` means revoked.
+    fn is_room_participant_revoked(
+        &self,
+        identity: String,
+        room: String,
+    ) -> BoxFuture<'_, Result<Option<i64>, RevocationError>>;
+}
+
+struct LocalRevocation {
+    not_before: i64,
+    expires_at: SystemTime,
+    /// Expiry-queue tie-break: two revocations expiring together keep insertion order, like
+    /// `queueTokenRevocationLocked` inserting after the first element that is not later.
+    seq: u64,
+}
+
+/// `LocalStore`'s revocation half (`localstore.go:324-405`): a map plus an expiry-ordered queue,
+/// swept at most once per `tokenRevocationCleanupInterval`.
+#[derive(Default)]
+pub struct LocalRevocationStore {
+    revocations: Mutex<HashMap<String, LocalRevocation>>,
+    /// `(expires_at, seq) => key`, ascending — the head is always the next to expire.
+    queue: Mutex<BTreeMap<(SystemTime, u64), String>>,
+    next_seq: AtomicU64,
+    /// `lastRevocationCleanup`; `None` is Go's zero `time.Time`, which makes the first sweep due.
+    last_cleanup: Mutex<Option<SystemTime>>,
+}
+
+impl LocalRevocationStore {
+    /// `isRevokedTokensCleanupDueLocked` (`localstore.go:386-388`).
+    fn cleanup_due(&self, now: SystemTime) -> bool {
+        if self.queue.lock().unwrap().is_empty() {
+            return false;
+        }
+        self.last_cleanup
+            .lock()
+            .unwrap()
+            .is_none_or(|last| now.duration_since(last).unwrap_or_default() >= CLEANUP_INTERVAL)
+    }
+
+    /// `cleanupRevokedTokensLocked` (`localstore.go:390-404`): stamp the cadence, then pop the
+    /// head while it has expired. Lock order matches the write path (map before queue).
+    fn cleanup(&self, now: SystemTime) {
+        let mut revocations = self.revocations.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        while queue
+            .first_key_value()
+            .is_some_and(|((expires_at, _), _)| *expires_at <= now)
+        {
+            let Some((_, key)) = queue.pop_first() else {
+                break;
+            };
+            revocations.remove(&key);
+        }
+        drop(queue);
+        drop(revocations);
+        *self.last_cleanup.lock().unwrap() = Some(now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, identity: &str, room: &str) -> bool {
+        self.revocations
+            .lock()
+            .unwrap()
+            .contains_key(&revocation_key(identity, room))
+    }
+
+    /// Identities in expiry order, oldest first.
+    #[cfg(test)]
+    pub(crate) fn queued_identities(&self) -> Vec<String> {
+        self.queue
+            .lock()
+            .unwrap()
+            .values()
+            .map(|key| key.rsplit(':').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// `makeRevocationCleanupDue` / `makeRevocationCleanupNotDue`: the cadence is wall-clock, so
+    /// a test moves the stamp instead of waiting a minute.
+    #[cfg(test)]
+    pub(crate) fn make_cleanup_due(&self) {
+        *self.last_cleanup.lock().unwrap() = Some(SystemTime::now() - CLEANUP_INTERVAL);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_cleanup_not_due(&self) {
+        *self.last_cleanup.lock().unwrap() = Some(SystemTime::now() + CLEANUP_INTERVAL);
+    }
+}
+
+impl TokenRevocationStore for LocalRevocationStore {
+    fn revoke_room_participant(
+        &self,
+        room: String,
+        identity: String,
+        not_before: SystemTime,
+        ttl: Duration,
+    ) -> BoxFuture<'_, Result<(), RevocationError>> {
+        Box::pin(async move {
+            let now = SystemTime::now();
+            let not_before = unix_seconds(not_before);
+            // Go's `now.Add(ttl)` saturates at the max representable time rather than wrapping.
+            let expires_at = now
+                .checked_add(ttl)
+                .unwrap_or(UNIX_EPOCH + Duration::from_secs(GO_MAX_TIME_SECS));
+            let key = revocation_key(&identity, &room);
+            if self.cleanup_due(now) {
+                self.cleanup(now);
+            }
+            let mut revocations = self.revocations.lock().unwrap();
+            let Some(existing) = revocations.get_mut(&key) else {
+                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                revocations.insert(
+                    key.clone(),
+                    LocalRevocation {
+                        not_before,
+                        expires_at,
+                        seq,
+                    },
+                );
+                self.queue.lock().unwrap().insert((expires_at, seq), key);
+                return Ok(());
+            };
+            // An expired record that has not been swept yet is replaced rather than merged, so a
+            // stale future cutoff cannot outlive its own TTL (`localstore.go:343-346`).
+            if now >= existing.expires_at || not_before > existing.not_before {
+                existing.not_before = not_before;
+            }
+            if expires_at > existing.expires_at {
+                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                self.queue
+                    .lock()
+                    .unwrap()
+                    .remove(&(existing.expires_at, existing.seq));
+                existing.expires_at = expires_at;
+                existing.seq = seq;
+                self.queue.lock().unwrap().insert((expires_at, seq), key);
+            }
+            Ok(())
+        })
+    }
+
+    fn is_room_participant_revoked(
+        &self,
+        identity: String,
+        room: String,
+    ) -> BoxFuture<'_, Result<Option<i64>, RevocationError>> {
+        Box::pin(async move {
+            let now = SystemTime::now();
+            let cutoff = {
+                let revocations = self.revocations.lock().unwrap();
+                revocations
+                    .get(&revocation_key(&identity, &room))
+                    .filter(|r| now < r.expires_at)
+                    .map(|r| r.not_before)
+            };
+            // Go reads under the read lock, then upgrades to sweep when due (`localstore.go:358-371`).
+            if self.cleanup_due(now) {
+                self.cleanup(now);
+            }
+            Ok(cutoff)
+        })
+    }
+}
+
+/// `revokeRoomParticipantScript` (`redisstore.go:964-976`), verbatim: keep the later cutoff and
+/// the longer remaining TTL, then write the winner with `PX`.
+const REVOKE_SCRIPT: &str = r#"
+local notBefore = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local current = tonumber(redis.call("GET", KEYS[1]))
+if current ~= nil and current > notBefore then
+	notBefore = current
+end
+local currentTTL = redis.call("PTTL", KEYS[1])
+if currentTTL > ttl then
+	ttl = currentTTL
+end
+redis.call("SET", KEYS[1], notBefore, "PX", ttl)
+return 1
+"#;
+
+/// `RedisStore`'s revocation half (`redisstore.go:980-997`), riding the process-wide pooled
+/// command connection like the registry and the room catalog.
+pub struct RedisRevocationStore {
+    connection: SharedConnection,
+}
+
+impl RedisRevocationStore {
+    pub fn new(connection: SharedConnection) -> Self {
+        Self { connection }
+    }
+
+    fn lease(&self) -> ManagedLease<'_> {
+        self.connection.begin()
+    }
+}
+
+impl TokenRevocationStore for RedisRevocationStore {
+    fn revoke_room_participant(
+        &self,
+        room: String,
+        identity: String,
+        not_before: SystemTime,
+        ttl: Duration,
+    ) -> BoxFuture<'_, Result<(), RevocationError>> {
+        Box::pin(async move {
+            let mut command = redis::cmd("EVAL");
+            command
+                .arg(REVOKE_SCRIPT)
+                .arg(1)
+                .arg(revocation_key(&identity, &room))
+                .arg(unix_seconds(not_before))
+                .arg(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX));
+            let mut lease = self.lease();
+            let _: i64 = command
+                .query_async(&mut lease)
+                .await
+                .map_err(|source| RevocationError::Redis {
+                    context: "could not revoke participant tokens",
+                    source,
+                })?;
+            Ok(())
+        })
+    }
+
+    fn is_room_participant_revoked(
+        &self,
+        identity: String,
+        room: String,
+    ) -> BoxFuture<'_, Result<Option<i64>, RevocationError>> {
+        Box::pin(async move {
+            let mut lease = self.lease();
+            // Go's `Get(key).Int64()`: a missing key is "not revoked", a value that is not an
+            // integer is an error rather than a pass.
+            let value: Option<i64> = redis::cmd("GET")
+                .arg(revocation_key(&identity, &room))
+                .query_async(&mut lease)
+                .await
+                .map_err(|source| RevocationError::Redis {
+                    context: "could not check token revocation",
+                    source,
+                })?;
+            Ok(value)
+        })
+    }
+}
+
+/// `RevokeTokenClient` (`interfaces.go:119-122`). `store: None` is `NilRevokeTokenClient`: every
+/// gate answers "not enabled" and nothing is ever written.
+pub struct TokenRevocation {
+    store: Option<Arc<dyn TokenRevocationStore>>,
+    ttl: Duration,
+}
+
+impl Default for TokenRevocation {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl TokenRevocation {
+    pub fn disabled() -> Self {
+        Self {
+            store: None,
+            ttl: DEFAULT_TTL,
+        }
+    }
+
+    /// `newStoreRevokeTokenClient` (`revoketokenclient.go:44-49`): a non-positive configured TTL
+    /// becomes 11m10s there rather than in the config layer, which is why the configured
+    /// nanoseconds arrive here untouched.
+    pub fn with_store(store: Arc<dyn TokenRevocationStore>, ttl_nanos: i64) -> Self {
+        let ttl = if ttl_nanos <= 0 {
+            DEFAULT_TTL
+        } else {
+            Duration::from_nanos(ttl_nanos as u64)
+        };
+        Self {
+            store: Some(store),
+            ttl,
+        }
+    }
+
+    /// `IsRevokeTokenEnabled`: the store's presence is the whole check.
+    pub fn is_enabled(&self) -> bool {
+        self.store.is_some()
+    }
+
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// `RevokeToken` (`revoketokenclient.go:55-61`). Upstream logs the failure and returns it;
+    /// each caller decides whether it replaces the RPC outcome.
+    pub async fn revoke_token(
+        &self,
+        room: &str,
+        identity: &str,
+        not_before: SystemTime,
+    ) -> Result<(), RevocationError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        // `revoketokenclient.go:55-61`: the client, not the caller, warns about a store failure.
+        let result = store
+            .revoke_room_participant(
+                room.to_owned(),
+                identity.to_owned(),
+                not_before,
+                self.ttl,
+            )
+            .await;
+        if let Err(error) = &result {
+            tracing::warn!(%error, room, participant = identity, "could not revoke participant tokens");
+        }
+        result
+    }
+
+    pub async fn revoked_at(&self, identity: &str, room: &str) -> Result<Option<i64>, RevocationError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        store
+            .is_room_participant_revoked(identity.to_owned(), room.to_owned())
+            .await
+    }
+}
+
+/// `time.Unix(v, 0)`: every stored cutoff loses its sub-second part.
+fn unix_seconds(value: SystemTime) -> i64 {
+    match value.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_secs() as i64,
+        Err(error) => -(error.duration().as_secs() as i64),
+    }
+}
+
+/// `isTokenRevoked` (`auth.go:139-156`). `nbf` wins over `iat`; a token with neither cannot be
+/// placed in time and counts as revoked. Both sides compare as whole seconds, matching the two
+/// `.Unix()` calls, and `NumericDate` truncates toward the epoch.
+pub fn is_token_revoked(nbf: Option<i64>, iat: Option<i64>, cutoff_unix: i64) -> bool {
+    let Some(issued) = nbf.or(iat) else {
+        return true;
+    };
+    cutoff_unix > issued + REVOCATION_LEEWAY_SECS
+}
+
+/// Bodies the middleware writes; Go's `HandleError`/`handleError` pair (`auth.go:116-124`).
+pub const STORE_ERROR_BODY: &str = "could not check token revocation";
+pub const REVOKED_BODY: &str = "invalid token: revoked";
+
+/// The middleware's verdict for a verified token (`auth.go:113-125`). The HTTP chain and the
+/// WebTransport chain run the same middleware instance, so both render the same two refusals and
+/// only the response formatting differs per caller.
+#[derive(Debug)]
+pub enum RevocationOutcome {
+    /// No live store, or a token the gate does not look at (`auth.go:114`).
+    Skipped,
+    /// The request proceeds.
+    Allowed,
+    /// 401 `invalid token: revoked`.
+    Revoked,
+    /// 503 `could not check token revocation`. The detail stays in the log: a store error can
+    /// carry internal addresses (`auth.go:117`).
+    StoreError(RevocationError),
+}
+
+/// `auth.go:113-125` in full: precondition, store lookup, then the leeway comparison.
+pub async fn check(
+    revocations: &TokenRevocation,
+    token: &crate::auth::VerifiedToken,
+) -> RevocationOutcome {
+    if !revocation_applies(revocations, token) {
+        return RevocationOutcome::Skipped;
+    }
+    match revocations
+        .revoked_at(&token.grants.identity, &token.grants.video.room)
+        .await
+    {
+        Err(error) => RevocationOutcome::StoreError(error),
+        Ok(None) => RevocationOutcome::Allowed,
+        Ok(Some(cutoff)) if is_token_revoked(token.not_before, token.issued_at, cutoff) => {
+            RevocationOutcome::Revoked
+        }
+        Ok(Some(_)) => RevocationOutcome::Allowed,
+    }
+}
+
+/// The middleware precondition (`auth.go:114`): an enabled store, a non-empty identity, a present
+/// video grant, and a non-empty room inside it.
+pub fn revocation_applies(store: &TokenRevocation, token: &crate::auth::VerifiedToken) -> bool {
+    store.is_enabled()
+        && !token.grants.identity.is_empty()
+        && token.extra.has_video
+        && !token.grants.video.room.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hours(n: u64) -> Duration {
+        Duration::from_secs(n * 3600)
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    /// These stores are in-process state with no real awaits, so one poll with a no-op waker
+    /// resolves them; that keeps the assertions synchronous instead of making every case a
+    /// `tokio::test`. A `Pending` here means the local store grew an await.
+    fn ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("the local revocation store never awaits"),
+        }
+    }
+
+    fn revoked_at(store: &LocalRevocationStore, identity: &str, room: &str) -> Option<i64> {
+        ready(store.is_room_participant_revoked(identity.into(), room.into())).unwrap()
+    }
+
+    #[test]
+    fn key_uses_go_query_escape_and_cannot_collide() {
+        assert_eq!(
+            revocation_key("identity", "room"),
+            "token_revocation:room:room:participant:identity"
+        );
+        assert_ne!(
+            revocation_key("b:participant:c", "a"),
+            revocation_key("c", "a:participant:b")
+        );
+        // Query escaping, not path escaping: space is `+`, the marks `-_.~` survive, and the
+        // reserved `/ ? = :` plus `%` are escaped (probe-verified against Go `url.QueryEscape`).
+        assert_eq!(
+            revocation_key("a b~c%d", "e/f?g=h:i"),
+            "token_revocation:room:e%2Ff%3Fg%3Dh%3Ai:participant:a+b~c%25d"
+        );
+        assert_eq!(
+            revocation_key("a-b_c.d~e", "f"),
+            "token_revocation:room:f:participant:a-b_c.d~e"
+        );
+        assert_eq!(
+            revocation_key("+&=#", "r"),
+            "token_revocation:room:r:participant:%2B%26%3D%23"
+        );
+        // Go escapes UTF-8 per byte, which is what keeps two spellings of one name apart.
+        assert_eq!(
+            revocation_key("中文/x", "r"),
+            "token_revocation:room:r:participant:%E4%B8%AD%E6%96%87%2Fx"
+        );
+    }
+
+    #[test]
+    fn revocation_moves_forward_only_and_scopes_to_one_participant() {
+        let store = LocalRevocationStore::default();
+        let base = SystemTime::now();
+        ready(store.revoke_room_participant("room".into(), "alice".into(), base, hours(1)))
+            .unwrap();
+        assert_eq!(revoked_at(&store, "alice", "room"), Some(unix_seconds(base)));
+
+        // A later cutoff wins.
+        ready(store.revoke_room_participant(
+            "room".into(),
+            "alice".into(),
+            base + Duration::from_secs(30),
+            hours(1),
+        ))
+        .unwrap();
+        assert_eq!(
+            revoked_at(&store, "alice", "room"),
+            Some(unix_seconds(base) + 30)
+        );
+
+        // An earlier one never moves it back.
+        ready(store.revoke_room_participant("room".into(), "alice".into(), base, hours(1)))
+            .unwrap();
+        assert_eq!(
+            revoked_at(&store, "alice", "room"),
+            Some(unix_seconds(base) + 30)
+        );
+
+        // Another identity, or the same identity elsewhere, is untouched.
+        assert_eq!(revoked_at(&store, "bob", "room"), None);
+        assert_eq!(revoked_at(&store, "alice", "other"), None);
+    }
+
+    #[test]
+    fn expiry_queue_orders_by_expiry_and_requeues_a_longer_ttl() {
+        let store = LocalRevocationStore::default();
+        let now = SystemTime::now();
+        for (identity, ttl) in [("a", hours(24)), ("b", hours(1)), ("c", hours(12))] {
+            ready(store.revoke_room_participant(
+                "room".into(),
+                identity.into(),
+                now,
+                ttl,
+            ))
+            .unwrap();
+        }
+        assert_eq!(store.queued_identities(), vec!["b", "c", "a"]);
+
+        // A longer TTL moves the entry back and keeps the newer cutoff.
+        ready(store.revoke_room_participant(
+            "room".into(),
+            "b".into(),
+            now + Duration::from_secs(99),
+            hours(48),
+        ))
+        .unwrap();
+        assert_eq!(store.queued_identities(), vec!["c", "a", "b"]);
+        assert_eq!(
+            revoked_at(&store, "b", "room"),
+            Some(unix_seconds(now) + 99)
+        );
+
+        // A shorter one does not cut the existing expiry short.
+        ready(store.revoke_room_participant("room".into(), "b".into(), now, hours(1))).unwrap();
+        assert_eq!(store.queued_identities(), vec!["c", "a", "b"]);
+    }
+
+    #[test]
+    fn expired_record_stops_revoking_and_is_swept_once_per_interval() {
+        let store = LocalRevocationStore::default();
+        let now = SystemTime::now();
+        ready(store.revoke_room_participant("room".into(), "fresh".into(), now, hours(1)))
+            .unwrap();
+        // Zero TTL: already expired, but the sweep that would drop it is not due yet.
+        ready(store.revoke_room_participant("room".into(), "gone".into(), now, Duration::ZERO))
+            .unwrap();
+
+        assert_eq!(revoked_at(&store, "gone", "room"), None);
+        assert!(store.contains("gone", "room"));
+
+        store.make_cleanup_due();
+        assert_eq!(revoked_at(&store, "fresh", "room"), Some(unix_seconds(now)));
+        assert!(!store.contains("gone", "room"));
+        assert_eq!(store.queued_identities(), vec!["fresh"]);
+    }
+
+    #[test]
+    fn an_expired_record_is_replaced_instead_of_merged() {
+        let store = LocalRevocationStore::default();
+        let now = SystemTime::now();
+        // Occupy the sweep cadence, then write a record whose cutoff is far in the future.
+        ready(store.revoke_room_participant("room".into(), "keep".into(), now, hours(1)))
+            .unwrap();
+        ready(store.revoke_room_participant(
+            "room".into(),
+            "alice".into(),
+            now + Duration::from_secs(1000),
+            Duration::ZERO,
+        ))
+        .unwrap();
+        store.make_cleanup_not_due();
+        assert_eq!(revoked_at(&store, "alice", "room"), None);
+        assert!(store.contains("alice", "room"));
+
+        // The new cutoff is earlier, yet it still lands: the stale record was expired.
+        ready(store.revoke_room_participant("room".into(), "alice".into(), now, hours(1)))
+            .unwrap();
+        assert_eq!(revoked_at(&store, "alice", "room"), Some(unix_seconds(now)));
+        // `keep` was written first and expires a hair earlier, so it stays at the head.
+        assert_eq!(store.queued_identities(), vec!["keep", "alice"]);
+    }
+
+    #[test]
+    fn a_pre_epoch_cutoff_still_revokes() {
+        // Go accepts `time.Unix(-62, 0)` and reports it as revoked; the store truncates seconds
+        // with the same sign handling rather than clamping to the epoch.
+        assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_secs(62)), -62);
+        assert_eq!(unix_seconds(UNIX_EPOCH), 0);
+        let store = LocalRevocationStore::default();
+        let past = UNIX_EPOCH - Duration::from_secs(62);
+        ready(store.revoke_room_participant("room".into(), "old".into(), past, hours(1))).unwrap();
+        assert_eq!(revoked_at(&store, "old", "room"), Some(-62));
+        assert!(is_token_revoked(Some(1_700_000_000), None, -62) == false);
+    }
+
+    #[test]
+    fn leeway_is_one_minute_and_an_unplaceable_token_is_revoked() {
+        let cutoff = 1_700_000_000;
+        assert!(!is_token_revoked(Some(cutoff - 60), None, cutoff));
+        assert!(is_token_revoked(Some(cutoff - 61), None, cutoff));
+        // `nbf` is preferred even when `iat` is much older.
+        assert!(!is_token_revoked(Some(cutoff), Some(cutoff - 3600), cutoff));
+        // Without `nbf`, `iat` decides.
+        assert!(is_token_revoked(None, Some(cutoff - 120), cutoff));
+        assert!(!is_token_revoked(None, Some(cutoff - 60), cutoff));
+        // Neither claim: the token cannot be placed in time.
+        assert!(is_token_revoked(None, None, cutoff));
+        // `VerifiedToken` floors both claims at decode, which is where Go's two `Unix()` calls
+        // land: `nbf = cutoff - 60.9` becomes `cutoff - 61` and is revoked, while the `iat`
+        // fallback is only consulted when `nbf` is absent.
+        assert!(is_token_revoked(Some((cutoff as f64 - 60.9).floor() as i64), None, cutoff));
+        assert!(!is_token_revoked(Some((cutoff as f64 - 59.5).floor() as i64), None, cutoff));
+        assert!(is_token_revoked(None, Some((cutoff as f64 - 60.9).floor() as i64), cutoff));
+    }
+
+    #[test]
+    fn configured_ttl_falls_back_to_eleven_minutes_ten_seconds() {
+        let store = Arc::new(LocalRevocationStore::default());
+        for ttl_nanos in [0, -1] {
+            let client = TokenRevocation::with_store(store.clone(), ttl_nanos);
+            assert_eq!(client.ttl(), secs(11 * 60 + 10));
+        }
+        let client = TokenRevocation::with_store(store.clone(), hours(48).as_nanos() as i64);
+        assert_eq!(client.ttl(), hours(48));
+        assert!(client.is_enabled());
+
+        let client = TokenRevocation::disabled();
+        assert!(!client.is_enabled());
+        assert_eq!(ready(client.revoked_at("alice", "room")).unwrap(), None);
+        ready(client.revoke_token("room", "alice", SystemTime::now())).unwrap();
+    }
+
+    #[test]
+    fn middleware_precondition_mirrors_the_go_gate() {
+        let mut token = crate::auth::VerifiedToken::default();
+        let store = TokenRevocation::with_store(Arc::new(LocalRevocationStore::default()), 0);
+        // Empty identity, no video grant, empty room, and a disabled store all skip the check.
+        assert!(!revocation_applies(&store, &token));
+        token.grants.identity = "alice".into();
+        assert!(!revocation_applies(&store, &token));
+        token.extra.has_video = true;
+        assert!(!revocation_applies(&store, &token));
+        token.grants.video.room = "room".into();
+        assert!(revocation_applies(&store, &token));
+        assert!(!revocation_applies(&TokenRevocation::disabled(), &token));
+    }
+}

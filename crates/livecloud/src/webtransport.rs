@@ -41,7 +41,7 @@ use bytes::Bytes;
 use http::{Response, StatusCode, header};
 use lk_compat::agent::websocket::WorkerHttpState;
 use lk_compat::agent::wt_control;
-use lk_compat::auth::{authenticate, extract_token, query_param};
+use lk_compat::auth::{authenticate_token, extract_token, query_param};
 use lk_webtransport::{
     Accepted, ControlReader, ControlWriter, ServerTls, SessionId, WtBidiStream, WtServerConnection,
     WtSession, endpoint, is_webtransport_connect, reject_with_body, server_config, upgrade_connect,
@@ -260,9 +260,12 @@ impl WebTransportListener {
     /// `webtransport listener started` line is already emitted by [`bind`]; this
     /// only starts the pumps. Callers push the returned handles into the
     /// shutdown-drained `listeners` set.
+    /// `NewWebTransportHandler` (`webtransport.go:104-110`): the listener's chain is recovery plus
+    /// the API-key middleware, and that middleware holds this node's revocation store.
     pub fn spawn(
         self,
         worker: WorkerHttpState,
+        revocations: std::sync::Arc<lk_compat::token_revocation::TokenRevocation>,
         control_timeout: Duration,
         shutdown: watch::Receiver<bool>,
     ) -> Vec<JoinHandle<()>> {
@@ -270,8 +273,9 @@ impl WebTransportListener {
             .into_iter()
             .map(|(ep, _)| {
                 let worker = worker.clone();
+                let revocations = revocations.clone();
                 let shutdown = shutdown.clone();
-                tokio::spawn(accept_pump(ep, worker, control_timeout, shutdown))
+                tokio::spawn(accept_pump(ep, worker, revocations, control_timeout, shutdown))
             })
             .collect()
     }
@@ -284,6 +288,7 @@ impl WebTransportListener {
 async fn accept_pump(
     ep: quinn::Endpoint,
     worker: WorkerHttpState,
+    revocations: std::sync::Arc<lk_compat::token_revocation::TokenRevocation>,
     control_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -302,8 +307,11 @@ async fn accept_pump(
         match incoming.await {
             Ok(conn) => {
                 let worker = worker.clone();
+                let revocations = revocations.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(conn, worker, control_timeout).await {
+                    if let Err(e) =
+                        handle_connection(conn, worker, revocations, control_timeout).await
+                    {
                         crate::logging::notify(
                             crate::zap::INFO,
                             "livekit",
@@ -339,6 +347,7 @@ async fn accept_pump(
 async fn handle_connection(
     conn: quinn::Connection,
     worker: WorkerHttpState,
+    revocations: std::sync::Arc<lk_compat::token_revocation::TokenRevocation>,
     control_timeout: Duration,
 ) -> lk_webtransport::WtResult<()> {
     let mut wt = WtServerConnection::new(conn)
@@ -388,6 +397,7 @@ async fn handle_connection(
                     req,
                     *stream,
                     &worker,
+                    &revocations,
                     control_timeout,
                     &mut sessions,
                     &finished_tx,
@@ -425,6 +435,7 @@ async fn route_request(
     req: http::Request<()>,
     mut stream: lk_webtransport::ServerConnect,
     worker: &WorkerHttpState,
+    revocations: &std::sync::Arc<lk_compat::token_revocation::TokenRevocation>,
     control_timeout: Duration,
     sessions: &mut std::collections::HashMap<SessionId, mpsc::UnboundedSender<WtBidiStream>>,
     finished: &mpsc::UnboundedSender<SessionId>,
@@ -447,13 +458,41 @@ async fn route_request(
             return;
         }
     };
-    let grants = match authenticate(&worker.keys, token.as_deref()) {
-        Ok(grants) => grants,
+    let auth = match authenticate_token(&worker.keys, token.as_deref()) {
+        Ok(auth) => auth,
         Err(e) => {
             answer(&mut stream, e.status(), e.to_string().as_bytes()).await;
             return;
         }
     };
+    // The same revocation gate the HTTP chain runs (`auth.go:113-125`): a store failure is 503 with
+    // a fixed body, a revoked token is 401.
+    if let Some(token) = &auth {
+        use lk_compat::token_revocation::RevocationOutcome as Outcome;
+        match lk_compat::token_revocation::check(revocations, token).await {
+            Outcome::Skipped | Outcome::Allowed => {}
+            Outcome::Revoked => {
+                answer(
+                    &mut stream,
+                    StatusCode::UNAUTHORIZED,
+                    lk_compat::token_revocation::REVOKED_BODY.as_bytes(),
+                )
+                .await;
+                return;
+            }
+            Outcome::StoreError(error) => {
+                tracing::warn!(%error, "could not check token revocation");
+                answer(
+                    &mut stream,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    lk_compat::token_revocation::STORE_ERROR_BODY.as_bytes(),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+    let grants = auth.map(|token| token.grants);
 
     // ServeMux: only `/agent` is registered.
     if path != "/agent" {
@@ -1006,7 +1045,7 @@ mod tests {
             .expect("bind");
         let addr = listener.bound_addrs()[0];
         let (stop_tx, stop_rx) = watch::channel(false);
-        let handles = listener.spawn(worker_state(keys), control_timeout, stop_rx);
+        let handles = listener.spawn(worker_state(keys), std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()), control_timeout, stop_rx);
         (addr, handles, stop_tx)
     }
 
@@ -1238,7 +1277,12 @@ mod tests {
         let wt = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let addr = wt.bound_addrs()[0];
         let (wt_stop, wt_shutdown) = watch::channel(false);
-        let wt_handles = wt.spawn(state.clone(), Duration::from_secs(30), wt_shutdown);
+        let wt_handles = wt.spawn(
+            state.clone(),
+            std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()),
+            Duration::from_secs(30),
+            wt_shutdown,
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = listener.local_addr().unwrap();
         let (http_stop, http_shutdown) = tokio::sync::oneshot::channel();
@@ -1428,11 +1472,16 @@ mod tests {
         let wt = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let addr = wt.bound_addrs()[0];
         let (wt_stop, wt_shutdown) = watch::channel(false);
-        let wt_handles = wt.spawn(state.clone(), Duration::from_secs(30), wt_shutdown);
+        let wt_handles = wt.spawn(
+            state.clone(),
+            std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()),
+            Duration::from_secs(30),
+            wt_shutdown,
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = listener.local_addr().unwrap();
         let (http_stop, http_shutdown) = tokio::sync::oneshot::channel();
-        let app = lk_compat::http::agent_endpoint_router(state);
+        let app = lk_compat::http::agent_endpoint_router(state, std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()));
         let http_server = tokio::spawn(async move {
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
@@ -1636,7 +1685,12 @@ mod tests {
         let wt = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let wt_addr = wt.bound_addrs()[0];
         let (wt_stop, wt_shutdown) = watch::channel(false);
-        let wt_handles = wt.spawn(state.clone(), Duration::from_secs(30), wt_shutdown);
+        let wt_handles = wt.spawn(
+            state.clone(),
+            std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()),
+            Duration::from_secs(30),
+            wt_shutdown,
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = listener.local_addr().unwrap();
         let (http_stop, http_shutdown) = tokio::sync::oneshot::channel();
@@ -1781,7 +1835,12 @@ mod tests {
         let wt = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let wt_addr = wt.bound_addrs()[0];
         let (wt_stop, wt_shutdown) = watch::channel(false);
-        let wt_handles = wt.spawn(state.clone(), Duration::from_secs(30), wt_shutdown);
+        let wt_handles = wt.spawn(
+            state.clone(),
+            std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()),
+            Duration::from_secs(30),
+            wt_shutdown,
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = listener.local_addr().unwrap();
         let (http_stop, http_shutdown) = tokio::sync::oneshot::channel();
@@ -1944,7 +2003,12 @@ mod tests {
         let wt = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let wt_addr = wt.bound_addrs()[0];
         let (wt_stop, wt_shutdown) = watch::channel(false);
-        let wt_handles = wt.spawn(state.clone(), Duration::from_secs(30), wt_shutdown);
+        let wt_handles = wt.spawn(
+            state.clone(),
+            std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()),
+            Duration::from_secs(30),
+            wt_shutdown,
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = listener.local_addr().unwrap();
         let (http_stop, http_shutdown) = tokio::sync::oneshot::channel();
@@ -2245,7 +2309,7 @@ mod tests {
         let listener = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let addr = listener.bound_addrs()[0];
         let (stop, shutdown) = watch::channel(false);
-        let handles = listener.spawn(worker, Duration::from_secs(30), shutdown);
+        let handles = listener.spawn(worker, std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()), Duration::from_secs(30), shutdown);
         let (mut client, ep) = dial_insecure(addr, "/agent", &[("authorization", &token)])
             .await
             .unwrap();
@@ -2506,7 +2570,7 @@ mod tests {
         let listener = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let addr = listener.bound_addrs()[0];
         let (stop, shutdown) = watch::channel(false);
-        let handles = listener.spawn(worker, Duration::from_secs(30), shutdown);
+        let handles = listener.spawn(worker, std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()), Duration::from_secs(30), shutdown);
         let (mut client, ep) = dial_insecure(addr, "/agent", &[("authorization", &token)])
             .await
             .unwrap();
@@ -2847,7 +2911,12 @@ mod tests {
             .expect("bind");
         let addr = listener.bound_addrs()[0];
         let (stop_tx, stop_rx) = watch::channel(false);
-        let _handles = listener.spawn(worker_state(keys.clone()), Duration::from_secs(30), stop_rx);
+        let _handles = listener.spawn(
+            worker_state(keys.clone()),
+            std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()),
+            Duration::from_secs(30),
+            stop_rx,
+        );
 
         let token = format!("Bearer {}", mint_agent_token(&keys, true));
         let mut roots = rtc_tls::rustls::RootCertStore::empty();
@@ -2897,7 +2966,7 @@ mod tests {
         let listener = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let addr = listener.bound_addrs()[0];
         let (stop, shutdown) = watch::channel(false);
-        let handles = listener.spawn(worker, Duration::from_secs(30), shutdown);
+        let handles = listener.spawn(worker, std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()), Duration::from_secs(30), shutdown);
         let (client, ep) = dial_insecure(addr, "/agent", &[("authorization", &token)])
             .await
             .unwrap();
@@ -2986,7 +3055,7 @@ mod tests {
         let listener = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let addr = listener.bound_addrs()[0];
         let (stop, shutdown) = watch::channel(false);
-        let handles = listener.spawn(worker, Duration::from_secs(30), shutdown);
+        let handles = listener.spawn(worker, std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()), Duration::from_secs(30), shutdown);
         let (mut client, ep) = dial_insecure(addr, "/agent", &[("authorization", &token)])
             .await
             .unwrap();
@@ -3075,7 +3144,7 @@ mod tests {
         let listener = bind(&tls, &["127.0.0.1".to_owned()], 0).await.unwrap();
         let addr = listener.bound_addrs()[0];
         let (stop, shutdown) = watch::channel(false);
-        let handles = listener.spawn(worker, Duration::from_secs(30), shutdown);
+        let handles = listener.spawn(worker, std::sync::Arc::new(lk_compat::token_revocation::TokenRevocation::disabled()), Duration::from_secs(30), shutdown);
         let (mut client, ep) = dial_insecure(addr, "/agent", &[("authorization", &token)])
             .await
             .unwrap();

@@ -30,6 +30,10 @@ pub struct AppState {
     pub(crate) manager: RoomManager,
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) keys: Arc<KeyStore>,
+    /// `APIKeyAuthMiddleware.tokenRevocationStore` + `RoomService.revokeTokenClient`
+    /// (`wire_gen.go:303-322`): one handle serves both roles, and it stays disabled until the
+    /// binary installs a store, so every existing harness keeps Go's disabled default.
+    pub(crate) revocations: Arc<crate::token_revocation::TokenRevocation>,
     pub(crate) rpc: Arc<RpcRegistry>,
     pub(crate) tokens: Arc<TokenMinter>,
     pub(crate) turn_auth: Arc<TurnAuth>,
@@ -230,6 +234,7 @@ impl CompatServices {
             manager,
             config: self.config,
             keys: self.keys,
+            revocations: Arc::new(crate::token_revocation::TokenRevocation::default()),
             rpc: self.rpc,
             tokens: self.tokens,
             turn_auth: self.turn_auth,
@@ -246,6 +251,31 @@ impl AppState {
     /// hands it in; the field exists on the shared state either way.
     pub fn enable_node(&mut self, node: Arc<crate::routing::LocalNode>) {
         self.node = Some(node);
+    }
+
+    /// Install the token revocation store after assembly, exactly where upstream's wire builds it
+    /// from the object-store kind (`wire_gen.go:303-315`). The configured TTL is handed to the
+    /// client verbatim because the client, not the config, substitutes the 11m10s default
+    /// (`revoketokenclient.go:44-49`).
+    pub fn enable_token_revocation(
+        &mut self,
+        store: std::sync::Arc<dyn crate::token_revocation::TokenRevocationStore>,
+    ) {
+        self.revocations = std::sync::Arc::new(crate::token_revocation::TokenRevocation::with_store(
+            store,
+            self.config.token_revocation.ttl_nanos,
+        ));
+    }
+
+    /// Whether the revocation gate is live, for startup logging and the acceptance harness.
+    pub fn token_revocation_enabled(&self) -> bool {
+        self.revocations.is_enabled()
+    }
+
+    /// The same handle for chains assembled outside this crate, i.e. the WebTransport listener
+    /// (`server.go:200` hands the store to `NewWebTransportHandler`).
+    pub fn token_revocations(&self) -> Arc<crate::token_revocation::TokenRevocation> {
+        self.revocations.clone()
     }
 
     /// Install the fixed single-node allocation consumer after the node exists.

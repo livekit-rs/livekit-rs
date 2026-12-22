@@ -66,6 +66,11 @@ impl KeyStore {
 pub struct VerifiedToken {
     pub grants: Grants,
     pub extra: ExtraGrants,
+    /// `nbf` floored to unix seconds, kept only for token revocation: Go compares the cutoff
+    /// against `nbf`, falling back to `iat` (`auth.go:141-156`). `exp` reaches `Grants::expires_at`.
+    pub not_before: Option<i64>,
+    /// `iat` floored to unix seconds; `None` when the claim is absent.
+    pub issued_at: Option<i64>,
 }
 
 impl VerifiedToken {
@@ -92,6 +97,9 @@ pub enum AuthHttpError {
     InvalidApiKey,
     #[error("invalid authorization token: {0}")]
     Verify(String),
+    /// A token whose `nbf` predates a live revocation cutoff (`auth.go:124`).
+    #[error("invalid token: revoked")]
+    Revoked,
 }
 
 impl AuthHttpError {
@@ -194,6 +202,8 @@ pub fn verify_token(
     Ok(VerifiedToken {
         grants,
         extra: decoded.extra,
+        not_before: registered.nbf.map(|e| e.floor() as i64),
+        issued_at: registered.iat.map(|e| e.floor() as i64),
     })
 }
 

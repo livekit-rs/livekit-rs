@@ -738,6 +738,8 @@ mod http_tests {
                         has_video: true,
                         ..Default::default()
                     },
+                    not_before: None,
+                    issued_at: None,
                 },
             ))));
         }

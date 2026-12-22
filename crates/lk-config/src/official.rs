@@ -263,6 +263,7 @@ yaml_struct! {
         enable_data_tracks: bool = true,
         enable_participant_data_blob: bool = false,
         api: ApiConfig = ApiConfig::default(),
+        token_revocation: TokenRevocationConfig = TokenRevocationConfig::default(),
     }
 }
 
@@ -1229,6 +1230,14 @@ yaml_struct! { ApiConfig => "config.APIConfig" {
     check_interval: GoDuration = ms(100),
     max_check_interval: GoDuration = secs(300),
     enable_psrpc_for_get_list_participants: bool = false,
+}}
+
+yaml_struct! {
+    /// `config.TokenRevocationConfig` (`config.go:599-606`). `ttl` stays the raw duration:
+    /// upstream applies its own 11m10s default inside the revoke-token client, not here.
+    TokenRevocationConfig => "config.TokenRevocationConfig" {
+    enabled: bool = false,
+    ttl: GoDuration = GoDuration::ZERO,
 }}
 
 // ---------------------------------------------------------------------------

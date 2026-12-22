@@ -25,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use futures_util::FutureExt;
 
-use crate::auth::{KeyStore, RequestAuth, authenticate_token, extract_token};
+use crate::auth::{AuthHttpError, KeyStore, RequestAuth, authenticate_token, extract_token};
 use crate::{routing, state::AppState};
 
 pub const CORS_MAX_AGE: &str = "86400";
@@ -56,12 +56,16 @@ pub fn api_router(state: AppState, mux: Router) -> Router {
     let api = middleware_chain(
         mux.fallback(not_found),
         state.keys.clone(),
+        state.revocations.clone(),
         state.config.http.max_request_body,
     );
     if state.agents.registry.endpoints.disabled() {
         return api.layer(middleware::from_fn(normalize_path_layer));
     }
-    dispatch_agent_chain(api, agent_endpoint_router(state.agents.worker_state()))
+    dispatch_agent_chain(
+        api,
+        agent_endpoint_router(state.agents.worker_state(), state.revocations.clone()),
+    )
 }
 
 pub fn router(state: AppState) -> Router {
@@ -69,12 +73,23 @@ pub fn router(state: AppState) -> Router {
     api_router(state, mux)
 }
 
-/// The agent endpoint router with its production CORS, auth and recovery layers.
-pub fn agent_endpoint_router(state: crate::agent::websocket::WorkerHttpState) -> Router {
+/// The agent endpoint router with its production CORS, auth and recovery layers. Upstream runs
+/// the *same* auth middleware instance on this chain as on the API chain, revocation store
+/// included (`server.go:505-510`).
+pub fn agent_endpoint_router(
+    state: crate::agent::websocket::WorkerHttpState,
+    revocations: Arc<crate::token_revocation::TokenRevocation>,
+) -> Router {
     let keys = state.keys.clone();
     crate::agent::endpoint::routes(state)
         .fallback(not_found)
-        .layer(middleware::from_fn_with_state(keys, auth_layer))
+        .layer(middleware::from_fn_with_state(
+            AuthLayerState {
+                keys,
+                revocations,
+            },
+            auth_layer,
+        ))
         .layer(middleware::from_fn(agent_cors_layer))
         .layer(middleware::from_fn(recover_layer))
 }
@@ -101,18 +116,34 @@ fn dispatch_agent_chain(api: Router, agents: Router) -> Router {
 }
 
 /// Wrap `routes` so that path normalization runs before route matching.
-pub fn with_middleware(routes: Router, keys: Arc<KeyStore>, max_request_body: u64) -> Router {
-    middleware_chain(routes, keys, max_request_body)
+pub fn with_middleware(
+    routes: Router,
+    keys: Arc<KeyStore>,
+    revocations: Arc<crate::token_revocation::TokenRevocation>,
+    max_request_body: u64,
+) -> Router {
+    middleware_chain(routes, keys, revocations, max_request_body)
         .layer(middleware::from_fn(normalize_path_layer))
 }
-fn middleware_chain(routes: Router, keys: Arc<KeyStore>, max_request_body: u64) -> Router {
+fn middleware_chain(
+    routes: Router,
+    keys: Arc<KeyStore>,
+    revocations: Arc<crate::token_revocation::TokenRevocation>,
+    max_request_body: u64,
+) -> Router {
     Router::new()
         .fallback_service(routes)
         // Innermost layer: the ServeMux cleanPath redirect sits at the mux boundary,
         // after recovery/CORS/body-limit/auth and before route dispatch, exactly where
         // Go's mux sits inside NewHTTPHandler (server.go:503 api = middlewares(mux)).
         .layer(middleware::from_fn(serve_mux_redirect_layer))
-        .layer(middleware::from_fn_with_state(keys, auth_layer))
+        .layer(middleware::from_fn_with_state(
+            AuthLayerState {
+                keys,
+                revocations,
+            },
+            auth_layer,
+        ))
         .layer(middleware::from_fn_with_state(
             max_request_body,
             body_limit_layer,
@@ -485,20 +516,64 @@ async fn body_limit_layer(State(max): State<u64>, mut req: Request, next: Next) 
     next.run(req).await
 }
 
+/// `auth.go:113-125`: only a token with an identity, a video grant and a room is looked up. A
+/// store failure is 503 with a fixed body — the Redis error text stays in the log — and a revoked
+/// token is 401. `Some` means the request is refused with that response.
+async fn revocation_refusal(
+    revocations: &crate::token_revocation::TokenRevocation,
+    token: &crate::auth::VerifiedToken,
+) -> Option<Response> {
+    match crate::token_revocation::check(revocations, token).await {
+        crate::token_revocation::RevocationOutcome::Skipped
+        | crate::token_revocation::RevocationOutcome::Allowed => None,
+        crate::token_revocation::RevocationOutcome::Revoked => {
+            Some(AuthHttpError::Revoked.into_response())
+        }
+        crate::token_revocation::RevocationOutcome::StoreError(error) => {
+            tracing::warn!(%error, "could not check token revocation");
+            Some(plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::token_revocation::STORE_ERROR_BODY,
+            ))
+        }
+    }
+}
+
+/// The disabled client, which is what every harness that does not exercise revocation wants:
+/// the middleware then behaves exactly as upstream with a nil store.
+#[cfg(test)]
+pub(crate) fn disabled_revocations() -> Arc<crate::token_revocation::TokenRevocation> {
+    Arc::new(crate::token_revocation::TokenRevocation::disabled())
+}
+
 fn is_validate_path(path: &str) -> bool {
     path == "/rtc/validate" || path == "/rtc/v1/validate"
 }
 
-/// `APIKeyAuthMiddleware` (auth.go:63-120).
-async fn auth_layer(State(keys): State<Arc<KeyStore>>, mut req: Request, next: Next) -> Response {
+/// Everything `APIKeyAuthMiddleware` holds: the key provider and the revocation store are handed
+/// to one middleware instance (`auth.go:56-63`).
+#[derive(Clone)]
+pub struct AuthLayerState {
+    pub keys: Arc<KeyStore>,
+    pub revocations: Arc<crate::token_revocation::TokenRevocation>,
+}
+
+/// `APIKeyAuthMiddleware` (auth.go:63-125).
+async fn auth_layer(State(state): State<AuthLayerState>, mut req: Request, next: Next) -> Response {
     let validate = is_validate_path(req.uri().path());
     let result = extract_token(req.headers(), &req.uri().query())
-        .and_then(|token| authenticate_token(&keys, token.as_deref()));
+        .and_then(|token| authenticate_token(&state.keys, token.as_deref()));
     let mut resp = match result {
         Err(e) => e.into_response(),
-        Ok(token) => {
-            req.extensions_mut()
-                .insert(RequestAuth(token.map(Arc::new)));
+        Ok(Some(token)) => match revocation_refusal(&state.revocations, &token).await {
+            Some(refusal) => refusal,
+            None => {
+                req.extensions_mut().insert(RequestAuth(Some(Arc::new(token))));
+                next.run(req).await
+            }
+        },
+        Ok(None) => {
+            req.extensions_mut().insert(RequestAuth(None));
             next.run(req).await
         }
     };
@@ -532,7 +607,7 @@ mod tests {
             .fallback(any(consume))
             .layer(middleware::from_fn(agent_cors_layer));
         let enabled = dispatch_agent_chain(
-            middleware_chain(api_routes.clone(), keys.clone(), 16),
+            middleware_chain(api_routes.clone(), keys.clone(), disabled_revocations(), 16),
             agent_routes,
         );
         let large = || {
@@ -578,7 +653,7 @@ mod tests {
             );
         }
         // Disabled front is exactly the original API chain, even on /agents/.
-        let disabled = with_middleware(api_routes, keys, 16);
+        let disabled = with_middleware(api_routes, keys, disabled_revocations(), 16);
         let response = disabled
             .clone()
             .oneshot(
@@ -634,7 +709,7 @@ mod tests {
         let (state, net) = crate::test_support::state().await;
         net.shutdown();
         let routes = Router::new().route("/", any(health)).with_state(state);
-        with_middleware(routes, Arc::new(KeyStore::default()), 16)
+        with_middleware(routes, Arc::new(KeyStore::default()), disabled_revocations(), 16)
     }
 
     /// The production route table (`api_routes`) over a real assembled state, which
@@ -681,6 +756,15 @@ mod tests {
     }
 
     async fn app_with_node(node: routing::LocalNode) -> Router {
+        app_node_revoking(node, disabled_revocations()).await
+    }
+
+    /// The same `/whoami` fixture with a caller-supplied revocation handle, so a test can
+    /// drive the middleware gate against a store it still holds.
+    async fn app_node_revoking(
+        node: routing::LocalNode,
+        revocations: Arc<crate::token_revocation::TokenRevocation>,
+    ) -> Router {
         let (mut state, net) = crate::test_support::state().await;
         state.enable_node(Arc::new(node));
         let routes = Router::new()
@@ -706,7 +790,7 @@ mod tests {
         // store (not the state's) drives the auth assertions below.
         net.shutdown();
         let keys = Arc::new(KeyStore::new(vec![("key".into(), "secret".into())]));
-        with_middleware(routes, keys, 16)
+        with_middleware(routes, keys, revocations, 16)
     }
 
     fn node_stamped_at(updated_at: i64) -> routing::LocalNode {
@@ -1182,6 +1266,133 @@ mod tests {
         assert_eq!((s, b.as_str()), (StatusCode::OK, "alice"));
     }
 
+    /// A token carrying `video.room`, which is what switches the revocation gate on
+    /// (`auth.go:114`: identity, a present `video` grant and a non-empty room).
+    fn grant_token(identity: &str, room: Option<&str>, nbf: Option<i64>, iat: Option<i64>) -> String {
+        let mut parts = vec![
+            r#""iss":"key""#.to_owned(),
+            format!(r#""sub":"{identity}""#),
+            r#""exp":99999999999"#.to_owned(),
+        ];
+        if let Some(room) = room {
+            parts.push(format!(r#""video":{{"room":"{room}"}}"#));
+        }
+        if let Some(value) = nbf {
+            parts.push(format!(r#""nbf":{value}"#));
+        }
+        if let Some(value) = iat {
+            parts.push(format!(r#""iat":{value}"#));
+        }
+        signed_token(&format!("{{{}}}", parts.join(",")))
+    }
+
+    fn epoch_at(secs: i64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
+    }
+
+    async fn whoami(app: &mut Router, token: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+        call(
+            app,
+            get(&format!("/whoami?access_token={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    /// The revocation gate reached through the real HTTP chain: 401 with Go's exact
+    /// `HandleError` body and `text/plain` (`auth.go:124`, `utils.go:86-89`), scoped to the
+    /// `(room, identity)` key (`utils.go:545-551`), and admitting a token inside the
+    /// one-minute leeway (`auth.go:141-156`).
+    #[test]
+    fn a_revoked_token_is_refused_by_the_http_chain() {
+        use crate::token_revocation::{
+            LocalRevocationStore, TokenRevocation, REVOKED_BODY,
+        };
+        let revocations = Arc::new(TokenRevocation::with_store(
+            Arc::new(LocalRevocationStore::default()),
+            0,
+        ));
+        let now = now_unix();
+        // `nbf` two minutes back, so any cutoff newer than `nbf + 60` revokes it.
+        let revoked = grant_token("alice", Some("room-a"), Some(now - 120), None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut app = app_node_revoking(node_stamped_at(now), revocations.clone()).await;
+            // The same token authenticates before anything is revoked, so the 401 below is
+            // the store's doing rather than a decode or key failure.
+            let (s, _, b) = whoami(&mut app, &revoked).await;
+            assert_eq!((s, b.as_str()), (StatusCode::OK, "alice"));
+
+            revocations
+                .revoke_token("room-a", "alice", epoch_at(now - 30))
+                .await
+                .unwrap();
+
+            let (s, h, b) = whoami(&mut app, &revoked).await;
+            assert_eq!((s, b.as_str()), (StatusCode::UNAUTHORIZED, REVOKED_BODY));
+            assert_eq!(h.get(header::CONTENT_TYPE).unwrap(), TEXT_PLAIN);
+
+            for (token, identity) in [
+                // same identity, another room
+                (grant_token("alice", Some("room-b"), Some(now - 120), None), "alice"),
+                // same room, another identity
+                (grant_token("bob", Some("room-a"), Some(now - 120), None), "bob"),
+                // `iat` fallback with the leeway: cutoff(now-30) <= iat(now)+60
+                (grant_token("alice", Some("room-a"), None, Some(now)), "alice"),
+                // no `video` grant at all: the middleware never consults the store
+                (grant_token("alice", None, Some(now - 120), None), "alice"),
+            ] {
+                let (s, _, b) = whoami(&mut app, &token).await;
+                assert_eq!((s, b.as_str()), (StatusCode::OK, identity), "{token}");
+            }
+        });
+    }
+
+    /// A store failure must not leak its text: Go logs the wrapped error and writes a fixed
+    /// 503 body (`auth.go:116-122`).
+    #[test]
+    fn a_revocation_store_failure_answers_gos_503_body() {
+        use crate::token_revocation::{TokenRevocation, STORE_ERROR_BODY};
+
+        let now = now_unix();
+        let token = grant_token("alice", Some("room-a"), Some(now - 120), None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut app = app_node_revoking(
+                node_stamped_at(now),
+                Arc::new(TokenRevocation::with_store(
+                    Arc::new(crate::test_support::RevocationStoreStub {
+                        fail_check: true,
+                        ..Default::default()
+                    }),
+                    0,
+                )),
+            )
+            .await;
+            let (s, h, b) = whoami(&mut app, &token).await;
+            assert_eq!((s, b.as_str()), (StatusCode::SERVICE_UNAVAILABLE, STORE_ERROR_BODY));
+            assert_eq!(h.get(header::CONTENT_TYPE).unwrap(), TEXT_PLAIN);
+            assert!(
+                !b.contains("6379"),
+                "the internal address must stay out of the response"
+            );
+            // Without a `video` grant the store is not consulted, so the outage is invisible.
+            let (s, _, b) = whoami(
+                &mut app,
+                &grant_token("alice", None, Some(now - 120), None),
+            )
+            .await;
+            assert_eq!((s, b.as_str()), (StatusCode::OK, "alice"));
+        });
+    }
+
     #[test]
     fn body_limit() {
         let (s, _, b) = run(axum::http::Request::post("/")
@@ -1263,7 +1474,7 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let mut service =
-                with_middleware(routes, Arc::new(KeyStore::new(Default::default())), 0);
+                with_middleware(routes, Arc::new(KeyStore::new(Default::default())), disabled_revocations(), 0);
             let response = service
                 .call(
                     axum::http::Request::builder()
@@ -1449,7 +1660,7 @@ mod tests {
             StatusCode::OK.into_response()
         }
         let keys = Arc::new(KeyStore::default());
-        let api = middleware_chain(Router::new().fallback(any(ok)), keys.clone(), 0);
+        let api = middleware_chain(Router::new().fallback(any(ok)), keys.clone(), disabled_revocations(), 0);
         let agents = Router::new().fallback(any(ok));
         let app = dispatch_agent_chain(api, agents);
 

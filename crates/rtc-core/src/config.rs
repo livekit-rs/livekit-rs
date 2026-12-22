@@ -32,8 +32,19 @@ pub struct ServerConfig {
     pub enable_participant_data_blob: bool,
     /// Get/ListParticipants query the live owner instead of participant-change snapshots.
     pub enable_psrpc_for_get_list_participants: bool,
+    /// Upstream `config.Config.TokenRevocation` (`config.go:133`, `:599-606`).
+    pub token_revocation: TokenRevocationConfig,
     /// Product extension tree (`livecloud:`); `None` when absent.
     pub extension: Option<ExtensionConfig>,
+}
+
+/// `config.TokenRevocationConfig`. The TTL is the configured duration verbatim:
+/// `newStoreRevokeTokenClient` (`revoketokenclient.go:44-49`) substitutes its own default when
+/// the value is not positive, so a normalized config must not pre-fill one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenRevocationConfig {
+    pub enabled: bool,
+    pub ttl_nanos: i64,
 }
 
 /// Immutable room-state-machine policy, projected from normalized configuration.

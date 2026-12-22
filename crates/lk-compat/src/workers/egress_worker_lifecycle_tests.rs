@@ -102,6 +102,8 @@ fn record_token() -> VerifiedToken {
             ..Default::default()
         },
         extra: Default::default(),
+        not_before: None,
+        issued_at: None,
     }
 }
 
