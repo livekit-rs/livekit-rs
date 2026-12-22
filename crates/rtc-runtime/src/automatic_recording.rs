@@ -9,12 +9,12 @@ use tokio::task::JoinSet;
 
 /// Adapter implementation owns actual worker transport and failure notification.
 pub trait RecordingLauncher: Send + Sync {
-    /// Create-only composite operation. The caller retains its generation lease
+    /// Create-only room operation. The caller retains its generation lease
     /// across this await; default is an honest unavailable launcher.
     fn launch_room(
         &self,
         _room: RoomInfo,
-        _policy: rtc_core::auto_egress::RoomCompositeRecordingPolicy,
+        _leg: rtc_core::auto_egress::RoomRecordingLeg,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>> {
         Box::pin(async { Err("egress not connected (redis required)".into()) })
     }
@@ -102,7 +102,7 @@ impl RecordingExecutor {
     pub(crate) async fn launch_room(
         &self,
         room: RoomInfo,
-        policy: rtc_core::auto_egress::RoomCompositeRecordingPolicy,
+        leg: rtc_core::auto_egress::RoomRecordingLeg,
     ) -> Result<(), String> {
         let launcher = {
             let work = self.work.lock().unwrap_or_else(|p| p.into_inner());
@@ -113,7 +113,7 @@ impl RecordingExecutor {
                 .clone()
                 .ok_or_else(|| "egress not connected (redis required)".to_string())?
         };
-        launcher.launch_room(room, policy).await
+        launcher.launch_room(room, leg).await
     }
     pub(crate) fn close_admission(&self) {
         self.work.lock().unwrap_or_else(|p| p.into_inner()).closing = true;

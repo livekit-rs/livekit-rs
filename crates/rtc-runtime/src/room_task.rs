@@ -2144,7 +2144,10 @@ mod tests {
         assert_eq!(created.restart_policy, 1);
         assert_eq!(created.attributes, options.attributes);
         assert_eq!(created.thread_id, options.thread_id);
-        assert_eq!(created.thread_session_channel, options.thread_session_channel);
+        assert_eq!(
+            created.thread_session_channel,
+            options.thread_session_channel
+        );
         let other_defaults = manager
             .list_agent_dispatches(&other_key, None)
             .await
@@ -2258,7 +2261,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            manager.list_agent_dispatches(&key, None).await.unwrap().len(),
+            manager
+                .list_agent_dispatches(&key, None)
+                .await
+                .unwrap()
+                .len(),
             2
         );
         // At the cap with nothing finished, a third create is rejected and is inert.
@@ -2324,7 +2331,11 @@ mod tests {
             .await
             .unwrap();
         let final_records = manager.list_agent_dispatches(&key, None).await.unwrap();
-        assert_eq!(final_records.len(), 2, "eviction keeps the count at the cap");
+        assert_eq!(
+            final_records.len(),
+            2,
+            "eviction keeps the count at the cap"
+        );
         assert!(
             !final_records.iter().any(|d| d.id == default_id),
             "the oldest finished dispatch is evicted"
@@ -2406,7 +2417,11 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            manager.list_agent_dispatches(&key, None).await.unwrap().len(),
+            manager
+                .list_agent_dispatches(&key, None)
+                .await
+                .unwrap()
+                .len(),
             11,
             "zero disables the cap entirely"
         );
@@ -2506,8 +2521,9 @@ mod tests {
             "the rejected create leaves no stored record"
         );
         assert!(
-            after_reject.iter().any(|d| d.id == "AD_second"
-                && d.jobs.iter().any(|j| j.state.status == 1)),
+            after_reject
+                .iter()
+                .any(|d| d.id == "AD_second" && d.jobs.iter().any(|j| j.state.status == 1)),
             "the live job survives the rejected create"
         );
         // Removing the live-job dispatch frees its slot because it is gone, not evicted.
@@ -2516,7 +2532,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            manager.list_agent_dispatches(&key, None).await.unwrap().len(),
+            manager
+                .list_agent_dispatches(&key, None)
+                .await
+                .unwrap()
+                .len(),
             1,
             "deleting the live-job dispatch frees its slot"
         );
@@ -2533,7 +2553,11 @@ mod tests {
             .await
             .unwrap();
         let final_records = manager.list_agent_dispatches(&key, None).await.unwrap();
-        assert_eq!(final_records.len(), 2, "the freed slot is refilled to the cap");
+        assert_eq!(
+            final_records.len(),
+            2,
+            "the freed slot is refilled to the cap"
+        );
         assert!(
             final_records.iter().any(|d| d.id == "AD_third"),
             "the create under the cap succeeds"
@@ -2630,7 +2654,10 @@ mod tests {
         assert_eq!(records[0].agent_name, good.agent_name);
         assert_eq!(records[0].attributes, good.attributes);
         assert_eq!(records[0].thread_id, good.thread_id);
-        assert_eq!(records[0].thread_session_channel, good.thread_session_channel);
+        assert_eq!(
+            records[0].thread_session_channel,
+            good.thread_session_channel
+        );
         assert_eq!(records[0].restart_policy, 1);
         manager.delete_room(&key).await.unwrap();
         manager
@@ -4059,16 +4086,16 @@ mod automatic_recording_owner_tests {
         net.shutdown();
     } // This recorder captures authorized work only. It returns an error so no
     // test can mistake an observed launch intention for successful worker IO.
-    struct CreationRecorder(mpsc::UnboundedSender<(RoomInfo, RoomCompositeRecordingPolicy)>);
+    struct CreationRecorder(mpsc::UnboundedSender<(RoomInfo, RoomRecordingLeg)>);
     impl RecordingLauncher for CreationRecorder {
         fn launch_room(
             &self,
             room: RoomInfo,
-            policy: RoomCompositeRecordingPolicy,
+            leg: RoomRecordingLeg,
         ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>> {
             let sender = self.0.clone();
             Box::pin(async move {
-                sender.send((room, policy)).map_err(|e| e.to_string())?;
+                sender.send((room, leg)).map_err(|e| e.to_string())?;
                 Ok(())
             })
         }
@@ -4099,6 +4126,22 @@ mod automatic_recording_owner_tests {
                 ..Default::default()
             }),
         );
+        config.room.presets.insert(
+            "dual".into(),
+            Some(RoomConfig {
+                automatic_recording: Some(AutomaticRecording {
+                    room: Some(RoomCompositeRecordingPolicy {
+                        layout: "preset-layout".into(),
+                        ..Default::default()
+                    }),
+                    // `livekit.StartEgressRequest{room_name:"v2"}`, the shape a
+                    // v2 YAML preset produces.
+                    room_egress_wire: Some(vec![0x0a, 0x02, b'v', b'2']),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
         let manager = crate::RoomManager::new(crate::RuntimeDeps {
             config: Arc::new(config),
             net: net.clone(),
@@ -4112,7 +4155,10 @@ mod automatic_recording_owner_tests {
         let mut first = params("first", 17, false);
         first.grants.room_preset = "record".into();
         let one = manager.join(first.clone()).await.unwrap();
-        let (room, policy) = rx.try_recv().unwrap();
+        let (room, leg) = rx.try_recv().unwrap();
+        let RoomRecordingLeg::Composite(policy) = leg else {
+            panic!("a v1-only preset launches the composite arm");
+        };
         assert_eq!(policy.layout, "preset-layout");
         assert!(policy.audio_only);
         let mut second = params("second", 17, false);
@@ -4133,7 +4179,22 @@ mod automatic_recording_owner_tests {
             rx.try_recv().is_err(),
             "empty Egress suppresses entire preset including composite"
         );
-        drop((one, two, three));
+        let mut dual = params("fourth", 17, false);
+        dual.room = RoomKey::new(ProjectId::local(), "dual-arms");
+        dual.grants.video.room = "dual-arms".into();
+        dual.grants.room_preset = "dual".into();
+        let four = manager.join(dual).await.unwrap();
+        let (_, leg) = rx.try_recv().unwrap();
+        assert_eq!(
+            leg,
+            RoomRecordingLeg::StartEgress(vec![0x0a, 0x02, b'v', b'2']),
+            "presence of the v2 arm outranks the v1 composite in one generation"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "one created generation issues one room-level launch"
+        );
+        drop((one, two, three, four));
         manager.close_all().await;
         net.shutdown();
     }
@@ -4492,9 +4553,9 @@ mod automatic_recording_owner_tests {
             let sid = joined.participant_sid.clone();
 
             // join_with_bounded_queue creates a channel with capacity 1. Fill it.
-            let _ = task.sessions[&sid]
-                .tx
-                .try_send(SessionOutput::Signal(SignalEvent::ParticipantUpdate(vec![])));
+            let _ = task.sessions[&sid].tx.try_send(SessionOutput::Signal(
+                SignalEvent::ParticipantUpdate(vec![]),
+            ));
 
             // The queue is now full. Trigger Effect::CloseSignal, which should still deliver the
             // close message via the spawned blocking send.

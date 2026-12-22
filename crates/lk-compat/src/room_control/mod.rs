@@ -665,6 +665,9 @@ impl RoomControl {
             let resolved = crate::workers::auto_egress_policy::room_egress_in(egress);
             if let Some(current) = policy.automatic_recording.as_mut() {
                 current.room = resolved.room;
+                // `RoomEgress.room_egress` has no RoomInternal field either, yet its presence is
+                // what decides the arm (`egress/auto.go:29-40`), so it travels with the composite.
+                current.room_egress_wire = resolved.room_egress_wire;
             } else {
                 policy.automatic_recording = Some(resolved);
             }
@@ -685,26 +688,13 @@ impl RoomControl {
         // the catalog generation. Creating an actor for an existing RoomSID
         // after ownership handoff must not launch the create-only policy again.
         let auto_room = if catalog_created && lease.created() {
-            match effective.egress.as_ref().and_then(|e| e.room_egress.as_ref()) {
-                // `protocol@74479d5d egress/auto.go:29-32`: the v2 config is the whole request.
-                Some(v2) => Some(crate::workers::egress::wrap_start_wire(
-                    WireValue::from_message(
-                        crate::workers::auto_egress_policy::auto_room_request_v2(
-                            v2,
-                            &shared.room.message.name,
-                        ),
-                    ),
+            lease.room_leg().and_then(|leg| {
+                crate::workers::auto_egress_policy::room_start_wire(
+                    leg,
+                    &shared.room.message.name,
                     rtc_core::ids::new_sid("EG_"),
-                )),
-                None => lease.composite_policy().map(|policy| {
-                    let mut composite = crate::workers::auto_egress_policy::composite_out(policy);
-                    composite.room_name = shared.room.message.name.clone();
-                    crate::workers::egress::wrap_room_wire(
-                        WireValue::from_message(composite),
-                        rtc_core::ids::new_sid("EG_"),
-                    )
-                }),
-            }
+                )
+            })
         } else {
             None
         };

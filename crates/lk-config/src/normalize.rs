@@ -1768,15 +1768,115 @@ fn recording_preset(
                 })
                 .collect(),
         }),
-        // `crate::official::RecordingRoomEgress` models the three v1 keys only, so a
-        // `RoomConfiguration` carrying `participantEgressConfig`/`trackEgressConfig` has nothing to
-        // project here. Go accepts those legs and stores them: that is the measured token-side gap.
-        participant_config: None,
-        track_config: None,
-        // Same reason: the config mirror cannot name a `StartEgressRequest`, and `RoomInternal` has no
-        // room leg for it either, so a YAML preset carrying `roomEgress` cannot launch it.
-        room_egress_wire: None,
+        // The v2 arms of the same preset. `egress/auto.go:29-40,42,93` prefers these over the v1 pair,
+        // and `room_egress` is launched verbatim, so its wire capture is carried opaquely.
+        participant_config: e
+            .participant_egress
+            .as_ref()
+            .map(|v| a::ParticipantConfigPolicy {
+                prefer_screen_share: v.prefer_screen_share,
+                capture_data: v.capture_data,
+                encoding: recording_encoding(&v.preset, &v.advanced),
+                outputs: v.outputs.iter().map(config_output).collect(),
+                storage: v
+                    .storage
+                    .as_ref()
+                    .and_then(|s| recording_destination(&s.s3, &s.gcp, &s.azure, &s.aliOSS)),
+                webhooks: v
+                    .webhooks
+                    .iter()
+                    .map(|v| {
+                        let v = v.clone().unwrap_or_default();
+                        a::RecordingWebhook {
+                            url: v.url,
+                            signing_key: v.signing_key,
+                            filter: v.filter_params.map(|f| a::RecordingEventFilter {
+                                include_events: f.include_events,
+                                exclude_events: f.exclude_events,
+                            }),
+                        }
+                    })
+                    .collect(),
+            }),
+        track_config: e.track_egress.as_ref().map(|v| a::TrackConfigPolicy {
+            encoding: recording_encoding(&v.preset, &v.advanced),
+            outputs: v.outputs.iter().map(config_output).collect(),
+            storage: v
+                .storage
+                .as_ref()
+                .and_then(|s| recording_destination(&s.s3, &s.gcp, &s.azure, &s.aliOSS)),
+            webhooks: v
+                .webhooks
+                .iter()
+                .map(|v| {
+                    let v = v.clone().unwrap_or_default();
+                    a::RecordingWebhook {
+                        url: v.url,
+                        signing_key: v.signing_key,
+                        filter: v.filter_params.map(|f| a::RecordingEventFilter {
+                            include_events: f.include_events,
+                            exclude_events: f.exclude_events,
+                        }),
+                    }
+                })
+                .collect(),
+        }),
+        room_egress_wire: e.room_egress.as_ref().map(|v| v.wire.clone()),
     }
+}
+
+/// One `livekit.Output` of a v2 config: the carrier's own storage sits beside the oneof case, unlike
+/// the v1 targets that each carry a destination.
+fn config_output(
+    v: &Option<crate::official::RecordingOutput>,
+) -> rtc_core::auto_egress::ConfigOutput {
+    use rtc_core::auto_egress as a;
+    let v = v.clone().unwrap_or_default();
+    let storage = v
+        .storage
+        .as_ref()
+        .and_then(|s| recording_destination(&s.s3, &s.gcp, &s.azure, &s.aliOSS));
+    // An occurrence with no oneof case is still an output upstream counts (`auto_egress_policy.rs`
+    // mirrors the same `Output{}` as `Empty`), so the entry is kept in place.
+    let kind = if let Some(x) = v.file.as_ref() {
+        a::ConfigOutputKind::File(a::ConfigFilePolicy {
+            file_type: x.file_type,
+            filepath: x.filepath.clone(),
+            disable_manifest: x.disable_manifest,
+        })
+    } else if let Some(x) = v.stream.as_ref() {
+        a::ConfigOutputKind::Stream(a::StreamRecordingPolicy {
+            protocol: x.protocol,
+            urls: x.urls.clone(),
+            destinations: x
+                .destinations
+                .iter()
+                .map(|d| {
+                    let d = d.clone().unwrap_or_default();
+                    a::StreamDestinationPolicy {
+                        id: d.id,
+                        url: d.url,
+                    }
+                })
+                .collect(),
+        })
+    } else if let Some(x) = v.segments.as_ref() {
+        a::ConfigOutputKind::Segments(recording_segments(x))
+    } else if let Some(x) = v.images.as_ref() {
+        a::ConfigOutputKind::Images(a::ImageRecordingPolicy {
+            capture_interval: x.capture_interval,
+            width: x.width,
+            height: x.height,
+            filename_prefix: x.filename_prefix.clone(),
+            filename_suffix: x.filename_suffix,
+            image_codec: x.image_codec,
+            disable_manifest: x.disable_manifest,
+            destination: recording_destination(&x.s3, &x.gcp, &x.azure, &x.aliOSS),
+        })
+    } else {
+        a::ConfigOutputKind::Empty
+    };
+    a::ConfigOutput { kind, storage }
 }
 
 #[cfg(test)]
@@ -1838,6 +1938,171 @@ mod automatic_recording_yaml_tests {
             }]
         );
         assert!(room.streams[0].urls.is_empty());
+    }
+    /// `protocol@74479d5d egress/auto.go:29-40,42-64,93-120`: every v2 arm of a YAML preset reaches
+    /// the launch policy, and the room arm is a whole `StartEgressRequest` that must survive with
+    /// nothing but its `room_name` replaced later.
+    #[test]
+    fn v2_preset_legs_project_and_presence_selects_the_room_arm() {
+        use lk_protocol::livekit as pb;
+        use prost_reflect::prost::Message;
+        use rtc_core::auto_egress as a;
+        let mut config = crate::official::Config::default();
+        crate::official::decode_yaml("room:\n  room_configurations:\n    v2:\n      egress:\n        room:\n          audio_only: true\n        room_egress:\n          room_name: preset-name\n          preset: 7\n          outputs:\n            - file:\n                file_type: 1\n                filepath: room-{room_name}.mp4\n          storage:\n            s3:\n              bucket: b\n              metadata:\n                tier: gold\n        participant_egress:\n          prefer_screen_share: true\n          capture_data: true\n          preset: 1\n          outputs:\n            - segments:\n                segment_duration: 4\n                filename_prefix: p\n              storage:\n                gcp:\n                  bucket: g\n        track_egress:\n          preset: 1\n          outputs:\n            - file:\n                file_type: 2\n                filepath: t.ogg\n",true,&mut config).unwrap();
+        let value = preset(config.room.room_configurations["v2"].as_ref().unwrap())
+            .automatic_recording
+            .unwrap();
+        let leg = value.room_leg();
+        assert!(value.room.as_ref().unwrap().audio_only);
+        let wire = value.room_egress_wire.as_ref().unwrap().clone();
+        let captured = pb::StartEgressRequest::decode(wire.as_slice())
+            .expect("the captured arm is a StartEgressRequest");
+        assert_eq!(captured.room_name, "preset-name");
+        assert_eq!(
+            captured.encoding,
+            Some(pb::start_egress_request::Encoding::Preset(7))
+        );
+        assert_eq!(captured.outputs.len(), 1);
+        let Some(pb::output::Config::File(file)) = captured.outputs[0].config.clone() else {
+            panic!("v2 file output lost")
+        };
+        assert_eq!(file.filepath, "room-{room_name}.mp4");
+        assert_eq!(file.file_type, 1);
+        // The `S3Upload.metadata` map is the field a hand-written DTO mirror would have dropped.
+        let s3 = match captured.storage.clone().unwrap().provider.unwrap() {
+            pb::storage_config::Provider::S3(v) => v,
+            _ => panic!("request storage provider lost"),
+        };
+        assert_eq!(s3.bucket, "b");
+        assert_eq!(s3.metadata.get("tier").map(String::as_str), Some("gold"));
+        let participant = value.participant_config.unwrap();
+        assert!(participant.prefer_screen_share && participant.capture_data);
+        assert_eq!(participant.encoding, Some(a::RecordingEncoding::Preset(1)));
+        assert_eq!(participant.outputs.len(), 1);
+        let storage = participant.outputs[0].storage.clone();
+        assert!(matches!(
+            storage,
+            Some(a::UploadDestination::Gcp(ref g)) if g.bucket == "g"
+        ));
+        let a::ConfigOutputKind::Segments(seg) = &participant.outputs[0].kind else {
+            panic!("v2 segment output lost")
+        };
+        assert_eq!(seg.segment_duration, 4);
+        assert_eq!(seg.filename_prefix, "p");
+        let track = value.track_config.unwrap();
+        let a::ConfigOutputKind::File(file) = &track.outputs[0].kind else {
+            panic!("v2 track file output lost")
+        };
+        assert_eq!((file.file_type, file.filepath.as_str()), (2, "t.ogg"));
+        assert_eq!(
+            leg,
+            Some(a::RoomRecordingLeg::StartEgress(wire)),
+            "a present room arm outranks the v1 composite in the same preset"
+        );
+    }
+    /// Presence, not emptiness, decides the room arm (`egress/auto.go:29-33`): `room_egress: {}`
+    /// launches an otherwise empty request instead of falling through to `room:`.
+    #[test]
+    fn empty_v2_room_arm_still_selects_the_start_leg() {
+        use rtc_core::auto_egress as a;
+        let mut config = crate::official::Config::default();
+        crate::official::decode_yaml("room:\n  room_configurations:\n    both:\n      egress:\n        room:\n          audio_only: true\n        room_egress: {}\n    v1:\n      egress:\n        room:\n          audio_only: true\n    absent: {}\n",true,&mut config).unwrap();
+        let both = preset(config.room.room_configurations["both"].as_ref().unwrap())
+            .automatic_recording
+            .unwrap();
+        assert_eq!(both.room_egress_wire, Some(Vec::new()));
+        assert_eq!(
+            both.room_leg(),
+            Some(a::RoomRecordingLeg::StartEgress(Vec::new()))
+        );
+        let v1 = preset(config.room.room_configurations["v1"].as_ref().unwrap())
+            .automatic_recording
+            .unwrap();
+        assert_eq!(v1.room_egress_wire, None);
+        assert!(matches!(
+            v1.room_leg(),
+            Some(a::RoomRecordingLeg::Composite(_))
+        ));
+        assert_eq!(
+            preset(config.room.room_configurations["absent"].as_ref().unwrap()).automatic_recording,
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod room_egress_descriptor_capture_tests {
+    use crate::official::{Config, decode_yaml};
+
+    /// The capture rides the projection the descriptor decoder validated, so a v2 arm keeps
+    /// protoyaml's strictness and its enum spellings: the refusal names `livekit.StartEgressRequest`,
+    /// which is the descriptor the walker encodes against.
+    #[test]
+    fn invalid_v2_room_arm_fails_with_the_start_request_descriptor_text() {
+        for (yaml, expect) in [
+            (
+                "room:\n  room_configurations:\n    p:\n      egress:\n        room_egress:\n          nope: 1\n",
+                r#"unknown field "nope""#,
+            ),
+            (
+                "room:\n  room_configurations:\n    p:\n      egress:\n        room_egress: []\n",
+                "expected fields for livekit.StartEgressRequest, got sequence",
+            ),
+            (
+                "room:\n  room_configurations:\n    p:\n      egress:\n        room_egress:\n          outputs:\n            - file:\n                file_type: not-a-number\n",
+                r#"unknown enum value "not-a-number", expected one of [DEFAULT_FILETYPE MP4 OGG MP3 MCAP]"#,
+            ),
+        ] {
+            let mut config = Config::default();
+            let error = decode_yaml(yaml, true, &mut config)
+                .err()
+                .unwrap_or_else(|| panic!("accepted an invalid v2 arm: {yaml}"));
+            assert!(
+                error.contains(expect),
+                "unexpected refusal for {yaml}: {error}"
+            );
+        }
+    }
+
+    /// `livekit.Output` is a `oneof config`, and `EncodingOptions.key_frame_interval` is the only
+    /// floating-point field the arm can reach: the projection carries it as exact f64 bits, so the
+    /// walker keeps the number instead of re-parsing rounded text.
+    #[test]
+    fn oneof_and_double_fields_survive_the_v2_capture() {
+        use lk_protocol::livekit as pb;
+        use prost_reflect::prost::Message;
+        let mut config = Config::default();
+        decode_yaml("room:\n  room_configurations:\n    p:\n      egress:\n        room_egress:\n          template:\n            layout: grid\n            audio_only: true\n          advanced:\n            width: 1280\n            key_frame_interval: 2.25\n          outputs:\n            - stream:\n                protocol: 1\n                urls: [rtmp://a.example.invalid/live]\n            - file:\n                file_type: MP4\n                filepath: x.mp4\n",true,&mut config).unwrap();
+        let value = config.room.room_configurations["p"]
+            .as_ref()
+            .unwrap()
+            .egress
+            .as_ref()
+            .unwrap()
+            .room_egress
+            .as_ref()
+            .unwrap();
+        let req = pb::StartEgressRequest::decode(value.wire.as_slice()).unwrap();
+        let Some(pb::start_egress_request::Source::Template(tpl)) = req.source.clone() else {
+            panic!("template source lost")
+        };
+        assert_eq!((tpl.layout.as_str(), tpl.audio_only), ("grid", true));
+        let Some(pb::start_egress_request::Encoding::Advanced(adv)) = req.encoding else {
+            panic!("advanced encoding lost")
+        };
+        assert_eq!(adv.width, 1280);
+        assert_eq!(adv.key_frame_interval, 2.25);
+        let Some(pb::output::Config::Stream(stream)) = req.outputs[0].config.clone() else {
+            panic!("stream output lost")
+        };
+        assert_eq!(stream.protocol, 1);
+        assert_eq!(stream.urls, ["rtmp://a.example.invalid/live"]);
+        // protoyaml spells an enum by name; the projection resolves it to a number, and the walker
+        // must carry that number rather than reject the text.
+        let Some(pb::output::Config::File(file)) = req.outputs[1].config.clone() else {
+            panic!("second output lost")
+        };
+        assert_eq!((file.file_type, file.filepath.as_str()), (1, "x.mp4"));
     }
 }
 

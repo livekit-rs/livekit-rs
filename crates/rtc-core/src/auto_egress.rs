@@ -259,6 +259,36 @@ pub struct AutomaticRecording {
     pub room_egress_wire: Option<Vec<u8>>,
 }
 
+/// Which room-level launch a merged recording config selects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Resolved once per room creation and moved by value into the launcher, so boxing the v1 composite would add an allocation without relieving any hot path."
+)]
+pub enum RoomRecordingLeg {
+    /// The v1 `RoomEgress.room` composite.
+    Composite(RoomCompositeRecordingPolicy),
+    /// The v2 `RoomEgress.room_egress`: a `livekit.StartEgressRequest` wire encoding, opaque here
+    /// because this crate cannot name a protobuf type.
+    StartEgress(Vec<u8>),
+}
+
+impl AutomaticRecording {
+    /// `protocol@74479d5d egress/auto.go:29-40` returns the v2 request whenever the field is
+    /// *present*, so `room_egress: {}` launches an otherwise empty request; only its absence falls
+    /// through to the v1 composite.
+    pub fn room_leg(&self) -> Option<RoomRecordingLeg> {
+        self.room_egress_wire
+            .as_ref()
+            .map(|v| RoomRecordingLeg::StartEgress(v.clone()))
+            .or_else(|| {
+                self.room
+                    .as_ref()
+                    .map(|v| RoomRecordingLeg::Composite(v.clone()))
+            })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordingLaunch {
     Participant {
@@ -841,5 +871,49 @@ mod tests {
         assert!(!format!("{value:?}").contains("sensitive-test"));
         let negative_zero = FloatBits::from_value(-0.0);
         assert_eq!(negative_zero.value().to_bits(), (-0.0f64).to_bits());
+    }
+    /// `protocol@74479d5d egress/auto.go:29-40` decides the room arm by field presence before it
+    /// looks at contents, so an empty v2 request outranks a populated v1 composite.
+    #[test]
+    fn room_leg_resolves_v2_presence_over_the_v1_composite() {
+        assert_eq!(AutomaticRecording::default().room_leg(), None);
+        assert_eq!(
+            AutomaticRecording {
+                participant: Some(Default::default()),
+                ..Default::default()
+            }
+            .room_leg(),
+            None,
+            "a publish-side leg is never a create-side room launch"
+        );
+        let composite = AutomaticRecording {
+            room: Some(RoomCompositeRecordingPolicy {
+                audio_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            composite.room_leg(),
+            Some(RoomRecordingLeg::Composite(ref p)) if p.audio_only
+        ));
+        assert_eq!(
+            AutomaticRecording {
+                room_egress_wire: Some(Vec::new()),
+                ..composite.clone()
+            }
+            .room_leg(),
+            Some(RoomRecordingLeg::StartEgress(Vec::new())),
+            "presence, not emptiness, selects the v2 arm"
+        );
+        assert_eq!(
+            AutomaticRecording {
+                room_egress_wire: Some(vec![0x0a, 0x01, b'r']),
+                ..composite
+            }
+            .room_leg(),
+            Some(RoomRecordingLeg::StartEgress(vec![0x0a, 0x01, b'r'])),
+            "the carrier bytes reach the launch unchanged"
+        );
     }
 }

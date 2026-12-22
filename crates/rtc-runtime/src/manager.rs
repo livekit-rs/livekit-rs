@@ -68,7 +68,7 @@ pub struct RoomCreationLease {
     inbox: mpsc::Sender<RoomInput>,
     snapshot: SharedSnapshot,
     created: bool,
-    composite: Option<rtc_core::auto_egress::RoomCompositeRecordingPolicy>,
+    room_leg: Option<rtc_core::auto_egress::RoomRecordingLeg>,
     _hold: crate::idle_hold::IdleHold,
     owner_ready: OwnerReadyReceiver,
 }
@@ -89,9 +89,11 @@ impl RoomCreationLease {
     pub fn created(&self) -> bool {
         self.created
     }
-    /// Effective create-only policy, resolved under the same generation lock.
-    pub fn composite_policy(&self) -> Option<&rtc_core::auto_egress::RoomCompositeRecordingPolicy> {
-        self.composite.as_ref()
+    /// Effective create-only room launch, resolved under the same generation lock.
+    /// `egress/auto.go:29-40` decides the arm by field presence, so this is the
+    /// v2 request whenever the merged config carries one.
+    pub fn room_leg(&self) -> Option<&rtc_core::auto_egress::RoomRecordingLeg> {
+        self.room_leg.as_ref()
     }
     pub fn snapshot(&self) -> RoomInfo {
         self.snapshot
@@ -711,7 +713,7 @@ impl RoomManager {
                     inbox: e.inbox.clone(),
                     snapshot: e.snapshot.clone(),
                     created: false,
-                    composite: None,
+                    room_leg: None,
                     _hold: hold,
                     owner_ready: e.owner_ready.clone(),
                 });
@@ -864,10 +866,10 @@ impl RoomManager {
             inbox: tx,
             snapshot,
             created: true,
-            composite: overrides
+            room_leg: overrides
                 .automatic_recording
                 .as_ref()
-                .and_then(|e| e.room.clone()),
+                .and_then(|e| e.room_leg()),
             _hold: hold,
             owner_ready,
         })
@@ -942,13 +944,13 @@ impl RoomManager {
                 .await
                 .map_err(|e| JoinError::Internal(e.to_string()))?;
             if lease.created()
-                && let Some(policy) = lease.composite_policy().cloned()
+                && let Some(leg) = lease.room_leg().cloned()
             {
                 // getOrCreateRoom holds the exact generation while worker starts;
                 // failure releases the hold, never deletes a replacement.
                 self.inner
                     .recording
-                    .launch_room(lease.snapshot(), policy)
+                    .launch_room(lease.snapshot(), leg)
                     .await
                     .map_err(JoinError::Internal)?;
             }
@@ -1028,7 +1030,7 @@ impl RoomManager {
                 inbox: entry.inbox.clone(),
                 snapshot: entry.snapshot.clone(),
                 created: false,
-                composite: None,
+                room_leg: None,
                 _hold: hold,
                 owner_ready: entry.owner_ready.clone(),
             }

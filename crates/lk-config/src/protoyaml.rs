@@ -2,6 +2,7 @@
 //! Fixed protocol/livekit/types.go re-marshals each RoomConfiguration node;
 //! buf.build/go/protoyaml then visits ordered entries, tags and descriptors.
 mod decode;
+mod dynamic;
 pub(crate) mod float;
 mod node;
 
@@ -152,6 +153,16 @@ pub(crate) fn decode_room_configuration(doc: &Doc, id: Id) -> Result<RoomConfigu
         &mut out,
         "livekit.RoomConfiguration",
     )?;
+    // The DTO cannot mirror a whole `StartEgressRequest`, so the arm is captured from the projection
+    // the descriptor decoder just validated (`egress/auto.go:29-33` forwards it verbatim).
+    if let Some(egress) = out.egress.as_mut()
+        && let Some(v2) = dynamic::child(&value, "egress")
+            .and_then(|egress| dynamic::child(egress, "room_egress"))
+    {
+        egress.room_egress = Some(crate::official::RecordingStartEgress {
+            wire: dynamic::wire(v2, dynamic::START_EGRESS)?,
+        });
+    }
     Ok(out)
 }
 

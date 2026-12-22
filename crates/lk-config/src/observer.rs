@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::duration::GoDuration;
-use crate::official::{KeyMap, Opaque, RoomAgentDispatches};
+use crate::official::{KeyMap, Opaque, RecordingStartEgress, RoomAgentDispatches};
 use crate::ports::{NodeIp, PortRange};
 
 pub(crate) type Out = BTreeMap<String, String>;
@@ -249,6 +249,14 @@ impl Render for Opaque {
     }
 }
 
+/// Wire-captured `StartEgressRequest`: the DTO holds no mirror of its shape, so the
+/// observer reports the exact bytes the create launch will re-emit.
+impl Render for RecordingStartEgress {
+    fn json(&self) -> J {
+        J::Str(self.wire.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
 /// protojson cannot distinguish a nil repeated field from an empty one.
 impl Render for RoomAgentDispatches {
     fn json(&self) -> J {
@@ -310,6 +318,7 @@ type_leaf!(
     f64,
     GoDuration,
     Opaque,
+    RecordingStartEgress,
     RoomAgentDispatches
 );
 

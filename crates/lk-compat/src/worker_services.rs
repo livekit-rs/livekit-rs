@@ -932,7 +932,7 @@ impl rtc_runtime::automatic_recording::RecordingLauncher for AutomaticRecordingA
     fn launch_room(
         &self,
         room: rtc_core::model::RoomInfo,
-        policy: rtc_core::auto_egress::RoomCompositeRecordingPolicy,
+        leg: rtc_core::auto_egress::RoomRecordingLeg,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'static>>
     {
         let services = self.services.clone();
@@ -940,12 +940,15 @@ impl rtc_runtime::automatic_recording::RecordingLauncher for AutomaticRecordingA
             let services = services
                 .upgrade()
                 .ok_or_else(|| "egress not connected (redis required)".to_string())?;
-            let mut request = crate::workers::auto_egress_policy::composite_out(&policy);
-            request.room_name = room.name.0;
-            let mut start = crate::workers::egress::wrap_room_wire(
-                crate::workers::preserved::WireValue::from_message(request),
+            // The allocated room identity is applied to whichever arm the merged config selected;
+            // the launcher fills an empty EgressID, as `pkg/service/egress.go:249-255` does.
+            let Some(mut start) = crate::workers::auto_egress_policy::room_start_wire(
+                &leg,
+                &room.name.0,
                 String::new(),
-            );
+            ) else {
+                return Err("automatic recording request could not be decoded".to_string());
+            };
             start.message.room_id = room.sid.0;
             services
                 .egress
@@ -1368,10 +1371,12 @@ mod automatic_recording_shutdown_redis_tests {
             let task = if composite {
                 tokio::spawn(launcher.launch_room(
                     room.clone(),
-                    rtc_core::auto_egress::RoomCompositeRecordingPolicy {
-                        audio_only: true,
-                        ..Default::default()
-                    },
+                    rtc_core::auto_egress::RoomRecordingLeg::Composite(
+                        rtc_core::auto_egress::RoomCompositeRecordingPolicy {
+                            audio_only: true,
+                            ..Default::default()
+                        },
+                    ),
                 ))
             } else {
                 tokio::spawn(launcher.launch(

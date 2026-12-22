@@ -829,8 +829,48 @@ yaml_struct! { RecordingParticipant => "livekit.AutoParticipantEgress" {
  preset:Option<i32> = None,advanced:Option<RecordingAdvanced> = None,file_outputs:Vec<Option<RecordingFile>> =Vec::new(),segment_outputs:Vec<Option<RecordingSegments>> =Vec::new(),
 }}
 yaml_struct! { RecordingTrack => "livekit.AutoTrackEgress" {filepath:String=String::new(),disable_manifest:bool=false,s3:Option<RecordingS3> = None,gcp:Option<RecordingGcp> = None,azure:Option<RecordingAzure> = None,#[allow(non_snake_case)] aliOSS:Option<RecordingAli> = None,}}
+// The v2 arms of `livekit.RoomEgress`. `FileOutput` and `StorageConfig` are new because a v2 output
+// carries its destination on the `Output` carrier rather than on each target, and
+// `ParticipantEgressConfig`/`TrackEgressConfig` are the config shapes `egress/auto.go:42,93` prefers
+// over the v1 pair above.
+yaml_struct! { RecordingConfigFile => "livekit.FileOutput" {file_type:i32 =0,filepath:String =String::new(),disable_manifest:bool =false,}}
+yaml_struct! { RecordingStorage => "livekit.StorageConfig" {s3:Option<RecordingS3> =None,gcp:Option<RecordingGcp> =None,azure:Option<RecordingAzure> =None,#[allow(non_snake_case)] aliOSS:Option<RecordingAli> =None,}}
+yaml_struct! { RecordingOutput => "livekit.Output" {file:Option<RecordingConfigFile> =None,stream:Option<RecordingStream> =None,segments:Option<RecordingSegments> =None,images:Option<RecordingImage> =None,storage:Option<RecordingStorage> =None,}}
+yaml_struct! { RecordingParticipantEgress => "livekit.ParticipantEgressConfig" {
+ prefer_screen_share:bool =false,capture_data:bool =false,preset:Option<i32> =None,advanced:Option<RecordingAdvanced> =None,outputs:Vec<Option<RecordingOutput>> =Vec::new(),storage:Option<RecordingStorage> =None,webhooks:Vec<Option<RecordingWebhook>> =Vec::new(),
+}}
+yaml_struct! { RecordingTrackEgress => "livekit.TrackEgressConfig" {preset:Option<i32> =None,advanced:Option<RecordingAdvanced> =None,outputs:Vec<Option<RecordingOutput>> =Vec::new(),storage:Option<RecordingStorage> =None,webhooks:Vec<Option<RecordingWebhook>> =Vec::new(),}}
+/// The v2 `RoomEgress.room_egress` arm is a whole `livekit.StartEgressRequest`, deeper than any DTO
+/// mirror (`MediaSource`, `EncodingOptions`, the `S3Upload.metadata` map), and upstream forwards it
+/// verbatim (`egress/auto.go:29-33`), so it is carried as its own wire encoding like `model::DataBlob`.
+/// `protoyaml::decode_room_configuration` fills `wire` from the validated descriptor projection after
+/// this accepts the mapping shape; presence, not emptiness, is what makes the arm launch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordingStartEgress {
+    pub wire: Vec<u8>,
+}
+
+impl GoType for RecordingStartEgress {
+    fn go_type() -> String {
+        "livekit.StartEgressRequest".into()
+    }
+}
+
+impl Decode for RecordingStartEgress {
+    fn decode(&mut self, d: &mut Dec<'_>, n: Id, go: &str) -> Result<bool, Fail> {
+        if d.kind(n) != Kind::Mapping {
+            return Ok(d.not_a_collection(n, go));
+        }
+        Ok(true)
+    }
+}
+
+impl Walk for RecordingStartEgress {
+    fn walk(&mut self, _: &str, _: &mut dyn FnMut(&str, &mut dyn Leaf)) {}
+}
+
 yaml_struct! { RecordingRoomEgress => "livekit.RoomEgress" {
- room:Option<RecordingComposite> =None,participant:Option<RecordingParticipant> =None,tracks:Option<RecordingTrack> =None,
+ room:Option<RecordingComposite> =None,participant:Option<RecordingParticipant> =None,tracks:Option<RecordingTrack> =None,room_egress:Option<RecordingStartEgress> =None,participant_egress:Option<RecordingParticipantEgress> =None,track_egress:Option<RecordingTrackEgress> =None,
 }}
 // protoyaml message null calls Mutable(field) before returning: presence true.
 // A message value is decoded fresh (the projection is complete and validated).
@@ -867,12 +907,23 @@ recording_pointer!(
     RecordingGcp,
     RecordingAzure,
     RecordingAli,
-    RecordingProxy
+    RecordingProxy,
+    RecordingStartEgress,
+    RecordingConfigFile,
+    RecordingStorage,
+    RecordingParticipantEgress,
+    RecordingTrackEgress,
+    // `Output.images` is a singular message field, unlike the v1 `image_outputs` list element.
+    RecordingImage
 );
 go_pointer!(i32);
 // List elements of the validated projection (source `null` elements are
 // already default messages there).
-go_pointer!(RecordingImage, RecordingWebhook, RecordingStreamDestination);
+go_pointer!(
+    RecordingWebhook,
+    RecordingStreamDestination,
+    RecordingOutput
+);
 impl Walk for Option<i32> {
     fn walk(&mut self, _: &str, _: &mut dyn FnMut(&str, &mut dyn Leaf)) {}
 }

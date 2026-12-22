@@ -785,6 +785,39 @@ pub fn auto_room_request_v2(
     req
 }
 
+/// The create-only room launch for one resolved leg, as the internal frame the egress bus carries.
+/// Both arms take the allocated room name, never a name looked up after awaiting a worker, and the
+/// wrapper ids come from the caller as in `pkg/service/roommanager.go:773` and `pkg/service/egress.go:253`.
+pub fn room_start_wire(
+    leg: &core::RoomRecordingLeg,
+    room_name: &str,
+    id: String,
+) -> Option<crate::workers::preserved::WireValue<lk_protocol::rpc::StartEgressRequest>> {
+    use prost::Message;
+    match leg {
+        core::RoomRecordingLeg::Composite(policy) => {
+            let mut composite = composite_out(policy);
+            composite.room_name = room_name.to_string();
+            Some(crate::workers::egress::wrap_room_wire(
+                crate::workers::preserved::WireValue::from_message(composite),
+                id,
+            ))
+        }
+        // Carrier bytes normally come from `room_egress_in`, which encoded a decoded message.
+        // An externally supplied undecodable blob launches nothing rather than panicking.
+        core::RoomRecordingLeg::StartEgress(raw) => pb::StartEgressRequest::decode(raw.as_slice())
+            .ok()
+            .map(|cfg| {
+                crate::workers::egress::wrap_start_wire(
+                    crate::workers::preserved::WireValue::from_message(auto_room_request_v2(
+                        &cfg, room_name,
+                    )),
+                    id,
+                )
+            }),
+    }
+}
+
 /// `egress/redact.go` reaches the upload oneof of four carrier messages through Go's `UploadRequest`
 /// interface; the variant paths differ per message, so each is named at the call site.
 macro_rules! redact_upload {
@@ -1608,6 +1641,89 @@ mod tests {
         assert!(
             room_egress_out(&corrupt).room_egress.is_none(),
             "unreadable carrier bytes read as no v2 leg rather than panicking"
+        );
+    }
+
+    /// One resolved leg becomes one bus frame: the composite keeps the deprecated arm 5, the carrier
+    /// takes arm 16, and both carry the allocated room name rather than the configured one.
+    #[test]
+    fn room_start_wire_emits_the_selected_arm_with_the_allocated_name() {
+        use prost::Message;
+        use rtc_core::auto_egress as core;
+        let cfg = pb::StartEgressRequest {
+            room_name: "configured-room".into(),
+            source: Some(pb::start_egress_request::Source::Template(
+                pb::TemplateSource {
+                    layout: "grid".into(),
+                    audio_only: true,
+                    ..Default::default()
+                },
+            )),
+            outputs: vec![pb::Output {
+                config: Some(pb::output::Config::File(pb::FileOutput {
+                    file_type: pb::EncodedFileType::Mp4 as i32,
+                    filepath: "r/{room_name}.mp4".into(),
+                    ..Default::default()
+                })),
+                storage: Some(storage(pb::storage_config::Provider::S3(s3()))),
+            }],
+            ..Default::default()
+        };
+        let mut v2 = room_start_wire(
+            &core::RoomRecordingLeg::StartEgress(cfg.encode_to_vec()),
+            "allocated-room",
+            "EG_v2".into(),
+        )
+        .expect("a decodable carrier launches");
+        let lk_protocol::rpc::start_egress_request::Request::Egress(req) =
+            v2.message.request.clone().expect("arm set")
+        else {
+            panic!("the v2 leg must use the egress arm")
+        };
+        assert_eq!(req.room_name, "allocated-room");
+        assert_eq!(
+            req.outputs, cfg.outputs,
+            "the configured request is forwarded"
+        );
+        assert_eq!(v2.message.egress_id, "EG_v2");
+        // The call site supplies the allocated RoomSID, as `roommanager.go:773` does.
+        v2.message.room_id = "RM_allocated".into();
+        let mut arms = crate::test_support::wire_field_numbers(&v2.encode());
+        arms.sort_unstable();
+        assert_eq!(arms, vec![1, 3, 16], "never the deprecated composite arm");
+
+        let mut v1 = room_start_wire(
+            &core::RoomRecordingLeg::Composite(core::RoomCompositeRecordingPolicy {
+                room_name: "configured-room".into(),
+                audio_only: true,
+                ..Default::default()
+            }),
+            "allocated-room",
+            "EG_v1".into(),
+        )
+        .expect("the composite always builds");
+        let lk_protocol::rpc::start_egress_request::Request::RoomComposite(composite) =
+            v1.message.request.clone().expect("arm set")
+        else {
+            panic!("the v1 leg must use the composite arm")
+        };
+        assert_eq!(
+            (composite.room_name.as_str(), composite.audio_only),
+            ("allocated-room", true)
+        );
+        v1.message.room_id = "RM_allocated".into();
+        let mut arms = crate::test_support::wire_field_numbers(&v1.encode());
+        arms.sort_unstable();
+        assert_eq!(arms, vec![1, 3, 5], "the v1 leg keeps arm 5");
+
+        assert!(
+            room_start_wire(
+                &core::RoomRecordingLeg::StartEgress(vec![0xff]),
+                "allocated-room",
+                "EG_x".into()
+            )
+            .is_none(),
+            "an unreadable carrier launches nothing rather than panicking"
         );
     }
 

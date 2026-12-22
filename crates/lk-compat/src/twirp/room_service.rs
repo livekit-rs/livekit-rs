@@ -422,29 +422,18 @@ async fn create_local_owner(
     let lease = manager
         .create_room_lease_with_preset(key, CreateRoomOptions { config }, &req.room_preset)
         .await?;
-    // `roommanager.go:766-778` launches only for a creation, and
-    // `protocol@74479d5d egress/auto.go:29-38` prefers the v2 `room_egress` over the v1 composite.
+    // `roommanager.go:766-778` launches only for a creation. The arm comes from the merged generation
+    // (`roomallocator.go:244-246` adopts the preset's egress only when the request named none, and the
+    // whole message goes in as one), and `protocol@74479d5d egress/auto.go:29-38` then prefers
+    // `room_egress` over the v1 composite by presence alone.
     let auto_room = if lease.created() {
-        match req.egress.as_ref().and_then(|e| e.room_egress.as_ref()) {
-            Some(v2) => Some(crate::workers::egress::wrap_start_wire(
-                crate::workers::preserved::WireValue::from_message(
-                    crate::workers::auto_egress_policy::auto_room_request_v2(v2, &req.name),
-                ),
+        lease.room_leg().and_then(|leg| {
+            crate::workers::auto_egress_policy::room_start_wire(
+                leg,
+                &req.name,
                 rtc_core::ids::new_sid("EG_"),
-            )),
-            None => lease
-                .composite_policy()
-                .map(crate::workers::auto_egress_policy::composite_out)
-                .map(|mut composite| {
-                    // Use the original room's identity, never a second room lookup after
-                    // awaiting a worker. Source overwrites a supplied conflicting room name.
-                    composite.room_name = req.name.clone();
-                    crate::workers::egress::wrap_room_wire(
-                        crate::workers::preserved::WireValue::from_message(composite),
-                        rtc_core::ids::new_sid("EG_"),
-                    )
-                }),
-        }
+            )
+        })
     } else {
         None
     };
@@ -855,7 +844,9 @@ mod tests {
         m.insert("ab".to_string(), "cde".to_string());
         m.insert("lk.k".to_string(), "v".to_string());
         assert_eq!(
-            rtc_core::config::split_attributes_size(m.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+            rtc_core::config::split_attributes_size(
+                m.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+            ),
             (5, 5)
         );
     }
@@ -1145,7 +1136,10 @@ mod signed_name_consumer_tests {
         .unwrap_err();
         assert_eq!(error.code, Code::InvalidArgument);
         assert_eq!(error.msg, "agents too many agent dispatches");
-        assert_eq!(error.meta.get("argument").map(String::as_str), Some("agents"));
+        assert_eq!(
+            error.meta.get("argument").map(String::as_str),
+            Some("agents")
+        );
         assert!(
             !state.manager().room_exists(&state.room_key("cap-over")),
             "an over-limit CreateRoom never allocates a room"
