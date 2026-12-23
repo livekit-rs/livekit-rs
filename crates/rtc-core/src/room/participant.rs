@@ -65,6 +65,22 @@ pub(crate) struct DataSubscription {
     pub target_fps: Option<u32>,
 }
 
+/// What the last connection-quality probe of this participant produced.
+///
+/// Go keeps two different values out of one probe: `prometheus.RecordQuality` sees the raw fold
+/// result, the client and the worker's change detection see the rating after the LOST downgrade,
+/// and `p.connectionQuality` holds that downgraded one (`participant.go:2056-2069`). The downgrade
+/// is keyed to the *probed* participant's protocol version, so both values are per participant and
+/// survive between ticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QualityProbe {
+    /// Rating as booked in `livekit_quality_rating_*` (before the downgrade).
+    pub raw: ConnectionQuality,
+    /// Rating as pushed to clients (after the downgrade).
+    pub quality: ConnectionQuality,
+    pub score: f32,
+}
+
 #[derive(Debug)]
 pub(crate) struct Participant {
     pub info: ParticipantInfo,
@@ -143,7 +159,7 @@ pub(crate) struct Participant {
     pub media_rtt: super::media_rtt::MediaRtt,
     /// `simulate disconnect_signal_on_resume`: drop the next resumed signal.
     pub disconnect_on_resume: bool,
-    pub last_quality: Option<ConnectionQuality>,
+    pub last_probe: Option<QualityProbe>,
 }
 
 impl Participant {

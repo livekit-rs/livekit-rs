@@ -104,6 +104,10 @@ pub struct Room {
     track_kinds: HashMap<TrackSid, TrackKind>,
     /// Children of the same gauge, which outlive the tracks that created them.
     published_kinds: TrackKindTally,
+    /// Packet-trailer features of every qualifying entry in `track_owner`, written and removed at
+    /// the same two statements, so `livekit_track_packet_trailer_*` stays a live recount rather
+    /// than an Inc/Dec tally that a lost unpublish could strand.
+    track_features: HashMap<TrackSid, u8>,
     /// Unix seconds; first join of a non-dependent participant.
     joined_at_s: i64,
     /// Unix seconds; last removal of any participant.
@@ -254,6 +258,7 @@ impl Room {
             track_owner: HashMap::new(),
             track_kinds: HashMap::new(),
             published_kinds: TrackKindTally::default(),
+            track_features: HashMap::new(),
             joined_at_s: 0,
             left_at_s: 0,
             closed: false,
@@ -377,6 +382,18 @@ impl Room {
         );
         let mut tally = self.published_kinds.clone();
         tally.recount(self.track_kinds.values().copied());
+        tally
+    }
+
+    /// `livekit_track_packet_trailer_total` and its `feature` children, recounted from the tracks
+    /// that are published right now. Go reaches the same numbers by adding on the publish
+    /// telemetry and subtracting on the unpublished one when the track was published locally
+    /// (`events.go:254`, `events.go:383-387`), and both legs run over the same live publication.
+    pub fn packet_trailer_tally(&self) -> crate::model::PacketTrailerTally {
+        let mut tally = crate::model::PacketTrailerTally::default();
+        for mask in self.track_features.values().copied() {
+            tally.observe(mask);
+        }
         tally
     }
 

@@ -7402,6 +7402,8 @@ fn check_backup_codec_announcement(announced_mime: &str) {
 
 mod lifecycle_counters;
 
+mod quality_ticks;
+
 mod addtrack_pending_slots;
 
 mod media_rtt;

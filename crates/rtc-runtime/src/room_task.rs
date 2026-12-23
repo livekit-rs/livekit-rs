@@ -183,6 +183,9 @@ pub(crate) struct RoomSnapshot {
     /// Cumulative `livekit_rtx_capped_total{kind}` children for this room's senders.
     pub rtx_capped_audio: u64,
     pub rtx_capped_video: u64,
+    /// Live `livekit_track_packet_trailer_total` and its `feature` children of this room's
+    /// published video tracks.
+    pub packet_trailers: rtc_core::model::PacketTrailerTally,
     pub estimated_capacity_bps: u64,
     pub allocated_bps: u64,
     pub allocation_overshoot_bps: u64,
@@ -1647,6 +1650,7 @@ impl RoomTask {
             fec: stats.fec,
             rtx_capped_audio: stats.rtx_capped_audio,
             rtx_capped_video: stats.rtx_capped_video,
+            packet_trailers: self.room.packet_trailer_tally(),
             estimated_capacity_bps: stats.estimated_capacity_bps,
             allocated_bps: stats.allocated_bps,
             allocation_overshoot_bps: stats.allocation_overshoot_bps,
@@ -1668,6 +1672,20 @@ impl RoomTask {
         let now = tokio::time::Instant::now().into_std();
         if !self.room.is_closed() {
             self.room.close(RoomEndReason::Unknown, now);
+        }
+        // `prometheus.RoomEnded(time.Unix(roomInfo.CreationTime, 0))` runs from the close callback
+        // the manager registered (`roommanager.go:731-734`), so the room's lifetime is booked once
+        // here even when it never held a participant. The creation time is whole Unix seconds,
+        // which is how Go truncates it before the subtraction.
+        if let Some(reporter) = &self.process_stats {
+            let creation_ns = self
+                .room
+                .info()
+                .creation_time_s
+                .saturating_mul(1_000_000_000);
+            reporter.record_room_close(
+                (rtc_core::util::unix_ns().saturating_sub(creation_ns)) as f64 / 1e9,
+            );
         }
         self.settle(now);
         // Upstream SendData returns success once room.SendDataPacket returns
@@ -2005,6 +2023,7 @@ mod tests {
             fec: Default::default(),
             rtx_capped_audio: 0,
             rtx_capped_video: 0,
+            packet_trailers: Default::default(),
             estimated_capacity_bps: 0,
             allocated_bps: 0,
             allocation_overshoot_bps: 0,
@@ -3198,6 +3217,7 @@ mod room_playout_consumer_tests {
                 fec: Default::default(),
                 rtx_capped_audio: 0,
                 rtx_capped_video: 0,
+                packet_trailers: Default::default(),
                 estimated_capacity_bps: 0,
                 allocated_bps: 0,
                 allocation_overshoot_bps: 0,
@@ -3980,6 +4000,7 @@ mod automatic_recording_owner_tests {
             fec: Default::default(),
             rtx_capped_audio: 0,
             rtx_capped_video: 0,
+            packet_trailers: Default::default(),
             estimated_capacity_bps: 0,
             allocated_bps: 0,
             allocation_overshoot_bps: 0,
@@ -4268,6 +4289,7 @@ mod automatic_recording_owner_tests {
             fec: Default::default(),
             rtx_capped_audio: 0,
             rtx_capped_video: 0,
+            packet_trailers: Default::default(),
             estimated_capacity_bps: 0,
             allocated_bps: 0,
             allocation_overshoot_bps: 0,

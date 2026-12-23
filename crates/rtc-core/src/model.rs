@@ -115,6 +115,187 @@ impl TrackKindTally {
     }
 }
 
+/// `livekit_quality_rating` and `livekit_quality_score` (`prometheus/quality.go:29-45`): the two
+/// node histograms that every connection-quality probe feeds. Go records them inside
+/// `ParticipantImpl.GetConnectionQuality` (`participant.go:2058`), which the room's
+/// `connectionQualityWorker` calls once per 5 s for each ACTIVE participant (`room.go:1800-1810`),
+/// including one whose tracks have not been negotiated yet.
+///
+/// Bucket counts are cumulative in declaration order plus the `+Inf` slot, i.e. exactly the
+/// exported `_bucket` lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct QualityStats {
+    /// `le="0"`, `le="1"`, `le="2"`, `le="+Inf"`.
+    pub rating_buckets: [u64; 4],
+    pub rating_sum: f64,
+    pub rating_count: u64,
+    /// `le="1"` … `le="4.5"`, then `le="+Inf"`.
+    pub score_buckets: [u64; 11],
+    pub score_sum: f64,
+    pub score_count: u64,
+}
+
+impl QualityStats {
+    /// `Buckets: []float64{0, 1, 2}`.
+    pub const RATING_BOUNDS: [f64; 3] = [0.0, 1.0, 2.0];
+    /// `Buckets: []float64{1.0, 2.0, 2.5, 3.0, 3.25, 3.5, 3.75, 4.0, 4.25, 4.5}`.
+    pub const SCORE_BOUNDS: [f64; 10] = [1.0, 2.0, 2.5, 3.0, 3.25, 3.5, 3.75, 4.0, 4.25, 4.5];
+    /// `connectionquality.MaxMOS` (`scorer.go:30`): the score a probe reports when it sees no
+    /// track at all, because Go seeds the fold with it and only ever lowers it.
+    pub const MAX_MOS: f32 = 4.5;
+
+    /// One participant probe. The rating is the raw proto number: Go observes it before the
+    /// LOST-to-POOR downgrade that only old protocol versions get (`participant.go:2060-2063`),
+    /// and the score is the float32 MOS widened to float64, so `sum` accumulates exactly the same
+    /// sequence of values (each add is exact for a 24-bit mantissa below 2^29).
+    pub fn observe(&mut self, rating: ConnectionQuality, score: f32) {
+        let rating = f64::from(rating.prom_number());
+        for (index, bound) in Self::RATING_BOUNDS.iter().enumerate() {
+            if rating <= *bound {
+                self.rating_buckets[index] += 1;
+            }
+        }
+        self.rating_buckets[Self::RATING_BOUNDS.len()] += 1;
+        self.rating_sum += rating;
+        self.rating_count += 1;
+        let score = f64::from(score);
+        for (index, bound) in Self::SCORE_BOUNDS.iter().enumerate() {
+            if score <= *bound {
+                self.score_buckets[index] += 1;
+            }
+        }
+        self.score_buckets[Self::SCORE_BOUNDS.len()] += 1;
+        self.score_sum += score;
+        self.score_count += 1;
+    }
+
+    /// Node view: add the growth of a room's cumulative tally since the previous sample.
+    /// Re-sampling an unchanged room books nothing, and a room whose tally is never seen again
+    /// keeps the observations it already made.
+    pub fn accumulate_delta(&mut self, current: &Self, previous: &mut Self) {
+        for index in 0..self.rating_buckets.len() {
+            self.rating_buckets[index] = self.rating_buckets[index].saturating_add(
+                current.rating_buckets[index].saturating_sub(previous.rating_buckets[index]),
+            );
+        }
+        for index in 0..self.score_buckets.len() {
+            self.score_buckets[index] = self.score_buckets[index].saturating_add(
+                current.score_buckets[index].saturating_sub(previous.score_buckets[index]),
+            );
+        }
+        self.rating_sum += (current.rating_sum - previous.rating_sum).max(0.0);
+        self.rating_count = self
+            .rating_count
+            .saturating_add(current.rating_count.saturating_sub(previous.rating_count));
+        self.score_sum += (current.score_sum - previous.score_sum).max(0.0);
+        self.score_count = self
+            .score_count
+            .saturating_add(current.score_count.saturating_sub(previous.score_count));
+        *previous = *current;
+    }
+}
+
+/// `livekit_room_duration_seconds` (`prometheus/rooms.go:65-72`): one observation per closed room,
+/// booked by the manager's close callback as `prometheus.RoomEnded(time.Unix(creationTime, 0))`
+/// (`roommanager.go:733`). Process-lifetime, like Go's single registered histogram.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoomDurationStats {
+    /// Cumulative counts for the ten entries of `BOUNDS_S`, then `le="+Inf"`.
+    pub buckets: [u64; 11],
+    pub sum_s: f64,
+    pub count: u64,
+}
+
+impl RoomDurationStats {
+    /// `[]float64{5, 10, 60, 5*60, 10*60, 30*60, 60*60, 2*60*60, 5*60*60, 10*60*60}`.
+    pub const BOUNDS_S: [f64; 10] = [
+        5.0, 10.0, 60.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0, 18000.0, 36000.0,
+    ];
+
+    /// `float64(time.Since(startedAt)) / float64(time.Second)` where `startedAt` is the room's
+    /// creation time truncated to whole Unix seconds.
+    pub fn observe(&mut self, seconds: f64) {
+        for (index, bound) in Self::BOUNDS_S.iter().enumerate() {
+            if seconds <= *bound {
+                self.buckets[index] += 1;
+            }
+        }
+        self.buckets[Self::BOUNDS_S.len()] += 1;
+        self.sum_s += seconds;
+        self.count += 1;
+    }
+}
+
+/// Label order of `livekit_track_packet_trailer_feature_total`: the three names Go pre-creates at
+/// Init (`rooms.go:110-113`, one `Set(0)` child per `PacketTrailerFeature_name` entry) plus the
+/// `UNKNOWN` fallback (`rooms.go:254-259`), in the order `client_golang` sorts them by value.
+pub const PACKET_TRAILER_FEATURE_LABELS: [&str; 4] = [
+    "PTF_FRAME_ID",
+    "PTF_USER_DATA",
+    "PTF_USER_TIMESTAMP",
+    "UNKNOWN",
+];
+
+/// Bits of a `packet_trailer_feature_mask` slot, i.e. which entry of
+/// `PACKET_TRAILER_FEATURE_LABELS` a published video track lights up.
+pub const PACKET_TRAILER_FRAME_ID: u8 = 1 << 0;
+pub const PACKET_TRAILER_USER_DATA: u8 = 1 << 1;
+pub const PACKET_TRAILER_USER_TIMESTAMP: u8 = 1 << 2;
+pub const PACKET_TRAILER_UNKNOWN: u8 = 1 << 3;
+
+/// The feature children of one track's `packet_trailer_features`, deduped by label the way
+/// `packetTrailerFeatureLabels` dedupes (`rooms.go:252-266`): a repeated or unmapped value adds at
+/// most one to each child, and an unmapped value -- including one the pinned schema has no name for
+/// -- shares the single `UNKNOWN` label.
+pub fn packet_trailer_feature_mask(features: &[i32]) -> u8 {
+    let mut mask = 0;
+    for feature in features.iter().copied() {
+        mask |= match feature {
+            1 => PACKET_TRAILER_FRAME_ID,
+            2 => PACKET_TRAILER_USER_DATA,
+            0 => PACKET_TRAILER_USER_TIMESTAMP,
+            _ => PACKET_TRAILER_UNKNOWN,
+        };
+    }
+    mask
+}
+
+/// `livekit_track_packet_trailer_total` and its `feature`-labelled sibling (`rooms.go:96-113`):
+/// published video tracks that have at least one packet trailer feature, and the same count per
+/// feature. Go moves them with `AddPacketTrailerTrack`/`SubPacketTrailerTrack` from the
+/// publish/unpublish telemetry (`events.go:254`, `events.go:386`); both return early for a
+/// non-video track or an empty label set (`rooms.go:236-245`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacketTrailerTally {
+    pub tracks: u32,
+    /// One count per slot of `PACKET_TRAILER_FEATURE_LABELS`.
+    pub features: [u32; 4],
+}
+
+impl PacketTrailerTally {
+    /// Books one track whose mask came from `packet_trailer_feature_mask`.
+    pub fn observe(&mut self, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        self.tracks += 1;
+        for (index, slot) in self.features.iter_mut().enumerate() {
+            if mask & (1 << index) != 0 {
+                *slot += 1;
+            }
+        }
+    }
+
+    /// Node view: the live tracks of every room added together, which is what one per-node gauge
+    /// holding each publish and unpublish exports.
+    pub fn merge(&mut self, other: &Self) {
+        self.tracks = self.tracks.saturating_add(other.tracks);
+        for (slot, count) in self.features.iter_mut().zip(other.features) {
+            *slot = slot.saturating_add(count);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum TrackSource {
     #[default]
@@ -565,6 +746,20 @@ pub enum ConnectionQuality {
     Lost,
 }
 
+impl ConnectionQuality {
+    /// The `ConnectionQuality` proto number, which is what Go's rating histogram observes:
+    /// POOR=0, GOOD=1, EXCELLENT=2, LOST=3 (`livekit_models.pb.go:505-508` of the pinned
+    /// protocol). The declaration order above is not this order.
+    pub fn prom_number(self) -> i32 {
+        match self {
+            Self::Poor => 0,
+            Self::Good => 1,
+            Self::Excellent => 2,
+            Self::Lost => 3,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConnectionQualityInfo {
     pub participant_sid: ParticipantSid,
@@ -893,5 +1088,185 @@ mod track_kind_tally_tests {
             ]
         );
         assert_eq!(node.total(), a.total() + b.total());
+    }
+}
+
+#[cfg(test)]
+mod f8_metric_shape_tests {
+    use super::{
+        ConnectionQuality, PACKET_TRAILER_FRAME_ID, PACKET_TRAILER_UNKNOWN,
+        PACKET_TRAILER_USER_DATA, PACKET_TRAILER_USER_TIMESTAMP, PacketTrailerTally, QualityStats,
+        RoomDurationStats, packet_trailer_feature_mask,
+    };
+
+    fn cumulative(bounds: &[f64], values: &[f64]) -> Vec<u64> {
+        let mut out: Vec<u64> = bounds
+            .iter()
+            .map(|b| values.iter().filter(|v| *v <= b).count() as u64)
+            .collect();
+        out.push(values.len() as u64);
+        out
+    }
+
+    /// client_golang writes each `le` as the number of observations *less than or equal to* it, so
+    /// a bucket count is derived from the whole sequence rather than from the value that landed in
+    /// it. That is the invariant these histograms must keep, and the +Inf slot must equal `_count`.
+    #[test]
+    fn quality_buckets_are_cumulative_and_the_top_slot_equals_the_count() {
+        let probes = [
+            (ConnectionQuality::Poor, 1.0f32),
+            (ConnectionQuality::Good, 3.25),
+            (ConnectionQuality::Excellent, QualityStats::MAX_MOS),
+            (ConnectionQuality::Lost, 2.4),
+        ];
+        let mut stats = QualityStats::default();
+        for (rating, score) in probes {
+            stats.observe(rating, score);
+        }
+        assert_eq!(probes.len(), stats.rating_count as usize);
+        assert_eq!(stats.rating_count, stats.score_count);
+        assert_eq!(
+            stats.rating_buckets.to_vec(),
+            cumulative(
+                &QualityStats::RATING_BOUNDS,
+                &probes
+                    .iter()
+                    .map(|(r, _)| f64::from(r.prom_number()))
+                    .collect::<Vec<_>>(),
+            ),
+            "POOR is inside every finite bound, LOST is inside none of them"
+        );
+        assert_eq!(
+            stats.score_buckets.to_vec(),
+            cumulative(
+                &QualityStats::SCORE_BOUNDS,
+                &probes
+                    .iter()
+                    .map(|(_, s)| f64::from(*s))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        assert_eq!(stats.rating_buckets.last(), Some(&stats.rating_count));
+        assert_eq!(stats.score_buckets.last(), Some(&stats.score_count));
+        // The sums are the raw values: POOR=0, GOOD=1, EXCELLENT=2, LOST=3, so the rating sum
+        // alone cannot tell a LOST observation from a POOR one -- the buckets carry that.
+        // Every score enters as the float32 the probe reported, widened exactly as Go's
+        // `RecordQuality` widens it (`quality.go:48-51`), in arrival order.
+        assert_eq!(
+            (stats.rating_sum, stats.score_sum),
+            (
+                0.0 + 1.0 + 2.0 + 3.0,
+                f64::from(1.0f32) + f64::from(3.25f32) + f64::from(4.5f32) + f64::from(2.4f32)
+            )
+        );
+        let mut poor_only = QualityStats::default();
+        poor_only.observe(ConnectionQuality::Poor, 1.0);
+        let mut lost_only = QualityStats::default();
+        lost_only.observe(ConnectionQuality::Lost, 1.0);
+        assert_eq!(
+            (poor_only.rating_buckets, lost_only.rating_buckets),
+            ([1, 1, 1, 1], [0, 0, 0, 1]),
+            "the downgraded POOR and the recorded LOST are distinguishable in the histogram"
+        );
+        assert_eq!((poor_only.rating_sum, lost_only.rating_sum), (0.0, 3.0));
+    }
+
+    /// The node view folds a room's cumulative tally by delta, so the same three rules hold as for
+    /// every other process-lifetime counter: growth only, no double count, no retreat.
+    #[test]
+    fn quality_delta_folds_only_the_growth_of_a_room() {
+        let mut process = QualityStats::default();
+        let mut previous = QualityStats::default();
+        let mut room = QualityStats::default();
+        room.observe(ConnectionQuality::Excellent, QualityStats::MAX_MOS);
+        process.accumulate_delta(&room, &mut previous);
+        assert_eq!(process, room, "the first sample books the whole room tally");
+        process.accumulate_delta(&room, &mut previous);
+        assert_eq!(
+            process, room,
+            "re-reporting an unchanged tally adds nothing"
+        );
+        room.observe(ConnectionQuality::Lost, 2.0);
+        process.accumulate_delta(&room, &mut previous);
+        assert_eq!((process.rating_count, process.score_count), (2, 2));
+        assert_eq!(process.rating_sum, 2.0 + 3.0);
+        assert_eq!(process.score_sum, QualityStats::MAX_MOS as f64 + 2.0);
+        assert_eq!(process.rating_buckets, [0, 0, 1, 2]);
+        // The room's tally is replaced (a retired generation reported by a fresh actor): the
+        // exported node counters cannot retreat.
+        process.accumulate_delta(&QualityStats::default(), &mut previous);
+        assert_eq!((process.rating_count, process.rating_sum), (2, 5.0));
+        assert_eq!(process.rating_buckets, [0, 0, 1, 2]);
+    }
+
+    #[test]
+    fn a_closed_room_lands_in_the_bound_that_includes_its_lifetime() {
+        let mut stats = RoomDurationStats::default();
+        for seconds in [4.999_999, 5.0, 60.0, 3600.0, 36000.0, 36000.1] {
+            stats.observe(seconds);
+        }
+        assert_eq!(stats.count, 6);
+        assert_eq!(
+            stats.buckets[0], 2,
+            "le=5 is inclusive, so a room that lived exactly 5s counts in it"
+        );
+        assert_eq!(
+            stats.buckets[1], 2,
+            "60s leaves le=10 but stays inside le=60"
+        );
+        assert_eq!(stats.buckets[9], 5, "everything up to and including 10h");
+        assert_eq!(
+            stats.buckets[10], 6,
+            "the +Inf slot counts the overshoot too"
+        );
+        assert_eq!(
+            stats.sum_s,
+            4.999_999 + 5.0 + 60.0 + 3600.0 + 36000.0 + 36000.1
+        );
+    }
+
+    #[test]
+    fn trailer_features_dedupe_by_label_and_unmapped_values_share_unknown() {
+        // `PacketTrailerFeature_name` of the pinned schema: 0 USER_TIMESTAMP, 1 FRAME_ID, 2 USER_DATA.
+        assert_eq!(
+            packet_trailer_feature_mask(&[1, 1, 2]),
+            PACKET_TRAILER_FRAME_ID | PACKET_TRAILER_USER_DATA,
+            "a repeated feature lights its child once"
+        );
+        assert_eq!(packet_trailer_feature_mask(&[]), 0);
+        assert_eq!(
+            packet_trailer_feature_mask(&[0, 1]),
+            PACKET_TRAILER_USER_TIMESTAMP | PACKET_TRAILER_FRAME_ID
+        );
+        assert_eq!(
+            packet_trailer_feature_mask(&[7, -1, 7]),
+            PACKET_TRAILER_UNKNOWN,
+            "values with no name in the enum collapse onto one UNKNOWN child"
+        );
+        assert_eq!(
+            packet_trailer_feature_mask(&[1, 9]),
+            PACKET_TRAILER_FRAME_ID | PACKET_TRAILER_UNKNOWN
+        );
+    }
+
+    #[test]
+    fn trailer_tally_counts_tracks_once_and_merges_across_rooms() {
+        let mut node = PacketTrailerTally::default();
+        let mut room = PacketTrailerTally::default();
+        // Go returns before touching either gauge when the label set is empty (`rooms.go:240-245`).
+        room.observe(packet_trailer_feature_mask(&[]));
+        assert_eq!(room, PacketTrailerTally::default());
+        room.observe(packet_trailer_feature_mask(&[1, 1]));
+        room.observe(packet_trailer_feature_mask(&[1, 9]));
+        node.merge(&room);
+        assert_eq!(
+            (node.tracks, node.features),
+            (2, [2, 0, 0, 1]),
+            "children follow PACKET_TRAILER_FEATURE_LABELS: FRAME_ID, USER_DATA, USER_TIMESTAMP, UNKNOWN"
+        );
+        let mut other = PacketTrailerTally::default();
+        other.observe(packet_trailer_feature_mask(&[0]));
+        node.merge(&other);
+        assert_eq!((node.tracks, node.features), (3, [2, 0, 1, 1]));
     }
 }

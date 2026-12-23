@@ -621,3 +621,90 @@ async fn nack_family_stays_absent_until_a_direction_has_a_count() {
     );
     net.shutdown_and_wait().await;
 }
+
+/// The three single histograms this unit adds are registered at Init (`quality.go:29-45`,
+/// `rooms.go:65-72`), so an untouched node exports every bucket at zero instead of hiding the
+/// family — unlike the `*Vec` counters, which stay absent until their first child. `livekit_room_duration_seconds`
+/// is the one a control-plane-only test can move: closing a room books exactly one observation
+/// (`roommanager.go:733` -> `rooms.go:200-206`), and a process-lifetime histogram keeps it after
+/// the room is gone. Nothing here may invent a quality observation without a probe.
+#[tokio::test]
+async fn quality_and_duration_histograms_exist_at_init_and_outlive_their_room() {
+    use rtc_core::ids::{ProjectId, RoomKey};
+    let (manager, net) = handler_manager("rtc: {use_ice_lite: true}").await;
+    let labels = "node_id=\"ND_f8_hist\",node_type=\"SERVER\"";
+    let body = scrape(&manager, "ND_f8_hist").await;
+    for family in [
+        "livekit_quality_rating",
+        "livekit_quality_score",
+        "livekit_room_duration_seconds",
+    ] {
+        assert!(
+            body.contains(&format!("# TYPE {family} histogram")),
+            "{family} is registered at Init, so it exports before its first observation: {body}"
+        );
+        assert!(
+            body.contains(&format!("{family}_count{{{labels}}} 0")),
+            "{family} must show an empty count on an idle node: {body}"
+        );
+    }
+    assert!(
+        body.contains(&format!(
+            "livekit_room_duration_seconds_bucket{{{labels},le=\"5\"}} 0"
+        )),
+        "the ten configured bounds plus +Inf are all present at zero: {body}"
+    );
+    for feature in ["PTF_FRAME_ID", "PTF_USER_DATA", "PTF_USER_TIMESTAMP"] {
+        assert!(
+            body.contains(&format!(
+                "livekit_track_packet_trailer_feature_total{{feature=\"{feature}\",{labels}}} 0"
+            )),
+            "{feature} is pre-created by `initRoomStats`: {body}"
+        );
+    }
+    assert!(
+        !body.contains("feature=\"UNKNOWN\""),
+        "UNKNOWN is a lazy child, absent until an unmapped feature appears: {body}"
+    );
+
+    manager
+        .create_room(
+            RoomKey::new(ProjectId::local(), "f8-hist-room"),
+            rtc_runtime::CreateRoomOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manager.node_stats().room_duration.count, 0);
+    manager.close_all().await;
+    let closed = manager.node_stats().room_duration;
+    assert_eq!(
+        closed.count, 1,
+        "one closed room is exactly one RoomEnded observation"
+    );
+    assert!(
+        closed.sum_s > 0.0 && closed.sum_s < 5.0,
+        "a millisecond-lived room: {closed:?}"
+    );
+    let body = scrape(&manager, "ND_f8_hist").await;
+    assert!(
+        body.contains(&format!(
+            "livekit_room_duration_seconds_bucket{{{labels},le=\"5\"}} 1"
+        )),
+        "the observation lands in the inclusive le=5 bucket: {body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "livekit_room_duration_seconds_count{{{labels}}} 1"
+        )),
+        "the count outlives the room that produced it: {body}"
+    );
+    assert!(
+        body.contains(&format!("livekit_quality_rating_count{{{labels}}} 0")),
+        "a room with no participant and no quality probe may not record a rating: {body}"
+    );
+    assert!(
+        body.contains(&format!("livekit_track_packet_trailer_total{{{labels}}} 0")),
+        "no published video track means the live gauge is zero, not absent: {body}"
+    );
+    net.shutdown_and_wait().await;
+}

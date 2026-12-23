@@ -265,6 +265,15 @@ impl Room {
                                 && pp.allows_subscriber(&track, &subscriber, &sp.info.identity)
                         }))
             });
+            // `subscribeDataTrack` ends with the same `markSubscribedTo` the media path does
+            // (`subscriptionmanager.go:1290`), so a data handle that is a subscriber's first route
+            // to this publisher fires the room's subscribe-time quality probe too. Read the state
+            // before the handle exists.
+            let publisher = self.data_publisher(&track);
+            let first_to_publisher = publisher
+                .as_ref()
+                .is_some_and(|publisher| !self.subscribes_to_participant(&subscriber, publisher));
+            let mut probe = None;
             if let Some(p) = self.participants.get_mut(&subscriber) {
                 let bound = p
                     .data_subscriptions
@@ -280,13 +289,19 @@ impl Room {
                     if let Some(s) = p.data_subscriptions.get_mut(&track) {
                         s.handle = Some(handle);
                     }
-                    changed.push(subscriber);
+                    if first_to_publisher {
+                        probe = publisher;
+                    }
+                    changed.push(subscriber.clone());
                 } else if !allowed && bound {
                     if let Some(s) = p.data_subscriptions.get_mut(&track) {
                         s.handle = None;
                     }
-                    changed.push(subscriber);
+                    changed.push(subscriber.clone());
                 }
+            }
+            if let Some(publisher) = probe {
+                self.subscribe_probe(&subscriber, &publisher);
             }
         }
         changed.sort();

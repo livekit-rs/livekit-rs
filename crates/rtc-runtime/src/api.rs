@@ -200,6 +200,12 @@ pub struct NodeStats {
     /// packets the subscriber's retransmission budget refused (`pkg/sfu/rtxbudget.go`).
     pub rtx_capped_audio: u64,
     pub rtx_capped_video: u64,
+    /// Process-lifetime `livekit_room_duration_seconds`, booked once per closed room
+    /// (`pkg/telemetry/prometheus/rooms.go:200-206` via `roommanager.go:733`).
+    pub room_duration: rtc_core::model::RoomDurationStats,
+    /// Live `livekit_track_packet_trailer_total` and its per-feature children, merged from the
+    /// rooms this node holds right now (`rooms.go:96-113`).
+    pub packet_trailers: rtc_core::model::PacketTrailerTally,
     pub estimated_capacity_bps: u64,
     pub allocated_bps: u64,
     pub allocation_overshoot_bps: u64,

@@ -151,6 +151,7 @@ async fn capture_owner() -> (RoomTask, Arc<ProjectionCapture>, NetRouter) {
         fec: Default::default(),
         rtx_capped_audio: 0,
         rtx_capped_video: 0,
+        packet_trailers: Default::default(),
         estimated_capacity_bps: 0,
         allocated_bps: 0,
         allocation_overshoot_bps: 0,

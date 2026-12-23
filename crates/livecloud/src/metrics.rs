@@ -190,9 +190,12 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_forward_histogram(&mut out, &st.node_id, &s.forward_stats);
     append_packet_bytes(&mut out, &st.node_id, &s);
     append_fec(&mut out, &st.node_id, &s);
+    append_room_duration(&mut out, &st.node_id, &s);
+    append_quality(&mut out, &st.node_id, &s);
     append_rtcp_nack(&mut out, &st.node_id, &s);
     append_rtx_capped(&mut out, &st.node_id, &s);
     append_track_kinds(&mut out, &st.node_id, &s);
+    append_packet_trailer(&mut out, &st.node_id, &s);
     append_participant_join(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
     append_twirp(&mut out, &st.node_id, &st.twirp.snapshot());
@@ -439,6 +442,111 @@ fn append_fec(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) 
         ));
     }
     out.push_str("# EOF\n");
+}
+
+/// `livekit_room_duration_seconds` (`pkg/telemetry/prometheus/rooms.go:65-72`), booked once per
+/// closed room by the manager's close callback (`roommanager.go:733` -> `rooms.go:200-206`).
+/// Go registers the histogram at Init, so an untouched node already exports all eleven buckets
+/// at `0` (measured: `f8-room-quality-trailer-20261223/dur_go_idle.txt`), and `client_golang`
+/// writes a plain histogram as buckets in declaration order, then `_sum`, then `_count`.
+fn append_room_duration(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = escape(node_id).into_owned();
+    let d = &s.room_duration;
+    out.push_str(
+        "# HELP livekit_room_duration_seconds \n# TYPE livekit_room_duration_seconds histogram\n",
+    );
+    let bounds = rtc_core::model::RoomDurationStats::BOUNDS_S
+        .iter()
+        .map(|bound| bound.to_string())
+        .chain(std::iter::once("+Inf".to_owned()));
+    for (le, count) in bounds.zip(d.buckets) {
+        out.push_str(&format!(
+            "livekit_room_duration_seconds_bucket{{node_id=\"{node_id}\",node_type=\"SERVER\",le=\"{le}\"}} {count}\n"
+        ));
+    }
+    out.push_str(&format!(
+        "livekit_room_duration_seconds_sum{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\nlivekit_room_duration_seconds_count{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\n# EOF\n",
+        d.sum_s, d.count
+    ));
+}
+
+/// `livekit_quality_rating` and `livekit_quality_score` (`prometheus/quality.go:29-45`), fed by
+/// `RecordQuality` at the end of every connection-quality probe (`participant.go:2058`). Both are
+/// registered at Init, so both export their buckets at `0` before the first probe. The rating value
+/// is the `ConnectionQuality` proto number, and the score is the float32 MOS widened to float64.
+fn append_quality(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {
+    let q = &s.lifecycle.quality;
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = escape(node_id).into_owned();
+    for (name, bounds, buckets, sum, count) in [
+        (
+            "rating",
+            &rtc_core::model::QualityStats::RATING_BOUNDS as &[f64],
+            &q.rating_buckets as &[u64],
+            q.rating_sum,
+            q.rating_count,
+        ),
+        (
+            "score",
+            &rtc_core::model::QualityStats::SCORE_BOUNDS as &[f64],
+            &q.score_buckets as &[u64],
+            q.score_sum,
+            q.score_count,
+        ),
+    ] {
+        let family = format!("livekit_quality_{name}");
+        out.push_str(&format!("# HELP {family} \n# TYPE {family} histogram\n"));
+        let bounds = bounds
+            .iter()
+            .map(|bound| bound.to_string())
+            .chain(std::iter::once("+Inf".to_owned()));
+        for (le, value) in bounds.zip(buckets) {
+            out.push_str(&format!(
+                "{family}_bucket{{node_id=\"{node_id}\",node_type=\"SERVER\",le=\"{le}\"}} {value}\n"
+            ));
+        }
+        out.push_str(&format!(
+            "{family}_sum{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {sum}\n{family}_count{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {count}\n"
+        ));
+    }
+    out.push_str("# EOF\n");
+}
+
+/// `livekit_track_packet_trailer_total` and its `feature` children (`rooms.go:96-113`): published
+/// video tracks that carry at least one packet trailer feature. Go sets the three known feature
+/// children to `0` at Init (`rooms.go:110-113`), so all three are exported even with no such track,
+/// while `UNKNOWN` only appears once a track carries a value the pinned schema has no name for.
+fn append_packet_trailer(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {
+    let tally = &s.packet_trailers;
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = escape(node_id).into_owned();
+    out.push_str("# HELP livekit_track_packet_trailer_feature_total Current number of published video tracks by enabled packet trailer feature.\n# TYPE livekit_track_packet_trailer_feature_total gauge\n");
+    for (index, feature) in rtc_core::model::PACKET_TRAILER_FEATURE_LABELS
+        .iter()
+        .enumerate()
+    {
+        // The three named children exist from Init; `UNKNOWN` is a lazy `WithLabelValues` child,
+        // so it stays absent until a track carries a value the schema has no name for.
+        if index == 3 && tally.features[index] == 0 {
+            continue;
+        }
+        out.push_str(&format!(
+            "livekit_track_packet_trailer_feature_total{{feature=\"{feature}\",node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\n",
+            tally.features[index]
+        ));
+    }
+    out.push_str("# HELP livekit_track_packet_trailer_total Current number of published video tracks with packet trailers enabled.\n# TYPE livekit_track_packet_trailer_total gauge\n");
+    out.push_str(&format!(
+        "livekit_track_packet_trailer_total{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\n# EOF\n",
+        tally.tracks
+    ));
 }
 
 /// `livekit_nack_total` as the fixed Go server exposes it: a `direction`/`country`

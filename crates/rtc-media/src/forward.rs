@@ -2390,9 +2390,10 @@ impl MediaEngine {
             let s = d.scorer.update(now);
             merge(&d.spec.subscriber, s);
         }
-        if per.is_empty() {
-            return;
-        }
+        // Go's worker probes every ACTIVE participant on every tick, including one whose
+        // published and subscribed sets are both empty (`room.go:1800-1807`), so an empty
+        // `per` is a tick with no scores rather than a skipped tick. The room fills in the
+        // fold's starting pair for the participants it has no score for.
         let samples = per
             .into_iter()
             .map(|(participant, score)| QualitySample {

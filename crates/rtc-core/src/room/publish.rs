@@ -811,6 +811,18 @@ impl Room {
         self.track_owner.insert(track.sid.clone(), sid.clone());
         self.track_kinds.insert(track.sid.clone(), track.kind);
         self.published_kinds.observe(track.kind);
+        // Go counts a trailer track only for a video kind with a non-empty label set
+        // (`prometheus/rooms.go:236-245`), so anything else holds no child.
+        let mask = if track.kind == TrackKind::Video {
+            crate::model::packet_trailer_feature_mask(&track.packet_trailer_features)
+        } else {
+            0
+        };
+        if mask == 0 {
+            self.track_features.remove(&track.sid);
+        } else {
+            self.track_features.insert(track.sid.clone(), mask);
+        }
         true
     }
 
@@ -895,6 +907,7 @@ impl Room {
         self.publication_cleared(sid, track_sid, now);
         self.track_owner.remove(track_sid);
         self.track_kinds.remove(track_sid);
+        self.track_features.remove(track_sid);
         self.media(MediaCommand::UnpublishTrack {
             track_sid: track_sid.clone(),
         });

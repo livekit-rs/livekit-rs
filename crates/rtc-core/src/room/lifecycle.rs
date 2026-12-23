@@ -2,6 +2,7 @@
 //! room state transitions, never counts of HTTP/API calls or stored labels.
 use std::collections::BTreeMap;
 
+use crate::model::QualityStats;
 use crate::session::SdkKind;
 
 /// Per-`(sdk, warp)` decomposition of the RTC join outcomes exported by
@@ -51,7 +52,7 @@ impl RtcJoinLabels {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LifecycleCounters {
     pub track_publish_attempts: u64,
     pub track_publish_success: u64,
@@ -67,6 +68,9 @@ pub struct LifecycleCounters {
     /// Label decomposition of the RTC counters above; the scalar totals remain
     /// the protobuf-projection source and must equal the sums of these maps.
     pub rtc_labels: RtcJoinLabels,
+    /// The room's share of the two node quality histograms, one observation per ACTIVE
+    /// participant per 5 s probe. Cumulative like every other field here, so it folds by delta.
+    pub quality: QualityStats,
 }
 impl LifecycleCounters {
     /// Each actor is sampled independently. Retiring it cannot subtract its
@@ -90,6 +94,8 @@ impl LifecycleCounters {
         );
         self.rtc_labels
             .accumulate_from(&current.rtc_labels, &previous.rtc_labels);
+        self.quality
+            .accumulate_delta(&current.quality, &mut previous.quality);
         *previous = current;
     }
 }

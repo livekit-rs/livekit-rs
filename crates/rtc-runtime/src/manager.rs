@@ -786,6 +786,7 @@ impl RoomManager {
             fec: Default::default(),
             rtx_capped_audio: 0,
             rtx_capped_video: 0,
+            packet_trailers: Default::default(),
             estimated_capacity_bps: 0,
             allocated_bps: 0,
             allocation_overshoot_bps: 0,
@@ -1593,6 +1594,7 @@ impl RoomManager {
             stats.tracks_out += s.tracks_out;
             stats.tracks_in_kinds.merge(&s.tracks_in_kinds);
             stats.tracks_out_kinds.merge(&s.tracks_out_kinds);
+            stats.packet_trailers.merge(&s.packet_trailers);
             stats.estimated_capacity_bps += s.estimated_capacity_bps;
             stats.allocated_bps += s.allocated_bps;
             stats.allocation_overshoot_bps += s.allocation_overshoot_bps;

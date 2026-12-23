@@ -3,6 +3,7 @@
 
 use std::time::Instant;
 
+use super::participant::QualityProbe;
 use super::*;
 use crate::media_api::{AudioLevel, QualitySample};
 
@@ -231,6 +232,7 @@ impl Room {
     pub(super) fn handle_quality(&mut self, samples: Vec<QualitySample>) {
         let mut any_changed = false;
         let mut current: Vec<ConnectionQualityInfo> = Vec::new();
+        let mut recorded: Vec<(ConnectionQuality, f32)> = Vec::new();
         for s in samples {
             let Some(p) = self.participants.get_mut(&s.participant) else {
                 continue;
@@ -238,15 +240,66 @@ impl Room {
             if !p.is_active() {
                 continue;
             }
-            if p.last_quality != Some(s.quality) {
+            // The LOST downgrade belongs to the participant being probed, not to whoever receives
+            // the frame: `GetConnectionQuality` applies it from that participant's own protocol
+            // version (`participant.go:2060`) and the worker fans the one value out to everyone
+            // (`room.go:1810-1812, 1849-1855`).
+            let quality =
+                if p.capabilities.connection_quality_lost || s.quality != ConnectionQuality::Lost {
+                    s.quality
+                } else {
+                    ConnectionQuality::Poor
+                };
+            if p.last_probe.is_none_or(|last| last.quality != quality) {
                 any_changed = true;
-                p.last_quality = Some(s.quality);
             }
-            current.push(ConnectionQualityInfo {
-                participant_sid: s.participant,
-                quality: s.quality,
+            p.last_probe = Some(QualityProbe {
+                raw: s.quality,
+                quality,
                 score: s.score,
             });
+            current.push(ConnectionQualityInfo {
+                participant_sid: s.participant,
+                quality,
+                score: s.score,
+            });
+            recorded.push((s.quality, s.score));
+        }
+        // Go's probe folds a participant with no tracks to its starting pair, so such a
+        // participant is still observed on every tick and still appears in the pushed update
+        // (`participant.go:2033-2034`, `room.go:1800-1807`, `room.go:1825-1830`).
+        let trackless: Vec<ParticipantSid> = self
+            .participants
+            .iter()
+            .filter(|(sid, p)| p.is_active() && !current.iter().any(|q| &q.participant_sid == *sid))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in trackless {
+            let quality = ConnectionQuality::Excellent;
+            let p = self.participants.get_mut(&sid).unwrap();
+            if p.last_probe.is_none_or(|last| last.quality != quality) {
+                any_changed = true;
+            }
+            p.last_probe = Some(QualityProbe {
+                raw: quality,
+                quality,
+                score: crate::model::QualityStats::MAX_MOS,
+            });
+            current.push(ConnectionQualityInfo {
+                participant_sid: sid,
+                quality,
+                score: crate::model::QualityStats::MAX_MOS,
+            });
+            recorded.push((quality, crate::model::QualityStats::MAX_MOS));
+        }
+        // Go books `livekit_quality_{rating,score}` inside the probe itself
+        // (`participant.go:2058`), so a change-free tick still records. The booked rating is the
+        // raw fold: the LOST downgrade happens two lines after the record call (`:2060`), so it
+        // never reaches the histogram. `recorded` only ever holds participants that were ACTIVE
+        // when the samples were folded in.
+        let stats = &mut self.lifecycle.quality;
+        for (raw, score) in recorded {
+            stats.observe(raw, score);
         }
         if !any_changed {
             return;
@@ -260,20 +313,13 @@ impl Room {
                 if !p.is_active() || !p.ready || !p.capabilities.connection_quality {
                     continue;
                 }
-                let lost_ok = p.capabilities.connection_quality_lost;
                 current
                     .iter()
                     .filter(|q| {
                         q.participant_sid == r
                             || self.subscribes_to_participant(&r, &q.participant_sid)
                     })
-                    .map(|q| {
-                        let mut q = q.clone();
-                        if !lost_ok && q.quality == ConnectionQuality::Lost {
-                            q.quality = ConnectionQuality::Poor;
-                        }
-                        q
-                    })
+                    .cloned()
                     .collect()
             };
             if !updates.is_empty() {
@@ -282,7 +328,13 @@ impl Room {
         }
     }
 
-    /// `subscriber` has a subscription to any track of `publisher`.
+    /// `subscriber` holds a bound down track or a data handle for a track of `publisher`.
+    ///
+    /// Go reads the `subscribedTo` map that `markSubscribedTo` fills when a down track is created
+    /// and `unmarkSubscribedTo` empties when it closes (`subscriptionmanager.go:426-439`), so an
+    /// intent that never bound -- a requested track whose bind failed, or one left requested after
+    /// a permission revocation -- neither scopes a speaker list nor a quality fan-out. Media and
+    /// data share the one map (`:1056, 1290`).
     pub(super) fn subscribes_to_participant(
         &self,
         subscriber: &ParticipantSid,
@@ -293,6 +345,58 @@ impl Room {
         };
         s.subscriptions
             .iter()
-            .any(|(track, sub)| sub.requested && self.track_owner.get(track) == Some(publisher))
+            .any(|(track, sub)| sub.bound && self.track_owner.get(track) == Some(publisher))
+            || s.data_subscriptions.iter().any(|(track, sub)| {
+                sub.handle.is_some() && self.data_publisher(track).as_ref() == Some(publisher)
+            })
+    }
+
+    /// Publisher that announced a data track.
+    pub(super) fn data_publisher(&self, track: &TrackSid) -> Option<ParticipantSid> {
+        self.participants
+            .iter()
+            .find(|(_, p)| p.info.data_tracks.iter().any(|t| &t.sid == track))
+            .map(|(sid, _)| sid.clone())
+    }
+
+    /// Go's second quality producer: the first time a participant becomes bound to a publisher, the
+    /// room probes that publisher and sends the subscriber a single-entry frame
+    /// (`room.go:1369-1392`, reached from `markSubscribedTo`, which only fires when the publisher's
+    /// entry in `subscribedTo` is newly created -- `subscriptionmanager.go:1361-1377`).
+    ///
+    /// Unlike the 5 s fan-out, this send has no capability gate: `SendConnectionQualityUpdate`
+    /// (`participant_signal.go:180`) writes straight to the signaller, and the caller only requires
+    /// the *publisher* to be ACTIVE. The probe still books `prometheus.RecordQuality`, which is the
+    /// count difference the paired browser leg measured (Go 5 versus Rust 4 ratings for one
+    /// publisher plus one subscriber held open past two ticks).
+    ///
+    /// The media layer scores a participant only on its 5 s tick, so this reports the last probe
+    /// rather than a fresh read of the publisher's tracks; a publisher that has not been ticked yet
+    /// falls back to Go's seed pair of `EXCELLENT`/`MaxMOS`.
+    pub(super) fn subscribe_probe(
+        &mut self,
+        subscriber: &ParticipantSid,
+        publisher: &ParticipantSid,
+    ) {
+        let Some(p) = self.participants.get(publisher) else {
+            return;
+        };
+        if !p.is_active() {
+            return;
+        }
+        let probe = p.last_probe.unwrap_or(QualityProbe {
+            raw: ConnectionQuality::Excellent,
+            quality: ConnectionQuality::Excellent,
+            score: crate::model::QualityStats::MAX_MOS,
+        });
+        self.lifecycle.quality.observe(probe.raw, probe.score);
+        self.signal(
+            subscriber,
+            SignalEvent::ConnectionQuality(vec![ConnectionQualityInfo {
+                participant_sid: publisher.clone(),
+                quality: probe.quality,
+                score: probe.score,
+            }]),
+        );
     }
 }

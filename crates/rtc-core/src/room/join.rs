@@ -168,7 +168,7 @@ impl Room {
             ),
             media_rtt: super::media_rtt::MediaRtt::new(now),
             disconnect_on_resume: false,
-            last_quality: None,
+            last_probe: None,
         };
 
         // Go `room.go:470`: `firstJoinedAt` is gated on the grant rule only, so the first

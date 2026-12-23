@@ -1248,6 +1248,7 @@ mod room_policy_tests {
             enable_data_tracks: false,
             enable_participant_data_blob: false,
             enable_psrpc_for_get_list_participants: false,
+            token_revocation: TokenRevocationConfig::default(),
             extension: None,
         }
     }

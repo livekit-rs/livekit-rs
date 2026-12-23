@@ -49,6 +49,16 @@ impl ProcessStats {
     pub(crate) fn snapshot(&self) -> NodeStats {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
+    /// `prometheus.RoomEnded` (`pkg/telemetry/prometheus/rooms.go:200-206`): the closed room's
+    /// lifetime as one observation of `livekit_room_duration_seconds`. The node histogram keeps
+    /// the observation even though the room is gone.
+    pub(crate) fn record_room_close(&self, seconds: f64) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .room_duration
+            .observe(seconds);
+    }
     pub(crate) fn record_signaling(&self, bytes: usize, outgoing: bool) {
         let mut total = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if outgoing {
@@ -106,6 +116,12 @@ impl Reporter {
             .fec
             .accumulate_delta(&room.fec, &mut self.previous.fec);
     }
+
+    /// The room's lifetime, booked once when it closes. Go's `RoomEnded` runs from the close
+    /// callback the manager registers, so the observation outlives the room object.
+    pub(crate) fn record_room_close(&self, seconds: f64) {
+        self.total.record_room_close(seconds);
+    }
 }
 
 #[cfg(test)]
@@ -156,6 +172,7 @@ mod nack_direction_tests {
             fec: Default::default(),
             rtx_capped_audio: 0,
             rtx_capped_video: 0,
+            packet_trailers: Default::default(),
             estimated_capacity_bps: 0,
             allocated_bps: 0,
             allocation_overshoot_bps: 0,
@@ -293,6 +310,40 @@ mod nack_direction_tests {
             "warp is a distinct child from non-warp"
         );
         assert_eq!(stats.lifecycle.rtc_labels.canceled.values().sum::<u64>(), 9);
+    }
+
+    /// `livekit_quality_{rating,score}` are process-lifetime histograms whose observations come from
+    /// a room's cumulative tally, so the fold must be per-bucket growth: an unchanged room adds
+    /// nothing, a tick with no observation for a child adds nothing, and a room that disappears
+    /// keeps the observations it already made.
+    #[test]
+    fn quality_tallies_fold_by_bucket_and_survive_the_room() {
+        use rtc_core::model::ConnectionQuality;
+        use rtc_core::room::LifecycleCounters;
+        let process = ProcessStats::default();
+        let mut reporter = process.reporter();
+        let mut room = LifecycleCounters::default();
+        room.quality.observe(ConnectionQuality::Excellent, 4.5);
+        reporter.sample(&snapshot(0, 0), room.clone());
+        let folded = process.snapshot().lifecycle.quality;
+        assert_eq!(
+            folded, room.quality,
+            "the first sample books the whole tally"
+        );
+        reporter.sample(&snapshot(0, 0), room.clone());
+        assert_eq!(process.snapshot().lifecycle.quality, folded);
+        room.quality.observe(ConnectionQuality::Lost, 1.0);
+        reporter.sample(&snapshot(0, 0), room.clone());
+        let s = process.snapshot().lifecycle.quality;
+        assert_eq!((s.rating_count, s.rating_sum, s.score_sum), (2, 5.0, 5.5));
+        assert_eq!(s.rating_buckets, [0, 0, 1, 2]);
+        let mut next = process.reporter();
+        next.sample(&snapshot(0, 0), LifecycleCounters::default());
+        assert_eq!(
+            process.snapshot().lifecycle.quality.rating_count,
+            2,
+            "the next generation of the room cannot un-count a probe this process already made"
+        );
     }
 
     fn fec(
