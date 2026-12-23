@@ -180,7 +180,13 @@ impl Parsed {
             })
     }
 
+    /// Cells this packet is booked into, deduplicated per cell rather than per target: two decode
+    /// targets can resolve to the same layer, and v1.14.1's tracker charges such a packet once
+    /// (`streamtracker_dd.go:208-222`), where v1.13.10 accumulated every target.
     pub fn cost_targets(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        // Bit index `spatial * 4 + temporal` spans the 4x4 ladder Go's `counted` array covers. A
+        // cell outside it is skipped by the caller, and Go leaves it unmarked for the same packet.
+        let counted = std::cell::Cell::new(0u32);
         (0..self.structure.targets)
             .filter(|&target| {
                 self.descriptor
@@ -190,5 +196,78 @@ impl Parsed {
                     .is_some_and(|&indication| indication != 0)
             })
             .map(|target| self.target_max_layer(target))
+            .filter(move |&(spatial, temporal)| {
+                let Some(bit) = spatial
+                    .checked_mul(4)
+                    .and_then(|index| index.checked_add(temporal))
+                    .filter(|&index| index < 32)
+                    .map(|index| 1u32 << index)
+                else {
+                    return true;
+                };
+                let prior = counted.get();
+                counted.set(prior | bit);
+                (prior & bit) == 0
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn parsed(raw: &[u8]) -> Parsed {
+        let mut values = ExtensionValues::default();
+        values
+            .user_values
+            .set(RawDescriptor(Arc::from(raw.to_vec())));
+        Receiver::default()
+            .parse(&values, 1, Instant::now(), false)
+            .expect("sealed descriptor parses")
+    }
+
+    /// The per-target list a tracker that charges every present decode target would book.
+    fn per_target(parsed: &Parsed) -> Vec<(usize, usize)> {
+        (0..parsed.structure.targets)
+            .filter(|&target| {
+                parsed
+                    .descriptor
+                    .dependency
+                    .indications
+                    .get(target)
+                    .is_some_and(|&indication| indication != 0)
+            })
+            .map(|target| parsed.target_max_layer(target))
+            .collect()
+    }
+
+    #[test]
+    fn duplicate_target_layers_book_one_cell_while_distinct_layers_book_their_own() {
+        // The two attached-template shapes the DD regression corpus serializes: one packet whose
+        // present targets span two spatial layers, one whose present targets stack in a single cell.
+        let split = parsed(&[0xc0, 0, 1, 0x80, 0x01, 0xba, 0x20]);
+        assert_eq!(per_target(&split), vec![(0, 0), (1, 0)]);
+        assert_eq!(
+            split.cost_targets().collect::<Vec<_>>(),
+            vec![(0, 0), (1, 0)],
+            "distinct cells survive the dedup"
+        );
+
+        let stacked = parsed(&[0xc0, 0, 1, 0x80, 0x02, 0x7a, 0x02, 0x00]);
+        assert_eq!(
+            stacked.structure.targets, 3,
+            "the sealed template declares three decode targets"
+        );
+        assert_eq!(
+            per_target(&stacked),
+            vec![(0, 0), (0, 0)],
+            "two present targets resolve to the same layer, so a per-target tracker double-books"
+        );
+        assert_eq!(
+            stacked.cost_targets().collect::<Vec<_>>(),
+            vec![(0, 0)],
+            "the packet is charged once for that cell"
+        );
     }
 }

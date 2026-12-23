@@ -430,7 +430,7 @@ fn report_after(
                 .collect::<Vec<_>>(),
             [1, 3]
         );
-        let base = 2 * wire_packets
+        let base = wire_packets
             .iter()
             .map(|(_, _, size)| size - auth_tag)
             .sum::<usize>();
@@ -458,7 +458,8 @@ fn report_after(
                 assert!(packet_size > 90, "RTP header is present");
                 match temporal {
                     Some(true) if seq == 2 => rtp_bytes[0] += packet_size,
-                    Some(false) if seq == 1 => rtp_bytes[0] += 2 * packet_size,
+                    // Both present decode targets resolve to S0T0, which v1.14.1 charges once per packet.
+                    Some(false) if seq == 1 => rtp_bytes[0] += packet_size,
                     Some(_) => {}
                     None if one || two_fragments => rtp_bytes[0] += packet_size,
                     None => {
@@ -620,7 +621,7 @@ fn actual_dd_temporal_targets_keep_separate_complete_wire_costs() {
 }
 
 #[test]
-fn actual_dd_duplicate_base_targets_count_both_in_one_temporal_cell() {
+fn actual_dd_duplicate_base_targets_book_one_temporal_cell_per_packet() {
     assert_actual_temporal_cost(false);
 }
 
