@@ -893,3 +893,58 @@ async fn availability_and_state_gates_drive_selection_and_reuse() {
         .expect_err("sortBy ranking cannot score a nil-stats row that the gate admitted");
     assert_eq!(failure.to_string(), "node selector encountered nil stats");
 }
+
+/// `RedisStore.HasParticipant` is `LoadParticipant` with the not-found error screened
+/// (v1.13.10 `redisstore.go:329-332`, v1.14.1 `:339-342`), so the cluster pre-check decodes the
+/// stored row. A record that does not parse fails there with the decode error rather than reading
+/// as present and falling through to a participant hop that has no subscriber.
+#[tokio::test]
+#[ignore = "requires owned loopback STORE_DISCOVERY_REDIS_URL with a dedicated db index"]
+async fn participant_precheck_decodes_the_stored_row() {
+    let url = isolated_leg_url(5);
+    let mut probe = raw(&url).await;
+    require_empty_db(&mut probe).await;
+    let catalog = super::catalog::RoomCatalog::connect(
+        redis::IntoConnectionInfo::into_connection_info(url.as_str()).unwrap(),
+        Duration::from_secs(2),
+        1 << 20,
+    )
+    .await
+    .unwrap();
+
+    catalog
+        .store_participant(
+            "precheck",
+            &WireValue::from_message(pb::ParticipantInfo {
+                sid: "PA_decoded".into(),
+                identity: "alice".into(),
+                name: "Alice".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(catalog.has_participant("precheck", "alice").await.unwrap());
+    assert!(
+        !catalog.has_participant("precheck", "ghost").await.unwrap(),
+        "an absent field is screened to not-found, which is what keeps the 404 while the caller \
+         still revokes the token (roomservice.go:274-289)"
+    );
+
+    let _: i64 = redis::cmd("HSET")
+        .arg("room_participants:precheck")
+        .arg("corrupt")
+        .arg(b"garbage-bytes".to_vec())
+        .query_async(&mut probe)
+        .await
+        .unwrap();
+    let failure = catalog
+        .has_participant("precheck", "corrupt")
+        .await
+        .expect_err("a row that cannot be decoded must not read as present");
+    assert_eq!(failure.code, "unknown");
+    assert_eq!(
+        failure.message,
+        "proto: cannot parse invalid wire-format data"
+    );
+}

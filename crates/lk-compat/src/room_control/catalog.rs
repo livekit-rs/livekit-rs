@@ -325,13 +325,15 @@ impl RoomCatalog {
         name: &str,
         identity: &str,
     ) -> Result<bool, crate::service_bus::rpc::RpcError> {
-        let mut c = self.lease();
-        redis::cmd("HEXISTS")
-            .arg(format!("room_participants:{name}"))
-            .arg(identity)
-            .query_async(&mut c)
-            .await
-            .map_err(|e| crate::service_bus::rpc::RpcError::new("unknown", e.to_string()))
+        // Source `RedisStore.HasParticipant` is `LoadParticipant` with the not-found error
+        // screened (`redisstore.go:339-342`), so the stored bytes are decoded here. A row that does
+        // not parse fails the pre-check with the decode error rather than falling through to the
+        // participant hop, where no subscriber exists and the RPC would time out as unavailable.
+        match self.load_participant(name, identity).await {
+            Ok(_) => Ok(true),
+            Err(CatalogError::ParticipantNotFound) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
     pub async fn load_participant(
         &self,

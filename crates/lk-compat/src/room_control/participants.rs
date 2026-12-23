@@ -25,8 +25,9 @@ impl RoomControl {
         &self,
         request: pb::UpdateParticipantRequest,
     ) -> Result<pb::ParticipantInfo, RpcError> {
-        // Source OSS HasParticipant is HEXISTS, not a local owner lookup or
-        // protobuf decode: malformed stored bytes do not alter this precheck.
+        // Source OSS HasParticipant is `LoadParticipant`, so the stored protobuf is decoded
+        // (`redisstore.go:339-342`): malformed stored bytes fail this pre-check instead of
+        // reaching the participant hop.
         if !self
             .allocator
             .catalog
