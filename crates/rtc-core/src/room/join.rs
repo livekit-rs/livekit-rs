@@ -39,6 +39,8 @@ fn disconnected_stub(sid: &ParticipantSid, seen: &UpdateInfo) -> ParticipantInfo
 /// Result of a successful join.
 #[derive(Clone, Debug)]
 pub struct Joined {
+    pub client: crate::session::ClientMeta,
+    pub one_shot: bool,
     pub sid: ParticipantSid,
     pub generation: SessionGeneration,
     pub resumed: bool,
@@ -344,6 +346,8 @@ impl Room {
             sid,
             generation: SessionGeneration::default(),
             resumed: false,
+            client: params.client,
+            one_shot: params.capabilities.one_shot,
             replaced_generation: None,
         })
     }
@@ -371,14 +375,8 @@ impl Room {
             p.signal_connected = true;
             p.signal_closed_at = None;
             p.transport_failed_at = None;
-            p.client = params.client.clone();
-            p.info.capabilities = params.client.capabilities.clone();
-            // ResumeParticipant swaps the signal sink on the existing participant.
-            // A resume may omit SDK metadata, so keep its original decoder policy.
-            p.capabilities = crate::session::ClientCapabilities {
-                suppress_reconnect_response: p.capabilities.suppress_reconnect_response,
-                ..params.capabilities
-            };
+            // ResumeParticipant swaps the signal source and sink on the existing
+            // participant. Its SDK, protocol and negotiated capabilities stay fixed.
             let drop_signal = std::mem::take(&mut p.disconnect_on_resume);
             (old, p.fallback.last_signal, p.capabilities, drop_signal)
         };
@@ -576,6 +574,8 @@ impl Room {
             sid: sid.clone(),
             generation,
             resumed: true,
+            client: self.participants[sid].client.clone(),
+            one_shot: capabilities.one_shot,
             replaced_generation: Some(old_generation),
         })
     }

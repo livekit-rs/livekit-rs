@@ -388,7 +388,7 @@ async fn connect(
     let ctx = session::SessionCtx {
         state,
         grants,
-        client,
+        client: handle.client.clone(),
         cache,
     };
     ws.on_upgrade(move |socket| session::run(socket, handle, first, ctx))

@@ -83,8 +83,20 @@ struct Scenario {
 }
 
 fn scenario(signal_at: Option<u64>, close_at: u64, depart_at: u64, send_at: u64) -> Scenario {
+    scenario_for_protocol(signal_at, close_at, depart_at, send_at, 16)
+}
+
+fn scenario_for_protocol(
+    signal_at: Option<u64>,
+    close_at: u64,
+    depart_at: u64,
+    send_at: u64,
+    protocol: i32,
+) -> Scenario {
     let (mut room, at) = room();
-    let resumer = room.join(params("returning", 16, false), at).unwrap();
+    let mut original = params("returning", protocol, false);
+    original.capabilities.disconnected_update = protocol > 8;
+    let resumer = room.join(original, at).unwrap();
     let victim = room.join(params("gone", 16, false), at).unwrap();
     connect(&mut room, &resumer.sid, at);
     if let Some(secs) = signal_at {
@@ -139,19 +151,9 @@ fn scenario(signal_at: Option<u64>, close_at: u64, depart_at: u64, send_at: u64)
 }
 
 fn resume(scenario: &mut Scenario, secs: u64, pong: Option<Duration>) -> usize {
-    resume_gated(scenario, secs, pong, true)
-}
-
-fn resume_gated(
-    scenario: &mut Scenario,
-    secs: u64,
-    pong: Option<Duration>,
-    disconnected_update: bool,
-) -> usize {
     let mut incoming = params("returning", 16, false);
     incoming.reconnect = true;
     incoming.last_pong_timestamp = pong.map_or(0, |age| crate::util::unix_ms().saturating_sub(age.as_millis() as i64));
-    incoming.capabilities.disconnected_update = disconnected_update;
     let resumed = scenario
         .room
         .join(incoming, scenario.at + Duration::from_secs(secs))
@@ -246,9 +248,9 @@ fn the_pong_widens_only_the_capability_gated_replay() {
         1,
         "the same inputs do reach the row once the capability is on"
     );
-    let mut gated = scenario(Some(500), 501, 100, 103);
+    let mut gated = scenario_for_protocol(Some(500), 501, 100, 103, 8);
     assert_eq!(
-        resume_gated(&mut gated, 502, Some(Duration::from_secs(410)), false),
+        resume(&mut gated, 502, Some(Duration::from_secs(410))),
         0,
         "`participant_signal.go:232` gates the whole replay, the pong widening included"
     );

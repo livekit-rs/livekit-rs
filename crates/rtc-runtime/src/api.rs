@@ -222,6 +222,8 @@ pub struct NodeStats {
 /// One signal connection's link to its participant. Dropping it tells the room that
 /// the signal source closed (the participant may still resume).
 pub struct SessionHandle {
+    /// Client profile selected by the owner, including on reconnect.
+    pub client: rtc_core::session::ClientMeta,
     pub participant_sid: ParticipantSid,
     pub identity: Identity,
     pub generation: SessionGeneration,
@@ -318,6 +320,7 @@ mod tests {
             .unwrap();
         let (_, output) = mpsc::channel(1);
         let handle = SessionHandle {
+            client: Default::default(),
             participant_sid: "PA_test".into(),
             identity: "alice".into(),
             generation: SessionGeneration(3),

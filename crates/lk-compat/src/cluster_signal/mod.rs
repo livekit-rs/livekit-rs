@@ -501,6 +501,7 @@ async fn run_owner(
         }
         Err(error) => return Err(failure(error)),
     };
+    context.client = handle.client.clone();
     let sid = handle.participant_sid.clone();
     let identity = handle.identity.clone();
     let admission =

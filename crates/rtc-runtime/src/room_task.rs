@@ -750,7 +750,6 @@ impl RoomTask {
                 reply,
             } => {
                 let identity = params.identity.clone();
-                let one_shot = params.capabilities.one_shot;
                 match self
                     .room
                     .join_with_session_start(*params, now, session_started_at)
@@ -764,12 +763,13 @@ impl RoomTask {
                         self.sessions.insert(
                             joined.sid.clone(),
                             Session {
-                                one_shot,
+                                one_shot: joined.one_shot,
                                 generation: joined.generation,
                                 tx,
                             },
                         );
                         let handle = SessionHandle {
+                            client: joined.client,
                             participant_sid: joined.sid,
                             identity,
                             generation: joined.generation,

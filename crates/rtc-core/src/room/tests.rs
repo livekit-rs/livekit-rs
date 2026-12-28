@@ -2696,11 +2696,12 @@ fn reconnect_response_uses_join_sdk_and_still_flushes_room_state() {
 }
 
 #[test]
-fn resume_replaces_capabilities_before_disconnected_updates_and_keeps_reconnect_first() {
-    for supports_after in [false, true] {
+fn resume_preserves_original_capabilities_for_disconnected_updates_and_keeps_reconnect_first() {
+    for supports_replay in [false, true] {
         let (mut room, now) = room();
         let mut original = params("returning", 99, false);
-        original.capabilities.disconnected_update = !supports_after;
+        original.capabilities.disconnected_update = supports_replay;
+        let expected = original.capabilities;
         let old = room.join(original, now).unwrap();
         let effects = room.take_effects();
         let transport = transport_of(&effects, &old.sid, PcRole::Publisher);
@@ -2757,13 +2758,13 @@ fn resume_replaces_capabilities_before_disconnected_updates_and_keeps_reconnect_
         );
         let mut incoming = params("returning", 0, false);
         incoming.reconnect = true;
-        incoming.capabilities.disconnected_update = supports_after;
-        let expected = incoming.capabilities;
+        incoming.capabilities.disconnected_update = !supports_replay;
         let resumed = room.join(incoming, now + Duration::from_secs(3)).unwrap();
         assert_eq!(resumed.sid, old.sid);
         assert_ne!(resumed.generation, old.generation);
         assert_eq!(room.participants[&old.sid].capabilities, expected);
-        assert_eq!(room.participants[&old.sid].client.protocol, 0);
+        assert_eq!(room.participants[&old.sid].client.protocol, 99);
+        assert_eq!(resumed.client.protocol, 99);
         let effects = room.take_effects();
         let signals = signals_to(&effects, &old.sid);
         assert!(matches!(signals[0], SignalEvent::Reconnect(_)));
@@ -2782,10 +2783,10 @@ fn resume_replaces_capabilities_before_disconnected_updates_and_keeps_reconnect_
             .collect();
         assert_eq!(
             replayed.len(),
-            usize::from(supports_after),
+            usize::from(supports_replay),
             "one capability-gated replay and no leftover from a queue that the reference never fills"
         );
-        if supports_after {
+        if supports_replay {
             // `participant_signal.go:317-322`: the replay is a stub of the four cached fields at the
             // version this client was told, not the row the room last had.
             assert_eq!(replayed[0].version, told_version);
