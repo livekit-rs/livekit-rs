@@ -10,6 +10,33 @@ fn valid_data_track_handle(handle: u32) -> bool {
     handle > 0 && handle <= u16::MAX as u32
 }
 
+impl Participant {
+    fn data_subscription_entry(
+        &mut self,
+        track: TrackSid,
+        now: Instant,
+    ) -> Option<&mut DataSubscription> {
+        if !self.data_subscriptions.contains_key(&track) && !self.can_create_subscription(&track) {
+            return None;
+        }
+        Some(self.data_subscriptions.entry(track).or_insert(DataSubscription {
+            desired_since: now,
+            keep_until: None,
+            reported_allowed: None,
+            handle: None,
+            target_fps: None,
+        }))
+    }
+
+    fn auto_subscribe_data(&mut self, track: TrackSid, now: Instant) {
+        // Go calls SubscribeToDataTrack without replacing subscription options.
+        if let Some(sub) = self.data_subscription_entry(track, now) {
+            sub.keep_until = None;
+            sub.desired_since = now;
+        }
+    }
+}
+
 impl Room {
     pub(super) fn publish_data_track(
         &mut self,
@@ -112,27 +139,10 @@ impl Room {
             p.mark_dirty();
         }
         self.mark_room_dirty(false, now);
-        let subscribers: Vec<_> = self
-            .participants
-            .iter()
-            .filter(|(other, p)| {
-                *other != sid
-                    && p.is_active()
-                    && p.auto_subscribe_data_track
-                    && !p.data_subscriptions.contains_key(&info.sid)
-            })
-            .map(|(other, _)| other.clone())
-            .collect();
-        for subscriber in subscribers {
-            self.update_data_subscriptions(
-                &subscriber,
-                vec![DataTrackSubscriptionUpdate {
-                    track_sid: info.sid.clone(),
-                    subscribe: true,
-                    target_fps: None,
-                }],
-                now,
-            );
+        for (other, p) in &mut self.participants {
+            if other != sid && p.is_active() && p.auto_subscribe_data_track {
+                p.auto_subscribe_data(info.sid.clone(), now);
+            }
         }
         self.reconcile_data_subscriptions(now);
     }
@@ -257,35 +267,18 @@ impl Room {
         {
             return;
         }
-        let existing = self
-            .participants
-            .get(sid)
-            .map(|p| {
-                p.data_subscriptions
-                    .keys()
-                    .cloned()
-                    .collect::<std::collections::HashSet<_>>()
-            })
-            .unwrap_or_default();
         let tracks: Vec<_> = self
             .participants
             .iter()
             .filter(|(publisher, _)| *publisher != sid)
             .flat_map(|(_, p)| p.info.data_tracks.iter().map(|t| t.sid.clone()))
-            .filter(|track| !existing.contains(track))
             .collect();
-        self.update_data_subscriptions(
-            sid,
-            tracks
-                .into_iter()
-                .map(|track_sid| DataTrackSubscriptionUpdate {
-                    track_sid,
-                    subscribe: true,
-                    target_fps: None,
-                })
-                .collect(),
-            now,
-        );
+        if let Some(p) = self.participants.get_mut(sid) {
+            for track in tracks {
+                p.auto_subscribe_data(track, now);
+            }
+        }
+        self.reconcile_data_subscriptions(now);
     }
 
     pub(super) fn update_data_subscriptions(
@@ -299,18 +292,9 @@ impl Room {
         };
         let mut removed = false;
         for update in updates {
-            if !p.data_subscriptions.contains_key(&update.track_sid)
-                && !p.can_create_subscription(&update.track_sid)
-            {
+            let Some(sub) = p.data_subscription_entry(update.track_sid, now) else {
                 continue;
-            }
-            let sub = p.data_subscriptions.entry(update.track_sid).or_insert(DataSubscription {
-                desired_since: now,
-                keep_until: None,
-                reported_allowed: None,
-                handle: None,
-                target_fps: None,
-            });
+            };
             if update.subscribe {
                 sub.keep_until = None;
                 sub.target_fps = update.target_fps;

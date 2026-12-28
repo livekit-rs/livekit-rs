@@ -4161,6 +4161,42 @@ fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe
 }
 
 #[test]
+fn data_track_activation_reopens_retained_entries_and_preserves_live_options() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("publisher", 17, true), now).unwrap();
+    let mut join = params("subscriber", 17, true);
+    join.auto_subscribe_data_track = true;
+    let subscriber = room.join(join, now).unwrap();
+    let sid = &subscriber.sid;
+    for (handle, name) in [(1, "position"), (2, "velocity")] {
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::PublishDataTrack(data_publish(handle, name)),
+            now,
+        );
+    }
+    let tracks = room.participants[&publisher.sid].info.data_tracks.clone();
+    let retained = &tracks[0].sid;
+    let live = &tracks[1].sid;
+    let update = |track: &TrackSid, subscribe| DataTrackSubscriptionUpdate {
+        track_sid: track.clone(),
+        subscribe,
+        target_fps: Some(12),
+    };
+    room.update_data_subscriptions(sid, vec![update(retained, false), update(live, true)], now);
+    let before = &room.participants[sid].data_subscriptions;
+    assert!(before[retained].keep_until.is_some());
+    let handle = before[live].handle.unwrap();
+    activate_data_participant(&mut room, sid, now + Duration::from_secs(1));
+    let after = &room.participants[sid].data_subscriptions;
+    assert!(after[retained].keep_until.is_none());
+    assert!(after[retained].handle.is_some());
+    assert_eq!(after[live].handle, Some(handle));
+    assert_eq!(after[live].target_fps, Some(12));
+}
+
+#[test]
 fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops_data() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();
