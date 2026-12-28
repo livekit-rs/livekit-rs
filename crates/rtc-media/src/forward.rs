@@ -780,7 +780,14 @@ impl MediaEngine {
                             let delta = (**data.seq_range.start()).saturating_sub(last);
                             source == (data.rid, data.pt) && (2..=32768).contains(&delta)
                         });
-                        d.on_vp8_frame(spatial, frame, source_gap, limit, now)
+                        d.on_vp8_frame(
+                            spatial,
+                            frame,
+                            observed_ssrc.map(|(primary, _)| primary),
+                            source_gap,
+                            limit,
+                            now,
+                        )
                     } else {
                         d.on_frame(spatial, keyframe, now)
                     }

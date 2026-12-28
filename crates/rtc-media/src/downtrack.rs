@@ -167,6 +167,7 @@ pub(crate) struct DownTrack {
     vp8_temporal: u8,
     vp8_ids: Vp8Counters,
     // Input picture IDs are extended by the depacketizer and scoped to one source.
+    vp8_source_ssrc: Option<u32>,
     vp8_previous_picture: Option<u64>,
     vp8_exempt: std::collections::VecDeque<u64>,
     svc_temporal: u8,
@@ -268,6 +269,7 @@ impl DownTrack {
             reference_reports: [false; 3],
             vp8_temporal: 0,
             vp8_ids: Vp8Counters::default(),
+            vp8_source_ssrc: None,
             vp8_previous_picture: None,
             vp8_exempt: Default::default(),
             svc_temporal: 3,
@@ -578,6 +580,7 @@ impl DownTrack {
         &mut self,
         spatial: i32,
         frame: str0m::format::Vp8CodecExtra,
+        ssrc: Option<u32>,
         source_gap: bool,
         target: u8,
         now: Instant,
@@ -587,6 +590,21 @@ impl DownTrack {
         if verdict == Forward::Drop {
             return verdict;
         }
+        // Only the spatially selected stream can change the active source.
+        // A publisher restart may retain both RID and PT but replace its SSRC.
+        let switched = match ssrc {
+            Some(id) => self
+                .vp8_source_ssrc
+                .replace(id)
+                .is_some_and(|old| old != id),
+            None => false,
+        };
+        if switched {
+            self.resync = true;
+            self.seq_source = None;
+            self.pending_seq_gap = 0;
+        }
+        let source_gap = source_gap && !self.resync;
         if self.current != before {
             self.vp8_temporal = frame.layer_index;
         }
@@ -918,9 +936,15 @@ mod tests {
             discardable: true,
             is_keyframe: false,
         };
-        assert_eq!(down.on_vp8_frame(0, frame, false, 0, now), Forward::Drop);
+        assert_eq!(
+            down.on_vp8_frame(0, frame, Some(10), false, 0, now),
+            Forward::Drop
+        );
         // A repeated filtered picture consumes only one subscriber ID.
-        assert_eq!(down.on_vp8_frame(0, frame, false, 0, now), Forward::Drop);
+        assert_eq!(
+            down.on_vp8_frame(0, frame, Some(10), false, 0, now),
+            Forward::Drop
+        );
         hint.picture_id = Some(0);
         assert_eq!(down.vp8_forwarding(hint).picture_id, Some(32767));
         let gap = str0m::format::Vp8CodecExtra {
@@ -929,13 +953,20 @@ mod tests {
         };
         for missing in [true, false] {
             assert!(matches!(
-                down.on_vp8_frame(0, gap, missing, 0, now),
+                down.on_vp8_frame(0, gap, Some(10), missing, 0, now),
                 Forward::Send { .. }
             ));
         }
-        down.resync = true;
-        assert_eq!(down.on_vp8_frame(0, gap, false, 0, now), Forward::Drop);
-        down.resync = true;
+        down.observe_source_seq(None, 96.into(), 40, 40, true, false);
+        down.pending_seq_gap = 2;
+        // Same RID and PT, new SSRC. Neither the previous exemption nor a
+        // sequence jump across sources admits this enhancement picture.
+        assert_eq!(
+            down.on_vp8_frame(0, gap, Some(11), true, 0, now),
+            Forward::Drop
+        );
+        assert!(down.resync && down.seq_source.is_none());
+        assert_eq!(down.pending_seq_gap, 0);
         hint.picture_id = Some(90);
         hint.tl0 = Some(88);
         hint.key_index = Some(6);
