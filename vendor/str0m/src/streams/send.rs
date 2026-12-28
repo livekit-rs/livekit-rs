@@ -1949,6 +1949,28 @@ mod test {
     }
 
     #[test]
+    fn late_packet_preserves_nack_head_and_newer_repairs_across_wrap() {
+        let start = Instant::now();
+        let mut stream = nacked_stream(start, Some(MediaKind::Video));
+        stream.set_rtx_cache(4, DEFAULT_RTX_CACHE_DURATION, None);
+        for seq in [65534u64, 65536, 65535] {
+            stream.write_rtp(
+                RtpWrite::new(96.into(), seq.into(), 90_000, start, vec![0x10u8; 100])
+                    .nackable(true),
+            );
+            stream.send_queue.handle_timeout(start);
+            let packet = stream.send_queue.pop(start).unwrap();
+            stream.rtx_cache.cache_sent_packet(packet, start);
+            stream.observe_remote_output(seq, 1000, true, false, start);
+        }
+        let nack = NackEntry { pid: 65535, blp: 1 };
+        stream.handle_nack([nack].into_iter(), start + Duration::from_millis(101));
+        let repairs: Vec<_> = stream.resends.iter().map(|r| *r.seq_no).collect();
+        assert_eq!(repairs, [65535, 65536]);
+        assert_eq!(*stream.rtx_cache.last_cached_seq_no().unwrap(), 65536);
+    }
+
+    #[test]
     fn nack_history_tracks_sender_cache_and_flushes_without_resetting_stats() {
         let start = Instant::now();
         let later = start + Duration::from_secs(1);

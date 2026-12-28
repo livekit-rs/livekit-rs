@@ -22,6 +22,8 @@ pub struct EvictingBuffer<T> {
     max_size: usize,
     /// Last inserted position
     last_position: Option<u64>,
+    // Sequence extension must follow the high watermark, even after a late write.
+    highest_position: Option<u64>,
     /// Next element to evict.
     next_evict: Option<u64>,
     // Last timeout when we evicted elements.
@@ -57,6 +59,7 @@ impl<T> EvictingBuffer<T> {
             max_age,
             max_size,
             last_position: None,
+            highest_position: None,
             next_evict: None,
             last_timeout: already_happened(),
         }
@@ -101,15 +104,20 @@ impl<T> EvictingBuffer<T> {
             return;
         }
 
+        let highest = self.highest_position.unwrap_or(position).max(position);
+        let window = self.max_size.saturating_sub(1) as u64;
+        let floor = next_evict.max(highest.saturating_sub(window));
+        if position < floor {
+            return;
+        }
+        self.next_evict = Some(floor);
+        self.highest_position = Some(highest);
         let mut index = self.index_for_position(position);
-
         if let Some(entry) = &self.buf[index] {
-            // If the position is exactly the same, we allow it since it's
-            // replacing the current T value. If position differs, we've
-            // wrapped around.
-            if entry.position != position {
-                // Make space to continue.
-                self.grow();
+            if entry.position != position && entry.position >= floor {
+                // A sparse jump can collide again after a single growth step.
+                // Fit the active sequence span so reindexing preserves every hole.
+                self.grow((highest - floor) as usize + 1);
                 index = self.index_for_position(position);
             }
         }
@@ -125,7 +133,7 @@ impl<T> EvictingBuffer<T> {
     /// Get the entry for the previously inserted position.
     #[allow(unused)]
     pub fn get(&self, position: u64) -> Option<&T> {
-        if self.is_inert() {
+        if self.is_inert() || self.next_evict.is_some_and(|floor| position < floor) {
             return None;
         }
 
@@ -139,7 +147,7 @@ impl<T> EvictingBuffer<T> {
     }
 
     pub fn get_mut(&mut self, position: u64) -> Option<&mut T> {
-        if self.is_inert() {
+        if self.is_inert() || self.next_evict.is_some_and(|floor| position < floor) {
             return None;
         }
 
@@ -163,7 +171,11 @@ impl<T> EvictingBuffer<T> {
         }
         self.last_timeout = now;
 
-        self.evict(now);
+        // The SFU uses a count-only window. Avoid scanning sparse sequence
+        // gaps when no entry can expire by age.
+        if self.max_age != Duration::MAX {
+            self.evict(now);
+        }
     }
 
     fn evict(&mut self, now: Instant) {
@@ -208,7 +220,7 @@ impl<T> EvictingBuffer<T> {
         self.next_evict = Some(position);
     }
 
-    fn grow(&mut self) {
+    fn grow(&mut self, span: usize) {
         if self.buf.len() >= self.max_size {
             // No growing.
             return;
@@ -218,7 +230,8 @@ impl<T> EvictingBuffer<T> {
         let new_size = self
             .max_size
             .min((self.buf.len() * 133) / 100)
-            .max(self.buf.len() + 1);
+            .max(self.buf.len() + 1)
+            .max(span);
 
         let old_buffer = mem::replace(&mut self.buf, prepare_buf(new_size));
 
@@ -226,26 +239,20 @@ impl<T> EvictingBuffer<T> {
         // index position. However max_position and next_evict are already containing positions
         // not index, which means they stay correct.
         for e in old_buffer.into_iter().flatten() {
+            if self.next_evict.is_some_and(|floor| e.position < floor) {
+                continue;
+            }
             let index = self.index_for_position(e.position);
             self.buf[index] = Some(e);
         }
     }
 
     pub fn contains(&self, position: u64) -> bool {
-        if self.is_inert() {
-            return false;
-        }
-
-        let index = self.index_for_position(position);
-        self.buf[index].is_some()
+        self.get(position).is_some()
     }
 
-    pub fn last_position(&self) -> Option<u64> {
-        if self.is_inert() {
-            return None;
-        }
-
-        self.last_position
+    pub fn highest_position(&self) -> Option<u64> {
+        self.highest_position
     }
 
     pub fn last(&self) -> Option<&T> {
@@ -262,6 +269,7 @@ impl<T> EvictingBuffer<T> {
             self.buf[i] = None;
         }
         self.last_position = None;
+        self.highest_position = None;
         self.next_evict = None;
         self.last_timeout = already_happened();
     }
@@ -296,6 +304,28 @@ mod test {
         assert_eq!(buf.get(5), Some(&'A'));
         assert_eq!(buf.get(6), Some(&'B'));
         assert_eq!(buf.get(7), Some(&'C'));
+    }
+
+    #[test]
+    fn sparse_growth_and_late_aliases_preserve_the_active_window() {
+        let mut buf = EvictingBuffer::new(2, Duration::MAX, 8);
+        let now = Instant::now();
+        for seq in [100, 106, 103, 101] {
+            buf.push(seq, now, seq);
+        }
+        assert_eq!(buf.highest_position(), Some(106));
+        assert_eq!(buf.last(), Some(&101));
+        for seq in [100, 101, 103, 106] {
+            assert_eq!(buf.get(seq), Some(&seq));
+        }
+        buf.push(114, now, 114);
+        buf.push(106, now, 106);
+        assert!(!buf.contains(106));
+        assert_eq!(buf.get(114), Some(&114));
+        assert_eq!(buf.highest_position(), Some(114));
+        buf.clear();
+        buf.push(3, now, 3);
+        assert_eq!(buf.highest_position(), Some(3));
     }
 
     #[test]

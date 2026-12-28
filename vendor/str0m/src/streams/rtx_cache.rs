@@ -43,7 +43,7 @@ impl RtxCache {
     }
 
     pub fn last_cached_seq_no(&self) -> Option<SeqNo> {
-        Some(self.packet_by_seq_no.last_position()?.into())
+        Some(self.packet_by_seq_no.highest_position()?.into())
     }
 
     pub fn get_cached_packet_by_seq_no(&mut self, seq_no: SeqNo) -> Option<&mut RtpPacket> {

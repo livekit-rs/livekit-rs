@@ -1,6 +1,6 @@
 //! Output-side observations for receiver/interceptor policy. Never a capacity estimate.
 use crate::rtp_::Mid;
-use std::collections::{HashMap, VecDeque};
+use crate::streams::rtx_cache_buf::EvictingBuffer;
 use std::time::{Duration, Instant};
 
 /// Actual locally emitted RTP counters for one negotiated sender.
@@ -39,9 +39,7 @@ struct Entry {
 #[derive(Debug)]
 pub(crate) struct RemoteFeedbackMeter {
     pub stats: RemoteFeedbackStats,
-    sent: HashMap<u64, Entry>,
-    order: VecDeque<u64>,
-    capacity: usize,
+    sent: EvictingBuffer<Entry>,
 }
 impl RemoteFeedbackMeter {
     pub fn new(mid: Mid, capacity: usize) -> Self {
@@ -60,15 +58,15 @@ impl RemoteFeedbackMeter {
                 packets_padding: 0,
                 last_output_at: None,
             },
-            sent: HashMap::new(),
-            order: VecDeque::new(),
-            capacity: capacity.max(1),
+            sent: EvictingBuffer::new(10, Duration::MAX, capacity.max(1)),
         }
     }
     pub fn reset_history(&mut self, capacity: usize) {
-        self.sent.clear();
-        self.order.clear();
-        self.capacity = capacity.max(1);
+        if self.sent.max_size() == capacity.max(1) {
+            self.sent.clear();
+        } else {
+            self.sent = EvictingBuffer::new(10, Duration::MAX, capacity.max(1));
+        }
     }
 
     pub fn sent(&mut self, seq: u64, bytes: usize, primary: bool, padding: bool, now: Instant) {
@@ -80,17 +78,12 @@ impl RemoteFeedbackMeter {
             self.stats.packets_primary = self.stats.packets_primary.wrapping_add(1);
             self.stats.bytes_primary += bytes as u64;
             // Extended sequence identity, not uint16 aliasing across wrap.
-            if self.sent.contains_key(&seq) {
+            if self.sent.contains(seq) {
                 return;
             }
-            while self.order.len() >= self.capacity {
-                if let Some(old) = self.order.pop_front() {
-                    self.sent.remove(&old);
-                }
-            }
-            self.order.push_back(seq);
-            self.sent.insert(
+            self.sent.push(
                 seq,
+                now,
                 Entry {
                     last_nack: None,
                     count: 0,
@@ -110,11 +103,7 @@ impl RemoteFeedbackMeter {
         source_at: Instant,
         now: Instant,
     ) -> Option<bool> {
-        let highest = self.order.back().copied()?;
-        if seq > highest || highest - seq >= self.capacity as u64 {
-            return None;
-        }
-        let entry = self.sent.get_mut(&seq)?;
+        let entry = self.sent.get_mut(seq)?;
         let minimum_ms = 100_u128.min(rtt.as_millis().saturating_mul(2));
         let elapsed = now.checked_duration_since(entry.last_nack.unwrap_or(source_at))?;
         if entry.count >= 3 || elapsed.as_millis() <= minimum_ms {
@@ -132,7 +121,7 @@ impl RemoteFeedbackMeter {
     // Go sequencer.unmarkNacked preserves the duplicate window. Do not refund
     // a newer reservation if this packet waited in the pacing queue.
     pub fn unmark_capped(&mut self, seq: u64, queued_at: Instant) {
-        if let Some(entry) = self.sent.get_mut(&seq) {
+        if let Some(entry) = self.sent.get_mut(seq) {
             if entry.last_nack == Some(queued_at) {
                 entry.count = entry.count.saturating_sub(1);
             }
@@ -168,7 +157,8 @@ mod tests {
         m.sent(65537, 100, true, false, now);
         m.nack(65535, Duration::ZERO, now, now + Duration::from_secs(2));
         assert_eq!(m.stats.repeated_nacks, 2); // evicted, never resurrected.
-        assert_eq!(m.sent.len(), 2);
+        assert!(!m.sent.contains(65535));
+        assert!(m.sent.contains(65536) && m.sent.contains(65537));
     }
     #[test]
     fn actual_primary_rtx_padding_are_separate_and_wrapping_is_source_semantic() {
