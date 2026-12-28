@@ -431,6 +431,9 @@ pub fn add_track_from_proto(r: &pb::AddTrackRequest, token: u32) -> AddTrack {
             .iter()
             .map(|f| convert::audio_feature_from_proto(*f))
             .collect(),
+        // Go bounds `proto.Size(req)`; prost measures the same encoding of the same message,
+        // apart from any fields this build's schema does not know and therefore does not keep.
+        description_size: prost::Message::encoded_len(r),
     }
 }
 

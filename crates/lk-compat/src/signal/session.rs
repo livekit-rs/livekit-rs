@@ -366,7 +366,7 @@ pub async fn run(
                         match decode_binary_request(b.as_ref()) {
                             Ok(r) => {
                                 let keep = matches!(&r.message, Some(pb::signal_request::Message::StoreDataBlobRequest(_) | pb::signal_request::Message::GetDataBlobRequest(_)));
-                                if matches!(&r.message, Some(pb::signal_request::Message::PublishDataTrackRequest(_))) {
+                                if matches!(&r.message, Some(pb::signal_request::Message::PublishDataTrackRequest(_) | pb::signal_request::Message::AddTrack(_))) {
                                     publish_wire = Some(b.clone());
                                 }
                                 (r, keep.then_some(b))

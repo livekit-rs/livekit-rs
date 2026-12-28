@@ -16,23 +16,21 @@ impl Room {
     fn add_track_counted(
         &mut self,
         sid: &ParticipantSid,
-        req: AddTrack,
+        mut req: AddTrack,
         now: Instant,
         count_attempt: bool,
     ) {
-        let (allowed, supports_rr) = match self.participants.get(sid) {
-            Some(p) => (
-                p.grants.video.can_publish_source(req.source),
-                p.capabilities.request_response,
-            ),
+        let supports_rr = match self.participants.get(sid) {
+            Some(p) => p.capabilities.request_response,
             None => return,
         };
+        let token = req.token;
         let reject = |room: &mut Room, outcome: RequestOutcome, message: String| {
             if supports_rr {
                 room.signal(
                     sid,
                     SignalEvent::RequestResponse {
-                        token: req.token,
+                        token,
                         request_id: 0,
                         outcome,
                         message,
@@ -40,12 +38,47 @@ impl Room {
                 );
             }
         };
+        // `validAddTrackRequest` (`participant.go:5233-5247`) runs before anything else the
+        // source does with an AddTrack: the description outlives the request, so it is bounded
+        // ahead of the grant, the type and every pending-slot decision.
+        if !valid_add_track_request(&req) {
+            return reject(
+                self,
+                RequestOutcome::InvalidRequest,
+                "track description exceeds limits".to_string(),
+            );
+        }
+        // A source this server cannot name is bounded before it authorises anything, and the
+        // bounded value is what the publication keeps (`participant.go:1496-1499`).
+        req.source = bound_track_source(req.source);
+        let allowed = self
+            .participants
+            .get(sid)
+            .is_some_and(|p| p.grants.video.can_publish_source(req.source));
         if !allowed {
             return reject(self, RequestOutcome::NotAllowed, String::new());
         }
         if !matches!(req.kind, TrackKind::Audio | TrackKind::Video) {
             return reject(self, RequestOutcome::UnsupportedType, String::new());
         }
+        if !valid_track_source_kind(req.source, req.kind) {
+            return reject(
+                self,
+                RequestOutcome::InvalidRequest,
+                format!(
+                    "track source {} does not match kind {}",
+                    track_source_name(req.source),
+                    req.kind.prom_label()
+                ),
+            );
+        }
+        if !valid_video_layers(&req) {
+            return reject(self, RequestOutcome::InvalidRequest, String::new());
+        }
+        // `clearServerOwnedFields` (`participant.go:3379-3386`): a client declares which quality
+        // it means, never which spatial index, RID or SSRC that quality has. Both the pending
+        // declaration and the codec-update path below take the cleared layers, as upstream does.
+        clear_server_owned_layers(&mut req);
 
         // The SDK first declares available codecs, then assigns a CID when a
         // subscriber asks it to publish one (Go UpdateCodecInfo).
@@ -1171,6 +1204,96 @@ pub(super) fn published_spec(track: &TrackInfo, cid: &str) -> PublishedTrackSpec
         disable_red: track.disable_red,
         encrypted: track.encryption != EncryptionType::None,
         muted: track.muted,
+    }
+}
+
+/// `validAddTrackRequest` (`participant.go:5233-5247`). The encoded description is the
+/// caller's measurement; every other clause is a shape bound the engine can see.
+fn valid_add_track_request(req: &AddTrack) -> bool {
+    let bounded = |text: &str| text.len() <= MAX_TRACK_IDENTIFIER_BYTES;
+    req.description_size <= MAX_TRACK_DESCRIPTION_BYTES
+        && bounded(&req.cid)
+        && bounded(&req.name)
+        && req.sid.as_ref().is_none_or(|sid| bounded(&sid.0))
+        && bounded(&req.stream)
+        && req.layers.len() <= MAX_VIDEO_LAYERS
+        && req.simulcast_codecs.len() <= MAX_SIMULCAST_CODECS
+        && req.simulcast_codecs.iter().all(|codec| {
+            bounded(&codec.cid) && bounded(&codec.codec) && codec.layers.len() <= MAX_VIDEO_LAYERS
+        })
+}
+
+/// The exclusive source bound of `MaxTrackSource` (`participant.go:1478`): a value this server
+/// does not name still passes through while it is plausibly a newer client's source.
+fn bound_track_source(source: TrackSource) -> TrackSource {
+    if (0..MAX_TRACK_SOURCE).contains(&source.as_i32()) {
+        source
+    } else {
+        TrackSource::Unknown
+    }
+}
+
+/// Go formats the refusal with `%s` on the two proto enums, i.e. the generated `String()`,
+/// whose protoc-gen-go fallback for a value outside the enum is its decimal.
+fn track_source_name(source: TrackSource) -> String {
+    match source {
+        TrackSource::Unknown => "UNKNOWN".to_string(),
+        TrackSource::Camera => "CAMERA".to_string(),
+        TrackSource::Microphone => "MICROPHONE".to_string(),
+        TrackSource::ScreenShare => "SCREEN_SHARE".to_string(),
+        TrackSource::ScreenShareAudio => "SCREEN_SHARE_AUDIO".to_string(),
+        TrackSource::Unrecognized(_) => source.as_i32().to_string(),
+    }
+}
+
+/// `validTrackSourceKind` (`participant.go:5264-5273`): an audio-naming source publishes audio,
+/// a video-naming source publishes video, and every other source — including one this server
+/// does not name — matches any kind.
+fn valid_track_source_kind(source: TrackSource, kind: TrackKind) -> bool {
+    match source {
+        TrackSource::Microphone | TrackSource::ScreenShareAudio => kind == TrackKind::Audio,
+        TrackSource::Camera | TrackSource::ScreenShare => kind == TrackKind::Video,
+        _ => true,
+    }
+}
+
+/// `buffer.ValidVideoLayers` (`pkg/sfu/buffer/videolayerutils.go:43-71`). Layers are indexed by
+/// quality, so a repeated quality would push a later layer past `HIGH`, and a layer mode outside
+/// the enum names no layout at all.
+fn valid_video_layers(req: &AddTrack) -> bool {
+    fn layers(layers: &[VideoLayer]) -> bool {
+        let mut seen = [false; MAX_VIDEO_LAYERS];
+        for layer in layers {
+            let Some(index) = layer.quality.spatial_index() else {
+                return false;
+            };
+            if seen[index] {
+                return false;
+            }
+            seen[index] = true;
+        }
+        true
+    }
+    layers(&req.layers)
+        && req.simulcast_codecs.iter().all(|codec| {
+            layers(&codec.layers) && !matches!(codec.layer_mode, VideoLayerMode::Unrecognized(_))
+        })
+}
+
+/// `clearServerOwnedFields` (`participant.go:3379-3386`), applied to the request before it is
+/// retained: the four fields belong to the media that arrives, not to the declaration.
+fn clear_server_owned_layers(req: &mut AddTrack) {
+    fn clear(layers: &mut [VideoLayer]) {
+        for layer in layers {
+            layer.spatial_layer = 0;
+            layer.rid.clear();
+            layer.ssrc = 0;
+            layer.repair_ssrc = 0;
+        }
+    }
+    clear(&mut req.layers);
+    for codec in &mut req.simulcast_codecs {
+        clear(&mut codec.layers);
     }
 }
 

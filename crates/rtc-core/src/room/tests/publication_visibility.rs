@@ -732,12 +732,14 @@ fn sdp_publication_without_rids_clears_signalled_layer_rids() {
 fn sdp_receiver_identity_precedes_publication_and_preserves_signalled_ssrc() {
     use crate::media_api::PublicationRegistration::SdpReceiver;
     for already_connected in [false, true] {
-        // `ssrc`/`repair` are the values the client signalled in AddTrack, which Go
-        // clones verbatim (participant.go:3168-3177). The offered FID partner is no
-        // longer an input here at all — `regression::
+        // `ssrc`/`repair` are what the client signalled in AddTrack. v1.14.1 clears them in
+        // `clearServerOwnedFields` (participant.go:3379-3386) before the declaration is retained,
+        // so the SDP receiver identity is the only SSRC a publication can carry. The offered FID
+        // partner is no longer an input here at all — `regression::
         // publication_sdp_receiver_identity_is_available_before_rtp` grades that the
         // native repair SSRC stays out of the core identity.
-        for (ssrc, repair, expected_ssrc) in [(0, 0, 23), (0, 19, 23), (17, 19, 17), (17, 0, 17)] {
+        for (ssrc, repair) in [(0, 0), (0, 19), (17, 19), (17, 0)] {
+            let expected_ssrc = 23;
             let (mut room, now, alice, transport, ack) = video_metadata_setup("f", ssrc, repair);
             if already_connected {
                 connected(&mut room, &alice.sid, transport, now);
@@ -755,6 +757,7 @@ fn sdp_receiver_identity_precedes_publication_and_preserves_signalled_ssrc() {
                 })
                 .unwrap();
             let mut expected = ack.layers.clone();
+            assert_eq!((expected[0].ssrc, expected[0].repair_ssrc), (0, 0));
             expected[0].rid.clear();
             expected[0].spatial_layer = 0;
             expected[0].ssrc = expected_ssrc;
@@ -1160,14 +1163,63 @@ fn no_rid_sparse_qualities_use_present_spatial_indices() {
     check_no_rid_layer_presence(&[Medium, High], &[0, 1]);
 }
 
-#[test]
-fn no_rid_duplicate_qualities_share_spatial_without_dropping_metadata() {
-    use VideoQuality::{High, Low};
-    check_no_rid_layer_presence(&[Low, Low, High], &[0, 0, 1]);
+/// `buffer.ValidVideoLayers` (`videolayerutils.go:43-71`) refuses the whole declaration, so no
+/// spatial-index sharing is observable for a repeated or unnamed quality: the publication never
+/// exists. The refusal is a bare `INVALID_REQUEST` — upstream sends no message for this clause.
+fn check_no_rid_layers_refused(qualities: &[VideoQuality]) {
+    let (mut room, now) = room();
+    let alice = room.join(params("alice", 16, true), now).unwrap();
+    room.take_effects();
+    let mut request = add_track("cid", TrackKind::Video, TrackSource::Camera);
+    request.layers = qualities
+        .iter()
+        .enumerate()
+        .map(|(i, quality)| VideoLayer {
+            quality: *quality,
+            width: 320 * (i as u32 + 1),
+            height: 180 * (i as u32 + 1),
+            bitrate: 100_000 * (i as u32 + 1),
+            ssrc: 0,
+            spatial_layer: 17,
+            rid: format!("signalled-{i}"),
+            repair_ssrc: 0,
+        })
+        .collect();
+    request.simulcast_codecs = vec![SimulcastCodecRequest {
+        codec: "VP8".into(),
+        cid: "cid".into(),
+        layers: request.layers.clone(),
+        layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+    }];
+    room.handle_request(
+        &alice.sid,
+        alice.generation,
+        SessionRequest::AddTrack(request),
+        now,
+    );
+    let effects = room.take_effects();
+    let signals = signals_to(&effects, &alice.sid);
+    assert!(
+        matches!(signals.as_slice(), [SignalEvent::RequestResponse { outcome: RequestOutcome::InvalidRequest, message, .. }] if message.is_empty()),
+        "one bare refusal, got {signals:?}"
+    );
+    assert_eq!(room.published_track_count(), 0);
+    assert!(room.participants[&alice.sid].info.tracks.is_empty());
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Media(MediaCommand::ExpectTrack { .. })))
+    );
 }
 
 #[test]
-fn no_rid_unknown_quality_does_not_acquire_a_spatial_index() {
+fn no_rid_duplicate_qualities_are_refused_before_publication() {
+    use VideoQuality::Low;
+    check_no_rid_layers_refused(&[Low, Low, VideoQuality::High]);
+}
+
+#[test]
+fn no_rid_unknown_quality_is_refused_before_publication() {
     use VideoQuality::{High, Low};
-    check_no_rid_layer_presence(&[Low, High, VideoQuality::from_i32(99)], &[0, 1, -1]);
+    check_no_rid_layers_refused(&[Low, High, VideoQuality::from_i32(99)]);
 }

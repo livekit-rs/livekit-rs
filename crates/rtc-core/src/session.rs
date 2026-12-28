@@ -165,6 +165,9 @@ pub struct AddTrack {
     pub backup_codec_policy: BackupCodecPolicy,
     pub audio_features: Vec<AudioFeature>,
     pub packet_trailer_features: Vec<i32>,
+    /// Encoded size of the request as it arrived (`proto.Size`), which the source bounds
+    /// directly. The adapter owns it because the engine crate is protocol-free.
+    pub description_size: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]

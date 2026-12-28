@@ -4036,7 +4036,7 @@ mod automatic_recording_owner_tests {
             &joined.participant_sid,
             joined.generation,
             SessionRequest::AddTrack(AddTrack {
-                token: 1,
+                token: 1, description_size: 0,
                 cid: "actual-audio".into(),
                 name: String::new(),
                 kind: TrackKind::Audio,
@@ -4641,7 +4641,7 @@ mod automatic_recording_owner_tests {
             &joined.participant_sid,
             joined.generation,
             SessionRequest::AddTrack(AddTrack {
-                token: 1,
+                token: 1, description_size: 0,
                 cid: cid.into(),
                 name: String::new(),
                 kind: TrackKind::Video,

@@ -185,7 +185,7 @@ async fn actual_owner_exact_admission_survives_equal_permission_until_real_mater
     );
     let request = |token, cid: &str| {
         SessionRequest::AddTrack(AddTrack {
-            token,
+            token, description_size: 0,
             cid: cid.into(),
             name: String::new(),
             kind: TrackKind::Video,
@@ -290,10 +290,13 @@ async fn publication_accepted(
     assert!(
         handle
             .apply(SessionRequest::AddTrack(AddTrack {
-                token,
+                token, description_size: 0,
                 cid: cid.into(),
                 name: String::new(),
-                kind: TrackKind::Video,
+                kind: match source {
+                    TrackSource::Microphone | TrackSource::ScreenShareAudio => TrackKind::Audio,
+                    _ => TrackKind::Video,
+                },
                 width: 0,
                 height: 0,
                 muted: false,

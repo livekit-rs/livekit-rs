@@ -216,6 +216,7 @@ fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: boo
         .collect();
     let request = AddTrack {
         token: 1,
+        description_size: 0,
         cid: "c65-video".into(),
         name: "C65 video".into(),
         kind: TrackKind::Video,

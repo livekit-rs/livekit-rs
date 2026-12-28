@@ -199,7 +199,7 @@ impl Peer {
             assert!(
                 p.handle
                     .apply(SessionRequest::AddTrack(AddTrack {
-                        token: 1,
+                        token: 1, description_size: 0,
                         cid: "source_audio".into(),
                         name: "epoch_audio".into(),
                         kind: TrackKind::Audio,

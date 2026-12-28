@@ -219,6 +219,7 @@ fn permission_signals(
 fn add_track(cid: &str, kind: TrackKind, source: TrackSource) -> AddTrack {
     AddTrack {
         token: 1,
+        description_size: 0,
         cid: cid.into(),
         name: String::new(),
         kind,
@@ -255,7 +256,7 @@ fn transport_of(effects: &[Effect], sid: &ParticipantSid, role: PcRole) -> Trans
 }
 
 #[test]
-fn add_track_sorts_codec_specific_open_quality_layers_without_losing_metadata() {
+fn add_track_sorts_codec_specific_layers_after_clearing_server_owned_identity() {
     let layer = |quality, marker| VideoLayer {
         quality: VideoQuality::from_i32(quality),
         width: marker,
@@ -273,12 +274,12 @@ fn add_track_sorts_codec_specific_open_quality_layers_without_losing_metadata() 
         let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
         request.layers = vec![layer(2, 200), layer(0, 100)];
         let unsorted = vec![
-            layer(77, 300),
-            layer(i32::MAX, 400),
-            layer(-1, 500),
+            // Qualities outside LOW..=HIGH, and a repeated quality, are refused before the track is
+            // retained (`ValidVideoLayers`, videolayerutils.go:43-71), so the ordering claim is
+            // graded inside the admitted range.
             layer(2, 600),
-            layer(i32::MIN, 700),
             layer(0, 800),
+            layer(1, 700),
         ];
         request.simulcast_codecs = vec![SimulcastCodecRequest {
             codec: "vp8".into(),
@@ -303,17 +304,13 @@ fn add_track_sorts_codec_specific_open_quality_layers_without_losing_metadata() 
                 _ => None,
             })
             .expect("publication response");
-        assert_eq!(track.layers, vec![layer(0, 100), layer(2, 200)]);
+        assert_eq!(
+            track.layers,
+            server_owned_cleared(vec![layer(0, 100), layer(2, 200)])
+        );
         assert_eq!(track.codecs.len(), 1);
         let expected = if codec_specific {
-            vec![
-                layer(i32::MIN, 700),
-                layer(-1, 500),
-                layer(0, 800),
-                layer(2, 600),
-                layer(77, 300),
-                layer(i32::MAX, 400),
-            ]
+            server_owned_cleared(vec![layer(0, 800), layer(1, 700), layer(2, 600)])
         } else {
             track.layers.clone()
         };
@@ -418,9 +415,9 @@ fn assert_publication_codec_layer_source(codec: &str, matching: Option<bool>) {
         layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
     }];
     let expected = if matching == Some(true) {
-        vec![layer(0, 500), layer(2, 400)]
+        server_owned_cleared(vec![layer(0, 500), layer(2, 400)])
     } else {
-        request.layers.clone()
+        server_owned_cleared(request.layers.clone())
     };
     if let Some(nonempty) = matching {
         request.simulcast_codecs.push(SimulcastCodecRequest {
@@ -450,7 +447,7 @@ fn assert_publication_codec_layer_source(codec: &str, matching: Option<bool>) {
         .collect::<Vec<_>>();
     assert_eq!(tracks.len(), 1);
     let track = &tracks[0];
-    assert_eq!(track.layers, request.layers);
+    assert_eq!(track.layers, server_owned_cleared(request.layers.clone()));
     let mut expected_codecs = vec![TrackCodec {
         mime_type: "video/VP8".into(),
         mid: String::new(),
@@ -519,7 +516,7 @@ fn add_track_unicode_folded_opus_preserves_codec_layers() {
         codec: "opuſ".into(),
         cid: "audio-origin".into(),
         layers: vec![VideoLayer {
-            quality: VideoQuality::from_i32(77),
+            quality: VideoQuality::High,
             width: 13,
             height: 17,
             bitrate: 19,
@@ -549,7 +546,7 @@ fn add_track_unicode_folded_opus_preserves_codec_layers() {
     assert_eq!(tracks[0].codecs.len(), 1);
     assert_eq!(
         tracks[0].codecs[0].layers,
-        request.simulcast_codecs[0].layers
+        server_owned_cleared(request.simulcast_codecs[0].layers.clone())
     );
     assert_eq!(tracks[0].codecs[0].cid, "audio-origin");
     let media_tracks = effects
@@ -593,7 +590,7 @@ mod codec_selection_tests {
         join.capabilities.incomplete_rtcp_sender_reports = incomplete_sr;
         let publisher = room.join(join, now).unwrap();
         room.take_effects();
-        let mut request = add_track("c62", kind, TrackSource::Camera);
+        let mut request = add_track("c62", kind, source_for(kind));
         request.layers = [VideoQuality::High, VideoQuality::Low]
             .into_iter()
             .map(|quality| VideoLayer {
@@ -647,17 +644,20 @@ mod codec_selection_tests {
 
     #[test]
     fn exact_dedup_preserves_case_distinct_codecs() {
+        // Declared modes have to be inside `MODE_UNUSED..ONE_SPATIAL_LAYER_PER_STREAM_INCOMPLETE_RTCP_SR`
+        // (`videolayerutils.go:59-61`), and both values are non-`MODE_UNUSED` so no inference rewrites
+        // them; the case-distinct dedup is what this cell grades.
         let track = ack(
             &[("video/VP8", "")],
             TrackKind::Video,
             false,
-            &[("VP8", 99), ("vp8", -1)],
+            &[("VP8", 1), ("vp8", 2)],
         );
         assert_eq!(track.codecs.len(), 2);
         assert_eq!(track.codecs[0].mime_type, "video/VP8");
         assert_eq!(track.codecs[1].mime_type, "video/vp8");
-        assert_eq!(track.codecs[0].layer_mode.as_i32(), 99);
-        assert_eq!(track.codecs[1].layer_mode.as_i32(), -1);
+        assert_eq!(track.codecs[0].layer_mode.as_i32(), 1);
+        assert_eq!(track.codecs[1].layer_mode.as_i32(), 2);
     }
 
     #[test]
@@ -946,6 +946,7 @@ mod c61_video_quality_publish {
         fn to_model(&self) -> AddTrack {
             AddTrack {
                 token: 1,
+                description_size: 0,
                 cid: self.cid.clone(),
                 name: self.name.clone(),
                 kind: TrackKind::from_i32(self.r#type),
@@ -3555,7 +3556,9 @@ fn data_track_publication_validation_preserves_upstream_outcomes_and_byte_limits
         now,
     );
     room.take_effects();
-    // The upstream unpublish lookup narrows uint32 to uint16 before searching.
+    // v1.14.1 validates *before* it narrows (`participant_data_track.go:177`, then the lookup at `:189`), so
+    // the alias that v1.13.10's `:142` follows -- 131071 narrowing onto the live handle 65535 -- is refused
+    // rather than applied. This cell asserted the opposite while the drift pin was the only reference.
     room.handle_request(
         &publisher.sid,
         SessionGeneration::default(),
@@ -3568,20 +3571,33 @@ fn data_track_publication_validation_preserves_upstream_outcomes_and_byte_limits
     assert!(
         signals_to(&room.take_effects(), &publisher.sid)
             .iter()
-            .any(|s| matches!(s,SignalEvent::DataTrackUnpublished(t) if t.sid==info.sid))
+            .any(|s| matches!(
+                s,
+                SignalEvent::RequestResponse {
+                    outcome: RequestOutcome::InvalidHandle,
+                    ..
+                }
+            )),
+        "131071 must be refused, not narrowed onto handle 65535"
     );
-    assert!(
+    assert_eq!(
         room.participants[&publisher.sid]
             .info
             .data_tracks
-            .is_empty()
+            .iter()
+            .map(|t| t.pub_handle)
+            .collect::<Vec<_>>(),
+        vec![65535],
+        "an aliased unpublish must leave the wrapped handle published"
     );
 }
 
 #[test]
 fn data_track_count_limit_enforces_go_priority_order_and_per_participant_budget() {
     let (mut room, now) = room();
-    let publisher = room.join(params("limited-publisher", 17, true), now).unwrap();
+    let publisher = room
+        .join(params("limited-publisher", 17, true), now)
+        .unwrap();
     let other = room.join(params("other-publisher", 17, true), now).unwrap();
     room.take_effects();
     Arc::make_mut(&mut room.policy).max_data_tracks_per_participant = 2;
@@ -5837,7 +5853,10 @@ fn update_audio_owner_track(
     kind: TrackKind,
     published: bool,
 ) -> TrackSid {
-    let mut request = add_track("audio-owner-update", kind, TrackSource::Microphone);
+    // `Unknown` because these cells vary `kind` deliberately to grade the receiver-side kind branch;
+    // Go refuses a kind/source mismatch at AddTrack (`participant.go:1529-1541`), while an
+    // unclassified source is legal for either kind (`validTrackSourceKind` default arm).
+    let mut request = add_track("audio-owner-update", kind, TrackSource::Unknown);
     request.stereo = true;
     request.disable_dtx = true;
     room.handle_request(
@@ -6403,7 +6422,8 @@ fn video_owner_track_info(
     kind: TrackKind,
     published: bool,
 ) -> TrackInfo {
-    let mut request = add_track("video-owner-update", kind, TrackSource::Camera);
+    // See `update_audio_owner_track`: an unclassified source keeps the varied `kind` wire-legal.
+    let mut request = add_track("video-owner-update", kind, TrackSource::Unknown);
     request.width = 640;
     request.height = 360;
     room.handle_request(
@@ -7640,5 +7660,564 @@ impl Room {
                 now,
             );
         }
+    }
+}
+
+/// The identity fields Go clears on the server side; every publication expectation has to
+/// account for them being absent.
+fn server_owned_cleared(mut layers: Vec<VideoLayer>) -> Vec<VideoLayer> {
+    for layer in &mut layers {
+        layer.spatial_layer = 0;
+        layer.rid.clear();
+        layer.ssrc = 0;
+        layer.repair_ssrc = 0;
+    }
+    layers
+}
+
+/// A source that `validTrackSourceKind` (`participant.go:5264-5273`) admits for the kind, so that
+/// fixtures which vary `kind` are not refused by the source gate.
+fn source_for(kind: TrackKind) -> TrackSource {
+    match kind {
+        TrackKind::Audio => TrackSource::Microphone,
+        _ => TrackSource::Camera,
+    }
+}
+
+/// The v1.14.1 `AddTrack` gate chain (`participant.go:1482-1551`), one cell per clause.
+mod addtrack_gates {
+    use super::*;
+
+    fn publish(req: AddTrack) -> Vec<SignalEvent> {
+        let (mut room, now) = room();
+        let publisher = room.join(params("gates", 17, false), now).unwrap();
+        room.take_effects();
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::AddTrack(req),
+            now,
+        );
+        signals_to(&room.take_effects(), &publisher.sid)
+    }
+
+    /// A refusal is exactly one `RequestResponse` for the request's own token, with no
+    /// participant broadcast: the source returns before the track exists.
+    fn refusal(events: &[SignalEvent]) -> (RequestOutcome, String) {
+        match events {
+            [
+                SignalEvent::RequestResponse {
+                    token,
+                    request_id,
+                    outcome,
+                    message,
+                },
+            ] => {
+                assert_eq!(*token, 1, "refusal carries the AddTrack token");
+                assert_eq!(*request_id, 0, "AddTrack has no request_id oneof");
+                (*outcome, message.clone())
+            }
+            other => panic!("expected one refusal signal, got {other:?}"),
+        }
+    }
+
+    fn published(events: &[SignalEvent]) -> TrackInfo {
+        match events {
+            [SignalEvent::TrackPublished { track, .. }] => track.clone(),
+            other => panic!("expected one publication, got {other:?}"),
+        }
+    }
+
+    fn layer(quality: VideoQuality, marker: i32) -> VideoLayer {
+        VideoLayer {
+            quality,
+            width: marker as u32,
+            height: marker as u32,
+            bitrate: marker as u32 * 1000,
+            ssrc: marker as u32,
+            spatial_layer: marker,
+            rid: format!("r{marker}"),
+            repair_ssrc: marker as u32,
+        }
+    }
+
+    #[test]
+    fn limits_match_the_pinned_go_constants() {
+        assert_eq!(MAX_TRACK_DESCRIPTION_BYTES, 16 * 1024);
+        assert_eq!(MAX_DATA_TRACK_DESCRIPTION_BYTES, 4096);
+        assert_eq!(MAX_SIMULCAST_CODECS, 4);
+        assert_eq!(MAX_TRACK_IDENTIFIER_BYTES, 256);
+        assert_eq!(MAX_VIDEO_LAYERS, 3);
+        assert_eq!(MAX_TRACK_SOURCE, 36);
+    }
+
+    #[test]
+    fn description_size_is_bounded_at_the_boundary() {
+        let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+        request.description_size = MAX_TRACK_DESCRIPTION_BYTES;
+        published(&publish(request.clone()));
+        request.description_size = MAX_TRACK_DESCRIPTION_BYTES + 1;
+        let (outcome, message) = refusal(&publish(request));
+        assert_eq!(outcome, RequestOutcome::InvalidRequest);
+        assert_eq!(message, "track description exceeds limits");
+    }
+
+    #[test]
+    fn identifiers_are_bounded_in_bytes() {
+        let long = "x".repeat(MAX_TRACK_IDENTIFIER_BYTES + 1);
+        let ok = "x".repeat(MAX_TRACK_IDENTIFIER_BYTES);
+        for field in ["name", "stream", "sid", "cid", "codec", "codec-cid"] {
+            for (value, admitted) in [(long.clone(), false), (ok.clone(), true)] {
+                let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+                let mut codec = SimulcastCodecRequest {
+                    codec: "vp8".into(),
+                    cid: "cid".into(),
+                    layers: vec![],
+                    layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+                };
+                match field {
+                    "name" => request.name = value.clone(),
+                    "stream" => request.stream = value.clone(),
+                    "sid" => request.sid = Some(TrackSid::from(value.clone())),
+                    "cid" => request.cid = value.clone(),
+                    "codec" => codec.codec = value.clone(),
+                    _ => codec.cid = value.clone(),
+                }
+                request.simulcast_codecs = vec![codec];
+                let events = publish(request);
+                if admitted && field != "sid" {
+                    published(&events);
+                    continue;
+                }
+                // Matched inline rather than through `refusal`, so this clause fails on its own
+                // assertion: ablating the cap lets the long value publish, and the reader sees the
+                // field name rather than a shared helper line.
+                let (outcome, message) = match events.as_slice() {
+                    [
+                        SignalEvent::RequestResponse {
+                            outcome, message, ..
+                        },
+                    ] => (*outcome, message.clone()),
+                    other => panic!("{field} longer than the bound must be refused, got {other:?}"),
+                };
+                if !admitted {
+                    assert_eq!(outcome, RequestOutcome::InvalidRequest, "{field}");
+                    assert_eq!(message, "track description exceeds limits", "{field}");
+                } else {
+                    // exactly the bound passes the description gate and reaches the lookup
+                    assert_eq!(outcome, RequestOutcome::NotFound, "{field}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layer_and_codec_counts_are_bounded() {
+        let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+        request.layers = vec![
+            layer(VideoQuality::Low, 1),
+            layer(VideoQuality::Medium, 2),
+            layer(VideoQuality::High, 3),
+            layer(VideoQuality::from_i32(4), 4),
+        ];
+        let (outcome, message) = refusal(&publish(request));
+        assert_eq!(outcome, RequestOutcome::InvalidRequest);
+        assert_eq!(message, "track description exceeds limits");
+        let codecs = |n: usize| {
+            (0..n)
+                .map(|i| SimulcastCodecRequest {
+                    codec: format!("vp8-{i}"),
+                    cid: format!("cid-{i}"),
+                    layers: vec![],
+                    layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+        request.simulcast_codecs = codecs(MAX_SIMULCAST_CODECS + 1);
+        let (outcome, message) = match publish(request).as_slice() {
+            [
+                SignalEvent::RequestResponse {
+                    outcome, message, ..
+                },
+            ] => (*outcome, message.clone()),
+            other => panic!("one codec past the cap must be refused, got {other:?}"),
+        };
+        assert_eq!(outcome, RequestOutcome::InvalidRequest);
+        assert_eq!(message, "track description exceeds limits");
+        let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+        request.simulcast_codecs = codecs(MAX_SIMULCAST_CODECS);
+        published(&publish(request));
+        let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+        request.simulcast_codecs = vec![SimulcastCodecRequest {
+            codec: "vp8".into(),
+            cid: "cid".into(),
+            layers: vec![
+                layer(VideoQuality::Low, 1),
+                layer(VideoQuality::Medium, 2),
+                layer(VideoQuality::High, 3),
+                layer(VideoQuality::Low, 4),
+            ],
+            layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+        }];
+        let (outcome, message) = refusal(&publish(request));
+        assert_eq!(outcome, RequestOutcome::InvalidRequest);
+        assert_eq!(message, "track description exceeds limits");
+    }
+
+    #[test]
+    fn sources_below_the_enum_bound_pass_through_and_the_rest_become_unknown() {
+        let above_known_names = TrackSource::from_i32(35);
+        assert!(
+            matches!(above_known_names, TrackSource::Unrecognized(_)),
+            "35 must stay unnamed for this cell to grade the pass-through"
+        );
+        // 4 is the highest named source and needs an audio kind to survive the source/kind gate.
+        for (raw, kind, kept) in [
+            (0, TrackKind::Video, 0),
+            (3, TrackKind::Video, 3),
+            (4, TrackKind::Audio, 4),
+            (5, TrackKind::Video, 5),
+            (36, TrackKind::Video, 0),
+            (-1, TrackKind::Video, 0),
+            (99, TrackKind::Video, 0),
+        ] {
+            let request = add_track("video", kind, TrackSource::from_i32(raw));
+            let track = published(&publish(request));
+            assert_eq!(track.source.as_i32(), kept, "source {raw}");
+        }
+        let track = published(&publish(add_track(
+            "video",
+            TrackKind::Video,
+            above_known_names,
+        )));
+        assert_eq!(
+            track.source.as_i32(),
+            35,
+            "below the bound a newer client passes through"
+        );
+    }
+
+    #[test]
+    fn grant_is_checked_against_the_bounded_source() {
+        let (mut room, now) = room();
+        let mut join = params("gates", 17, false);
+        join.grants.video.can_publish_sources = vec!["camera".into()];
+        let publisher = room.join(join, now).unwrap();
+        room.take_effects();
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::AddTrack(add_track(
+                "video",
+                TrackKind::Video,
+                TrackSource::from_i32(99),
+            )),
+            now,
+        );
+        let (outcome, message) = refusal(&signals_to(&room.take_effects(), &publisher.sid));
+        assert_eq!(outcome, RequestOutcome::NotAllowed);
+        assert!(message.is_empty(), "Go sends the reason without a message");
+    }
+
+    #[test]
+    fn unsupported_kind_outranks_the_source_kind_gate() {
+        let request = add_track("audio", TrackKind::Data, TrackSource::Microphone);
+        let (outcome, message) = refusal(&publish(request));
+        assert_eq!(outcome, RequestOutcome::UnsupportedType);
+        assert!(message.is_empty());
+        let request = add_track("audio", TrackKind::from_i32(7), TrackSource::Microphone);
+        assert_eq!(
+            refusal(&publish(request)).0,
+            RequestOutcome::UnsupportedType,
+            "an unnamed kind is still not AUDIO or VIDEO"
+        );
+    }
+
+    #[test]
+    fn source_kind_mismatch_names_both_after_bounding() {
+        for (source, kind, text) in [
+            (
+                TrackSource::Microphone,
+                TrackKind::Video,
+                "track source MICROPHONE does not match kind VIDEO",
+            ),
+            (
+                TrackSource::ScreenShareAudio,
+                TrackKind::Video,
+                "track source SCREEN_SHARE_AUDIO does not match kind VIDEO",
+            ),
+            (
+                TrackSource::Camera,
+                TrackKind::Audio,
+                "track source CAMERA does not match kind AUDIO",
+            ),
+            (
+                TrackSource::ScreenShare,
+                TrackKind::Audio,
+                "track source SCREEN_SHARE does not match kind AUDIO",
+            ),
+        ] {
+            let (outcome, message) = match publish(add_track("t", kind, source)).as_slice() {
+                [
+                    SignalEvent::RequestResponse {
+                        outcome, message, ..
+                    },
+                ] => (*outcome, message.clone()),
+                other => panic!("{text} is a mismatch, got {other:?}"),
+            };
+            assert_eq!(outcome, RequestOutcome::InvalidRequest, "{text}");
+            assert_eq!(message, text);
+        }
+        // The bound runs first, so an unnamed source is never named in the message.
+        published(&publish(add_track(
+            "t",
+            TrackKind::Audio,
+            TrackSource::from_i32(99),
+        )));
+    }
+
+    #[test]
+    fn layer_qualities_are_refused_without_a_message() {
+        for (label, layers) in [
+            (
+                "duplicate low",
+                vec![layer(VideoQuality::Low, 1), layer(VideoQuality::Low, 2)],
+            ),
+            ("off", vec![layer(VideoQuality::Off, 1)]),
+            ("negative", vec![layer(VideoQuality::from_i32(-1), 1)]),
+            ("above high", vec![layer(VideoQuality::from_i32(99), 1)]),
+        ] {
+            let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+            request.layers = layers.clone();
+            let (outcome, message) = refusal(&publish(request));
+            assert_eq!(outcome, RequestOutcome::InvalidRequest, "{label}");
+            assert!(message.is_empty(), "{label}");
+            // the same list on a codec is refused too, and the top-level list stays legal
+            let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+            request.layers = vec![layer(VideoQuality::High, 7)];
+            request.simulcast_codecs = vec![SimulcastCodecRequest {
+                codec: "vp8".into(),
+                cid: "cid".into(),
+                layers,
+                layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+            }];
+            let (outcome, message) = refusal(&publish(request));
+            assert_eq!(outcome, RequestOutcome::InvalidRequest, "{label} on codec");
+            assert!(message.is_empty(), "{label} on codec");
+        }
+        let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+        request.simulcast_codecs = vec![SimulcastCodecRequest {
+            codec: "vp8".into(),
+            cid: "cid".into(),
+            layers: vec![],
+            layer_mode: VideoLayerMode::OneSpatialLayerPerStreamIncompleteRtcpSr,
+        }];
+        published(&publish(request));
+    }
+
+    #[test]
+    fn description_limits_are_checked_before_every_other_gate() {
+        let (mut room, now) = room();
+        let mut join = params("gates", 17, false);
+        join.grants.video.can_publish_sources = vec!["camera".into()];
+        let publisher = room.join(join, now).unwrap();
+        room.take_effects();
+        let mut request = add_track("audio", TrackKind::Data, TrackSource::Microphone);
+        request.description_size = MAX_TRACK_DESCRIPTION_BYTES + 1;
+        request.layers = vec![layer(VideoQuality::Low, 1), layer(VideoQuality::Low, 2)];
+        let (outcome, message) = refusal(&signals_to(
+            &{
+                room.handle_request(
+                    &publisher.sid,
+                    publisher.generation,
+                    SessionRequest::AddTrack(request),
+                    now,
+                );
+                room.take_effects()
+            },
+            &publisher.sid,
+        ));
+        assert_eq!(outcome, RequestOutcome::InvalidRequest);
+        assert_eq!(
+            message, "track description exceeds limits",
+            "the size clause precedes the grant, kind and quality gates"
+        );
+        // the unbounded source precedes the mismatch: an unmapped name would appear in the
+        // message if the order were reversed
+        let (outcome, _) = refusal(&signals_to(
+            &{
+                room.handle_request(
+                    &publisher.sid,
+                    publisher.generation,
+                    SessionRequest::AddTrack(add_track(
+                        "audio",
+                        TrackKind::Audio,
+                        TrackSource::from_i32(99),
+                    )),
+                    now,
+                );
+                room.take_effects()
+            },
+            &publisher.sid,
+        ));
+        assert_eq!(outcome, RequestOutcome::NotAllowed);
+    }
+
+    // The other half of `buffer.ValidVideoLayers` (`videolayerutils.go:43-71`): a codec that names no
+    // layer layout at all. Kept apart from the quality cell so the two clauses of one gate fail on
+    // their own assertion rather than collapsing onto the shared refusal helper.
+    #[test]
+    fn unrecognized_layer_modes_are_refused_and_named_modes_are_not() {
+        for mode in [-1, 4, 99] {
+            let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+            request.simulcast_codecs = vec![SimulcastCodecRequest {
+                codec: "vp8".into(),
+                cid: "cid".into(),
+                layers: vec![layer(VideoQuality::High, 1)],
+                layer_mode: VideoLayerMode::from_i32(mode),
+            }];
+            match publish(request).as_slice() {
+                [
+                    SignalEvent::RequestResponse {
+                        outcome: RequestOutcome::InvalidRequest,
+                        message,
+                        ..
+                    },
+                ] if message.is_empty() => {}
+                other => panic!("layer mode {mode} is outside the enum, got {other:?}"),
+            }
+        }
+        for mode in [0, 1, 2, 3] {
+            let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+            request.simulcast_codecs = vec![SimulcastCodecRequest {
+                codec: "vp8".into(),
+                cid: "cid".into(),
+                layers: vec![layer(VideoQuality::High, 1)],
+                layer_mode: VideoLayerMode::from_i32(mode),
+            }];
+            let track = published(&publish(request));
+            assert_eq!(
+                track.layers.len()
+                    + track
+                        .codecs
+                        .iter()
+                        .map(|codec| codec.layers.len())
+                        .sum::<usize>(),
+                1,
+                "mode {mode} is a named layout, so the gate must not fire"
+            );
+        }
+    }
+
+    #[test]
+    fn server_owned_identity_never_survives_a_publication() {
+        let mut request = add_track("video", TrackKind::Video, TrackSource::Camera);
+        request.layers = vec![layer(VideoQuality::High, 11)];
+        request.simulcast_codecs = vec![SimulcastCodecRequest {
+            codec: "vp8".into(),
+            cid: "cid".into(),
+            layers: vec![layer(VideoQuality::Low, 22), layer(VideoQuality::High, 33)],
+            layer_mode: VideoLayerMode::MultipleSpatialLayersPerStream,
+        }];
+        let track = published(&publish(request));
+        assert_eq!(
+            track.layers,
+            server_owned_cleared(vec![layer(VideoQuality::High, 11)])
+        );
+        assert_eq!(
+            track.codecs[0].layers,
+            server_owned_cleared(vec![
+                layer(VideoQuality::Low, 22),
+                layer(VideoQuality::High, 33)
+            ])
+        );
+        assert_eq!(track.layers[0].width, 11);
+        assert_eq!(track.layers[0].bitrate, 11_000);
+        assert_eq!(track.codecs[0].layers[0].height, 22);
+    }
+
+    #[test]
+    fn refused_requests_leave_the_cid_free() {
+        // Three refusals on a fresh cid must not reach `addPendingTrack`, which is where a cid
+        // becomes busy: the fourth, legal request still publishes instead of being queued.
+        for _ in 0..3 {
+            let mut illegal = add_track("busy", TrackKind::Video, TrackSource::Camera);
+            illegal.layers = vec![layer(VideoQuality::Low, 6), layer(VideoQuality::Low, 7)];
+            let (outcome, message) = refusal(&publish(illegal));
+            assert_eq!(outcome, RequestOutcome::InvalidRequest);
+            assert!(message.is_empty());
+        }
+        let mut again = add_track("busy", TrackKind::Video, TrackSource::Camera);
+        again.layers = vec![layer(VideoQuality::High, 8)];
+        published(&publish(again));
+    }
+
+    #[test]
+    fn codec_update_path_also_clears_server_owned_identity() {
+        // `addPendingTrack` clears before it dispatches on `req.Sid`, so the UpdateCodecInfo branch
+        // reaches the retained track with the same cleared layers as a fresh publication.
+        let (mut room, now) = room();
+        let publisher = room.join(params("gates", 17, true), now).unwrap();
+        let transport = transport_of(&room.take_effects(), &publisher.sid, PcRole::Single);
+        let mut request = add_track("primary", TrackKind::Video, TrackSource::Camera);
+        request.layers = vec![layer(VideoQuality::High, 5)];
+        request.simulcast_codecs = vec![SimulcastCodecRequest {
+            codec: "vp8".into(),
+            cid: "primary".into(),
+            layers: vec![layer(VideoQuality::High, 6)],
+            layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+        }];
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::AddTrack(request),
+            now,
+        );
+        room.take_effects();
+        room.media_arrives(
+            RemoteMedia {
+                receiver_ssrc: Some(23),
+                registration: crate::media_api::PublicationRegistration::SdpReceiver,
+                participant: publisher.sid.clone(),
+                transport,
+                mid: "0".into(),
+                kind: TrackKind::Video,
+                msid_track_id: "primary".into(),
+                rids: vec![],
+                mime_type: "video/VP8".into(),
+            },
+            now,
+        );
+        room.take_effects();
+        let sid = room.participants[&publisher.sid].info.tracks[0].sid.clone();
+        let mut update = add_track("backup", TrackKind::Video, TrackSource::Camera);
+        update.sid = Some(sid.clone());
+        update.simulcast_codecs = vec![SimulcastCodecRequest {
+            codec: "VP8".into(),
+            cid: "backup".into(),
+            layers: vec![layer(VideoQuality::High, 44)],
+            layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+        }];
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::AddTrack(update),
+            now,
+        );
+        let updated = published(&signals_to(&room.take_effects(), &publisher.sid));
+        assert_eq!(updated.sid, sid);
+        let codec = updated
+            .codecs
+            .iter()
+            .find(|codec| codec.cid == "backup")
+            .expect("the update names its own codec cid");
+        assert_eq!(
+            codec.layers,
+            server_owned_cleared(vec![layer(VideoQuality::High, 44)]),
+            "the client cannot claim an SSRC, RID or spatial index through a codec update"
+        );
+        assert_eq!(codec.layers[0].quality, VideoQuality::High);
+        assert_eq!(codec.layers[0].bitrate, 44_000);
     }
 }

@@ -149,6 +149,80 @@ mod c63_publication_metadata {
         }
     }
 
+    /// `buffer.ValidVideoLayers` (`videolayerutils.go:43-71`), graded on the canonical *input*:
+    /// every quality inside `LOW..=HIGH` with no repeat, in the common list and in each codec list,
+    /// and a codec mode inside `MODE_UNUSED..ONE_SPATIAL_LAYER_PER_STREAM_INCOMPLETE_RTCP_SR`.
+    /// v1.14.1 added this gate (`participant.go:1541`), so four of the twelve C64 rows recorded at
+    /// the v1.13.10 pin (`PROVENANCE.json` `reference_head e5655ac2…`) never reach a publication.
+    fn layers_admitted(case: &MetadataCase) -> bool {
+        let list = |layers: &[Layer]| {
+            let mut seen = [false; 3];
+            layers.iter().all(|layer| match layer.quality {
+                0..=2 => !std::mem::replace(&mut seen[layer.quality as usize], true),
+                _ => false,
+            })
+        };
+        list(&case.input.request.layers)
+            && case
+                .input
+                .request
+                .simulcast_codecs
+                .iter()
+                .all(|codec| list(&codec.layers) && (0..=3).contains(&codec.video_layer_mode))
+    }
+
+    /// The refusal shape for a row the v1.14.1 gate rejects: one bare `INVALID_REQUEST`, no
+    /// `ExpectTrack`, no pending declaration, and therefore no ACK to project.
+    fn assert_refused_at_add_track(case: &MetadataCase) {
+        let input = &case.input;
+        assert!(!layers_admitted(case), "{} is legal", case.case);
+        let mut policy = test_policy();
+        policy.enabled_codecs = input
+            .enabled_codecs
+            .iter()
+            .map(|codec| CodecSpec {
+                mime: codec.mime.clone(),
+                fmtp_line: codec.fmtp_line.clone(),
+            })
+            .collect();
+        let now = Instant::now();
+        let mut room = Room::new(
+            RoomKey::new(ProjectId::local(), "r1"),
+            Arc::new(policy),
+            Arc::new(EchoData),
+            &Default::default(),
+            now,
+        );
+        room.take_effects();
+        let mut join = params("c63", input.protocol_version, false);
+        join.client.browser = input.browser.clone();
+        join.capabilities.video_publication_requires_rtp = false;
+        join.grants.video.can_publish = Some(true);
+        let publisher = room.join(join, now).expect("C63 publisher joins");
+        room.take_effects();
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::AddTrack(input.request.to_model()),
+            now,
+        );
+        let effects = room.take_effects();
+        let signals = signals_to(&effects, &publisher.sid);
+        assert!(
+            matches!(signals.as_slice(), [SignalEvent::RequestResponse { outcome: RequestOutcome::InvalidRequest, message, .. }] if message.is_empty()),
+            "{}: one bare refusal, got {signals:?}",
+            case.case
+        );
+        assert!(publications(&effects, &publisher.sid).is_empty());
+        assert_eq!(room.published_track_count(), 0);
+        assert!(room.participants[&publisher.sid].info.tracks.is_empty());
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Media(MediaCommand::ExpectTrack { .. })))
+        );
+    }
+
     fn canonical_cases() -> [MetadataCase; 12] {
         let cases: [MetadataCase; 12] = serde_json::from_str(include_str!(
             "../../../../../tests/oracles/video-publication-metadata/cases.json"
@@ -411,6 +485,83 @@ mod c63_publication_metadata {
         }
     }
 
+    /// What the pinned Go release does to a `VideoLayer` before the publication is retained:
+    /// `clearServerOwnedFields` (`participant.go:3379-3386`).
+    fn clear_recorded_identity(layers: &mut [Layer]) {
+        for layer in layers {
+            layer.spatial_layer = 0;
+            layer.rid.clear();
+            layer.ssrc = 0;
+            layer.repair_ssrc = 0;
+        }
+    }
+
+    /// The gate must not perturb the rows that stay publishable, and it must be the only thing that
+    /// does. Each of the eight admitted rows is replayed against its recorded row from the
+    /// v1.13.10 pin (`PROVENANCE.json` `reference_head e5655ac2…`) after applying exactly the
+    /// v1.14.1 clearing to that record's ACK: `participant.go:3379-3386` runs before
+    /// `sendTrackPublished`, so the ACK stops carrying the client's spatial index and RID while the
+    /// callback and settled projections — rewritten from SDP/RTP in both releases — stay byte-equal.
+    /// Any other drift (codec order, `mime`, `mid`, `simulcast`, dimensions, quality) fails here.
+    #[test]
+    fn admitted_rows_differ_from_the_recorded_output_only_by_cleared_identity() {
+        let go: Vec<MetadataObservation> = serde_json::from_str(include_str!(
+            "../../../../../tests/oracles/video-publication-metadata/expected.json"
+        ))
+        .expect("strict canonical C63 Go rows");
+        let cases = canonical_cases();
+        assert_eq!(go.len(), cases.len(), "one recorded row per canonical case");
+        let mut compared = 0;
+        for (case, row) in cases.iter().zip(&go) {
+            assert_eq!(row.case, case.case, "recorded row order");
+            if !layers_admitted(case) {
+                continue;
+            }
+            assert_eq!(
+                row.input, case.input,
+                "{} canonical input identity",
+                case.case
+            );
+            let mut recorded = row.output.clone();
+            clear_recorded_identity(&mut recorded.ack.layers);
+            for codec in &mut recorded.ack.codecs {
+                clear_recorded_identity(&mut codec.layers);
+            }
+            // The record is only meaningful if it actually carried a claim to clear.
+            let claimed = row
+                .output
+                .ack
+                .layers
+                .iter()
+                .any(|layer| layer.spatial_layer != 0 || !layer.rid.is_empty())
+                || recorded.ack != row.output.ack;
+            assert!(
+                claimed,
+                "{} recorded ACK carried no server-owned identity to clear",
+                case.case
+            );
+            let actual = observe_metadata(case);
+            assert_eq!(
+                actual.output, recorded,
+                "{} versus the recorded Go metadata with the v1.14.1 clearing applied",
+                case.case
+            );
+            assert_ne!(
+                row.output.ack, actual.output.ack,
+                "{} the uplift must show on the ACK",
+                case.case
+            );
+            assert_eq!(actual.output.callback, row.output.callback);
+            assert_eq!(actual.output.settled, row.output.settled);
+            compared += 1;
+        }
+        assert_eq!(compared, 8, "only the admitted rows are comparable");
+    }
+
+    /// NOTE: this paired cell compares against a recording whose `PROVENANCE.json` pins
+    /// `reference_head e5655ac2…` (v1.13.10). The v1.14.1 layer gate refuses four of its twelve
+    /// rows, so `observe_metadata` no longer produces a row for them; re-running this cell needs a
+    /// C63 recording taken at the v1.14.1 pin, which is a separate unit from the gate port.
     fn compare_rows(
         rust: &[MetadataObservation],
         go: &[MetadataObservation],
@@ -524,14 +675,31 @@ mod c63_publication_metadata {
 
     #[test]
     fn core_lifecycle_and_strict_metadata_schema_without_go() {
-        for case in canonical_cases() {
-            let row = observe_metadata(&case);
-            assert_eq!(
-                row.output.callback, row.output.settled,
-                "stable public snapshot"
-            );
+        let cases = canonical_cases();
+        // The uplift is a claim about the recorded baseline, so pin how far it reaches: eight of the
+        // twelve Go-recorded rows stay publishable, four are now refused.
+        assert_eq!(
+            cases.iter().filter(|case| layers_admitted(case)).count(),
+            8,
+            "canonical rows the v1.14.1 layer gate still admits"
+        );
+        for case in cases {
+            let row = if layers_admitted(&case) {
+                let row = observe_metadata(&case);
+                assert_eq!(
+                    row.output.callback, row.output.settled,
+                    "stable public snapshot"
+                );
+                Some(row)
+            } else {
+                assert_refused_at_add_track(&case);
+                None
+            };
             strict_controls(&case);
-            strict_controls(&row);
+            let Some(row) = row.as_ref() else {
+                continue;
+            };
+            strict_controls(row);
             strict_controls(&row.input);
             strict_controls(&row.input.peer_codec);
             strict_controls(&row.input.rtp);

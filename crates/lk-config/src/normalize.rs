@@ -1395,6 +1395,7 @@ mod tests {
         fn policy_add_track(cid: &str, kind: TrackKind, source: TrackSource) -> AddTrack {
             AddTrack {
                 token: 1,
+                description_size: 0,
                 cid: cid.into(),
                 name: String::new(),
                 kind,

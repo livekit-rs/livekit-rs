@@ -63,6 +63,10 @@ const MAX_PENDING_TRACKS: usize = 20;
 const MAX_QUEUED_PER_CID: usize = 3;
 const MAX_DATA_TRACK_DESCRIPTION_BYTES: usize = 4096;
 const MAX_TRACK_IDENTIFIER_BYTES: usize = 256;
+const MAX_TRACK_DESCRIPTION_BYTES: usize = 16 * 1024;
+const MAX_SIMULCAST_CODECS: usize = 4;
+const MAX_VIDEO_LAYERS: usize = 3;
+const MAX_TRACK_SOURCE: i32 = 36;
 const DYNACAST_RESEND_DELAY: Duration = Duration::from_secs(2);
 const DYNACAST_RESEND_MAX_DELAY: Duration = Duration::from_secs(8);
 
