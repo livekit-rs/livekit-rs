@@ -375,7 +375,7 @@ pub(crate) struct Forwarder {
 struct SourceChain {
     active: bool,
     broken: bool,
-    expected: HashSet<u16>,
+    expected: HashSet<u64>,
 }
 
 pub(crate) struct Prepared {
@@ -386,7 +386,7 @@ pub(crate) struct Prepared {
     keyframe: bool,
 }
 impl Forwarder {
-    fn record_source_decision(&mut self, frame: u16, forwarded: bool) {
+    fn record_source_decision(&mut self, frame: u64, forwarded: bool) {
         self.source_decisions.add(
             frame,
             if forwarded {
@@ -417,7 +417,7 @@ impl Forwarder {
         spatial: i32,
         temporal: u8,
     ) -> bool {
-        self.observe_integrity(picture, spatial, temporal, true, false)
+        self.observe_integrity(picture, spatial, temporal, true, false, None)
     }
     fn observe_integrity(
         &mut self,
@@ -426,10 +426,15 @@ impl Forwarder {
         temporal: u8,
         integrity: bool,
         metadata_only: bool,
+        packet_frame: Option<u64>,
     ) -> bool {
         self.selected_inputs.clear();
         self.selected_layers.clear();
         for (index, frame) in picture.frames.iter().enumerate() {
+            // The packet parser tracks wrap even when this subscriber was
+            // paused. Only the whole-picture path needs local unwrapping.
+            let source_frame =
+                packet_frame.unwrap_or_else(|| self.source_decisions.extended(frame.frame));
             if self.source_structure.is_none() || frame.attached.is_some() {
                 self.source_structure = Some(
                     frame
@@ -487,7 +492,7 @@ impl Forwarder {
                     chain.broken = false;
                     chain.expected.clear();
                 } else if !chain.broken {
-                    let previous = frame.frame.wrapping_sub(u16::from(*diff));
+                    let previous = source_frame.wrapping_sub(u64::from(*diff));
                     match self.source_decisions.get(previous) {
                         Decision::Forwarded => {}
                         Decision::Unknown if self.source_decisions.expect(previous) => {
@@ -512,7 +517,11 @@ impl Forwarder {
                     .get(target)
                     .is_some_and(|dti| *dti != 0)
             }) && !frame.dependency.diffs.iter().any(|diff| {
-                self.source_decisions.get(frame.frame.wrapping_sub(*diff)) == Decision::Dropped
+                *diff != 0
+                    && self
+                        .source_decisions
+                        .get(source_frame.wrapping_sub(u64::from(*diff)))
+                        == Decision::Dropped
             });
             if selected {
                 self.selected_inputs.insert(frame.frame);
@@ -527,10 +536,10 @@ impl Forwarder {
                     self.selected_layers.insert(frame.frame, layer);
                 }
                 if integrity {
-                    self.record_source_decision(frame.frame, true);
+                    self.record_source_decision(source_frame, true);
                 }
             } else {
-                self.record_source_decision(frame.frame, false);
+                self.record_source_decision(source_frame, false);
             }
         }
         !self.selected_inputs.is_empty()

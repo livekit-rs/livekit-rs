@@ -1,6 +1,5 @@
-//! Fixed Go SelectorDecisionCache (256 entries / 80 NACK entries). Frame IDs
-//! arrive here as raw DD u16; the native bridge unwraps nearest the last source
-//! frame. Explicit source restart generations remain a separate parser contract.
+//! Go SelectorDecisionCache (256 entries / 80 NACK entries). The ring and
+//! chain expectations use extended frame numbers from the source receiver.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Decision {
     #[default]
@@ -24,7 +23,7 @@ impl Default for Decisions {
     }
 }
 impl Decisions {
-    fn extended(&self, raw: u16) -> u64 {
+    pub fn extended(&self, raw: u16) -> u64 {
         if self.base.is_none() {
             return u64::from(raw);
         }
@@ -45,16 +44,14 @@ impl Decisions {
     }
     // Unlike a frame preceding initialization, an evicted decision must
     // never be allowed to replace the current dependency structure.
-    pub fn evicted(&self, raw: u16) -> bool {
-        let frame = self.extended(raw);
+    pub fn evicted(&self, frame: u64) -> bool {
         self.base.is_some_and(|base| frame >= base)
             && self.last.saturating_sub(frame) >= self.entries.len() as u64
     }
-    pub fn get(&self, raw: u16) -> Decision {
+    pub fn get(&self, frame: u64) -> Decision {
         let Some(base) = self.base else {
             return Decision::Missing;
         };
-        let frame = self.extended(raw);
         if frame < base {
             return Decision::Missing;
         }
@@ -66,15 +63,13 @@ impl Decisions {
         }
         self.entries[self.slot(frame)]
     }
-    pub fn expect(&self, raw: u16) -> bool {
+    pub fn expect(&self, frame: u64) -> bool {
         let Some(base) = self.base else {
             return false;
         };
-        let frame = self.extended(raw);
-        frame >= base && (frame >= self.last || self.last - frame < 256)
+        frame >= base && frame.abs_diff(self.last) < self.entries.len() as u64
     }
-    pub fn add(&mut self, raw: u16, decision: Decision) {
-        let frame = self.extended(raw);
+    pub fn add(&mut self, frame: u64, decision: Decision) {
         let Some(base) = self.base else {
             self.base = Some(frame);
             self.last = frame;
@@ -115,6 +110,17 @@ impl Decisions {
 mod tests {
     use super::*;
     #[test]
+    fn chain_expectations_are_bounded_in_both_directions() {
+        let mut cache = Decisions::default();
+        cache.add(1, Decision::Forwarded);
+        assert!(cache.expect(256));
+        assert!(!cache.expect(257));
+        cache.add(257, Decision::Forwarded);
+        assert!(!cache.expect(1));
+        assert!(cache.expect(2));
+    }
+
+    #[test]
     fn actual_nack_horizon_expires_unknown_and_keeps_late_forwarded_decisions() {
         let mut cache = Decisions::default();
         cache.add(10, Decision::Forwarded);
@@ -135,10 +141,10 @@ mod tests {
     fn dd_raw_wrap_keeps_chain_reference_identity_inside_real_source_window() {
         let mut cache = Decisions::default();
         cache.add(65534, Decision::Forwarded);
-        cache.add(0, Decision::Forwarded);
+        cache.add(cache.extended(0), Decision::Forwarded);
         assert_eq!(cache.get(65535), Decision::Unknown);
         cache.add(65535, Decision::Dropped);
         assert_eq!(cache.get(65535), Decision::Dropped);
-        assert_eq!(cache.get(0), Decision::Forwarded);
+        assert_eq!(cache.get(cache.extended(0)), Decision::Forwarded);
     }
 }

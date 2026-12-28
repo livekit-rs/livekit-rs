@@ -78,10 +78,10 @@ impl Selector {
         if !self.valid && dd.attached.is_none() {
             return None;
         }
-        if self.state.source_decisions.evicted(dd.frame) {
+        if self.state.source_decisions.evicted(parsed.frame) {
             return None;
         }
-        let dropped = self.state.source_decisions.get(dd.frame) == Decision::Dropped;
+        let dropped = self.state.source_decisions.get(parsed.frame) == Decision::Dropped;
         if dropped && !parsed.structure_updated && !parsed.active_targets_updated {
             return None;
         }
@@ -96,7 +96,7 @@ impl Selector {
             self.keyframe = Some(parsed.keyframe);
         }
         if !dropped && self.keyframe != Some(parsed.keyframe) {
-            self.state.record_source_decision(dd.frame, false);
+            self.state.record_source_decision(parsed.frame, false);
             self.valid = false;
             return None;
         }
@@ -124,9 +124,10 @@ impl Selector {
             temporal,
             parsed.integrity && !closed_upgrade,
             dropped,
+            Some(parsed.frame),
         );
         if admitted && closed_upgrade {
-            self.state.record_source_decision(dd.frame, false);
+            self.state.record_source_decision(parsed.frame, false);
         }
         // A rejected packet can break the last usable chain. Update sync
         // before returning, even if the forwarded spatial layer did not move.
@@ -233,6 +234,18 @@ mod original_wrapper_oracle {
         // from that frame must be ignored.
         selector.state.record_source_decision(266, true);
         assert!(selector.select(&key, 0, 0, true, 0, 3000).is_none());
+
+        // A subscriber may miss a full 16-bit cycle while paused. The
+        // receiver still knows this keyframe is new, despite identical bytes.
+        let mut resumed = key;
+        resumed.frame += 65536;
+        resumed.keyframe = resumed.frame;
+        assert!(selector.select(&resumed, 0, 0, true, -1, 9000).is_some());
+        assert_eq!(
+            selector.state.source_decisions.get(65546),
+            Decision::Forwarded
+        );
+        assert!(selector.state.source_decisions.evicted(10));
     }
 
     #[test]
