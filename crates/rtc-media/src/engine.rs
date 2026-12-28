@@ -1116,7 +1116,7 @@ impl MediaEngine {
             events,
             ..
         } = self;
-        let changed = if let Some(t) = transports.get_mut(&tid) {
+        let (rebuild, catch_up) = if let Some(t) = transports.get_mut(&tid) {
             t.drive(now, &**out, io, queue);
             // The boundary needs a peer connection that survives its own drain: a
             // drive that gave the `Rtc` up, or the shutdown drain of
@@ -1132,12 +1132,20 @@ impl MediaEngine {
                     transport: tid,
                 });
             }
-            std::mem::take(&mut t.remote_allocation_dirty) | std::mem::take(&mut t.fec_alloc_due)
+            let catch_up = std::mem::take(&mut t.remote_catch_up_due);
+            (
+                std::mem::take(&mut t.fec_alloc_due),
+                catch_up && t.allocator_deficient && t.bw_override_bps == 0 && t.usable(),
+            )
         } else {
-            false
+            return;
         };
-        if changed {
+        // FEC cost changes require a fresh allocation even if a receiver
+        // probe settled on the same drive.
+        if rebuild {
             self.allocate_transport(tid, now);
+        } else if catch_up {
+            self.catch_up_transport(tid, now);
         }
     }
 

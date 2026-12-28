@@ -2082,6 +2082,10 @@ impl MediaEngine {
         self.update_transport_allocation(tid, now, AllocationPass::Rebuild);
     }
 
+    pub(crate) fn catch_up_transport(&mut self, tid: TransportId, now: Instant) {
+        self.update_transport_allocation(tid, now, AllocationPass::CatchUp);
+    }
+
     fn update_transport_allocation(
         &mut self,
         tid: TransportId,

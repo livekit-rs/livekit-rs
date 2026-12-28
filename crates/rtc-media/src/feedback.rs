@@ -451,7 +451,9 @@ impl Feedback {
         if self.policy.goal_reached() {
             self.finish(rtc, stats, false, now);
         }
-        change.is_some()
+        // During a probe Go defers capacity and allocation decisions until
+        // finalization. An observer transition alone must not rebuild grants.
+        change.is_some() && self.active.is_none()
     }
     fn result(
         active: &Active,
@@ -607,7 +609,7 @@ impl Feedback {
         self.next_poll = Some(now);
         true
     }
-    /// Service on the transport owner, with explicit time and existing bounded drive.
+    /// Return true only when a settled probe allows a layer catch-up pass.
     pub fn service(&mut self, rtc: &mut Rtc, connected: bool, now: Instant) -> bool {
         if self.active.is_none() {
             self.next_poll = None;
@@ -647,7 +649,7 @@ impl Feedback {
             }
             self.active = None;
             self.next_poll = None;
-            return true;
+            return outcome.signal != ProbeSignal::Congesting;
         }
         // Fixed Go sends probe clusters on the video downtracks whose receiver
         // feedback drives the estimate; the REMB-reporting m-line is the owner's
@@ -1043,12 +1045,12 @@ mod tests {
         assert!(f.maybe_start(Some(300_000), true, false, &mut r, now));
         f.service(&mut r, true, now);
         for (index, value) in [400_000, 200_000, 100_000].into_iter().enumerate() {
-            f.estimate(
+            assert!(!f.estimate(
                 value,
                 &[],
                 &mut r,
                 now + Duration::from_millis((index as u64 + 1) * 10),
-            );
+            ));
         }
         assert_eq!(
             f.counters.congestion_events, 1,
@@ -1056,7 +1058,7 @@ mod tests {
              and the frozen observer cannot add another"
         );
         assert_eq!((f.counters.attempts, f.counters.successes), (1, 0));
-        assert!(f.service(&mut r, true, now + Duration::from_secs(1)));
+        assert!(!f.service(&mut r, true, now + Duration::from_secs(1)));
         assert_eq!(
             (
                 f.counters.attempts,
