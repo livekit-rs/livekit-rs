@@ -472,10 +472,8 @@ async fn two_node_remote_join_case(
         .await
         .expect("RTC metadata ACK must follow healthy initial participant store");
     assert_eq!(stored.sid, participant.sid.0);
-    // Cross-node participant Blob provenance through BOTH real PSRPC stream
-    // directions. The entry node is not the owner: the raw unknown subtrees in
-    // the key and blob must survive the relay to the owner room and back, not be
-    // erased by a typed decode/re-encode at either hop.
+    // The relay forwards the original binary request. The owner normalizes
+    // keys and contents before storage and never echoes unknown fields.
     {
         let mut key_raw = pb::DataBlobKey {
             key: Some(pb::data_blob_key::Key::Generic("cross-node-blob".into())),
@@ -525,11 +523,7 @@ async fn two_node_remote_join_case(
             .unwrap()
             .nested("key")
             .unwrap();
-        assert_eq!(
-            resp_key.unknown_wire(),
-            &[0xa0, 0x06, 7],
-            "store response key unknown cohort must survive the relay"
-        );
+        assert!(resp_key.unknown_wire().is_empty());
         assert_eq!(
             resp_key.project::<pb::DataBlobKey>().key,
             Some(pb::data_blob_key::Key::Generic("cross-node-blob".into()))
@@ -540,7 +534,8 @@ async fn two_node_remote_join_case(
             participant_identity: identity.clone(),
             ..Default::default()
         });
-        get.replace_nested("key", Some(&key));
+        // The canonical key must find the same value as the extended key.
+        get.replace_nested("key", Some(&resp_key));
         let mut root = PreservedMessage::from_message(&pb::SignalRequest {
             message: Some(pb::signal_request::Message::GetDataBlobRequest(
                 Default::default(),
@@ -569,20 +564,12 @@ async fn two_node_remote_join_case(
             .unwrap()
             .nested("blob")
             .unwrap();
-        assert_eq!(
-            resp_blob.unknown_wire(),
-            &[0xa8, 0x06, 9],
-            "get response blob unknown cohort must survive the relay"
-        );
+        assert!(resp_blob.unknown_wire().is_empty());
         assert_eq!(
             resp_blob.project::<pb::DataBlob>().contents,
             vec![0, 255, 1]
         );
-        assert_eq!(
-            resp_blob.nested("key").unwrap().unknown_wire(),
-            &[0xa0, 0x06, 7],
-            "get response nested key unknown cohort must survive the relay"
-        );
+        assert!(resp_blob.nested("key").unwrap().unknown_wire().is_empty());
     }
     // These live signal observations precede the helper's genuine public
     // RemoveParticipant, which intentionally retires this exact owner.

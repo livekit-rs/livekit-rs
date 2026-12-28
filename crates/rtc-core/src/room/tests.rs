@@ -5346,6 +5346,7 @@ fn participant_blob_store_get_is_private_state_without_publish_or_subscribe_gran
     let (mut r, now) = room();
     Arc::make_mut(&mut r.policy).enable_participant_data_blob = true;
     let mut a = params("blob-a", 18, false);
+    a.grants.video.can_update_own_metadata = Some(true);
     a.grants.video.can_publish_data = Some(false);
     a.grants.video.can_subscribe = Some(false);
     a.grants.video.can_publish = Some(false);
@@ -5403,6 +5404,7 @@ fn participant_blob_hidden_publisher_is_visible_only_to_its_own_session() {
     Arc::make_mut(&mut r.policy).enable_participant_data_blob = true;
     let mut publisher = params("hidden", 18, false);
     publisher.grants.video.hidden = true;
+    publisher.grants.video.can_update_own_metadata = Some(true);
     let owner = r.join(publisher, now).unwrap();
     let other = r.join(params("other", 18, false), now).unwrap();
     let key = DataBlobKey::generic("private".into());
@@ -5441,6 +5443,29 @@ fn participant_blob_hidden_publisher_is_visible_only_to_its_own_session() {
         [Effect::Signal { to, event: SignalEvent::DataBlobRetrieved {
             request_id: 2, blob: actual
         } }] if to == &owner.sid && actual == &blob
+    ));
+}
+
+#[test]
+fn participant_blob_requires_metadata_permission_before_payload_validation() {
+    let (mut r, now) = room();
+    Arc::make_mut(&mut r.policy).enable_participant_data_blob = true;
+    let a = r.join(params("no-write", 18, false), now).unwrap();
+    r.take_effects();
+    r.handle_request(
+        &a.sid,
+        a.generation,
+        SessionRequest::StoreDataBlob {
+            request_id: 1,
+            blob: None,
+        },
+        now,
+    );
+    assert!(matches!(
+        r.take_effects().as_slice(),
+        [Effect::Signal { event: SignalEvent::RequestResponse {
+            outcome: RequestOutcome::NotAllowed, message, ..
+        }, .. }] if message == "does not have permission to update own metadata"
     ));
 }
 
@@ -5495,12 +5520,14 @@ fn participant_blob_disabled_store_does_not_disable_get_validation_or_lookup() {
 }
 
 #[test]
-fn participant_blob_overwrite_quota_includes_old_value_and_rejected_write_keeps_content() {
+fn participant_blob_overwrite_quota_excludes_old_value_and_rejected_write_keeps_content() {
     let (mut r, now) = room();
     let policy = Arc::make_mut(&mut r.policy);
     policy.enable_participant_data_blob = true;
     policy.max_data_blob_size = 5;
-    let a = r.join(params("blob-a", 18, false), now).unwrap();
+    let mut writer = params("blob-a", 18, false);
+    writer.grants.video.can_update_own_metadata = Some(true);
+    let a = r.join(writer, now).unwrap();
     r.take_effects();
     let key = DataBlobKey::generic("x".into());
     let first = DataBlob {
@@ -5524,6 +5551,29 @@ fn participant_blob_overwrite_quota_includes_old_value_and_rejected_write_keeps_
             ..
         }]
     ));
+    let mut extended = key.clone();
+    extended.identity_extensions = vec![vec![1]];
+    extended.wire = Some(vec![0xa0, 6, 1]);
+    let replacement = DataBlob {
+        key: Some(extended.clone()),
+        contents: vec![3, 4, 5, 6],
+        wire: Some(vec![0xa0, 6, 2]),
+    };
+    r.handle_request(
+        &a.sid,
+        a.generation,
+        SessionRequest::StoreDataBlob {
+            request_id: 4,
+            blob: Some(replacement),
+        },
+        now,
+    );
+    assert!(matches!(
+        r.take_effects().as_slice(),
+        [Effect::Signal { event: SignalEvent::DataBlobStored { key: stored, .. }, .. }]
+            if stored == &key && stored.wire.is_none()
+    ));
+    assert_eq!(r.participants[&a.sid].data_blobs.len(), 1);
     r.handle_request(
         &a.sid,
         a.generation,
@@ -5532,7 +5582,7 @@ fn participant_blob_overwrite_quota_includes_old_value_and_rejected_write_keeps_
             blob: Some(DataBlob {
                 wire: None,
                 key: Some(key.clone()),
-                contents: vec![3, 4],
+                contents: vec![0; 5],
             }),
         },
         now,
@@ -5546,12 +5596,12 @@ fn participant_blob_overwrite_quota_includes_old_value_and_rejected_write_keeps_
         SessionRequest::GetDataBlob {
             request_id: 3,
             participant_identity: Identity("blob-a".into()),
-            key: Some(key),
+            key: Some(extended),
         },
         now,
     );
     assert!(
-        matches!(r.take_effects().as_slice(), [Effect::Signal { event: SignalEvent::DataBlobRetrieved { blob, .. }, .. }] if blob == &first)
+        matches!(r.take_effects().as_slice(), [Effect::Signal { event: SignalEvent::DataBlobRetrieved { blob, .. }, .. }] if blob.contents == [3, 4, 5, 6] && blob.wire.is_none() && blob.key.as_ref() == Some(&key))
     );
 }
 
@@ -5561,7 +5611,9 @@ fn participant_blob_utf8_signed_key_limit_validation_order_and_new_generation() 
     let policy = Arc::make_mut(&mut r.policy);
     policy.enable_participant_data_blob = true;
     policy.max_data_blob_key_length = 2;
-    let a = r.join(params("blob-a", 18, false), now).unwrap();
+    let mut writer = params("blob-a", 18, false);
+    writer.grants.video.can_update_own_metadata = Some(true);
+    let a = r.join(writer, now).unwrap();
     r.take_effects();
     let request = || SessionRequest::StoreDataBlob {
         request_id: 1,

@@ -17,14 +17,30 @@ impl Room {
             invalid(self, RequestOutcome::NotAllowed, "data blob not enabled");
             return;
         }
-        let Some(blob) = blob else {
+        let Some(p) = self.participants.get_mut(sid) else {
+            return;
+        };
+        if !p.info.permission.can_update_metadata {
+            invalid(
+                self,
+                RequestOutcome::NotAllowed,
+                "does not have permission to update own metadata",
+            );
+            return;
+        }
+        let Some(mut blob) = blob else {
             invalid(self, RequestOutcome::InvalidRequest, "data blob is invalid");
             return;
         };
-        let Some(key) = blob.key.as_ref() else {
+        // The owner discards unknown protobuf fields at every depth. Neither
+        // the stored value nor its key may retain unmetered wire payloads.
+        blob.wire = None;
+        let Some(key) = blob.key.as_mut() else {
             invalid(self, RequestOutcome::InvalidRequest, "data blob is invalid");
             return;
         };
+        key.identity_extensions = Vec::new();
+        key.wire = None;
         let key_len = key.identifying_len();
         if key_len == 0
             || (self.policy.max_data_blob_key_length != 0
@@ -52,15 +68,16 @@ impl Room {
             invalid(self, RequestOutcome::InvalidRequest, "data blob is empty");
             return;
         }
-        let Some(p) = self.participants.get_mut(sid) else {
-            return;
-        };
-        // Source intentionally includes the OLD entry when checking replacement.
-        // Go casts accumulated int to uint32 before comparing this uint32 limit.
-        let total = p.data_blobs.iter().fold(0usize, |sum, old| {
-            sum.wrapping_add(old.key.as_ref().map_or(0, DataBlobKey::identifying_len))
-                .wrapping_add(old.contents.len())
-        });
+        // CanAddDataBlob charges the resulting set, excluding the old value
+        // of this key. A rejected replacement must leave that value intact.
+        let total = p
+            .data_blobs
+            .iter()
+            .filter(|old| old.key.as_ref() != Some(key))
+            .fold(0usize, |sum, old| {
+                sum.wrapping_add(old.key.as_ref().map_or(0, DataBlobKey::identifying_len))
+                    .wrapping_add(old.contents.len())
+            });
         let total = total
             .wrapping_add(key_len)
             .wrapping_add(blob.contents.len()) as u32;
@@ -103,6 +120,7 @@ impl Room {
             );
             return;
         };
+        let key = DataBlobKey::known(key.value);
         // Get is deliberately NOT gated by enable_participant_data_blob, publish,
         // subscribe or data-publish grants. The room session already authorized it.
         // Match Room.onGetDataBlob before looking up the blob. A hidden
