@@ -1370,6 +1370,15 @@ fn update_media(
         .into_iter()
         .filter_map(|p| config.sdp_match_remote(p, m.direction()))
         .collect();
+    // Generic NACK and RTX are independent. A PLI-only feedback line
+    // does not authorize packet retransmission.
+    media.video_nack_pts = pts.iter().copied().filter(|pt| {
+        config.params().iter().any(|p| {
+            p.pt() == *pt && p.spec().codec.is_video() && p.fb_nack()
+        }) && m.attrs.iter().any(|a| matches!(a,
+            MediaAttribute::RtcpFb { pt: target, value } if target == pt && value == "nack"
+        ))
+    }).collect();
     media.set_remote_pts(pts);
 
     let mut remote_extmap = ExtensionMap::empty();
@@ -1413,6 +1422,12 @@ fn update_media(
         return;
     }
 
+    let video = media.kind() == crate::media::MediaKind::Video;
+    if video {
+        // Re-negotiation also affects previously learned simulcast SSRCs.
+        streams.update_video_nack(media.mid(), !media.video_nack_pts.is_empty());
+    }
+
     // Only use pre-communicated SSRC if we are running without simulcast.
     // We found a bug in FF where the order of the simulcast lines does not
     // correspond to the order of the simulcast declarations. In this case
@@ -1432,9 +1447,12 @@ fn update_media(
             .find(|r| r.repairs == Some(i.ssrc))
             .map(|r| r.ssrc);
 
-        // If remote communicated a main a=ssrc, but no RTX, we will not send nacks.
         let midrid = MidRid(media.mid(), None);
-        let suppress_nack = repair_ssrc.is_none();
+        let suppress_nack = if video {
+            media.video_nack_pts.is_empty()
+        } else {
+            repair_ssrc.is_none()
+        };
         streams.expect_stream_rx(i.ssrc, repair_ssrc, midrid, suppress_nack);
     }
 }

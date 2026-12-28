@@ -327,8 +327,11 @@ impl Streams {
             }
         }
 
-        // If we don't have an RTX PT configured, we don't want NACK.
-        let suppress_nack = payload.resend.is_none();
+        let suppress_nack = if payload.spec().codec.is_video() {
+            media.video_nack_pts.is_empty()
+        } else {
+            payload.resend.is_none()
+        };
 
         // If stream already exists, this might only "fill in" the RTX.
         self.expect_stream_rx(ssrc_main, rtx, midrid, suppress_nack);
@@ -515,7 +518,15 @@ impl Streams {
                 stream.create_rr_and_update(now, sender_ssrc, feedback);
             }
 
-            if do_nack {
+            // One m-line can switch between codecs with different feedback
+            // capabilities. Check the received primary PT, not the RTX PT.
+            if do_nack && stream.nack_enabled() && stream.received_pt().is_none_or(|pt| {
+                medias.iter().find(|m| m.mid() == stream.mid()).is_none_or(|m| {
+                    m.kind() != crate::media::MediaKind::Video
+                        || m.remote_pts().is_empty()
+                        || m.video_nack_pts.contains(&pt)
+                })
+            }) {
                 stream.maybe_create_nack(sender_ssrc, feedback);
             }
 
@@ -827,6 +838,13 @@ impl Streams {
         self.streams_rx
             .values()
             .find(|s| s.ssrc() == ssrc || s.rtx() == Some(ssrc))
+    }
+
+    pub(crate) fn update_video_nack(&mut self, mid: Mid, enabled: bool) {
+        self.any_nack_active = None;
+        for stream in self.streams_rx_by_mid(mid) {
+            stream.suppress_nack(!enabled);
+        }
     }
 
     pub(crate) fn any_nack_enabled(&mut self) -> bool {

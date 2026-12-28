@@ -108,6 +108,7 @@ pub struct Media {
     remote_pts: Vec<Pt>,
     // Primary payload types whose RTX association was accepted on this m-line.
     pub(crate) remote_rtx: Vec<Pt>,
+    pub(crate) video_nack_pts: Vec<Pt>,
 
     /// Set when this m-line has been stopped via
     /// [`SdpApi::stop_media`](crate::change::SdpApi::stop_media) or
@@ -765,6 +766,7 @@ impl Default for Media {
             kind: MediaKind::Video,
             remote_pts: vec![],
             remote_rtx: vec![],
+            video_nack_pts: vec![],
             stopped: false,
             remote_exts: ExtensionMap::empty(),
             remote_created: false,

@@ -3278,6 +3278,92 @@ fn peer_stats_native_cancel_is_consumed_even_without_a_capacity_change() {
     );
 }
 
+#[test]
+fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
+    use crate::net::Datagram;
+    use str0m::media::{Frequency, MediaTime};
+    use str0m::net::{Protocol, Receive};
+    use str0m::{Candidate, Input, Output};
+
+    for enabled in [false, true] {
+        let start = Instant::now();
+        let mut e = engine(start);
+        e.cfg.enabled_codecs.push(CodecSpec {
+            mime: "video/vp8".into(),
+            fmtp_line: String::new(),
+        });
+        let tid = transport(&mut e, PcRole::Single, start);
+        let packets = PacketQueue::default();
+        e.out = Box::new(packets.clone());
+        let server = "127.0.0.1:9401".parse().unwrap();
+        let client = "127.0.0.1:9402".parse().unwrap();
+        let t = e.transports.get_mut(&tid).unwrap();
+        let candidate = t.rtc.add_local_candidate(Candidate::host(server, "udp").unwrap())
+            .unwrap().clone();
+        t.candidates.push(candidate);
+        let mut builder = Rtc::builder()
+            .set_crypto_provider(rtc_crypto::provider().into())
+            .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+            .clear_codecs();
+        builder.codec_config().add_config(
+            96.into(), None, str0m::format::Codec::Vp8,
+            Frequency::NINETY_KHZ, None, Default::default(),
+        );
+        for param in builder.codec_config().iter_mut() {
+            param.set_fb_nack(enabled);
+        }
+        let mut peer = builder.build(start);
+        peer.add_local_candidate(Candidate::host(client, "udp").unwrap());
+        let mid = published_mid(&offer(&mut e, &mut peer, tid, start, |change| {
+            change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        }));
+        e.bind_track(tid, &mid.to_string(), TrackSid::from("TR_vp8_nack"), start);
+        let mut dropped = None;
+        let mut recovered = false;
+        for tick in 0..800u64 {
+            let now = start + Duration::from_millis(tick);
+            peer.handle_input(Input::Timeout(now)).unwrap();
+            if peer.is_connected() && tick % 20 == 0 {
+                let mut frame = vec![0u8; 64];
+                frame[..10].copy_from_slice(&[0x10, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]);
+                peer.writer(mid).unwrap().write(
+                    96.into(), now, MediaTime::new(tick * 90, Frequency::NINETY_KHZ), frame,
+                ).unwrap();
+            }
+            loop {
+                match peer.poll_output().unwrap() {
+                    Output::Transmit(packet) => {
+                        let data = &packet.contents;
+                        if tick >= 400 && data.len() >= 12 && data[0] >> 6 == 2 && data[1] & 127 == 96 {
+                            let seq = u16::from_be_bytes([data[2], data[3]]);
+                            if dropped.is_none() {
+                                dropped = Some(seq);
+                                continue;
+                            }
+                            recovered |= dropped == Some(seq);
+                        }
+                        e.handle_datagram(Datagram {
+                            transport: tid, proto: Proto::Udp, source: client,
+                            destination: server, data, received_at: now,
+                        });
+                    }
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+            e.handle_timeout(now);
+            for bytes in packets.0.lock().unwrap().drain(..) {
+                peer.handle_input(Input::Receive(
+                    now, Receive::new(Protocol::Udp, server, client, &bytes).unwrap(),
+                )).unwrap();
+            }
+        }
+        assert!(dropped.is_some());
+        assert_eq!(e.transports[&tid].rtc.media_traffic_stats().nacks_sent > 0, enabled);
+        assert_eq!(recovered, enabled);
+    }
+}
+
 fn encrypted_probe_fixture(start: Instant) -> (MediaEngine, TransportId, Rtc) {
     use crate::net::Datagram;
     use str0m::net::{Protocol, Receive};

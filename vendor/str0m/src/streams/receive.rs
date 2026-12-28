@@ -887,6 +887,10 @@ impl StreamRx {
         }
     }
 
+    pub(crate) fn received_pt(&self) -> Option<Pt> {
+        self.last_clock_rate.map(|(pt, _)| pt)
+    }
+
     pub(crate) fn nack_enabled(&self) -> bool {
         // Deliberately don't look at RTX is_some() here, since when using dynamic SSRC, we might need
         // to send NACK before discovering the remote RTX.
