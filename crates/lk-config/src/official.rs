@@ -1065,10 +1065,10 @@ yaml_struct! { WebHookConfig => "webhook.WebHookConfig" {
     resource_url_notifier: ResourceUrlNotifierConfig = ResourceUrlNotifierConfig::default(),
     filter_params: FilterParams = FilterParams::default(),
     /// `WebHookConfig.BlockPrivateAddresses` (protocol `webhook/notifier.go:36`): refuse every
-    /// loopback, private and reserved destination at dial time. Declared last, as it is there.
-    /// Its siblings `blocked_cidrs` and `allowed_cidrs` are `[]string`, so Go generates no flag
-    /// for them (`pkg/config/config.go:1033-1035`) and this tree does not accept them yet.
+    /// loopback, private and reserved destination at dial time.
     block_private_addresses: bool = false,
+    blocked_cidrs: Vec<String> = Vec::new(),
+    allowed_cidrs: Vec<String> = Vec::new(),
 }}
 
 yaml_struct! { UrlNotifierConfig => "webhook.URLNotifierConfig" {

@@ -966,6 +966,26 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn cidr_exception_delivers_to_the_permitted_receiver() {
+        let (url, hits, _) = plain_sink(200).await;
+        let guard =
+            DialGuard::configured(true, &["127.0.0.0/8".into()], &["127.0.0.1/32".into()]).unwrap();
+        let (plain, https) =
+            crate::webhook::WebhookNotifier::attempt_clients(guard.clone()).unwrap();
+        let outcome = deliver_with_https(
+            &plain,
+            &https,
+            &url,
+            "signed",
+            Bytes::from_static(b"{}"),
+            guard,
+        )
+        .await;
+        assert_eq!(outcome, DeliveryOutcome::Delivered(200));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
     /// The control half, which is also the default: the same sink on the same code path is reached
     /// once, signed, when the leaf is unset. Enabling the guard is the only thing that changed the
     /// outcome above.

@@ -970,6 +970,8 @@ pub struct WebhookConfig {
     /// `webhook.WebHookConfig.BlockPrivateAddresses`: refuse loopback, private and reserved
     /// destinations when a webhook dials them.
     pub block_private_addresses: bool,
+    pub blocked_cidrs: Vec<String>,
+    pub allowed_cidrs: Vec<String>,
 }
 
 /// A zero/`None` limit is unlimited, so the derived default gates nothing; a negative signed limit

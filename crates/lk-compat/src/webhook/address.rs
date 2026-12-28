@@ -97,12 +97,12 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
 
 fn in_v4(ip: Ipv4Addr, net: Ipv4Addr, bits: u8) -> bool {
     let shift = 32u32.saturating_sub(u32::from(bits));
-    u32::from(ip) >> shift == u32::from(net) >> shift
+    bits == 0 || u32::from(ip) >> shift == u32::from(net) >> shift
 }
 
 fn in_v6(ip: Ipv6Addr, net: Ipv6Addr, bits: u8) -> bool {
     let shift = 128u32.saturating_sub(u32::from(bits));
-    u128::from(ip) >> shift == u128::from(net) >> shift
+    bits == 0 || u128::from(ip) >> shift == u128::from(net) >> shift
 }
 
 /// The refusal the baseline produces for one dial target: the sentinel text plus the address it
@@ -114,26 +114,128 @@ pub fn blocked_error(addr: SocketAddr) -> io::Error {
     )
 }
 
-/// The policy itself, which is a single config leaf. `OFF` builds the clients the notifier used
-/// before the leaf existed, byte for byte the same construction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Prefix(IpAddr, u8);
+
+impl Prefix {
+    fn parse(key: &str, raw: &str) -> Result<Self, String> {
+        let invalid = || format!("invalid webhook {key} entry {raw:?}: invalid CIDR prefix");
+        let (address, width) = raw.split_once('/').ok_or_else(invalid)?;
+        let ip = address.parse::<IpAddr>().map_err(|_| invalid())?;
+        let bits = width.parse::<u8>().map_err(|_| invalid())?;
+        if bits.to_string() != width || bits > if ip.is_ipv4() { 32 } else { 128 } {
+            return Err(invalid());
+        }
+        if let IpAddr::V6(v6) = ip
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            let bits = bits.checked_sub(96).ok_or_else(|| format!(
+                "invalid webhook {key} entry {raw:?}: an IPv4-mapped prefix needs at least 96 bits"
+            ))?;
+            return Ok(Self(IpAddr::V4(v4), bits));
+        }
+        Ok(Self(ip, bits))
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        match (ip, self.0) {
+            (IpAddr::V4(ip), IpAddr::V4(net)) => in_v4(ip, net, self.1),
+            (IpAddr::V6(ip), IpAddr::V6(net)) => in_v6(ip, net, self.1),
+            _ => false,
+        }
+    }
+}
+
+fn embedded_ipv4(ip: IpAddr) -> Option<IpAddr> {
+    let IpAddr::V6(v6) = ip else { return None };
+    let bytes = v6.octets();
+    let offset =
+        if bytes[..12] == [0; 12] || bytes[..12] == [0, 100, 255, 155, 0, 0, 0, 0, 0, 0, 0, 0] {
+            12
+        } else if bytes[..2] == [0x20, 0x02] {
+            2
+        } else {
+            return None;
+        };
+    Some(IpAddr::V4(Ipv4Addr::new(
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    )))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DialGuard {
-    enabled: bool,
+    private: bool,
+    blocked: Option<Arc<[Prefix]>>,
+    allowed: Option<Arc<[Prefix]>>,
 }
 
 impl DialGuard {
-    pub(crate) const OFF: Self = Self { enabled: false };
+    pub(crate) const OFF: Self = Self::new(false);
 
-    pub(crate) const fn new(enabled: bool) -> Self {
-        Self { enabled }
+    pub(crate) const fn new(private: bool) -> Self {
+        Self {
+            private,
+            blocked: None,
+            allowed: None,
+        }
     }
 
-    pub(crate) const fn is_active(&self) -> bool {
-        self.enabled
+    pub(crate) fn configured(
+        private: bool,
+        blocked: &[String],
+        allowed: &[String],
+    ) -> Result<Self, String> {
+        // DefaultNotifier installs no dial control for an allow list alone.
+        if !private && blocked.is_empty() {
+            return Ok(Self::OFF);
+        }
+        let parse = |key: &str, entries: &[String]| {
+            entries
+                .iter()
+                .map(|s| Prefix::parse(key, s))
+                .collect::<Result<Arc<[_]>, _>>()
+        };
+        Ok(Self {
+            private,
+            blocked: Some(parse("blocked_cidrs", blocked)?),
+            allowed: Some(parse("allowed_cidrs", allowed)?),
+        })
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.private || self.blocked.is_some()
     }
 
     fn check(&self, addr: SocketAddr) -> Result<(), io::Error> {
-        if self.enabled && is_blocked_ip(addr.ip()) {
+        if !self.is_active() {
+            return Ok(());
+        }
+        let ip = addr.ip().to_canonical();
+        if self
+            .allowed
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|net| net.contains(ip))
+        {
+            return Ok(());
+        }
+        // Only denials extend to IPv4 embedded in transition addresses.
+        let blocked = |ip| {
+            self.blocked
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|net| net.contains(ip))
+        };
+        if matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0)
+            || (self.private && is_blocked_ip(ip))
+            || blocked(ip)
+            || embedded_ipv4(ip).is_some_and(blocked)
+        {
             return Err(blocked_error(addr));
         }
         Ok(())
@@ -141,10 +243,10 @@ impl DialGuard {
 
     /// The connector policy for the HTTPS-and-plain client the notifier delivers with.
     pub(crate) fn dial_check(&self) -> Option<rtc_tls::http::DialCheck> {
-        if !self.enabled {
+        if !self.is_active() {
             return None;
         }
-        let guard = *self;
+        let guard = self.clone();
         Some(Arc::new(move |addr: SocketAddr| guard.check(addr)))
     }
 
@@ -154,7 +256,7 @@ impl DialGuard {
     /// has to be applied; the connector-side guard in `rtc_tls` carries the same check for the
     /// leg the notifier actually delivers on.
     pub(crate) fn refuse_literal(&self, raw: &str) -> Option<String> {
-        if !self.enabled {
+        if !self.is_active() {
             return None;
         }
         let parsed = reqwest::Url::parse(raw).ok()?;
@@ -177,10 +279,11 @@ impl DialGuard {
 /// would have dialed. Answers the policy refuses are dropped and the rest are dialled in order,
 /// which is the baseline's behaviour when a name has both a refused and a permitted address
 /// (`net.Dialer` walks them serially and only reports the refusal if none can be reached).
-pub(crate) struct GuardedResolver;
+pub(crate) struct GuardedResolver(pub(crate) DialGuard);
 
 impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let guard = self.0.clone();
         let host = name.as_str().to_owned();
         Box::pin(async move {
             let resolved = tokio::task::spawn_blocking(move || {
@@ -194,8 +297,8 @@ impl Resolve for GuardedResolver {
             let mut allowed: Vec<SocketAddr> = Vec::with_capacity(resolved.len());
             let mut refused: Option<io::Error> = None;
             for addr in resolved {
-                if is_blocked_ip(addr.ip()) {
-                    refused.get_or_insert_with(|| blocked_error(addr));
+                if let Err(error) = guard.check(addr) {
+                    refused.get_or_insert(error);
                 } else {
                     allowed.push(addr);
                 }
@@ -325,6 +428,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cidr_exceptions_match_the_dial_target_and_only_blocks_extend_to_embedded_v4() {
+        let guard = DialGuard::configured(
+            false,
+            &["::ffff:192.0.2.0/120".into(), "2001:db8::/32".into()],
+            &["192.0.2.1/32".into()],
+        )
+        .unwrap();
+        for addr in [
+            "192.0.2.2:80",
+            "[::ffff:192.0.2.2]:80",
+            "[2001:db8::1]:80",
+            "[64:ff9b::c000:201]:80",
+            "[2002:c000:201::]:80",
+            "[::c000:201]:80",
+        ] {
+            assert!(guard.check(addr.parse().unwrap()).is_err(), "{addr}");
+        }
+        for addr in ["192.0.2.1:80", "[::ffff:192.0.2.1]:80", "127.0.0.1:80"] {
+            guard.check(addr.parse().unwrap()).unwrap();
+        }
+        let all = DialGuard::configured(false, &["0.0.0.0/0".into(), "::/0".into()], &[]).unwrap();
+        assert!(all.check("127.0.0.1:80".parse().unwrap()).is_err());
+        assert!(all.check("[::1]:80".parse().unwrap()).is_err());
+        assert!(DialGuard::configured(false, &["::ffff:192.0.2.1/95".into()], &[]).is_err());
+        assert!(DialGuard::configured(true, &[], &["bad".into()]).is_err());
+        assert_eq!(
+            DialGuard::configured(false, &[], &["bad".into()]).unwrap(),
+            DialGuard::OFF
+        );
+    }
+
     /// With the leaf unset the guard hands out no connector policy and refuses no literal, so the
     /// notifier builds and uses the clients it had before the leaf existed (`webhook/notifier.go:88`
     /// only builds a dial control for a configured guard).
@@ -387,7 +522,7 @@ mod tests {
     #[tokio::test]
     async fn a_name_with_only_refused_answers_is_not_dialled() {
         let name = Name::from_str("localhost").expect("a resolvable name");
-        let error = GuardedResolver
+        let error = GuardedResolver(DialGuard::new(true))
             .resolve(name)
             .await
             .err()

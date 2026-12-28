@@ -827,6 +827,8 @@ pub(crate) fn to_server_config(
         max_age: PolicyDuration::from_nanos(w.resource_url_notifier.max_age.nanos()),
         max_depth: w.resource_url_notifier.max_depth,
         block_private_addresses: w.block_private_addresses,
+        blocked_cidrs: w.blocked_cidrs.clone(),
+        allowed_cidrs: w.allowed_cidrs.clone(),
     };
 
     // --- limits

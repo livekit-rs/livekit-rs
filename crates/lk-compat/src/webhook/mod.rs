@@ -77,6 +77,8 @@ pub const REQUEST_TOTAL: Option<Duration> = Some(Duration::from_secs(10));
 pub enum WebhookError {
     #[error("api_key is required to use webhooks")]
     MissingApiKey,
+    #[error("{0}")]
+    InvalidCidr(String),
     #[error("invalid webhook URL {url:?}: {reason}")]
     InvalidUrl { url: String, reason: String },
     #[error("webhook notifier must be created inside a tokio runtime")]
@@ -212,8 +214,13 @@ impl WebhookNotifier {
             runtime =
                 Some(tokio::runtime::Handle::try_current().map_err(|_| WebhookError::NoRuntime)?);
         }
-        let guard = address::DialGuard::new(config.block_private_addresses);
-        let (client, https_client) = Self::attempt_clients(guard)?;
+        let guard = address::DialGuard::configured(
+            config.block_private_addresses,
+            &config.blocked_cidrs,
+            &config.allowed_cidrs,
+        )
+        .map_err(WebhookError::InvalidCidr)?;
+        let (client, https_client) = Self::attempt_clients(guard.clone())?;
         let urls = config
             .urls
             .iter()
@@ -286,7 +293,7 @@ impl WebhookNotifier {
         }
         if guard.is_active() {
             builder = builder
-                .dns_resolver(address::GuardedResolver)
+                .dns_resolver(address::GuardedResolver(guard.clone()))
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy();
         }
@@ -570,7 +577,7 @@ impl Inner {
             url,
             &jwt,
             item.body.clone(),
-            self.guard,
+            self.guard.clone(),
         )
         .await
         {

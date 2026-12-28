@@ -473,3 +473,14 @@ fn webhook_block_private_addresses_defaults_false_and_reaches_the_carrier_from_e
         "C98D-31 an env name without the group prefix must bind to nothing"
     );
 }
+
+#[test]
+fn webhook_cidr_lists_reach_the_runtime_without_enabling_private_filtering() {
+    let config = webhook(
+        &yaml("webhook:\n  blocked_cidrs: ['192.0.2.0/24', '2001:db8::/32']\n  allowed_cidrs: ['192.0.2.5/32']\n"),
+        &Env::default(),
+    );
+    assert_eq!(config.blocked_cidrs, ["192.0.2.0/24", "2001:db8::/32"]);
+    assert_eq!(config.allowed_cidrs, ["192.0.2.5/32"]);
+    assert!(!config.block_private_addresses);
+}
