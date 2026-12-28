@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -10,10 +11,21 @@ use super::rtx_cache_buf::EvictingBuffer;
 const RTX_CACHE_SIZE_QUANTIZER: usize = 25;
 const RTX_CACHE_QUANTIZE_SLOTS: usize = DATAGRAM_MAX_PACKET_SIZE / RTX_CACHE_SIZE_QUANTIZER;
 
+// Primary-SSRC probing consumes wire sequence numbers but no repair slots.
+// Each contiguous burst needs only one range, regardless of its byte count.
+#[derive(Debug)]
+struct PaddingRun {
+    first: u64,
+    last: u64,
+    skipped: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct RtxCache {
     // Data, new additions here probably need to be cleared in [`clear`].
     packet_by_seq_no: EvictingBuffer<RtpPacket>,
+    padding: VecDeque<PaddingRun>,
+    retired_through: Option<u64>,
 
     // Technically we want [Option<SeqNo>; X] to indicate the absence of
     // a SeqNo. However We can half the storage space by using the sentinel
@@ -25,6 +37,8 @@ impl RtxCache {
     pub fn new(max_packet_count: usize, max_packet_age: Duration) -> Self {
         Self {
             packet_by_seq_no: EvictingBuffer::new(10, max_packet_age, max_packet_count),
+            padding: VecDeque::new(),
+            retired_through: None,
             seq_no_by_quantized_size: [SeqNo::MAX; RTX_CACHE_QUANTIZE_SLOTS],
         }
     }
@@ -33,21 +47,78 @@ impl RtxCache {
         self.packet_by_seq_no.max_size()
     }
 
+    pub fn exclude_primary_padding(&mut self, seq: u64) {
+        let Some(head) = self.last_cached_seq_no() else {
+            return;
+        };
+        if seq <= *head {
+            return;
+        }
+        if let Some(run) = self.padding.back_mut() {
+            if seq == run.last + 1 {
+                run.last = seq;
+                run.skipped += 1;
+                return;
+            }
+        }
+        let skipped = self.padding.back().map_or(1, |run| run.skipped + 1);
+        self.padding.push_back(PaddingRun {
+            first: seq,
+            last: seq,
+            skipped,
+        });
+        // Distinct bursts are separated by at least one non-padding slot.
+        // Keep a preceding range so its offset still covers the oldest media.
+        if self.padding.len() > self.capacity().max(1).saturating_add(1) {
+            self.retired_through = self.padding.pop_front().map(|run| run.last);
+        }
+    }
+
+    pub fn media_position(&self, seq: u64) -> Option<u64> {
+        let Some(latest) = self.padding.back() else {
+            return Some(seq);
+        };
+        if seq > latest.last {
+            return Some(seq - latest.skipped);
+        }
+        if self.retired_through.is_some_and(|end| seq <= end) {
+            return None;
+        }
+        let index = self.padding.partition_point(|run| run.first <= seq);
+        if index == 0 {
+            let first = &self.padding[0];
+            let offset = first.skipped - (first.last - first.first + 1);
+            return seq.checked_sub(offset);
+        }
+        let run = &self.padding[index - 1];
+        (seq > run.last).then(|| seq - run.skipped)
+    }
+
     pub fn cache_sent_packet(&mut self, packet: RtpPacket, now: Instant) {
         assert!(packet.nackable);
-        let seq_no = packet.seq_no;
+        let Some(position) = self.media_position(*packet.seq_no) else {
+            return;
+        };
         let quantized_size = packet.payload.len() / RTX_CACHE_SIZE_QUANTIZER;
-        self.packet_by_seq_no.push(*seq_no, now, packet);
-        self.seq_no_by_quantized_size[quantized_size] = seq_no;
+        self.packet_by_seq_no.push(position, now, packet);
+        self.seq_no_by_quantized_size[quantized_size] = position.into();
         self.remove_old_packets(now);
     }
 
     pub fn last_cached_seq_no(&self) -> Option<SeqNo> {
-        Some(self.packet_by_seq_no.highest_position()?.into())
+        let highest = self.packet_by_seq_no.highest_position()?;
+        let head = self
+            .padding
+            .back()
+            .map_or(highest, |run| (highest + run.skipped).max(run.last));
+        Some(head.into())
     }
 
     pub fn get_cached_packet_by_seq_no(&mut self, seq_no: SeqNo) -> Option<&mut RtpPacket> {
-        self.packet_by_seq_no.get_mut(*seq_no)
+        let position = self.media_position(*seq_no)?;
+        self.packet_by_seq_no
+            .get_mut(position)
+            .filter(|pkt| pkt.seq_no == seq_no)
     }
 
     pub fn get_cached_packet_smaller_than(&mut self, max_size: usize) -> Option<&mut RtpPacket> {
@@ -59,7 +130,7 @@ impl RtxCache {
             .filter(|seq_no| !seq_no.is_max())
             .find(|seq_no| self.packet_by_seq_no.contains(***seq_no))?;
 
-        self.get_cached_packet_by_seq_no(*seq_no)
+        self.packet_by_seq_no.get_mut(**seq_no)
     }
 
     fn remove_old_packets(&mut self, now: Instant) {
@@ -73,6 +144,8 @@ impl RtxCache {
 
     pub(crate) fn clear(&mut self) {
         self.packet_by_seq_no.clear();
+        self.padding.clear();
+        self.retired_through = None;
         self.seq_no_by_quantized_size = [SeqNo::MAX; RTX_CACHE_QUANTIZE_SLOTS];
     }
 }
@@ -100,6 +173,28 @@ mod test {
             last_sender_info: None,
             nackable: true,
         }
+    }
+
+    #[test]
+    fn sparse_padding_offsets_retire_without_aliasing_media_or_surviving_reset() {
+        let now = Instant::now();
+        let mut cache = RtxCache::new(2, Duration::MAX);
+        for seq in (100u64..=130).step_by(3) {
+            cache.cache_sent_packet(packet(now, seq, seq), now);
+            cache.exclude_primary_padding(seq + 1);
+            cache.exclude_primary_padding(seq + 2);
+        }
+        assert!(cache.padding.len() <= 3);
+        for seq in 100u64..=132 {
+            assert_eq!(
+                cache.get_cached_packet_by_seq_no(seq.into()).is_some(),
+                matches!(seq, 127 | 130)
+            );
+        }
+        cache.clear();
+        cache.cache_sent_packet(packet(now, 1, 1), now);
+        assert_eq!(cache.media_position(1), Some(1));
+        assert_eq!(cache.last_cached_seq_no(), Some(1.into()));
     }
 
     #[test]

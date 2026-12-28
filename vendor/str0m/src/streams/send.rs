@@ -495,7 +495,12 @@ impl StreamTx {
         meter.stats.generation = self.remote_feedback_generation;
         meter.stats.ssrc = *self.ssrc;
         meter.stats.rtx_ssrc = self.rtx.map(|ssrc| *ssrc);
-        meter.sent(seq, bytes, primary, padding, now);
+        let position = if primary && !padding {
+            self.rtx_cache.media_position(seq).unwrap_or(seq)
+        } else {
+            seq
+        };
+        meter.sent(position, bytes, primary, padding, now);
     }
     pub(crate) fn remote_feedback_stats(&self) -> Option<crate::RemoteFeedbackStats> {
         self.remote_feedback.as_ref().map(|m| m.stats)
@@ -1053,6 +1058,7 @@ impl StreamTx {
         let kind = next.kind;
         let is_retransmission = matches!(kind, NextPacketKind::Resend(_));
         if primary_padding {
+            self.rtx_cache.exclude_primary_padding(*seq_no);
             self.primary_barrier = self.last_rtp_write_seq;
             self.primary_offset += 1;
             self.last_sent_seq_no = seq_no;
@@ -1205,9 +1211,10 @@ impl StreamTx {
                     let slot = if self.is_audio() { 0 } else { 1 };
                     self.rtx_capped[slot] += 1 + self.resends.len() as u64;
                     if let Some(meter) = &mut self.remote_feedback {
-                        meter.unmark_capped(*resend.seq_no, resend.queued_at);
-                        for pending in &self.resends {
-                            meter.unmark_capped(*pending.seq_no, pending.queued_at);
+                        for pending in std::iter::once(&resend).chain(&self.resends) {
+                            if let Some(pos) = self.rtx_cache.media_position(*pending.seq_no) {
+                                meter.unmark_capped(pos, pending.queued_at);
+                            }
                         }
                     }
                     self.resends.clear();
@@ -1452,6 +1459,9 @@ impl StreamTx {
 
         // Schedule all resends. They will be handled on next poll_packet
         for seq_no in iter {
+            let Some(position) = self.rtx_cache.media_position(*seq_no) else {
+                continue;
+            };
             let Some(packet) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
                 // Packet was not available in RTX cache, it has probably expired.
                 continue;
@@ -1459,7 +1469,7 @@ impl StreamTx {
 
             // Go resolves sequencer eligibility before the spatial filter.
             let repeated = if let Some(meter) = &mut self.remote_feedback {
-                match meter.reserve_nack(*seq_no, self.remote_feedback_rtt, packet.source_at, now) {
+                match meter.reserve_nack(position, self.remote_feedback_rtt, packet.source_at, now) {
                     Some(repeated) => repeated,
                     None => continue,
                 }
@@ -1946,6 +1956,59 @@ mod test {
             );
             assert_eq!(stream.bwe_participating(), enabled);
         }
+    }
+
+    #[test]
+    fn primary_padding_does_not_evict_video_nack_history_across_wrap() {
+        let start = Instant::now();
+        let exts = ExtensionMap::standard();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut buf = vec![];
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("vid"), None),
+            false,
+            1200,
+        );
+        stream.kind = Some(MediaKind::Video);
+        stream.set_rtx_cache(2, Duration::MAX, None);
+        for seq in [65534u64, 65535] {
+            stream.write_rtp(
+                RtpWrite::new(96.into(), seq.into(), 90_000, start, vec![0x10u8; 100])
+                    .marker(true)
+                    .nackable(true),
+            );
+            stream.send_queue.handle_timeout(start);
+            buf.clear();
+            let out = stream
+                .poll_packet(start, &exts, None, codecs.params(), &mut buf)
+                .unwrap();
+            stream.observe_remote_output(*out.seq_no, buf.len(), true, false, start);
+            if seq == 65534 {
+                for _ in 0..4 {
+                    buf.clear();
+                    let pad = stream
+                        .poll_independent_padding(true, start, &exts, None, codecs.params(), &mut buf)
+                        .unwrap();
+                    stream.observe_remote_output(*pad.seq_no, buf.len(), true, true, start);
+                }
+            }
+        }
+        let at = start + Duration::from_millis(101);
+        let nack = NackEntry { pid: 65534, blp: 31 };
+        stream.handle_nack([nack].into_iter(), at);
+        let repairs: Vec<_> = stream.resends.iter().map(|r| *r.seq_no).collect();
+        assert_eq!(repairs, [65534, 65539]);
+        let mut twcc = 0;
+        for expected in [Some(65534), Some(3), None] {
+            assert_eq!(
+                next_repair(&mut stream, at, &exts, codecs.params(), &mut twcc, &mut buf),
+                expected
+            );
+        }
+        let stats = stream.remote_feedback_stats().unwrap();
+        assert_eq!((stats.packets_primary, stats.packets_padding), (2, 4));
     }
 
     #[test]
