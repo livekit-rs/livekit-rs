@@ -28,6 +28,29 @@ pub(super) struct IdentityPatch<'a> {
 }
 
 impl Room {
+    /// Check the resulting attributes as in Go mergedAttributes, without cloning
+    /// the map. A missing patch leaves unrelated metadata updates unaffected.
+    pub(super) fn patched_attribute_sizes(
+        &self,
+        sid: &ParticipantSid,
+        patch: &std::collections::BTreeMap<String, String>,
+    ) -> (usize, usize) {
+        if patch.is_empty() {
+            return (0, 0);
+        }
+        let retained = self
+            .participants
+            .get(sid)
+            .into_iter()
+            .flat_map(|p| p.info.attributes.iter())
+            .filter(|(key, _)| !patch.contains_key(*key));
+        let updated = patch.iter().filter(|(_, value)| !value.is_empty());
+        crate::config::split_attributes_size(
+            retained.chain(updated).map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+    }
+
+
     pub fn handle_request(
         &mut self,
         sid: &ParticipantSid,
@@ -338,11 +361,7 @@ impl Room {
                 "exceeds metadata size limit",
             );
         }
-        // participant.go:720-726 checks two disjoint pools in order: non-`lk.` bytes vs
-        // max_attributes_size, then `lk.` bytes vs max_lk_attributes_size (RR messages :775/:779).
-        let (general_size, lk_size) = crate::config::split_attributes_size(
-            attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-        );
+        let (general_size, lk_size) = self.patched_attribute_sizes(sid, &attributes);
         if limits.max_attributes_size.is_some_and(|m| general_size > m) {
             return self.request_response_always(
                 sid,

@@ -5693,6 +5693,95 @@ fn admin_update_participant_caps_lk_attributes_separately_with_cause_and_no_writ
 }
 
 #[test]
+fn attribute_limits_price_the_merged_pool_at_both_entries() {
+    // Both entries price `mergedAttributes(update.Attributes)` (`participant.go:775` with `:862-879` for
+    // the admin path, `:720-726` reached from the client request), not the patch: the participant's held
+    // entries count toward the cap and an empty patch value is credited as a deletion. An empty patch is
+    // Go's nil map, so a pool that already exceeds a tightened cap survives a no-op update.
+    let (mut room, now) = room();
+    let policy = Arc::make_mut(&mut room.policy);
+    policy.max_attributes_size = Some(64);
+    policy.max_lk_attributes_size = Some(46);
+    let mut join = params("merge-owner", 17, true);
+    join.grants.video.can_update_own_metadata = Some(true);
+    join.attributes = BTreeMap::from([("lk.a".into(), "a".repeat(40))]);
+    let owner = room.join(join, now).unwrap();
+    let identity = Identity::from("merge-owner");
+    room.take_effects();
+
+    // The patch is 11 `lk.` bytes alone, 55 merged with the 44 the participant holds.
+    let over = BTreeMap::from([("lk.x".into(), "v".repeat(7))]);
+    assert_eq!(
+        room.api_update_participant(&identity, "", "", &over, None, now)
+            .unwrap_err()
+            .to_string(),
+        "attributes size exceeds limits: lk. attributes",
+        "the admin entry prices held plus patch"
+    );
+    assert_eq!(
+        room.get_participant(&identity)
+            .unwrap()
+            .attributes
+            .get("lk.x"),
+        None
+    );
+    room.take_effects();
+
+    // Same merge on the client entry: the lk.-specific RR message, nothing written.
+    room.handle_request(
+        &owner.sid,
+        owner.generation,
+        SessionRequest::UpdateMetadata {
+            token: 21,
+            request_id: 31,
+            name: String::new(),
+            metadata: String::new(),
+            attributes: over,
+        },
+        now,
+    );
+    assert!(signals_to(&room.take_effects(), &owner.sid).iter().any(|s| matches!(
+        s,
+        SignalEvent::RequestResponse { token: 21, request_id: 31, outcome: RequestOutcome::LimitExceeded, message }
+            if message == "exceeds lk. attributes size limit"
+    )));
+    assert_eq!(
+        room.get_participant(&identity)
+            .unwrap()
+            .attributes
+            .get("lk.x"),
+        None
+    );
+
+    // Deleting the 44-byte member before pricing lets the same 11 bytes land.
+    let swapped = BTreeMap::from([
+        ("lk.a".into(), String::new()),
+        ("lk.x".into(), "v".repeat(7)),
+    ]);
+    let accepted = room
+        .api_update_participant(&identity, "", "", &swapped, None, now)
+        .unwrap();
+    assert_eq!(accepted.attributes.get("lk.a"), None);
+    assert_eq!(
+        accepted.attributes.get("lk.x").map(String::as_str),
+        Some("vvvvvvv"),
+        "a deletion is credited before the size is priced"
+    );
+
+    let policy = Arc::make_mut(&mut room.policy);
+    policy.max_lk_attributes_size = Some(4);
+    let info = room
+        .api_update_participant(&identity, "kept", "", &BTreeMap::new(), None, now)
+        .unwrap();
+    assert_eq!(info.name, "kept");
+    assert_eq!(
+        info.attributes.get("lk.x").map(String::as_str),
+        Some("vvvvvvv"),
+        "an empty patch prices nothing, so the over-cap pool survives"
+    );
+}
+
+#[test]
 fn owner_local_api_rejection_preserves_state_and_permission() {
     let (mut room, now) = room();
     let p = room.join(params("owner-red", 17, true), now).unwrap();

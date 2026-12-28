@@ -131,11 +131,7 @@ impl Room {
             .ok_or(OpError::NotFound(PARTICIPANT_NOT_FOUND))?;
         // roommanager.UpdateParticipant resolves the participant first, then
         // calls UpdateMetadata(fromAdmin=true), before changing permission.
-        // participant.go:720-726 checks non-`lk.` then `lk.` bytes; the admin path surfaces the
-        // internal cause (errLKAttributesExceedsLimits, :101) and the RR message (:779).
-        let (general_size, lk_size) = crate::config::split_attributes_size(
-            attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-        );
+        let (general_size, lk_size) = self.patched_attribute_sizes(&sid, attributes);
         let rejected = if !crate::config::signed_byte_length_allowed(
             self.policy.max_participant_name_length,
             name.len(),
