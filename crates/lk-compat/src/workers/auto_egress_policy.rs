@@ -960,10 +960,14 @@ fn redact_stream_keys(stream: &mut pb::StreamOutput) {
 /// `utils.RedactStreamKey` (`utils/redact.go:29-45`), which reports "nothing was masked" by
 /// returning false, leaving the URL exactly as it arrived.
 fn redact_stream_key(url: &str) -> Option<String> {
-    static SHORT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(mux|twitch)://(\S+)$").expect("static shorthand pattern"));
+    // Go's regexp whitespace class is ASCII-only. Unicode spaces can be part
+    // of a stream key and must not bypass masking.
+    static SHORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(mux|twitch)://([^\t\n\f\r ]+)$").expect("static shorthand pattern")
+    });
     static RTMP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(rtmps?://)(.*/)(.*/)(\S*)( live=1)?$").expect("static rtmp pattern")
+        Regex::new(r"^(rtmps?://)(.*/)(.*/)([^\t\n\f\r ]*)( live=1)?$")
+            .expect("static rtmp pattern")
     });
     if let Some(caps) = SHORT.captures(url) {
         return Some(format!("{}://{}", &caps[1], redact_identifier(&caps[2])));
@@ -985,19 +989,14 @@ fn redact_stream_key(url: &str) -> Option<String> {
     (masked != url).then_some(masked)
 }
 
-/// `utils.RedactIdentifier` (`utils/redact.go:62-73`): keep up to three leading and trailing
-/// characters once the value is at least three times that long, otherwise keep none. Go slices
-/// bytes, which splits a multibyte value; this walks characters so the port cannot panic.
+/// Go measures both the threshold and the visible edges in bytes. Replace
+/// incomplete UTF-8 at a cut instead of exposing additional key characters.
 fn redact_identifier(identifier: &str) -> String {
-    let chars: Vec<char> = identifier.chars().collect();
-    for keep in (1..=3).rev() {
-        if chars.len() >= keep * 3 {
-            let prefix: String = chars[..keep].iter().collect();
-            let suffix: String = chars[chars.len() - keep..].iter().collect();
-            return format!("{{{}...{}}}", prefix, suffix);
-        }
-    }
-    "{...}".into()
+    let bytes = identifier.as_bytes();
+    let keep = (bytes.len() / 3).min(3);
+    let prefix = String::from_utf8_lossy(&bytes[..keep]);
+    let suffix = String::from_utf8_lossy(&bytes[bytes.len() - keep..]);
+    format!("{{{prefix}...{suffix}}}")
 }
 
 /// `pkg/service/roomallocator.go:99` for a config that already lives in the engine's core model.
@@ -2048,6 +2047,11 @@ mod tests {
                 "rtmp://host/app/{KEY...789}",
             ),
             ("mux://abcdefghij", "mux://{abc...hij}"),
+            ("mux://abc\u{a0}secretxyz", "mux://{abc...xyz}"),
+            (
+                "rtmps://host/app/abc\u{2003}secretxyz live=1",
+                "rtmps://host/app/{abc...xyz} live=1",
+            ),
             // `utils/redact.go:52-64` takes the widest edge that still leaves len >= i*3, so a
             // 3-char key keeps one char per edge and a 2-char key keeps none.
             ("twitch://key", "twitch://{k...y}"),
@@ -2081,6 +2085,7 @@ mod tests {
             ("abc", "{a...c}"),
             ("abcdef", "{ab...ef}"),
             ("abcdefghi", "{abc...ghi}"),
+            ("密钥串", "{密...串}"),
             ("abcdefghijklmnop", "{abc...nop}"),
         ] {
             assert_eq!(redact_identifier(input), expected, "{input}");
