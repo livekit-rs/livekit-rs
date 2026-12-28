@@ -1310,6 +1310,8 @@ impl MediaEngine {
                 ) {
                     self.observe_temporal_packet(tid, &data);
                     self.on_av1_packet(tid, data, now);
+                } else if data.params.spec().codec == str0m::format::Codec::Vp8 {
+                    self.observe_temporal_packet(tid, &data);
                 }
                 // Descriptor-driven SVC can claim the tracker on this very
                 // packet. Its availability takes precedence over frame mode.

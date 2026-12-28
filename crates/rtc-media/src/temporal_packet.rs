@@ -49,6 +49,36 @@ pub(crate) fn vp9_temporal(payload: &[u8]) -> usize {
         .map_or(0, |&layer| usize::from(layer >> 5))
 }
 
+/// FrameRateCalculatorVP8 consumes the wire PictureID, including on continuation
+/// packets. Reject a truncated descriptor or missing media byte like codec.VP8.
+fn vp8_header(payload: &[u8]) -> Option<(u16, usize)> {
+    let (&first, rest) = payload.split_first()?;
+    let (&flags, rest) = rest.split_first()?;
+    if first & 0x80 == 0 || flags & 0x80 == 0 || flags & 0x60 == 0x40 {
+        return None;
+    }
+    let (&pid, mut rest) = rest.split_first()?;
+    let picture = if pid & 0x80 != 0 {
+        let (&low, tail) = rest.split_first()?;
+        rest = tail;
+        u16::from_be_bytes([pid & 0x7f, low])
+    } else {
+        u16::from(pid)
+    };
+    if flags & 0x40 != 0 {
+        rest = rest.get(1..)?;
+    }
+    let mut temporal = 0;
+    if flags & 0x30 != 0 {
+        let (&tk, tail) = rest.split_first()?;
+        rest = tail;
+        if flags & 0x20 != 0 {
+            temporal = usize::from(tk >> 6);
+        }
+    }
+    (!rest.is_empty()).then_some((picture, temporal))
+}
+
 fn vp9_header(payload: &[u8]) -> Option<(u16, usize, usize)> {
     let flags = *payload.first()?;
     if flags & 0x80 == 0 {
@@ -76,7 +106,7 @@ struct Encoding {
     dd_allowed: bool,
     using_dd: bool,
     calculated: bool,
-    vp9: [Vpx; 3],
+    vpx: [Vpx; 3],
     dd: Dd,
     parser: av1::RateParser,
 }
@@ -87,7 +117,7 @@ impl Default for Encoding {
             dd_allowed: true,
             using_dd: true,
             calculated: false,
-            vp9: Default::default(),
+            vpx: Default::default(),
             dd: Default::default(),
             parser: Default::default(),
         }
@@ -123,7 +153,7 @@ impl Receivers {
         if encoding.using_dd {
             encoding.dd.rates(inside)
         } else {
-            encoding.vp9.get(inside).map_or([0.0; 4], Vpx::rates)
+            encoding.vpx.get(inside).map_or([0.0; 4], Vpx::rates)
         }
     }
     pub(crate) fn observe(
@@ -177,26 +207,31 @@ impl Receivers {
                 }
                 return;
             }
-            if codec == Codec::Vp9 {
+            if matches!(codec, Codec::Vp8 | Codec::Vp9) {
                 // Fixed processVideoPacket disables DD only on extension-not-found. A
                 // malformed present descriptor returns an error and leaves this parser live.
                 encoding.dd_allowed = false;
                 encoding.using_dd = false;
-                encoding.vp9 = Default::default();
+                encoding.vpx = Default::default();
                 // Do not clear BufferBase.frameRateCalculated: original replacement after
                 // completion leaves the new payload calculators cold until source restart.
             } else {
                 return;
             }
         }
-        if codec == Codec::Vp9
+        if codec == Codec::Vp8 && !encoding.calculated {
+            if let Some((picture, temporal)) = vp8_header(payload) {
+                encoding.vpx[0].observe(picture, temporal, timestamp, 90000);
+                encoding.calculated = encoding.vpx[0].completed();
+            }
+        } else if codec == Codec::Vp9
             && !encoding.calculated
             && let Some((picture, spatial, temporal)) = vp9_header(payload)
         {
-            if let Some(rate) = encoding.vp9.get_mut(spatial) {
+            if let Some(rate) = encoding.vpx.get_mut(spatial) {
                 rate.observe(picture, temporal, timestamp, 90000)
             }
-            encoding.calculated = encoding.vp9.iter().all(Vpx::completed);
+            encoding.calculated = encoding.vpx.iter().all(Vpx::completed);
         }
     }
     #[cfg(test)]
@@ -218,7 +253,7 @@ impl Receivers {
         let e = &mut self.encodings[0];
         e.using_dd = false;
         e.dd_allowed = false;
-        e.vp9[spatial].observe(frame, temporal, timestamp, 90000);
+        e.vpx[spatial].observe(frame, temporal, timestamp, 90000);
     }
 }
 impl MediaEngine {
@@ -262,6 +297,18 @@ impl MediaEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vp8_rate_requires_a_picture_id_and_a_complete_descriptor() {
+        assert_eq!(vp8_header(&[0x80, 0x80, 7, 1]), Some((7, 0)));
+        assert_eq!(
+            vp8_header(&[0x90, 0xf0, 0x81, 2, 9, 0xa1, 1]),
+            Some((258, 2))
+        );
+        assert_eq!(vp8_header(&[0x90, 0xc0, 7, 1, 1]), None);
+        assert_eq!(vp8_header(&[0x90, 0xa0, 7, 0]), None);
+        assert_eq!(vp8_header(&[0x90, 0x20, 0, 1]), None);
+    }
+
     #[test]
     fn original_vp9_header_uses_wire_picture_and_actual_temporal_spatial() {
         assert_eq!(vp9_header(&[0xa0, 0x81, 0x23, 0x64]), Some((0x123, 2, 3)));
@@ -361,7 +408,7 @@ mod receiver_domain_tests {
             "real DD metadata measures frames even though payload has no VP9 picture identifier"
         );
         assert_eq!(
-            receivers.encodings[0].vp9[0].rates(),
+            receivers.encodings[0].vpx[0].rates(),
             [0.0; 4],
             "payload calculator was never substituted"
         );

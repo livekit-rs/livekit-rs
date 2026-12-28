@@ -232,8 +232,14 @@ fn frame_tracker_uses_authenticated_vp8_markers_before_depacketization() {
                 .stream_tx_by_mid(mid, None)
                 .unwrap()
                 .write_rtp(
-                    RtpWrite::new(96.into(), seq.into(), elapsed * 90, now, vec![0, 0x55])
-                        .marker(matches!(elapsed, 700 | 800)),
+                    RtpWrite::new(
+                        96.into(),
+                        seq.into(),
+                        elapsed * 90,
+                        now,
+                        vec![0x80, 0xa0, seq as u8, ((seq - 1) % 2) as u8 * 64, 0x55],
+                    )
+                    .marker(matches!(elapsed, 700 | 800)),
                 );
         }
         loop {
@@ -277,6 +283,11 @@ fn frame_tracker_uses_authenticated_vp8_markers_before_depacketization() {
             );
         }
     }
+    // Even without an assembled frame, alternating T0/T1 at 25 ms per
+    // picture yields 20 and 40 fps on the authenticated packet path.
+    let up = engine.ups.get(ui).unwrap();
+    assert_eq!(up.svc_temporal_cap_for_spatial(0, 20), 0);
+    assert_eq!(up.svc_temporal_cap_for_spatial(0, 40), 1);
     assert!(
         first.is_some_and(|origin| origin < 450),
         "test did not exercise every timing window"
