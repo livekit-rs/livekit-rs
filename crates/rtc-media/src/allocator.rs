@@ -9,8 +9,8 @@
 //! Payload rates exclude wire overhead.
 
 use rtc_core::ids::TrackSid;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use crate::layers::{INVALID_SPATIAL, MAX_SPATIAL, MAX_TEMPORAL};
 
@@ -105,13 +105,6 @@ fn optimal(t: &AllocTrack) -> (LayerGrant, u64) {
     (cap, 0)
 }
 
-// Three seconds of immutable validation plus the nominal one-second source
-// rate window. This stabilizes demand, never proves network capacity.
-const COST_PEAK_WINDOW: Duration = Duration::from_secs(4);
-// Bound the recent cost history independently of the configured source
-// reporting cadence. Only distinct completed samples consume entries.
-const MAX_COST_SAMPLES: usize = 9;
-
 #[derive(Clone, Copy)]
 pub(crate) struct LayerBitrateObservation {
     pub generation: u64,
@@ -121,10 +114,14 @@ pub(crate) struct LayerBitrateObservation {
 }
 
 struct LayerCostHistory {
+    /// One row per spatial layer is kept, so the footprint cannot grow with the number
+    /// of completed windows; the source's own cadence bounds the update rate.
     generation: u64,
     last_epoch: [Option<Instant>; 3],
-    last_nonzero: CostMatrix,
-    windows: [[VecDeque<(Instant, u64)>; 4]; 3],
+    /// The row of the most recent completed window, which is the only row Go
+    /// publishes (`streamtracker.go:298-317` assigns `s.bitrate` per report).
+    current: CostMatrix,
+    last_spatial_cost: [u64; 3],
 }
 
 impl LayerCostHistory {
@@ -132,13 +129,16 @@ impl LayerCostHistory {
         Self {
             generation,
             last_epoch: [None; 3],
-            last_nonzero: [[0; 4]; 3],
-            windows: std::array::from_fn(|_| std::array::from_fn(|_| VecDeque::new())),
+            current: [[0; 4]; 3],
+            last_spatial_cost: [0; 3],
         }
     }
 }
 
-/// Recent completed-window peaks stabilize demand through a validation cycle.
+/// The most recent completed rate window per layer cell. The oracle replaces this
+/// value on every report, so a burst is priced for one window and no longer
+/// (`streamtracker.go:299-318`, consumed at `forwarder.go:1135`); a peak held across
+/// windows inflates the charge and starves the allocation it is priced against.
 /// Silence keeps the last real nonzero cost, while a different source generation
 /// discards old codec/RID measurements. Repeated allocation polls add no samples.
 #[derive(Default)]
@@ -171,16 +171,6 @@ impl LayerBitrateCache {
         if history.generation != observed.generation {
             *history = LayerCostHistory::new(observed.generation);
         }
-        for column in &mut history.windows {
-            for window in column {
-                while window
-                    .front()
-                    .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= COST_PEAK_WINDOW)
-                {
-                    window.pop_front();
-                }
-            }
-        }
         for (spatial, &at) in observed.completed_at.iter().enumerate() {
             // An inactive DD layer masks the observation. Keep its last
             // completed epoch eligible when the publisher reactivates it.
@@ -195,18 +185,12 @@ impl LayerBitrateCache {
                 continue;
             }
             history.last_epoch[spatial] = Some(at);
-            for temporal in 0..4 {
-                let rate = observed.bitrates[spatial][temporal];
-                if rate == 0 {
-                    continue;
-                }
-                history.last_nonzero[spatial][temporal] = rate;
-                if now.saturating_duration_since(at) < COST_PEAK_WINDOW {
-                    history.windows[spatial][temporal].push_back((at, rate));
-                    while history.windows[spatial][temporal].len() > MAX_COST_SAMPLES {
-                        history.windows[spatial][temporal].pop_front();
-                    }
-                }
+            history.current[spatial] = observed.bitrates[spatial];
+            // Keep a single spatial fallback from one coherent report. A T0-only
+            // report must retire the old T3 price even if the next report is silent.
+            let cost = column_cost(&history.current[spatial]);
+            if cost != 0 {
+                history.last_spatial_cost[spatial] = cost;
             }
         }
         let charge = charge_cell(max_temporal);
@@ -217,19 +201,13 @@ impl LayerBitrateCache {
             {
                 return [0; 4];
             }
-            let mut column = std::array::from_fn(|temporal| {
-                history.windows[spatial][temporal]
-                    .iter()
-                    .map(|(_, rate)| *rate)
-                    .max()
-                    .unwrap_or(0)
-            });
+            let mut column = history.current[spatial];
             if column_cost(&column) == 0 {
                 // Nothing measured for this spatial: keep the legacy whole-layer
-                // charge of the last peak, the declared layer rate, or the floor.
-                let peak = column_cost(&history.last_nonzero[spatial]);
-                let fallback = if peak > 0 {
-                    peak
+                // charge of the last active report, the declared layer rate, or the floor.
+                let last = history.last_spatial_cost[spatial];
+                let fallback = if last > 0 {
+                    last
                 } else if declared[spatial] > 0 {
                     declared[spatial]
                 } else {
@@ -329,9 +307,10 @@ pub(crate) fn plan_with_unmanaged_policy(
 /// before any upgrade.
 ///
 /// The two Go entries differ in one predicate: `findNextHigher` also skips a cell
-/// costing *less* than the current one, while `doAllocation` only skips an unmeasured
-/// cell. `require_costlier` carries that difference rather than letting a probe goal
-/// be set by a cheaper target.
+/// costing *less* than the granted one (`alreadyAllocated` is the target layer's own
+/// cost, forwarder.go:1635-1637 and :1650), while `doAllocation` only skips an
+/// unmeasured cell (:1539). `require_costlier` carries that difference rather than
+/// letting a probe goal be set by a cheaper target.
 fn next_layer_in_ladder(
     bitrates: &CostMatrix,
     from: LayerGrant,
@@ -428,9 +407,11 @@ pub(crate) fn next_probe_transition(tracks: &[AllocTrack], plan: &AllocationPlan
 /// The spatial projection of a cost matrix: the cost of the highest measured cell, which is what
 /// the sealed `alloc cost sample` records mean by `observed`/`resolved`. Go's
 /// `getOptimalBandwidthNeeded` walks the temporal axis downwards from the subscribed cap, so this
-/// is the top of the ladder rather than its widest rung: a cumulative packet-tracker column is
-/// increasing and ends at the spatial total, a dependency-descriptor column is decreasing (each
-/// cell counts the frames that include that target) and its top rung is the cheapest one.
+/// is the top of the ladder rather than its widest rung. Both sources produce an increasing
+/// column: the packet tracker sums the prefixes in `BitrateTemporalCumulative`
+/// (`streamtracker.go:234-260`) and the dependency-descriptor tracker charges a packet to *every*
+/// present decode target of its frame (`streamtracker_dd.go:206-223`), so a frame needed by T0 and T1
+/// lands in both cells and the top measured rung is the whole spatial layer.
 pub(crate) fn spatial_costs(matrix: &CostMatrix) -> [u64; 3] {
     std::array::from_fn(|spatial| column_cost(&matrix[spatial]))
 }
@@ -588,6 +569,7 @@ pub(crate) fn allocate_with_unmanaged_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// A cost with no temporal resolution, booked the way an unmeasured column is
     /// charged: the whole rate in the highest grantable cell of that spatial layer.
@@ -825,11 +807,16 @@ mod tests {
         assert_eq!(p.overshoot_bps, 650_000);
     }
     fn observation(at: Instant, rates: [u64; 3]) -> LayerBitrateObservation {
+        matrix(at, rows(rates))
+    }
+
+    /// A completed window that already carries the temporal cumulative ladder.
+    fn matrix(at: Instant, bitrates: CostMatrix) -> LayerBitrateObservation {
         LayerBitrateObservation {
             generation: 1,
             dd_active_layers: None,
             completed_at: [Some(at); 3],
-            bitrates: rows(rates),
+            bitrates,
         }
     }
 
@@ -846,7 +833,7 @@ mod tests {
 
     /// The spatial projection of a `resolve` result, i.e. the numbers the
     /// pre-ladder cache returned as `[u64; 3]`.
-    fn peaks(
+    fn charges(
         cache: &mut LayerBitrateCache,
         sid: &TrackSid,
         observed: LayerBitrateObservation,
@@ -856,29 +843,134 @@ mod tests {
         spatial_costs(&cache.resolve(sid, observed, declared, MAX_TEMPORAL, now))
     }
 
+    /// The oracle assigns `s.bitrate[i] = bytes*8/diff` on every report
+    /// (`streamtracker.go:298-317`), so each completed window prices itself. These are
+    /// the three sealed witness intervals of a starved `#432` pass under a 90 377 bps
+    /// budget: the burst window is unaffordable and the dipped one is not, which is the
+    /// shape the retained peak turned into a three-second pause.
     #[test]
-    fn completed_window_dips_do_not_undercut_a_validation_request() {
+    fn a_dipped_window_is_priced_at_the_dip_not_at_the_retained_peak() {
         let now = Instant::now();
         let sid = TrackSid::from("TR_cost_trace");
         let mut cache = LayerBitrateCache::default();
+        let mut granted = Vec::new();
         for (epoch, low) in [114_488, 85_880, 71_710].into_iter().enumerate() {
             let at = now + Duration::from_secs(epoch as u64);
-            let stable = peaks(
+            let cost = charges(
                 &mut cache,
                 &sid,
                 observation(at, [low, 500_000, 1_700_000]),
                 [0; 3],
                 at,
             );
-            assert_eq!(stable[0], 114_488);
-            let track = track(1, 2, stable);
-            let paused = plan(Some(90_377), std::slice::from_ref(&track), 1, true);
-            assert_eq!(next_probe_budget(&[track], &paused), Some(198_320));
-            // Stabilizing source cost must not grant a budget or send a layer
-            // that exceeds the actual externally supplied allocation budget.
-            assert_eq!(paused.caps, [-1]);
-            assert_eq!(paused.allocated_bps, AUDIO_ALLOWANCE_BPS);
+            assert_eq!(cost[0], low);
+            let track = track(1, 2, cost);
+            let p = plan(Some(90_377), std::slice::from_ref(&track), 1, true);
+            if epoch == 0 {
+                // The unaffordable window is charged exactly what the oracle would
+                // refuse it for: the burst rate, not a retained peak above it.
+                assert_eq!(p.allocated_bps, AUDIO_ALLOWANCE_BPS);
+            }
+            granted.push(p.caps[0]);
         }
+        assert_eq!(granted, [-1, 0, 0]);
+    }
+
+    #[test]
+    fn a_completed_window_takes_effect_at_its_epoch_and_polls_add_no_sample() {
+        let now = Instant::now();
+        let sid = TrackSid::from("TR_epoch");
+        let mut cache = LayerBitrateCache::default();
+        charges(
+            &mut cache,
+            &sid,
+            observation(now, [300_000, 0, 0]),
+            [0; 3],
+            now,
+        );
+        let next = now + Duration::from_secs(1);
+        let low = observation(next, [100_000, 0, 0]);
+        assert_eq!(charges(&mut cache, &sid, low, [0; 3], next)[0], 100_000);
+        for millis in 1001..4000 {
+            assert_eq!(
+                charges(
+                    &mut cache,
+                    &sid,
+                    low,
+                    [0; 3],
+                    now + Duration::from_millis(millis)
+                )[0],
+                100_000
+            );
+        }
+        // A stale epoch reported after the newer one cannot undo it: the row is chosen
+        // by completion time, not by arrival order.
+        assert_eq!(
+            charges(
+                &mut cache,
+                &sid,
+                observation(now, [900_000, 0, 0]),
+                [0; 3],
+                next + Duration::from_secs(1)
+            )[0],
+            100_000
+        );
+    }
+
+    /// The temporal axis is replaced cell by cell as well: Go's `BitrateTemporalCumulative`
+    /// clears everything above a layer that reported nothing this window, so the dipped row
+    /// releases the upper rungs instead of keeping the burst prices. The grant is the graded
+    /// part — under the retained peak the same 800 kbps budget buys T2 of a source that is
+    /// only producing T0, and the temporal downgrade never happens.
+    #[test]
+    fn the_newest_row_replaces_every_cell_of_the_temporal_ladder() {
+        let now = Instant::now();
+        let sid = TrackSid::from("TR_ladder");
+        let mut cache = LayerBitrateCache::default();
+        cache.resolve(
+            &sid,
+            matrix(
+                now,
+                [[200_000, 400_000, 700_000, 1_200_000], [0; 4], [0; 4]],
+            ),
+            [0; 3],
+            MAX_TEMPORAL,
+            now,
+        );
+        let at = now + Duration::from_secs(1);
+        let resolved = cache.resolve(
+            &sid,
+            matrix(at, [[200_000, 0, 0, 0], [0; 4], [0; 4]]),
+            [0; 3],
+            MAX_TEMPORAL,
+            at,
+        );
+        assert_eq!(
+            resolved[0],
+            [200_000, 0, 0, 0],
+            "a temporal cell that went silent is unpriced, not pinned at its burst rate"
+        );
+        assert_eq!(spatial_costs(&resolved)[0], 200_000);
+        assert_eq!(
+            resolved[1],
+            [0, 0, 0, 500_000],
+            "a spatial layer with no measurement keeps the whole-spatial charge in the cell the \
+             subscriber can actually be granted, so it stays grantable rather than a forced T0"
+        );
+        let step = ladder(1, 0, resolved);
+        let plan = plan(Some(800_000), std::slice::from_ref(&step), 0, true);
+        assert_eq!(
+            (plan.caps.as_slice(), plan.temporals.as_slice()),
+            (&[0][..], &[0][..]),
+            "the unmeasured rungs are unaffordable-by-absence, so the climb stops at T0"
+        );
+        assert_eq!(plan.allocated_bps, 200_000);
+        let silent = at + Duration::from_secs(1);
+        assert_eq!(
+            charges(&mut cache, &sid, observation(silent, [0; 3]), [0; 3], silent)[0],
+            200_000,
+            "silence must not revive the previous 1.2 Mbps temporal layer"
+        );
     }
 
     #[test]
@@ -886,10 +978,13 @@ mod tests {
         let now = Instant::now();
         let sid = TrackSid::from("TR_cost");
         let mut cache = LayerBitrateCache::default();
-        assert_eq!(peaks(&mut cache, &sid, observation(now, B), [0; 3], now), B);
-        let at = now + COST_PEAK_WINDOW;
         assert_eq!(
-            peaks(
+            charges(&mut cache, &sid, observation(now, B), [0; 3], now),
+            B
+        );
+        let at = now + Duration::from_secs(1);
+        assert_eq!(
+            charges(
                 &mut cache,
                 &sid,
                 observation(at, [120_000, 0, 0]),
@@ -898,8 +993,8 @@ mod tests {
             ),
             [120_000, 500_000, 1_700_000]
         );
-        let at = at + COST_PEAK_WINDOW;
-        let restored = peaks(&mut cache, &sid, observation(at, [0; 3]), [0; 3], at);
+        let at = at + Duration::from_secs(1);
+        let restored = charges(&mut cache, &sid, observation(at, [0; 3]), [0; 3], at);
         assert_eq!(restored, [120_000, 500_000, 1_700_000]);
         assert_eq!(
             spatial(&allocate(Some(100_000), &[track(1, 2, restored)], true)),
@@ -910,66 +1005,11 @@ mod tests {
     }
 
     #[test]
-    fn peaks_expire_by_completed_epoch_not_repeated_polls() {
-        let now = Instant::now();
-        let sid = TrackSid::from("TR_epoch");
-        let mut cache = LayerBitrateCache::default();
-        peaks(
-            &mut cache,
-            &sid,
-            observation(now, [300_000, 0, 0]),
-            [0; 3],
-            now,
-        );
-        let next = now + Duration::from_secs(1);
-        let low = observation(next, [100_000, 0, 0]);
-        assert_eq!(peaks(&mut cache, &sid, low, [0; 3], next)[0], 300_000);
-        for millis in 1001..4000 {
-            assert_eq!(
-                peaks(
-                    &mut cache,
-                    &sid,
-                    low,
-                    [0; 3],
-                    now + Duration::from_millis(millis)
-                )[0],
-                300_000
-            );
-        }
-        assert_eq!(
-            peaks(&mut cache, &sid, low, [0; 3], now + COST_PEAK_WINDOW)[0],
-            100_000
-        );
-        assert_eq!(
-            cache
-                .0
-                .get(&sid)
-                .into_iter()
-                .flat_map(|h| h.windows[0].iter())
-                .map(|w| w.len())
-                .sum::<usize>(),
-            1
-        );
-        assert_eq!(
-            peaks(&mut cache, &sid, low, [0; 3], now + Duration::from_secs(5))[0],
-            100_000
-        );
-        assert!(
-            cache
-                .0
-                .get(&sid)
-                .into_iter()
-                .flat_map(|h| h.windows[0].iter())
-                .all(|w| w.is_empty())
-        );
-    }
-
-    #[test]
     fn new_high_cost_is_immediate_and_never_spends_more_than_fixed_budget() {
         let now = Instant::now();
         let sid = TrackSid::from("TR_up");
         let mut cache = LayerBitrateCache::default();
-        peaks(
+        charges(
             &mut cache,
             &sid,
             observation(now, [100_000, 0, 0]),
@@ -977,7 +1017,7 @@ mod tests {
             now,
         );
         let at = now + Duration::from_secs(1);
-        let cost = peaks(
+        let cost = charges(
             &mut cache,
             &sid,
             observation(at, [300_000, 0, 0]),
@@ -990,28 +1030,37 @@ mod tests {
         assert_eq!(plan.overshoot_bps, 0);
     }
 
+    /// The cache holds one row per spatial layer, so its footprint is bounded by the
+    /// ladder rather than by the reporting rate. The cadence is deliberately faster than
+    /// Go's minimum (`streamtracker.go` starts at 500 ms) and the values strictly
+    /// descending, so a cache that retained across windows would freeze on the first row.
     #[test]
-    fn four_second_peak_storage_is_bounded_at_real_minimum_window_frequency() {
+    fn newest_row_storage_is_bounded_by_ladder_shape_not_window_count() {
         let now = Instant::now();
         let sid = TrackSid::from("TR_bound");
         let mut cache = LayerBitrateCache::default();
         for epoch in 0..100 {
             let at = now + Duration::from_millis(epoch * 500);
-            let cost = [100_000 + epoch, 200_000 + epoch, 300_000 + epoch];
+            let cost = [
+                900_000 - epoch * 1_000,
+                1_900_000 - epoch * 1_000,
+                2_900_000 - epoch * 1_000,
+            ];
             assert_eq!(
-                peaks(&mut cache, &sid, observation(at, cost), [0; 3], at),
+                charges(&mut cache, &sid, observation(at, cost), [0; 3], at),
                 cost
             );
-            assert!(
-                cache
-                    .0
-                    .get(&sid)
-                    .into_iter()
-                    .flat_map(|history| history.windows.iter())
-                    .flatten()
-                    .all(|window| window.len() <= MAX_COST_SAMPLES)
-            );
         }
+        let history = cache.0.get(&sid).expect("the track keeps a row");
+        assert_eq!(
+            history.current,
+            rows([801_000, 1_801_000, 2_801_000]),
+            "the retained rows are exactly the newest completed window"
+        );
+        assert_eq!(
+            history.last_epoch,
+            [Some(now + Duration::from_millis(99 * 500)); 3]
+        );
     }
 
     #[test]
@@ -1019,7 +1068,7 @@ mod tests {
         let now = Instant::now();
         let sid = TrackSid::from("TR_rebind");
         let mut cache = LayerBitrateCache::default();
-        peaks(&mut cache, &sid, observation(now, B), [0; 3], now);
+        charges(&mut cache, &sid, observation(now, B), [0; 3], now);
         let partial = LayerBitrateObservation {
             generation: 2,
             dd_active_layers: None,
@@ -1027,7 +1076,7 @@ mod tests {
             bitrates: rows([9_000_000; 3]),
         };
         assert_eq!(
-            peaks(&mut cache, &sid, partial, [80_000, 200_000, 600_000], now),
+            charges(&mut cache, &sid, partial, [80_000, 200_000, 600_000], now),
             [80_000, 200_000, 600_000]
         );
         let future = LayerBitrateObservation {
@@ -1037,7 +1086,7 @@ mod tests {
             bitrates: rows([9_000_000; 3]),
         };
         assert_eq!(
-            peaks(&mut cache, &sid, future, [80_000, 200_000, 600_000], now),
+            charges(&mut cache, &sid, future, [80_000, 200_000, 600_000], now),
             [80_000, 200_000, 600_000]
         );
         let at = now + Duration::from_secs(2);
@@ -1046,7 +1095,7 @@ mod tests {
             ..observation(at, [90_000, 220_000, 650_000])
         };
         assert_eq!(
-            peaks(&mut cache, &sid, measured, [9_000_000; 3], at),
+            charges(&mut cache, &sid, measured, [9_000_000; 3], at),
             [90_000, 220_000, 650_000]
         );
         let older = LayerBitrateObservation {
@@ -1054,8 +1103,59 @@ mod tests {
             ..observation(now, [9_000_000; 3])
         };
         assert_eq!(
-            peaks(&mut cache, &sid, older, [9_000_000; 3], at),
+            charges(&mut cache, &sid, older, [9_000_000; 3], at),
             [90_000, 220_000, 650_000]
+        );
+    }
+
+    /// `completed_at: None` means the window has not closed, so the count it carries is a
+    /// partial one and must not become the charge. Isolated from the rebind case, which
+    /// also asserts against `declared`, so the guard itself has a cell of its own.
+    #[test]
+    fn an_incomplete_epoch_never_replaces_a_completed_row() {
+        let now = Instant::now();
+        let sid = TrackSid::from("TR_partial");
+        let mut cache = LayerBitrateCache::default();
+        assert_eq!(
+            charges(&mut cache, &sid, observation(now, B), [0; 3], now),
+            B
+        );
+        let at = now + Duration::from_millis(500);
+        let partial = LayerBitrateObservation {
+            completed_at: [None; 3],
+            ..observation(at, [4_000_000; 3])
+        };
+        assert_eq!(
+            charges(&mut cache, &sid, partial, [0; 3], at),
+            B,
+            "a mid-window count is not a rate for that window"
+        );
+    }
+
+    /// A completion stamp in the future is a source-side clock slip rather than a finished
+    /// window, and it cannot advance the charge either (`at > now`).
+    #[test]
+    fn a_window_that_has_not_elapsed_yet_is_not_charged() {
+        let now = Instant::now();
+        let sid = TrackSid::from("TR_future");
+        let mut cache = LayerBitrateCache::default();
+        charges(
+            &mut cache,
+            &sid,
+            observation(now, [300_000, 0, 0]),
+            [0; 3],
+            now,
+        );
+        let ahead = now + Duration::from_secs(30);
+        assert_eq!(
+            charges(
+                &mut cache,
+                &sid,
+                observation(ahead, [5_000_000, 0, 0]),
+                [0; 3],
+                now
+            )[0],
+            300_000
         );
     }
 

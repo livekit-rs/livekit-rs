@@ -17,8 +17,11 @@
 //! predicate flips **0/4293**. Both are therefore dead switches, and the assertions below are the
 //! in-process counterparts of the two candidates that are *not* empty: the cost axis lacking a
 //! temporal cumulative prefix (`streamtrackermanager.go:496-517` vs `uptrack.rs:1241-1254`), and
-//! `LayerBitrateCache::resolve` charging a 4 s window peak where Go passes the current measurement
-//! through (`allocator.rs:216-242` vs `forwarder.go:1136`).
+//! `LayerBitrateCache::resolve` having charged a 4 s window peak where Go passes the current
+//! measurement through (`streamtracker.go:299-318` vs `forwarder.go:1135`). The second one is now
+//! fixed, so `RESOLVED` below is the *pre-fix* charge kept as the witness of the starved pass, not
+//! what `resolve` returns today; the offline replay of that fix is
+//! `s5-432-cost-caliber-20261227T024304Z-53785` (382 of 4293 passes freed, 0 harmed).
 //!
 //! Scope, because it bounds the value of any fix: the pause side only exists with
 //! `allow_pause == true`. Go ships `AllowPause: false` (`$R/pkg/config/config.go:674`, override at
@@ -33,7 +36,7 @@ use crate::layers::{INVALID_SPATIAL, MAX_TEMPORAL};
 
 /// Current per-spatial measurements of the witness track, as the source reports them.
 const OBSERVED: [u64; 3] = [109_149, 457_086, 1_555_764];
-/// What `resolve` charged for the same pass: the retained window peak per layer.
+/// What the pre-fix cache charged for the same pass: the retained window peak per layer.
 const RESOLVED: [u64; 3] = [174_745, 598_794, 2_156_829];
 /// `video_budget_bps` of that pass, which is the committed capacity itself.
 const SEALED_BUDGET: u64 = 144_261;
@@ -65,7 +68,9 @@ fn ladder(bitrates: CostMatrix) -> [AllocTrack; 1] {
 ///
 /// `109_149 <= 144_261 < 174_745`: the current measurement fits the budget legally, the retained
 /// peak does not. Because the grant is legal (no overshoot), this is not the "over-budget headroom
-/// ring" that measured 0/4293 — it is the same pass deciding differently on one input.
+/// ring" that measured 0/4293 — it is the same pass deciding differently on one input. Since the
+/// cache now hands the allocator the current window, `OBSERVED` is the live input and `RESOLVED`
+/// is only the counterfactual that shows the pause was reachable at all.
 #[test]
 fn a_window_peak_cost_pauses_a_transport_that_a_current_measurement_would_serve() {
     assert!(
@@ -78,12 +83,12 @@ fn a_window_peak_cost_pauses_a_transport_that_a_current_measurement_would_serve(
         peak.caps,
         vec![INVALID_SPATIAL],
         "charging the 4 s window peak leaves no layer that fits, so the track is paused \
-         (`allocator.rs:220-226`, `forwarder.go:1136` passes the current measurement instead)"
+         (`allocator.rs:204-216`, `forwarder.go:1135` passes the current measurement instead)"
     );
     assert_eq!(
         peak.allocated_bps, 0,
         "and a paused track contributes nothing to the plan the probe goal is built from \
-         (`allocator.rs:270-277`)"
+         (`allocator.rs:249-253`)"
     );
 
     let current = plan(Some(SEALED_BUDGET), &track(OBSERVED), 0, true);

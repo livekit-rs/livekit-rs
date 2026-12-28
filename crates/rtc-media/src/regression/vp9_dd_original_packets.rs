@@ -1159,16 +1159,23 @@ fn encrypted_vp9_dd_zero_fps_retains_subscriber_temporal_cap() {
         "default temporal budget includes enhancement packets"
     );
     assert_eq!(
-        allocated[1], allocated[2],
-        "the allocated temporal cost follows applied FPS and remains after zero"
+        allocated[1], expected_base,
+        "the FPS cap re-prices the track at the base cell using that window's own cohort \
+         measurement, which is what the cache hands the allocator after #432 ({} bps)",
+        expected_base
     );
     assert!(
-        allocated[1] > expected_base && allocated[1] < allocated[0],
-        "the FPS cap re-prices the track at its base cell, but the charge is the retained 4 s peak \
-         of that cell ({} against the current {}), which is the peak-versus-current divergence \
-         this fixture also documents in #432 rather than hides",
-        allocated[1],
-        expected_base,
+        allocated[1] < allocated[0],
+        "and the cap is a real downgrade"
+    );
+    assert_eq!(
+        allocated[2], 0,
+        "the last completed window counted nothing at the subscribed cell, so the charge is that \
+         window and not a retained peak: the DD tracker replaces `bitrate` on every report \
+         (`streamtracker_dd.go:248-266`) and hands the raw slice to the forwarder \
+         (`streamtracker_dd.go:91-101`), so `ProvisionalAllocate` refuses a zero-cost layer \
+         (`forwarder.go:1166-1169`) and the `optimalBandwidthNeeded == 0` branch reports \
+         `BandwidthRequested: 0` (`forwarder.go:1466-1478`); the forwarding cap above is unchanged"
     );
     let retire_at = negotiated + Duration::from_secs(6);
     engine.handle_command(
