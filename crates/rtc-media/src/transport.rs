@@ -718,8 +718,13 @@ impl Transport {
         let now = rtc_core::util::unix_ns();
         let mut repairs = Vec::new();
         let mut sent = crate::fec_send_flow::FecSendStats::default();
-        for flow in self.fec_send.values_mut() {
-            repairs.extend(flow.protect(&samples, now, &mut sent));
+        // Match the pacer's per-packet RecordSent boundary and keep repairs in
+        // media order even when samples from multiple senders are interleaved.
+        for sample in &samples {
+            let Some(flow) = self.fec_send.get_mut(&sample.ssrc) else {
+                continue;
+            };
+            repairs.extend(flow.protect(std::slice::from_ref(sample), now, &mut sent));
             if flow.take_alloc_due() {
                 self.fec_alloc_due = true;
             }
@@ -952,38 +957,34 @@ impl Transport {
     }
 
     /// Drain one str0m reception-report block per protected media SSRC into the adaptive loss
-    /// history of its flow, and report whether any flow now wants a re-allocation because its
-    /// measured repair overhead moved.
+    /// history of its flow. Coalesce overhead changes with the next transport drive.
     ///
     /// Go feeds every block of a report matching the track SSRC into `d.fecLoss` and then recomputes
     /// adaptive protection with the current RTT and the forwarded layer's dimensions
     /// (`pkg/sfu/downtrack.go:2192-2205`); the overhead is what triggers the allocation pass
     /// (`downtrack_fec.go:112-118`).
-    pub(crate) fn drain_fec_reports(&mut self, mut dims: impl FnMut(Mid) -> (u32, u32)) -> bool {
+    pub(crate) fn drain_fec_reports(&mut self, mut dims: impl FnMut(Mid) -> (u32, u32)) {
         let reports = self.rtc.take_receiver_report_counters();
         if reports.is_empty() {
-            return false;
+            return;
         }
         let now = rtc_core::util::unix_ns();
-        let mut dirty = false;
         for report in &reports {
             let media = report.ssrc;
             let Some(flow) = self.fec_send.get_mut(&media) else {
                 continue;
             };
             let (width, height) = dims(report.mid);
-            if flow.on_receiver_report(
+            flow.on_receiver_report(
                 report.extended_highest,
                 report.cumulative_lost,
                 i64::from(report.rtt_ms) * 1_000_000,
                 width,
                 height,
                 now,
-            ) {
-                dirty = true;
-            }
+            );
+            self.fec_alloc_due |= flow.take_alloc_due();
         }
-        dirty
     }
 
     /// Drain str0m output until it reports a future timeout: transmits go straight to

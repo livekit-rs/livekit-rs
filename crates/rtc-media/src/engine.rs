@@ -813,7 +813,7 @@ impl MediaEngine {
     /// (`pkg/sfu/downtrack.go:2192-2202`); the adaptive estimate needs the published dimensions of
     /// the layer now forwarded (`pkg/sfu/downtrack_fec.go:249-280`), and an overhead that moved past
     /// the threshold asks the allocator to reserve it again (`downtrack_fec.go:121-137`).
-    fn drain_fec_feedback(&mut self, tid: TransportId, now: Instant) {
+    fn drain_fec_feedback(&mut self, tid: TransportId) {
         let Self {
             transports,
             ups,
@@ -849,10 +849,7 @@ impl MediaEngine {
                 .map(|layer| (layer.width, layer.height))
                 .unwrap_or((0, 0))
         };
-        let dirty = t.drain_fec_reports(dims);
-        if dirty {
-            self.allocate_transport(tid, now);
-        }
+        t.drain_fec_reports(dims);
     }
 
     pub fn handle_datagram(&mut self, d: Datagram<'_>) {
@@ -890,7 +887,7 @@ impl MediaEngine {
         // FlexFEC recoveries have to land before this datagram's outputs are polled, so that a
         // recovered sequence number is already out of the NACK list when str0m builds RTCP.
         t.drain_fec(now);
-        self.drain_fec_feedback(d.transport, now);
+        self.drain_fec_feedback(d.transport);
         self.mark_dirty(d.transport);
         self.run(now);
     }
