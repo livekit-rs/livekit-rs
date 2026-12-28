@@ -1722,6 +1722,7 @@ impl MediaEngine {
                 continue;
             };
             let inputs = crate::send_side_bwe::ProbeInputs {
+                last_bwe_output: t.rtc.direct_api().last_bwe_output(),
                 allow_pause: t.spec.allow_pause,
                 deficient: t.allocator_deficient,
                 override_active: t.bw_override_bps > 0,

@@ -14,6 +14,18 @@ use std::time::Instant;
 
 use crate::layers::{INVALID_SPATIAL, MAX_SPATIAL, MAX_TEMPORAL};
 
+/// Go pacer.Base subtracts a zero timestamp before the first stamped
+/// packet. Once traffic starts, PausedMinWait is a strict, signed threshold.
+pub(crate) fn pacer_idle(
+    last: Option<Instant>,
+    now: Instant,
+    wait: rtc_core::config::PolicyDuration,
+) -> bool {
+    last.is_none_or(|sent| {
+        now.saturating_duration_since(sent).as_nanos() as i128 > i128::from(wait.as_nanos_i64())
+    })
+}
+
 pub(crate) const INITIAL_CAPACITY_BPS: u64 = 2_500_000;
 pub(crate) const AUDIO_ALLOWANCE_BPS: u64 = 64_000;
 
@@ -781,6 +793,18 @@ mod tests {
     }
 
     const B: [u64; 3] = [150_000, 500_000, 1_700_000];
+
+    #[test]
+    fn pacer_idle_uses_the_last_stamped_output_and_a_strict_deadline() {
+        use rtc_core::config::PolicyDuration;
+        let sent = Instant::now();
+        let wait = PolicyDuration::from_millis(10);
+        let deadline = sent + std::time::Duration::from_millis(10);
+        assert!(pacer_idle(None, sent, wait));
+        assert!(!pacer_idle(Some(sent), deadline, wait));
+        assert!(pacer_idle(Some(sent), deadline + std::time::Duration::from_nanos(1), wait));
+        assert!(pacer_idle(Some(sent), sent, PolicyDuration::from_nanos(-1)));
+    }
 
     #[test]
     fn probe_catch_up_keeps_existing_layers_and_skips_unaffordable_steps() {

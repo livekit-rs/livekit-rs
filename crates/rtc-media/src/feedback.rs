@@ -371,10 +371,7 @@ impl Feedback {
         // Go pacer.Base holds a transport-wide clock, independent of the
         // current video inventory. Its initial zero predates any wait window.
         let last = rtc.direct_api().last_bwe_output();
-        if last.is_none_or(|sent| {
-            now.saturating_duration_since(sent).as_nanos() as i128
-                > i128::from(self.allocator.paused_min_wait.as_nanos_i64())
-        }) {
+        if crate::allocator::pacer_idle(last, now, self.allocator.paused_min_wait) {
             let stats = rtc.direct_api().remote_feedback_stats();
             self.finish(rtc, &stats, false, now);
             self.active = None;

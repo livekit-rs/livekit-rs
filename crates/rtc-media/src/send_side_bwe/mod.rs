@@ -403,7 +403,7 @@ struct AllocatorKnobs {
     /// `ProbeMinBps`, the floor of `max(overage, floor)`.
     probe_min_bps: i64,
     /// `PausedMinWait`, the paused-reset quiet period.
-    paused_min_wait: Duration,
+    paused_min_wait: PolicyDuration,
 }
 
 impl AllocatorKnobs {
@@ -413,10 +413,7 @@ impl AllocatorKnobs {
             probe_with_padding: config.probe_mode == "padding",
             probe_overage_pct: config.probe_overage_pct,
             probe_min_bps: config.probe_min_bps,
-            paused_min_wait: config
-                .paused_min_wait
-                .nonnegative_to_std()
-                .unwrap_or(Duration::ZERO),
+            paused_min_wait: config.paused_min_wait,
         }
     }
 }
@@ -425,6 +422,8 @@ impl AllocatorKnobs {
 /// two track-derived values upstream reads out of its own track registry.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ProbeInputs {
+    /// Session-wide ABS send time or TWCC stamp, including repair packets.
+    pub last_bwe_output: Option<Instant>,
     /// `StreamAllocator.allowPause`.
     pub allow_pause: bool,
     /// `StreamAllocator.state == streamAllocatorStateDeficient`.
@@ -522,9 +521,6 @@ pub(crate) struct SendSideBwe {
     /// sends, which is the only SSRC knowledge this mode has: the remote
     /// feedback meter that would list SSRCs per m-line is deliberately off here.
     media_ssrcs: HashSet<u32>,
-    /// `pacer.Base.lastPacketSentAt`, stored inside the transport-wide branch
-    /// and read by `TimeSinceLastSentPacket()` for the paused reset.
-    last_sent_at: Option<Instant>,
     retired: bool,
     origin: Instant,
     // no shipped caller yet: the `#[cfg(test)]` oracle replay executes it; C74-e wires the pacer/prober/allocator consumer
@@ -562,7 +558,6 @@ impl SendSideBwe {
             expected_usage_bps: 0,
             next_cluster_id: PROBE_CLUSTER_ID_INVALID,
             media_ssrcs: HashSet::new(),
-            last_sent_at: None,
             retired: false,
             origin: now,
             pacer,
@@ -672,7 +667,6 @@ impl SendSideBwe {
                 sequence,
             );
             self.stats.tracked_packets = self.stats.tracked_packets.wrapping_add(1);
-            self.last_sent_at = Some(packet.at);
         } else {
             self.stats.untracked_packets = self.stats.untracked_packets.wrapping_add(1);
         }
@@ -755,13 +749,6 @@ impl SendSideBwe {
     /// `ProbeDuration`, the goal duration of the next cluster.
     pub(crate) fn probe_duration(&self) -> PolicyDuration {
         self.detector.probe_duration()
-    }
-
-    /// `Pacer.TimeSinceLastSentPacket()`. `None` means nothing transport-wide
-    /// stamped has ever left this transport, which upstream reports as a
-    /// zero-valued `time.Duration` for its unset monotonic time.
-    pub(crate) fn time_since_last_sent(&self, now: Instant) -> Option<Duration> {
-        now.checked_duration_since(self.last_sent_at?)
     }
 
     /// `Reset`, which keeps the packet tracker and the TWCC report bookkeeping.
@@ -899,9 +886,11 @@ impl SendSideBwe {
         if inputs.allow_pause
             && inputs.deficient
             && self.congestion_state() != CongestionState::None
-            && self
-                .time_since_last_sent(at)
-                .is_some_and(|since| since > self.allocator.paused_min_wait)
+            && crate::allocator::pacer_idle(
+                inputs.last_bwe_output,
+                at,
+                self.allocator.paused_min_wait,
+            )
         {
             self.stop_probe_cluster(at);
             self.reset(at);
@@ -1180,21 +1169,12 @@ mod tests {
             "packet_bytes is what is metered"
         );
         assert_eq!(bwe.observer.pci.result.packets_probe, 1);
-        assert_eq!(
-            bwe.time_since_last_sent(now),
-            None,
-            "nothing stamped has left yet"
-        );
 
         // A negotiated send is metered into the tracker as well.
         bwe.handle(sent(now + Duration::from_millis(1), 600, 9, 1_200))
             .unwrap();
         let stats = bwe.stats();
         assert_eq!((stats.tracked_packets, stats.untracked_packets), (1, 1));
-        assert_eq!(
-            bwe.time_since_last_sent(now + Duration::from_millis(5)),
-            Some(Duration::from_millis(4))
-        );
         assert_eq!(bwe.observer.pci.result.bytes_non_probe_primary, 1_200);
     }
 
@@ -1638,6 +1618,7 @@ mod tests {
         cfg.stream_allocator.probe_mode = "media".into();
         let mut bwe = SendSideBwe::new(&cfg, now);
         let inputs = ProbeInputs {
+            last_bwe_output: None,
             allow_pause: true,
             deficient: true,
             override_active: false,
@@ -1680,6 +1661,7 @@ mod tests {
         let mut bwe = owner(now);
         bwe.note_allocation(1_000_000, Some(500_000));
         let inputs = ProbeInputs {
+            last_bwe_output: None,
             allow_pause: false,
             deficient: true,
             override_active: false,
@@ -1762,6 +1744,7 @@ mod tests {
         // caller already committed.
         lower.end_probe_cluster(lower_cluster.id, now + Duration::from_millis(150));
         let inputs = ProbeInputs {
+            last_bwe_output: None,
             allow_pause: false,
             deficient: false,
             override_active: false,
