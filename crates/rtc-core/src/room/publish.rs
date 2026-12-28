@@ -962,9 +962,18 @@ impl Room {
                 if sub.requested || sub.closing {
                     released.push(subscriber.clone());
                 }
-                if sub.desired && !sub.event_reported {
-                    self.lifecycle.track_subscribe_cancels += 1;
-                    sub.event_reported = true;
+                if sub.observing_source {
+                    if sub.desired && !sub.event_reported {
+                        self.lifecycle.track_subscribe_cancels += 1;
+                        sub.event_reported = true;
+                    }
+                    // Source removal ends the request even if admission was still pending.
+                    // The regular cleanup pass respects settings retention and close acknowledgements.
+                    sub.observing_source = false;
+                    sub.desired = false;
+                    sub.desired_since = None;
+                    self.subscription_monitors
+                        .remove(&(subscriber.clone(), track_sid.clone()));
                 }
                 sub.requested = false;
                 sub.bound = false;

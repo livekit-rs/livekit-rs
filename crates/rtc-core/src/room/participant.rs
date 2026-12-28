@@ -104,6 +104,8 @@ pub(crate) struct PendingTrack {
 pub(crate) struct Subscription {
     /// Explicit source desired state, independent of downtrack admission.
     pub desired: bool,
+    /// The asynchronous resolver registered for this source's removal.
+    pub observing_source: bool,
     pub attempt_reported: bool,
     pub event_reported: bool,
     /// Settings-only undesired entries survive until this source keepUntil.

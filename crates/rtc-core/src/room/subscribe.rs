@@ -172,6 +172,14 @@ impl Room {
             return;
         }
 
+        // Go installs the removal observer before checking capacity or publisher permission.
+        if let Some(p) = self.participants.get_mut(sid)
+            && !p.capabilities.one_shot
+            && let Some(sub) = p.subscriptions.get_mut(track_sid)
+        {
+            sub.observing_source = true;
+        }
+
         // Go retries capacity failures silently, before reporting publisher permission.
         if !self.within_subscription_limits(sid, track_sid) {
             return;

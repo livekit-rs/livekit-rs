@@ -3432,6 +3432,63 @@ fn admin_update_participant_fans_out_per_field_and_keeps_permission_work_in_setp
 }
 
 #[test]
+fn unpublish_retires_observed_subscriptions_but_keeps_settings_only() {
+    for (denied, full) in [(false, false), (true, false), (false, true)] {
+        let (mut room, now) = room();
+        let owner = room.join(params("owner", 17, true), now).unwrap();
+        let transport = room.participants[&owner.sid].primary;
+        let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+        let mut join = params("viewer", 17, true);
+        join.auto_subscribe = false;
+        let sid = room.join(join, now).unwrap().sid;
+        let mut other = params("cached", 17, true);
+        other.auto_subscribe = false;
+        let cached = room.join(other, now).unwrap().sid;
+        if full {
+            Arc::make_mut(&mut room.policy).subscription_limit_video = Some(1);
+            let other = room.join(params("other", 17, true), now).unwrap();
+            let transport = room.participants[&other.sid].primary;
+            let held = video_owner_track(&mut room, now, &other, transport, TrackKind::Video, true);
+            room.subscribe(&sid, &held, now);
+        }
+        if denied {
+            room.set_subscription_permission(
+                &owner.sid,
+                SubscriptionPermission {
+                    all_participants: false,
+                    track_permissions: vec![],
+                },
+                now,
+            );
+        }
+        for viewer in [&sid, &cached] {
+            room.update_track_settings(viewer, vec![track.clone()], TrackSettings::default(), now);
+        }
+        room.subscribe(&sid, &track, now);
+        assert_eq!(
+            room.participants[&sid].subscriptions[&track].requested,
+            !denied && !full
+        );
+        room.unpublish_track(&owner.sid, &track, true, TrackClose::Announce, now);
+        room.tick(now + Duration::from_secs(4));
+        assert!(!room.participants[&sid].subscriptions.contains_key(&track));
+        assert!(!room.participants[&sid].track_settings.contains_key(&track));
+        assert!(
+            room.participants[&cached]
+                .track_settings
+                .contains_key(&track)
+        );
+        room.take_effects();
+        room.tick(now + Duration::from_secs(65));
+        assert!(
+            !signals_to(&room.take_effects(), &sid)
+                .iter()
+                .any(|event| matches!(event, SignalEvent::SubscriptionResponse { .. }))
+        );
+    }
+}
+
+#[test]
 fn subscription_capacity_released_by_publisher_change() {
     for revoke in [false, true] {
         let (mut room, now) = room();
