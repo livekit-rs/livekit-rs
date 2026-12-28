@@ -65,6 +65,7 @@ pub(crate) struct AllocTrack {
     /// `Forwarder.vls.GetMax().Temporal`: the subscriber's fps-derived temporal
     /// ceiling (`subscribedtrack.go:399-427`), 3 when the settings do not cap it.
     pub max_temporal: i32,
+    pub max_seen_temporal: Option<i32>,
     /// Measured bitrate per `(spatial, temporal)` cell (bps); 0 = not seen / unknown.
     /// The column shape follows the source: cumulative temporal prefixes for a
     /// non-dependency-descriptor stream, raw per-cell rates for a DD one.
@@ -362,21 +363,20 @@ pub(crate) fn next_boost_layer(
 /// ladder width. Use the highest observed temporal cell across all rows,
 /// including cells above the subscriber's cap. Pausing costs one spatial step.
 pub(crate) fn recovery_distance(track: &AllocTrack, grant: LayerGrant) -> f64 {
-    let width = track
-        .bitrates
-        .iter()
-        .filter_map(|row| row.iter().rposition(|&cost| cost != 0))
-        .max()
-        .map_or(1, |last| last + 1) as f64;
-    let desired = optimal(track).0;
-    let position = |layer: LayerGrant| {
-        if layer.valid() {
-            f64::from(layer.spatial) + f64::from(layer.temporal) / width
-        } else {
-            -1.0
-        }
+    // Before the first report, declared rates and price floors are not
+    // evidence that the publisher sent any particular temporal layer.
+    let Some(highest) = track.max_seen_temporal else {
+        return 0.0;
     };
-    position(desired) - position(grant)
+    let width = highest + 1;
+    let desired = optimal(track).0;
+    let target = if grant.valid() {
+        grant.spatial * width + grant.temporal
+    } else {
+        -width
+    };
+    let distance = desired.spatial * width + desired.temporal.min(highest) - target;
+    f64::from(distance) / f64::from(width)
 }
 
 struct ProbeCandidate {
@@ -618,6 +618,7 @@ mod tests {
             priority,
             max_spatial: max,
             max_temporal: MAX_TEMPORAL,
+            max_seen_temporal: None,
             bitrates: rows(b),
             exempt: false,
         }
@@ -858,6 +859,7 @@ mod tests {
             priority,
             max_spatial: max,
             max_temporal: MAX_TEMPORAL,
+            max_seen_temporal: None,
             bitrates,
             exempt: false,
         }
@@ -1344,6 +1346,9 @@ mod tests {
             video_budget_bps: Some(100),
             overshoot_bps: 0,
         };
+        assert_eq!(recovery_distance(&tracks[0], allocation.grant(0)), 0.0);
+        tracks[0].max_seen_temporal = Some(1);
+        tracks[1].max_seen_temporal = Some(0);
         // A paused camera cannot displace a higher priority screen share.
         assert_eq!(next_probe_transition(&tracks, &allocation), Some(300));
         assert_eq!(next_probe_budget(&tracks, &allocation), Some(445));
@@ -1353,10 +1358,16 @@ mod tests {
         // At equal priority the second track lacks two of three temporal
         // steps, versus one of two on the first. Its upgrade costs more.
         tracks[1].bitrates[0] = [50, 500, 650, 0];
+        tracks[1].max_seen_temporal = Some(2);
         allocation.caps[1] = 0;
         allocation.temporals[1] = 0;
         allocation.allocated_bps = 150;
         assert_eq!(next_probe_transition(&tracks, &allocation), Some(450));
         assert_eq!(next_probe_budget(&tracks, &allocation), Some(667));
+
+        // A previously observed T3 keeps the second track's distance at
+        // 2/4 even when T3 is silent. The first track is now equally far.
+        tracks[1].max_seen_temporal = Some(3);
+        assert_eq!(next_probe_transition(&tracks, &allocation), Some(300));
     }
 }

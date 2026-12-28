@@ -1555,6 +1555,7 @@ mod tests {
             priority: 1,
             max_spatial: 2,
             max_temporal: crate::layers::MAX_TEMPORAL,
+            max_seen_temporal: None,
             bitrates: [[0, 0, 0, 154_136], [0, 0, 0, 489_816], [0, 0, 0, 1_876_324]],
             exempt: false,
         }];

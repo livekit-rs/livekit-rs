@@ -58,6 +58,7 @@ pub(crate) struct MediaDemand {
     pub priority: u8,
     pub exempt: bool,
     pub rates: crate::allocator::CostMatrix,
+    pub max_seen_temporal: Option<i32>,
 }
 /// Distinct policy/feedback owner. Never routes default REMB through native validation.
 pub(crate) struct Feedback {
@@ -490,6 +491,7 @@ impl Feedback {
                     priority: d.priority,
                     max_spatial: d.desired.spatial,
                     max_temporal: d.desired.temporal,
+                    max_seen_temporal: d.max_seen_temporal,
                     bitrates: d.rates,
                     exempt: d.exempt,
                 };
@@ -829,6 +831,7 @@ mod tests {
             },
             priority: 2,
             exempt: false,
+            max_seen_temporal: None,
             rates: [[100_000, 180_000, 300_000, 0], [0; 4], [0; 4]],
         };
         let paused = MediaDemand {
@@ -877,6 +880,7 @@ mod tests {
             },
             priority: 1,
             exempt: false,
+            max_seen_temporal: None,
             rates: [[0, 0, 0, 100_000], [0, 0, 0, 300_000], [0, 0, 0, 900_000]],
         }];
         let paused = [crate::allocator::LayerGrant {

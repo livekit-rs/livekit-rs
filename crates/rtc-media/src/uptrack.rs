@@ -129,6 +129,7 @@ pub(crate) struct UpTrack {
     dd_active_spatial: Option<usize>,
     bitrate_report_pending: bool,
     cost_generation: u64,
+    pub(crate) max_seen_temporal: Option<i32>,
     /// Down track slab indices subscribed to this track.
     pub subscribers: Vec<usize>,
     pub audio_level: Option<AudioLevel>,
@@ -194,6 +195,7 @@ impl UpTrack {
             dd_active_spatial: None,
             bitrate_report_pending: false,
             cost_generation: next_cost_generation(),
+            max_seen_temporal: None,
             subscribers: Vec::new(),
             audio_level: None,
             last_audio_time: None,
@@ -354,6 +356,7 @@ impl UpTrack {
 
     fn reset_cost_measurements(&mut self, now: Instant) {
         self.dd_bitrate_aggregated = false;
+        self.max_seen_temporal = None;
         self.reset_bitrate_epoch(now);
     }
 
@@ -1162,6 +1165,7 @@ impl UpTrack {
         stat.window_bytes = 0;
         self.bitrate_started_at[layer] = Some(now);
         self.cost_completed_at[layer] = Some(now);
+        self.observe_temporal_ceiling();
     }
 
     pub(crate) fn next_bitrate_report(&self) -> Option<Instant> {
@@ -1210,6 +1214,22 @@ impl UpTrack {
         }
         self.window_start = now;
         self.cost_completed_at = [Some(now); 3];
+        self.observe_temporal_ceiling();
+    }
+
+    // StreamTrackerManager.updateMaxTemporalLayerSeen uses measured cells,
+    // before subscriber caps, fallback rates or FEC overhead are applied.
+    fn observe_temporal_ceiling(&mut self) {
+        if self.max_seen_temporal == Some(crate::layers::MAX_TEMPORAL) {
+            return;
+        }
+        let measured = self.bitrate_observation().bitrates;
+        let highest = measured
+            .iter()
+            .filter_map(|row| row.iter().rposition(|&rate| rate > 0))
+            .max()
+            .map(|index| index as i32);
+        self.max_seen_temporal = self.max_seen_temporal.max(highest);
     }
 
     /// `StreamTrackerManager.getLayeredBitrateLocked` (`streamtrackermanager.go:491-524`)
@@ -1703,6 +1723,25 @@ mod svc_tests {
             Some(None)
         );
     }
+    #[test]
+    fn temporal_ceiling_survives_quiet_windows_until_the_source_changes() {
+        let now = Instant::now();
+        let mut up = track(now);
+        for temporal in 0..=2 {
+            up.on_frame(0, None, temporal, 1000, now);
+        }
+        assert_eq!(up.max_seen_temporal, None);
+        let later = now + Duration::from_secs(1);
+        up.roll_bitrate_window(later);
+        assert_eq!(up.max_seen_temporal, Some(2));
+        up.on_frame(0, None, 0, 1000, later);
+        up.roll_bitrate_window(later + Duration::from_secs(1));
+        assert_eq!(up.bitrate_observation().bitrates[0], [8000, 0, 0, 0]);
+        assert_eq!(up.max_seen_temporal, Some(2));
+        up.reset_cost_measurements(later + Duration::from_secs(2));
+        assert_eq!(up.max_seen_temporal, None);
+    }
+
     #[test]
     fn cost_epochs_only_publish_completed_windows_and_metadata_preserves_generation() {
         let now = Instant::now();

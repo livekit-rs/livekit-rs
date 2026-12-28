@@ -2002,6 +2002,7 @@ impl MediaEngine {
                         }
                     },
                     max_temporal: temporal_cap,
+                    max_seen_temporal: u.max_seen_temporal,
                     bitrates: {
                         let mut declared = [0u64; 3];
                         for layer in &u.layers {
@@ -2151,6 +2152,7 @@ impl MediaEngine {
                             priority: track.priority,
                             exempt: track.exempt,
                             rates: track.bitrates,
+                            max_seen_temporal: track.max_seen_temporal,
                         })
                 })
                 .collect();

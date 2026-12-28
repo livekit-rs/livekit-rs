@@ -59,6 +59,7 @@ fn ladder(bitrates: CostMatrix) -> [AllocTrack; 1] {
         priority: 1,
         max_spatial: 2,
         max_temporal: MAX_TEMPORAL,
+        max_seen_temporal: None,
         bitrates,
         exempt: false,
     }]
