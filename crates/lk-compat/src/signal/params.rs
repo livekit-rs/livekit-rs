@@ -43,6 +43,7 @@ const NO_PERMISSION: &str = "no permissions to access the room";
 /// Parsed join before the room and its owner have passed admission.
 pub struct ParsedJoin {
     pub params: JoinParams,
+    pub(super) tracks: Vec<pb::AddTrackRequest>,
     metadata_override: String,
     attribute_overrides: BTreeMap<String, String>,
 }
@@ -74,8 +75,20 @@ fn bool_value(s: Option<&String>) -> bool {
     matches!(s.map(|s| s.as_str()), Some("1") | Some("true"))
 }
 
+// RTCService ignores strconv errors. On 64-bit Go both Atoi and ParseInt
+// return a saturated value for overflow and zero for invalid syntax.
+fn reconnect_number(value: Option<&String>) -> i64 {
+    use std::num::IntErrorKind;
+    let Some(value) = value else { return 0 };
+    value.parse::<i64>().unwrap_or_else(|err| match err.kind() {
+        IntErrorKind::PosOverflow => i64::MAX,
+        IntErrorKind::NegOverflow => i64::MIN,
+        _ => 0,
+    })
+}
+
 fn opt_bool(s: Option<&String>) -> Option<bool> {
-    s.map(|s| s == "1" || s == "true")
+    s.filter(|v| !v.is_empty()).map(|v| bool_value(Some(v)))
 }
 
 /// Go `livekit.CandidateProtocol_value[strings.ToUpper(query.Get("candidate_protocol"))]`
@@ -124,7 +137,7 @@ pub fn parse_join(
     }
 
     let mut client = ClientMeta::default();
-    let mut auto_subscribe = true;
+    let auto_subscribe;
     let auto_subscribe_data_track;
     let adaptive_stream;
     let disable_ice_lite;
@@ -136,7 +149,7 @@ pub fn parse_join(
     let mut participant_sid = None;
     let mut metadata = String::new();
     let mut attributes: BTreeMap<String, String> = BTreeMap::new();
-    let mut add_tracks = Vec::new();
+    let mut tracks = Vec::new();
     let mut publisher_offer = None;
     let single_pc = join_request.is_some();
 
@@ -158,12 +171,7 @@ pub fn parse_join(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        add_tracks = jr
-            .add_track_requests
-            .iter()
-            .enumerate()
-            .map(|(i, r)| add_track_from_proto(r, i as u32 + 1))
-            .collect();
+        tracks = jr.add_track_requests;
         publisher_offer = jr.publisher_offer.as_ref().map(|o| (o.sdp.clone(), o.id));
         reconnect = jr.reconnect;
         reconnect_reason = jr.reconnect_reason;
@@ -173,9 +181,7 @@ pub fn parse_join(
         }
         // Upstream ignores JoinRequest.sync_state on this entry path.
     } else {
-        if let Some(v) = query.get("auto_subscribe") {
-            auto_subscribe = v == "1" || v == "true";
-        }
+        auto_subscribe = opt_bool(query.get("auto_subscribe")).unwrap_or(true);
         auto_subscribe_data_track = bool_value(query.get("auto_subscribe_data_track"));
         adaptive_stream = bool_value(query.get("adaptive_stream"));
         disable_ice_lite = bool_value(query.get("disable_ice_lite"));
@@ -186,14 +192,8 @@ pub fn parse_join(
             });
         subscriber_allow_pause = opt_bool(query.get("subscriber_allow_pause"));
         reconnect = bool_value(query.get("reconnect"));
-        reconnect_reason = query
-            .get("reconnect_reason")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        last_pong_timestamp = query
-            .get("last_pong_timestamp")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        reconnect_reason = reconnect_number(query.get("reconnect_reason")) as i32;
+        last_pong_timestamp = reconnect_number(query.get("last_pong_timestamp"));
         if reconnect {
             participant_sid = query
                 .get("sid")
@@ -285,12 +285,17 @@ pub fn parse_join(
         reconnect_reason,
         last_pong_timestamp,
         participant_sid,
-        add_tracks,
+        add_tracks: tracks
+            .iter()
+            .enumerate()
+            .map(|(i, r)| add_track_from_proto(r, i as u32 + 1))
+            .collect(),
         publisher_offer,
         grants,
     };
     Ok(ParsedJoin {
         params,
+        tracks,
         metadata_override: metadata,
         attribute_overrides: attributes,
     })
@@ -594,6 +599,27 @@ mod capability_parse_tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn empty_subscription_flags_keep_room_defaults() {
+        for (raw, subscribe, pause) in [
+            ("", true, None),
+            ("false", false, Some(false)),
+            ("1", true, Some(true)),
+        ] {
+            let query = HashMap::from([
+                ("auto_subscribe".into(), raw.into()),
+                ("subscriber_allow_pause".into(), raw.into()),
+                ("reconnect_reason".into(), "4294967297".into()),
+                ("last_pong_timestamp".into(), "9223372036854775808".into()),
+            ]);
+            let parsed = parse_join(Some(grants()), &query, &HeaderMap::new(), None, false, true).unwrap();
+            assert_eq!(parsed.params.auto_subscribe, subscribe);
+            assert_eq!(parsed.params.subscriber_allow_pause, pause);
+            assert_eq!(parsed.params.reconnect_reason, 1);
+            assert_eq!(parsed.params.last_pong_timestamp, i64::MAX);
         }
     }
 

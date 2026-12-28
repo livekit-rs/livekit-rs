@@ -136,7 +136,7 @@ async fn prepare(
     query: &HashMap<String, String>,
     v1: bool,
     strict: bool,
-) -> Result<JoinParams, Response> {
+) -> Result<(JoinParams, Vec<pb::AddTrackRequest>), Response> {
     let token = crate::auth::extract_token(headers, query).map_err(IntoResponse::into_response)?;
     let verified = crate::auth::authenticate_token(&state.keys, token.as_deref())
         .map_err(IntoResponse::into_response)?;
@@ -148,10 +148,11 @@ async fn prepare(
     let grants = verified
         .filter(|token| token.extra.has_video)
         .map(|token| token.grants);
-    let parsed = parse_join(grants, query, headers, Some(remote), v1, strict).map_err(failure)?;
+    let mut parsed = parse_join(grants, query, headers, Some(remote), v1, strict).map_err(failure)?;
     // Go merges the query/`join_request` overrides into the claims (`utils.go:406-429`), runs
     // `CheckConnectLimits` on the merged claims (:436) and only then consults the room catalog and
     // node capacity (:441/:453), so `finish` has to precede both the gate and admission.
+    let tracks = std::mem::take(&mut parsed.tracks);
     let params = parsed.finish().map_err(failure)?;
     // Go retired the legacy v0 `publish=<suffix>` identity rewrite by refusing it outright
     // (`utils.go:432-433`), after the claim merge (:427) and ahead of `CheckConnectLimits` (:436),
@@ -166,7 +167,7 @@ async fn prepare(
     crate::whip::http_policy::connect_limits(&params, &state.config.limits)
         .map_err(policy_failure)?;
     validate_admission(state, &params).await.map_err(failure)?;
-    Ok(params)
+    Ok((params, tracks))
 }
 
 async fn validate(
@@ -291,7 +292,7 @@ async fn connect(
         return StatusCode::NOT_FOUND.into_response();
     }
     let query = crate::auth::first_query_values(query.as_deref().unwrap_or_default());
-    let mut params = match prepare(&state, remote, &headers, &query, v1, false).await {
+    let (mut params, tracks) = match prepare(&state, remote, &headers, &query, v1, false).await {
         Ok(p) => p,
         Err(r) => {
             state
@@ -327,12 +328,6 @@ async fn connect(
 
     let client = params.client.clone();
     let grants = params.grants.clone();
-    let add_track_requests = initial_add_tracks(&query);
-
-    let tracks = add_track_requests
-        .iter()
-        .map(|(_, request)| request.clone())
-        .collect::<Vec<_>>();
     let started = start::retry_start(state.signal_connect_attempts, |_, budget| {
         start::attempt(&state, params.clone(), tracks.clone(), budget)
     })
@@ -386,7 +381,9 @@ async fn connect(
     };
 
     let mut cache = RequestCache::default();
-    for (token, req) in add_track_requests {
+    // Match the one-based tokens assigned by parse_join.
+    for (index, req) in tracks.into_iter().enumerate() {
+        let token = index as u32 + 1;
         cache.store_with(token, pb::request_response::Request::AddTrack(req));
     }
     let ctx = session::SessionCtx {
@@ -396,41 +393,6 @@ async fn connect(
         cache,
     };
     ws.on_upgrade(move |socket| session::run(socket, handle, first, ctx))
-}
-
-/// `JoinRequest.add_track_requests` keyed by the tokens `parse_join` assigned
-/// (1-based index), so RequestResponses can echo them.
-fn initial_add_tracks(query: &HashMap<String, String>) -> Vec<(u32, pb::AddTrackRequest)> {
-    use base64::Engine as _;
-    let Some(raw) = query.get("join_request") else {
-        return Vec::new();
-    };
-    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE.decode(raw) else {
-        return Vec::new();
-    };
-    let Ok(wrapped) = lk_protocol::wire::decode::<pb::WrappedJoinRequest>(bytes.as_slice()) else {
-        return Vec::new();
-    };
-    let inner = if wrapped.compression == pb::wrapped_join_request::Compression::Gzip as i32 {
-        use std::io::Read;
-        let mut out = Vec::new();
-        let mut r = flate2::read::GzDecoder::new(wrapped.join_request.as_slice()).take(1 << 20);
-        if r.read_to_end(&mut out).is_err() {
-            return Vec::new();
-        }
-        out
-    } else {
-        wrapped.join_request
-    };
-    lk_protocol::wire::decode::<pb::JoinRequest>(inner.as_slice())
-        .map(|jr| {
-            jr.add_track_requests
-                .into_iter()
-                .enumerate()
-                .map(|(i, r)| (i as u32 + 1, r))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Fixed nonpositive StartSession loop has no initial response or session.
@@ -1305,8 +1267,15 @@ mod binary_join_cache_regressions {
         }
         .encode_to_vec();
         inner.extend([0x18, 7]);
+        let gzip = |bytes: &[u8]| {
+            use std::io::Write;
+            let mut writer = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            writer.write_all(bytes).unwrap();
+            writer.finish().unwrap()
+        };
         let mut outer = pb::WrappedJoinRequest {
-            join_request: inner,
+            compression: pb::wrapped_join_request::Compression::Gzip as i32,
+            join_request: [gzip(&inner[..1]), gzip(&inner[1..])].concat(),
             ..Default::default()
         }
         .encode_to_vec();
@@ -1315,16 +1284,22 @@ mod binary_join_cache_regressions {
             "join_request".into(),
             base64::engine::general_purpose::URL_SAFE.encode(outer),
         )]);
-        let tracks = initial_add_tracks(&query);
+        let mut grants = rtc_core::permission::Grants::default();
+        grants.identity = "publisher".into();
+        grants.video.room_join = true;
+        grants.video.room = "test".into();
+        let parse = |q| parse_join(Some(grants.clone()), q, &HeaderMap::new(), None, true, false);
+        let parsed = parse(&query).unwrap();
+        let tracks = parsed.tracks;
         assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].0, 1);
-        assert_eq!(tracks[0].1.cid, "cid-kept");
-        assert_eq!(tracks[0].1.name, "camera");
+        assert_eq!(parsed.params.add_tracks[0].token, 1);
+        assert_eq!(tracks[0].cid, "cid-kept");
+        assert_eq!(tracks[0].name, "camera");
         let invalid = HashMap::from([(
             "join_request".into(),
             base64::engine::general_purpose::URL_SAFE.encode([0x12, 2, 1]),
         )]);
-        assert!(initial_add_tracks(&invalid).is_empty());
+        assert!(parse(&invalid).is_err());
     }
 }
 
