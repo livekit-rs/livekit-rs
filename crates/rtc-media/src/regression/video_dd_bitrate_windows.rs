@@ -13,6 +13,7 @@ enum ReportProfile {
     Spatial,
     OneEncoding,
     Vp8Dd,
+    Vp8PictureDd,
     AssembledVp9,
     UnassembledVp9,
     MissingDd,
@@ -31,7 +32,7 @@ fn report_after(
     let assembled = unassembled || profile == ReportProfile::AssembledVp9;
     let missing_dd = profile == ReportProfile::MissingDd;
     let two_fragments = assembled || missing_dd;
-    let vp8 = profile == ReportProfile::Vp8Dd;
+    let vp8 = matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd);
     let mime = if vp8 { "video/VP8" } else { "video/VP9" };
     let one = assembled || profile == ReportProfile::OneEncoding || vp8;
     let pause_resume = profile == ReportProfile::PauseResume;
@@ -267,7 +268,9 @@ fn report_after(
                 }
                 let mut ext = str0m::rtp::ExtensionValues::default();
                 ext.user_values.set(crate::av1::RawDescriptor(raw.into()));
-                let mut payload = if vp8 {
+                let mut payload = if profile == ReportProfile::Vp8PictureDd {
+                    vec![0x90, 0xf0, 0x81, 2, 9, 0x21, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
+                } else if vp8 {
                     vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
                 } else {
                     vec![0x9c, 0x81, seq as u8, 0x00, 0x34, 0x00]
@@ -642,6 +645,17 @@ fn actual_dd_mixed_padding_and_rtx_charge_only_logical_packets() {
     assert_eq!(
         report_after(engine, TrackSource::Camera, now, ReportProfile::MixedRepair),
         [Some(Duration::from_millis(500)), None, None],
+    );
+}
+
+#[test]
+fn vp8_picture_id_still_uses_negotiated_dd_for_temporal_selection() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)), None, None];
+    assert_eq!(
+        report_after(engine, TrackSource::Camera, now, ReportProfile::Vp8PictureDd),
+        [Some(Duration::from_millis(125)), None, None],
     );
 }
 

@@ -69,6 +69,22 @@ impl OneSelector {
         late: bool,
         marker: bool,
     ) -> Option<u8> {
+        let current = self.select_temporal(packet, cap, key, late, marker);
+        let forwarded = self.decisions.decision(packet.frame).unwrap_or_else(|| {
+            let selected = packet.temporal() <= current;
+            self.decisions.record(packet.frame, selected) && selected
+        });
+        forwarded.then_some(current)
+    }
+
+    pub fn select_temporal(
+        &mut self,
+        packet: &PacketParsed,
+        cap: u8,
+        key: bool,
+        late: bool,
+        marker: bool,
+    ) -> u8 {
         let first = packet.descriptor.first && !late;
         let mut current = self.temporal;
         if current < cap && key {
@@ -105,11 +121,7 @@ impl OneSelector {
             self.references
                 .record(packet.frame, packet.temporal() <= current);
         }
-        let forwarded = self.decisions.decision(packet.frame).unwrap_or_else(|| {
-            let selected = packet.temporal() <= current;
-            self.decisions.record(packet.frame, selected) && selected
-        });
-        forwarded.then_some(current)
+        current
     }
 
     pub fn start_source(&mut self, source: u64, layer: i32) {

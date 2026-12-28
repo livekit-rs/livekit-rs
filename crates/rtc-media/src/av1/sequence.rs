@@ -17,6 +17,11 @@ pub(crate) enum Slot {
     Padding(u64),
 }
 impl Sequences {
+    pub fn has_gap(&self, input: u64) -> bool {
+        self.highest
+            .is_some_and(|last| input.wrapping_sub(last) as i64 > 1)
+    }
+
     pub fn is_late(&self, input: u64) -> bool {
         self.highest
             .is_some_and(|highest| (input.wrapping_sub(highest) as i64) < 0)

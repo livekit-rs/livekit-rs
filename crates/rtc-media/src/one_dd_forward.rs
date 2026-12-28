@@ -143,12 +143,8 @@ impl MediaEngine {
                 return;
             }
         } else {
-            // Picture IDs require the existing VP8 payload rewriter. Missing
-            // DD retires descriptor selection for this encoding's lifetime.
-            let picture_id =
-                payload[0] & 0x80 != 0 && payload.get(1).is_some_and(|b| b & 0x80 != 0);
+            // Missing DD retires descriptor selection for this encoding's lifetime.
             if !negotiated
-                || picture_id
                 || data
                     .packet
                     .header
@@ -247,6 +243,14 @@ impl MediaEngine {
         }
         let spatial = layer as i32;
         let temporal = parsed.as_ref().map_or(0, PacketParsed::temporal);
+        let vp8 = if codec == Codec::Vp8 && !blank {
+            let Ok(header) = str0m::rtp::Vp8Descriptor::parse(&packet.payload) else {
+                return;
+            };
+            header.picture_id().map(|_| header)
+        } else {
+            None
+        };
         let mut limits = crate::forward::LayerChanges::default();
         let mut changed = false;
         if !blank {
@@ -384,10 +388,31 @@ impl MediaEngine {
                 down.av1_packet_sequences
                     .reset(sequence, *stream.next_seq_no());
                 down.one_dd.start_source(data.source_id, spatial);
+                down.reset_vp8_dd();
             }
             let cap = down.forwarded_temporal_limit(up);
             let previous_temporal = down.one_dd.current_temporal();
-            let selected = if !down.one_dd.disabled {
+            let late = down.av1_packet_sequences.is_late(sequence);
+            let mut rewritten = None;
+            let selected = if let (Some(header), Some(parsed)) = (&vp8, &parsed)
+                && !down.one_dd.disabled
+            {
+                let layer = down.one_dd.select_temporal(
+                    parsed,
+                    cap,
+                    key,
+                    data.received_out_of_order,
+                    packet.header.marker,
+                );
+                rewritten = down.vp8_dd_payload(
+                    &packet.payload,
+                    header,
+                    temporal <= layer,
+                    down.av1_packet_sequences.has_gap(sequence),
+                    late,
+                );
+                rewritten.as_ref().map(|_| layer)
+            } else if !down.one_dd.disabled {
                 match &parsed {
                     Some(parsed) => down.one_dd.select(
                         parsed,
@@ -403,7 +428,6 @@ impl MediaEngine {
             };
             // A filtered marker can still finish a temporal downgrade.
             changed |= previous_temporal != down.one_dd.current_temporal();
-            let late = down.av1_packet_sequences.is_late(sequence);
             let Some(slot) = down
                 .av1_packet_sequences
                 .translate(sequence, selected.is_some())
@@ -457,7 +481,7 @@ impl MediaEngine {
                             sequence.into(),
                             time.numer() as u32,
                             packet.timestamp,
-                            packet.payload.clone(),
+                            rewritten.unwrap_or_else(|| packet.payload.clone()),
                         )
                         .marker(packet.header.marker)
                         .ext_vals(extensions)

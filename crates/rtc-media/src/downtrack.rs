@@ -116,6 +116,15 @@ struct Vp8Counters {
     key: Vp8Counter,
 }
 
+#[derive(Default)]
+struct Vp8DdHistory {
+    last: Option<u64>,
+    wide: bool,
+    last_raw: u64,
+    missing: std::collections::VecDeque<(u64, u16)>,
+    dropped: std::collections::VecDeque<u64>,
+}
+
 pub(crate) struct DownTrack {
     pub spec: DownTrackSpec,
     pub kind: TrackKind,
@@ -168,6 +177,7 @@ pub(crate) struct DownTrack {
     vp8_ids: Vp8Counters,
     // Input picture IDs are extended by the depacketizer and scoped to one source.
     vp8_source_ssrc: Option<u32>,
+    vp8_dd: Vp8DdHistory,
     vp8_previous_picture: Option<u64>,
     vp8_exempt: std::collections::VecDeque<u64>,
     svc_temporal: u8,
@@ -273,6 +283,7 @@ impl DownTrack {
             vp8_temporal: 0,
             vp8_ids: Vp8Counters::default(),
             vp8_source_ssrc: None,
+            vp8_dd: Default::default(),
             vp8_previous_picture: None,
             vp8_exempt: Default::default(),
             svc_temporal: 3,
@@ -799,6 +810,97 @@ impl DownTrack {
         if source_gap { verdict } else { Forward::Drop }
     }
 
+    pub(crate) fn reset_vp8_dd(&mut self) {
+        self.vp8_dd = Default::default();
+        self.vp8_exempt.clear();
+    }
+
+    // DD supplies the temporal decision, but VP8 picture counters still
+    // belong to the subscriber and must survive filtering and RID switches.
+    pub(crate) fn vp8_dd_payload(
+        &mut self,
+        payload: &std::sync::Arc<[u8]>,
+        header: &str0m::rtp::Vp8Descriptor,
+        admitted: bool,
+        gap: bool,
+        late: bool,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        let raw = u64::from(header.picture_id()?);
+        let history = &mut self.vp8_dd;
+        let wide = payload[2] & 0x80 != 0;
+        let restart = history.last.is_none();
+        let last = history.last.unwrap_or(raw);
+        let modulus = if history.wide { 32768 } else { 128 };
+        let ids = &mut self.vp8_ids;
+        let picture = if late {
+            let mask = if wide { 0x7fff } else { 0x7f };
+            let &(id, offset) = history.missing.iter().rev().find(|(n, _)| {
+                (n.wrapping_sub(last).wrapping_add(history.last_raw) & mask) == raw
+            })?;
+            (id as u16).wrapping_sub(offset) & 0x7fff
+        } else {
+            let mut id = if restart { raw } else { last - history.last_raw + raw };
+            if raw + modulus / 2 < history.last_raw {
+                id += modulus;
+            }
+            history.last = Some(id);
+            history.last_raw = raw;
+            history.wide = wide;
+            if gap && !restart {
+                for n in last.max(id.saturating_sub(49))..=id {
+                    if !history.dropped.contains(&n) {
+                        if history.missing.len() == 50 {
+                            history.missing.pop_front();
+                        }
+                        history.missing.push_back((n, ids.picture.offset));
+                    }
+                }
+                if !admitted && !self.vp8_exempt.contains(&id) {
+                    if self.vp8_exempt.len() == 20 {
+                        self.vp8_exempt.pop_front();
+                    }
+                    self.vp8_exempt.push_back(id);
+                }
+            }
+            if !admitted && !self.vp8_exempt.contains(&id) {
+                if id != last {
+                    if history.dropped.len() == 20 {
+                        history.dropped.pop_front();
+                    }
+                    history.dropped.push_back(id);
+                    ids.picture.offset = ids.picture.offset.wrapping_add(1);
+                }
+                return None;
+            }
+            ids.picture.translate(id as u16, 0x7fff, restart)
+        };
+        let mut output = Vec::with_capacity(payload.len() + 1);
+        output.extend_from_slice(&payload[..2]);
+        if picture > 127 {
+            output.extend_from_slice(&(picture | 0x8000).to_be_bytes());
+        } else {
+            output.push(picture as u8);
+        }
+        let mut pos = 3 + usize::from(wide);
+        let translate = |counter: &mut Vp8Counter, raw: u8, mask: u8| {
+            if late {
+                raw.wrapping_sub(counter.offset as u8) & mask
+            } else {
+                counter.translate(raw.into(), mask.into(), restart) as u8
+            }
+        };
+        if let Some(base) = header.tl0_pic_idx() {
+            output.push(translate(&mut ids.base, base, 0xff));
+            pos += 1;
+        }
+        if let Some(key) = header.key_idx() {
+            output.push((payload[pos] & 0xe0) | translate(&mut ids.key, key, 0x1f));
+            pos += 1;
+        }
+        output.extend_from_slice(&payload[pos..]);
+        Some(output.into())
+    }
+
     pub(crate) fn vp8_forwarding(
         &mut self,
         mut hint: str0m::media::Vp8Forwarding,
@@ -1158,6 +1260,31 @@ mod tests {
         assert!(!down.select_vp8_temporal(1, true, false, 0));
         assert!(down.select_vp8_temporal(0, false, true, 2));
         assert!(down.select_vp8_temporal(2, false, false, 2));
+    }
+
+    #[test]
+    fn vp8_dd_rewrites_counters_across_filtering_loss_wrap_and_source_change() {
+        let mut down = video(Instant::now());
+        let send = |d: &mut DownTrack, id: u8, base: u8, key: u8, admit, gap, late| {
+            let payload = std::sync::Arc::<[u8]>::from([0x90, 0xf0, id, base, 0xa0 | key, 0x55]);
+            let header = str0m::rtp::Vp8Descriptor::parse(&payload).unwrap();
+            d.vp8_dd_payload(&payload, &header, admit, gap, late)
+        };
+        let first = send(&mut down, 126, 255, 31, true, false, false).unwrap();
+        assert_eq!(&*first, &[0x90, 0xf0, 126, 255, 0xbf, 0x55]);
+        for _ in 0..2 {
+            assert!(send(&mut down, 127, 255, 31, false, false, false).is_none());
+        }
+        let gap = send(&mut down, 1, 0, 0, false, true, false).unwrap();
+        assert_eq!(&*gap, &[0x90, 0xf0, 0x80, 128, 0, 0xa0, 0x55]);
+        assert_eq!(send(&mut down, 1, 0, 0, false, false, false), Some(gap));
+        assert!(send(&mut down, 127, 255, 31, true, false, true).is_none());
+        assert!(send(&mut down, 2, 0, 0, false, false, false).is_none());
+        let late = send(&mut down, 0, 0, 0, false, false, true).unwrap();
+        assert_eq!(late[2], 127);
+        down.reset_vp8_dd();
+        let switched = send(&mut down, 4, 8, 9, true, false, false).unwrap();
+        assert_eq!(&*switched, &[0x90, 0xf0, 0x80, 129, 1, 0xa1, 0x55]);
     }
 
     #[test]
