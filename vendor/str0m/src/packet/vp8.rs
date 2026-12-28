@@ -700,6 +700,9 @@ impl Depacketizer for Vp8Depacketizer {
             return Err(PacketError::ErrShortPacket);
         }
 
+        // TID and Y are optional packet fields, not persistent decoder state.
+        self.tid = 0;
+        self.y = 0;
         if self.t == 1 || self.k == 1 {
             let b = reader.get_u8().ok_or(PacketError::ErrShortPacket)?;
             if self.t == 1 {
@@ -754,10 +757,16 @@ impl Depacketizer for Vp8Depacketizer {
             self.p == 0
         };
 
+        // The frame buffer initializes extra once per picture. Only the
+        // partition-zero start can authorize a VP8 temporal up-switch.
+        let (layer_index, sync) = match extra {
+            CodecExtra::Vp8(head) => (head.layer_index, head.sync),
+            _ => (self.tid, self.s == 1 && self.pid == 0 && self.y == 1),
+        };
         *extra = CodecExtra::Vp8(Vp8CodecExtra {
             discardable: self.n == 1,
-            sync: self.y == 1,
-            layer_index: self.tid,
+            sync,
+            layer_index,
             picture_id: if self.i == 1 { self.extended_pid } else { None },
             tl0_picture_id: if self.l == 1 {
                 self.extended_tl0_pic_idx
@@ -789,6 +798,37 @@ impl Depacketizer for Vp8Depacketizer {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn vp8_temporal_metadata_belongs_to_the_frame_head() -> Result<(), PacketError> {
+        let mut dep = Vp8Depacketizer::default();
+        let mut out = Vec::new();
+        let mut extra = CodecExtra::None;
+        // Partition zero starts on a T1 layer-sync packet. A continuation
+        // cannot retract the sync point or create one on the next frame.
+        dep.depacketize(&[0x90, 0x20, 0x60, 1], &mut out, &mut extra)?;
+        dep.depacketize(&[0x80, 0x20, 0x40, 1], &mut out, &mut extra)?;
+        let CodecExtra::Vp8(first) = extra else {
+            panic!("missing VP8 frame metadata");
+        };
+        assert_eq!((first.layer_index, first.sync), (1, true));
+
+        extra = CodecExtra::None;
+        dep.depacketize(&[0x90, 0x20, 0x40, 1], &mut out, &mut extra)?;
+        dep.depacketize(&[0x80, 0x20, 0x60, 1], &mut out, &mut extra)?;
+        let CodecExtra::Vp8(second) = extra else {
+            panic!("missing VP8 frame metadata");
+        };
+        assert_eq!((second.layer_index, second.sync), (1, false));
+
+        extra = CodecExtra::None;
+        dep.depacketize(&[0x10, 1], &mut out, &mut extra)?;
+        let CodecExtra::Vp8(base) = extra else {
+            panic!("missing VP8 frame metadata");
+        };
+        assert_eq!((base.layer_index, base.sync), (0, false));
+        Ok(())
+    }
 
     #[test]
     fn test_vp8_unmarshal() -> Result<(), PacketError> {
