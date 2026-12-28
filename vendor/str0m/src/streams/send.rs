@@ -1,6 +1,6 @@
 #[path = "send_debug.rs"]
 mod debug;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -174,6 +174,8 @@ pub struct StreamTx {
     primary_offset: u64,
     primary_boundary: Option<(Pt, u32)>,
     primary_barrier: Option<SeqNo>,
+    // Logical gap start -> (exclusive end, primary padding offset at the gap).
+    primary_gaps: BTreeMap<u64, (u64, u64)>,
     debug_primary: debug::PrimaryPacketHistory,
     rr_rtt: crate::receiver_report_rtt::Tracker,
 
@@ -411,10 +413,11 @@ impl StreamTx {
             clock_rate: None,
             seq_no: SeqNo::default(),
             seq_no_rtx: SeqNo::default(),
-            last_sent_seq_no: SeqNo::default(),
+            last_sent_seq_no: 0.into(),
             primary_offset: 0,
             primary_boundary: None,
             primary_barrier: None,
+            primary_gaps: BTreeMap::new(),
             debug_primary: Default::default(),
             rr_rtt: Default::default(),
             last_used: already_happened(),
@@ -671,17 +674,14 @@ impl StreamTx {
 
         // This 1 in clock frequency will be fixed in poll_output.
         let media_time = MediaTime::from_secs(time as u64);
+        let Some(wire_seq) = self.map_primary_sequence(seq_no) else {
+            return;
+        };
         if self.last_rtp_write_seq.is_none_or(|last| seq_no >= last) {
             self.rtp_and_wallclock = Some((time, wallclock));
             self.last_rtp_write_seq = Some(seq_no);
         }
-
-        // Keep the caller's logical counter intact (including direct RTP
-        // writers). Never map a late packet onto an inserted padding index.
-        if self.primary_barrier.is_some_and(|barrier| seq_no <= barrier) {
-            return;
-        }
-        let seq_no: SeqNo = (*seq_no + self.primary_offset).into();
+        let seq_no = wire_seq;
         let header = RtpHeader {
             csrc_count,
             has_padding: padding_only,
@@ -717,6 +717,48 @@ impl StreamTx {
         };
 
         self.send_queue.push(packet);
+    }
+
+    // As in Go RTPMunger, padding changes the offset for future packets only.
+    // A late write must consume its original slot exactly once, never an index
+    // already used for padding. Store ranges rather than expanding large gaps.
+    fn map_primary_sequence(&mut self, seq: SeqNo) -> Option<SeqNo> {
+        let logical = *seq;
+        let wire = logical.checked_add(self.primary_offset)?;
+        let Some(last) = self.last_rtp_write_seq else {
+            return Some(wire.into());
+        };
+        if seq > last {
+            if logical - *last > 1 {
+                self.primary_gaps
+                    .insert(*last + 1, (logical, self.primary_offset));
+            }
+            while let Some((_, &(end, offset))) = self.primary_gaps.first_key_value() {
+                if wire.saturating_sub(end - 1 + offset) <= 1 << 15 {
+                    break;
+                }
+                self.primary_gaps.pop_first();
+            }
+            return Some(wire.into());
+        }
+        if let Some((&start, &(end, offset))) = self.primary_gaps.range(..=logical).next_back() {
+            if logical < end {
+                self.primary_gaps.remove(&start);
+                if start < logical {
+                    self.primary_gaps.insert(start, (logical, offset));
+                }
+                if logical + 1 < end {
+                    self.primary_gaps.insert(logical + 1, (end, offset));
+                }
+                let original = logical + offset;
+                return ((*self.last_sent_seq_no).saturating_sub(original) <= 1 << 15)
+                    .then(|| original.into());
+            }
+        }
+        if self.primary_barrier.is_some_and(|barrier| seq <= barrier) {
+            return None;
+        }
+        Some(wire.into())
     }
 
     fn padding_enabled(&self) -> bool {
@@ -1064,9 +1106,11 @@ impl StreamTx {
             self.last_sent_seq_no = seq_no;
         }
         if kind == NextPacketKind::Regular {
-            self.primary_boundary = (header.marker && !header.has_padding)
-                .then_some((header.payload_type, header.timestamp));
-            self.last_sent_seq_no = seq_no;
+            if seq_no >= self.last_sent_seq_no {
+                self.primary_boundary = (header.marker && !header.has_padding)
+                    .then_some((header.payload_type, header.timestamp));
+                self.last_sent_seq_no = seq_no;
+            }
             self.rr_rtt.primary(*seq_no);
             self.debug_primary
                 .observe(*seq_no, header.timestamp, header.marker);
@@ -1761,10 +1805,12 @@ impl StreamTx {
     /// Flush old receiver retransmission history without resetting this
     /// subscriber's outgoing RTP sequence, clock, crypto or logical binding.
     pub fn flush_receiver_restart_history(&mut self) {
+        self.primary_gaps.clear();
         self.clear_retransmissions();
     }
 
     pub(crate) fn reset_buffers(&mut self) {
+        self.primary_gaps.clear();
         self.send_queue.clear();
         self.queue_info = None;
         self.clear_retransmissions();
@@ -1792,6 +1838,8 @@ impl StreamTx {
         self.primary_offset = 0;
         self.primary_boundary = None;
         self.primary_barrier = None;
+        self.primary_gaps.clear();
+        self.last_sent_seq_no = 0.into();
         self.debug_primary = Default::default();
         self.rr_rtt = Default::default();
 
@@ -1956,6 +2004,75 @@ mod test {
             );
             assert_eq!(stream.bwe_participating(), enabled);
         }
+    }
+
+    #[test]
+    fn late_repairs_use_their_own_pre_padding_slots_without_rewinding_the_sender() {
+        let now = Instant::now();
+        let exts = ExtensionMap::standard();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut buf = vec![];
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("vid"), None),
+            false,
+            1200,
+        );
+        stream.kind = Some(MediaKind::Video);
+        stream.set_rtx_cache(32, Duration::MAX, None);
+        let media = |s: &mut StreamTx, seq: u64, marker: bool| {
+            s.write_rtp(
+                RtpWrite::new(96.into(), seq.into(), seq as u32, now, vec![0x10u8; 100])
+                    .marker(marker)
+                    .nackable(true),
+            );
+            s.send_queue.handle_timeout(now);
+            s.poll_packet(now, &exts, None, codecs.params(), &mut Vec::new())
+                .map(|out| *out.seq_no)
+        };
+        let mut pad = |s: &mut StreamTx| {
+            buf.clear();
+            let out = s
+                .poll_independent_padding(true, now, &exts, None, codecs.params(), &mut buf)
+                .unwrap();
+            *out.seq_no
+        };
+        assert_eq!(media(&mut stream, 65531, true), Some(65531));
+        assert_eq!(media(&mut stream, 65534, true), Some(65534));
+        assert_eq!(pad(&mut stream), 65535);
+        assert_eq!(pad(&mut stream), 65536);
+        assert_eq!(media(&mut stream, 65536, true), Some(65538));
+        assert_eq!(pad(&mut stream), 65539);
+        assert_eq!(media(&mut stream, 65532, false), Some(65532));
+        assert_eq!(media(&mut stream, 65535, false), Some(65537));
+        assert_eq!(media(&mut stream, 65533, false), Some(65533));
+        assert_eq!(media(&mut stream, 65532, false), None);
+        assert_eq!(media(&mut stream, 65534, false), None);
+        assert_eq!(pad(&mut stream), 65540);
+        assert_eq!(media(&mut stream, 65537, true), Some(65541));
+        // A second loss of a repaired packet must be retransmittable by its
+        // original wire index. None of the inserted padding is repairable.
+        let nack = NackEntry {
+            pid: 65532,
+            blp: 0x1ff,
+        };
+        stream.handle_nack([nack].into_iter(), now);
+        let mut twcc = 0;
+        let mut rtx = Vec::new();
+        for expected in [65532, 65533, 65534, 1, 2, 5] {
+            assert_eq!(
+                next_repair(&mut stream, now, &exts, codecs.params(), &mut twcc, &mut rtx),
+                Some(expected)
+            );
+        }
+        assert!(stream.resends.is_empty());
+
+        assert_eq!(media(&mut stream, 65539, true), Some(65543));
+        assert_eq!(pad(&mut stream), 65544);
+        stream.flush_receiver_restart_history();
+        assert_eq!(media(&mut stream, 65538, false), None);
+        assert_eq!(media(&mut stream, 65540, true), Some(65545));
     }
 
     #[test]
