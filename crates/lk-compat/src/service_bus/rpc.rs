@@ -98,7 +98,7 @@ impl RpcError {
     fn no_response() -> Self {
         Self::new("unavailable", "no response from servers").with_origin(RpcErrorOrigin::NoResponse)
     }
-    fn canceled() -> Self {
+    pub(crate) fn canceled() -> Self {
         Self::new("canceled", "request canceled").with_origin(RpcErrorOrigin::Canceled)
     }
     fn timed_out() -> Self {

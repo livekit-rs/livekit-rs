@@ -16,6 +16,32 @@ use futures_util::future::BoxFuture;
 use lk_protocol::{livekit as pb, rpc as internal};
 use std::{sync::Arc, time::Duration};
 
+/// PSRPC retry.go checks the caller context after deciding to retry,
+/// including when there is no backoff. Expiry here cancels the retry;
+/// a terminal error from the worker itself is returned unchanged.
+async fn wait_for_retry(options: &CallOptions, delay: Duration) -> Result<(), RpcError> {
+    if options.cancel.is_cancelled()
+        || options.deadline.is_some_and(|end| end <= std::time::Instant::now())
+    {
+        return Err(RpcError::canceled());
+    }
+    if delay.is_zero() {
+        return Ok(());
+    }
+    let expiry = async {
+        match options.deadline {
+            Some(end) => tokio::time::sleep_until(end.into()).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = options.cancel.cancelled() => Err(RpcError::canceled()),
+        _ = expiry => Err(RpcError::canceled()),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
 pub trait EgressRooms: Send + Sync {
     fn room_sid(&self, room: &str) -> BoxFuture<'_, Result<String, RpcError>>;
     /// Must call the actual room owner with room-admin scoped grants, not mutate
@@ -88,7 +114,7 @@ impl EgressGateway {
         options: CallOptions,
     ) -> Result<WireValue<pb::EgressInfo>, RpcError> {
         Self::record(auth)?;
-        self.start_wire_inner(value, options, true).await
+        self.start_owned_wire(value, options).await
     }
 
     /// Internal room-owner launcher; public entry points check their own create
@@ -97,17 +123,9 @@ impl EgressGateway {
     pub(crate) async fn start_owned_wire(
         &self,
         value: WireValue<internal::StartEgressRequest>,
-        options: CallOptions,
-    ) -> Result<WireValue<pb::EgressInfo>, RpcError> {
-        self.start_wire_inner(value, options, false).await
-    }
-
-    async fn start_wire_inner(
-        &self,
-        mut value: WireValue<internal::StartEgressRequest>,
         mut options: CallOptions,
-        public_timeout: bool,
     ) -> Result<WireValue<pb::EgressInfo>, RpcError> {
+        let mut value = value;
         let request = &mut value.message;
         let client = self
             .start_client
@@ -135,6 +153,9 @@ impl EgressGateway {
             require_claim: true,
             queue: false,
         };
+        // A retry must carry the same IDs and worker option bytes.
+        let raw = Arc::from(value.encode());
+        let request = RawRequest { message: value.message, raw };
         // Source retry attempt starts at1. Same request/EgressID across retries.
         let mut outer = GenericRetry::new(self.policy);
         let info = 'outer: loop {
@@ -143,10 +164,6 @@ impl EgressGateway {
             loop {
                 let mut call = options.clone();
                 call.timeout = timeout;
-                let request = RawRequest {
-                    message: value.message.clone(),
-                    raw: Arc::from(value.encode()),
-                };
                 match client
                     .unary_raw_request::<_, pb::EgressInfo>(&spec, &request, call)
                     .await
@@ -157,13 +174,7 @@ impl EgressGateway {
                     Err(error) => {
                         if attempt >= 3 || !egress_recoverable(&error) {
                             if outer.next(&error) {
-                                if public_timeout
-                                    && options.deadline.is_some_and(|deadline| {
-                                        deadline <= std::time::Instant::now()
-                                    })
-                                {
-                                    return Err(RpcError::new("canceled", "request canceled"));
-                                }
+                                wait_for_retry(&options, Duration::ZERO).await?;
                                 continue 'outer;
                             }
                             return Err(error);
@@ -178,24 +189,7 @@ impl EgressGateway {
                         );
                         timeout = self.base_timeout.saturating_mul(1u32 << attempt);
                         attempt += 1;
-                        let sleep = tokio::time::sleep(wait);
-                        if let Some(deadline) = options.deadline {
-                            tokio::select! {
-                                _=options.cancel.cancelled()=>return Err(RpcError::new("canceled","request canceled")),
-                                _=tokio::time::sleep_until(deadline.into())=>{
-                                    return Err(if public_timeout {
-                                        // Fixed middleware/retry.go reports canceled when
-                                        // its context closes during the retry wait.
-                                        RpcError::new("canceled", "request canceled")
-                                    } else {
-                                        RpcError::new("deadline_exceeded", "request timed out")
-                                    });
-                                },
-                                _=sleep=>{}
-                            }
-                        } else {
-                            tokio::select! {_=options.cancel.cancelled()=>return Err(RpcError::new("canceled","request canceled")),_=sleep=>{}}
-                        }
+                        wait_for_retry(&options, wait).await?;
                     }
                 }
             }
@@ -280,6 +274,7 @@ impl EgressGateway {
                     if !retry.next(&error) {
                         return Err(error);
                     }
+                    wait_for_retry(&options, Duration::ZERO).await?;
                 }
             }
         }

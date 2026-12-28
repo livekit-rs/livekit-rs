@@ -836,8 +836,11 @@ mod local_bus_tests {
             .unwrap_err();
         let elapsed = started.elapsed();
         assert_ne!(error.message, "egress not connected (redis required)");
-        assert_eq!(error.code, "deadline_exceeded");
-        assert_eq!(error.message, "request timed out");
+        // Go's inner retry observes ctx.Done after the unanswered call.
+        assert_eq!(error.code, "canceled");
+        assert_eq!(error.message, "request canceled");
+        assert_eq!(error.origin, crate::service_bus::rpc::RpcErrorOrigin::Canceled);
+        assert_eq!(services.start_client.pending_count(), 0);
         assert!(
             elapsed >= Duration::from_millis(1_400),
             "the request must wait on the bus, not fail immediately: {elapsed:?}"
