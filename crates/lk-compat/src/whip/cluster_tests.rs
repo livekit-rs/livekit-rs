@@ -146,7 +146,8 @@ async fn participant_generation_retirement_preserves_replacement_and_shutdown_re
 #[test]
 fn original_whip_start_session_does_not_export_internal_single_pc_or_sdk_expiry() {
     let wire = request("original-whip").start_session.unwrap();
-    let mut params = crate::cluster_signal::codec::join_params("fixture", &wire).unwrap();
+    let mut params = crate::cluster_signal::codec::join_params(&wire).unwrap();
+    params.grants.api_key = "whip-key-2".into();
     params.single_pc = true;
     params.auto_subscribe_data_track = true;
     params.grants.expires_at = 123456;
@@ -156,6 +157,7 @@ fn original_whip_start_session_does_not_export_internal_single_pc_or_sdk_expiry(
     assert!(!start.use_single_peer_connection);
     assert_eq!(start.auto_subscribe_data_track, None);
     assert_eq!(start.token_expires_at, 0);
+    assert_eq!(start.api_key, "whip-key-2");
     assert!(start.auto_subscribe);
     assert!(start.disable_ice_lite);
     assert_eq!(start.room_name, "original-whip");

@@ -111,6 +111,8 @@ pub(super) fn join(room: &str, identity: &str) -> JoinParams {
 #[test]
 fn fixed_start_session_round_trip_keeps_permissions_metadata_reconnect_and_offer() {
     let mut params = join("start-room", "participant");
+    params.grants.api_key = "join-key-2".into();
+    params.grants.expires_at = 123456;
     params.reconnect = true;
     params.reconnect_reason = 3;
     params.participant_sid = Some("PA_resume".into());
@@ -126,8 +128,15 @@ fn fixed_start_session_round_trip_keeps_permissions_metadata_reconnect_and_offer
     };
     let start = codec::start_session(&params, vec![track.clone()]).unwrap();
     assert!(start.connection_id.starts_with("CO_"));
-    let restored = codec::join_params("api-key", &start).unwrap();
-    assert_eq!(restored.grants.api_key, "api-key");
+    let restored = codec::join_params(&start).unwrap();
+    assert_eq!(restored.grants.api_key, "join-key-2");
+    assert_eq!(restored.grants.expires_at, 123456);
+    let mut legacy = start.clone();
+    legacy.api_key.clear();
+    legacy.token_expires_at = -1;
+    let legacy = codec::join_params(&legacy).unwrap();
+    assert!(legacy.grants.api_key.is_empty());
+    assert_eq!(legacy.grants.expires_at, 0);
     assert_eq!(restored.grants.video, params.grants.video);
     assert_eq!(restored.metadata, params.metadata);
     assert_eq!(restored.attributes, params.attributes);

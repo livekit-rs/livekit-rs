@@ -436,10 +436,7 @@ async fn run_owner(
         .message
         .start_session
         .ok_or_else(|| RpcError::new("invalid_argument", "expected start session message"))?;
-    let params = codec::join_params(
-        state.keys.first().map(|(key, _)| key).unwrap_or_default(),
-        &start,
-    )?;
+    let params = codec::join_params(&start)?;
     if let Err(message) = crate::signal::check_owner_profile_sizes(&state, &params) {
         // Fixed RelaySignal closes its application sink on a StartSession
         // rejection. Retire the relay after the empty final response, so a

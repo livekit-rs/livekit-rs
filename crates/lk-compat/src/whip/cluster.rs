@@ -212,13 +212,7 @@ impl WhipRpc {
         if let Some(control) = &self.state.room_control {
             control.verify_signal_owner(&start.room_name).await?;
         }
-        let key = self
-            .state
-            .keys
-            .first()
-            .map(|(key, _)| key)
-            .unwrap_or_default();
-        let mut params = crate::cluster_signal::codec::join_params(key, &start)?;
+        let mut params = crate::cluster_signal::codec::join_params(&start)?;
         super::prepare_owner(&self.state, &mut params.grants).map_err(rpc_error)?;
         // Pinned StartSession reaches getOrCreateRoom on the selected WHIP owner
         // exactly as for WS (whipservice.go:191-198 then roommanager.go:296-306),

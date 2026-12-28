@@ -51,11 +51,12 @@ pub(crate) fn start_session(
                 ..Default::default()
             }),
         use_single_peer_connection: params.single_pc,
+        api_key: grants.api_key.clone(),
         token_expires_at: grants.expires_at,
         ..Default::default()
     })
 }
-pub(crate) fn join_params(api_key: &str, start: &pb::StartSession) -> Result<JoinParams, RpcError> {
+pub(crate) fn join_params(start: &pb::StartSession) -> Result<JoinParams, RpcError> {
     let value: serde_json::Value = serde_json::from_str(&start.grants_json).map_err(failure)?;
     let object = value
         .as_object()
@@ -67,7 +68,7 @@ pub(crate) fn join_params(api_key: &str, start: &pb::StartSession) -> Result<Joi
     // from an explicit Unknown SDK object. Interactive query metadata is present.
     capabilities.ice_tcp &= start.client.is_some();
     let grants = Grants {
-        api_key: api_key.to_owned(),
+        api_key: start.api_key.clone(),
         identity: start.identity.clone(),
         name: decoded.name.clone(),
         metadata: decoded.metadata.clone(),
@@ -78,7 +79,7 @@ pub(crate) fn join_params(api_key: &str, start: &pb::StartSession) -> Result<Joi
         sha256: decoded.sha256,
         room_preset: decoded.room_preset,
         room_config: decoded.room_config,
-        expires_at: start.token_expires_at,
+        expires_at: start.token_expires_at.max(0),
     };
     let room = start
         .create_room
