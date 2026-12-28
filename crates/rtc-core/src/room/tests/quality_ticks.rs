@@ -323,6 +323,7 @@ fn the_first_bound_subscription_probes_the_publisher_once() {
         },
         now,
     );
+    room.subscription_removed(&first.sid, &tracks[0], now);
     room.take_effects();
     bind(&mut room, &first, &tracks[0], now);
     let effects = room.take_effects();
@@ -339,6 +340,9 @@ fn the_first_bound_subscription_probes_the_publisher_once() {
             },
             now,
         );
+    }
+    for track in &tracks {
+        room.subscription_removed(&first.sid, track, now);
     }
     room.take_effects();
     let before_rebind = room.lifecycle_counters().quality.rating_count;

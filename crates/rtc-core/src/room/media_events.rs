@@ -382,7 +382,7 @@ impl Room {
                 track_sid,
                 error,
             } => {
-                self.subscription_failed(&subscriber, &track_sid, error);
+                self.subscription_failed(&subscriber, &track_sid, error, now);
             }
             MediaEvent::StreamState {
                 subscriber,

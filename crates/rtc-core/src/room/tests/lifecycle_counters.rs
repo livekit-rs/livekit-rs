@@ -308,7 +308,12 @@ fn pending_subscription_retry_is_one_attempt_and_unsubscribe_is_one_cancel() {
     assert_eq!(room.lifecycle_counters().track_subscribe_cancels, 1);
     room.subscribe(&joined.sid, &missing, now);
     assert_eq!(room.lifecycle_counters().track_subscribe_attempts, 2);
-    room.subscription_failed(&joined.sid, &missing, SubscriptionError::CodecUnsupported);
+    room.subscription_failed(
+        &joined.sid,
+        &missing,
+        SubscriptionError::CodecUnsupported,
+        now,
+    );
     room.unsubscribe(&joined.sid, &missing, now);
     assert_eq!(
         room.lifecycle_counters().track_subscribe_cancels,
@@ -574,6 +579,62 @@ fn publish(
 }
 
 #[test]
+fn unsupported_codec_ends_subscription_and_waits_for_removal_before_retry() {
+    let (mut room, now) = room();
+    let owner = room.join(params("pub", 16, true), now).unwrap();
+    let pc = transport_of(&room.take_effects(), &owner.sid, PcRole::Single);
+    publish(&mut room, &owner, pc, "v", TrackKind::Video, "0", now);
+    let track = room
+        .participants
+        .get_mut(&owner.sid)
+        .unwrap()
+        .snapshot()
+        .tracks[0]
+        .sid
+        .clone();
+    let sid = room.join(params("sub", 16, true), now).unwrap().sid;
+    room.subscribe(&sid, &track, now);
+    room.take_effects();
+    for id in [TrackSid::from("TR_absent"), track.clone(), track.clone()] {
+        room.handle_media_event(
+            MediaEvent::SubscriptionFailed {
+                subscriber: sid.clone(),
+                track_sid: id,
+                error: SubscriptionError::CodecUnsupported,
+            },
+            now,
+        );
+    }
+    let sub = &room.participants[&sid].subscriptions[&track];
+    assert!(!sub.desired && sub.closing);
+    assert!(
+        !room
+            .subscription_monitors
+            .contains_key(&(sid.clone(), track.clone()))
+    );
+    let effects = room.take_effects();
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|e| matches!(e, Effect::Media(MediaCommand::Unsubscribe { .. })))
+            .count(),
+        1
+    );
+    assert_eq!(
+        signals_to(&effects, &sid)
+            .iter()
+            .filter(|e| matches!(e, SignalEvent::SubscriptionResponse { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(room.lifecycle_counters().track_subscribe_cancels, 0);
+    room.subscribe(&sid, &track, now);
+    assert!(!room.participants[&sid].subscriptions[&track].requested);
+    room.subscription_removed(&sid, &track, now);
+    assert!(room.participants[&sid].subscriptions[&track].requested);
+}
+
+#[test]
 fn subscribe_pace_shadow_only_samples_prepared_async_video() {
     let (mut room, now) = room();
     let pacer = crate::room::subscribe_pace::SubscribePacer::new(&[1.0]).unwrap();
@@ -599,7 +660,7 @@ fn subscribe_pace_shadow_only_samples_prepared_async_video() {
             room.subscribe(&sid, &id, now);
             room.subscribe(&sid, &id, now);
             if name == "failed" && id == video {
-                room.subscription_failed(&sid, &id, SubscriptionError::CodecUnsupported);
+                room.subscription_failed(&sid, &id, SubscriptionError::CodecUnsupported, now);
                 continue;
             }
             for _ in 0..2 {

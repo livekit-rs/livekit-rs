@@ -5750,8 +5750,10 @@ fn reconnect_historical_failure_does_not_survive_actual_unpublish_or_permission_
                 now,
             );
             assert_eq!(
-                room.subscription_monitors[&(subscriber.sid.clone(), track.clone())].failed,
-                Some(error)
+                room.subscription_monitors
+                    .get(&(subscriber.sid.clone(), track.clone()))
+                    .and_then(|m| m.failed),
+                (error != SubscriptionError::CodecUnsupported).then_some(error)
             );
             if invalidate == 1 {
                 room.handle_request(
@@ -5776,14 +5778,14 @@ fn reconnect_historical_failure_does_not_survive_actual_unpublish_or_permission_
             room.tick(now + Duration::from_secs(16));
             assert_eq!(
                 room.participants.contains_key(&subscriber.sid),
-                invalidate != 0
+                invalidate != 0 || error == SubscriptionError::CodecUnsupported
             );
             let effects = room.take_effects();
             assert_eq!(
                 signals_to(&effects, &subscriber.sid)
                     .iter()
                     .any(|e| matches!(e, SignalEvent::Leave { .. })),
-                invalidate == 0
+                invalidate == 0 && error != SubscriptionError::CodecUnsupported
             );
             if invalidate != 0 {
                 assert!(

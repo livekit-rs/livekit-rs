@@ -723,7 +723,31 @@ impl Room {
         subscriber: &ParticipantSid,
         track_sid: &TrackSid,
         error: SubscriptionError,
+        now: Instant,
     ) {
+        // FailTrackBind is a nonfatal, terminal outcome for this intent.
+        // Keep requested set until unsubscribe queues the media teardown.
+        if error == SubscriptionError::CodecUnsupported {
+            let Some(sub) = self
+                .participants
+                .get_mut(subscriber)
+                .and_then(|p| p.subscriptions.get_mut(track_sid))
+                .filter(|s| s.desired && !s.closing)
+            else {
+                return;
+            };
+            sub.event_reported = true;
+            sub.pace_delays = None;
+            self.unsubscribe(subscriber, track_sid, now);
+            self.signal(
+                subscriber,
+                SignalEvent::SubscriptionResponse {
+                    track_sid: track_sid.clone(),
+                    error,
+                },
+            );
+            return;
+        }
         if let Some(watch) = self
             .subscription_monitors
             .get_mut(&(subscriber.clone(), track_sid.clone()))
