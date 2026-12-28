@@ -20,7 +20,7 @@ pub const REVOCATION_LEEWAY_SECS: i64 = 60;
 pub const DEFAULT_TTL: Duration = Duration::from_secs(11 * 60 + 10);
 /// `tokenRevocationCleanupInterval` (`localstore.go:31`).
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
-/// `participantRevocationPrefix` (`utils.go:545`).
+/// `participantRevocationPrefix` (`utils.go:547`).
 const REVOCATION_PREFIX: &str = "token_revocation";
 /// Go's `time.Time.Add` saturates at year 9999 rather than wrapping, which is what a TTL that
 /// overflows the clock means for the local store's expiry stamp.
@@ -28,7 +28,7 @@ const GO_MAX_TIME_SECS: u64 = 253_402_300_799;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// `GenRoomParticipantRevocationIdentifier` (`utils.go:547-551`). Both names are query-escaped,
+/// `GenRoomParticipantRevocationIdentifier` (`utils.go:549-551`). Both names are query-escaped,
 /// which is what keeps `("b:participant:c", "a")` apart from `("c", "a:participant:b")`.
 pub fn revocation_key(identity: &str, room: &str) -> String {
     format!(
@@ -245,7 +245,7 @@ impl TokenRevocationStore for LocalRevocationStore {
     }
 }
 
-/// `revokeRoomParticipantScript` (`redisstore.go:964-976`), verbatim: keep the later cutoff and
+/// `revokeRoomParticipantScript` (`redisstore.go:965-978`), verbatim: keep the later cutoff and
 /// the longer remaining TTL, then write the winner with `PX`.
 const REVOKE_SCRIPT: &str = r#"
 local notBefore = tonumber(ARGV[1])
@@ -262,7 +262,7 @@ redis.call("SET", KEYS[1], notBefore, "PX", ttl)
 return 1
 "#;
 
-/// `RedisStore`'s revocation half (`redisstore.go:980-997`), riding the process-wide pooled
+/// `RedisStore`'s revocation half (`redisstore.go:980-996`), riding the process-wide pooled
 /// command connection like the registry and the room catalog.
 pub struct RedisRevocationStore {
     connection: SharedConnection,
@@ -424,7 +424,9 @@ pub fn is_token_revoked(nbf: Option<i64>, iat: Option<i64>, cutoff_unix: i64) ->
     let Some(issued) = nbf.or(iat) else {
         return true;
     };
-    cutoff_unix > issued + REVOCATION_LEEWAY_SECS
+    // Go's issuedAt.Add(time.Minute).Unix() wraps at the signed Unix
+    // second boundary. Keep debug and release builds consistent there.
+    cutoff_unix > issued.wrapping_add(REVOCATION_LEEWAY_SECS)
 }
 
 /// Bodies the middleware writes; Go's `HandleError`/`handleError` pair (`auth.go:116-124`).
@@ -665,6 +667,8 @@ mod tests {
     #[test]
     fn leeway_is_one_minute_and_an_unplaceable_token_is_revoked() {
         let cutoff = 1_700_000_000;
+        assert!(!is_token_revoked(None, Some(i64::MAX - 60), cutoff));
+        assert!(is_token_revoked(None, Some(i64::MAX - 59), cutoff));
         assert!(!is_token_revoked(Some(cutoff - 60), None, cutoff));
         assert!(is_token_revoked(Some(cutoff - 61), None, cutoff));
         // `nbf` is preferred even when `iat` is much older.
