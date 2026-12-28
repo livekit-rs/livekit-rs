@@ -370,10 +370,20 @@ impl Session {
             {
                 continue;
             }
-            if burst
-                && (media.kind() == crate::media::MediaKind::Audio || !stream.has_receiver_report())
-            {
-                continue;
+            if burst {
+                // DownTrack.WriteProbePackets requires an active timing
+                // extension. Skip ineligible owners before selecting fallback.
+                let exts = media.remote_extmap();
+                let stamped = exts.id_of(Extension::AbsoluteSendTime).is_some()
+                    || (self.send_transport_cc
+                        && exts.id_of(Extension::TransportSequenceNumber).is_some());
+                if media.kind() == crate::media::MediaKind::Audio
+                    || !stream.has_receiver_report()
+                    || !stream.bwe_participating()
+                    || !stamped
+                {
+                    continue;
+                }
             }
             let candidate = MidRid(stream.mid(), stream.rid());
             if burst && Some(stream.mid()) == bound {

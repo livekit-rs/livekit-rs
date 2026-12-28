@@ -9601,6 +9601,26 @@ fn three_layer_srtp_quality_and_padding(
                         && payload.resend().is_some()),
                 "real accepted subscriber SDP must contain VP8 RTX before requesting padding"
             );
+            // The only video stream has RR and RTX, but disabling BWE
+            // removes both timing extensions, so it cannot carry a probe.
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            rtc.direct_api()
+                .stream_tx_by_mid(mid, None)
+                .unwrap()
+                .set_bwe_participating(false);
+            assert_eq!(
+                rtc.direct_api().request_padding_burst(
+                    2048,
+                    Duration::from_millis(100),
+                    now,
+                    Some(mid),
+                ),
+                Err(str0m::PaddingRequestError::NoSource)
+            );
+            rtc.direct_api()
+                .stream_tx_by_mid(mid, None)
+                .unwrap()
+                .set_bwe_participating(true);
             engine
                 .transports
                 .get_mut(&sub_tid)
