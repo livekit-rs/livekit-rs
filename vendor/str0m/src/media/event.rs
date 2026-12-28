@@ -443,6 +443,8 @@ impl fmt::Debug for MediaData {
 /// Actual original VP9 layer flags, retained outside Event's inline layout.
 #[derive(Clone, Copy, Debug)]
 pub struct Vp9PacketInfo {
+    /// Original RTP marker, independent of the spatial component end bit.
+    pub marker: bool,
     /// Actual source spatial component.
     pub spatial: u8,
     /// Original flexible-reference mode.

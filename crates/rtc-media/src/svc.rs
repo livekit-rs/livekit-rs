@@ -57,6 +57,7 @@ impl Vp9Layers {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn highest(self) -> i32 {
         self.ends
             .iter()

@@ -536,8 +536,8 @@ fn spatial_case(
     if temporal_probe {
         assert_eq!(
             initial,
-            vec![1, 1],
-            "lower-only T2 is forwarded as a non-final component, not an extra displayed picture"
+            vec![1, 2],
+            "Go VP9.Select preserves the source marker on the admitted S0T2 picture"
         );
         let matches_probe = |body: &[u8]| {
             body.len() >= 7
@@ -556,8 +556,8 @@ fn spatial_case(
         assert!(
             received_packets
                 .iter()
-                .any(|(tid, h, b)| *tid == subscribers[1].0 && matches_probe(b) && !h.marker),
-            "high sink must physically receive authenticated S0T2 bytes with original non-final marker semantics"
+                .any(|(tid, h, b)| *tid == subscribers[1].0 && matches_probe(b) && h.marker),
+            "high sink must physically receive authenticated S0T2 bytes with the original RTP marker"
         );
     }
     assert!(engine.up_by_sid.is_empty());

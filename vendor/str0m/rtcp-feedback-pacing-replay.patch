@@ -1,0 +1,618 @@
+--- a/src/change/direct.rs
++++ b/src/change/direct.rs
+@@ -48,4 +48,9 @@
+     }
+
++    /// Control outgoing absolute send time without changing the receive extension map.
++    pub fn set_send_abs_time(&mut self, enabled: bool) {
++        self.rtc.session.send_abs_time = enabled;
++    }
++
+     /// Suppress outgoing transport sequence insertion only. Receiving TWCC,
+     /// generating receiver feedback and negotiated SDP maps are unchanged.
+@@ -86,4 +91,10 @@
+     pub fn receiver_estimate_drops(&self) -> u64 {
+         self.rtc.session.receiver_estimate_drops()
++    }
++
++    /// Latest RTP output stamped with absolute send time or TWCC across
++    /// all streams, including repair packets and sources since removed.
++    pub fn last_bwe_output(&self) -> Option<std::time::Instant> {
++        self.rtc.session.last_bwe_output
+     }
+
+--- a/src/change/sdp.rs
++++ b/src/change/sdp.rs
+@@ -879,4 +879,5 @@
+                 }
+
++                let answering = params.pending.is_none();
+                 let mut params: Vec<_> = session
+                     .codec_config
+@@ -884,4 +885,18 @@
+                     .cloned()
+                     .collect();
++                // Share the receiver's per-MID feedback decision with the answer.
++                // A later local offer must still advertise the full codec capability.
++                if answering && m.kind().is_video() {
++                    if let Some(media) = session.media_by_mid(m.mid()) {
++                        for p in &mut params {
++                            let fb = media.video_feedback.iter().find(|f| f.pt == p.pt());
++                            p.set_fb_nack(fb.is_some_and(|f| f.nack));
++                            p.set_fb_pli(fb.is_some_and(|f| f.pli));
++                            p.set_fb_fir(fb.is_some_and(|f| f.fir));
++                            p.set_fb_remb(fb.is_some_and(|f| f.remb));
++                            p.set_fb_transport_cc(fb.is_some_and(|f| f.transport_cc));
++                        }
++                    }
++                }
+                 if let Some(order) = m
+                     .answer_pt_order()
+@@ -1361,8 +1376,39 @@
+
+     // Narrowing/ordering of of PT
+-    let pts: Vec<Pt> = m
+-        .rtp_params()
++    let remote_params = m.rtp_params();
++    media.remote_rtx = remote_params
++        .iter()
++        .filter(|p| p.resend().is_some())
++        .map(|p| p.pt())
++        .collect();
++    let pts: Vec<Pt> = remote_params
+         .into_iter()
+         .filter_map(|p| config.sdp_match_remote(p, m.direction()))
++        .collect();
++    // Generic NACK and RTX are independent. A PLI-only feedback line
++    // does not authorize packet retransmission.
++    // The SDP parser retains non-numeric feedback targets as raw attributes.
++    // A wildcard applies only to the payload types on this media section.
++    media.video_feedback = pts
++        .iter()
++        .filter_map(|&pt| {
++            let p = config.params().iter().find(|p| p.pt() == pt && p.spec().codec.is_video())?;
++            let offered = |name: &str| m.attrs.iter().any(|a| match a {
++                MediaAttribute::RtcpFb { pt: target, value } => {
++                    *target == pt && value.trim_end() == name
++                }
++                MediaAttribute::Unused(line) => line.strip_prefix("rtcp-fb:* ")
++                    .is_some_and(|v| v.trim_end() == name),
++                _ => false,
++            });
++            Some(crate::media::VideoFeedback {
++                pt,
++                nack: p.fb_nack() && offered("nack"),
++                pli: p.fb_pli() && offered("nack pli"),
++                fir: p.fb_fir() && offered("ccm fir"),
++                remb: p.fb_remb() && offered("goog-remb"),
++                transport_cc: p.fb_transport_cc() && offered("transport-cc"),
++            })
++        })
+         .collect();
+     media.set_remote_pts(pts);
+@@ -1409,4 +1455,10 @@
+     }
+
++    let video = media.kind() == crate::media::MediaKind::Video;
++    if video {
++        // Re-negotiation also affects previously learned simulcast SSRCs.
++        streams.update_video_nack(media.mid(), media.video_feedback.iter().any(|f| f.nack));
++    }
++
+     // Only use pre-communicated SSRC if we are running without simulcast.
+     // We found a bug in FF where the order of the simulcast lines does not
+@@ -1428,7 +1480,10 @@
+             .map(|r| r.ssrc);
+
+-        // If remote communicated a main a=ssrc, but no RTX, we will not send nacks.
+         let midrid = MidRid(media.mid(), None);
+-        let suppress_nack = repair_ssrc.is_none();
++        let suppress_nack = if video {
++            !media.video_feedback.iter().any(|f| f.nack)
++        } else {
++            repair_ssrc.is_none()
++        };
+         streams.expect_stream_rx(i.ssrc, repair_ssrc, midrid, suppress_nack);
+     }
+--- a/src/media/mod.rs
++++ b/src/media/mod.rs
+@@ -107,4 +107,7 @@
+     /// If this is empty, the m-line is disabled/rejected (port=0 in SDP).
+     remote_pts: Vec<Pt>,
++    // Primary payload types whose RTX association was accepted on this m-line.
++    pub(crate) remote_rtx: Vec<Pt>,
++    pub(crate) video_feedback: Vec<VideoFeedback>,
+
+     /// Set when this m-line has been stopped via
+@@ -224,4 +227,14 @@
+     payloader: Payloader,
+     red: Option<RedSender>,
++}
++
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct VideoFeedback {
++    pub pt: Pt,
++    pub nack: bool,
++    pub pli: bool,
++    pub fir: bool,
++    pub remb: bool,
++    pub transport_cc: bool,
+ }
+
+@@ -763,4 +776,6 @@
+             kind: MediaKind::Video,
+             remote_pts: vec![],
++            remote_rtx: vec![],
++            video_feedback: vec![],
+             stopped: false,
+             remote_exts: ExtensionMap::empty(),
+--- a/src/sdp/data.rs
++++ b/src/sdp/data.rs
+@@ -348,4 +348,9 @@
+             .collect();
+
++        // Pion applies wildcard feedback to every payload in this section.
++        // Non-numeric targets survive parsing as raw media attributes.
++        let wildcard_twcc = self.attrs.iter().any(|a| {
++            matches!(a, MediaAttribute::Unused(line) if line.trim_end() == "rtcp-fb:* transport-cc")
++        });
+         let fbs: Vec<_> = self
+             .attrs
+@@ -377,5 +382,5 @@
+                 )?;
+                 // Remote TWCC feedback is supported only when explicitly advertised.
+-                p.set_fb_transport_cc(false);
++                p.set_fb_transport_cc(wildcard_twcc);
+                 Some(p)
+             })
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -163,6 +163,8 @@
+     enable_twcc_feedback: bool,
+     send_transport_cc: bool,
++    pub(crate) send_abs_time: bool,
+     rtp_output_started: bool,
+     remote_feedback_enabled: bool,
++    pub(crate) last_bwe_output: Option<Instant>,
+     send_side_observer: Option<crate::send_side_feedback::SendSideObserver>,
+     rtcp_admission: Option<fn(&[u8]) -> bool>,
+@@ -292,6 +294,8 @@
+             enable_twcc_feedback: false,
+             send_transport_cc: true,
++            send_abs_time: true,
+             rtp_output_started: false,
+             remote_feedback_enabled: false,
++            last_bwe_output: None,
+             send_side_observer: None,
+             rtcp_admission: None,
+@@ -354,11 +358,13 @@
+         let mut fallback = None;
+         for stream in self.streams.streams_tx() {
+-            let Some(pt) = stream.padding_pt() else {
++            let Some(media) = medias.iter().find(|m| m.mid() == stream.mid()) else {
+                 continue;
+             };
+-            if stream.rtx().is_none() {
+-                continue;
+-            }
+-            let Some(media) = medias.iter().find(|m| m.mid() == stream.mid()) else {
++            let rtx = stream.padding_pt().filter(|pt| {
++                stream.rtx().is_some() && (!burst || media.remote_rtx.contains(pt))
++            });
++            let Some(pt) = rtx.or_else(|| {
++                if burst { stream.primary_padding_pt() } else { None }
++            }) else {
+                 continue;
+             };
+@@ -369,8 +375,18 @@
+                 continue;
+             }
+-            if burst
+-                && (media.kind() == crate::media::MediaKind::Audio || !stream.has_receiver_report())
+-            {
+-                continue;
++            if burst {
++                // DownTrack.WriteProbePackets requires an active timing
++                // extension. Skip ineligible owners before selecting fallback.
++                let exts = media.remote_extmap();
++                let stamped = (self.send_abs_time && exts.id_of(Extension::AbsoluteSendTime).is_some())
++                    || (self.send_transport_cc
++                        && exts.id_of(Extension::TransportSequenceNumber).is_some());
++                if media.kind() == crate::media::MediaKind::Audio
++                    || !stream.has_receiver_report()
++                    || !stream.bwe_participating()
++                    || !stamped
++                {
++                    continue;
++                }
+             }
+             let candidate = MidRid(stream.mid(), stream.rid());
+@@ -657,4 +673,12 @@
+     }
+
++    // CodecConfig is shared and can retain the first offer's feedback.
++    // SDP video uses the latest MID and primary PT, including for RTX.
++    // Direct API streams have no SDP feedback table.
++    fn allows_twcc(media: &Media, pt: Pt) -> bool {
++        media.video_feedback.is_empty()
++            || media.video_feedback.iter().any(|f| f.pt == pt && f.transport_cc)
++    }
++
+     // A regular padding source needs feedback for its actual payload type;
+     // the SSRC 0 fallback can use any eligible payload type on this media.
+@@ -672,4 +696,5 @@
+                 padding_pt.is_none_or(|pt| p.pt() == pt)
+                     && p.fb_transport_cc()
++                    && Self::allows_twcc(media, p.pt())
+                     && p.spec().codec.is_audio() == media.kind().is_audio()
+                     && (media.remote_pts().is_empty() || media.remote_pts().contains(&p.pt()))
+@@ -1120,5 +1145,8 @@
+
+         // Record authenticated wire RTP before logical media de-duplication.
+-        if let Some(transport_cc) = header.ext_vals.transport_cc {
++        if let Some(transport_cc) = header.ext_vals.transport_cc
++            && (ssrc.is_probe() || self.medias.iter().find(|m| m.mid() == mid)
++                .is_some_and(|m| Self::allows_twcc(m, pt)))
++        {
+             if let Some(profile) = &mut self.livekit_publisher_twcc {
+                 let video_twcc = if ssrc.is_probe() {
+@@ -1134,5 +1162,6 @@
+                                 .is_some()
+                             && self.codec_config.iter().any(|p| {
+-                                p.fb_transport_cc() && media.remote_pts().contains(&p.pt())
++                                p.fb_transport_cc() && Self::allows_twcc(media, p.pt())
++                                    && media.remote_pts().contains(&p.pt())
+                             })
+                     })
+@@ -1890,4 +1919,5 @@
+         let exts = media.remote_extmap();
+         stream.retained_opus_nack = media.retained_opus_nack;
++        stream.send_abs_time = self.send_abs_time;
+
+         // TWCC might not be enabled for this m-line. Firefox do use TWCC, but not
+@@ -1900,7 +1930,10 @@
+
+         let receipt = if independent_padding {
+-            stream.poll_independent_padding(now, exts, twcc, params, buf)?
++            let primary = self.remote_padding.is_burst() && (stream.rtx().is_none()
++                || !stream.padding_pt().is_some_and(|pt| media.remote_rtx.contains(&pt)));
++            stream.poll_independent_padding(primary, now, exts, twcc, params, buf)?
+         } else {
+-            stream.poll_packet(now, exts, twcc, params, buf)?
++            let remote_rtx = (!media.remote_pts().is_empty()).then_some(media.remote_rtx.as_slice());
++            stream.poll_packet_inner(now, exts, twcc, params, buf, None, remote_rtx)?
+         };
+
+@@ -1978,4 +2011,7 @@
+         }
+         self.rtp_output_started = true;
++        if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
++            self.last_bwe_output = Some(now);
++        }
+         if let Some(observer) = &mut self.send_side_observer {
+             observer.push(crate::SendSideFeedback::Sent(crate::SendSidePacket {
+@@ -2099,5 +2135,5 @@
+             // (`pkg/sfu/pacer/base.go:148-163`), under the same m-line gate the media path uses
+             // (`streams/send.rs:902-908`), so the entry the engine reserved carries a real send time.
+-            if bwe_participating && let Some(id) = exts.id_of(Extension::AbsoluteSendTime) {
++            if self.send_abs_time && bwe_participating && let Some(id) = exts.id_of(Extension::AbsoluteSendTime) {
+                 header.ext_vals.abs_send_time = Some(now);
+                 let mut stamped = [0u8; 3];
+@@ -2133,4 +2169,7 @@
+             }
+             self.rtp_output_started = true;
++            if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
++                self.last_bwe_output = Some(now);
++            }
+             if let Some(observer) = &mut self.send_side_observer {
+                 observer.push(crate::SendSideFeedback::Sent(crate::SendSidePacket {
+--- a/src/streams/mod.rs
++++ b/src/streams/mod.rs
+@@ -328,6 +328,9 @@
+         }
+
+-        // If we don't have an RTX PT configured, we don't want NACK.
+-        let suppress_nack = payload.resend.is_none();
++        let suppress_nack = if payload.spec().codec.is_video() {
++            !media.video_feedback.iter().any(|f| f.nack)
++        } else {
++            payload.resend.is_none()
++        };
+
+         // If stream already exists, this might only "fill in" the RTX.
+@@ -516,5 +519,13 @@
+             }
+
+-            if do_nack {
++            // One m-line can switch between codecs with different feedback
++            // capabilities. Check the received primary PT, not the RTX PT.
++            if do_nack && stream.nack_enabled() && stream.received_pt().is_none_or(|pt| {
++                medias.iter().find(|m| m.mid() == stream.mid()).is_none_or(|m| {
++                    m.kind() != crate::media::MediaKind::Video
++                        || m.remote_pts().is_empty()
++                        || m.video_feedback.iter().any(|f| f.pt == pt && f.nack)
++                })
++            }) {
+                 stream.maybe_create_nack(sender_ssrc, feedback);
+             }
+@@ -830,4 +841,11 @@
+     }
+
++    pub(crate) fn update_video_nack(&mut self, mid: Mid, enabled: bool) {
++        self.any_nack_active = None;
++        for stream in self.streams_rx_by_mid(mid) {
++            stream.suppress_nack(!enabled);
++        }
++    }
++
+     pub(crate) fn any_nack_enabled(&mut self) -> bool {
+         if self.any_nack_active.is_none() {
+--- a/src/streams/receive.rs
++++ b/src/streams/receive.rs
+@@ -888,4 +888,8 @@
+     }
+
++    pub(crate) fn received_pt(&self) -> Option<Pt> {
++        self.last_clock_rate.map(|(pt, _)| pt)
++    }
++
+     pub(crate) fn nack_enabled(&self) -> bool {
+         // Deliberately don't look at RTX is_some() here, since when using dynamic SSRC, we might need
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -143,4 +143,5 @@
+     /// send registration are suppressed for configured unmanaged tracks only.
+     bwe_participating: bool,
++    primary_padding_muted: bool,
+     /// Unique identifier of the remote encoded stream.
+     ssrc: Ssrc,
+@@ -170,4 +171,8 @@
+     /// direct RTP mode writing.
+     last_sent_seq_no: SeqNo,
++    // Extra wire sequence numbers consumed by primary-SSRC padding.
++    primary_offset: u64,
++    primary_boundary: Option<(Pt, u32)>,
++    primary_barrier: Option<SeqNo>,
+     debug_primary: debug::PrimaryPacketHistory,
+     rr_rtt: crate::receiver_report_rtt::Tracker,
+@@ -212,4 +217,5 @@
+
+     pub(crate) retained_opus_nack: bool,
++    pub(crate) send_abs_time: bool,
+
+     /// Determines retransmitted bytes ratio value to clear queued resends.
+@@ -396,4 +402,5 @@
+         StreamTx {
+             bwe_participating: true,
++            primary_padding_muted: false,
+             ssrc,
+             rtx,
+@@ -405,4 +412,7 @@
+             seq_no_rtx: SeqNo::default(),
+             last_sent_seq_no: SeqNo::default(),
++            primary_offset: 0,
++            primary_boundary: None,
++            primary_barrier: None,
+             debug_primary: Default::default(),
+             rr_rtt: Default::default(),
+@@ -421,4 +431,5 @@
+             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
+             retained_opus_nack: false,
++            send_abs_time: true,
+             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
+             rtx_budget: None,
+@@ -658,4 +669,10 @@
+         }
+
++        // Keep the caller's logical counter intact (including direct RTP
++        // writers). Never map a late packet onto an inserted padding index.
++        if self.primary_barrier.is_some_and(|barrier| seq_no <= barrier) {
++            return;
++        }
++        let seq_no: SeqNo = (*seq_no + self.primary_offset).into();
+         let header = RtpHeader {
+             csrc_count,
+@@ -698,4 +715,5 @@
+     }
+
++    #[cfg(test)]
+     pub(crate) fn poll_packet(
+         &mut self,
+@@ -706,11 +724,27 @@
+         buf: &mut Vec<u8>,
+     ) -> Option<PacketReceipt> {
+-        self.poll_packet_inner(now, exts, twcc, params, buf, false)
+-    }
+-
+-    /// Independent blank RTX padding; never consumes queued media or NACK RTX.
++        self.poll_packet_inner(now, exts, twcc, params, buf, None, None)
++    }
++
++    /// Suppress primary-stream padding while the video track is muted.
++    pub fn set_primary_padding_muted(&mut self, muted: bool) {
++        self.primary_padding_muted = muted;
++    }
++
++    pub(crate) fn primary_padding_pt(&self) -> Option<Pt> {
++        if self.primary_padding_muted || self.ssrc.is_probe() {
++            return None;
++        }
++        let (pt, _) = self.primary_boundary?;
++        let last = self.last_rtp_write_seq?;
++        (self.send_queue.is_empty() && *last + self.primary_offset == *self.last_sent_seq_no)
++            .then_some(pt)
++    }
++
++    /// Independent blank RTP padding; never consumes queued media or NACK RTX.
+     /// The scalar authorization exists only during this synchronous poll.
+     pub(crate) fn poll_independent_padding(
+         &mut self,
++        primary: bool,
+         now: Instant,
+         exts: &ExtensionMap,
+@@ -720,6 +754,5 @@
+     ) -> Option<PacketReceipt> {
+         if self.ssrc.is_probe()
+-            || self.rtx.is_none()
+-            || self.pt_for_padding.is_none()
++            || (!primary && (self.rtx.is_none() || self.pt_for_padding.is_none()))
+             || self.padding != 0
+         {
+@@ -727,10 +760,10 @@
+         }
+         self.padding = MAX_BLANK_PADDING_PAYLOAD_SIZE;
+-        let result = self.poll_packet_inner(now, exts, twcc, params, buf, true);
++        let result = self.poll_packet_inner(now, exts, twcc, params, buf, Some(primary), None);
+         self.padding = 0;
+         result
+     }
+
+-    fn poll_packet_inner(
++    pub(crate) fn poll_packet_inner(
+         &mut self,
+         now: Instant,
+@@ -739,6 +772,9 @@
+         params: &[PayloadParams],
+         buf: &mut Vec<u8>,
+-        independent_padding: bool,
++        padding_on_primary: Option<bool>,
++        remote_rtx: Option<&[Pt]>,
+     ) -> Option<PacketReceipt> {
++        let independent_padding = padding_on_primary.is_some();
++        let primary_padding = padding_on_primary == Some(true);
+         // Polling returns a packet borrowing this stream. Copy the policy
+         // before that borrow, just like the existing MID/SSRC policy fields.
+@@ -753,9 +789,28 @@
+         let remote_acked_ssrc = self.remote_acked_ssrc;
+         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
++        let send_abs_time = self.send_abs_time;
+         let retained_opus_nack = self.retained_opus_nack;
+
+-        let (mut next, is_padding) = if independent_padding {
++        let (mut next, is_padding) = if primary_padding {
++            let pt = self.primary_padding_pt()?;
++            let (_, timestamp) = self.primary_boundary?;
++            let seq_no: SeqNo = (*self.last_sent_seq_no + 1).into();
++            let pkt = &mut self.blank_packet;
++            pkt.header = RtpHeader {
++                ssrc: self.ssrc,
++                sequence_number: *seq_no as u16,
++                payload_type: pt,
++                timestamp,
++                ..Default::default()
++            };
++            pkt.seq_no = seq_no;
++            (NextPacket {
++                kind: NextPacketKind::Blank(MAX_BLANK_PADDING_PAYLOAD_SIZE as u8),
++                seq_no,
++                pkt,
++            }, true)
++        } else if independent_padding {
+             (self.poll_packet_padding_inner(now, false)?, true)
+-        } else if let Some(next) = self.poll_packet_resend(now) {
++        } else if let Some(next) = self.poll_packet_resend(now, remote_rtx) {
+             (next, false)
+         } else if let Some(next) = self.poll_packet_regular(now) {
+@@ -806,4 +861,9 @@
+         };
+
++        // A local RTX codec is only an offer. DownTrack retransmits on
++        // the original SSRC unless the peer accepted RTX for this PT.
++        let use_rtx = ssrc_rtx.is_some()
++            && param.resend().is_some()
++            && remote_rtx.is_none_or(|pts| pts.contains(&pt_main));
+         let mut set_pt_for_padding = None;
+         let mut set_cr = None;
+@@ -820,7 +880,8 @@
+                 let opus_nack = param.spec().codec == crate::format::Codec::Opus
+                     && (param.fb_nack() || retained_opus_nack);
+-                let rtx_possible = (param.resend().is_some() || opus_nack) && !is_red_packet;
+-
+-                if param.resend().is_some() && rtx_possible {
++                let video_nack = param.spec().codec.is_video() && param.fb_nack();
++                let can_resend = (use_rtx || video_nack || opus_nack) && !is_red_packet;
++
++                if use_rtx && can_resend {
+                     // Remember PT We want to set these directly on `self` here, but can't
+                     // because we already have a mutable borrow. We are using pt_main
+@@ -829,10 +890,5 @@
+                     set_pt_for_padding = Some(pt_main);
+                 }
+-                if !rtx_possible {
+-                    // If the PT we're sending on doesn't have a corresponding RTX PT,
+-                    // the packet is de-facto not nackable.
+-                    //
+-                    // This blocks incoming NACK requests and thus ensures there are no
+-                    // entries in self.retries without a RTX PT.
++                if !can_resend {
+                     next.pkt.nackable = false;
+                 }
+@@ -851,4 +907,5 @@
+                 header_ref.clone()
+             }
++            NextPacketKind::Blank(_) if primary_padding => header_ref.clone(),
+             NextPacketKind::Blank(_) if is_probe => {
+                 // Non-media probes use their negotiated main PT and own sequence
+@@ -860,8 +917,7 @@
+                 header
+             }
+-            NextPacketKind::Resend(original) if param.resend().is_none() => {
++            NextPacketKind::Resend(original) if !use_rtx => {
+                 next.seq_no = original;
+-                // Opus without RTX: same SSRC, PT, sequence and payload, with
+-                // no two-byte original-sequence prefix. Keep video RTX intact.
++                // Primary retransmissions carry no original-sequence prefix.
+                 header_ref.clone()
+             }
+@@ -905,5 +961,5 @@
+
+         // Absolute Send Time might not be enabled for this m-line.
+-        if bwe_participating && exts.id_of(Extension::AbsoluteSendTime).is_some() {
++        if send_abs_time && bwe_participating && exts.id_of(Extension::AbsoluteSendTime).is_some() {
+             header.ext_vals.abs_send_time = Some(now);
+         } else {
+@@ -933,5 +989,5 @@
+         let mut original_seq_len = 0;
+         if let NextPacketKind::Resend(orig_seq_no) = next.kind
+-            && param.resend().is_some()
++            && use_rtx
+         {
+             original_seq_len = RtpHeader::write_original_sequence_number(body_out, orig_seq_no);
+@@ -993,5 +1049,12 @@
+         let kind = next.kind;
+         let is_retransmission = matches!(kind, NextPacketKind::Resend(_));
++        if primary_padding {
++            self.primary_barrier = self.last_rtp_write_seq;
++            self.primary_offset += 1;
++            self.last_sent_seq_no = seq_no;
++        }
+         if kind == NextPacketKind::Regular {
++            self.primary_boundary = (header.marker && !header.has_padding)
++                .then_some((header.payload_type, header.timestamp));
+             self.last_sent_seq_no = seq_no;
+             self.rr_rtt.primary(*seq_no);
+@@ -1088,5 +1151,5 @@
+     }
+
+-    fn poll_packet_resend(&mut self, now: Instant) -> Option<NextPacket<'_>> {
++    fn poll_packet_resend(&mut self, now: Instant, remote_rtx: Option<&[Pt]>) -> Option<NextPacket<'_>> {
+         if let Some(ratio_cap) = self.rtx_ratio_cap {
+             let ratio = self.rtx_ratio_downsampled(now);
+@@ -1156,5 +1219,7 @@
+
+         let orig_seq_no = pkt.seq_no;
+-        let seq_no = if self.rtx.is_none() {
++        let seq_no = if self.rtx.is_none()
++            || remote_rtx.is_some_and(|pts| !pts.contains(&pkt.header.payload_type))
++        {
+             orig_seq_no
+         } else {
+@@ -1683,4 +1748,8 @@
+         self.seq_no = SeqNo::default();
+         self.seq_no_rtx = SeqNo::default();
++        self.primary_padding_muted = false;
++        self.primary_offset = 0;
++        self.primary_boundary = None;
++        self.primary_barrier = None;
+         self.debug_primary = Default::default();
+         self.rr_rtt = Default::default();

@@ -857,8 +857,7 @@ impl MediaEngine {
             // loss is repaired by NACK and subscriber PLI/FIR forwarding, plus the
             // down track layer-lock requester (downtrack.go:978, :2079).
             let mut want_pli = [false; 3];
-            let mut vp9_switch_point = false;
-            let mut vp9_ending = false;
+            let mut vp9_flags = [0u8; 3];
             let mut vp9_up_components = [false; 3];
             let mut vp9_picture = (0u16, 0u8);
             let mut vp9_flexible = [false; 3];
@@ -873,13 +872,18 @@ impl MediaEngine {
                     if let Some(flags) = packet.get::<str0m::media::Vp9PacketInfo>() {
                         vp9_picture = (flags.picture_id, flags.picture_bits);
                         let component = usize::from(flags.spatial);
+                        if component >= vp9_flags.len() {
+                            continue;
+                        }
                         vp9_flexible[component] = flags.flexible;
                         vp9_predicted[component] = flags.predicted;
                         vp9_references[component] = flags.reference_diffs;
                         let is_switch_point = flags.switching_up && flags.beginning;
-                        vp9_switch_point |= is_switch_point;
+                        vp9_flags[component] |= (u8::from(flags.marker) << 7)
+                            | (u8::from(flags.predicted) << 6)
+                            | (u8::from(flags.beginning) << 3)
+                            | (u8::from(flags.ending) << 2);
                         vp9_up_components[component] |= is_switch_point;
-                        vp9_ending |= flags.ending;
                     }
                 }
             }
@@ -895,6 +899,7 @@ impl MediaEngine {
                 };
                 d.refresh_target(available, configured_layers);
                 let before = d.current;
+                let mut vp9_output = None;
                 let verdict = if let Some(picture) = &av1 {
                     let temporal_limit = d.forwarded_temporal_limit(up, d.max_spatial);
                     d.on_svc_frame(
@@ -905,14 +910,15 @@ impl MediaEngine {
                     )
                 } else if let Some(svc) = svc {
                     let temporal_limit = d.forwarded_temporal_limit(up, d.max_spatial);
-                    d.on_vp9_frame(
-                        svc.highest(),
-                        svc.temporal,
+                    let (verdict, cap, complete) = d.select_vp9_picture(
+                        svc,
                         keyframe,
                         temporal_limit,
-                        vp9_switch_point,
-                        vp9_ending,
-                    )
+                        vp9_flags,
+                        vp9_up_components,
+                    );
+                    vp9_output = Some((cap, complete));
+                    verdict
                 } else if !is_video || configured_layers[spatial.clamp(0, 2) as usize] {
                     if let str0m::format::CodecExtra::Vp8(frame) = data.codec_extra {
                         let limit = d.forwarded_temporal_limit(up, d.max_spatial);
@@ -1100,8 +1106,7 @@ impl MediaEngine {
                 if let Some(prepared) = &av1_prepared {
                     w = w.user_extension_value(prepared.descriptor.clone());
                 }
-                if let Some(svc) = svc {
-                    let cap = d.vp9_forwarded_spatial_cap(svc.temporal);
+                if let (Some(svc), Some((cap, complete))) = (svc, vp9_output) {
                     let mut ends = svc.ends;
                     for (index, end) in ends.iter_mut().enumerate() {
                         if index as i32 > cap {
@@ -1124,16 +1129,14 @@ impl MediaEngine {
                         temporal: svc.temporal,
                         switching_up: vp9_up_components,
                         dependent: dependencies.map(|d| d.unwrap_or(false)),
-                        target_spatial: d.current as u8,
-                        complete: svc.temporal <= d.forwarded_temporal_cap()
-                            && svc.ends[d.current as usize].is_some(),
+                        target_spatial: cap as u8,
+                        complete,
                         keyframe,
                     });
                 }
                 let payload = if let Some(prepared) = &av1_prepared {
                     prepared.payload.clone()
-                } else if let Some(svc) = svc {
-                    let cap = d.vp9_forwarded_spatial_cap(svc.temporal);
+                } else if let (Some(svc), Some((cap, _))) = (svc, vp9_output) {
                     let slot = &mut svc_payloads[cap as usize];
                     if slot.is_none() {
                         *slot = svc.payload(&data.data, cap);
@@ -1186,7 +1189,8 @@ impl MediaEngine {
                     // The send-side encoder reads the frame flag off the packet, which Go gets from
                     // the forwarding layer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence
                     // numbers inside its send stream, so the identity travels by RTP timestamp.
-                    t.note_fec_frame(mid, rtp_time.numer() as u32, keyframe, d.current);
+                    let sent_layer = vp9_output.map_or(d.current, |(cap, _)| cap);
+                    t.note_fec_frame(mid, rtp_time.numer() as u32, keyframe, sent_layer);
                     let reference = if let Some(svc) = svc {
                         svc.ends.iter().position(Option::is_some).map(|s| s as i32)
                     } else if up.svc {
@@ -1233,8 +1237,8 @@ impl MediaEngine {
                     if let (Some(picture), Some(prepared)) = (&av1, &av1_prepared) {
                         forwarding_admissions
                             .accepted_av1(picture.packet_frames(), &prepared.input_frames);
-                    } else if svc.is_some() {
-                        forwarding_admissions.accepted_vp9(d.current, retained_temporal, spatial);
+                    } else if let (Some(svc), Some((cap, _))) = (svc, vp9_output) {
+                        forwarding_admissions.accepted_vp9(cap, svc.temporal, spatial);
                     } else {
                         forwarding_admissions.accepted(
                             retained_spatial,

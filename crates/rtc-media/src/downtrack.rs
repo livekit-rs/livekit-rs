@@ -856,6 +856,48 @@ impl DownTrack {
         (selected, marker)
     }
 
+    /// Replay the descriptor boundaries in spatial order. The selector's
+    /// final state belongs to the next picture, not necessarily this payload.
+    pub(crate) fn select_vp9_picture(
+        &mut self,
+        picture: crate::svc::Vp9Layers,
+        keyframe: bool,
+        limit: u8,
+        flags: [u8; 3],
+        switching: [bool; 3],
+    ) -> (Forward, i32, bool) {
+        let resumed = self.current < 0;
+        let mut cap = -1;
+        let mut complete = false;
+        for (index, end) in picture.ends.iter().enumerate() {
+            if end.is_none() {
+                continue;
+            }
+            let spatial = index as i32;
+            let (selected, marker) = self.on_vp9_packet(
+                spatial,
+                picture.temporal,
+                keyframe,
+                limit,
+                flags[index],
+                switching[index],
+            );
+            if selected {
+                cap = spatial;
+                complete = marker || flags[index] & 0x80 != 0;
+            } else {
+                // The superframe writer can only retain a dependency prefix.
+                break;
+            }
+        }
+        let verdict = if cap < 0 {
+            Forward::Drop
+        } else {
+            Forward::Send { resumed }
+        };
+        (verdict, cap, complete)
+    }
+
     /// Select a VP9 SVC picture with the pinned Go dependency rules: temporal
     /// scale-up on `U && B` and scale-down on `E`, then the spatial pair.
     pub(crate) fn on_vp9_frame(
@@ -2021,6 +2063,46 @@ mod tests {
 #[cfg(test)]
 mod vp9_temporal_source_tests {
     use super::*;
+    #[test]
+    fn vp9_picture_uses_the_selected_component_before_downshift() {
+        let now = Instant::now();
+        let mut d = DownTrack::new(
+            DownTrackSpec {
+                subscriber: "PA_s".into(),
+                publisher: "PA_p".into(),
+                track_sid: "TR_v".into(),
+                stream_id: "s".into(),
+                settings: TrackSettings::default(),
+                adaptive_stream: false,
+            },
+            TrackKind::Video,
+            2,
+            false,
+            "video/VP9",
+            now,
+        );
+        let picture = crate::svc::Vp9Layers {
+            ends: [Some(2), Some(5), Some(8)],
+            temporal: 2,
+        };
+        d.target = 0;
+        d.current = 0;
+        d.svc_temporal = 2;
+        let flags = [0x4c, 0x4c, 0xcc];
+        let (_, cap, complete) = d.select_vp9_picture(picture, false, 0, flags, [false; 3]);
+        assert_eq!((cap, complete, d.svc_temporal), (0, true, 0));
+        assert_eq!(picture.payload(b"abcdefgh", cap).unwrap().as_ref(), b"ab");
+        let (next, _, _) = d.select_vp9_picture(picture, false, 0, flags, [false; 3]);
+        assert_eq!(next, Forward::Drop);
+
+        d.target = 2;
+        let base = crate::svc::Vp9Layers { ends: [Some(2), None, None], temporal: 0 };
+        for (bits, expected) in [(0x0c, false), (0x8c, true)] {
+            let (_, cap, marker) = d.select_vp9_picture(base, true, 0, [bits, 0, 0], [false; 3]);
+            assert_eq!((cap, marker), (0, expected));
+        }
+    }
+
     #[test]
     fn vp9_packet_downgrade_finishes_old_layer_and_marks_only_selected_end() {
         let now = Instant::now();

@@ -752,6 +752,7 @@ impl DepacketizingBuffer {
                         .ext_vals
                         .user_values
                         .set(crate::media::Vp9PacketInfo {
+                            marker: entry.meta.header.marker,
                             spatial: vp9.sid,
                             flexible: vp9.f,
                             predicted: vp9.p,
