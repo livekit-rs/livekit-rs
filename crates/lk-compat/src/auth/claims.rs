@@ -102,7 +102,7 @@ fn video_grant(o: GoObject<'_>) -> Result<(VideoGrant, Option<bool>), DecodeErro
 /// Actual JWT RoomConfiguration wrapper uses permissive descriptor ProtoJSON.
 /// Preserve the pinned floating negative zero across the intermediate wire
 /// projection; implicit-default comparison in prost otherwise drops its sign.
-pub(super) fn decode_room_config_proto(
+pub(crate) fn decode_room_config_proto(
     value: &serde_json::Value,
 ) -> Result<pb::RoomConfiguration, DecodeError> {
     let bytes = serde_json::to_vec(value).map_err(|e| DecodeError(e.to_string()))?;

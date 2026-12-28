@@ -407,6 +407,28 @@ async fn session(mut state: WorkerHttpState, socket: WebSocket, protocol: i64, a
                     }
                 }
                 Some(pb::worker_message::Message::MigrateJob(_)) => {} // fixed OSS intentionally no-op
+                Some(pb::worker_message::Message::CreateJobToken(request)) => {
+                    // `Worker.CreateJobToken` answers every outcome in the response and keeps
+                    // the connection open; only a failed write ends the session.
+                    let running = state.registry.job_state(&id, &request.job_id).is_ok();
+                    let response = super::job_token::create_job_token(
+                        &state.tokens,
+                        &api_key,
+                        running,
+                        // `WorkerRegistration.KindDetails` is server-controlled and the pinned
+                        // OSS source never populates it, so a job may ask for no kind detail.
+                        &[],
+                        &request,
+                        now_ms() / 1000,
+                    );
+                    send_message(
+                        &outgoing,
+                        pb::ServerMessage {
+                            message: Some(pb::server_message::Message::CreateJobToken(response)),
+                        },
+                    )
+                    .await?
+                }
                 Some(pb::worker_message::Message::SimulateJob(request)) => {
                     while simulated.try_join_next().is_some() {}
                     if simulated.len() >= 256 {

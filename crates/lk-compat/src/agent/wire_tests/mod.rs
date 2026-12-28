@@ -272,9 +272,20 @@ impl RawWs {
         }
     }
     pub async fn send(&mut self, text: bool, payload: &[u8]) {
-        assert!(payload.len() < 126, "fixture frames stay short");
         let mask = [1, 2, 3, 4];
-        let mut frame = vec![if text { 0x81 } else { 0x82 }, 0x80 | payload.len() as u8];
+        let mut frame = vec![if text { 0x81 } else { 0x82 }];
+        // A minted job token is only produced inside a response, but the claims a job
+        // asks with can exceed the 7-bit length form.
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else {
+            assert!(
+                payload.len() <= u16::MAX as usize,
+                "fixture frames stay bounded"
+            );
+            frame.push(0x80 | 126);
+            frame.extend((payload.len() as u16).to_be_bytes());
+        }
         frame.extend(mask);
         frame.extend(payload.iter().enumerate().map(|(n, v)| v ^ mask[n % 4]));
         self.peer.write_all(&frame).await.unwrap();
@@ -396,8 +407,8 @@ async fn register_identity_ordering_and_deadline_over_real_websocket() {
     );
     let info = response.server_info.clone().expect("ServerInfo stamped");
     assert_eq!(
-        info.agent_protocol, 1,
-        "agent.CurrentProtocol (pkg/agent/worker.go:52)"
+        info.agent_protocol, 2,
+        "agent.CurrentProtocol (pkg/agent/worker.go:98, stamped at agenthandler.go:135)"
     );
     assert!(
         response.endpoint_settings.is_none(),
@@ -1389,6 +1400,195 @@ async fn migrate_and_simulate_are_wired_through_the_real_dispatch_loop() {
         before,
         "migrate mutates nothing; declined simulate left no running job"
     );
+}
+
+// ---------------------------------------------------------------------------
+// AGENT_WIRE:ServerMessage.create_job_token
+// ---------------------------------------------------------------------------
+
+/// Protocol 2's job-token turn over the real `/agent` route. Before this arm existed the
+/// signal fell into the catch-all, which ends the worker session: Go instead answers every
+/// outcome (`pkg/agent/worker.go:790-805`) and keeps the connection open.
+#[tokio::test(start_paused = true)]
+async fn create_job_token_is_answered_in_band_over_websocket() {
+    let mut h = Harness::new().await;
+    let keys = h.state.keys.clone();
+    let registry = h.state.registry.clone();
+    let (addr, _server, _server_events) = h.ws_server().await;
+    let mut peer = h.ws_connect(addr).await;
+    peer.send_json(b"{\"register\":{\"type\":\"JT_ROOM\",\"agentName\":\"token-agent\",\"namespace\":\"token-ns\"}}")
+        .await;
+    let reply = peer.receive().await;
+    let pb::server_message::Message::Register(r) = reply.one().clone() else {
+        panic!("register")
+    };
+    let worker_id = r.worker_id.clone();
+    assert_eq!(
+        r.server_info.clone().unwrap().agent_protocol,
+        2,
+        "a worker learns the route exists from ServerInfo.agent_protocol"
+    );
+
+    peer.send_proto(&worker_message(pb::worker_message::Message::SimulateJob(
+        pb::SimulateJobRequest {
+            r#type: 0,
+            room: Some(pb::Room {
+                name: "token-room".into(),
+                ..Default::default()
+            }),
+            participant: None,
+        },
+    )))
+    .await;
+    let offer = peer.receive().await;
+    let pb::server_message::Message::Availability(av) = offer.one().clone() else {
+        panic!("availability offer")
+    };
+    let job_id = av.job.unwrap().id;
+    peer.send_proto(&worker_message(pb::worker_message::Message::Availability(
+        pb::AvailabilityResponse {
+            job_id: job_id.clone(),
+            available: true,
+            participant_identity: "token-agent-a".into(),
+            ..Default::default()
+        },
+    )))
+    .await;
+    let assignment = peer.receive().await;
+    assert!(
+        matches!(assignment.one(), pb::server_message::Message::Assignment(_)),
+        "assignment"
+    );
+    assert!(registry.job_state(&worker_id, &job_id).is_ok());
+
+    let ask = |request_id: &str, job: &str, claims: &str| {
+        worker_message(pb::worker_message::Message::CreateJobToken(
+            pb::CreateJobTokenRequest {
+                request_id: request_id.into(),
+                job_id: job.into(),
+                claims: claims.into(),
+            },
+        ))
+    };
+    async fn answer(peer: &mut RawWs) -> pb::CreateJobTokenResponse {
+        match peer.receive().await.one().clone() {
+            pb::server_message::Message::CreateJobToken(res) => res,
+            other => panic!("expected create_job_token, got {other:?}"),
+        }
+    }
+
+    // Success: an unknown claim is dropped, a permitted one survives into the minted token.
+    peer.send_proto(&ask(
+        "req-ok",
+        &job_id,
+        r#"{"identity":"peer-A","name":"Peer A","protocol":9,"kind":"Agent","sip":{"call":true},"attributes":{"tier":"gold"}}"#,
+    ))
+    .await;
+    let issued = answer(&mut peer).await;
+    let now = rtc_core::util::unix_ms() / 1000;
+    assert!(
+        (now + 599..=now + 601).contains(&issued.expires_at),
+        "expiresAt is now + JobTokenValidFor: {}",
+        issued.expires_at
+    );
+    let issued = issued.token;
+    let auth = crate::auth::authenticate_token(&keys, Some(&issued))
+        .unwrap()
+        .expect("a job token verifies");
+    assert_eq!(auth.grants.identity, "peer-A");
+    assert_eq!(auth.grants.name, "Peer A");
+    assert_eq!(auth.grants.kind, rtc_core::model::ParticipantKind::Agent);
+    assert_eq!(auth.grants.attributes["tier"], "gold");
+    assert!(auth.extra.sip.call, "sip.call is a job claim");
+    assert!(!auth.extra.sip.admin);
+    assert!(
+        auth.grants.room_config.is_none(),
+        "no room config was asked for"
+    );
+    // `agent.JobTokenValidFor`, and the response's own expiry agrees with the token.
+    assert_eq!(
+        auth.grants.expires_at,
+        now + 600,
+        "exp = iat + JobTokenValidFor"
+    );
+
+    // Refusals, each answered and none of them fatal.
+    let cases = [
+        (
+            "req-rec",
+            job_id.as_str(),
+            r#"{"video":{"recorder":true}}"#,
+            "claim not allowed: video.recorder",
+        ),
+        (
+            "req-sip",
+            job_id.as_str(),
+            r#"{"sip":{"admin":true}}"#,
+            "claim not allowed: sip.admin",
+        ),
+        (
+            "req-thread",
+            job_id.as_str(),
+            r#"{"agentThread":{"all":true}}"#,
+            "claim not allowed: agentThread.all",
+        ),
+        (
+            "req-kind",
+            job_id.as_str(),
+            r#"{"kind":"egress"}"#,
+            "claim not allowed: kind \"egress\"",
+        ),
+        (
+            "req-detail",
+            job_id.as_str(),
+            r#"{"kindDetails":["SIMULATION"]}"#,
+            "claim not allowed: kindDetails \"SIMULATION\"",
+        ),
+        (
+            "req-sha",
+            job_id.as_str(),
+            r#"{"sha256":"aaa="}"#,
+            "invalid claims: claim not allowed: sha256",
+        ),
+        (
+            "req-job",
+            "AJ_absent",
+            "{}",
+            "job is not running on this worker",
+        ),
+    ];
+    for (id, job, claims, want) in cases {
+        peer.send_proto(&ask(id, job, claims)).await;
+        let res = answer(&mut peer).await;
+        assert_eq!(res.request_id, id, "request id is echoed on a refusal");
+        assert_eq!(res.error, want);
+        assert!(res.token.is_empty(), "{id} minted despite the refusal");
+    }
+    // An unknown job outranks unparseable claims, and a parse failure is still in-band.
+    peer.send_proto(&ask("req-order", "AJ_absent", "not json"))
+        .await;
+    assert_eq!(
+        answer(&mut peer).await.error,
+        "job is not running on this worker"
+    );
+    // The claims are refused before any key lookup, so a job cannot probe the keystore.
+    peer.send_proto(&ask("req-parse", &job_id, "not json"))
+        .await;
+    let res = answer(&mut peer).await;
+    assert!(
+        res.error.starts_with("invalid claims: "),
+        "got {:?}",
+        res.error
+    );
+
+    // Fence: the same turn is still alive after seven refusals and one issue.
+    peer.send_proto(&worker_message(pb::worker_message::Message::Ping(
+        pb::WorkerPing { timestamp: 12 },
+    )))
+    .await;
+    let pong = peer.receive().await;
+    assert!(matches!(pong.one(), pb::server_message::Message::Pong(p) if p.last_timestamp == 12));
+    assert!(registry.registration(&worker_id).is_some());
 }
 
 // ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@
 pub(crate) mod cluster;
 mod codec;
 pub mod endpoint;
+mod job_token;
 pub mod registry;
 mod token;
 pub mod websocket;

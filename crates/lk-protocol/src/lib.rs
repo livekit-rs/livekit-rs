@@ -34,8 +34,10 @@ pub use pbjson_types as well_known;
 
 /// Protocol version implemented by the pinned server (v1.13.10 `CurrentProtocol`).
 pub const CURRENT_PROTOCOL: i32 = 17;
-/// Fixed pkg/agent/worker.go CurrentProtocol, advertised by both RTC and worker services.
-pub const CURRENT_AGENT_PROTOCOL: i32 = 1;
+/// Fixed `pkg/agent/worker.go:98` CurrentProtocol, advertised by both RTC and worker
+/// services (`agenthandler.go:135`, `roommanager.go:162`). Version 2 adds the
+/// `CreateJobToken` worker signal, which this server answers.
+pub const CURRENT_AGENT_PROTOCOL: i32 = 2;
 
 /// Re-encode a message of the primary set as its Twirp-dialect twin and render JSON.
 pub fn to_twirp_json<A, B>(msg: &A) -> Result<Vec<u8>, serde_json::Error>

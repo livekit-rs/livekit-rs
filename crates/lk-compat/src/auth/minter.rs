@@ -274,6 +274,21 @@ impl TokenMinter {
         Self { keys }
     }
 
+    /// `auth.AccessToken.ToJWT` for a payload the caller already assembled
+    /// (`agent.BuildJobToken`): the keystore secret for `api_key`, the same
+    /// sensitive-credential check as every other mint, then HS256. Key lookup runs
+    /// first, as Go checks its keys before its grants.
+    pub(crate) fn mint_payload(
+        &self,
+        api_key: &str,
+        room_config: Option<&RoomConfig>,
+        payload: &Value,
+    ) -> Result<String, MintError> {
+        let secret = self.keys.secret(api_key).ok_or(MintError::UnknownKey)?;
+        check_room_config_credentials(room_config, false)?;
+        sign(secret, payload)
+    }
+
     /// Sign arbitrary claims with `api_key`'s secret.
     pub fn mint(
         &self,

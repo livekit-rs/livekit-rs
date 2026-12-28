@@ -298,6 +298,26 @@ pub async fn session_with_endpoints<R, W>(
                     }
                 }
                 Some(pb::worker_message::Message::MigrateJob(_)) => {} // fixed OSS intentionally no-op
+                Some(pb::worker_message::Message::CreateJobToken(request)) => {
+                    // Same turn as the WebSocket route: every outcome is answered in the
+                    // response and the connection stays open (`pkg/agent/worker.go:790-805`).
+                    let running = state.registry.job_state(&id, &request.job_id).is_ok();
+                    let response = super::job_token::create_job_token(
+                        &state.tokens,
+                        &api_key,
+                        running,
+                        &[],
+                        &request,
+                        now_ms() / 1000,
+                    );
+                    send_message(
+                        &outgoing,
+                        pb::ServerMessage {
+                            message: Some(pb::server_message::Message::CreateJobToken(response)),
+                        },
+                    )
+                    .await?
+                }
                 Some(pb::worker_message::Message::SimulateJob(request)) => {
                     while simulated.try_join_next().is_some() {}
                     if simulated.len() >= 256 {
@@ -437,7 +457,7 @@ mod tests {
                 edition: pb::server_info::Edition::Standard as i32,
                 version: "1.13.10".into(),
                 protocol: 15,
-                agent_protocol: 1,
+                agent_protocol: lk_protocol::CURRENT_AGENT_PROTOCOL,
                 ..Default::default()
             },
             signal_message_size_limit: 2 << 20,
@@ -542,11 +562,153 @@ mod tests {
                 assert!(reply.worker_id.starts_with("AW_"), "worker id prefix");
                 let info = reply.server_info.expect("server info present");
                 assert_eq!(info.version, "1.13.10");
-                assert_eq!(info.agent_protocol, 1);
+                assert_eq!(
+                    info.agent_protocol,
+                    lk_protocol::CURRENT_AGENT_PROTOCOL,
+                    "agent.CurrentProtocol (pkg/agent/worker.go:98)"
+                );
                 assert!(reply.endpoint_settings.is_none(), "no endpoint negotiation");
             }
             other => panic!("expected a register response, got {other:?}"),
         }
+    }
+
+    /// Protocol 2's `CreateJobToken` is served on the control stream too: a running job
+    /// gets a token signed with the worker's own key pair, an unknown job gets the refusal
+    /// text in the response, and neither outcome ends the session
+    /// (`pkg/agent/worker.go:782-834`).
+    #[tokio::test]
+    async fn create_job_token_is_answered_on_the_control_stream() {
+        let state = fixture();
+        let keys = state.keys.clone();
+        let registry = state.registry.clone();
+        let mut peer = spawn_session(state);
+        send_worker(&mut peer, register_request("token-agent")).await;
+        let worker_id = match recv_server(&mut peer).await.unwrap().message.unwrap() {
+            pb::server_message::Message::Register(reply) => reply.worker_id,
+            other => panic!("expected a register response, got {other:?}"),
+        };
+
+        // The running job comes from this loop's own simulate arm, so the membership test
+        // below is graded against a real `runningJobs` entry rather than a fixture.
+        send_worker(
+            &mut peer,
+            pb::WorkerMessage {
+                message: Some(pb::worker_message::Message::SimulateJob(
+                    pb::SimulateJobRequest {
+                        r#type: 0,
+                        room: Some(pb::Room {
+                            name: "token-room".into(),
+                            ..Default::default()
+                        }),
+                        participant: None,
+                    },
+                )),
+            },
+        )
+        .await;
+        let job_id = match recv_server(&mut peer).await.unwrap().message.unwrap() {
+            pb::server_message::Message::Availability(av) => av.job.unwrap().id,
+            other => panic!("expected an availability offer, got {other:?}"),
+        };
+        assert!(job_id.starts_with("AJ_"));
+        send_worker(
+            &mut peer,
+            pb::WorkerMessage {
+                message: Some(pb::worker_message::Message::Availability(
+                    pb::AvailabilityResponse {
+                        job_id: job_id.clone(),
+                        available: true,
+                        participant_identity: "token-agent-a".into(),
+                        ..Default::default()
+                    },
+                )),
+            },
+        )
+        .await;
+        match recv_server(&mut peer).await.unwrap().message.unwrap() {
+            pb::server_message::Message::Assignment(a) => {
+                assert!(!a.token.is_empty(), "the assignment carries a join token")
+            }
+            other => panic!("expected an assignment, got {other:?}"),
+        }
+        assert!(
+            registry.job_state(&worker_id, &job_id).is_ok(),
+            "the job is running on this worker"
+        );
+
+        send_worker(
+            &mut peer,
+            pb::WorkerMessage {
+                message: Some(pb::worker_message::Message::CreateJobToken(
+                    pb::CreateJobTokenRequest {
+                        request_id: "req-1".into(),
+                        job_id: job_id.clone(),
+                        claims: r#"{"identity":"token-agent-a","kind":"agent","video":{"roomJoin":true,"room":"other-room"}}"#
+                            .into(),
+                    },
+                )),
+            },
+        )
+        .await;
+        let issued = match recv_server(&mut peer).await.unwrap().message.unwrap() {
+            pb::server_message::Message::CreateJobToken(res) => res,
+            other => panic!("expected a create_job_token response, got {other:?}"),
+        };
+        assert_eq!(issued.request_id, "req-1", "the request id is echoed");
+        assert!(issued.error.is_empty(), "refused: {}", issued.error);
+        let auth = crate::auth::authenticate_token(&keys, Some(&issued.token))
+            .unwrap()
+            .expect("the minted token verifies");
+        assert_eq!(auth.grants.identity, "token-agent-a");
+        assert_eq!(auth.grants.kind, rtc_core::model::ParticipantKind::Agent);
+        // A job token is not bound to its room (`pkg/agent/jobtoken.go:34-39`).
+        assert!(auth.grants.video.room_join);
+        assert_eq!(auth.grants.video.room, "other-room");
+        let now = rtc_core::util::unix_ms() / 1000;
+        assert!(
+            (now + 599..=now + 601).contains(&issued.expires_at),
+            "agent.JobTokenValidFor: {}",
+            issued.expires_at
+        );
+
+        // A job this worker does not run is refused in the response, not by the connection.
+        send_worker(
+            &mut peer,
+            pb::WorkerMessage {
+                message: Some(pb::worker_message::Message::CreateJobToken(
+                    pb::CreateJobTokenRequest {
+                        request_id: "req-2".into(),
+                        job_id: "AJ_absent".into(),
+                        claims: "{}".into(),
+                    },
+                )),
+            },
+        )
+        .await;
+        let refused = match recv_server(&mut peer).await.unwrap().message.unwrap() {
+            pb::server_message::Message::CreateJobToken(res) => res,
+            other => panic!("expected a create_job_token response, got {other:?}"),
+        };
+        assert_eq!(refused.request_id, "req-2");
+        assert_eq!(refused.error, "job is not running on this worker");
+        assert!(refused.token.is_empty(), "a refusal mints nothing");
+
+        // Fence: the turn is still live after both answers.
+        send_worker(
+            &mut peer,
+            pb::WorkerMessage {
+                message: Some(pb::worker_message::Message::Ping(pb::WorkerPing {
+                    timestamp: 7,
+                })),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_server(&mut peer).await.unwrap().message.unwrap(),
+            pb::server_message::Message::Pong(p) if p.last_timestamp == 7
+        ));
+        assert!(registry.registration(&worker_id).is_some());
     }
 
     #[tokio::test]

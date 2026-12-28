@@ -996,7 +996,7 @@ mod tests {
                 edition: pb::server_info::Edition::Standard as i32,
                 version: "1.13.10".into(),
                 protocol: 15,
-                agent_protocol: 1,
+                agent_protocol: lk_protocol::CURRENT_AGENT_PROTOCOL,
                 ..Default::default()
             },
             signal_message_size_limit: 2 << 20,
@@ -2283,7 +2283,11 @@ mod tests {
                 assert!(response.worker_id.starts_with("AW_"), "worker id prefix");
                 let info = response.server_info.expect("server info present");
                 assert_eq!(info.version, "1.13.10");
-                assert_eq!(info.agent_protocol, 1);
+                assert_eq!(
+                    info.agent_protocol,
+                    lk_protocol::CURRENT_AGENT_PROTOCOL,
+                    "agent.CurrentProtocol (pkg/agent/worker.go:98)"
+                );
                 assert!(
                     response.endpoint_settings.is_none(),
                     "agent HTTP endpoint not negotiated"
