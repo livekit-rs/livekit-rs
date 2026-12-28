@@ -1,5 +1,5 @@
 // Derived from LiveKit protocol/sdp/sdp.go (Apache-2.0), fixed source in SOURCE.json.
-// Isolated implementation draft; not compiled or linked into the server.
+pub(super) const MAX_SDP_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ice {
     pub ufrag: String,
@@ -23,6 +23,7 @@ pub struct Fragment {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
+    DescriptionLimit,
     InvalidMedia,
     TooManyMedia,
     InvalidAttribute,
@@ -40,6 +41,9 @@ pub enum Error {
 }
 impl Fragment {
     pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.len() > MAX_SDP_BYTES {
+            return Err(Error::DescriptionLimit);
+        }
         let mut group = String::new();
         let mut ice = Ice::default();
         let mut media: Option<Media> = None;
@@ -90,6 +94,9 @@ impl Fragment {
                 }
                 "candidate" => {
                     if let Some(m) = media.as_mut() {
+                        if m.candidates.len() == 256 {
+                            return Err(Error::DescriptionLimit);
+                        }
                         m.candidates.push(value.to_owned());
                     }
                 }
@@ -159,7 +166,7 @@ impl Fragment {
         out
     }
     /// Patch only an already validated full SDP, never use this as offer validation.
-    /// Source patches all bundled media's candidate sets, not just matching mid.
+    /// Replace bundled credentials but install candidates only at the first matching MID.
     pub fn patch(&self, document: &mut Document) -> Result<(), Error> {
         check_ice(&self.ice, &document.session)?;
         if self.media.mid.is_empty()
@@ -173,16 +180,36 @@ impl Fragment {
         for lines in &document.media {
             check_ice(&self.media.ice, lines)?;
         }
-        if !self.ice.ufrag.is_empty() && !self.ice.pwd.is_empty() {
-            replace_existing(&mut document.session, &self.ice);
+        let session_ice =
+            (!self.ice.ufrag.is_empty() && !self.ice.pwd.is_empty()).then_some(&self.ice);
+        // Count CRLF and every repeated credential before allocating replacements.
+        let mut size = section_size(&document.session, session_ice, false);
+        for lines in &document.media {
+            size += section_size(lines, Some(&self.media.ice), true);
+            if size > MAX_SDP_BYTES {
+                return Err(Error::DescriptionLimit);
+            }
         }
+        for candidate in &self.media.candidates {
+            size += "a=candidate:".len() + candidate.len() + 2;
+        }
+        if self.media.end_of_candidates {
+            size += "a=end-of-candidates".len() + 2;
+        }
+        if size > MAX_SDP_BYTES {
+            return Err(Error::DescriptionLimit);
+        }
+        if let Some(ice) = session_ice {
+            replace_existing(&mut document.session, ice);
+        }
+        let mut patched = false;
         for lines in &mut document.media {
             replace_existing(lines, &self.media.ice);
-            lines.retain(|line| {
-                !line.starts_with("a=candidate:")
-                    && line != "a=end-of-candidates"
-                    && !line.starts_with("a=end-of-candidates:")
-            });
+            lines.retain(|line| !is_candidate_line(line));
+            if patched || attr(lines, "mid") != Some(self.media.mid.as_str()) {
+                continue;
+            }
+            patched = true;
             lines.extend(
                 self.media
                     .candidates
@@ -241,6 +268,31 @@ fn check_ice(ice: &Ice, lines: &[String]) -> Result<(), Error> {
     }
     Ok(())
 }
+fn is_candidate_line(line: &str) -> bool {
+    matches!(line, "a=candidate" | "a=end-of-candidates")
+        || line.starts_with("a=candidate:")
+        || line.starts_with("a=end-of-candidates:")
+}
+
+fn section_size(lines: &[String], ice: Option<&Ice>, remove_candidates: bool) -> usize {
+    lines
+        .iter()
+        .filter(|line| !remove_candidates || !is_candidate_line(line))
+        .map(|line| {
+            let len = match ice {
+                Some(i) if line.starts_with("a=ice-ufrag:") && !i.ufrag.is_empty() => {
+                    "a=ice-ufrag:".len() + i.ufrag.len()
+                }
+                Some(i) if line.starts_with("a=ice-pwd:") && !i.pwd.is_empty() => {
+                    "a=ice-pwd:".len() + i.pwd.len()
+                }
+                _ => line.len(),
+            };
+            len + 2
+        })
+        .sum()
+}
+
 fn replace_existing(lines: &mut [String], ice: &Ice) {
     for line in lines {
         if line.starts_with("a=ice-ufrag:") && !ice.ufrag.is_empty() {
@@ -257,6 +309,15 @@ pub struct Document {
     pub media: Vec<Vec<String>>,
 }
 impl Document {
+    pub fn wire_size(&self) -> usize {
+        section_size(&self.session, None, false)
+            + self
+                .media
+                .iter()
+                .map(|lines| section_size(lines, None, false))
+                .sum::<usize>()
+    }
+
     pub fn from_validated(text: &str) -> Self {
         let mut out = Self::default();
         for line in text
@@ -322,9 +383,49 @@ impl Document {
     }
 }
 
+#[cfg(test)]
+mod restart_limits {
+    use super::*;
+
+    #[test]
+    fn only_first_matching_mid_gets_candidates_but_all_sections_change_credentials() {
+        let section = |mid| {
+            format!(
+                "m=audio 9 RTP/AVP 0\r\na=mid:{mid}\r\na=ice-ufrag:old\r\na=candidate:old\r\na=end-of-candidates\r\n"
+            )
+        };
+        let mut doc = Document::from_validated(&(section(0) + &section(1) + &section(1)));
+        let f = Fragment::parse(
+            "m=audio 9 RTP/AVP 0\r\na=mid:1\r\na=ice-ufrag:new\r\na=candidate:new\r\n",
+        )
+        .unwrap();
+        f.patch(&mut doc).unwrap();
+        let out = doc.marshal();
+        assert_eq!(out.matches("a=candidate:new").count(), 1);
+        assert!(doc.media[1].iter().any(|l| l == "a=candidate:new"));
+        assert_eq!(out.matches("a=ice-ufrag:new").count(), 3);
+        assert!(!out.contains("old") && !out.contains("end-of-candidates"));
+    }
+
+    #[test]
+    fn oversized_fragment_or_expanded_credentials_are_rejected_before_mutation() {
+        let head = "m=video 9 RTP/AVP 96\r\na=mid:0\r\n";
+        let candidates = |n| Fragment::parse(&format!("{head}{}", "a=candidate:c\r\n".repeat(n)));
+        assert!(candidates(256).is_ok());
+        assert!(candidates(257).is_err());
+        assert!(Fragment::parse(&format!("{head}{}", "x".repeat(2 * 1024 * 1024))).is_err());
+        let mut doc = Document::from_validated(&format!("{head}{}", "a=ice-pwd:x\r\n".repeat(512)));
+        let before = doc.clone();
+        let f = Fragment::parse(&format!("{head}a=ice-pwd:{}\r\n", "x".repeat(4096))).unwrap();
+        assert!(f.patch(&mut doc).is_err());
+        assert_eq!(doc, before);
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::DescriptionLimit => f.write_str("remote description exceeds transport limits"),
             Self::InvalidMedia => f.write_str("invalid media section"),
             Self::TooManyMedia => f.write_str("too many media sections"),
             Self::InvalidAttribute => f.write_str("invalid attribute"),

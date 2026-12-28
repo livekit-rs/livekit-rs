@@ -565,6 +565,11 @@ impl Owner {
     }
     async fn restart(&mut self, text: &str, deadline: Instant) -> Result<Answer, Failure> {
         let fragment = Fragment::parse(text).map_err(|_| Failure::InvalidFragment)?;
+        if self.remote.wire_size() + text.len() > super::fragment::MAX_SDP_BYTES {
+            return Err(Failure::Internal(
+                super::fragment::Error::DescriptionLimit.to_string(),
+            ));
+        }
         let mut updated = self.remote.clone();
         fragment
             .patch(&mut updated)
