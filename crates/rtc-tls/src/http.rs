@@ -600,7 +600,13 @@ impl HttpsClient {
                     // answer, not followed` (`webhook/resource_url_notifier.go:176-181`).
                     return Ok((status, response.headers().clone()));
                 }
-                let Some(location) = response.headers().get(header::LOCATION) else {
+                // Like Go net/http, treat an empty Location as absent. Joining
+                // an empty URL would replay a 307/308 POST to the same receiver.
+                let Some(location) = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .filter(|value| !value.is_empty())
+                else {
                     return Ok((status, response.headers().clone()));
                 };
                 if hop == 9 {
@@ -739,6 +745,40 @@ mod tests {
         assert!(
             matches!(second, Err(HttpsError::Transport(ref detail)) if detail.contains("message head is too large"))
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_empty_location_returns_the_original_response_without_replay() {
+        let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+        for status in [301, 302, 303, 307, 308] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/egress", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                // A second request gets a different response so a replay is observable.
+                for code in [status, 200] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        head.push(stream.read_u8().await.unwrap());
+                    }
+                    if head.starts_with(b"POST ") {
+                        let mut event = [0; 12];
+                        stream.read_exact(&mut event).await.unwrap();
+                        assert_eq!(&event, b"egress_ended");
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 {code} Test\r\nLocation: \r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let result = client
+                .post(&url, HeaderMap::new(), Bytes::from_static(b"egress_ended"))
+                .await
+                .unwrap();
+            server.abort();
+            assert_eq!(result.0, status);
+        }
     }
 
     #[tokio::test]
