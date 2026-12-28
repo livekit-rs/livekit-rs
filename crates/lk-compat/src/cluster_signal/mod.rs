@@ -564,6 +564,8 @@ async fn run_owner(
                     _=>crate::signal::encode::decode_request(request,&mut context.cache),
                 }};
                 use crate::signal::encode::Inbound;
+                let mut inbound = inbound;
+                crate::signal::publish_size::account(&mut inbound, &raw).map_err(failure)?;
                 match inbound{
                     Inbound::Forward(request)=>{if !tokio::select!{biased;_=stop.cancelled()=>false,result=handle.send(request)=>result}{break 'reactor Ok(());}},
                     Inbound::Reply(response)=>{tokio::select!{biased;_=stop.cancelled()=>break 'reactor Ok(()),_=responses.send(response.encode_to_vec())=>{}}},

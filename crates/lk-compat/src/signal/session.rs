@@ -359,12 +359,16 @@ pub async fn run(
                     }
                 };
                 let received_bytes = application_frame_len(&frame);
+                let mut publish_wire = None;
                 let (request, raw_request) = match frame {
                     Message::Binary(b) => {
                         mode = Mode::Binary;
                         match decode_binary_request(b.as_ref()) {
                             Ok(r) => {
                                 let keep = matches!(&r.message, Some(pb::signal_request::Message::StoreDataBlobRequest(_) | pb::signal_request::Message::GetDataBlobRequest(_)));
+                                if matches!(&r.message, Some(pb::signal_request::Message::PublishDataTrackRequest(_))) {
+                                    publish_wire = Some(b.clone());
+                                }
                                 (r, keep.then_some(b))
                             },
                             Err(_) => { invalid_frame = true; break; }, // source normal close on undecodable frame
@@ -386,6 +390,13 @@ pub async fn run(
                 let inbound = if let Some(raw) = raw_request.as_deref() {
                     match super::blob::decode_request(raw) { Ok(value) => value, Err(_) => break }
                 } else { decode_request(request, &mut ctx.cache) };
+                let mut inbound = inbound;
+                if let Some(raw) = publish_wire
+                    && super::publish_size::account(&mut inbound, &raw).is_err()
+                {
+                    invalid_frame = true;
+                    break;
+                }
                 match inbound {
                     Inbound::Forward(req) => {
                         if !handle.send(req).await {

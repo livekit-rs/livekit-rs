@@ -2,6 +2,7 @@
 
 pub(crate) mod blob;
 pub(crate) mod encode;
+pub(crate) mod publish_size;
 pub(crate) mod ice;
 pub(crate) use ice::server_info;
 pub(crate) mod params;
