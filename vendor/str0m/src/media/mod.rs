@@ -108,7 +108,7 @@ pub struct Media {
     remote_pts: Vec<Pt>,
     // Primary payload types whose RTX association was accepted on this m-line.
     pub(crate) remote_rtx: Vec<Pt>,
-    pub(crate) video_nack_pts: Vec<Pt>,
+    pub(crate) video_feedback: Vec<VideoFeedback>,
 
     /// Set when this m-line has been stopped via
     /// [`SdpApi::stop_media`](crate::change::SdpApi::stop_media) or
@@ -226,6 +226,16 @@ pub(crate) struct ToPayload {
 struct PayloaderEntry {
     payloader: Payloader,
     red: Option<RedSender>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VideoFeedback {
+    pub pt: Pt,
+    pub nack: bool,
+    pub pli: bool,
+    pub fir: bool,
+    pub remb: bool,
+    pub transport_cc: bool,
 }
 
 impl Media {
@@ -766,7 +776,7 @@ impl Default for Media {
             kind: MediaKind::Video,
             remote_pts: vec![],
             remote_rtx: vec![],
-            video_nack_pts: vec![],
+            video_feedback: vec![],
             stopped: false,
             remote_exts: ExtensionMap::empty(),
             remote_created: false,

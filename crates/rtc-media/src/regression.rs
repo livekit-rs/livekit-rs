@@ -3303,6 +3303,10 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
             mime: "video/vp8".into(),
             fmtp_line: String::new(),
         });
+        e.cfg.enabled_codecs.push(CodecSpec {
+            mime: "video/vp9".into(),
+            fmtp_line: String::new(),
+        });
         let tid = transport(&mut e, PcRole::Single, start);
         let packets = PacketQueue::default();
         e.out = Box::new(packets.clone());
@@ -3320,8 +3324,17 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
             96.into(), None, str0m::format::Codec::Vp8,
             Frequency::NINETY_KHZ, None, Default::default(),
         );
+        builder.codec_config().add_config(
+            98.into(), None, str0m::format::Codec::Vp9,
+            Frequency::NINETY_KHZ, None, Default::default(),
+        );
         for param in builder.codec_config().iter_mut() {
-            param.set_fb_nack(enabled);
+            let vp8 = param.pt() == 96.into();
+            param.set_fb_nack(if vp8 { enabled } else { !enabled });
+            param.set_fb_pli(vp8);
+            param.set_fb_fir(!vp8);
+            param.set_fb_transport_cc(vp8);
+            param.set_fb_remb(!vp8);
         }
         let mut peer = builder.build(start);
         peer.add_local_candidate(Candidate::host(client, "udp").unwrap());
@@ -3342,6 +3355,14 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
         assert_eq!(answer.lines().any(|line| line == "a=rtcp-fb:96 nack"), enabled,
             "answer should match negotiated NACK, wildcard={wildcard}");
         assert!(answer.lines().any(|line| line == "a=rtcp-fb:96 nack pli"));
+        let has = |fb: &str| answer.lines().any(|line| line == fb);
+        assert!(has("a=rtpmap:98 VP9/90000"), "{answer}");
+        assert_eq!(has("a=rtcp-fb:98 nack"), !enabled || wildcard);
+        assert_eq!(has("a=rtcp-fb:98 nack pli"), wildcard);
+        assert!(!has("a=rtcp-fb:96 ccm fir"));
+        assert!(has("a=rtcp-fb:98 ccm fir"));
+        assert!(!has("a=rtcp-fb:98 transport-cc"));
+        assert!(!has("a=rtcp-fb:96 goog-remb"));
         e.bind_track(tid, &mid.to_string(), TrackSid::from("TR_vp8_nack"), start);
         let mut dropped = None;
         let mut recovered = false;

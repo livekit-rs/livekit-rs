@@ -889,7 +889,12 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
                 if answering && m.kind().is_video() {
                     if let Some(media) = session.media_by_mid(m.mid()) {
                         for p in &mut params {
-                            p.set_fb_nack(media.video_nack_pts.contains(&p.pt()));
+                            let fb = media.video_feedback.iter().find(|f| f.pt == p.pt());
+                            p.set_fb_nack(fb.is_some_and(|f| f.nack));
+                            p.set_fb_pli(fb.is_some_and(|f| f.pli));
+                            p.set_fb_fir(fb.is_some_and(|f| f.fir));
+                            p.set_fb_remb(fb.is_some_and(|f| f.remb));
+                            p.set_fb_transport_cc(fb.is_some_and(|f| f.transport_cc));
                         }
                     }
                 }
@@ -1384,20 +1389,26 @@ fn update_media(
     // does not authorize packet retransmission.
     // The SDP parser retains non-numeric feedback targets as raw attributes.
     // A wildcard applies only to the payload types on this media section.
-    let wildcard_nack = m.attrs.iter().any(|a| {
-        matches!(a, MediaAttribute::Unused(line) if line.trim_end() == "rtcp-fb:* nack")
-    });
-    media.video_nack_pts = pts
+    media.video_feedback = pts
         .iter()
-        .copied()
-        .filter(|pt| {
-            let local_nack = config.params().iter().any(|p| {
-                p.pt() == *pt && p.spec().codec.is_video() && p.fb_nack()
+        .filter_map(|&pt| {
+            let p = config.params().iter().find(|p| p.pt() == pt && p.spec().codec.is_video())?;
+            let offered = |name: &str| m.attrs.iter().any(|a| match a {
+                MediaAttribute::RtcpFb { pt: target, value } => {
+                    *target == pt && value.trim_end() == name
+                }
+                MediaAttribute::Unused(line) => line.strip_prefix("rtcp-fb:* ")
+                    .is_some_and(|v| v.trim_end() == name),
+                _ => false,
             });
-            local_nack && (wildcard_nack || m.attrs.iter().any(|a| {
-                matches!(a, MediaAttribute::RtcpFb { pt: target, value }
-                    if target == pt && value.trim_end() == "nack")
-            }))
+            Some(crate::media::VideoFeedback {
+                pt,
+                nack: p.fb_nack() && offered("nack"),
+                pli: p.fb_pli() && offered("nack pli"),
+                fir: p.fb_fir() && offered("ccm fir"),
+                remb: p.fb_remb() && offered("goog-remb"),
+                transport_cc: p.fb_transport_cc() && offered("transport-cc"),
+            })
         })
         .collect();
     media.set_remote_pts(pts);
@@ -1446,7 +1457,7 @@ fn update_media(
     let video = media.kind() == crate::media::MediaKind::Video;
     if video {
         // Re-negotiation also affects previously learned simulcast SSRCs.
-        streams.update_video_nack(media.mid(), !media.video_nack_pts.is_empty());
+        streams.update_video_nack(media.mid(), media.video_feedback.iter().any(|f| f.nack));
     }
 
     // Only use pre-communicated SSRC if we are running without simulcast.
@@ -1470,7 +1481,7 @@ fn update_media(
 
         let midrid = MidRid(media.mid(), None);
         let suppress_nack = if video {
-            media.video_nack_pts.is_empty()
+            !media.video_feedback.iter().any(|f| f.nack)
         } else {
             repair_ssrc.is_none()
         };

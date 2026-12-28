@@ -328,7 +328,7 @@ impl Streams {
         }
 
         let suppress_nack = if payload.spec().codec.is_video() {
-            media.video_nack_pts.is_empty()
+            !media.video_feedback.iter().any(|f| f.nack)
         } else {
             payload.resend.is_none()
         };
@@ -524,7 +524,7 @@ impl Streams {
                 medias.iter().find(|m| m.mid() == stream.mid()).is_none_or(|m| {
                     m.kind() != crate::media::MediaKind::Video
                         || m.remote_pts().is_empty()
-                        || m.video_nack_pts.contains(&pt)
+                        || m.video_feedback.iter().any(|f| f.pt == pt && f.nack)
                 })
             }) {
                 stream.maybe_create_nack(sender_ssrc, feedback);
