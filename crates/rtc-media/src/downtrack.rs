@@ -464,7 +464,7 @@ impl DownTrack {
         self.reference_spatial = None;
         self.reference_reports = [false; 3];
         self.last_pt = None;
-        self.one_dd = Default::default();
+        self.one_dd.restart_receiver();
     }
 
     #[cfg(test)]
@@ -599,6 +599,7 @@ impl DownTrack {
 
     /// Stop forwarding (mute/pause/disable); the next frame needs a resync.
     pub(crate) fn stop_forwarding(&mut self) {
+        self.one_dd.resync();
         self.current = INVALID_SPATIAL;
         self.next_pli_at = None;
         self.resync = true;

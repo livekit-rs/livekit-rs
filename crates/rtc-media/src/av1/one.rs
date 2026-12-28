@@ -49,6 +49,7 @@ pub(crate) struct OneSelector {
     references: FrameHistory,
     decisions: FrameHistory,
     descriptor_source: Option<(u64, u64)>,
+    structure: Option<(u64, super::descriptor::Structure)>,
     frame_offset: u64,
     last_frame: Option<u64>,
 }
@@ -111,6 +112,18 @@ impl OneSelector {
         self.decisions = FrameHistory::default();
     }
 
+    pub fn resync(&mut self) {
+        self.descriptor_source = None;
+        self.structure = None;
+    }
+
+    pub fn restart_receiver(&mut self) {
+        *self = Self {
+            last_frame: self.last_frame,
+            ..Self::default()
+        };
+    }
+
     pub fn descriptor(
         &mut self,
         source: u64,
@@ -119,24 +132,37 @@ impl OneSelector {
     ) -> Option<OutPacketDescriptor> {
         let epoch = (source, packet.generation);
         if self.descriptor_source != Some(epoch) {
-            if !packet.attached() {
+            // A new source needs a structure. A restart of the same source
+            // establishes its offset even when the first packet is a delta.
+            if self.descriptor_source.map(|e| e.0) != Some(source) && !packet.attached() {
                 return None;
             }
-            if let Some(last) = self.last_frame
-                && packet.frame.wrapping_add(self.frame_offset) <= last
-            {
-                self.frame_offset = last.wrapping_add(1).wrapping_sub(packet.frame);
+            if let Some(last) = self.last_frame {
+                let candidate = packet.frame.wrapping_add(self.frame_offset);
+                if candidate <= last || candidate - last > 1 << 14 {
+                    self.frame_offset = last.wrapping_add(1).wrapping_sub(packet.frame);
+                }
             }
             self.descriptor_source = Some(epoch);
+            self.structure = None;
+        }
+        if packet.attached() {
+            self.structure = Some((packet.keyframe, packet.structure.clone()));
+        }
+        // A temporal filter can suppress the packet carrying a new template.
+        let (keyframe, structure) = self.structure.as_ref()?;
+        if packet.keyframe != *keyframe
+            || packet.descriptor.dependency.chains.len() != structure.chains
+        {
+            return None;
         }
         let frame = packet.frame.wrapping_add(self.frame_offset);
+        self.last_frame = Some(self.last_frame.map_or(frame, |last| last.max(frame)));
         let mask = target_temporals(packet)
             .filter(|(_, maximum)| *maximum <= temporal)
             .fold(0, |mask, (target, _)| mask | (1 << target))
             & packet.active;
-        let raw =
-            packet_descriptor::encode(&packet.descriptor, &packet.structure, frame as u16, mask)?;
-        self.last_frame = Some(self.last_frame.map_or(frame, |last| last.max(frame)));
+        let raw = packet_descriptor::encode(&packet.descriptor, structure, frame as u16, mask)?;
         Some(OutPacketDescriptor(raw.into()))
     }
 }
@@ -157,4 +183,79 @@ fn target_temporals(packet: &PacketParsed) -> impl Iterator<Item = (usize, u8)> 
             .max()
             .map(|maximum| (target, maximum))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::av1::{PacketReceiver, RawDescriptor};
+    use std::{sync::Arc, time::Instant};
+
+    fn packet(frame: u64, key: u64, generation: u64) -> PacketParsed {
+        let mut rx = PacketReceiver::default();
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        let now = Instant::now();
+        ext.user_values.set(RawDescriptor(Arc::from([
+            0xc0, 0, 1, 0x80, 0x01, 0xba, 0x20,
+        ])));
+        let mut parsed = rx.parse(&ext, 1, now, false).unwrap();
+        if frame != key {
+            ext.user_values.set(RawDescriptor(Arc::from([0xc0, 0, 2])));
+            parsed = rx.parse(&ext, 2, now, false).unwrap();
+        }
+        parsed.frame = frame;
+        parsed.keyframe = key;
+        parsed.generation = generation;
+        parsed
+    }
+
+    fn number(out: Option<OutPacketDescriptor>) -> Option<u16> {
+        out.map(|dd| u16::from_be_bytes([dd.0[1], dd.0[2]]))
+    }
+
+    #[test]
+    fn one_dd_requires_a_forwarded_structure_and_rebases_on_the_restart_delta() {
+        let mut d = OneSelector::default();
+        assert_eq!(
+            number(d.descriptor(1, &packet(1000, 1000, 0), 0)),
+            Some(1000)
+        );
+        assert_eq!(
+            number(d.descriptor(1, &packet(1001, 1000, 0), 0)),
+            Some(1001)
+        );
+        assert!(d.descriptor(1, &packet(1003, 1002, 0), 0).is_none());
+        assert!(d.descriptor(1, &packet(3, 2, 1), 0).is_none());
+        assert_eq!(number(d.descriptor(1, &packet(4, 4, 1), 0)), Some(1003));
+    }
+
+    #[test]
+    fn one_dd_keeps_the_subscriber_clock_across_mute_and_receiver_replacement() {
+        let mut d = OneSelector::default();
+        d.descriptor(1, &packet(1001, 1001, 0), 0).unwrap();
+        d.resync();
+        assert!(d.descriptor(1, &packet(41001, 1001, 0), 0).is_none());
+        assert_eq!(
+            number(d.descriptor(1, &packet(41002, 41002, 0), 0)),
+            Some(1002)
+        );
+        d.resync();
+        assert_eq!(
+            number(d.descriptor(1, &packet(41103, 41103, 0), 0)),
+            Some(1103)
+        );
+        d.restart_receiver();
+        assert_eq!(number(d.descriptor(2, &packet(8, 8, 0), 0)), Some(1104));
+    }
+
+    #[test]
+    fn one_dd_rebases_large_source_jumps_but_preserves_short_gaps() {
+        let mut d = OneSelector::default();
+        for (source, frame, expected) in [(1, 1000, 1000), (2, 41000, 1001), (3, 41100, 1101)] {
+            assert_eq!(
+                number(d.descriptor(source, &packet(frame, frame, 0), 0)),
+                Some(expected)
+            );
+        }
+    }
 }
