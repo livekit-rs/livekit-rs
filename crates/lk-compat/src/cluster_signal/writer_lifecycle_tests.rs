@@ -99,6 +99,60 @@ async fn closed_stream_writer_exits_without_spinning_through_retry_budget() {
     listener.close().await;
 }
 #[tokio::test(flavor = "current_thread")]
+async fn retry_carries_new_signals_and_close_with_the_original_sequence() {
+    let (mut server, client, mut listener) = pair().await;
+    // Occupy the only receive slot so the first request cannot be ACKed.
+    client
+        .send(&rpc::RelaySignalRequest::default())
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    let first = pb::SignalRequest {
+        message: Some(pb::signal_request::Message::Ping(7)),
+    }
+    .encode_to_vec();
+    let second = pb::SignalRequest {
+        message: Some(pb::signal_request::Message::Leave(Default::default())),
+    }
+    .encode_to_vec();
+    tx.send(first.clone()).await.unwrap();
+    let writer = tokio::spawn(write_batches(
+        client.sender(),
+        rx,
+        relay_config(),
+        Cancellation::default(),
+        false,
+    ));
+    // A size-one queue only admits Leave after the writer takes the first signal.
+    tx.send(second.clone()).await.unwrap();
+    drop(tx);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    server.recv().await.unwrap();
+    let retry = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.message.seq, 0);
+    assert!(retry.message.close);
+    assert_eq!(retry.message.requests.len(), 2);
+    assert_eq!(retry.message.requests[0].encode_to_vec(), first);
+    let mut expected = 1;
+    let fresh = codec::read_batch(
+        "rpc.RelaySignalRequest",
+        "requests",
+        &retry.raw,
+        retry.message.seq,
+        &mut expected,
+    )
+    .unwrap();
+    assert_eq!(fresh, [second]);
+    assert_eq!(expected, 2);
+    writer.await.unwrap().unwrap();
+    server.close(None).await.unwrap();
+    listener.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn real_unacked_message_preserves_retry_wait_and_remains_cancelable() {
     let (mut server, _client, mut listener) = pair().await;
     // Fill the real peer application's size-one receive channel. Its reader

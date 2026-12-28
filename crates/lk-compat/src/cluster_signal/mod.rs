@@ -325,12 +325,13 @@ async fn write_batches<S: Message + Default + prost::Name>(
         while let Ok(raw) = input.try_recv() {
             batch.push(raw);
         }
-        let closing = input.is_closed() && input.is_empty();
-        let raw = if response {
-            codec::response_batch(seq, closing, &batch)?
+        let encode = if response {
+            codec::response_batch
         } else {
-            codec::request_batch(seq, closing, &batch)?
+            codec::request_batch
         };
+        let mut closing = input.is_closed() && input.is_empty();
+        let mut raw = encode(seq, closing, &batch)?;
         let deadline = Instant::now() + config.retry_timeout;
         let mut interval = config.min_retry_interval;
         loop {
@@ -363,6 +364,20 @@ async fn write_batches<S: Message + Default + prost::Name>(
                     // fails synchronously. Preserve its timeout/deadline policy
                     // without inventing retry sleeps or blocking other tasks.
                     tokio::task::yield_now().await;
+
+                    // Go signalMessageSink snapshots the queue on every attempt.
+                    // Keep the unacknowledged prefix at the same sequence so a
+                    // peer that already saw it can skip it and still receive
+                    // newly queued signals (especially Leave) and the close bit.
+                    let previous_len = batch.len();
+                    while let Ok(message) = input.try_recv() {
+                        batch.push(message);
+                    }
+                    let draining = input.is_closed() && input.is_empty();
+                    if batch.len() != previous_len || draining != closing {
+                        closing = draining;
+                        raw = encode(seq, closing, &batch)?;
+                    }
                 }
             }
         }
