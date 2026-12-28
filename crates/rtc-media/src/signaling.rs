@@ -1266,8 +1266,35 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
         };
+        // An answer is a complete snapshot, including refusals by omission.
+        t.fec_send_answered.clear();
         for (mid, pt) in sdp_munge::video_flexfec_pts(sdp) {
-            t.fec_send_answered.insert(Mid::from(mid.as_str()), pt);
+            let mid = Mid::from(mid.as_str());
+            if t.rtc
+                .media(mid)
+                .is_some_and(|m| !m.disabled() && m.direction().is_sending())
+            {
+                t.fec_send_answered.insert(mid, pt);
+            }
+        }
+        let mut rebind = Vec::new();
+        let mut close = Vec::new();
+        for (&mid, decl) in &t.fec_send_offers {
+            if t.fec_send_answered.get(&mid) != Some(&decl.pt) {
+                close.push(decl.media);
+            } else if !t.fec_send.contains_key(&decl.media)
+                && let Some(&di) = self.down_by_mid.get(&(tid, mid))
+                && self.downs.get(di).is_some_and(|d| d.bound_emitted)
+            {
+                // Existing down tracks do not emit another Bound on an ICE restart.
+                rebind.push(di);
+            }
+        }
+        for media in close {
+            t.close_fec_send(media);
+        }
+        for di in rebind {
+            self.bind_fec_send_track(di);
         }
     }
 
@@ -1545,7 +1572,17 @@ impl MediaEngine {
             let mid = Mid::from(mid_str?);
             let d = downs.get(*down_by_mid.get(&(tid, mid))?)?;
             if d.is_video() && protect_video {
+                let mut previous = t
+                    .fec_send_offers
+                    .get(&mid)
+                    .filter(|decl| Some(decl.media) == sdp_munge::send_section_ssrc(sec))
+                    .map(|decl| decl.repair);
                 let mint = || loop {
+                    if let Some(repair) = previous.take()
+                        && used_ssrcs.insert(repair)
+                    {
+                        break repair;
+                    }
                     let mut b = [0u8; 4];
                     rtc_core::util::fill_random(&mut b);
                     let ssrc = u32::from_be_bytes(b);

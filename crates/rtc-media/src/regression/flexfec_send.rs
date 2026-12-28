@@ -627,6 +627,25 @@ fn loopback(protect: bool) -> Loopback {
         .get_mut(&sub_tid)
         .unwrap()
         .fec_overhead_percents(sub_mid);
+    // Repeat negotiation on the live dual-PC leg. A plain str0m answer
+    // omits FlexFEC, then the next answer accepts it again.
+    if out.pair_declared {
+        for (seconds, accept) in [(15, false), (16, true)] {
+            let at = negotiated + Duration::from_secs(seconds);
+            engine.handle_command(MediaCommand::IceRestart { transport: sub_tid }, at);
+            engine.run(at);
+            assert_eq!(engine.transports[&sub_tid].fec_send_offers[&sub_mid], decl);
+            if accept {
+                answer_accepting_fec(&mut engine, &mut subscriber, sub_tid, &sub_mid, decl.pt, at);
+            } else {
+                answer_server_offer(&mut engine, &mut subscriber, sub_tid, at);
+            }
+            let t = &engine.transports[&sub_tid];
+            assert_eq!(t.fec_send_answered.contains_key(&sub_mid), accept);
+            assert_eq!(t.fec_send.contains_key(&decl.media), accept);
+            assert_eq!(t.rtc.fec_send_pair(decl.media.into()).is_some(), accept);
+        }
+    }
     out
 }
 
