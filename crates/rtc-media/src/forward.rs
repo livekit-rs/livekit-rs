@@ -28,7 +28,7 @@ use crate::uptrack::UpTrack;
 
 /// Go `BufferBase` stamps each packet with the temporal id its payload descriptor
 /// carries (`buffer_base.go:1362-1427`): VP8 the partition `TID`, VP9 the layer
-/// octet `TID`. VP8/H264/AV1-without-DD keep the default temporal 0.
+/// octet `TID`. H264/AV1-without-DD keep the default temporal 0.
 fn frame_temporal(data: &MediaData) -> usize {
     match (data.params.spec().codec, data.codec_extra) {
         (str0m::format::Codec::Vp8, str0m::format::CodecExtra::Vp8(extra)) => {
@@ -774,7 +774,16 @@ impl MediaEngine {
                         vp9_ending,
                     )
                 } else if !is_video || configured_layers[spatial.clamp(0, 2) as usize] {
-                    d.on_frame(spatial, keyframe, now)
+                    if let str0m::format::CodecExtra::Vp8(frame) = data.codec_extra {
+                        let limit = d.forwarded_temporal_limit(up, d.max_spatial);
+                        let source_gap = d.seq_source.is_some_and(|(source, last)| {
+                            let delta = (**data.seq_range.start()).saturating_sub(last);
+                            source == (data.rid, data.pt) && (2..=32768).contains(&delta)
+                        });
+                        d.on_vp8_frame(spatial, frame, source_gap, limit, now)
+                    } else {
+                        d.on_frame(spatial, keyframe, now)
+                    }
                 } else {
                     Forward::Drop
                 };

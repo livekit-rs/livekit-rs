@@ -138,6 +138,7 @@ pub(crate) struct DownTrack {
     pub current: i32,
     reference_spatial: Option<usize>,
     reference_reports: [bool; 3],
+    vp8_temporal: u8,
     svc_temporal: u8,
     svc_temporal_target: u8,
     pub(crate) subscriber_temporal_limit: u8,
@@ -235,6 +236,7 @@ impl DownTrack {
             current: INVALID_SPATIAL,
             reference_spatial: None,
             reference_reports: [false; 3],
+            vp8_temporal: 0,
             svc_temporal: 3,
             svc_temporal_target: 3,
             subscriber_temporal_limit: 3,
@@ -522,6 +524,49 @@ impl DownTrack {
         self.is_video() && self.target >= 0 && self.current != self.target
     }
 
+    /// VP8 Select operates at packet boundaries in Go. Here the depacketizer
+    /// delivers one complete frame, so a downgrade applies after this frame.
+    fn select_vp8_temporal(&mut self, tid: u8, sync: bool, keyframe: bool, target: u8) -> bool {
+        let current = self.vp8_temporal;
+        if current > target {
+            self.vp8_temporal = target;
+            return tid <= current;
+        }
+        if keyframe && tid <= target {
+            self.vp8_temporal = target;
+        } else if current < target && sync && tid == current + 1 {
+            self.vp8_temporal = tid;
+        }
+        tid <= self.vp8_temporal
+    }
+
+    pub(crate) fn on_vp8_frame(
+        &mut self,
+        spatial: i32,
+        frame: str0m::format::Vp8CodecExtra,
+        source_gap: bool,
+        target: u8,
+        now: Instant,
+    ) -> Forward {
+        let before = self.current;
+        let verdict = self.on_frame(spatial, frame.is_keyframe, now);
+        if verdict == Forward::Drop {
+            return verdict;
+        }
+        if self.current != before {
+            self.vp8_temporal = frame.layer_index;
+        }
+        // Go's VP8 munger exempts the picture following a sequence gap:
+        // the missing packets may belong to it. Still advance selector state.
+        if self.select_vp8_temporal(frame.layer_index, frame.sync, frame.is_keyframe, target)
+            || source_gap
+        {
+            verdict
+        } else {
+            Forward::Drop
+        }
+    }
+
     /// Decide for one incoming frame of `layer`.
     pub(crate) fn on_frame(&mut self, layer: i32, keyframe: bool, now: Instant) -> Forward {
         if self.target < 0 {
@@ -766,6 +811,19 @@ mod tests {
             "video/VP8",
             now,
         )
+    }
+
+    #[test]
+    fn vp8_upgrades_need_adjacent_sync_or_keyframe_and_downgrades_finish_the_frame() {
+        let mut down = video(Instant::now());
+        assert!(!down.select_vp8_temporal(2, true, false, 2));
+        assert!(!down.select_vp8_temporal(1, false, false, 2));
+        assert!(down.select_vp8_temporal(1, true, false, 2));
+        assert!(down.select_vp8_temporal(2, true, false, 2));
+        assert!(down.select_vp8_temporal(2, false, false, 0));
+        assert!(!down.select_vp8_temporal(1, true, false, 0));
+        assert!(down.select_vp8_temporal(0, false, true, 2));
+        assert!(down.select_vp8_temporal(2, false, false, 2));
     }
 
     #[test]

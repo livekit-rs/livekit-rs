@@ -82,14 +82,32 @@ fn non_contiguous_upstream_frame_does_not_request_a_publisher_keyframe() {
     };
     let ui = engine.up_by_sid[&sid];
     // Lock the down track on a keyframe first; layer acquisition may ask for one.
-    let t0 = negotiated + Duration::from_millis(10);
+    let t0 = negotiated + Duration::from_millis(1100);
     engine.on_media_data(publisher_tid, frame(1, true, true, t0), t0);
+    let di = engine.ups.get(ui).unwrap().subscribers[0];
+    engine.downs.get_mut(di).unwrap().alloc_temporal_cap = 0;
     let t1 = t0 + Duration::from_millis(33);
     engine.on_media_data(publisher_tid, frame(2, false, true, t1), t1);
     engine.ups.get_mut(ui).unwrap().stats[0].clear_last_pli();
+    // A filtered enhancement must advance the input sequence without
+    // spending the gap reserved for the next outgoing frame.
+    assert_eq!(engine.downs.get(di).unwrap().current, 0);
+    engine.downs.get_mut(di).unwrap().pending_seq_gap = 1;
+    let mut enhancement = frame(3, false, true, t1 + Duration::from_millis(33));
+    if let CodecExtra::Vp8(extra) = &mut enhancement.codec_extra {
+        extra.layer_index = 1;
+    }
+    engine.on_media_data(publisher_tid, enhancement, t1 + Duration::from_millis(33));
+    assert_eq!(engine.downs.get(di).unwrap().pending_seq_gap, 1);
+    assert_eq!(engine.downs.get(di).unwrap().seq_source.unwrap().1, 3);
     // A later inter frame that str0m reports with missing packets.
     let t2 = t1 + Duration::from_secs(3);
-    engine.on_media_data(publisher_tid, frame(5, false, false, t2), t2);
+    let mut after_gap = frame(5, false, false, t2);
+    if let CodecExtra::Vp8(extra) = &mut after_gap.codec_extra {
+        extra.layer_index = 1;
+    }
+    engine.on_media_data(publisher_tid, after_gap, t2);
+    assert_eq!(engine.downs.get(di).unwrap().pending_seq_gap, 0);
     assert_eq!(
         engine.ups.get(ui).unwrap().stats[0].last_pli(),
         None,
