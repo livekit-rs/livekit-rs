@@ -5398,6 +5398,53 @@ fn participant_blob_store_get_is_private_state_without_publish_or_subscribe_gran
 }
 
 #[test]
+fn participant_blob_hidden_publisher_is_visible_only_to_its_own_session() {
+    let (mut r, now) = room();
+    Arc::make_mut(&mut r.policy).enable_participant_data_blob = true;
+    let mut publisher = params("hidden", 18, false);
+    publisher.grants.video.hidden = true;
+    let owner = r.join(publisher, now).unwrap();
+    let other = r.join(params("other", 18, false), now).unwrap();
+    let key = DataBlobKey::generic("private".into());
+    let blob = DataBlob {
+        wire: None,
+        key: Some(key.clone()),
+        contents: vec![42],
+    };
+    r.handle_request(
+        &owner.sid,
+        owner.generation,
+        SessionRequest::StoreDataBlob {
+            request_id: 1,
+            blob: Some(blob.clone()),
+        },
+        now,
+    );
+    r.take_effects();
+    let read = |key| SessionRequest::GetDataBlob {
+        request_id: 2,
+        participant_identity: Identity("hidden".into()),
+        key: Some(key),
+    };
+    for lookup in [key.clone(), DataBlobKey::generic("missing".into())] {
+        r.handle_request(&other.sid, other.generation, read(lookup), now);
+        assert!(matches!(
+            r.take_effects().as_slice(),
+            [Effect::Signal { to, event: SignalEvent::RequestResponse {
+                outcome: RequestOutcome::NotFound, message, ..
+            } }] if to == &other.sid && message == "participant not found"
+        ));
+    }
+    r.handle_request(&owner.sid, owner.generation, read(key), now);
+    assert!(matches!(
+        r.take_effects().as_slice(),
+        [Effect::Signal { to, event: SignalEvent::DataBlobRetrieved {
+            request_id: 2, blob: actual
+        } }] if to == &owner.sid && actual == &blob
+    ));
+}
+
+#[test]
 fn participant_blob_disabled_store_does_not_disable_get_validation_or_lookup() {
     let (mut r, now) = room();
     let a = r.join(params("blob-a", 18, false), now).unwrap();

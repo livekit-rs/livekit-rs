@@ -105,11 +105,13 @@ impl Room {
         };
         // Get is deliberately NOT gated by enable_participant_data_blob, publish,
         // subscribe or data-publish grants. The room session already authorized it.
-        let Some(p) = self
-            .participants
-            .values()
-            .find(|p| p.info.identity == publisher)
-        else {
+        // Match Room.onGetDataBlob before looking up the blob. A hidden
+        // publisher is indistinguishable from a missing one except to itself.
+        let Some(p) = self.by_identity.get(&publisher).and_then(|owner| {
+            self.participants
+                .get(owner)
+                .filter(|p| owner == sid || !p.is_hidden())
+        }) else {
             self.request_response(
                 sid,
                 0,
