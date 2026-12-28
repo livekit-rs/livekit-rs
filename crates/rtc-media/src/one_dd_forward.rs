@@ -324,6 +324,7 @@ impl MediaEngine {
                 down.one_dd.start_source(data.source_id, spatial);
             }
             let cap = down.forwarded_temporal_limit(up);
+            let previous_temporal = down.one_dd.current_temporal();
             let selected = if !down.one_dd.disabled {
                 match &parsed {
                     Some(parsed) => down.one_dd.select(
@@ -338,6 +339,8 @@ impl MediaEngine {
             } else {
                 Some(0)
             };
+            // A filtered marker can still finish a temporal downgrade.
+            changed |= previous_temporal != down.one_dd.current_temporal();
             let late = down.av1_packet_sequences.is_late(sequence);
             let Some(slot) = down
                 .av1_packet_sequences
@@ -412,7 +415,7 @@ impl MediaEngine {
                     }
                     let previous = (down.current, down.forwarded_temporal_cap());
                     down.observe_reference_layer(spatial);
-                    down.commit_one_dd_selection(spatial, output_temporal, cap);
+                    down.commit_one_dd_selection(spatial, cap);
                     stream.set_rtx_max_spatial(down.rtx_max_spatial());
                     changed |= previous != (down.current, down.forwarded_temporal_cap());
                     admissions.accepted(spatial, temporal, spatial);

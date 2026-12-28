@@ -2860,6 +2860,46 @@ fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
 }
 
 #[test]
+fn one_dd_probe_lock_uses_the_next_temporal_layer_after_the_marker() {
+    use crate::allocator::LayerGrant;
+    let now = Instant::now();
+    for mime in ["video/VP9", "video/AV1"] {
+        let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+        let d = engine.downs.get_mut(di).unwrap();
+        let up = engine.ups.get_mut(d.up).unwrap();
+        up.mime = mime.into();
+        up.svc = false;
+        up.max_seen_temporal = Some(2);
+        d.one_dd.start_source(1, 0);
+        let mut rx = crate::av1::PacketReceiver::default();
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        ext.user_values.set(crate::av1::RawDescriptor(std::sync::Arc::from(
+            [0xc0, 0, 1, 0x80, 0x01, 0xba, 0x20],
+        )));
+        let packet = rx.parse(&ext, 1, now, false).unwrap();
+        let high = LayerGrant {
+            spatial: 0,
+            temporal: 2,
+        };
+        let low = LayerGrant {
+            spatial: 0,
+            temporal: 0,
+        };
+        for (cap, marker, expected) in [(2, false, high), (0, false, high), (0, true, low)] {
+            let output = d
+                .one_dd
+                .select(&packet, cap, cap == 2, false, marker)
+                .unwrap();
+            assert_eq!(output, 2, "finish the packet at the old temporal layer");
+            d.commit_one_dd_selection(0, cap);
+            assert_eq!(d.current_layer(up), expected, "{mime} marker={marker}");
+            assert_eq!(d.grant_locked(low, up), marker);
+            assert_eq!(d.grant_locked(high, up), !marker);
+        }
+    }
+}
+
+#[test]
 fn probe_ping_refreshes_the_upgrade_after_spatial_lock_without_regranting() {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);

@@ -526,9 +526,9 @@ impl DownTrack {
         }
     }
 
-    pub(crate) fn commit_one_dd_selection(&mut self, spatial: i32, temporal: u8, cap: u8) {
+    pub(crate) fn commit_one_dd_selection(&mut self, spatial: i32, cap: u8) {
         self.commit_simulcast_layer(spatial);
-        self.svc_temporal = temporal;
+        self.svc_temporal = self.one_dd.current_temporal().unwrap_or(0);
         self.svc_temporal_target = cap;
     }
 
@@ -652,6 +652,9 @@ impl DownTrack {
     }
 
     fn current_temporal(&self, up: &UpTrack) -> Option<u8> {
+        if let Some(temporal) = self.one_dd.current_temporal() {
+            return Some(temporal);
+        }
         if up.mime.eq_ignore_ascii_case("video/vp8") {
             Some(self.vp8_temporal)
         } else if up.svc || up.mime.eq_ignore_ascii_case("video/av1") {

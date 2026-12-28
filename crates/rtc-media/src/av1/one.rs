@@ -55,6 +55,12 @@ pub(crate) struct OneSelector {
 }
 
 impl OneSelector {
+    // Select returns the layer used for this packet. At a downgrade
+    // marker the allocator already needs the layer of the next frame.
+    pub fn current_temporal(&self) -> Option<u8> {
+        (self.source.is_some() && !self.disabled).then_some(self.temporal)
+    }
+
     pub fn select(
         &mut self,
         packet: &PacketParsed,
