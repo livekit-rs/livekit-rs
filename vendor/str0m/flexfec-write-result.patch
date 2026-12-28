@@ -1,0 +1,69 @@
+diff --git a/src/fec_egress.rs b/src/fec_egress.rs
+index 950560b..d0f7bc1 100644
+--- a/src/fec_egress.rs
++++ b/src/fec_egress.rs
+@@ -92,6 +92,7 @@ pub struct FecEgress {
+     samples: VecDeque<FecSendSample>,
+     repairs: VecDeque<Vec<u8>>,
+     pub(crate) sent: Vec<FecRepairSent>,
++    pub(crate) pending_write: Option<FecRepairSent>,
+     /// Repair SSRC -> (last short sequence number, rolled-over count), which is the per-SSRC
+     /// extended sequence number space a pion writer keeps for the stream that sends the repairs.
+     seq_state: HashMap<Ssrc, (u16, u64)>,
+diff --git a/src/lib.rs b/src/lib.rs
+index 9598436..8585b0d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1564,8 +1564,21 @@ impl Rtc {
+ 
+     /// Drain emitted repairs after the current pacer batch has finished. Discarded
+     /// repairs do not contribute to the sender's measured overhead.
+-    pub fn take_sent_fec_repairs(&mut self) -> impl Iterator<Item = FecRepairSent> + '_ {
++    /// Call after each output poll with the result of that output's socket write.
++    pub fn take_sent_fec_repairs(
++        &mut self,
++        accepted: bool,
++    ) -> impl Iterator<Item = FecRepairSent> + '_ {
+         let egress = &mut self.session.fec_egress;
++        if let Some(packet) = egress.pending_write.take().filter(|_| accepted) {
++            if let Some(batch) = egress.sent.iter_mut().find(|b| b.media == packet.media) {
++                batch.packets += 1;
++                batch.payload_bytes += packet.payload_bytes;
++                batch.rtp_bytes += packet.rtp_bytes;
++            } else {
++                egress.sent.push(packet);
++            }
++        }
+         let count = if egress.has_repair() {
+             0
+         } else {
+diff --git a/src/session.rs b/src/session.rs
+index 473bcb9..6a02df5 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -2162,19 +2162,12 @@ impl Session {
+                 bwe.on_media_sent(payload_size.into(), false, now);
+             }
+             self.pacer.register_send(now, wire.len().into(), route);
+-            let sent = &mut self.fec_egress.sent;
+-            if let Some(batch) = sent.iter_mut().find(|batch| batch.media == pair.media) {
+-                batch.packets += 1;
+-                batch.payload_bytes += payload_size;
+-                batch.rtp_bytes += wire.len();
+-            } else {
+-                sent.push(crate::FecRepairSent {
+-                    media: pair.media,
+-                    packets: 1,
+-                    payload_bytes: payload_size,
+-                    rtp_bytes: wire.len(),
+-                });
+-            }
++            self.fec_egress.pending_write = Some(crate::FecRepairSent {
++                media: pair.media,
++                packets: 1,
++                payload_bytes: payload_size,
++                rtp_bytes: wire.len(),
++            });
+ 
+             return Some(protected.into());
+         }

@@ -9,8 +9,6 @@
 //! genuine consumer rather than an accepted-and-ignored value.
 
 use std::collections::HashMap;
-#[cfg(not(target_os = "linux"))]
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -117,38 +115,33 @@ impl BatchConn {
     /// Queue one datagram. On Linux this feeds the ping-pong batch (a full
     /// batch nudges the flusher); elsewhere it is the pion passthrough single
     /// `WriteTo`. Non-backpressure errors are logged like the direct-send path.
-    pub(super) fn write(&self, destination: SocketAddr, data: &[u8]) {
+    pub(super) fn write(&self, destination: SocketAddr, data: &[u8]) -> bool {
         #[cfg(target_os = "linux")]
         {
             if data.is_empty() {
-                return;
+                return false;
             }
-            let is_full = {
+            let (accepted, is_full) = {
                 let mut pending = self
                     .pending
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if pending.closed {
-                    return;
+                    return false;
                 }
-                let (_accepted, is_full) = pending.batch.enqueue(Datagram {
+                pending.batch.enqueue(Datagram {
                     destination,
                     data: data.to_vec(),
-                });
-                is_full
+                })
             };
             if is_full {
                 self.notify.notify_waiters();
             }
+            accepted
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = destination;
-            if let Err(e) = self.socket.try_send_to(data, destination)
-                && e.kind() != io::ErrorKind::WouldBlock
-            {
-                tracing::debug!(%destination, error = %e, "udp batch passthrough send failed");
-            }
+            super::send_udp(&self.socket, destination, data)
         }
     }
 

@@ -2162,19 +2162,12 @@ impl Session {
                 bwe.on_media_sent(payload_size.into(), false, now);
             }
             self.pacer.register_send(now, wire.len().into(), route);
-            let sent = &mut self.fec_egress.sent;
-            if let Some(batch) = sent.iter_mut().find(|batch| batch.media == pair.media) {
-                batch.packets += 1;
-                batch.payload_bytes += payload_size;
-                batch.rtp_bytes += wire.len();
-            } else {
-                sent.push(crate::FecRepairSent {
-                    media: pair.media,
-                    packets: 1,
-                    payload_bytes: payload_size,
-                    rtp_bytes: wire.len(),
-                });
-            }
+            self.fec_egress.pending_write = Some(crate::FecRepairSent {
+                media: pair.media,
+                packets: 1,
+                payload_bytes: payload_size,
+                rtp_bytes: wire.len(),
+            });
 
             return Some(protected.into());
         }

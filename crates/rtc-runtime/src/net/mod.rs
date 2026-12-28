@@ -1281,29 +1281,31 @@ impl NetSender {
 
     /// Send one datagram/frame. Never blocks; drops on backpressure.
     pub fn send(&self, proto: NetProto, source: SocketAddr, destination: SocketAddr, data: &[u8]) {
+        self.try_send(proto, source, destination, data);
+    }
+
+    pub(crate) fn try_send(
+        &self,
+        proto: NetProto,
+        source: SocketAddr,
+        destination: SocketAddr,
+        data: &[u8],
+    ) -> bool {
         match proto {
             NetProto::Udp => {
                 let socket = read(&self.inner.udp_sockets).get(&source).cloned();
                 let Some(socket) = socket else {
                     tracing::debug!(%source, "no UDP socket for source address");
-                    return;
+                    return false;
                 };
-                if self.inner.send_batched_udp(source, destination, data) {
-                    return;
-                }
-                if let Err(e) = socket.try_send_to(data, destination)
-                    && e.kind() != io::ErrorKind::WouldBlock
-                {
-                    tracing::debug!(%destination, error = %e, "udp send failed");
-                }
+                self.inner.send_batched_udp(source, destination, data)
+                    .unwrap_or_else(|| send_udp(&socket, destination, data))
             }
             NetProto::Tcp => {
                 let tx = read(&self.inner.tcp_conns)
                     .get(&(source, destination))
                     .map(|c| c.tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.try_send(data.to_vec());
-                }
+                tx.is_some_and(|tx| tx.try_send(data.to_vec()).is_ok())
             }
         }
     }
@@ -1314,29 +1316,39 @@ impl OwnedNetSender {
     /// source WriteTo does (including an OS write failure). Incoming STUN never
     /// creates this mapping. Generation and physical base are checked atomically.
     pub fn send(&self, proto: NetProto, source: SocketAddr, destination: SocketAddr, data: &[u8]) {
+        self.try_send(proto, source, destination, data);
+    }
+
+    pub(crate) fn try_send(
+        &self,
+        proto: NetProto,
+        source: SocketAddr,
+        destination: SocketAddr,
+        data: &[u8],
+    ) -> bool {
         let inner = &self.sender.inner;
         let mut owners = lock(&inner.transports);
         let Some(entry) = owners.get_mut(&self.transport) else {
-            return;
+            return false;
         };
         if inner.stop.is_cancelled()
             || entry.stop.is_cancelled()
             || !Arc::ptr_eq(&entry.generation, &self.generation)
             || !entry.admitted_bases.contains(&(proto, source))
         {
-            return;
+            return false;
         }
         match proto {
             NetProto::Udp => {
                 let Some(socket) = read(&inner.udp_sockets).get(&source).cloned() else {
-                    return;
+                    return false;
                 };
                 let key = (proto, source, destination);
                 if !entry.remotes.contains(&key) {
                     entry.remotes.push(key);
                 }
                 let Some(sink) = entry.sink.as_ref() else {
-                    return;
+                    return false;
                 };
                 write(&inner.by_remote).insert(
                     key,
@@ -1348,41 +1360,42 @@ impl OwnedNetSender {
                         check_udp_base: false,
                     },
                 );
-                if inner.send_batched_udp(source, destination, data) {
-                    return;
-                }
-                if let Err(e) = socket.try_send_to(data, destination)
-                    && e.kind() != io::ErrorKind::WouldBlock
-                {
-                    tracing::debug!(%destination,error=%e,"udp send failed");
-                }
+                inner.send_batched_udp(source, destination, data)
+                    .unwrap_or_else(|| send_udp(&socket, destination, data))
             }
             NetProto::Tcp => {
                 let tx = read(&inner.tcp_conns)
                     .get(&(source, destination))
                     .filter(|c| Arc::ptr_eq(&c.generation, &self.generation))
                     .map(|c| c.tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.try_send(data.to_vec());
-                }
+                tx.is_some_and(|tx| tx.try_send(data.to_vec()).is_ok())
             }
         }
     }
 }
 
-impl Inner {
-    /// Routes a UDP datagram through the batch writer when one is installed for
-    /// `source` (SPEC-0074 C21). Returns true when the batch consumed it; false
-    /// when the caller should fall back to the direct socket send.
-    fn send_batched_udp(&self, source: SocketAddr, destination: SocketAddr, data: &[u8]) -> bool {
-        let conn = read(&self.batch).get(&source).cloned();
-        match conn {
-            Some(conn) => {
-                conn.write(destination, data);
-                true
+fn send_udp(socket: &UdpSocket, destination: SocketAddr, data: &[u8]) -> bool {
+    match socket.try_send_to(data, destination) {
+        Ok(n) => n > 0 && n == data.len(),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::WouldBlock {
+                tracing::debug!(%destination, error = %e, "udp send failed");
             }
-            None => false,
+            false
         }
+    }
+}
+
+impl Inner {
+    /// Only a missing batch writer permits fallback. A full batch rejected this packet.
+    fn send_batched_udp(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        data: &[u8],
+    ) -> Option<bool> {
+        let conn = read(&self.batch).get(&source).cloned()?;
+        Some(conn.write(destination, data))
     }
 }
 
@@ -1530,8 +1543,8 @@ mod tests {
             .unwrap();
         assert_eq!(packet.data, binding);
         assert_eq!(packet.proto, NetProto::Tcp);
-        net.sender()
-            .send(NetProto::Tcp, addr, packet.source, b"pong");
+        assert!(net.sender().try_send(NetProto::Tcp, addr, packet.source, b"pong"));
+        assert!(!net.sender().try_send(NetProto::Tcp, addr, addr, b"missing"));
         let mut response = [0; 6];
         tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut response))
             .await
@@ -1584,7 +1597,10 @@ mod tests {
         assert_eq!(packet.data, b"media");
         assert_eq!(packet.source, peer.local_addr().unwrap());
         assert_eq!(packet.destination, addr);
+        let owner = net.sender().for_transport(TransportId(1)).unwrap();
+        assert!(owner.try_send(NetProto::Udp, addr, packet.source, b"accepted"));
         net.close_transport(TransportId(1));
+        assert!(!owner.try_send(NetProto::Udp, addr, packet.source, b"stale"));
         // The reader holds its socket until it observes cancellation.
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {

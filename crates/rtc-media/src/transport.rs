@@ -1019,15 +1019,17 @@ impl Transport {
         for _ in 0..MAX_DRIVE_ROUNDS {
             let timeout = loop {
                 let output = self.rtc.poll_output();
-                if let Ok(Output::Transmit(t)) = &output {
-                    self.owned_out.as_deref().unwrap_or(out).send(
+                let accepted = if let Ok(Output::Transmit(t)) = &output {
+                    self.owned_out.as_deref().unwrap_or(out).try_send(
                         Proto::from_str0m(t.proto),
                         t.source,
                         t.destination,
                         &t.contents,
-                    );
-                }
-                for batch in self.rtc.take_sent_fec_repairs() {
+                    )
+                } else {
+                    false
+                };
+                for batch in self.rtc.take_sent_fec_repairs(accepted) {
                     if let Some(flow) = self.fec_send.get_mut(&batch.media) {
                         flow.record_sent(
                             rtc_core::util::unix_ns(),
@@ -1041,6 +1043,14 @@ impl Transport {
                 }
                 match output {
                     Ok(Output::Transmit(t)) => {
+                        if !accepted {
+                            // Go skips FEC.Encode when WriteRTP fails. Never let a rejected
+                            // primary sample leak into the following packet's repair group.
+                            if !self.fec_send.is_empty() {
+                                drop(self.rtc.take_fec_send_samples());
+                            }
+                            continue;
+                        }
                         io.bytes_out += t.contents.len() as u64;
                         io.packets_out += 1;
                         // Go protects inside the pacer write, so a group's repairs leave right

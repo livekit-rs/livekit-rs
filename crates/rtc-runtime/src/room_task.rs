@@ -214,11 +214,21 @@ impl PacketOut for NetOut {
         destination: std::net::SocketAddr,
         data: &[u8],
     ) {
+        self.try_send(proto, source, destination, data);
+    }
+
+    fn try_send(
+        &self,
+        proto: Proto,
+        source: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+        data: &[u8],
+    ) -> bool {
         let proto = match proto {
             Proto::Udp => NetProto::Udp,
             Proto::Tcp => NetProto::Tcp,
         };
-        self.0.send(proto, source, destination, data);
+        self.0.try_send(proto, source, destination, data)
     }
 }
 
@@ -231,11 +241,21 @@ impl PacketOut for OwnedNetOut {
         destination: std::net::SocketAddr,
         data: &[u8],
     ) {
+        self.try_send(proto, source, destination, data);
+    }
+
+    fn try_send(
+        &self,
+        proto: Proto,
+        source: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+        data: &[u8],
+    ) -> bool {
         let proto = match proto {
             Proto::Udp => NetProto::Udp,
             Proto::Tcp => NetProto::Tcp,
         };
-        self.0.send(proto, source, destination, data);
+        self.0.try_send(proto, source, destination, data)
     }
 }
 

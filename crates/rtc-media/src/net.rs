@@ -52,6 +52,13 @@ pub trait PacketOut: Send {
     }
 
     fn send(&self, proto: Proto, source: SocketAddr, destination: SocketAddr, data: &[u8]);
+
+    /// True when the socket or its asynchronous writer accepted the packet.
+    /// In-memory sinks that cannot reject writes only need to implement send.
+    fn try_send(&self, proto: Proto, source: SocketAddr, destination: SocketAddr, data: &[u8]) -> bool {
+        self.send(proto, source, destination, data);
+        true
+    }
 }
 
 /// A local candidate the socket layer listens on. TCP candidates are passive.

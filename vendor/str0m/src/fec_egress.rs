@@ -92,6 +92,7 @@ pub struct FecEgress {
     samples: VecDeque<FecSendSample>,
     repairs: VecDeque<Vec<u8>>,
     pub(crate) sent: Vec<FecRepairSent>,
+    pub(crate) pending_write: Option<FecRepairSent>,
     /// Repair SSRC -> (last short sequence number, rolled-over count), which is the per-SSRC
     /// extended sequence number space a pion writer keeps for the stream that sends the repairs.
     seq_state: HashMap<Ssrc, (u16, u64)>,

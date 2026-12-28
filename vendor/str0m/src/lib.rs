@@ -1564,8 +1564,21 @@ impl Rtc {
 
     /// Drain emitted repairs after the current pacer batch has finished. Discarded
     /// repairs do not contribute to the sender's measured overhead.
-    pub fn take_sent_fec_repairs(&mut self) -> impl Iterator<Item = FecRepairSent> + '_ {
+    /// Call after each output poll with the result of that output's socket write.
+    pub fn take_sent_fec_repairs(
+        &mut self,
+        accepted: bool,
+    ) -> impl Iterator<Item = FecRepairSent> + '_ {
         let egress = &mut self.session.fec_egress;
+        if let Some(packet) = egress.pending_write.take().filter(|_| accepted) {
+            if let Some(batch) = egress.sent.iter_mut().find(|b| b.media == packet.media) {
+                batch.packets += 1;
+                batch.payload_bytes += packet.payload_bytes;
+                batch.rtp_bytes += packet.rtp_bytes;
+            } else {
+                egress.sent.push(packet);
+            }
+        }
         let count = if egress.has_repair() {
             0
         } else {
