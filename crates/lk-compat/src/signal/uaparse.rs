@@ -1,7 +1,8 @@
 //! Browser, OS and device rules from the Go server's uap-go dependency.
 //! Keep source order within each axis. A match with an empty family falls through.
 use regex::{Regex, RegexSet};
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 struct Group {
     filter: RegexSet,
@@ -51,7 +52,53 @@ fn parse(groups: &[Group], ua: &str, device: bool) -> (String, String) {
     ("Other".into(), String::new())
 }
 
-pub(super) fn labels(ua: &str) -> (String, String, String, String, String) {
+type Labels = (String, String, String, String, String);
+
+// All three axes share a lookup key and the Go parser's 1024-entry bound.
+// Store only inferred labels. Explicit values belong to each join independently.
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<String, (u64, Arc<OnceLock<Labels>>)>,
+    clock: u64,
+}
+
+impl Cache {
+    fn slot(&mut self, ua: &str) -> Arc<OnceLock<Labels>> {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some((stamp, slot)) = self.entries.get_mut(ua) {
+            *stamp = self.clock;
+            return slot.clone();
+        }
+        if self.entries.len() == 1024
+            && let Some((key, _)) = self.entries.iter().min_by_key(|(_, (stamp, _))| *stamp)
+        {
+            let key = key.clone();
+            self.entries.remove(&key);
+        }
+        let slot = Arc::new(OnceLock::new());
+        self.entries
+            .insert(ua.to_owned(), (self.clock, slot.clone()));
+        slot
+    }
+}
+
+pub(super) fn labels(ua: &str) -> Labels {
+    if ua.is_empty() {
+        return (
+            "Other".into(),
+            String::new(),
+            "Other".into(),
+            String::new(),
+            "Other".into(),
+        );
+    }
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+    // Release the cache lock before matching, while coalescing concurrent identical requests.
+    let slot = CACHE.lock().unwrap_or_else(|e| e.into_inner()).slot(ua);
+    slot.get_or_init(|| parse_labels(ua)).clone()
+}
+
+fn parse_labels(ua: &str) -> Labels {
     static TABLES: OnceLock<[Vec<Group>; 3]> = OnceLock::new();
     let [browsers, systems, devices] = TABLES.get_or_init(|| {
         let data: [Vec<Vec<String>>; 3] =
@@ -66,4 +113,18 @@ pub(super) fn labels(ua: &str) -> (String, String, String, String, String) {
         device.push_str(&model);
     }
     (browser, version, os, os_version, device)
+}
+
+#[test]
+fn repeated_joins_share_a_slot_and_refresh_its_eviction_order() {
+    let mut cache = Cache::default();
+    let first = cache.slot("first");
+    for n in 0..1023 {
+        cache.slot(&n.to_string());
+    }
+    assert!(Arc::ptr_eq(&first, &cache.slot("first")));
+    cache.slot("new");
+    assert_eq!(cache.entries.len(), 1024);
+    assert!(!cache.entries.contains_key("0"));
+    assert!(Arc::ptr_eq(&first, &cache.slot("first")));
 }

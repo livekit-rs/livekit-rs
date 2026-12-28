@@ -371,18 +371,23 @@ pub(crate) fn augment_client_info(
     {
         client.sdk = SdkKind::Unknown;
     }
+    // GetClientIP falls through an empty proxy header or empty first XFF hop.
     let header = |name: &str| {
         headers
             .get(name)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     };
     client.address = header("CF-Connecting-IP")
         .or_else(|| {
-            header("X-Forwarded-For").map(|s| s.split(',').next().unwrap_or("").trim().to_string())
+            header("X-Forwarded-For")?
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         })
         .or_else(|| header("X-Real-IP"))
-        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .or_else(|| remote.map(|r| r.ip().to_string()))
         .unwrap_or_default();
 
@@ -397,7 +402,8 @@ pub(crate) fn augment_client_info(
     );
     // The UA gate is by SDK, not by header presence: an absent header is the empty string and still
     // writes the `Other` fallback (`utils.go:321-339`, oracle `B|empty|JS => b=Other|os=Other`).
-    if web {
+    if web && (client.browser.is_empty() || client.os.is_empty() || client.device_model.is_empty())
+    {
         // Deliberately not the `header` closure above, which trims. Go hands `req.UserAgent()` — the
         // `Header.Get` map value verbatim (`net/http/request.go:428-430`) — straight to the parser, so
         // padding on either side of the header defeats a rule anchored with `^...$`

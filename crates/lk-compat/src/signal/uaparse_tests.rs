@@ -236,3 +236,17 @@ fn padding_around_the_header_reaches_the_parser_untrimmed() {
     }
     assert_eq!(seen, 5, "leg J is the anchored-rule witness");
 }
+
+#[test]
+fn empty_proxy_hops_do_not_hide_the_client_address() {
+    let mut headers = HeaderMap::new();
+    headers.insert("CF-Connecting-IP", "".parse().unwrap());
+    headers.insert("X-Forwarded-For", " , 192.0.2.1".parse().unwrap());
+    headers.insert("X-Real-IP", "192.0.2.2".parse().unwrap());
+    let mut client = ClientMeta::default();
+    augment_client_info(&mut client, &headers, None);
+    assert_eq!(client.address, "192.0.2.2");
+    headers.insert("X-Forwarded-For", " 192.0.2.3 , 192.0.2.1".parse().unwrap());
+    augment_client_info(&mut client, &headers, None);
+    assert_eq!(client.address, "192.0.2.3");
+}
