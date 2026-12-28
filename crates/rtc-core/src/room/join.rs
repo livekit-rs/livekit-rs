@@ -541,18 +541,13 @@ impl Room {
                 .entry(p.rtc_warp)
                 .or_default() += 1;
         }
-        // Everyone, including self, then the room.
-        let mut all = Vec::new();
-        let sids: Vec<ParticipantSid> = self.participants.keys().cloned().collect();
-        for other in sids {
-            let hidden = self.participants.get(&other).is_some_and(|p| p.is_hidden());
-            if hidden && &other != sid {
-                continue;
-            }
-            if let Some(p) = self.participants.get_mut(&other) {
-                all.push(p.snapshot());
-            }
-        }
+        // GetOtherParticipantInfo(nil, ...) includes self only when visible.
+        let all = self
+            .participants
+            .values_mut()
+            .filter(|p| !p.is_hidden())
+            .map(|p| p.snapshot())
+            .collect();
         self.send_participant_updates(sid, all, now);
         // `Room.ResumeParticipant` sends `p.SendRoomUpdate(r.ToProto())` (`room.go:599`), which is
         // the proxy's published message (`room.go:324-326`, `protoproxy.go:86-90`), not a fresh
@@ -809,6 +804,7 @@ impl Room {
         }
         self.stored_participants.remove(&p.info.identity);
         self.speakers.remove(sid);
+        self.simulated_speaker_clears.retain(|(_, id)| id != sid);
         self.left_at_s = crate::util::unix_s();
 
         // Go `room.go:1441-1455`: only a departing recorder makes the room re-read

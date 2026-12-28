@@ -62,6 +62,32 @@ fn simulate(room: &mut Room, joined: &Joined, sim: Simulate, now: Instant) {
 }
 
 #[test]
+fn simulated_speaker_is_bounded_deduplicated_and_cancelled_on_departure() {
+    let (mut room, now) = room();
+    let alice = room.join(params("alice", 16, true), now).unwrap();
+    let bob = room.join(params("bob", 16, true), now).unwrap();
+    room.take_effects();
+    for seconds in [-1, 0, 61, i32::MAX] {
+        simulate(&mut room, &alice, Simulate::SpeakerUpdate { seconds }, now);
+        assert!(room.take_effects().is_empty());
+    }
+    for seconds in [60, 1] {
+        simulate(&mut room, &alice, Simulate::SpeakerUpdate { seconds }, now);
+        assert_eq!(room.take_effects().is_empty(), seconds == 1);
+    }
+    assert_eq!(room.simulated_speaker_clears.len(), 1);
+    room.remove_participant(&alice.sid, DisconnectReason::Migration, false, now);
+    room.take_effects();
+    assert!(room.simulated_speaker_clears.is_empty());
+    room.tick(now + Duration::from_secs(1));
+    assert!(
+        !signals_to(&room.take_effects(), &bob.sid)
+            .iter()
+            .any(|e| matches!(e, SignalEvent::SpeakersChanged(_)))
+    );
+}
+
+#[test]
 fn speaker_update_sends_active_now_and_inactive_after_the_requested_seconds() {
     let (mut room, now) = room();
     let alice = room.join(params("alice", 16, true), now).unwrap();

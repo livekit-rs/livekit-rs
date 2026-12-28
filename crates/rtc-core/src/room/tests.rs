@@ -2044,6 +2044,32 @@ fn resume_restarts_publications_once_for_both_pc_modes_but_not_one_shot() {
 }
 
 #[test]
+fn hidden_resume_snapshot_only_lists_visible_participants() {
+    let (mut room, now) = room();
+    let visible = room.join(params("visible", 17, true), now).unwrap();
+    let mut request = params("hidden", 17, true);
+    request.grants.video.hidden = true;
+    let hidden = room.join(request, now).unwrap();
+    room.take_effects();
+    let mut resume = params("hidden", 17, true);
+    resume.reconnect = true;
+    resume.participant_sid = Some(hidden.sid.clone());
+    assert!(room.join(resume, now).unwrap().resumed);
+    let effects = room.take_effects();
+    let signals = signals_to(&effects, &hidden.sid);
+    let rows: Vec<_> = signals
+        .iter()
+        .filter_map(|event| match event {
+            SignalEvent::ParticipantUpdate(rows) => Some(rows),
+            _ => None,
+        })
+        .flatten()
+        .map(|row| &row.sid)
+        .collect();
+    assert_eq!(rows, vec![&visible.sid]);
+}
+
+#[test]
 fn resume_sends_reconnect_first_and_keeps_sid() {
     let (mut room, now) = room();
     let alice = room.join(params("alice", 16, false), now).unwrap();

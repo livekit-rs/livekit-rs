@@ -526,12 +526,18 @@ impl Room {
             // Fixed Go: send an active speaker (level 0.9) now and the inactive update after
             // the requested seconds. The room's audio-level speaker state is not touched.
             Simulate::SpeakerUpdate { seconds } => {
+                // Go permits one timer per SID. A repeat must not extend it.
+                if !(1..=60).contains(&seconds)
+                    || self.simulated_speaker_clears.iter().any(|(_, id)| id == sid)
+                {
+                    return;
+                }
                 self.send_speaker_changes(vec![SpeakerInfo {
                     sid: sid.clone(),
                     level: 0.9,
                     active: true,
                 }]);
-                let delay = Duration::from_secs(seconds.max(0) as u64);
+                let delay = Duration::from_secs(seconds as u64);
                 self.simulated_speaker_clears
                     .push((now + delay, sid.clone()));
             }
