@@ -138,6 +138,8 @@ pub struct ClientCapabilities {
     pub non_error_signal_response: bool,
     pub request_response: bool,
     pub audio_red: bool,
+    /// JS SDKs before 1.6.3 cannot decode ReconnectResponse.
+    pub suppress_reconnect_response: bool,
     pub ignores_answer_codec_order: bool,
 }
 

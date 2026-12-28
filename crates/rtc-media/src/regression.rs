@@ -5542,6 +5542,7 @@ mod f93_closed_write {
                 non_error_signal_response: true,
                 request_response: true,
                 audio_red: true,
+                suppress_reconnect_response: false,
                 ignores_answer_codec_order: false,
             },
             auto_subscribe: true,

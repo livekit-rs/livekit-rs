@@ -126,6 +126,7 @@ fn join_params(identity: &str, kind: ParticipantKind) -> JoinParams {
             non_error_signal_response: true,
             request_response: true,
             audio_red: true,
+            suppress_reconnect_response: false,
             ignores_answer_codec_order: false,
             ..Default::default()
         },

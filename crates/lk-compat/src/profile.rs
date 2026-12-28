@@ -64,6 +64,7 @@ pub fn capabilities(client: &ClientMeta) -> ClientCapabilities {
         non_error_signal_response: protocol > 14,
         request_response: client.sdk != SdkKind::Rust || protocol >= 10,
         audio_red: !firefox && !is_webkit(client),
+        suppress_reconnect_response: reconnect_response_refused(client),
         ignores_answer_codec_order: !complies_with_codec_order_in_sdp_answer(client),
     }
 }
@@ -187,8 +188,8 @@ mod publication_policy_tests {
 #[path = "client_browser_tests.rs"]
 mod client_browser_tests;
 
-/// Exact fixed ClientInfo.compareVersion uses three Go Atoi components, not
-/// semver: missing/invalid components are zero and decimal overflow saturates.
+/// `clientinfo.go:90-104`. The version ladder only applies to Swift; the shared comparison is
+/// `compareVersion`, so an out-of-range component behaves as it does there.
 fn supports_ice_tcp(client: &ClientMeta) -> bool {
     if client.sdk == SdkKind::Go {
         return false;
@@ -196,34 +197,48 @@ fn supports_ice_tcp(client: &ClientMeta) -> bool {
     if client.sdk != SdkKind::Swift {
         return true;
     }
-    fn atoi(value: &str) -> i64 {
-        let (negative, digits) = if let Some(value) = value.strip_prefix('-') {
-            (true, value)
-        } else {
-            (false, value.strip_prefix('+').unwrap_or(value))
-        };
-        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return 0;
-        }
-        let limit = if negative {
-            i64::MAX as u64 + 1
-        } else {
-            i64::MAX as u64
-        };
-        let number = digits.bytes().fold(0u64, |n, b| {
-            n.saturating_mul(10)
-                .saturating_add(u64::from(b - b'0'))
-                .min(limit)
-        });
-        if negative {
-            (-(number as i128)) as i64
-        } else {
-            number as i64
-        }
-    }
+    sdk_version(client) >= [1, 0, 5]
+}
+
+/// `clientinfo.go:151-173`: the version is three dot-separated `strconv.Atoi` components. Only the first
+/// three participate, so a fourth component is invisible in either direction.
+fn sdk_version(client: &ClientMeta) -> [i64; 3] {
     let mut parts = client.version.split('.');
-    let actual = std::array::from_fn::<_, 3, _>(|_| atoi(parts.next().unwrap_or("")));
-    actual >= [1, 0, 5]
+    std::array::from_fn::<_, 3, _>(|_| go_atoi(parts.next().unwrap_or("")))
+}
+
+/// Go `strconv.Atoi` as `compareVersion` uses it, where the error is discarded but the value is not: a
+/// non-numeric component is zero, and an out-of-range one keeps the boundary Go clamps to.
+fn go_atoi(value: &str) -> i64 {
+    let (negative, digits) = if let Some(value) = value.strip_prefix('-') {
+        (true, value)
+    } else {
+        (false, value.strip_prefix('+').unwrap_or(value))
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return 0;
+    }
+    let limit = if negative {
+        i64::MAX as u64 + 1
+    } else {
+        i64::MAX as u64
+    };
+    let number = digits.bytes().fold(0u64, |n, b| {
+        n.saturating_mul(10)
+            .saturating_add(u64::from(b - b'0'))
+            .min(limit)
+    });
+    if negative {
+        (-(number as i128)) as i64
+    } else {
+        number as i64
+    }
+}
+
+/// `clientinfo.go:80-88`. The label test is an exact equality, so a Unity WebGL build on the same engine is
+/// served the response, and so is a client whose label never arrived (`UNKNOWN`).
+fn reconnect_response_refused(client: &ClientMeta) -> bool {
+    client.sdk == SdkKind::Js && sdk_version(client) < [1, 6, 3]
 }
 
 #[cfg(test)]
@@ -271,6 +286,143 @@ fn source_playout_delay_incompatibility_is_firefox_family_only() {
         assert_eq!(
             profile.disable_playout_delay_for_sync, expected,
             "{browser}"
+        );
+    }
+}
+
+/// `ClientInfo.CanHandleReconnectResponse` (`clientinfo.go:80-88`) projected as the refusal. Oracle rows:
+/// artifacts batch `s5-u22p-reconnect-response-gate-*/out/v1141_rows.txt` legs A and N -- 480 named-label
+/// rows plus 4 out-of-enum ones, with all 16 refusals on the `JS` label, 0 drift against v1.13.10.
+#[cfg(test)]
+mod reconnect_response_tests {
+    use super::*;
+    use SdkKind::*;
+
+    fn projected(sdk: SdkKind, version: &str) -> bool {
+        capabilities(&ClientMeta {
+            sdk,
+            version: version.into(),
+            protocol: 17,
+            ..Default::default()
+        })
+        .suppress_reconnect_response
+    }
+
+    /// The sealed leg-A domain for the one label the predicate names (`clientinfo.go:81`): a refusal is
+    /// `compareVersion("1.6.3") < 0`, so a component that `strconv.Atoi` rejects is zero, not a parse
+    /// failure, and only the first three components are read.
+    #[test]
+    fn the_js_ladder_matches_every_sealed_predicate_row() {
+        let mut wrong = vec![];
+        for (version, served) in [
+            ("", false),
+            ("0", false),
+            ("1", false),
+            ("1.5", false),
+            ("1.6", false),
+            ("1.6.2", false),
+            ("1.6.3", true),
+            ("1.6.4", true),
+            ("1.6.10", true),
+            ("1.7.0", true),
+            ("2.0.0", true),
+            ("1.6.3-beta", false),
+            ("1.6.3.5", true),
+            ("1.6.2.9", false),
+            ("1.6.-1", false),
+            ("1.-6.3", false),
+            ("+1.6.3", true),
+            ("1.+6.3", true),
+            ("abc", false),
+            ("1.x.3", false),
+            ("01.06.03", true),
+            (" 1.6.3", false),
+            ("1.6.3 ", false),
+            ("1.6.3_5", false),
+            ("99999999999999999999", true),
+            ("-99999999999999999999", false),
+            ("9223372036854775807", true),
+            ("9223372036854775808", true),
+            ("2", true),
+            ("10.0.0", true),
+        ] {
+            if projected(Js, version) != !served {
+                wrong.push(format!("A|JS|{version:?} => can={served}"));
+            }
+        }
+        // One report for the whole ladder: a per-row `assert_eq!` aborts at the first mismatch, so two
+        // mutants that break different halves of the domain would otherwise print the same red set.
+        assert!(
+            wrong.is_empty(),
+            "sealed leg-A rows disagreed: {}",
+            wrong.join(" ")
+        );
+    }
+
+    /// `N|zero_info => can=true`: an absent label is served the response, and so is a build on the same
+    /// engine under another label (`UNITY_WEB`) or an out-of-enum number. A widened equality here would
+    /// silently drop the ReconnectResponse for the whole fleet.
+    #[test]
+    fn no_other_label_refuses_at_the_version_that_refuses_js() {
+        let mut wrong = vec![];
+        for sdk in [
+            Unknown,
+            Swift,
+            Android,
+            Flutter,
+            Go,
+            Unity,
+            ReactNative,
+            Rust,
+            Python,
+            Cpp,
+            UnityWeb,
+            Node,
+            Unreal,
+            Esp32,
+            DotNet,
+            Other(999),
+            Other(-1),
+        ] {
+            for version in ["1.6.2", "", "abc", "0"] {
+                if projected(sdk, version) {
+                    wrong.push(format!("{sdk:?} {version:?}"));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "labels the predicate never refuses: {}",
+            wrong.join(" ")
+        );
+    }
+
+    /// The field is stored as the refusal so a hand-built capability set keeps the response: the engine
+    /// default must never be "suppress", and the gate must not leak into the neighbouring version ladder
+    /// that `supports_ice_tcp` reads.
+    #[test]
+    fn the_inversion_leaves_the_defaults_and_the_swift_ladder_alone() {
+        assert!(
+            !ClientCapabilities::default().suppress_reconnect_response,
+            "an unprojected capability set is served the response"
+        );
+        assert!(!capabilities(&ClientMeta::default()).suppress_reconnect_response);
+        assert!(
+            capabilities(&ClientMeta {
+                sdk: Swift,
+                version: "1.6.2".into(),
+                ..Default::default()
+            })
+            .ice_tcp,
+            "1.6.2 is above the Swift ICE/TCP bound, so the two ladders stay independent"
+        );
+        assert!(
+            !capabilities(&ClientMeta {
+                sdk: Swift,
+                version: "1.0.4".into(),
+                ..Default::default()
+            })
+            .ice_tcp
         );
     }
 }

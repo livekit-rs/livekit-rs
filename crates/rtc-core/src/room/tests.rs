@@ -134,6 +134,7 @@ fn params(identity: &str, protocol: i32, single_pc: bool) -> JoinParams {
             non_error_signal_response: true,
             request_response: true,
             audio_red: true,
+            suppress_reconnect_response: false,
             ignores_answer_codec_order: false,
         },
         auto_subscribe: true,
@@ -2650,6 +2651,30 @@ fn answering_dtls_role_follows_the_client_info_sdk_only() {
                     .collect::<Vec<_>>()
             );
         }
+    }
+}
+
+#[test]
+fn reconnect_response_uses_join_sdk_and_still_flushes_room_state() {
+    for legacy in [true, false] {
+        let (mut room, now) = room();
+        let mut original = params("legacy", 17, false);
+        original.capabilities.suppress_reconnect_response = legacy;
+        let joined = room.join(original, now).unwrap();
+        room.take_effects();
+        let mut resume = params("legacy", 17, false);
+        resume.reconnect = true;
+        resume.capabilities.suppress_reconnect_response = !legacy;
+        let back = room.join(resume, now + Duration::from_secs(1)).unwrap();
+        assert_eq!(back.sid, joined.sid);
+        let effects = room.take_effects();
+        let signals = signals_to(&effects, &joined.sid);
+        assert_eq!(
+            signals.iter().any(|event| matches!(event, SignalEvent::Reconnect(_))),
+            !legacy
+        );
+        assert!(signals.iter().any(|event| matches!(event, SignalEvent::RoomUpdate(_))));
+        assert!(room.participants[&joined.sid].ready);
     }
 }
 

@@ -343,7 +343,12 @@ impl Room {
             p.transport_failed_at = None;
             p.client = params.client.clone();
             p.info.capabilities = params.client.capabilities.clone();
-            p.capabilities = params.capabilities;
+            // ResumeParticipant swaps the signal sink on the existing participant.
+            // A resume may omit SDK metadata, so keep its original decoder policy.
+            p.capabilities = crate::session::ClientCapabilities {
+                suppress_reconnect_response: p.capabilities.suppress_reconnect_response,
+                ..params.capabilities
+            };
             let drop_signal = std::mem::take(&mut p.disconnect_on_resume);
             (old, p.fallback.last_signal, p.capabilities, drop_signal)
         };
@@ -413,20 +418,27 @@ impl Room {
         // Explicit client preferences do not populate the learned fallback cache.
         self.apply_ice_preference(sid, false, now);
 
-        let last_message_seq = self
-            .participants
-            .get(sid)
-            .map(|p| p.last_reliable_seq)
-            .unwrap_or(0);
-        self.signal(
-            sid,
-            SignalEvent::Reconnect(ReconnectInfo {
-                last_message_seq,
-                ice_preference: cached_preference,
-                room: self.info.name.clone(),
-                identity: self.participants[sid].info.identity.clone(),
-            }),
-        );
+        // `participant_signal.go:213-216`: a client that cannot decode an unknown response gets no
+        // ReconnectResponse at all, and the function returns into the flush -- so the disconnected replay
+        // below is skipped too. Readiness and the held updates are unaffected; the flush is what opens the
+        // connection when no message does.
+        let reconnect_refused = capabilities.suppress_reconnect_response;
+        if !reconnect_refused {
+            let last_message_seq = self
+                .participants
+                .get(sid)
+                .map(|p| p.last_reliable_seq)
+                .unwrap_or(0);
+            self.signal(
+                sid,
+                SignalEvent::Reconnect(ReconnectInfo {
+                    last_message_seq,
+                    ice_preference: cached_preference,
+                    room: self.info.name.clone(),
+                    identity: self.participants[sid].info.identity.clone(),
+                }),
+            );
+        }
         if let Some(p) = self.participants.get_mut(sid) {
             p.ready = true;
         }
@@ -440,7 +452,7 @@ impl Room {
         }
 
         // v>8: participants that disconnected while the signal was down.
-        if capabilities.disconnected_update {
+        if !reconnect_refused && capabilities.disconnected_update {
             // Go participant_signal.go:294-305. Buffered requests can advance
             // last_signal even though the client has stopped receiving Pongs.
             let look_back = now
