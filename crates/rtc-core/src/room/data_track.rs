@@ -122,20 +122,23 @@ impl Room {
         if let Some(p) = self.participants.get_mut(sid) {
             p.info.data_tracks.push(info.clone());
         }
-        self.signal(sid, SignalEvent::DataTrackPublished(info.clone()));
-        // Upstream calls `StartDemandUpdates()` (`participant_data_track.go:170`) between the field-27
-        // answer and the publisher marking, and that method reports unconditionally
-        // (`datatrack.go:205-211`), so the first frame a publisher sees for a fresh handle says
-        // "no subscribers" even though nobody has been able to subscribe yet.
-        self.start_data_demand(sid, &info.sid, info.pub_handle);
+        // AddPublishedDataTrack notifies the room before the publish response.
         self.broadcast_participant(sid, false, true, now);
-        // Upstream `participant_data_track.go:157-171` marks only after `AddPublishedDataTrack` has
-        // run the room broadcast, so that broadcast snapshots a participant that is not yet flagged:
-        // the row is deferred (`shouldSend` needs `pi.IsPublisher`, `room.go:2526`) and the bump the
-        // marking arms is spent by the *next* read, which is why a lone publish reaches the batch
-        // cache holding the previous version and `is_publisher=false`.
-        if let Some(p) = self.participants.get_mut(sid) {
+        self.signal(sid, SignalEvent::DataTrackPublished(info.clone()));
+        self.start_data_demand(sid, &info.sid, info.pub_handle);
+
+        // Go setIsPublisher immediately announces the transition for active
+        // participants. The handler then dirties the next snapshot separately.
+        if let Some(p) = self.participants.get_mut(sid)
+            && !p.info.is_publisher
+        {
             p.info.is_publisher = true;
+            p.mark_dirty();
+            if p.is_active() {
+                self.broadcast_participant(sid, true, false, now);
+            }
+        }
+        if let Some(p) = self.participants.get_mut(sid) {
             p.mark_dirty();
         }
         self.mark_room_dirty(false, now);

@@ -3964,6 +3964,35 @@ fn data_track_publication_validation_preserves_upstream_outcomes_and_byte_limits
 }
 
 #[test]
+fn data_track_first_publish_announces_active_publisher_immediately() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("pub", 17, true), now).unwrap();
+    let observer = room.join(params("observer", 17, true), now).unwrap();
+    let sid = &publisher.sid;
+    activate_data_participant(&mut room, sid, now);
+    activate_data_participant(&mut room, &observer.sid, now);
+    room.take_effects();
+    room.handle_request(
+        sid,
+        publisher.generation,
+        SessionRequest::PublishDataTrack(data_publish(1, "position")),
+        now,
+    );
+    let effects = room.take_effects();
+    let stored = &room.stored_participants[&room.participants[sid].info.identity];
+    assert!(stored.is_publisher);
+    assert_eq!(stored.data_tracks.len(), 1);
+    for recipient in [sid, &observer.sid] {
+        assert!(signals_to(&effects, recipient).iter().any(|event| {
+            matches!(event, SignalEvent::ParticipantUpdate(rows) if rows.contains(stored))
+        }));
+    }
+    let version = stored.version;
+    let after = room.participants.get_mut(sid).unwrap().snapshot();
+    assert_eq!(after.version, version + 1);
+}
+
+#[test]
 fn data_track_unpublish_marks_version_after_room_notification() {
     let (mut room, now) = room();
     let publisher = room.join(params("pub", 17, true), now).unwrap();
