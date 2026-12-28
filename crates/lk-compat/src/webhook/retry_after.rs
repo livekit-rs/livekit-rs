@@ -20,20 +20,20 @@ pub(super) fn parse(value: &str, now: SystemTime) -> Option<Duration> {
         return Some(Duration::from_nanos(nanos as u64));
     }
 
-    let date = parse_rfc1123_gmt(value)?;
+    let date = parse_rfc1123(value)?;
     let nanos = (date - OffsetDateTime::from(now))
         .whole_nanoseconds()
         .clamp(0, i128::from(i64::MAX));
     Some(Duration::from_nanos(nanos as u64))
 }
 
-fn parse_rfc1123_gmt(value: &str) -> Option<OffsetDateTime> {
+fn parse_rfc1123(value: &str) -> Option<OffsetDateTime> {
     // Go uses time.RFC1123, so legacy RFC850 and asctime forms are not
     // accepted. Its parser recognizes the weekday without validating it.
     static DATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^(?i:Mon|Tue|Wed|Thu|Fri|Sat|Sun), +([0-9]{2}) +([A-Za-z]{3}) +([0-9]{4}) +",
-            r"([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:[.,]([0-9]+))? +(GMT(?:[+-][0-9]+)?|UTC)$",
+            r"([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:[.,]([0-9]+))? +((?:GMT)?[+-][0-9]+|ChST|MeST|WITA|[A-Z]{3}(?:[A-Z]?T)?)$",
         ))
         .expect("static RFC1123 date pattern")
     });
@@ -73,14 +73,32 @@ fn parse_rfc1123_gmt(value: &str) -> Option<OffsetDateTime> {
         nanos,
     )
     .ok()?;
-    let offset: i8 = match &parts[8] {
-        "GMT" | "UTC" => 0,
-        gmt => gmt[3..].parse().ok()?,
-    };
-    if offset.unsigned_abs() > 23 {
+    let zone = &parts[8];
+    let wall = date.with_time(clock).assume_utc();
+    if zone == "UTC" || zone == "GMT" {
+        return Some(wall);
+    }
+    // Go consumes UTC and GMT before the generic abbreviation parser.
+    let suffix = zone.strip_prefix("GMT").unwrap_or(zone);
+    if suffix.starts_with(['+', '-']) {
+        if suffix.parse::<i8>().ok()?.unsigned_abs() > 23 {
+            return None;
+        }
+    } else if zone.starts_with("UTC") || zone.starts_with("GMT") {
         return None;
     }
-    Some(date.with_time(clock).assume_utc() - time::Duration::hours(i64::from(offset)))
+    // time.Parse resolves names against time.Local, including seasonal names.
+    // For an unknown zone (including GMT+N), Go attaches a zone label without
+    // changing the instant. Retry-After uses the instant, not the display offset.
+    let unix = wall.unix_timestamp();
+    let season = 182 * 86400;
+    for instant in [unix, unix - season, unix + season] {
+        let local = crate::routing::local_zone_at(instant);
+        if local.name == zone {
+            return wall.checked_sub(time::Duration::seconds(i64::from(local.offset_seconds)));
+        }
+    }
+    Some(wall)
 }
 
 #[cfg(test)]
@@ -104,6 +122,22 @@ mod tests {
     }
 
     #[test]
+    fn rfc1123_named_zones_follow_go_time_parse() {
+        let delay = |zone: &str| parse(&format!("Thu, 01 Jan 1970 00:00:10 {zone}"), UNIX_EPOCH);
+        for zone in ["XYZ", "ABCT", "ABCDT", "GMT-3", "+00003"] {
+            assert_eq!(delay(zone), Some(Duration::from_secs(10)), "{zone}");
+        }
+        let local = crate::routing::local_zone_at(10);
+        if local.name.len() == 3 && local.name.bytes().all(|b| b.is_ascii_uppercase()) {
+            let expected = (10 - local.offset_seconds).max(0) as u64;
+            assert_eq!(delay(&local.name), Some(Duration::from_secs(expected)));
+        }
+        for zone in ["AB", "ABCD", "ABCDE", "UTCT", "GMT+24", "-25", "+0000x"] {
+            assert_eq!(delay(zone), None, "{zone}");
+        }
+    }
+
+    #[test]
     fn rfc1123_past_future_and_legacy_forms() {
         let now = UNIX_EPOCH + Duration::from_secs(784_111_776);
         assert_eq!(
@@ -116,7 +150,7 @@ mod tests {
         );
         assert_eq!(
             parse("Sun, 06 Nov 1994 10:49:37 GMT+2", now),
-            Some(Duration::from_secs(1)),
+            Some(Duration::from_secs(7201)),
         );
         assert_eq!(
             parse("Sun, 06 Nov 1960 08:49:37 GMT", now),

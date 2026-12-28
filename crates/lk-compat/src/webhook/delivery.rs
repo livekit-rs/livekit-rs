@@ -48,7 +48,7 @@ pub fn backoff(attempt: u32, status: Option<u16>, headers: Option<&HeaderMap>) -
     Duration::from_secs(secs).min(BACKOFF_MAX)
 }
 
-/// `Retry-After` as signed decimal seconds or an RFC1123 GMT/UTC date.
+/// `Retry-After` as signed decimal seconds or an RFC1123 date.
 pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
     super::retry_after::parse(value, SystemTime::now())
