@@ -340,11 +340,18 @@ pub trait RoomOwnerLifecycle: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 }
+/// `pkg/service/roomallocator.go:99` rejects an impossible v1/v2 room-egress shape, and the clause
+/// set reads protobuf message fields, so the adapter that owns the protocol types installs it.
+pub type EgressShapeGate = std::sync::Arc<
+    dyn Fn(&rtc_core::auto_egress::AutomaticRecording) -> Result<(), String> + Send + Sync,
+>;
+
 struct Inner {
     forward_stats_worker: crate::forward_stats::ForwardStatsWorker,
     owner_lifecycle: Mutex<Option<Arc<dyn RoomOwnerLifecycle>>>,
     deps: RuntimeDeps,
     recording: Arc<crate::automatic_recording::RecordingExecutor>,
+    egress_shape_gate: Mutex<Option<EgressShapeGate>>,
     agent_events: crate::api::AgentEventSender,
     room_policy: Arc<RoomPolicy>,
     participant_update_sizer: Mutex<Option<Arc<dyn rtc_core::room::ParticipantUpdateSizer>>>,
@@ -396,6 +403,7 @@ impl RoomManager {
                 owner_lifecycle: Mutex::new(None),
                 deps,
                 recording: Arc::new(crate::automatic_recording::RecordingExecutor::default()),
+                egress_shape_gate: Mutex::new(None),
                 agent_events: Arc::new(Mutex::new(None)),
                 room_policy,
                 participant_update_sizer: Mutex::new(None),
@@ -407,6 +415,20 @@ impl RoomManager {
                 started_at_ms: rtc_core::util::unix_ms(),
             }),
         }
+    }
+
+    /// Attach the allocator's room-egress shape refusal before any room exists, mirroring
+    /// `attach_participant_update_sizer`: the core owns the creation order but not the wire schema,
+    /// so the adapter that can decode a `RoomEgress` supplies the clause set.
+    pub fn attach_egress_shape_gate(&self, gate: EgressShapeGate) -> Result<(), ApiError> {
+        let rooms = self.inner.rooms.lock().unwrap();
+        if !rooms.is_empty() {
+            return Err(ApiError::FailedPrecondition(
+                "egress shape gate must be attached before room creation".into(),
+            ));
+        }
+        *self.inner.egress_shape_gate.lock().unwrap() = Some(gate);
+        Ok(())
     }
 
     /// Bind the protocol adapter's real encoded-size provider before rooms exist.
@@ -738,6 +760,21 @@ impl RoomManager {
                 .as_ref()
                 .ok_or_else(|| ApiError::Internal("Internal service panic".into()))?;
             resolved.inherit(preset);
+        }
+        // Go runs `ValidateRoomEgress` on the request config inside the allocator
+        // (`roomallocator.go:99`), which the token join reaches through
+        // `getOrCreateRoom`/`StartSession` too, so an impossible v1/v2 shape refuses the join
+        // instead of creating the room and launching the half-formed request. The catalog-backed
+        // owner path already validates the request's own protobuf at Go's position, and its policy
+        // mixes the *stored* participant/track pair in, so only this branch — whose overrides are
+        // exactly the caller's material — is the request Go validates.
+        if bootstrap.is_none()
+            && let Some(recording) = &resolved.automatic_recording
+        {
+            let gate = self.inner.egress_shape_gate.lock().unwrap().clone();
+            if let Some(validate) = gate {
+                validate(recording).map_err(ApiError::InvalidArgument)?;
+            }
         }
         let overrides = &resolved;
         let deps = &self.inner.deps;

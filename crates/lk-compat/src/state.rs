@@ -195,6 +195,14 @@ impl CompatServices {
                 crate::participant_updates::LiveKitParticipantSizer,
             ))
             .expect("fresh manager accepts the actual protocol size provider");
+        // Go's allocator refuses an impossible v1/v2 room-egress shape for every route that creates
+        // a room, including the token join (`roommanager.go:691` -> `roomallocator.go:99`); the core
+        // creation path needs the clause set to know that, and only the adapter can decode it.
+        manager
+            .attach_egress_shape_gate(Arc::new(
+                crate::workers::auto_egress_policy::validate_recording_shape,
+            ))
+            .expect("fresh manager accepts the room-egress shape gate");
         let local_dispatch = crate::local_dispatch::LocalDispatch::new(
             self.whip_policy,
             self.local_rpc_compression,

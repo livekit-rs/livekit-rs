@@ -1000,6 +1000,23 @@ fn redact_identifier(identifier: &str) -> String {
     "{...}".into()
 }
 
+/// `pkg/service/roomallocator.go:99` for a config that already lives in the engine's core model.
+/// The token join and the WHIP create carry the recording config as `AutomaticRecording` (its v2 room
+/// leg is wire bytes), so the clause set is read through the same projection the durable record
+/// uses: every field `validate_room_egress` inspects — alternative presence, output counts,
+/// `capture_data` and the file type — survives `room_egress_in`/`room_egress_out` unchanged.
+pub fn validate_recording_shape(cfg: &core::AutomaticRecording) -> Result<(), String> {
+    // The allocator only checks v2 legs and their conflicts with v1.
+    // Avoid copying storage credentials and output lists for v1-only joins.
+    if cfg.room_egress_wire.is_none()
+        && cfg.participant_config.is_none()
+        && cfg.track_config.is_none()
+    {
+        return Ok(());
+    }
+    validate_room_egress(&room_egress_out(cfg))
+}
+
 /// `pkg/service/roomallocator.go:99` before the room is stored. Each case is a distinct message,
 /// so the rejection text is part of the parity, and the v2 shape checks come after the
 /// mutual-exclusion ones.
@@ -2070,3 +2087,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "auto_egress_join_shape_tests.rs"]
+mod join_shape_tests;
