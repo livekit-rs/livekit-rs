@@ -59,6 +59,7 @@ pub struct LifecycleCounters {
     pub track_publish_attempts: u64,
     pub track_publish_success: u64,
     pub track_publish_cancels: u64,
+    pub subscribe_failures: BTreeMap<(&'static str, bool), u64>,
     pub track_subscribe_attempts: u64,
     pub track_subscribe_success: u64,
     pub track_subscribe_cancels: u64,
@@ -75,6 +76,17 @@ pub struct LifecycleCounters {
     pub quality: QualityStats,
 }
 impl LifecycleCounters {
+    /// Go includes user errors in the node cancellation total, but exposes
+    /// them as failures rather than cancellations in the Prometheus vector.
+    pub fn node_subscribe_cancels(&self) -> u64 {
+        self.subscribe_failures
+            .iter()
+            .filter(|((_, user), _)| *user)
+            .fold(self.track_subscribe_cancels, |n, (_, count)| {
+                n.saturating_add(*count)
+            })
+    }
+
     pub(super) fn publish_outcome(
         &mut self,
         kind: crate::model::TrackKind,
@@ -117,6 +129,11 @@ impl LifecycleCounters {
             &mut self.publish_outcomes,
             &current.publish_outcomes,
             &previous.publish_outcomes,
+        );
+        RtcJoinLabels::fold(
+            &mut self.subscribe_failures,
+            &current.subscribe_failures,
+            &previous.subscribe_failures,
         );
         self.rtc_labels
             .accumulate_from(&current.rtc_labels, &previous.rtc_labels);

@@ -82,7 +82,7 @@ impl lk_compat::routing::NodeStatsProvider for Sampler {
             num_track_publish_cancels: counts.lifecycle.track_publish_cancels as i32,
             num_track_subscribe_attempts: counts.lifecycle.track_subscribe_attempts as i32,
             num_track_subscribe_success: counts.lifecycle.track_subscribe_success as i32,
-            num_track_subscribe_cancels: counts.lifecycle.track_subscribe_cancels as i32,
+            num_track_subscribe_cancels: counts.lifecycle.node_subscribe_cancels() as i32,
             participant_signal_connected: counts.lifecycle.participant_signal_connected,
             participant_rtc_init: counts.lifecycle.participant_rtc_init,
             participant_rtc_connected: counts.lifecycle.participant_rtc_connected,

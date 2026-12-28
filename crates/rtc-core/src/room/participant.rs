@@ -108,6 +108,8 @@ pub(crate) struct Subscription {
     pub observing_source: bool,
     pub attempt_reported: bool,
     pub event_reported: bool,
+    pub outcome_recorded: bool,
+    pub retry_after_user_error: bool,
     /// Settings-only undesired entries survive until this source keepUntil.
     pub keep_until: Option<Instant>,
     /// Real engine removal acknowledgement outstanding; never admit a replacement early.

@@ -6,7 +6,52 @@ use super::*;
 use crate::media_api::{DownTrackSpec, MediaCommand};
 use crate::session::SubscriptionError;
 
+impl participant::Subscription {
+    pub(super) fn record_failure(
+        &mut self,
+        counters: &mut LifecycleCounters,
+        reason: &'static str,
+        user: bool,
+    ) {
+        if self.outcome_recorded {
+            return;
+        }
+        self.outcome_recorded = true;
+        self.event_reported = true;
+        self.retry_after_user_error = user;
+        *counters
+            .subscribe_failures
+            .entry((reason, user))
+            .or_default() += 1;
+    }
+
+    pub(super) fn resume_attempt(&mut self, counters: &mut LifecycleCounters) {
+        if std::mem::take(&mut self.retry_after_user_error) {
+            self.outcome_recorded = false;
+            counters.track_subscribe_attempts += 1;
+        }
+    }
+}
+
 impl Room {
+    fn record_subscription_wait(
+        &mut self,
+        sid: &ParticipantSid,
+        track: &TrackSid,
+        now: Instant,
+        reason: &'static str,
+    ) {
+        if let Some(p) = self.participants.get_mut(sid)
+            && !p.capabilities.one_shot
+            && let Some(sub) = p.subscriptions.get_mut(track)
+            && sub.desired_since.is_some_and(|start| {
+                now.saturating_duration_since(start) > error_supervision::SUBSCRIPTION_WAIT
+            })
+        {
+            sub.record_failure(&mut self.lifecycle, reason, true);
+        }
+    }
+
     /// Subscribe to all tracks of others (auto-subscribe at join/ACTIVE).
     pub(super) fn subscribe_to_existing(&mut self, sid: &ParticipantSid, now: Instant) {
         let wants = self
@@ -115,6 +160,8 @@ impl Room {
         {
             self.lifecycle.track_subscribe_attempts += 1;
             sub.attempt_reported = true;
+            sub.outcome_recorded = false;
+            sub.retry_after_user_error = false;
         }
         let (subscriber_identity, can_subscribe, already, desired_since) =
             match self.participants.get_mut(sid) {
@@ -134,7 +181,16 @@ impl Room {
                 }
                 None => return,
             };
-        if already || !can_subscribe {
+        if already {
+            return;
+        }
+        if !can_subscribe {
+            self.record_subscription_wait(
+                sid,
+                track_sid,
+                now,
+                "participant is not given permission to subscribe to tracks",
+            );
             return;
         }
         let publisher = self.media_publisher(track_sid).cloned();
@@ -155,7 +211,7 @@ impl Room {
                     .get_mut(sid)
                     .and_then(|p| p.subscriptions.get_mut(track_sid))
                 {
-                    sub.event_reported = true;
+                    sub.record_failure(&mut self.lifecycle, "track cannot be found", true);
                 }
                 self.unsubscribe(sid, track_sid, now);
                 self.signal(
@@ -182,6 +238,12 @@ impl Room {
 
         // Go retries capacity failures silently, before reporting publisher permission.
         if !self.within_subscription_limits(sid, track_sid) {
+            self.record_subscription_wait(
+                sid,
+                track_sid,
+                now,
+                "participant has exceeded its subscription limit",
+            );
             return;
         }
 
@@ -192,6 +254,12 @@ impl Room {
         let allowed = self.media_permission(&publisher, track_sid, sid, &subscriber_identity);
         self.report_permission(sid, &publisher, track_sid, allowed);
         if !allowed {
+            self.record_subscription_wait(
+                sid,
+                track_sid,
+                now,
+                "participant is not allowed to subscribe to this track",
+            );
             return;
         }
 
@@ -680,6 +748,8 @@ impl Room {
                 if !s.requested || !p.info.permission.can_subscribe {
                     return;
                 }
+                s.resume_attempt(&mut self.lifecycle);
+                s.outcome_recorded = true;
                 if !s.bound {
                     self.lifecycle.track_subscribe_success += 1;
                 }
@@ -736,7 +806,11 @@ impl Room {
             else {
                 return;
             };
-            sub.event_reported = true;
+            sub.record_failure(
+                &mut self.lifecycle,
+                "unable to start track, codec is not supported by remote",
+                true,
+            );
             sub.pace_delays = None;
             self.unsubscribe(subscriber, track_sid, now);
             self.signal(

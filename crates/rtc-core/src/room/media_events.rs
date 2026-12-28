@@ -122,6 +122,7 @@ impl Room {
                     .and_then(|p| p.subscriptions.get_mut(&track_sid))
                     && sub.requested
                 {
+                    sub.resume_attempt(&mut self.lifecycle);
                     sub.prepared = true;
                     if let (Some(pacer), Some(delays)) =
                         (&self.subscribe_pacer, sub.pace_delays.take())

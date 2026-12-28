@@ -197,6 +197,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_rtx_capped(&mut out, &st.node_id, &s);
     append_track_kinds(&mut out, &st.node_id, &s);
     append_publish_outcomes(&mut out, &st.node_id, &s.lifecycle);
+    append_subscribe_outcomes(&mut out, &st.node_id, &s.lifecycle);
     append_packet_trailer(&mut out, &st.node_id, &s);
     append_participant_join(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
@@ -771,6 +772,69 @@ fn append_rtx_capped(out: &mut String, node_id: &str, s: &rtc_runtime::api::Node
         ));
     }
     out.push_str("# EOF\n");
+}
+
+fn append_subscribe_outcomes(
+    out: &mut String,
+    node_id: &str,
+    lifecycle: &rtc_core::room::LifecycleCounters,
+) {
+    let states = [
+        ("attempt", lifecycle.track_subscribe_attempts),
+        ("cancel", lifecycle.track_subscribe_cancels),
+        ("success", lifecycle.track_subscribe_success),
+    ];
+    if lifecycle.subscribe_failures.is_empty() && states.iter().all(|(_, n)| *n == 0) {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let name = "livekit_track_subscribe_counter";
+    let node_id = escape(node_id);
+    out.push_str(&format!("# HELP {name} \n# TYPE {name} counter\n"));
+    let mut sample = |state: &str, error: &str, user: &str, n: u64| {
+        out.push_str(&format!(
+            "{name}{{error=\"{}\",node_id=\"{node_id}\",node_type=\"SERVER\",state=\"{state}\",user_error=\"{user}\"}} {n}\n",
+            escape(error)
+        ));
+    };
+    for (state, count) in states {
+        if count != 0 {
+            sample(state, "", "", count);
+        }
+    }
+    for ((reason, user), count) in &lifecycle.subscribe_failures {
+        sample(
+            "failure",
+            reason,
+            if *user { "true" } else { "false" },
+            *count,
+        );
+    }
+    out.push_str("# EOF\n");
+}
+
+#[test]
+fn subscribe_outcomes_separate_node_cancellations_from_failure_labels() {
+    let mut stats = rtc_core::room::LifecycleCounters::default();
+    let mut out = String::from("# EOF\n");
+    append_subscribe_outcomes(&mut out, "ND", &stats);
+    assert_eq!(out, "# EOF\n");
+    stats.track_subscribe_attempts = 4;
+    stats.track_subscribe_cancels = 1;
+    stats
+        .subscribe_failures
+        .insert(("track cannot be found", true), 2);
+    stats
+        .subscribe_failures
+        .insert(("track not bound", false), 1);
+    assert_eq!(stats.node_subscribe_cancels(), 3);
+    append_subscribe_outcomes(&mut out, "ND", &stats);
+    assert!(out.contains("state=\"cancel\",user_error=\"\"} 1\n"));
+    assert!(out.contains("state=\"failure\",user_error=\"true\"} 2\n"));
+    assert!(out.contains("state=\"failure\",user_error=\"false\"} 1\n"));
+    assert_eq!(out.matches("# EOF").count(), 1);
 }
 
 fn append_publish_outcomes(

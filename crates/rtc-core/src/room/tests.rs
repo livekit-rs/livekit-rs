@@ -3489,6 +3489,51 @@ fn unpublish_retires_observed_subscriptions_but_keeps_settings_only() {
 }
 
 #[test]
+fn subscription_limit_timeout_recovers_as_one_new_attempt() {
+    let (mut room, now) = room();
+    Arc::make_mut(&mut room.policy).subscription_limit_video = Some(1);
+    let mut publish = |name: &str| {
+        let owner = room.join(params(name, 17, true), now).unwrap();
+        let transport = room.participants[&owner.sid].primary;
+        video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true)
+    };
+    let first = publish("a");
+    let second = publish("b");
+    let mut join = params("viewer", 17, true);
+    join.auto_subscribe = false;
+    let sid = room.join(join, now).unwrap().sid;
+    room.subscribe(&sid, &first, now);
+    room.subscribe(&sid, &second, now);
+    let attempts = room.lifecycle_counters().track_subscribe_attempts;
+    let boundary = now + Duration::from_secs(15);
+    room.resolve_subscription(&sid, &second, boundary);
+    assert!(!room.participants[&sid].subscriptions[&second].event_reported);
+    let later = boundary + Duration::from_millis(1);
+    room.take_effects();
+    for _ in 0..2 {
+        room.resolve_subscription(&sid, &second, later);
+    }
+    let sub = &room.participants[&sid].subscriptions[&second];
+    assert!(sub.desired && sub.event_reported && !sub.requested);
+    assert!(room.take_effects().is_empty());
+    room.unsubscribe(&sid, &first, later);
+    room.subscription_removed(&sid, &first, later);
+    assert!(room.participants[&sid].subscriptions[&second].requested);
+    room.handle_media_event(
+        MediaEvent::SubscriptionPrepared {
+            subscriber: sid.clone(),
+            track_sid: second.clone(),
+        },
+        later,
+    );
+    room.subscription_bound(&sid, &second);
+    assert_eq!(
+        room.lifecycle_counters().track_subscribe_attempts,
+        attempts + 1
+    );
+}
+
+#[test]
 fn subscription_capacity_released_by_publisher_change() {
     for revoke in [false, true] {
         let (mut room, now) = room();

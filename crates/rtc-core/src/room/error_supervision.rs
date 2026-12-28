@@ -5,7 +5,7 @@ use super::*;
 use crate::session::SubscriptionError;
 
 const PUBLISH_WAIT: Duration = Duration::from_secs(30);
-const SUBSCRIPTION_WAIT: Duration = Duration::from_secs(15);
+pub(super) const SUBSCRIPTION_WAIT: Duration = Duration::from_secs(15);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
@@ -232,6 +232,15 @@ impl Room {
             }
         }
         for (sid, track, error) in errors {
+            if let Some(sub) = self
+                .participants
+                .get_mut(&sid)
+                .and_then(|p| p.subscriptions.get_mut(&track))
+                && sub.prepared
+                && !sub.bound
+            {
+                sub.record_failure(&mut self.lifecycle, "track not bound", false);
+            }
             self.signal(
                 &sid,
                 SignalEvent::SubscriptionResponse {
