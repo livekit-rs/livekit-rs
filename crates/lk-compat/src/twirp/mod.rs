@@ -7,6 +7,7 @@
 
 mod body_reader;
 pub mod codec;
+pub(crate) mod decode_budget;
 pub mod error;
 pub mod other_services;
 pub mod room_service;
@@ -130,14 +131,33 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
             (e.into_response(), status, code)
         }
     };
-    state.twirp_stats.record(
-        service.metric_name(),
-        trace.method(),
-        status,
-        &code,
-        started.elapsed(),
-    );
+    if !trace.guard_rejected {
+        state.twirp_stats.record(
+            service.metric_name(),
+            trace.method(),
+            status,
+            &code,
+            started.elapsed(),
+        );
+    }
     resp
+}
+
+/// The request body, bounded by the same limit the Twirp handler would apply.
+async fn read_body(
+    codec: Codec,
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<Vec<u8>, TwirpError> {
+    match codec {
+        Codec::Json => body_reader::json(body, limit)
+            .await
+            .map_err(|_| codec.body_read_error()),
+        Codec::Protobuf => to_bytes(body, limit)
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|_| codec.body_read_error()),
+    }
 }
 
 /// What the hooks knew about a request when `ResponseSent` fired.
@@ -145,6 +165,9 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
 struct Trace {
     /// Set once routing reached the per-method Content-Type switch.
     routed_method: Option<String>,
+    /// Set for a body the decode-budget preflight refused: no Twirp interceptor ran, so the request is
+    /// absent from the twirp metrics.
+    guard_rejected: bool,
 }
 
 impl Trace {
@@ -214,9 +237,8 @@ async fn serve(
     };
     // `WithMethodName` + `callRequestRouted` run at the head of the chosen sub-handler
     // (`livekit_room.twirp.go:1653-1656`), so this — not the method name alone — is what makes
-    // the `method` label non-empty.
-    trace.routed_method = Some(rpc.clone());
-
+    // the `method` label non-empty. It is set below rather than here because the decode-budget
+    // preflight runs ahead of the Twirp handler chain.
     let timeout = req
         .headers()
         .get(TIMEOUT_HEADER)
@@ -232,15 +254,27 @@ async fn serve(
         0 => usize::MAX,
         n => usize::try_from(n).unwrap_or(usize::MAX),
     };
-    let body = match codec {
-        Codec::Json => body_reader::json(req.into_body(), limit)
-            .await
-            .map_err(|_| codec.body_read_error())?,
-        Codec::Protobuf => to_bytes(req.into_body(), limit)
-            .await
-            .map_err(|_| codec.body_read_error())?
-            .to_vec(),
+    let body = match read_body(codec, req.into_body(), limit).await {
+        Ok(body) => body,
+        Err(err) => {
+            // Go hands a read failure back to Twirp through an error reader, so the handler and its
+            // hooks still run for it; only a budget rejection bypasses them.
+            trace.routed_method = Some(rpc.clone());
+            return Err(err);
+        }
     };
+    if let Some(input) = decode_budget::input_descriptor(service.name(), &rpc)
+        && let Some(err) = decode_budget::check(
+            codec,
+            &input,
+            &body,
+            state.config.http.max_request_body,
+        )
+    {
+        trace.guard_rejected = true;
+        return Err(err);
+    }
+    trace.routed_method = Some(rpc.clone());
 
     let call = async {
         match service {
@@ -534,6 +568,106 @@ mod request_metrics {
         assert_eq!(status, 404);
         assert_eq!(body, "404 page not found\n");
         assert_eq!(state.twirp_stats.snapshot().status, snapshot.status);
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    /// `apibudget.go:34-75` sizes the preflight from `limit.max_api_request_body_size`, the same knob as
+    /// the body limiter, and refuses with `twirp.Malformed` before any Twirp hook runs. It sits behind
+    /// `NewAPIKeyAuthMiddleware` (`server.go:493-512`), which only aborts on a token that is present and
+    /// unreadable — a credential-free request reaches the guard.
+    #[tokio::test]
+    async fn decode_budget_preflight_refuses_before_twirp_metrics() {
+        let mut config = crate::test_support::config();
+        // MaxFields = sizeLimit / DecodeBytesPerField = 800 / 8 = 100 field occurrences.
+        config.http.max_request_body = 800;
+        let (state, net) = crate::test_support::state_with_config(config).await;
+        let key = state.config.keys[0].clone();
+        let admin = jwt(&key, serde_json::json!({"roomList": true}));
+        let post = |body: Body, ctype: &'static str| {
+            Request::post("/twirp/livekit.RoomService/ListRooms")
+                .header("content-type", ctype)
+                .body(body)
+                .unwrap()
+        };
+        let complexity = "{\"code\":\"malformed\",\"msg\":\"message exceeds structural complexity limit\"}";
+
+        // 101 wire tags for `names` (field 1) is one over; 100 is the accepted boundary.
+        let over = Body::from(b"\x0a\x00".repeat(101));
+        let (status, body) = ask(&state, post(over, "application/protobuf"), Some(&admin)).await;
+        assert_eq!(status, 400);
+        assert_eq!(body, complexity);
+        let over_json = Body::from(format!(
+            "{{\"names\":[{}]}}",
+            vec!["\"\""; 101].join(",").as_str()
+        ));
+        let (status, body) = ask(&state, post(over_json, "application/json"), Some(&admin)).await;
+        assert_eq!(status, 400);
+        assert_eq!(body, complexity);
+
+        // The rejection bypasses `WithMetrics`, so neither the status nor the latency child exists.
+        assert!(
+            state.twirp_stats.snapshot().status.is_empty(),
+            "a preflight refusal is not a Twirp request"
+        );
+
+        // Inside the budget the same request is served normally and does record.
+        let (status, _) = ask(
+            &state,
+            post(Body::from(b"\x0a\x00".repeat(100)), "application/protobuf"),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(state.twirp_stats.snapshot().status.len(), 1);
+
+        // A request with no credentials at all still reaches the guard: `auth.go:81-87` leaves the
+        // token empty and calls next, so the 401 comes from inside Twirp — which never ran here.
+        let (status, body) = ask(
+            &state,
+            post(Body::from(b"\x0a\x00".repeat(400)), "application/protobuf"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body, complexity);
+        assert_eq!(
+            state.twirp_stats.snapshot().status.len(),
+            1,
+            "only the served request above is counted"
+        );
+
+        // A malformed token aborts in the auth middleware, ahead of the guard, so the budget never
+        // speaks for this body.
+        let (status, body) = ask(
+            &state,
+            post(Body::from(b"\x0a\x00".repeat(400)), "application/protobuf"),
+            Some("not-a-jwt"),
+        )
+        .await;
+        assert_eq!(status, 401, "{body}");
+        assert_eq!(state.twirp_stats.snapshot().status.len(), 1);
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    /// Control for the test above: the identical 101-tag body is served at the default 10 MiB limit,
+    /// so the refusal above is the budget and not the shape of the request.
+    #[tokio::test]
+    async fn same_body_is_served_at_the_default_body_limit() {
+        let (state, net) = crate::test_support::state().await;
+        let key = state.config.keys[0].clone();
+        let admin = jwt(&key, serde_json::json!({"roomList": true}));
+        let (status, body) = ask(
+            &state,
+            Request::post("/twirp/livekit.RoomService/ListRooms")
+                .header("content-type", "application/protobuf")
+                .body(Body::from(b"\x0a\x00".repeat(101)))
+                .unwrap(),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
         state.manager().close_all().await;
         net.shutdown();
     }

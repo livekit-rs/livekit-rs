@@ -25,6 +25,9 @@ use super::{
 };
 use lk_protocol::livekit as pb;
 use prost::Message as _;
+
+use super::websocket::worker_message_descriptor;
+use crate::twirp::decode_budget;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
@@ -101,6 +104,18 @@ async fn read_control<R: AsyncRead + Unpin>(
         // End of stream mid-body: Go surfaces `io.ErrUnexpectedEOF` and the
         // read loop ends without dispatching a partial message.
         return Err(WorkerError::Closed);
+    }
+    // Go's `wire.readLenPrefixed` (`control.go:61-74`) never calls `proto.Unmarshal` directly: the framed
+    // body goes through `utils.UnmarshalProtoBounded(b, m, int64(max))`, so every control-stream
+    // `WorkerMessage` is walked against the same structural budget as the websocket arms — sized here by
+    // `MaxControlMessageSize` (1 MiB ⇒ `MaxFields` = 131 072) rather than by a config key. A violation is
+    // `agentwt.go:161`'s read error, which ends the session like any undecodable frame.
+    if let Some(input) = worker_message_descriptor()
+        && decode_budget::exceeded(input, false, &body, u64::from(MAX_CONTROL_MESSAGE_SIZE))
+    {
+        return Err(WorkerError::InvalidRegistration(
+            decode_budget::COMPLEXITY_MESSAGE.into(),
+        ));
     }
     let message = pb::WorkerMessage::decode(&body[..])
         .map_err(|_| WorkerError::InvalidRegistration("invalid worker message".into()))?;
@@ -770,6 +785,98 @@ mod tests {
             recv_server(&mut peer).await.is_none(),
             "a failed handshake writes no response and closes"
         );
+    }
+
+    /// Raw framing for a leg that must carry bytes no `WorkerMessage` marshals: the same unknown-field
+    /// occurrences the websocket battery prices, sent on the control stream.
+    async fn send_raw<W: AsyncWrite + Unpin>(w: &mut W, body: &[u8]) {
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(body);
+        w.write_all(&frame).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    fn vint(mut n: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(byte);
+                return out;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn rtag(field: u32, wt: u32) -> Vec<u8> {
+        vint(((field as u64) << 3) | wt as u64)
+    }
+
+    /// `WorkerMessage{ping{timestamp}}` costs two occurrences of the budget (its own tag plus the inner
+    /// field), and each unknown field 200 varint costs one, so a frame of `count` unknowns is priced at
+    /// `count + 2`. Embedding the ping is what makes "accepted" observable: Go's dispatcher ends the session
+    /// on an empty oneof, so a payload-less leg would die for a reason unrelated to the budget.
+    fn raw_ping() -> Vec<u8> {
+        [rtag(5, 2).as_slice(), &[2], rtag(1, 0).as_slice(), &[11]].concat()
+    }
+
+    fn raw_frame(count: usize) -> Vec<u8> {
+        let one = [rtag(200, 0), vint(1)].concat();
+        [raw_ping(), one.repeat(count)].concat()
+    }
+
+    #[tokio::test]
+    async fn control_frame_past_the_structural_budget_ends_the_session() {
+        // Go reads the control body through `utils.UnmarshalProtoBounded` (`control.go:74`), so the 1 MiB
+        // length cap is not the only bound: `MaxFields = MaxControlMessageSize / 8` = 131 072 occurrences.
+        // The largest frame here is ~393 KB, well inside the byte cap, so only the walk can refuse it.
+        let max_fields = usize::try_from(u64::from(MAX) / 8).unwrap();
+        let mut peer = spawn_session(fixture());
+        send_worker(&mut peer, register_request("test-agent")).await;
+        recv_server(&mut peer).await.expect("register response");
+        send_raw(&mut peer, &raw_frame(max_fields - 1)).await;
+        assert!(
+            recv_server(&mut peer).await.is_none(),
+            "ping (2) + MaxFields-1 is one occurrence past the budget, so the session ends unanswered"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_frame_inside_the_structural_budget_is_answered() {
+        // The boundary itself is accepted (`decodebudget` refuses only past `MaxFields`), which is what makes
+        // the refusal above a budget verdict rather than a blanket rejection of large frames.
+        let max_fields = usize::try_from(u64::from(MAX) / 8).unwrap();
+        let mut peer = spawn_session(fixture());
+        send_worker(&mut peer, register_request("test-agent")).await;
+        recv_server(&mut peer).await.expect("register response");
+        send_raw(&mut peer, &raw_frame(max_fields - 2)).await;
+        let pong = recv_server(&mut peer)
+            .await
+            .expect("a frame at MaxFields is dispatched, not refused");
+        match pong.message {
+            Some(pb::server_message::Message::Pong(p)) => assert_eq!(p.last_timestamp, 11),
+            other => panic!("expected pong, got {other:?}"),
+        }
+        // Still usable afterwards: an ordinary ping is answered on the same session.
+        send_worker(
+            &mut peer,
+            pb::WorkerMessage {
+                message: Some(pb::worker_message::Message::Ping(pb::WorkerPing {
+                    timestamp: 12,
+                })),
+            },
+        )
+        .await;
+        match recv_server(&mut peer)
+            .await
+            .expect("session survives")
+            .message
+        {
+            Some(pb::server_message::Message::Pong(p)) => assert_eq!(p.last_timestamp, 12),
+            other => panic!("expected pong, got {other:?}"),
+        }
     }
 
     #[tokio::test]

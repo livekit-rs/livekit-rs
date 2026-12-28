@@ -14,9 +14,10 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use lk_protocol::livekit as pb;
+use prost_reflect::MessageDescriptor;
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -25,6 +26,8 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
+
+use crate::twirp::decode_budget;
 
 #[derive(Debug)]
 pub enum WorkerEvent {
@@ -279,10 +282,47 @@ impl Drop for SessionGuard {
         self.disconnect();
     }
 }
+/// `livekit.WorkerMessage` from the pinned pool: the descriptor Go hands the walk
+/// (`wsprotocol.go:165/172` passes `msg.ProtoReflect().Descriptor()`).
+pub(crate) fn worker_message_descriptor() -> Option<&'static MessageDescriptor> {
+    static DESC: OnceLock<Option<MessageDescriptor>> = OnceLock::new();
+    DESC.get_or_init(|| {
+        lk_protocol::json::descriptor_pool().get_message_by_name("livekit.WorkerMessage")
+    })
+    .as_ref()
+}
+
+/// Go serves `/agent` through the same `WSSignalConnection` as `/rtc`, so `ReadWorkerMessage` prices every
+/// worker frame against `AgentSignalMessageSizeLimit / 8` field occurrences (`agentws.go:87` →
+/// `wsprotocol.go:165/172`) before decoding it. A violation is an ordinary read error there:
+/// `DispatchAgentWorkerSignal` returns false, the loop ends and `ServeHTTP`'s deferred `sigConn.Close()`
+/// drops the TCP connection without a Close frame — which is also what a garbled frame does, measured
+/// against the sealed binary, so this joins the existing decode-error exit instead of adding one. The
+/// WebTransport control stream is priced by the same helper through `wire.readLenPrefixed`
+/// (`control.go:74` calls `utils.UnmarshalProtoBounded`), sized there by `wire.MaxControlMessageSize`
+/// instead of a config key — see `agent::wt_control::read_control`.
+fn worker_frame_over_budget(size_limit: i64, frame: &Message) -> bool {
+    let (json, body) = match frame {
+        Message::Binary(bytes) => (false, bytes.as_ref()),
+        Message::Text(text) => (true, text.as_bytes()),
+        _ => return false,
+    };
+    // A descriptor the pool does not know leaves the guard silent, as in Go, where the decode error is the
+    // one that surfaces.
+    let Some(input) = worker_message_descriptor() else {
+        return false;
+    };
+    // The agent key reaches here unwalked by `nonzero_usize`, so a non-positive config value is passed on
+    // as 0 and `decode_budget` gives it Go's default-sized budget (`protobudget.go` treats ≤0 that way).
+    decode_budget::exceeded(input, json, body, size_limit.max(0) as u64)
+}
+
 async fn session(mut state: WorkerHttpState, socket: WebSocket, protocol: i64, api_key: String) {
     if *state.shutdown.borrow() {
         return;
     }
+    // Hoisted because a `&state` borrow inside the coroutine below collides with its `state.shutdown` read.
+    let agent_limit = state.signal_message_size_limit;
     let (mut sink, mut incoming) = socket.split();
     let (outgoing, mut queue) = mpsc::channel::<Outbound>(64);
     // Tungstenite owns the queued peer Close ACK. Only this actual close path
@@ -324,6 +364,11 @@ async fn session(mut state: WorkerHttpState, socket: WebSocket, protocol: i64, a
                 .map_err(|_| WorkerError::Closed)?;
             if matches!(&frame, Message::Close(_)) {
                 return Ok(());
+            }
+            if worker_frame_over_budget(agent_limit, &frame) {
+                return Err::<(), WorkerError>(WorkerError::InvalidRegistration(
+                    decode_budget::COMPLEXITY_MESSAGE.into(),
+                ));
             }
             let message = codec.decode(frame)?;
             json.store(codec == WireCodec::Json, Ordering::Release);
@@ -379,6 +424,11 @@ async fn session(mut state: WorkerHttpState, socket: WebSocket, protocol: i64, a
                 .map_err(|_| WorkerError::Closed)?;
             if matches!(&frame, Message::Close(_)) {
                 return Ok(());
+            }
+            if worker_frame_over_budget(agent_limit, &frame) {
+                return Err::<(), WorkerError>(WorkerError::InvalidRegistration(
+                    decode_budget::COMPLEXITY_MESSAGE.into(),
+                ));
             }
             let message = codec.decode(frame)?;
             json.store(codec == WireCodec::Json, Ordering::Release);
@@ -506,13 +556,13 @@ async fn session(mut state: WorkerHttpState, socket: WebSocket, protocol: i64, a
 #[cfg(test)]
 mod peer_control_tests {
     use super::*;
+    use prost::Message as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::watch;
 
     struct Fixture {
         task: tokio::task::JoinHandle<()>,
         shutdown: watch::Sender<bool>,
-        _events: mpsc::Receiver<WorkerEvent>,
         address: std::net::SocketAddr,
         token: String,
     }
@@ -543,7 +593,10 @@ mod peer_control_tests {
                     now_ms() / 1000,
                 )
                 .unwrap();
-            let (events, receiver) = mpsc::channel(4);
+            let (events, mut receiver) = mpsc::channel(4);
+            // Nothing here consumes the events, and `session` awaits its `Registered`/`Disconnected`
+            // sends, so an undrained channel would stall a test after four connections.
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
             let (shutdown, shutdown_rx) = watch::channel(false);
             let router = routes(WorkerHttpState {
                 registry: Registry::new(super::super::registry::Limits::default()),
@@ -563,7 +616,6 @@ mod peer_control_tests {
             Self {
                 task,
                 shutdown,
-                _events: receiver,
                 address,
                 token,
             }
@@ -653,6 +705,210 @@ mod peer_control_tests {
                 "no normal Close frame may be synthesized"
             );
         }
+    }
+
+    /// The fixture's `send` pins frames under 126 bytes; a budget frame is kilobytes by construction.
+    async fn send_frame(peer: &mut tokio::net::TcpStream, opcode: u8, payload: &[u8]) {
+        let mask = [1, 2, 3, 4];
+        let (flag, ext) = match payload.len() {
+            n if n < 126 => (n as u8, Vec::new()),
+            n if n < (1 << 16) => (126, (n as u16).to_be_bytes().to_vec()),
+            n => panic!("fixture frame of {n} bytes needs a 64-bit length"),
+        };
+        let mut frame = vec![0x80 | opcode, 0x80 | flag];
+        frame.extend(ext);
+        frame.extend(mask);
+        frame.extend(payload.iter().enumerate().map(|(i, v)| v ^ mask[i % 4]));
+        peer.write_all(&frame).await.unwrap();
+    }
+
+    fn varint(mut n: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (n & 0x7F) as u8;
+            n >>= 7;
+            out.push(if n == 0 { byte } else { byte | 0x80 });
+            if n == 0 {
+                return out;
+            }
+        }
+    }
+
+    fn tag(field: u32, wt: u32) -> Vec<u8> {
+        varint(((field as u64) << 3) | wt as u64)
+    }
+
+    /// `WorkerMessage{ping}` — the payload every budget frame carries so an in-budget frame is provably
+    /// answered rather than merely undropped. Go's loop answers it through `WorkerPingHandler.HandlePing`.
+    fn worker_ping() -> Vec<u8> {
+        [tag(5, 2).as_slice(), &[2], tag(1, 0).as_slice(), &[11]].concat()
+    }
+
+    #[test]
+    fn worker_budget_prices_the_ping_inside_the_frame() {
+        // The fixture's 65 536-byte agent limit gives MaxFields = 65 536 / 8 = 8 192. Field 200 is unknown
+        // to WorkerMessage, so each occurrence costs one count without descending; the embedded
+        // `ping{timestamp}` costs two (its own tag plus the inner field).
+        let desc =
+            worker_message_descriptor().expect("livekit.WorkerMessage is in the pinned pool");
+        let one = [tag(200, 0), varint(1)].concat();
+        let ping = worker_ping();
+        assert!(
+            !decode_budget::exceeded(
+                desc,
+                false,
+                &[ping.clone(), one.repeat(8190)].concat(),
+                65536
+            ),
+            "ping (2) + 8 190 unknowns is exactly MaxFields, which Go accepts"
+        );
+        assert!(
+            decode_budget::exceeded(desc, false, &[ping, one.repeat(8191)].concat(), 65536),
+            "one occurrence past MaxFields is refused"
+        );
+        // The same boundary through the protojson walk, with the ping inside the document.
+        let doc = |n: usize| {
+            format!(
+                "{{\"ping\":{{\"timestamp\":11}},\"a\":[{}]}}",
+                vec!["1"; n].join(",")
+            )
+            .into_bytes()
+        };
+        assert!(!decode_budget::exceeded(desc, true, &doc(100), 65536));
+        assert!(
+            decode_budget::exceeded(desc, true, &doc(20000), 65536),
+            "20 000 elements is far past MaxFields = 8 192"
+        );
+    }
+
+    #[tokio::test]
+    async fn over_budget_worker_frame_terminates_like_a_decode_failure() {
+        // Every leg frame carries a `ping`, because a frame the walk accepts still has to be *handled*:
+        // Go's dispatcher ends the session on a nil oneof ("unknown worker signal", `agenthandler.go:55`),
+        // which would otherwise look identical to a budget refusal. Each case gets its own fixture so a
+        // refusal cannot leak into the next connection's registration.
+        let one = [tag(200, 0), varint(1)].concat();
+        let cases = [
+            (
+                "json",
+                1u8,
+                format!(
+                    "{{\"ping\":{{\"timestamp\":11}},\"a\":[{}]}}",
+                    vec!["1"; 20000].join(",")
+                )
+                .into_bytes(),
+            ),
+            // Binary: ping (2 counts) + 8 191 occurrences is MaxFields + 1.
+            ("binary", 2u8, [worker_ping(), one.repeat(8191)].concat()),
+        ];
+        for (label, opcode, payload) in cases {
+            let fixture = Fixture::new().await;
+            let mut peer = fixture.connect().await;
+            register_json(&mut peer).await;
+            send_frame(&mut peer, opcode, &payload).await;
+            let result = tokio::time::timeout(Duration::from_secs(2), peer.read_u8())
+                .await
+                .unwrap_or_else(|_| panic!("{label}: an over-budget frame must end the session"));
+            assert!(
+                matches!(
+                    result,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        )
+                ),
+                "{label}: Go closes without a Close frame, so none may be synthesized"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_inside_the_agent_budget_is_answered_on_both_codecs() {
+        // The refusal above is only meaningful if the same frames *inside* the budget are handled.
+        let one = [tag(200, 0), varint(1)].concat();
+        for (label, opcode, payload) in [
+            ("json", 1u8, br#"{"ping":{"timestamp":11}}"#.to_vec()),
+            ("binary", 2u8, worker_ping()),
+            // ping (2) + 8 000 occurrences: inside MaxFields = 8 192, and still a real ping.
+            (
+                "binary-near-limit",
+                2u8,
+                [worker_ping(), one.repeat(8000)].concat(),
+            ),
+        ] {
+            let fixture = Fixture::new().await;
+            let mut peer = fixture.connect().await;
+            register_json(&mut peer).await;
+            send_frame(&mut peer, opcode, &payload).await;
+            let (kind, body) = tokio::time::timeout(Duration::from_secs(2), receive(&mut peer))
+                .await
+                .unwrap_or_else(|_| panic!("{label}: an in-budget ping is answered"));
+            // Go's `WSSignalConnection` keeps one codec per connection and switches it on the frame type it
+            // just read (`wsprotocol.go:159-176`), so a binary request is answered binary even after a text
+            // register. Asserting a fixed opcode here would grade the harness, not the engine.
+            assert_eq!(kind, opcode, "{label}: the reply follows the request codec");
+            if kind == 2 {
+                let message = pb::ServerMessage::decode(body.as_slice())
+                    .unwrap_or_else(|error| panic!("{label}: binary pong: {error}"));
+                assert!(
+                    matches!(
+                        message.message,
+                        Some(pb::server_message::Message::Pong(pb::WorkerPong {
+                            last_timestamp: 11,
+                            ..
+                        }))
+                    ),
+                    "{label}: the frame is handled, not silently swallowed"
+                );
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body)
+                        .unwrap()
+                        .pointer("/pong/lastTimestamp"),
+                    Some(&serde_json::Value::from("11")),
+                    "{label}: the JSON pong echoes the request timestamp"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn in_budget_worker_frame_is_answered_and_the_session_survives() {
+        let fixture = Fixture::new().await;
+        // 8 000 elements + key + closing delimiter sits under MaxFields = 8 192, and the embedded ping is
+        // what makes "accepted" observable.
+        let at = format!(
+            "{{\"ping\":{{\"timestamp\":11}},\"a\":[{}]}}",
+            vec!["1"; 8000].join(",")
+        )
+        .into_bytes();
+        let mut peer = fixture.connect().await;
+        register_json(&mut peer).await;
+        send_frame(&mut peer, 1, &at).await;
+        let (kind, body) = tokio::time::timeout(Duration::from_secs(2), receive(&mut peer))
+            .await
+            .expect("pong for the in-budget frame");
+        assert_eq!(kind, 1);
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .unwrap()
+                .get("pong")
+                .is_some(),
+            "the in-budget frame is handled, not silently swallowed"
+        );
+        // The session is still usable afterwards: a second frame is answered too.
+        send_frame(&mut peer, 1, br#"{"ping":{"timestamp":12}}"#).await;
+        let (kind, body) = tokio::time::timeout(Duration::from_secs(2), receive(&mut peer))
+            .await
+            .expect("the session survives the in-budget frame");
+        assert_eq!(kind, 1);
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .unwrap()
+                .get("pong")
+                .is_some()
+        );
     }
 }
 
