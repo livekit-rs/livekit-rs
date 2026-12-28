@@ -146,6 +146,8 @@ pub(crate) struct DownTrack {
     pub max_spatial: i32,
     /// Allocator cap (-1 = BW paused).
     pub alloc_cap: i32,
+    // Unlike alloc_cap, this retains the exact granted cell even when unconstrained.
+    pub(crate) last_grant: crate::allocator::LayerGrant,
     /// Temporal layer the allocator granted, `MAX_TEMPORAL` when unconstrained.
     /// This is the ladder step that turns a granted `(spatial, temporal)` cost into
     /// packets that are actually forwarded.
@@ -254,6 +256,7 @@ impl DownTrack {
                 0
             },
             alloc_cap: MAX_SPATIAL,
+            last_grant: crate::allocator::LayerGrant::PAUSED,
             alloc_temporal_cap: crate::layers::MAX_TEMPORAL as u8,
             pub_muted: false,
             bw_paused: false,

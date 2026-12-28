@@ -227,6 +227,10 @@ impl MediaEngine {
             u.subscribers.retain(|x| *x != di);
         }
         self.update_dynacast(d.up, now);
+        if let Some(tid) = d.transport {
+            // Go RemoveTrack posts AdjustState, not AllocateAllTracks.
+            self.update_transport_allocation(tid, now, true);
+        }
         self.events.push(MediaEvent::SubscriptionRemoved {
             subscriber: d.spec.subscriber,
             track_sid: d.spec.track_sid,
@@ -2074,6 +2078,10 @@ impl MediaEngine {
 
     /// Allocate measured subscriber capacity, then drive native TWCC probes.
     pub(crate) fn allocate_transport(&mut self, tid: TransportId, now: Instant) {
+        self.update_transport_allocation(tid, now, false);
+    }
+
+    fn update_transport_allocation(&mut self, tid: TransportId, now: Instant, retain_grants: bool) {
         let disable_unmanaged_estimation = self
             .cfg
             .rtc
@@ -2259,13 +2267,25 @@ impl MediaEngine {
         } else {
             None
         };
-        let initial_plan = allocator::plan_with_unmanaged_policy(
-            capacity,
-            &tracks,
-            audio_count,
-            t.spec.allow_pause,
-            disable_unmanaged_estimation,
-        );
+        let mut plan = if retain_grants {
+            let grants: Vec<_> = video
+                .iter()
+                .filter_map(|&di| {
+                    let d = downs.get(di)?;
+                    ups.get(d.up)?;
+                    Some(d.last_grant)
+                })
+                .collect();
+            allocator::plan_for_grants(capacity, &tracks, audio_count, &grants)
+        } else {
+            allocator::plan_with_unmanaged_policy(
+                capacity,
+                &tracks,
+                audio_count,
+                t.spec.allow_pause,
+                disable_unmanaged_estimation,
+            )
+        };
         let payload_demand = allocator::desired_usage(&tracks)
             .saturating_add(audio_count.saturating_mul(allocator::AUDIO_ALLOWANCE_BPS));
         let desired_wire = payload_demand.saturating_add(payload_demand.div_ceil(9));
@@ -2277,7 +2297,7 @@ impl MediaEngine {
                 .sync_committed_capacity(t.capacity().unwrap_or_default());
             t.probes.prepare_admission(
                 desired_wire,
-                allocator::next_probe_budget(&tracks, &initial_plan),
+                allocator::next_probe_budget(&tracks, &plan),
                 (t.bw_override_bps > 0).then_some(t.bw_override_bps),
                 connected,
             );
@@ -2285,14 +2305,8 @@ impl MediaEngine {
                 t.probes.observe_native(snapshot, now);
             }
         }
-        let mut plan = allocator::plan_with_unmanaged_policy(
-            capacity,
-            &tracks,
-            audio_count,
-            t.spec.allow_pause,
-            disable_unmanaged_estimation,
-        );
-        if t.has_bwe
+        if !retain_grants
+            && t.has_bwe
             && let Some(remote) = &mut t.remote_feedback
         {
             let demands: Vec<_> = video
@@ -2316,17 +2330,7 @@ impl MediaEngine {
                 let grants: Vec<_> = (0..plan.caps.len()).map(|k| plan.grant(k)).collect();
                 let grants =
                     remote.media_caps(&demands, &grants, connected, t.bw_override_bps > 0, now);
-                plan.caps = grants.iter().map(|grant| grant.spatial).collect();
-                plan.temporals = grants.iter().map(|grant| grant.temporal).collect();
-                plan.allocated_bps = tracks.iter().zip(&grants).fold(
-                    audio_count.saturating_mul(allocator::AUDIO_ALLOWANCE_BPS),
-                    |sum, (track, grant)| sum.saturating_add(track.cost(*grant)),
-                );
-                plan.overshoot_bps = plan.video_budget_bps.map_or(0, |budget| {
-                    plan.allocated_bps
-                        .saturating_sub(audio_count.saturating_mul(allocator::AUDIO_ALLOWANCE_BPS))
-                        .saturating_sub(budget)
-                });
+                plan = allocator::plan_for_grants(capacity, &tracks, audio_count, &grants);
             }
         }
         t.allocated_bps = plan.allocated_bps;
@@ -2350,10 +2354,11 @@ impl MediaEngine {
             next_probe_wire_bps=?allocator::next_probe_budget(&tracks, &plan),
             costs=?cost_dbg, ladder=?ladder_dbg, "alloc cost sample");
         let mut reacquire = Vec::new();
-        if tracks.len() == video.len() && !tracks.is_empty() {
+        if !retain_grants && tracks.len() == video.len() && !tracks.is_empty() {
             let caps = &plan.caps;
             for (k, &di) in video.iter().enumerate() {
                 let Some(d) = downs.get_mut(di) else { continue };
+                d.last_grant = plan.grant(k);
                 if tracks[k].max_spatial < 0 {
                     continue;
                 }

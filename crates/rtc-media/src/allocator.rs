@@ -33,7 +33,7 @@ pub(crate) struct LayerGrant {
 }
 
 impl LayerGrant {
-    const PAUSED: Self = Self {
+    pub(crate) const PAUSED: Self = Self {
         spatial: INVALID_SPATIAL,
         temporal: INVALID_SPATIAL,
     };
@@ -275,7 +275,6 @@ pub(crate) fn plan_with_unmanaged_policy(
     allow_pause: bool,
     disable_estimation_unmanaged_tracks: bool,
 ) -> AllocationPlan {
-    let audio = audio_count.saturating_mul(AUDIO_ALLOWANCE_BPS);
     // `getAvailableChannelCapacity` (streamallocator.go:1257-1277) hands the
     // allocator the committed capacity itself, and `getExpectedBandwidthUsage`
     // (:1279-1286) sums video tracks only: the pinned oracle reserves neither a
@@ -290,7 +289,17 @@ pub(crate) fn plan_with_unmanaged_policy(
         allow_pause,
         disable_estimation_unmanaged_tracks,
     );
-    let video = AllocationPlan::video_cost(tracks, &grants);
+    plan_for_grants(video_budget, tracks, audio_count, &grants)
+}
+
+pub(crate) fn plan_for_grants(
+    video_budget: Option<u64>,
+    tracks: &[AllocTrack],
+    audio_count: u64,
+    grants: &[LayerGrant],
+) -> AllocationPlan {
+    let audio = audio_count.saturating_mul(AUDIO_ALLOWANCE_BPS);
+    let video = AllocationPlan::video_cost(tracks, grants);
     let allocated_bps = audio.saturating_add(video);
     AllocationPlan {
         caps: grants.iter().map(|grant| grant.spatial).collect(),

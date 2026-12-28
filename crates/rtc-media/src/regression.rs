@@ -2775,6 +2775,36 @@ fn peer_stats_native_cut_with_clean_stats_still_applies_allocation_immediately()
 }
 
 #[test]
+fn removing_video_updates_deficiency_and_usage_without_regranting() {
+    let now = Instant::now();
+    let (mut engine, tid, large, mut peer, _) = peer_stats_connected_fixture(now);
+    let small = add_managed_track(
+        &mut engine,
+        &mut peer,
+        tid,
+        now,
+        TrackSid::from("TR_remove_small"),
+        50_000,
+    );
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.bw_override_bps = 100_000;
+    engine.allocate_transport(tid, now);
+    assert!(engine.downs.get(large).unwrap().bw_paused);
+    assert!(engine.transports[&tid].allocator_deficient);
+    assert_eq!(engine.transports[&tid].allocated_bps, 50_000);
+
+    engine.remove_down(large, now);
+    let t = &engine.transports[&tid];
+    assert!(!t.allocator_deficient);
+    assert_eq!(t.paused_video_tracks, 0);
+    assert_eq!(t.allocated_bps, 50_000);
+    engine.remove_down(small, now);
+    assert_eq!(engine.transports[&tid].allocated_bps, 0);
+    assert_eq!(engine.transports[&tid].bw_override_bps, 100_000);
+}
+
+#[test]
 fn simulated_bandwidth_replaces_native_allocation_without_rewriting_the_estimate() {
     let start = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);
