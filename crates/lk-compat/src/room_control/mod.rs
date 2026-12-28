@@ -687,12 +687,7 @@ impl RoomControl {
         // RoomComposite is create-request-only. Retain stored participant/track
         // policy; do not invent a RoomInternal composite field or lose presence.
         if let Some(egress) = effective.egress.as_ref() {
-            let mut resolved = crate::workers::auto_egress_policy::room_egress_in(egress);
-            if egress.room_egress.is_some()
-                && let Some(bytes) = raw.as_deref().and_then(crate::workers::auto_egress_policy::room_leg_bytes)
-            {
-                resolved.room_egress_wire = Some(bytes);
-            }
+            let resolved = crate::workers::auto_egress_policy::room_egress_in(egress);
             if let Some(current) = policy.automatic_recording.as_mut() {
                 current.room = resolved.room;
                 // `RoomEgress.room_egress` has no RoomInternal field either, yet its presence is
@@ -723,10 +718,11 @@ impl RoomControl {
         // after ownership handoff must not launch the create-only policy again.
         let auto_room = if catalog_created && lease.created() {
             lease.room_leg().and_then(|leg| {
-                crate::workers::auto_egress_policy::room_start_wire(
+                crate::workers::auto_egress_policy::room_start_from_create(
                     leg,
                     &shared.room.message.name,
                     rtc_core::ids::new_sid("EG_"),
+                    raw.as_deref(),
                 )
             })
         } else {

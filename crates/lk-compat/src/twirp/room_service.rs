@@ -62,7 +62,7 @@ pub async fn call(
         "CreateRoom" => {
             let req: pb::CreateRoomRequest = decode(codec, body)?;
             let raw = (codec == Codec::Protobuf
-                && req.egress.as_ref().is_some_and(|e| e.room_egress.is_some()))
+                && req.egress.as_ref().is_some_and(|e| e.room.is_some() || e.room_egress.is_some()))
                 .then_some(body);
             let room = create_room_wire(s, auth, req, raw).await?;
             Ok(encode::<pb::Room, tj::Room>(codec, &room))
@@ -367,8 +367,7 @@ async fn create_room_wire(
             .await
             .map_err(crate::twirp::worker_error::failure);
     }
-    let leg = raw.and_then(crate::workers::auto_egress_policy::room_leg_bytes);
-    create_local_owner_wire(state, req, leg).await
+    create_local_owner_wire(state, req, raw.map(Into::into)).await
 }
 
 /// Internal routing CreateRoom boundary shared by public RoomService and
@@ -384,7 +383,7 @@ pub(crate) async fn create_local_owner_request(
 async fn create_local_owner_wire(
     state: &AppState,
     req: pb::CreateRoomRequest,
-    leg: Option<Vec<u8>>,
+    raw: Option<std::sync::Arc<[u8]>>,
 ) -> TwirpResult<pb::Room> {
     state
         .check_local_room_allocation()
@@ -399,9 +398,9 @@ async fn create_local_owner_wire(
             let workers = workers.clone();
             let key = key.clone();
             let request = req.clone();
-            let leg = leg.clone();
+            let raw = raw.clone();
             async move {
-                create_local_owner(manager, workers, key, request, leg, deadline, expiry_ns)
+                create_local_owner(manager, workers, key, request, raw, deadline, expiry_ns)
                     .await
                     .map_err(|error| {
                         let mut result =
@@ -423,16 +422,13 @@ async fn create_local_owner(
     workers: Option<std::sync::Arc<crate::worker_services::WorkerServices>>,
     key: rtc_core::ids::RoomKey,
     req: pb::CreateRoomRequest,
-    leg: Option<Vec<u8>>,
+    raw: Option<std::sync::Arc<[u8]>>,
     deadline: std::time::Instant,
     expiry_ns: i64,
 ) -> TwirpResult<pb::Room> {
     // RoomManager validates the resolved recording policy after checking
     // for a live generation and resolving its preset, as Go's allocator does.
-    let mut config = room_config_from_request(&req);
-    if let (Some(recording), Some(bytes)) = (&mut config.automatic_recording, leg) {
-        recording.room_egress_wire = Some(bytes);
-    }
+    let config = room_config_from_request(&req);
     let lease = manager
         .create_room_lease_with_preset(key, CreateRoomOptions { config }, &req.room_preset)
         .await?;
@@ -442,10 +438,11 @@ async fn create_local_owner(
     // `room_egress` over the v1 composite by presence alone.
     let auto_room = if lease.created() {
         lease.room_leg().and_then(|leg| {
-            crate::workers::auto_egress_policy::room_start_wire(
+            crate::workers::auto_egress_policy::room_start_from_create(
                 leg,
                 &req.name,
                 rtc_core::ids::new_sid("EG_"),
+                raw.as_deref(),
             )
         })
     } else {

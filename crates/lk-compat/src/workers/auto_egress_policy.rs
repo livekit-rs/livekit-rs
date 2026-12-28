@@ -781,15 +781,29 @@ pub fn auto_room_request_v2(
     req
 }
 
-/// Keep protobuf extensions inside the explicit v2 room leg when handing
-/// it to a newer worker. Presets and JSON use the typed projection.
-pub(crate) fn room_leg_bytes(raw: &[u8]) -> Option<Vec<u8>> {
-    crate::workers::preserved::WireValue::<pb::CreateRoomRequest>::decode(raw)
-        .ok()?
-        .wire
-        .nested("egress")?
-        .nested("room_egress")
-        .map(|leg| leg.encode_to_vec())
+/// Go clones the explicit room request, including fields only the worker
+/// understands. Keep those extensions on the selected arm only. WireValue
+/// overlays the resolved policy and allocated room name when sending.
+pub(crate) fn room_start_from_create(
+    leg: &core::RoomRecordingLeg,
+    room_name: &str,
+    id: String,
+    raw: Option<&[u8]>,
+) -> Option<crate::workers::preserved::WireValue<lk_protocol::rpc::StartEgressRequest>> {
+    use crate::workers::preserved::WireValue;
+    let mut start = room_start_wire(leg, room_name, id)?;
+    let (source, destination) = match leg {
+        core::RoomRecordingLeg::Composite(_) => ("room", "room_composite"),
+        core::RoomRecordingLeg::StartEgress(_) => ("room_egress", "egress"),
+    };
+    if let Some(original) = raw
+        .and_then(|bytes| WireValue::<pb::CreateRoomRequest>::decode(bytes).ok())
+        .and_then(|create| create.wire.nested("egress"))
+        .and_then(|config| config.nested(source))
+    {
+        start.wire.replace_nested(destination, Some(&original));
+    }
+    Some(start)
 }
 
 /// The create-only room launch for one resolved leg, as the internal frame the egress bus carries.
@@ -1650,8 +1664,13 @@ mod tests {
         egress.wire.replace_nested("room_egress", Some(&wire.wire));
         let mut create = WireValue::from_message(pb::CreateRoomRequest::default());
         create.wire.replace_nested("egress", Some(&egress.wire));
-        let raw = room_leg_bytes(&create.wire.encode_to_vec()).unwrap();
-        let start = room_start_wire(&core::RoomRecordingLeg::StartEgress(raw), "actual", "EG_1".into()).unwrap();
+        let raw = create.wire.encode_to_vec();
+        let start = room_start_from_create(
+            &core::RoomRecordingLeg::StartEgress(wire.message.encode_to_vec()),
+            "actual",
+            "EG_1".into(),
+            Some(&raw),
+        ).unwrap();
         let sent = WireValue::<lk_protocol::rpc::StartEgressRequest>::decode(&start.encode()).unwrap();
         let child = sent.wire.nested("egress").unwrap();
         assert_eq!(child.project::<pb::StartEgressRequest>().room_name, "actual");

@@ -505,7 +505,7 @@ async fn catalog_existing_room_rehydrates_without_relaunching_create_only_compos
 
     let launches = Arc::new(StdMutex::new(Vec::new()));
     let observed = launches.clone();
-    let worker = RpcServer::register::<internal::StartEgressRequest, pb::EgressInfo, _, _>(
+    let worker = RpcServer::register_with_raw::<internal::StartEgressRequest, pb::EgressInfo, _, _>(
         actual_bus(&url).await,
         MethodSpec {
             service: "EgressInternal".into(),
@@ -559,12 +559,20 @@ async fn catalog_existing_room_rehydrates_without_relaunching_create_only_compos
             }),
             ..Default::default()
         };
+        use crate::workers::preserved::WireValue;
+        let mut create = WireValue::from_message(request);
+        let mut egress = create.wire.nested("egress").unwrap();
+        let mut composite = egress.nested("room").unwrap().encode_to_vec();
+        composite.extend_from_slice(&[0xa0, 0x1f, 7]); // unknown worker field 500
+        let original = WireValue::<pb::RoomCompositeEgressRequest>::decode(&composite).unwrap();
+        egress.replace_nested("room", Some(&original.wire));
+        create.wire.replace_nested("egress", Some(&egress));
         crate::twirp::room_service::call(
             app,
             Some(&auth),
             "CreateRoom",
             Codec::Protobuf,
-            &request.encode_to_vec(),
+            &create.encode(),
         )
         .await
     }
@@ -604,18 +612,23 @@ async fn catalog_existing_room_rehydrates_without_relaunching_create_only_compos
         assert!(
             !launches
                 .iter()
-                .any(|request| request.room_id == retained_sid),
+                .any(|request| request.message.room_id == retained_sid),
             "existing catalog RoomSID relaunched create-only RoomComposite on a new owner actor",
         );
         assert_eq!(launches.len(), 1);
-        assert_eq!(launches[0].room_id, fresh_sid);
+        assert_eq!(launches[0].message.room_id, fresh_sid);
         let Some(internal::start_egress_request::Request::RoomComposite(request)) =
-            launches[0].request.as_ref()
+            launches[0].message.request.as_ref()
         else {
             panic!("fresh allocation did not send actual RoomComposite");
         };
         assert_eq!(request.room_name, fresh_name);
         assert!(request.audio_only);
+        let received = crate::workers::preserved::WireValue::<internal::StartEgressRequest>::decode(
+            &launches[0].raw,
+        ).unwrap();
+        let composite = received.wire.nested("room_composite").unwrap();
+        assert!(crate::test_support::wire_field_numbers(&composite.encode_to_vec()).contains(&500));
     }
     assert_eq!(
         fresh.unwrap_err().msg,
