@@ -435,14 +435,10 @@ impl MediaEngine {
                 ups,
                 downs,
                 transports,
-                io,
-                dirty,
-                cfg,
                 ..
             } = self;
             let Some(d) = downs.get_mut(di) else { return };
             let Some(up) = ups.get_mut(d.up) else { return };
-            let was_stopped = d.current < 0;
             let previous = (d.sub_muted, d.max_spatial, d.subscriber_temporal_limit);
             // Go applies the subscriber's protection before the mute/layer changes, and only when
             // the settings actually carry an FEC message (`pkg/rtc/subscribedtrack.go:411-414`).
@@ -486,32 +482,51 @@ impl MediaEngine {
                 "subscriber temporal cap applied"
             );
             d.scorer.set_muted(d.sub_muted || d.pub_muted);
-            let changed = d.refresh_target(up.available(now), up.configured_layers());
-            if changed && was_stopped {
-                d.restart_acquisition(now);
-            }
-            if d.negotiated && d.wants_keyframe() && d.next_pli_at.is_none_or(|t| t <= now) {
-                let rtt = d
-                    .transport
-                    .and_then(|t| transports.get(&t))
-                    .and_then(|t| t.rtt);
-                d.next_pli_at = Some(now + pli_interval(rtt));
-                let target = d.target;
-                request_pli(
-                    transports,
-                    up,
-                    target,
-                    &cfg.rtc.pli_throttle,
-                    io,
-                    dirty,
-                    now,
-                );
-            }
             (d.up, allocation_tid)
         };
-        self.update_dynacast(ui, now);
         if let Some(tid) = allocation_tid {
             self.allocate_transport(tid, now);
+        }
+        self.refresh_subscription_target(di, now);
+        self.update_dynacast(ui, now);
+    }
+
+    // Like Go's DownTrack allocation callbacks, request the granted layer
+    // immediately. Waiting for RTP can stall a paused subscription.
+    fn refresh_subscription_target(&mut self, di: usize, now: Instant) {
+        let Self {
+            ups,
+            downs,
+            transports,
+            io,
+            dirty,
+            cfg,
+            ..
+        } = self;
+        let Some(d) = downs.get_mut(di) else { return };
+        let Some(up) = ups.get_mut(d.up) else { return };
+        let was_stopped = d.current < 0;
+        let changed = d.refresh_target(up.available(now), up.configured_layers());
+        if changed && was_stopped {
+            d.restart_acquisition(now);
+        }
+        if d.negotiated && d.wants_keyframe() && (changed || d.next_pli_at.is_none_or(|t| t <= now))
+        {
+            let rtt = d
+                .transport
+                .and_then(|t| transports.get(&t))
+                .and_then(|t| t.rtt);
+            d.next_pli_at = Some(now + pli_interval(rtt));
+            let target = d.target;
+            request_pli(
+                transports,
+                up,
+                target,
+                &cfg.rtc.pli_throttle,
+                io,
+                dirty,
+                now,
+            );
         }
     }
 
@@ -2303,6 +2318,7 @@ impl MediaEngine {
             deficient=t.allocator_deficient, congested,
             next_probe_wire_bps=?allocator::next_probe_budget(&tracks, &plan),
             costs=?cost_dbg, ladder=?ladder_dbg, "alloc cost sample");
+        let mut reacquire = Vec::new();
         if tracks.len() == video.len() && !tracks.is_empty() {
             let caps = &plan.caps;
             for (k, &di) in video.iter().enumerate() {
@@ -2326,7 +2342,9 @@ impl MediaEngine {
                     }
                     continue;
                 }
-                if d.bw_paused {
+                let resumed = d.bw_paused;
+                let old_cap = d.alloc_cap;
+                if resumed {
                     d.bw_paused = false;
                     d.scorer.set_paused(false);
                     d.restart_acquisition(now);
@@ -2347,6 +2365,9 @@ impl MediaEngine {
                 } else {
                     temporal.max(0) as u8
                 };
+                if resumed || old_cap != d.alloc_cap {
+                    reacquire.push(di);
+                }
             }
         }
         if let Some(remote) = &mut t.remote_feedback {
@@ -2431,6 +2452,9 @@ impl MediaEngine {
             if !dirty.contains(&tid) {
                 dirty.push(tid);
             }
+        }
+        for di in reacquire {
+            self.refresh_subscription_target(di, now);
         }
     }
 

@@ -2777,6 +2777,9 @@ fn simulated_bandwidth_replaces_native_allocation_without_rewriting_the_estimate
         "`handleSignalSetChannelCapacity` (`:846-854`) writes only the override"
     );
     assert_eq!(t.allocated_bps, 500_000);
+    let resumed = engine.downs.get(di).unwrap();
+    assert!(resumed.target >= 0, "restore the grant before the next RTP packet");
+    assert!(resumed.next_pli_at.is_some(), "request a keyframe on resume");
     assert!(!engine.downs.get(di).unwrap().bw_paused);
 
     let now = now + Duration::from_millis(100);
