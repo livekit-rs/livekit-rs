@@ -797,6 +797,7 @@ impl StreamTx {
     pub(crate) fn poll_independent_padding(
         &mut self,
         primary: bool,
+        full_probe: bool,
         now: Instant,
         exts: &ExtensionMap,
         twcc: Option<&mut u64>,
@@ -810,7 +811,7 @@ impl StreamTx {
             return None;
         }
         self.padding = MAX_BLANK_PADDING_PAYLOAD_SIZE;
-        let result = self.poll_packet_inner(now, exts, twcc, params, buf, Some(primary), None);
+        let result = self.poll_packet_inner(now, exts, twcc, params, buf, Some((primary, full_probe)), None);
         self.padding = 0;
         result
     }
@@ -822,11 +823,11 @@ impl StreamTx {
         twcc: Option<&mut u64>,
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
-        padding_on_primary: Option<bool>,
+        padding_on_primary: Option<(bool, bool)>,
         remote_rtx: Option<&[Pt]>,
     ) -> Option<PacketReceipt> {
         let independent_padding = padding_on_primary.is_some();
-        let primary_padding = padding_on_primary == Some(true);
+        let (primary_padding, full_probe) = padding_on_primary.unwrap_or_default();
         // Polling returns a packet borrowing this stream. Copy the policy
         // before that borrow, just like the existing MID/SSRC policy fields.
         let bwe_participating = self.bwe_participating;
@@ -1062,6 +1063,11 @@ impl StreamTx {
                 // re-marshal forwarded packets without it while keeping the P
                 // bit (observed with LiveKit -> Chrome, str0m issue #1014)
                 body_len + original_seq_len
+            }
+            NextPacketKind::Blank(_) if full_probe => {
+                // RTP permits 255 bytes. Do not round this to a 256-byte block.
+                RtpHeader::do_pad(buf, header_len, 255);
+                255
             }
             NextPacketKind::Blank(len) => {
                 let len = RtpHeader::create_padding_packet(
@@ -2077,7 +2083,7 @@ mod test {
         let mut pad = |s: &mut StreamTx| {
             buf.clear();
             let out = s
-                .poll_independent_padding(true, now, &exts, None, codecs.params(), &mut buf)
+                .poll_independent_padding(true, false, now, &exts, None, codecs.params(), &mut buf)
                 .unwrap();
             *out.seq_no
         };
@@ -2149,7 +2155,7 @@ mod test {
                 for _ in 0..4 {
                     buf.clear();
                     let pad = stream
-                        .poll_independent_padding(true, start, &exts, None, codecs.params(), &mut buf)
+                        .poll_independent_padding(true, false, start, &exts, None, codecs.params(), &mut buf)
                         .unwrap();
                     stream.observe_remote_output(*pad.seq_no, buf.len(), true, true, start);
                 }

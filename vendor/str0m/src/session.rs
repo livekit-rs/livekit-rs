@@ -445,6 +445,19 @@ impl Session {
         }
         self.remote_padding.start_burst(bytes, duration, now, mid)
     }
+    pub(crate) fn request_probe_packets(
+        &mut self,
+        packets: u64,
+        duration: Duration,
+        now: Instant,
+        mid: Option<Mid>,
+    ) -> Result<u64, crate::PaddingRequestError> {
+        // Reserve worst-case SRTP space independently of the RTP packet goal.
+        let budget = packets.saturating_mul(crate::remote_padding::MAX_PADDING_PACKET as u64);
+        let id = self.request_padding_burst(budget, duration, now, mid)?;
+        self.remote_padding.packet_limit = Some(packets);
+        Ok(id)
+    }
     pub(crate) fn cancel_padding(&mut self, id: u64) -> bool {
         self.remote_padding.cancel(id)
     }
@@ -1978,7 +1991,9 @@ impl Session {
         let receipt = if independent_padding {
             let primary = self.remote_padding.is_burst() && (stream.rtx().is_none()
                 || !stream.padding_pt().is_some_and(|pt| media.remote_rtx.contains(&pt)));
-            stream.poll_independent_padding(primary, now, exts, twcc, params, buf)?
+            stream.poll_independent_padding(
+                primary, self.remote_padding.packet_limit.is_some(), now, exts, twcc, params, buf,
+            )?
         } else {
             let remote_rtx = (!media.remote_pts().is_empty()).then_some(media.remote_rtx.as_slice());
             stream.poll_packet_inner(now, exts, twcc, params, buf, None, remote_rtx)?

@@ -82,6 +82,7 @@ pub(crate) const MAX_PADDING_PACKET: usize = 512;
 #[derive(Debug, Default)]
 pub(crate) struct PaddingExecutor {
     next_id: u64,
+    pub(crate) packet_limit: Option<u64>,
     observation: Option<PaddingObservation>,
     next_at: Option<Instant>,
     burst_at: Option<(Instant, u8)>,
@@ -120,6 +121,7 @@ impl PaddingExecutor {
             .checked_add(1)
             .ok_or(PaddingRequestError::IdentityExhausted)?;
         self.next_id = id;
+        self.packet_limit = None;
         self.observation = Some(PaddingObservation {
             id,
             mode: PaddingMode::Paced,
@@ -237,7 +239,9 @@ impl PaddingExecutor {
         } else {
             None
         };
-        if o.max_protected_bytes - o.sent_protected_bytes < MAX_PADDING_PACKET as u64 {
+        if self.packet_limit == Some(o.sent_packets)
+            || o.max_protected_bytes - o.sent_protected_bytes < MAX_PADDING_PACKET as u64
+        {
             self.stop(PaddingStatus::Completed);
         } else if let Some(count) = burst_count {
             self.next_at = Some(if count < 16 {

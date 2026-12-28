@@ -10,6 +10,12 @@ use str0m::media::Mid;
 use str0m::{PaddingStatus, RemoteFeedbackStats, Rtc};
 
 const POLL: Duration = Duration::from_millis(10);
+
+pub(crate) fn probe_packet_count(bytes: u64) -> u64 {
+    // Reserve up to 512 protected bytes per packet within the 16 MiB executor cap.
+    bytes.div_ceil(255 + 20).min(32_768)
+}
+
 #[path = "feedback/uniform.rs"]
 mod uniform;
 use uniform::Uniform;
@@ -721,14 +727,17 @@ impl Feedback {
             // Each request is bounded; chunk completion is not cluster completion.
             // Fixed PassThrough writes each requested burst immediately. The
             // explicit executor also enforces a16-packet/1ms owner fairness yield.
-            let bytes = (requested as u64).min(16 * 1024 * 1024);
+            // DownTrack.WritePaddingRTP estimates a 20-byte header per full
+            // padding packet. Charge actual emitted RTP bytes on the next poll.
+            let bytes = requested as u64;
+            let packets = probe_packet_count(bytes);
             tracing::debug!(probe_id=active.id,
                 bound=?remb_mid.as_ref().map(|m| m.to_string()), owner_ssrc=?self.remb_ssrc,
                 burst_bytes=bytes, video_mids=?self.video_mids.iter().map(|m| m.to_string())
                     .collect::<Vec<_>>(), inventory=?inventory.clone().unwrap_or_default(),
                 "remote probe padding binding");
-            match rtc.direct_api().request_padding_burst(
-                bytes,
+            match rtc.direct_api().request_probe_packets(
+                packets,
                 Duration::from_secs(5),
                 now,
                 remb_mid,

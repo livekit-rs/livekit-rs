@@ -9904,6 +9904,17 @@ fn three_layer_srtp_quality_and_padding(
                 .request_padding_burst(2048, Duration::from_millis(100), now, None)
                 .expect("actual negotiated RTX padding source");
         }
+        if independent_padding && tick == 1750 {
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            rtc.direct_api()
+                .request_probe_packets(
+                    crate::feedback::probe_packet_count(1100),
+                    Duration::from_millis(100),
+                    now,
+                    None,
+                )
+                .expect("packet-counted probe after byte-limited burst");
+        }
         if publisher.is_connected() && tick.is_multiple_of(30) {
             for (index, rid) in ["q", "h", "f"].iter().enumerate() {
                 // Establish HIGH from real media before introducing lower encodings.
@@ -10113,6 +10124,14 @@ fn three_layer_srtp_quality_and_padding(
                     assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), lost_down_ssrc.unwrap());
                 }
                 let auth_tag = subscriber.receive_srtp_auth_tag_len().unwrap();
+                if tick >= 1750 {
+                    let mut header = 12 + 4 * usize::from(bytes[0] & 0x0f);
+                    if bytes[0] & 0x10 != 0 {
+                        let words = u16::from_be_bytes([bytes[header + 2], bytes[header + 3]]);
+                        header += 4 + 4 * usize::from(words);
+                    }
+                    assert_eq!(bytes.len() - auth_tag - header, 255);
+                }
                 wire_padding.0 += (bytes.len() - auth_tag) as u64;
                 wire_padding.1 += 1;
             }
@@ -10464,9 +10483,13 @@ fn three_layer_srtp_quality_and_padding(
     let actual_padding = engine.transports[&sub_tid].rtc.media_traffic_stats();
     if independent_padding {
         assert!(
-            actual_padding.padding_packets_out > 0 && actual_padding.padding_bytes_out > 0,
+            actual_padding.padding_packets_out > 4 && actual_padding.padding_bytes_out > 0,
             "bounded real SRTP padding must enter its own media accounting subset"
         );
+        let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+        let probe = rtc.direct_api().padding_status().unwrap();
+        assert_eq!(probe.sent_packets, 4);
+        assert_eq!(probe.status, str0m::PaddingStatus::Completed);
     }
     assert_eq!(
         actual_padding.padding_bytes_out, wire_padding.0,

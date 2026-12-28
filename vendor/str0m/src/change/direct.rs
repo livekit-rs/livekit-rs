@@ -137,6 +137,18 @@ impl<'a> DirectApi<'a> {
             .request_padding_burst(max_protected_bytes, duration, now, mid)
     }
 
+    /// Send a bounded burst of full 255-byte RTP padding packets. The packet
+    /// count is independent of extension lengths and the SRTP authentication tag.
+    pub fn request_probe_packets(
+        &mut self,
+        packets: u64,
+        duration: std::time::Duration,
+        now: std::time::Instant,
+        mid: Option<crate::rtp_::Mid>,
+    ) -> Result<u64, crate::PaddingRequestError> {
+        self.rtc.session.request_probe_packets(packets, duration, now, mid)
+    }
+
     /// Cancel only this active identity; repeated/old cancellation is a no-op.
     pub fn cancel_padding(&mut self, id: u64) -> bool {
         self.rtc.session.cancel_padding(id)

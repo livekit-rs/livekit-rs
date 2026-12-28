@@ -78,7 +78,7 @@ impl RtpHeader {
         ext_start + 4 + ext_len
     }
 
-    fn do_pad(buf: &mut [u8], from: usize, pad: usize) {
+    pub(crate) fn do_pad(buf: &mut [u8], from: usize, pad: usize) {
         assert!(pad <= 255);
 
         // set the padding bit
