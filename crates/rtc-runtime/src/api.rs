@@ -13,7 +13,7 @@ use crate::room_task::RoomInput;
 /// Server API failure, mapped by the adapter to its error envelope.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
-    /// Ordinary signalling owner error, not frontend typed InvalidArgument.
+    /// Owner-side limit refusal, typed InvalidArgument by the envelope (see `twirp/error.rs`).
     #[error("{0}")]
     MetadataLimit(String),
     #[error("{0}")]

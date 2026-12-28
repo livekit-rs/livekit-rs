@@ -391,7 +391,9 @@ fn key(name: &str) -> RoomKey {
 }
 fn room_error(error: ApiError) -> RpcError {
     let code = match &error {
-        ApiError::MetadataLimit(_) => "unknown",
+        // Same typing as the public envelope: upstream carries the owner-side limit refusals as
+        // psrpc InvalidArgument (`pkg/rtc/signalling/errors.go:25-29`).
+        ApiError::MetadataLimit(_) => "invalid_argument",
         ApiError::NotFound(_) => "not_found",
         ApiError::Unavailable(_) => "unavailable",
         ApiError::FailedPrecondition(_) => "failed_precondition",

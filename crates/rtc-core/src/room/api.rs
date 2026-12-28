@@ -12,7 +12,9 @@ use crate::session::RequestOutcome;
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OpError {
     /// Owner-side metadata validation rejected an existing participant update.
-    /// Fixed signalling errors are ordinary errors, independent of HTTP preflight.
+    /// Upstream types these refusals InvalidArgument regardless of entry point: the plain
+    /// `fmt.Errorf` from `pkg/rtc/participant.go:105` is converted back with
+    /// `psrpc.NewError(psrpc.InvalidArgument, err)` at `pkg/service/roommanager.go:917-923`.
     #[error("{0}")]
     MetadataLimit(&'static str),
     #[error("{0}")]
@@ -146,12 +148,20 @@ impl Room {
                 "metadata size exceeds limits",
                 "exceeds metadata size limit",
             ))
-        } else if self.policy.max_attributes_size.is_some_and(|max| general_size > max) {
+        } else if self
+            .policy
+            .max_attributes_size
+            .is_some_and(|max| general_size > max)
+        {
             Some((
                 "attributes size exceeds limits",
                 "exceeds attributes size limit",
             ))
-        } else if self.policy.max_lk_attributes_size.is_some_and(|max| lk_size > max) {
+        } else if self
+            .policy
+            .max_lk_attributes_size
+            .is_some_and(|max| lk_size > max)
+        {
             Some((
                 "attributes size exceeds limits: lk. attributes",
                 "exceeds lk. attributes size limit",

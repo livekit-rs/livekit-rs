@@ -175,7 +175,9 @@ impl From<PermissionDenied> for TwirpError {
 impl From<ApiError> for TwirpError {
     fn from(e: ApiError) -> Self {
         match e {
-            ApiError::MetadataLimit(m) => Self::new(Code::Unknown, m),
+            // RoomManager.UpdateParticipant returns psrpc InvalidArgument, including
+            // wrapped lk. attribute errors. Only frontend validation adds argument metadata.
+            ApiError::MetadataLimit(m) => Self::new(Code::InvalidArgument, m),
             ApiError::NotFound(m) => Self::new(Code::NotFound, m),
             ApiError::Unavailable(m) => Self::new(Code::Unavailable, m),
             ApiError::FailedPrecondition(m) => Self::new(Code::FailedPrecondition, m),
@@ -279,6 +281,26 @@ mod tests {
         assert_eq!(e.status().as_u16(), 400);
     }
 
+    /// Owner-side limit refusals answer 400 `invalid_argument` with the bare psrpc text; measured on the
+    /// sealed v1.14.1 binary (u1i batch `out/attr-merge-fixed.json`, go1141 wide/tight/join legs).
+    #[test]
+    fn owner_limit_refusals_type_invalid_argument() {
+        for msg in [
+            "name length exceeds limits",
+            "metadata size exceeds limits",
+            "attributes size exceeds limits",
+            "attributes size exceeds limits: lk. attributes",
+        ] {
+            let e: TwirpError = ApiError::MetadataLimit(msg.into()).into();
+            assert_eq!((e.code, e.status().as_u16()), (Code::InvalidArgument, 400));
+            assert_eq!(
+                String::from_utf8(e.to_json()).unwrap(),
+                format!(r#"{{"code":"invalid_argument","msg":"{msg}"}}"#)
+            );
+            assert!(e.meta.is_empty(), "psrpc refusals carry no twirp meta");
+        }
+    }
+
     #[test]
     fn quoting() {
         assert_eq!(go_quote("a\"b\\c\n"), r#""a\"b\\c\n""#);
@@ -289,9 +311,11 @@ mod tests {
 #[cfg(test)]
 mod actual_owner_metadata_error_oracle {
     use super::*;
+    // Supply rows from the Go server under comparison. Older Go builds
+    // using plain errors report unknown and will fail this comparison.
     #[test]
     #[ignore = "actual fixed Go signalling errors through xtwirp.ToError; OWNER_METADATA_GO_RESULTS"]
-    fn ordinary_owner_metadata_errors_keep_actual_go_unknown_origin() {
+    fn owner_metadata_errors_match_go_conversion() {
         let output = std::fs::read_to_string(
             std::env::var("OWNER_METADATA_GO_RESULTS").expect("actual Go JSONL"),
         )
