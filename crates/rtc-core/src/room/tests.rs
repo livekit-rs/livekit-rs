@@ -3432,6 +3432,42 @@ fn admin_update_participant_fans_out_per_field_and_keeps_permission_work_in_setp
 }
 
 #[test]
+fn subscription_capacity_released_by_publisher_change() {
+    for revoke in [false, true] {
+        let (mut room, now) = room();
+        Arc::make_mut(&mut room.policy).subscription_limit_video = Some(1);
+        let mut publish = |name: &str| {
+            let owner = room.join(params(name, 17, true), now).unwrap();
+            let transport = room.participants[&owner.sid].primary;
+            let track =
+                video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+            (owner.sid, track)
+        };
+        let (owner, first) = publish("first");
+        let (_, second) = publish("second");
+        let mut join = params("viewer", 17, true);
+        join.auto_subscribe = false;
+        let sid = room.join(join, now).unwrap().sid;
+        room.subscribe(&sid, &first, now);
+        room.subscribe(&sid, &second, now);
+        assert!(!room.participants[&sid].subscriptions[&second].requested);
+        if revoke {
+            room.set_subscription_permission(
+                &owner,
+                SubscriptionPermission {
+                    all_participants: false,
+                    track_permissions: vec![],
+                },
+                now,
+            );
+        } else {
+            room.unpublish_track(&owner, &first, true, TrackClose::Announce, now);
+        }
+        assert!(room.participants[&sid].subscriptions[&second].requested);
+    }
+}
+
+#[test]
 fn policy_subscription_limits_apply_to_real_audio_and_video_publications() {
     for (kind, source, mime) in [
         (TrackKind::Audio, TrackSource::Microphone, "audio/opus"),
@@ -3476,28 +3512,52 @@ fn policy_subscription_limits_apply_to_real_audio_and_video_publications() {
             room.take_effects();
             let bob = room.join(params("bob", 17, true), now).unwrap();
             let effects = room.take_effects();
-            assert_eq!(
-                effects
+            let expected = if limit == 0 { 2 } else { 1 };
+            let admitted: Vec<_> = effects
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::Media(MediaCommand::Subscribe(spec)) if spec.subscriber == bob.sid => {
+                        Some(spec.track_sid.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(admitted.len(), expected);
+            let signals = signals_to(&effects, &bob.sid);
+            assert!(
+                !signals
                     .iter()
-                    .filter(|e| matches!(e,
-                        Effect::Media(MediaCommand::Subscribe(spec)) if spec.subscriber == bob.sid
-                    ))
-                    .count(),
-                limit as usize
+                    .any(|s| matches!(s, SignalEvent::SubscriptionResponse { .. }))
             );
             assert_eq!(
-                signals_to(&effects, &bob.sid)
+                signals
                     .iter()
-                    .filter(|s| matches!(
-                        s,
-                        SignalEvent::SubscriptionResponse {
-                            error: SubscriptionError::Unknown,
-                            ..
-                        }
-                    ))
+                    .filter(|s| matches!(s, SignalEvent::SubscriptionPermissionUpdate { .. }))
                     .count(),
-                2 - limit as usize
+                expected
             );
+            if limit == 1 {
+                let waiting = room.participants[&bob.sid]
+                    .subscriptions
+                    .iter()
+                    .find(|(_, sub)| sub.desired && !sub.requested)
+                    .map(|(id, _)| id.clone())
+                    .unwrap();
+                room.unsubscribe(&bob.sid, &admitted[0], now);
+                room.subscribe(&bob.sid, &waiting, now);
+                assert!(!room.participants[&bob.sid].subscriptions[&waiting].requested);
+                room.handle_media_event(
+                    MediaEvent::SubscriptionRemoved {
+                        subscriber: bob.sid.clone(),
+                        track_sid: admitted[0].clone(),
+                    },
+                    now,
+                );
+                assert!(room.participants[&bob.sid].subscriptions[&waiting].requested);
+                assert!(room.take_effects().iter().any(|e| matches!(
+                    e, Effect::Media(MediaCommand::Subscribe(spec)) if spec.track_sid == waiting
+                )));
+            }
         }
     }
 }

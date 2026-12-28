@@ -88,16 +88,7 @@ impl Room {
                 entry.desired_since = Some(now);
             }
         }
-        self.resolve_subscription_with_limit(sid, track_sid, now, true);
-    }
-
-    pub(super) fn resolve_subscription(
-        &mut self,
-        sid: &ParticipantSid,
-        track_sid: &TrackSid,
-        now: Instant,
-    ) {
-        self.resolve_subscription_with_limit(sid, track_sid, now, false);
+        self.resolve_subscription(sid, track_sid, now);
     }
 
     /// Go `Room.IsParticipantExemptFromTrackPermissionsRestrictions`
@@ -107,12 +98,11 @@ impl Room {
         self.participants.get(sid).is_some_and(|p| p.is_recorder())
     }
 
-    fn resolve_subscription_with_limit(
+    pub(super) fn resolve_subscription(
         &mut self,
         sid: &ParticipantSid,
         track_sid: &TrackSid,
         now: Instant,
-        report_limit: bool,
     ) {
         if let Some(sub) = self
             .participants
@@ -182,6 +172,11 @@ impl Room {
             return;
         }
 
+        // Go retries capacity failures silently, before reporting publisher permission.
+        if !self.within_subscription_limits(sid, track_sid) {
+            return;
+        }
+
         // Go `IsParticipantExemptFromTrackPermissionsRestrictions` (room.go:2207-2211) is
         // OR-ed into `res.HasPermission` by both resolvers (room.go:734, :758): an
         // egress/recorder subscriber bypasses the publisher's list because auto-egress has
@@ -189,21 +184,6 @@ impl Room {
         let allowed = self.media_permission(&publisher, track_sid, sid, &subscriber_identity);
         self.report_permission(sid, &publisher, track_sid, allowed);
         if !allowed {
-            return;
-        }
-
-        if !self.within_subscription_limits(sid, track_sid) {
-            // Source periodic retries do not emit a public error for capacity.
-            // Retain the existing explicit-request response outside this slice.
-            if report_limit {
-                self.signal(
-                    sid,
-                    SignalEvent::SubscriptionResponse {
-                        track_sid: track_sid.clone(),
-                        error: SubscriptionError::Unknown,
-                    },
-                );
-            }
             return;
         }
 
@@ -411,6 +391,9 @@ impl Room {
         } else {
             self.cleanup_subscription(sid, track_sid, now);
         }
+        if let Some(&kind) = self.track_kinds.get(track_sid) {
+            self.retry_capacity_waiters(sid, kind, now);
+        }
     }
 
     /// First resolution always reports; afterwards only changes (§5).
@@ -444,37 +427,72 @@ impl Room {
         }
     }
 
+    fn subscription_limit(&self, kind: TrackKind) -> Option<u32> {
+        match kind {
+            TrackKind::Video => self.policy.subscription_limit_video,
+            TrackKind::Audio => self.policy.subscription_limit_audio,
+            _ => None,
+        }
+        .filter(|&limit| limit > 0)
+    }
+
     fn within_subscription_limits(&self, sid: &ParticipantSid, track_sid: &TrackSid) -> bool {
+        let Some(&kind) = self.track_kinds.get(track_sid) else {
+            return true;
+        };
+        let Some(limit) = self.subscription_limit(kind) else {
+            return true;
+        };
         let Some(p) = self.participants.get(sid) else {
             return false;
         };
-        let kind = self
-            .track_owner
-            .get(track_sid)
-            .and_then(|o| self.participants.get(o))
-            .and_then(|o| o.published(track_sid))
-            .map(|t| t.kind);
-        let limit = match kind {
-            Some(TrackKind::Video) => self.policy.subscription_limit_video,
-            Some(TrackKind::Audio) => self.policy.subscription_limit_audio,
-            _ => None,
-        };
-        let Some(limit) = limit else { return true };
+        // A closing downtrack occupies its slot until the media layer confirms removal.
         let count = p
             .subscriptions
             .iter()
-            .filter(|(t, s)| {
-                s.requested
-                    && self
-                        .track_owner
-                        .get(*t)
-                        .and_then(|o| self.participants.get(o))
-                        .and_then(|o| o.published(t))
-                        .map(|tr| tr.kind)
-                        == kind
+            .filter(|(id, sub)| {
+                (sub.requested || sub.closing) && self.track_kinds.get(*id) == Some(&kind)
             })
             .count();
-        (count as u32) < limit
+        count < limit as usize
+    }
+
+    pub(super) fn retry_capacity_waiters(
+        &mut self,
+        sid: &ParticipantSid,
+        kind: TrackKind,
+        now: Instant,
+    ) {
+        if self.subscription_limit(kind).is_none() {
+            return;
+        }
+        let Some(p) = self.participants.get(sid) else {
+            return;
+        };
+        if p.capabilities.one_shot || p.is_disconnected() || !p.info.permission.can_subscribe {
+            return;
+        }
+        let pending: Vec<_> = p
+            .subscriptions
+            .iter()
+            .filter(|(id, sub)| {
+                sub.desired
+                    && !sub.requested
+                    && !sub.closing
+                    && self.track_kinds.get(*id) == Some(&kind)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in pending {
+            self.resolve_subscription(sid, &id, now);
+            if self.participants[sid]
+                .subscriptions
+                .get(&id)
+                .is_some_and(|s| s.requested)
+            {
+                break;
+            }
+        }
     }
 
     /// Publisher replaced its subscription permission: revoke or grant.
@@ -548,6 +566,9 @@ impl Room {
                         s.prepared = false;
                     }
                     self.report_permission(sub_sid, publisher, &track, false);
+                    if let Some(&kind) = self.track_kinds.get(&track) {
+                        self.retry_capacity_waiters(sub_sid, kind, now);
+                    }
                 } else if !requested && allowed {
                     self.resolve_subscription(sub_sid, &track, now);
                 }

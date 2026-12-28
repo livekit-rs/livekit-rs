@@ -956,8 +956,12 @@ impl Room {
         self.media(MediaCommand::UnpublishTrack {
             track_sid: track_sid.clone(),
         });
-        for p in self.participants.values_mut() {
+        let mut released = Vec::new();
+        for (subscriber, p) in &mut self.participants {
             if let Some(sub) = p.subscriptions.get_mut(track_sid) {
+                if sub.requested || sub.closing {
+                    released.push(subscriber.clone());
+                }
                 if sub.desired && !sub.event_reported {
                     self.lifecycle.track_subscribe_cancels += 1;
                     sub.event_reported = true;
@@ -966,6 +970,9 @@ impl Room {
                 sub.bound = false;
                 sub.prepared = false;
             }
+        }
+        for subscriber in released {
+            self.retry_capacity_waiters(&subscriber, track.kind, now);
         }
         if server_initiated {
             if supports_unpublish {
