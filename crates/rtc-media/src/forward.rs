@@ -1948,6 +1948,7 @@ impl MediaEngine {
                 tracing::debug!(transport = %tid, "early warning cleared: no hold to release");
             }
             if change.to == CongestionState::Congested {
+                send_side.clear_media_boosts();
                 if send_side.probe_cluster_id() != crate::send_side_bwe::PROBE_CLUSTER_ID_INVALID {
                     if !send_side.probe_congesting() {
                         send_side.note_probe_congesting();
@@ -2297,7 +2298,8 @@ impl MediaEngine {
         };
         if !retain_grants
             && t.has_bwe
-            && let Some(remote) = &mut t.remote_feedback
+            && (t.remote_feedback.is_some()
+                || t.send_side.as_ref().is_some_and(|s| s.probes_with_media()))
         {
             let demands: Vec<_> = video
                 .iter()
@@ -2318,8 +2320,13 @@ impl MediaEngine {
                 .collect();
             if demands.len() == plan.caps.len() {
                 let grants: Vec<_> = (0..plan.caps.len()).map(|k| plan.grant(k)).collect();
-                let grants =
-                    remote.media_caps(&demands, &grants, connected, t.bw_override_bps > 0, now);
+                let grants = if let Some(remote) = &mut t.remote_feedback {
+                    remote.media_caps(&demands, &grants, connected, t.bw_override_bps > 0, now)
+                } else if let Some(send_side) = &mut t.send_side {
+                    send_side.media_caps(&demands, &grants, connected, t.bw_override_bps > 0, now)
+                } else {
+                    grants
+                };
                 plan = allocator::plan_for_grants(capacity, &tracks, audio_count, &grants);
             }
         }

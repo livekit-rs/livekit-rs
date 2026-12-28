@@ -397,6 +397,7 @@ fn twcc_report(report: &TwccReport) -> TwccFeedbackReport {
 struct AllocatorKnobs {
     /// `ProbeMode == "media"`: boost-and-reset instead of a padding cluster.
     probe_with_media: bool,
+    probe_with_padding: bool,
     /// `ProbeOveragePct`, applied as Go's integer `/100` after the multiply.
     probe_overage_pct: i64,
     /// `ProbeMinBps`, the floor of `max(overage, floor)`.
@@ -409,6 +410,7 @@ impl AllocatorKnobs {
     fn from_config(config: &StreamAllocatorConfig) -> Self {
         Self {
             probe_with_media: config.probe_mode == "media",
+            probe_with_padding: config.probe_mode == "padding",
             probe_overage_pct: config.probe_overage_pct,
             probe_min_bps: config.probe_min_bps,
             paused_min_wait: config
@@ -444,7 +446,7 @@ pub(crate) struct ProbePing {
     /// A non-congesting finalization happened, so Go runs
     /// `maybeBoostDeficientTracks` and `adjustState`: reallocate.
     pub reallocate: bool,
-    /// `maybeProbeWithMedia` boosted a track and reset the estimator.
+    /// Request one media step from the track allocator.
     pub media_boost: bool,
     /// The estimator was reset by the paused reset.
     pub bwe_reset: bool,
@@ -501,6 +503,8 @@ pub(crate) struct SendSideBwe {
     prober_sleep: Option<PolicyDuration>,
     /// The `StreamAllocatorConfig` values `maybeProbe` and the paused reset read.
     allocator: AllocatorKnobs,
+    media_targets: std::collections::HashMap<str0m::media::Mid, crate::allocator::LayerGrant>,
+    media_requested: bool,
     /// `StreamAllocator.nextHigherTransition` input: the bandwidth delta of the
     /// deficient track farthest from its desired layer, refreshed by the
     /// allocation pass that owns the layer costs.
@@ -552,6 +556,8 @@ impl SendSideBwe {
             prober: Prober::default(),
             prober_sleep: None,
             allocator: AllocatorKnobs::from_config(&config.stream_allocator),
+            media_targets: Default::default(),
+            media_requested: false,
             next_higher_delta_bps: 0,
             expected_usage_bps: 0,
             next_cluster_id: PROBE_CLUSTER_ID_INVALID,
@@ -934,6 +940,37 @@ impl SendSideBwe {
         ping
     }
 
+    pub(crate) fn probes_with_media(&self) -> bool {
+        self.allocator.probe_with_media
+    }
+
+    pub(crate) fn clear_media_boosts(&mut self) {
+        self.media_targets.clear();
+        self.media_requested = false;
+    }
+
+    pub(crate) fn media_caps(
+        &mut self,
+        demands: &[crate::feedback::MediaDemand],
+        grants: &[crate::allocator::LayerGrant],
+        connected: bool,
+        overridden: bool,
+        now: Instant,
+    ) -> Vec<crate::allocator::LayerGrant> {
+        let requested = std::mem::take(&mut self.media_requested);
+        let (result, boosted) = crate::feedback::media_grants(
+            &mut self.media_targets,
+            demands,
+            grants,
+            overridden,
+            requested && connected,
+        );
+        if boosted {
+            self.reset(now);
+        }
+        result
+    }
+
     /// `maybeProbe`: no probing under a channel override, none while the
     /// estimator cannot probe, then the configured mode.
     fn maybe_probe(
@@ -947,11 +984,11 @@ impl SendSideBwe {
             return;
         }
         if self.allocator.probe_with_media {
-            // `maybeProbeWithMedia` boosts the farthest deficient track with an
-            // infinite capacity and resets the estimator; the allocation pass
-            // owns the track side, so it is asked to run again.
-            self.detector.reset(at);
+            self.media_requested = true;
             ping.media_boost = true;
+            return;
+        }
+        if !self.allocator.probe_with_padding {
             return;
         }
         let delta = self.next_higher_delta_bps;
@@ -1591,6 +1628,44 @@ mod tests {
         assert_eq!(bwe.rtt(), detector::DEFAULT_RTT);
         bwe.update_rtt(detector::DEFAULT_RTT);
         assert_eq!(bwe.rtt(), detector::DEFAULT_RTT);
+    }
+
+    #[test]
+    fn media_boost_steps_once_per_ping_and_retains_the_grant_until_congestion() {
+        use crate::allocator::LayerGrant;
+        let now = Instant::now();
+        let mut cfg = CongestionControl::default();
+        cfg.stream_allocator.probe_mode = "media".into();
+        let mut bwe = SendSideBwe::new(&cfg, now);
+        let inputs = ProbeInputs {
+            allow_pause: true,
+            deficient: true,
+            override_active: false,
+            committed_bps: 100_000,
+        };
+        let at = now + Duration::from_millis(1);
+        let ping = bwe.periodic_ping(&inputs, at);
+        assert!(ping.media_boost && ping.actions.is_empty());
+        let demands = [crate::feedback::MediaDemand {
+            mid: str0m::media::Mid::new(),
+            desired: LayerGrant {
+                spatial: 0,
+                temporal: 2,
+            },
+            priority: 1,
+            exempt: false,
+            recovery: None,
+            rates: [[100_000, 180_000, 300_000, 0], [0; 4], [0; 4]],
+        }];
+        let base = [LayerGrant {
+            spatial: 0,
+            temporal: 0,
+        }];
+        let step = bwe.media_caps(&demands, &base, true, false, at);
+        assert_eq!(step[0].temporal, 1);
+        assert_eq!(bwe.media_caps(&demands, &base, true, false, at), step);
+        bwe.clear_media_boosts();
+        assert_eq!(bwe.media_caps(&demands, &base, true, false, at), base);
     }
 
     /// The vendor probe window can refuse a request (no keys, no sending media,

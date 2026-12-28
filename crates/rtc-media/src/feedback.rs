@@ -60,6 +60,81 @@ pub(crate) struct MediaDemand {
     pub rates: crate::allocator::CostMatrix,
     pub recovery: Option<crate::allocator::RecoveryTarget>,
 }
+
+/// Both BWE owners retain the probed cell until congestion or an override.
+/// Only the winning track advances and only a real advance resets BWE.
+pub(crate) fn media_grants(
+    targets: &mut HashMap<Mid, crate::allocator::LayerGrant>,
+    demands: &[MediaDemand],
+    grants: &[crate::allocator::LayerGrant],
+    overridden: bool,
+    can_boost: bool,
+) -> (Vec<crate::allocator::LayerGrant>, bool) {
+    let mut result = grants.to_vec();
+    targets.retain(|mid, _| demands.iter().any(|d| d.mid == *mid));
+    if overridden {
+        targets.clear();
+        return (result, false);
+    }
+    for ((d, grant), original) in demands.iter().zip(&mut result).zip(grants) {
+        if d.desired.spatial < 0 {
+            targets.remove(&d.mid);
+            continue;
+        }
+        if let Some(target) = targets.get_mut(&d.mid) {
+            // The remembered boost target cannot survive a subscriber that asked
+            // for less; `min` is per axis of the layer, not an ordering.
+            *target = crate::allocator::LayerGrant {
+                spatial: target.spatial.min(d.desired.spatial),
+                temporal: target.temporal.min(d.desired.temporal),
+            };
+            // Adopt the whole remembered layer pair, never one axis at a time: a
+            // grant mixed from two layers is a cell the source was never probed at.
+            if target.valid()
+                && d.rates[target.spatial as usize][target.temporal as usize] > 0
+                && !original.above(*target)
+            {
+                *grant = *target;
+            }
+        }
+    }
+    if !can_boost {
+        return (result, false);
+    }
+    let choice = demands
+        .iter()
+        .zip(&result)
+        .enumerate()
+        .filter_map(|(index, (d, grant))| {
+            let track = crate::allocator::AllocTrack {
+                priority: d.priority,
+                max_spatial: d.desired.spatial,
+                max_temporal: d.desired.temporal,
+                recovery: d.recovery,
+                bitrates: d.rates,
+                exempt: d.exempt,
+            };
+            if !crate::allocator::is_deficient(&track, *grant) {
+                return None;
+            }
+            let layer = crate::allocator::next_boost_layer(&d.rates, *grant, d.desired)?;
+            let distance = crate::allocator::recovery_distance(&track, *grant);
+            Some((d.priority, distance, index, layer))
+        })
+        .max_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| b.2.cmp(&a.2))
+        })
+        .map(|(_, _, index, layer)| (index, layer));
+    if let Some((index, layer)) = choice {
+        targets.insert(demands[index].mid, layer);
+        result[index] = layer;
+        return (result, true);
+    }
+    (result, false)
+}
+
 /// Distinct policy/feedback owner. Never routes default REMB through native validation.
 pub(crate) struct Feedback {
     mode: FeedbackMode,
@@ -447,70 +522,17 @@ impl Feedback {
         overridden: bool,
         now: Instant,
     ) -> Vec<crate::allocator::LayerGrant> {
-        let mut result = grants.to_vec();
         if self.allocator.probe_mode != "media" {
-            return result;
+            return grants.to_vec();
         }
-        self.media_targets
-            .retain(|mid, _| demands.iter().any(|d| d.mid == *mid));
-        if overridden {
-            self.media_targets.clear();
-            return result;
-        }
-        for ((d, grant), original) in demands.iter().zip(&mut result).zip(grants) {
-            if d.desired.spatial < 0 {
-                self.media_targets.remove(&d.mid);
-                continue;
-            }
-            if let Some(target) = self.media_targets.get_mut(&d.mid) {
-                // The remembered boost target cannot survive a subscriber that asked
-                // for less; `min` is per axis of the layer, not an ordering.
-                *target = crate::allocator::LayerGrant {
-                    spatial: target.spatial.min(d.desired.spatial),
-                    temporal: target.temporal.min(d.desired.temporal),
-                };
-                // Adopt the whole remembered layer pair, never one axis at a time: a
-                // grant mixed from two layers is a cell the source was never probed at.
-                if target.valid()
-                    && d.rates[target.spatial as usize][target.temporal as usize] > 0
-                    && !original.above(*target)
-                {
-                    *grant = *target;
-                }
-            }
-        }
-        if !connected || self.active.is_some() || !self.policy.can_probe(now) {
-            return result;
-        }
-        let choice = demands
-            .iter()
-            .zip(&result)
-            .enumerate()
-            .filter_map(|(index, (d, grant))| {
-                let track = crate::allocator::AllocTrack {
-                    priority: d.priority,
-                    max_spatial: d.desired.spatial,
-                    max_temporal: d.desired.temporal,
-                    recovery: d.recovery,
-                    bitrates: d.rates,
-                    exempt: d.exempt,
-                };
-                if !crate::allocator::is_deficient(&track, *grant) {
-                    return None;
-                }
-                let layer = crate::allocator::next_boost_layer(&d.rates, *grant, d.desired)?;
-                let distance = crate::allocator::recovery_distance(&track, *grant);
-                Some((d.priority, distance, index, layer))
-            })
-            .max_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.total_cmp(&b.1))
-                    .then_with(|| b.2.cmp(&a.2))
-            })
-            .map(|(_, _, index, layer)| (index, layer));
-        if let Some((index, layer)) = choice {
-            self.media_targets.insert(demands[index].mid, layer);
-            result[index] = layer;
+        let (result, boosted) = media_grants(
+            &mut self.media_targets,
+            demands,
+            grants,
+            overridden,
+            connected && self.active.is_none() && self.policy.can_probe(now),
+        );
+        if boosted {
             self.policy.reset(now);
         }
         result

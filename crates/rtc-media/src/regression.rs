@@ -2775,6 +2775,27 @@ fn peer_stats_native_cut_with_clean_stats_still_applies_allocation_immediately()
 }
 
 #[test]
+fn media_probe_resumes_a_paused_sender_without_a_capacity_commit() {
+    let now = Instant::now();
+    let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let mut cfg = engine.cfg.rtc.congestion_control.clone();
+    cfg.stream_allocator.probe_mode = "media".into();
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.send_side = Some(crate::send_side_bwe::SendSideBwe::new(&cfg, now));
+    t.spec.allow_pause = true;
+    t.committed_channel_capacity_bps = 71_111;
+    t.allocator_deficient = true;
+    engine.allocate_transport(tid, now);
+    assert!(engine.downs.get(di).unwrap().bw_paused);
+    engine.probe_ping(now + Duration::from_millis(1));
+    assert!(!engine.downs.get(di).unwrap().bw_paused);
+    let t = &engine.transports[&tid];
+    assert_eq!(t.allocated_bps, 500_000);
+    assert_eq!(t.committed_channel_capacity_bps, 71_111);
+    assert!(!t.allocator_deficient);
+}
+
+#[test]
 fn removing_video_updates_deficiency_and_usage_without_regranting() {
     let now = Instant::now();
     let (mut engine, tid, large, mut peer, _) = peer_stats_connected_fixture(now);
