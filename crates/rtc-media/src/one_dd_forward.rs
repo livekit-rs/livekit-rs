@@ -405,7 +405,7 @@ impl MediaEngine {
                     }
                     let previous = (down.current, down.forwarded_temporal_cap());
                     down.observe_reference_layer(spatial);
-                    down.commit_av1_packet_selection(spatial, output_temporal, cap);
+                    down.commit_one_dd_selection(spatial, output_temporal, cap);
                     changed |= previous != (down.current, down.forwarded_temporal_cap());
                     admissions.accepted(spatial, temporal, spatial);
                     fec_frame = Some(time.numer() as u32);

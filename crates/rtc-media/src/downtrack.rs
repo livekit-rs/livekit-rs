@@ -461,12 +461,40 @@ impl DownTrack {
         true
     }
 
+    fn simulcast_switch(&self, layer: i32, key: bool) -> Option<i32> {
+        // Go Simulcast.Select checks overshoot even when current == target.
+        // A returning RID's keyframe can precede its stream tracker activation.
+        if key
+            && self.target >= 0
+            && self.current > self.max_spatial
+            && (0..=self.max_spatial).contains(&layer)
+        {
+            return Some(layer);
+        }
+        switch_on_keyframe(self.current, self.target, layer, key)
+    }
+
+    fn commit_simulcast_layer(&mut self, layer: i32) {
+        if self.current > self.max_spatial && layer == self.max_spatial {
+            self.target = layer;
+        }
+        self.current = layer;
+        if self.current == self.target {
+            self.next_pli_at = None;
+        }
+    }
+
+    pub(crate) fn commit_one_dd_selection(&mut self, spatial: i32, temporal: u8, cap: u8) {
+        self.commit_simulcast_layer(spatial);
+        self.svc_temporal = temporal;
+        self.svc_temporal_target = cap;
+    }
+
     pub(crate) fn one_dd_spatial(&self, layer: i32, key: bool, _now: Instant) -> Option<i32> {
         if self.target < 0 {
             return None;
         }
-        let current =
-            switch_on_keyframe(self.current, self.target, layer, key).unwrap_or(self.current);
+        let current = self.simulcast_switch(layer, key).unwrap_or(self.current);
         (layer == current).then_some(layer)
     }
 
@@ -669,13 +697,10 @@ impl DownTrack {
             return Forward::Send { resumed: false };
         }
         let mut resumed = false;
-        if let Some(new) = switch_on_keyframe(self.current, self.target, layer, keyframe) {
+        if let Some(new) = self.simulcast_switch(layer, keyframe) {
             resumed = self.current < 0;
-            self.current = new;
+            self.commit_simulcast_layer(new);
             self.resync = true;
-            if self.current == self.target {
-                self.next_pli_at = None;
-            }
         }
         if layer != self.current {
             return Forward::Drop;
@@ -1676,6 +1701,24 @@ mod tests {
             66000,
             "resume anchors to latest forward output, not the late repair"
         );
+    }
+
+    #[test]
+    fn simulcast_exits_overshoot_before_the_tracker_marks_the_layer_active() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 1;
+        d.refresh_target([false, false, true], [true; 3]);
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: true });
+        assert_eq!(d.current, d.target);
+        assert_eq!(d.on_frame(1, false, now), Forward::Drop);
+        assert_eq!(d.one_dd_spatial(1, false, now), None);
+        assert_eq!(d.one_dd_spatial(0, true, now), Some(0));
+        assert_eq!(d.current, 2, "packet selection must wait for sender commit");
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
+        assert_eq!((d.current, d.target), (1, 1));
+        assert!(!d.wants_keyframe());
+        assert_eq!(d.on_frame(2, true, now), Forward::Drop);
     }
 
     #[test]
