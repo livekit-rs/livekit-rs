@@ -45,10 +45,18 @@ impl Enabled<'_> {
 }
 
 /// Configure the codec set of one transport. Starts from an empty codec list.
+///
+/// `one_shot` is the WHIP/one-shot signalling route, which Go keeps on the *publisher* direction
+/// config: `roommanager.go:472` calls `UpdatePublisherConfig(pi.UseSinglePeerConnection)` and
+/// `rtcservice.go:158-182` only raises that flag for a request carrying `join_request`, so a WHIP
+/// session — one PC, but not the consolidated one — gets `getPublisherConfig(false)`, whose video
+/// feedback list has no `goog-remb` (`pkg/rtc/config.go:209-220`). Only the consolidated
+/// (`join_request`) union PC gets the `consolidated` arm with REMB (`:154-186`).
 pub(crate) fn configure_codecs(
     cfg: RtcConfig,
     enabled_codecs: &[CodecSpec],
     role: PcRole,
+    one_shot: bool,
     _client_supports_red: bool,
 ) -> RtcConfig {
     let en = Enabled(enabled_codecs);
@@ -150,7 +158,7 @@ pub(crate) fn configure_codecs(
                 // transport-cc stays on everywhere: str0m's send-side BWE needs TWCC
                 // feedback (deviation: upstream subscriber default is REMB-only).
                 p.set_fb_transport_cc(true);
-                p.set_fb_remb(role != PcRole::Publisher);
+                p.set_fb_remb(role != PcRole::Publisher && !one_shot);
             } else if codec == Codec::Opus {
                 p.set_fb_nack(true);
                 p.set_fb_transport_cc(true);
@@ -269,6 +277,52 @@ mod tests {
         assert!(!en.h264_exact(0x4d001f, 0));
     }
 
+    /// Go's per-direction feedback tables (`pkg/rtc/config.go:150-220`): the publisher table has no
+    /// `goog-remb`, and a WHIP session runs a single PC without being the *consolidated* one —
+    /// `roommanager.go:472` passes `pi.UseSinglePeerConnection`, which `rtcservice.go:158-182` only
+    /// raises for a request that carries `join_request`.
+    #[test]
+    fn video_remb_follows_the_consolidated_pc_not_the_pc_count() {
+        let enabled = [
+            spec("video/VP8", ""),
+            spec("video/rtx", ""),
+            spec("audio/opus", ""),
+            spec("audio/red", ""),
+        ];
+        for (role, one_shot, remb) in [
+            (PcRole::Publisher, false, false),
+            (PcRole::Publisher, true, false),
+            (PcRole::Single, true, false),
+            (PcRole::Single, false, true),
+            (PcRole::Subscriber, false, true),
+        ] {
+            let mut cfg = configure_codecs(str0m::Rtc::builder(), &enabled, role, one_shot, false);
+            let video = cfg
+                .codec_config()
+                .iter()
+                .find(|p| p.spec().codec == Codec::Vp8)
+                .expect("VP8 registered");
+            assert_eq!(
+                video.fb_remb(),
+                remb,
+                "{role:?} one_shot={one_shot} must follow Go's direction table"
+            );
+            assert!(
+                video.fb_nack() && video.fb_fir() && video.fb_pli() && video.fb_transport_cc(),
+                "{role:?} keeps the rest of the table"
+            );
+            let opus = cfg
+                .codec_config()
+                .iter()
+                .find(|p| p.spec().codec == Codec::Opus)
+                .expect("Opus registered");
+            assert!(
+                opus.fb_nack() && !opus.fb_remb() && !opus.fb_fir() && !opus.fb_pli(),
+                "audio's list is `rtcpFeedback.Audio`, nack only, in both publisher arms"
+            );
+        }
+    }
+
     #[test]
     fn dynacast_names() {
         assert_eq!(dynacast_codec_name("video/VP8"), "vp8");
@@ -338,7 +392,7 @@ mod red_registration_source_tests {
                         })
                         .collect::<Vec<_>>();
                     let mut cfg =
-                        configure_codecs(str0m::Rtc::builder(), &enabled, role, supports_red);
+                        configure_codecs(str0m::Rtc::builder(), &enabled, role, false, supports_red);
                     let observed = cfg
                         .codec_config()
                         .iter()

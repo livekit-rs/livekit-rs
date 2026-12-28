@@ -467,11 +467,18 @@ impl MediaEngine {
             cfg,
             &self.cfg.enabled_codecs,
             spec.role,
+            spec.one_shot,
             spec.client_supports_red,
         );
         cfg = codecs::configure_extensions(
             cfg,
-            spec.role,
+            // WHIP uses Go's publisher extension table even on a bidirectional PC.
+            // Keep the actual role for routing and sender initialization below.
+            if spec.one_shot {
+                PcRole::Publisher
+            } else {
+                spec.role
+            },
             spec.effective_playout_delay(self.cfg.playout_delay)
                 .is_some(),
         );
