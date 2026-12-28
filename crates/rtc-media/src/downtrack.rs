@@ -464,9 +464,19 @@ impl DownTrack {
 
     /// Recompute the target from availability. Returns true when it changed.
     pub(crate) fn refresh_target(&mut self, available: [bool; 3], configured: [bool; 3]) -> bool {
+        let max = self.effective_max();
         let t = if self.is_video() {
-            select_target(self.effective_max(), available, configured)
-        } else if self.effective_max() < 0 {
+            // AllocateOptimal keeps the locked layer on a dry feed. A
+            // configured but silent higher RID is not a switch request.
+            if (0..=max).contains(&self.current)
+                && configured[self.current as usize]
+                && !(0..3).any(|i| configured[i] && available[i])
+            {
+                self.current
+            } else {
+                select_target(max, available, configured)
+            }
+        } else if max < 0 {
             INVALID_SPATIAL
         } else {
             0
@@ -477,6 +487,8 @@ impl DownTrack {
         self.target = t;
         if t < 0 {
             self.stop_forwarding();
+        } else if t == self.current {
+            self.next_pli_at = None;
         }
         true
     }
@@ -1906,6 +1918,28 @@ mod tests {
         d.set_pub_muted(false, now);
         d.pause_video(true, &mut events);
         assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn dry_feed_cancels_pending_upgrade_until_high_rid_returns() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 2;
+        let both = [true, false, true];
+        d.refresh_target(both, both);
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: true });
+        assert_eq!(d.target, 2);
+        d.next_pli_at = Some(now);
+        assert!(d.refresh_target([false; 3], both));
+        assert_eq!((d.current, d.target, d.next_pli_at), (0, 0, None));
+        assert_eq!(d.on_frame(0, false, now), Forward::Send { resumed: false });
+        assert!(d.refresh_target(both, both));
+        assert!(d.wants_keyframe());
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: false });
+        assert_eq!(d.current, 2);
+        d.alloc_cap = INVALID_SPATIAL;
+        assert!(d.refresh_target([false; 3], both));
+        assert_eq!(d.current, INVALID_SPATIAL);
     }
 
     #[test]
