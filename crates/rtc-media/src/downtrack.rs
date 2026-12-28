@@ -652,10 +652,13 @@ impl DownTrack {
     }
 
     fn current_temporal(&self, up: &UpTrack) -> Option<u8> {
-        if let Some(temporal) = self.one_dd.current_temporal() {
+        let vp8 = up.mime.eq_ignore_ascii_case("video/vp8");
+        if let Some(temporal) = self.one_dd.current_temporal()
+            && (!vp8 || up.one_dd.engaged(self.current as usize))
+        {
             return Some(temporal);
         }
-        if up.mime.eq_ignore_ascii_case("video/vp8") {
+        if vp8 {
             Some(self.vp8_temporal)
         } else if up.svc || up.mime.eq_ignore_ascii_case("video/av1") {
             Some(self.svc_temporal)

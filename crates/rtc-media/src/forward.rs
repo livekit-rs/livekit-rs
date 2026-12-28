@@ -641,7 +641,7 @@ impl MediaEngine {
         };
         if matches!(
             data.params.spec().codec,
-            str0m::format::Codec::Av1 | str0m::format::Codec::Vp9
+            str0m::format::Codec::Av1 | str0m::format::Codec::Vp9 | str0m::format::Codec::Vp8
         ) && self.ups.get(ui).is_some_and(|up| {
             up.mime
                 .eq_ignore_ascii_case(codecs::mime_of(data.params.spec().codec))

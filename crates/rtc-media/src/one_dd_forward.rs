@@ -23,15 +23,18 @@ struct Encoding {
 }
 
 #[derive(Default)]
-pub(crate) struct Sources([Option<Box<Encoding>>; 3]);
+pub(crate) struct Sources {
+    encodings: [Option<Box<Encoding>>; 3],
+    vp8_frame_source: [Option<u64>; 3],
+}
 
 impl Sources {
     pub fn engaged(&self, layer: usize) -> bool {
-        self.0.get(layer).is_some_and(Option::is_some)
+        self.encodings.get(layer).is_some_and(Option::is_some)
     }
 
     pub fn report(&mut self, layer: usize, report: SenderInfo) {
-        if let Some(encoding) = self.0.get_mut(layer).and_then(Option::as_mut)
+        if let Some(encoding) = self.encodings.get_mut(layer).and_then(Option::as_mut)
             && encoding.ssrc == *report.ssrc
         {
             encoding.report = Some(report);
@@ -39,7 +42,10 @@ impl Sources {
     }
 
     pub(crate) fn get_report(&self, layer: i32) -> Option<SenderInfo> {
-        self.0.get(usize::try_from(layer).ok()?)?.as_ref()?.report
+        self.encodings
+            .get(usize::try_from(layer).ok()?)?
+            .as_ref()?
+            .report
     }
 
     fn observe(
@@ -55,7 +61,7 @@ impl Sources {
             codec,
             negotiated: configured,
         } = pipeline;
-        let slot = self.0.get_mut(layer)?;
+        let slot = self.encodings.get_mut(layer)?;
         let ssrc = *data.packet.header.ssrc;
         if slot
             .as_ref()
@@ -95,11 +101,13 @@ impl Sources {
             !packet.payload.is_empty(),
         );
         let parsed = if input == Input::Descriptor {
-            Some(
-                encoding
-                    .parser
-                    .parse_with_recovery(&packet.header.ext_vals, sequence, now, restart, seed)?,
-            )
+            Some(encoding.parser.parse_with_recovery(
+                &packet.header.ext_vals,
+                sequence,
+                now,
+                restart,
+                seed,
+            )?)
         } else {
             None
         };
@@ -120,6 +128,59 @@ fn reference_timestamp(input: u32, reference: SenderInfo, target: SenderInfo) ->
 }
 
 impl MediaEngine {
+    pub(crate) fn on_vp8_dd_packet(&mut self, tid: TransportId, data: &MediaPacket, now: Instant) {
+        let Some(&ui) = self.up_by_mid.get(&(tid, data.mid)) else {
+            return;
+        };
+        let negotiated = self.dependency_descriptor_negotiated(tid, data.mid);
+        let Some(up) = self.ups.get_mut(ui) else {
+            return;
+        };
+        let layer = up.tracker_spatial(data.rid) as usize;
+        let payload = &data.packet.payload;
+        if payload.is_empty() {
+            if !up.one_dd.engaged(layer) {
+                return;
+            }
+        } else {
+            // Picture IDs require the existing VP8 payload rewriter. Missing
+            // DD retires descriptor selection for this encoding's lifetime.
+            let picture_id =
+                payload[0] & 0x80 != 0 && payload.get(1).is_some_and(|b| b & 0x80 != 0);
+            if !negotiated
+                || picture_id
+                || data
+                    .packet
+                    .header
+                    .ext_vals
+                    .user_values
+                    .get::<crate::av1::RawDescriptor>()
+                    .is_none()
+                || up.one_dd.vp8_frame_source[layer] == Some(data.source_id)
+            {
+                up.one_dd.vp8_frame_source[layer] = Some(data.source_id);
+                up.one_dd.encodings[layer] = None;
+                return;
+            }
+            self.codec_receiver_started(ui, "video/VP8", now);
+            if self.codec_receiver_unavailable(ui) {
+                return;
+            }
+            self.select_codec_receivers(ui, now);
+        }
+        self.on_one_dd_packet(
+            ui,
+            tid,
+            layer,
+            data,
+            DdPipeline {
+                codec: Codec::Vp8,
+                negotiated,
+            },
+            now,
+        );
+    }
+
     pub(crate) fn on_one_dd_packet(
         &mut self,
         ui: usize,
@@ -137,6 +198,7 @@ impl MediaEngine {
         let packet = &data.packet;
         let blank = packet.payload.is_empty();
         let key = match codec {
+            Codec::Vp8 => str0m::format::detect_vp8_keyframe(&packet.payload),
             Codec::Vp9 => crate::dd_fallback::vp9_key(&packet.payload),
             Codec::Av1 => crate::dd_fallback::av1_key(&packet.payload),
             _ => false,

@@ -1,4 +1,4 @@
-//! Authenticated VP9 dependency descriptor publication through the production engine and rate observer.
+//! Authenticated VP8/VP9 dependency descriptor publication through the production engine and rate observer.
 use super::vp9_dd_original_packets::SourceDd;
 use super::*;
 use rtc_core::media_api::{MediaCommand, PublishedTrackSpec};
@@ -12,6 +12,7 @@ use str0m::{Candidate, Input, Output};
 enum ReportProfile {
     Spatial,
     OneEncoding,
+    Vp8Dd,
     AssembledVp9,
     UnassembledVp9,
     MissingDd,
@@ -30,7 +31,9 @@ fn report_after(
     let assembled = unassembled || profile == ReportProfile::AssembledVp9;
     let missing_dd = profile == ReportProfile::MissingDd;
     let two_fragments = assembled || missing_dd;
-    let one = assembled || profile == ReportProfile::OneEncoding;
+    let vp8 = profile == ReportProfile::Vp8Dd;
+    let mime = if vp8 { "video/VP8" } else { "video/VP9" };
+    let one = assembled || profile == ReportProfile::OneEncoding || vp8;
     let pause_resume = profile == ReportProfile::PauseResume;
     let mixed = profile == ReportProfile::MixedRepair;
     let temporal = match profile {
@@ -39,7 +42,7 @@ fn report_after(
         _ => None,
     };
     engine.cfg.enabled_codecs = vec![CodecSpec {
-        mime: "video/VP9".into(),
+        mime: mime.into(),
         fmtp_line: String::new(),
     }];
     let queue = RoutedPacketQueue::default();
@@ -82,7 +85,7 @@ fn report_after(
                 })
                 .collect(),
                 codecs: vec![rtc_core::model::TrackCodec {
-                    mime_type: "video/VP9".into(),
+                    mime_type: mime.into(),
                     layer_mode: if one {
                         rtc_core::model::VideoLayerMode::OneSpatialLayerPerStream
                     } else {
@@ -105,7 +108,8 @@ fn report_after(
         .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
         .clear_codecs()
         .set_rtp_mode(true)
-        .enable_vp9(true);
+        .enable_vp8(vp8)
+        .enable_vp9(!vp8);
     let mut peer = if assembled {
         builder
     } else {
@@ -130,14 +134,14 @@ fn report_after(
     assert_eq!(engine.ups.get(ui).unwrap().spec.source, source);
     let mut first_frame = None;
     let mut first_bitrate = [None; 3];
-    let vp9 = peer
+    let codec = peer
         .codec_config()
         .params()
         .iter()
-        .find(|p| p.spec().codec == Codec::Vp9)
+        .find(|p| p.spec().codec == if vp8 { Codec::Vp8 } else { Codec::Vp9 })
         .unwrap();
-    let pt = vp9.pt();
-    let rtx = vp9.resend();
+    let pt = codec.pt();
+    let rtx = codec.resend();
     let mut wire_packets = Vec::new();
     let mut withheld = None;
     let mut repaired = None;
@@ -263,7 +267,11 @@ fn report_after(
                 }
                 let mut ext = str0m::rtp::ExtensionValues::default();
                 ext.user_values.set(crate::av1::RawDescriptor(raw.into()));
-                let mut payload = vec![0x9c, 0x81, seq as u8, 0x00, 0x34, 0x00];
+                let mut payload = if vp8 {
+                    vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
+                } else {
+                    vec![0x9c, 0x81, seq as u8, 0x00, 0x34, 0x00]
+                };
                 payload.resize(
                     if temporal.is_some() && seq == 2 {
                         140
@@ -393,7 +401,7 @@ fn report_after(
     }
     assert!(
         peer.is_connected() && first_frame.is_some(),
-        "real ICE/DTLS/SRTP did not produce a parsed VP9 DD packet"
+        "real ICE/DTLS/SRTP did not produce a parsed {mime} DD packet"
     );
     let up = engine.ups.get(ui).unwrap();
     if two_fragments {
@@ -634,6 +642,17 @@ fn actual_dd_mixed_padding_and_rtx_charge_only_logical_packets() {
     assert_eq!(
         report_after(engine, TrackSource::Camera, now, ReportProfile::MixedRepair),
         [Some(Duration::from_millis(500)), None, None],
+    );
+}
+
+#[test]
+fn vp8_stripped_payload_uses_authenticated_dd_packet_once() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)), None, None];
+    assert_eq!(
+        report_after(engine, TrackSource::Camera, now, ReportProfile::Vp8Dd),
+        [Some(Duration::from_millis(125)), None, None],
     );
 }
 

@@ -717,6 +717,9 @@ impl UpTrack {
     }
 
     pub(crate) fn one_dd_layer(&self, mime: &str, rid: Option<Rid>) -> Option<usize> {
+        if mime.eq_ignore_ascii_case("video/vp8") {
+            return Some(self.tracker_spatial(rid) as usize);
+        }
         use rtc_core::model::VideoLayerMode as Mode;
         if !matches!(
             self.declared_layer_mode(mime),
@@ -850,6 +853,9 @@ impl UpTrack {
     }
 
     pub(crate) fn rate_is_per_encoding(&self, rid: Option<Rid>) -> bool {
+        if self.mime.eq_ignore_ascii_case("video/vp8") {
+            return true;
+        }
         if let Some(codec) = self
             .spec
             .codecs

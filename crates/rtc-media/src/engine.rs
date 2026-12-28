@@ -581,7 +581,13 @@ impl MediaEngine {
         }
         rtc.set_ice_selected_receive_timeout(Some(Duration::from_secs(15)));
         rtc.set_video_packet_events(true);
-        rtc.set_all_video_packet_events(self.cfg.video.stream_trackers.uses_frame_tracking());
+        // VP8 publishers can strip PictureID/TID and carry temporal metadata
+        // solely in the authenticated dependency descriptor.
+        rtc.set_all_video_packet_events(
+            self.cfg.video.stream_trackers.uses_frame_tracking()
+                || matches!(spec.role, PcRole::Publisher | PcRole::Single)
+                    && enabled.iter().any(|c| c.mime.eq_ignore_ascii_case("video/VP8")),
+        );
         rtc.set_rtp_stream_restart_detection(rtc_cfg.enable_rtp_stream_restart_detection);
         rtc.set_forwarding_timing_enabled(rtc_cfg.forward_stats.is_some());
         // Pion RTCP readers unmarshal the entire authenticated compound before
@@ -1319,6 +1325,7 @@ impl MediaEngine {
                     && up.kind == rtc_core::model::TrackKind::Video
                 {
                     let key = match data.params.spec().codec {
+                        str0m::format::Codec::Vp8 => str0m::format::detect_vp8_keyframe(&data.packet.payload),
                         str0m::format::Codec::Vp9 => crate::dd_fallback::vp9_key(&data.packet.payload),
                         str0m::format::Codec::Av1 => crate::dd_fallback::av1_key(&data.packet.payload),
                         _ => false,
@@ -1347,6 +1354,7 @@ impl MediaEngine {
                     self.on_av1_packet(tid, data, now);
                 } else if data.params.spec().codec == str0m::format::Codec::Vp8 {
                     self.observe_temporal_packet(tid, &data);
+                    self.on_vp8_dd_packet(tid, &data, now);
                 }
                 // Descriptor-driven SVC can claim the tracker on this very
                 // packet. Its availability takes precedence over frame mode.
