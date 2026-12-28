@@ -445,6 +445,37 @@ impl Session {
         }
         self.remote_padding.start_burst(bytes, duration, now, mid)
     }
+    pub(crate) fn request_receiver_probe(
+        &mut self,
+        bytes: u64,
+        duration: Duration,
+        now: Instant,
+        mid: Option<Mid>,
+    ) -> Result<u64, crate::PaddingRequestError> {
+        use crate::remote_padding::{MAX_PROBE_RTX, Replay};
+        if bytes == 0 {
+            return Err(crate::PaddingRequestError::InvalidLimits);
+        }
+        if let Some(owner) = self.select_padding_source(mid, true)
+            && let Some(stream) = self.streams.stream_tx_by_midrid(owner)
+            && stream.rtx().is_some()
+            && let Some(pt) = stream.padding_pt()
+            && self.medias.iter().any(|m| m.mid() == owner.mid() && m.remote_rtx.contains(&pt))
+        {
+            let sequences = stream.recent_probe_sequences();
+            if !sequences.is_empty() {
+                let source = *stream.ssrc();
+                let ceiling = (sequences.len() * MAX_PROBE_RTX) as u64;
+                let id = self.request_padding_burst(ceiling, duration, now, Some(owner.mid()))?;
+                self.remote_padding.replay = Some(Replay { source, sequences, remaining: bytes });
+                return Ok(id);
+            }
+        }
+        // No negotiated RTX or the recent media has been evicted.
+        let packets = bytes.div_ceil(255 + 20).min(32_768);
+        self.request_probe_packets(packets, duration, now, mid)
+    }
+
     pub(crate) fn request_probe_packets(
         &mut self,
         packets: u64,
@@ -1988,7 +2019,17 @@ impl Session {
             && exts.id_of(Extension::TransportSequenceNumber).is_some();
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
-        let receipt = if independent_padding {
+        let replay = independent_padding && self.remote_padding.replay.is_some();
+        let receipt = if replay {
+            let batch = self.remote_padding.replay.as_mut()?;
+            if *stream.ssrc() != batch.source {
+                return None;
+            }
+            let original = batch.sequences.pop_front()?;
+            stream.poll_packet_inner(
+                now, exts, twcc, params, buf, None, Some(original.into()), Some(&media.remote_rtx),
+            )?
+        } else if independent_padding {
             let primary = self.remote_padding.is_burst() && (stream.rtx().is_none()
                 || !stream.padding_pt().is_some_and(|pt| media.remote_rtx.contains(&pt)));
             stream.poll_independent_padding(
@@ -1996,7 +2037,7 @@ impl Session {
             )?
         } else {
             let remote_rtx = (!media.remote_pts().is_empty()).then_some(media.remote_rtx.as_slice());
-            stream.poll_packet_inner(now, exts, twcc, params, buf, None, remote_rtx)?
+            stream.poll_packet_inner(now, exts, twcc, params, buf, None, None, remote_rtx)?
         };
 
         let PacketReceipt {
@@ -2047,7 +2088,7 @@ impl Session {
         let protected = srtp_tx.protect_rtp(buf, &header, *seq_no);
 
         if independent_padding
-            && (protected.len() > crate::remote_padding::MAX_PADDING_PACKET
+            && (protected.len() > self.remote_padding.packet_bound()
                 || protected.len() as u64 > self.remote_padding.remaining())
         {
             self.remote_padding
@@ -2097,6 +2138,15 @@ impl Session {
                 is_padding,
                 now,
             );
+        }
+
+        if replay {
+            if self.remote_feedback_enabled {
+                stream.mark_probe_rtx(plain_size);
+            }
+            if let Some(batch) = self.remote_padding.replay.as_mut() {
+                batch.remaining = batch.remaining.saturating_sub(plain_size as u64);
+            }
         }
 
         // Validation budgets and measures the same actually protected datagram

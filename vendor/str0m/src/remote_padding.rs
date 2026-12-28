@@ -79,10 +79,19 @@ pub struct PaddingObservation {
 }
 
 pub(crate) const MAX_PADDING_PACKET: usize = 512;
+pub(crate) const MAX_PROBE_RTX: usize = crate::io::DATAGRAM_MAX_PACKET_SIZE + 16;
+
+#[derive(Debug)]
+pub(crate) struct Replay {
+    pub source: u32,
+    pub sequences: std::collections::VecDeque<u64>,
+    pub remaining: u64,
+}
 #[derive(Debug, Default)]
 pub(crate) struct PaddingExecutor {
     next_id: u64,
     pub(crate) packet_limit: Option<u64>,
+    pub(crate) replay: Option<Replay>,
     observation: Option<PaddingObservation>,
     next_at: Option<Instant>,
     burst_at: Option<(Instant, u8)>,
@@ -122,6 +131,7 @@ impl PaddingExecutor {
             .ok_or(PaddingRequestError::IdentityExhausted)?;
         self.next_id = id;
         self.packet_limit = None;
+        self.replay = None;
         self.observation = Some(PaddingObservation {
             id,
             mode: PaddingMode::Paced,
@@ -216,13 +226,17 @@ impl PaddingExecutor {
             o.mid = Some(mid);
         }
     }
+    pub(crate) fn packet_bound(&self) -> usize {
+        if self.replay.is_some() { MAX_PROBE_RTX } else { MAX_PADDING_PACKET }
+    }
     pub(crate) fn sent(&mut self, now: Instant, bytes: usize) {
+        let bound = self.packet_bound();
         let Some(o) = self.observation.as_mut() else {
             return;
         };
         debug_assert!(
             o.status == PaddingStatus::Active
-                && bytes <= MAX_PADDING_PACKET
+                && bytes <= bound
                 && bytes as u64 <= o.max_protected_bytes - o.sent_protected_bytes
         );
         o.sent_protected_bytes += bytes as u64;
@@ -239,7 +253,8 @@ impl PaddingExecutor {
         } else {
             None
         };
-        if self.packet_limit == Some(o.sent_packets)
+        if self.replay.as_ref().is_some_and(|r| r.remaining == 0 || r.sequences.is_empty())
+            || self.packet_limit == Some(o.sent_packets)
             || o.max_protected_bytes - o.sent_protected_bytes < MAX_PADDING_PACKET as u64
         {
             self.stop(PaddingStatus::Completed);

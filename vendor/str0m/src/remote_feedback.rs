@@ -24,6 +24,10 @@ pub struct RemoteFeedbackStats {
     pub bytes_rtx: u64,
     /// Actual output non-padding RTX packet count.
     pub packets_rtx: u64,
+    /// Subset of RTX packets sent for a probe rather than a NACK.
+    pub packets_probe_rtx: u64,
+    /// Plain RTP bytes in that subset, including the original sequence prefix.
+    pub bytes_probe_rtx: u64,
     /// Actual output padding RTP bytes, excluding SRTP tag.
     pub bytes_padding: u64,
     /// Actual output padding packets.
@@ -56,6 +60,8 @@ impl RemoteFeedbackMeter {
                 bytes_primary: 0,
                 bytes_rtx: 0,
                 packets_rtx: 0,
+                packets_probe_rtx: 0,
+                bytes_probe_rtx: 0,
                 bytes_padding: 0,
                 packets_padding: 0,
                 last_output_at: None,

@@ -137,6 +137,18 @@ impl<'a> DirectApi<'a> {
             .request_padding_burst(max_protected_bytes, duration, now, mid)
     }
 
+    /// Probe with recent negotiated RTX media, falling back to full RTP
+    /// padding if no retransmittable packets remain in the six-position window.
+    pub fn request_receiver_probe(
+        &mut self,
+        bytes: u64,
+        duration: std::time::Duration,
+        now: std::time::Instant,
+        mid: Option<crate::rtp_::Mid>,
+    ) -> Result<u64, crate::PaddingRequestError> {
+        self.rtc.session.request_receiver_probe(bytes, duration, now, mid)
+    }
+
     /// Send a bounded burst of full 255-byte RTP padding packets. The packet
     /// count is independent of extension lengths and the SRTP authentication tag.
     pub fn request_probe_packets(

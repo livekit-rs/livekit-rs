@@ -11,11 +11,6 @@ use str0m::{PaddingStatus, RemoteFeedbackStats, Rtc};
 
 const POLL: Duration = Duration::from_millis(10);
 
-pub(crate) fn probe_packet_count(bytes: u64) -> u64 {
-    // Reserve up to 512 protected bytes per packet within the 16 MiB executor cap.
-    bytes.div_ceil(255 + 20).min(32_768)
-}
-
 #[path = "feedback/uniform.rs"]
 mod uniform;
 use uniform::Uniform;
@@ -44,8 +39,8 @@ impl Counts {
     fn plus(&mut self, s: RemoteFeedbackStats) {
         self.primary_packets += u64::from(s.packets_primary);
         self.primary_bytes += s.bytes_primary;
-        self.rtx_packets += s.packets_rtx;
-        self.rtx_bytes += s.bytes_rtx;
+        self.rtx_packets += s.packets_rtx - s.packets_probe_rtx;
+        self.rtx_bytes += s.bytes_rtx - s.bytes_probe_rtx;
         self.padding_packets += s.packets_padding;
         self.padding_bytes += s.bytes_padding;
     }
@@ -281,8 +276,12 @@ impl Feedback {
                     u64::from(s.packets_primary.wrapping_sub(old.packets_primary));
                 self.output_totals.primary_bytes +=
                     s.bytes_primary.saturating_sub(old.bytes_primary);
-                self.output_totals.rtx_packets += s.packets_rtx.saturating_sub(old.packets_rtx);
-                self.output_totals.rtx_bytes += s.bytes_rtx.saturating_sub(old.bytes_rtx);
+                // A replay is real RTX on the wire, but belongs only to
+                // BytesProbe in Go's pacer observation.
+                self.output_totals.rtx_packets += (s.packets_rtx - s.packets_probe_rtx)
+                    .saturating_sub(old.packets_rtx - old.packets_probe_rtx);
+                self.output_totals.rtx_bytes += (s.bytes_rtx - s.bytes_probe_rtx)
+                    .saturating_sub(old.bytes_rtx - old.bytes_probe_rtx);
             } else {
                 let padding = (
                     self.output_totals.padding_packets,
@@ -303,13 +302,13 @@ impl Feedback {
             .retain(|key, _| stats.iter().any(|s| (s.mid, s.ssrc, s.generation) == *key));
         for s in stats {
             let key = (s.mid, s.ssrc, s.generation);
-            let old = self
-                .padding_previous
-                .insert(key, (s.packets_padding, s.bytes_padding));
+            let probe_packets = s.packets_padding + s.packets_probe_rtx;
+            let probe_bytes = s.bytes_padding + s.bytes_probe_rtx;
+            let old = self.padding_previous.insert(key, (probe_packets, probe_bytes));
             let (packets, bytes) = old.unwrap_or((0, 0));
             self.output_totals.last_send = self.output_totals.last_send.max(s.last_padding_at);
-            self.output_totals.padding_packets += s.packets_padding.saturating_sub(packets);
-            self.output_totals.padding_bytes += s.bytes_padding.saturating_sub(bytes);
+            self.output_totals.padding_packets += probe_packets.saturating_sub(packets);
+            self.output_totals.padding_bytes += probe_bytes.saturating_sub(bytes);
         }
         self.output_totals
     }
@@ -727,17 +726,14 @@ impl Feedback {
             // Each request is bounded; chunk completion is not cluster completion.
             // Fixed PassThrough writes each requested burst immediately. The
             // explicit executor also enforces a16-packet/1ms owner fairness yield.
-            // DownTrack.WritePaddingRTP estimates a 20-byte header per full
-            // padding packet. Charge actual emitted RTP bytes on the next poll.
             let bytes = requested as u64;
-            let packets = probe_packet_count(bytes);
             tracing::debug!(probe_id=active.id,
                 bound=?remb_mid.as_ref().map(|m| m.to_string()), owner_ssrc=?self.remb_ssrc,
                 burst_bytes=bytes, video_mids=?self.video_mids.iter().map(|m| m.to_string())
                     .collect::<Vec<_>>(), inventory=?inventory.clone().unwrap_or_default(),
                 "remote probe padding binding");
-            match rtc.direct_api().request_probe_packets(
-                packets,
+            match rtc.direct_api().request_receiver_probe(
+                bytes,
                 Duration::from_secs(5),
                 now,
                 remb_mid,
@@ -1189,6 +1185,8 @@ mod counter_tests {
             bytes_primary: bytes,
             bytes_rtx: 0,
             packets_rtx: 0,
+            packets_probe_rtx: 0,
+            bytes_probe_rtx: 0,
             bytes_padding: 0,
             packets_padding: 0,
             last_output_at: None,
@@ -1213,6 +1211,30 @@ mod counter_tests {
         assert_eq!(reset.primary_bytes, 1220);
         assert_eq!(reset.primary_packets, wrapped.primary_packets + 1);
     }
+    #[test]
+    fn replay_counts_once_as_probe_and_keeps_nack_bytes_separate() {
+        let start = Instant::now();
+        let mid = Mid::new();
+        let mut f = Feedback::new(&CongestionControl::default(), start);
+        f.update_tracks(vec![mid], 0);
+        let mut s = sample(mid, 0, 10, 500);
+        s.packets_rtx = 3;
+        s.bytes_rtx = 1200;
+        s.packets_probe_rtx = 2;
+        s.bytes_probe_rtx = 900;
+        let first = f.counts(&[s]);
+        assert_eq!((first.rtx_packets, first.rtx_bytes), (1, 300));
+        assert_eq!((first.padding_packets, first.padding_bytes), (2, 900));
+        s.packets_rtx += 2;
+        s.bytes_rtx += 800;
+        s.packets_probe_rtx += 1;
+        s.bytes_probe_rtx += 500;
+        f.counts(&[s]);
+        let after = f.counts(&[s]);
+        assert_eq!((after.rtx_packets, after.rtx_bytes), (2, 600));
+        assert_eq!((after.padding_packets, after.padding_bytes), (3, 1400));
+    }
+
     #[test]
     fn early_burst_needs_a_qualifying_send_at_or_after_the_deadline() {
         let start = Instant::now();

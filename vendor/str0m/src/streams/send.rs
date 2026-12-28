@@ -505,6 +505,13 @@ impl StreamTx {
         };
         meter.sent(position, bytes, primary, padding, now);
     }
+    pub(crate) fn mark_probe_rtx(&mut self, bytes: usize) {
+        if let Some(meter) = &mut self.remote_feedback {
+            meter.stats.packets_probe_rtx += 1;
+            meter.stats.bytes_probe_rtx += bytes as u64;
+        }
+    }
+
     pub(crate) fn remote_feedback_stats(&self) -> Option<crate::RemoteFeedbackStats> {
         self.remote_feedback.as_ref().map(|m| m.stats)
     }
@@ -774,7 +781,7 @@ impl StreamTx {
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
     ) -> Option<PacketReceipt> {
-        self.poll_packet_inner(now, exts, twcc, params, buf, None, None)
+        self.poll_packet_inner(now, exts, twcc, params, buf, None, None, None)
     }
 
     /// Suppress primary-stream padding while the video track is muted.
@@ -790,6 +797,21 @@ impl StreamTx {
         let last = self.last_rtp_write_seq?;
         (self.send_queue.is_empty() && *last + self.primary_offset == *self.last_sent_seq_no)
             .then_some(pt)
+    }
+
+    /// DownTrack.WriteProbePackets inspects exactly the last six output
+    /// positions. Skip holes, stale payload types and primary padding.
+    pub(crate) fn recent_probe_sequences(&mut self) -> std::collections::VecDeque<u64> {
+        let end = *self.last_sent_seq_no;
+        let pt = self.pt_for_padding;
+        (end.saturating_sub(5)..=end)
+            .filter(|&seq| {
+                self.rtx_cache.get_cached_packet_by_seq_no(seq.into()).is_some_and(|pkt| {
+                    Some(pkt.header.payload_type) == pt && !pkt.header.has_padding
+                        && !pkt.payload.is_empty()
+                })
+            })
+            .collect()
     }
 
     /// Independent blank RTP padding; never consumes queued media or NACK RTX.
@@ -811,7 +833,7 @@ impl StreamTx {
             return None;
         }
         self.padding = MAX_BLANK_PADDING_PAYLOAD_SIZE;
-        let result = self.poll_packet_inner(now, exts, twcc, params, buf, Some((primary, full_probe)), None);
+        let result = self.poll_packet_inner(now, exts, twcc, params, buf, Some((primary, full_probe)), None, None);
         self.padding = 0;
         result
     }
@@ -824,6 +846,7 @@ impl StreamTx {
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
         padding_on_primary: Option<(bool, bool)>,
+        probe_original: Option<SeqNo>,
         remote_rtx: Option<&[Pt]>,
     ) -> Option<PacketReceipt> {
         let independent_padding = padding_on_primary.is_some();
@@ -843,7 +866,20 @@ impl StreamTx {
         let send_abs_time = self.send_abs_time;
         let retained_opus_nack = self.retained_opus_nack;
 
-        let (mut next, is_padding) = if primary_padding {
+        let (mut next, is_padding) = if let Some(original) = probe_original {
+            let pkt = self.rtx_cache.get_cached_packet_by_seq_no(original)?;
+            if Some(pkt.header.payload_type) != self.pt_for_padding
+                || !remote_rtx?.contains(&pkt.header.payload_type)
+                || ssrc_rtx.is_none()
+            {
+                return None;
+            }
+            (NextPacket {
+                kind: NextPacketKind::Resend(original),
+                seq_no: self.seq_no_rtx.inc(),
+                pkt,
+            }, false)
+        } else if primary_padding {
             let pt = self.primary_padding_pt()?;
             let (_, timestamp) = self.primary_boundary?;
             let seq_no: SeqNo = (*self.last_sent_seq_no + 1).into();
@@ -917,6 +953,9 @@ impl StreamTx {
         let use_rtx = ssrc_rtx.is_some()
             && param.resend().is_some()
             && remote_rtx.is_none_or(|pts| pts.contains(&pt_main));
+        if probe_original.is_some() && !use_rtx {
+            return None;
+        }
         let mut set_pt_for_padding = None;
         let mut set_cr = None;
 
@@ -1051,6 +1090,10 @@ impl StreamTx {
         let body_len = match next.kind {
             NextPacketKind::Regular | NextPacketKind::Resend(_) => {
                 let body_len = pkt.payload.len();
+                // RTX can add an OSN and repair extensions to a full media packet.
+                if body_len > body_out.len() {
+                    return None;
+                }
                 if let Some(patch) = pkt.vp8_patch.as_ref() {
                     patch.copy_to(pkt.payload.as_ref(), &mut body_out[..body_len]);
                 } else {
@@ -1125,7 +1168,7 @@ impl StreamTx {
         // The budget is fed and drained with the byte counts Go attributes to the send: header plus payload for
         // a media packet, and header plus payload including the RTX sequence prefix for the retransmission that
         // was written. Padding and probe packets never touch it.
-        if !is_padding && !is_probe {
+        if !is_padding && !is_probe && probe_original.is_none() {
             let sent = header_len + body_len;
             if let Some(budget) = &mut self.rtx_budget {
                 match kind {

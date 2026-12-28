@@ -9904,11 +9904,44 @@ fn three_layer_srtp_quality_and_padding(
                 .request_padding_burst(2048, Duration::from_millis(100), now, None)
                 .expect("actual negotiated RTX padding source");
         }
+        if independent_padding && tick == 1720 {
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            rtc.direct_api()
+                .request_receiver_probe(1100, Duration::from_millis(100), now, None)
+                .expect("recent media probe");
+        }
+        if independent_padding && !primary_padding && tick == 1710 {
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            rtc.direct_api()
+                .request_receiver_probe(1, Duration::from_millis(100), now, None)
+                .unwrap();
+        }
+        if independent_padding && !primary_padding && tick == 1719 {
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            let burst = rtc.direct_api().padding_status().unwrap();
+            assert_eq!(burst.status, str0m::PaddingStatus::Completed);
+            assert_eq!(burst.sent_packets, 1);
+        }
+        if independent_padding && tick == 1749 {
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            let burst = rtc.direct_api().padding_status().unwrap();
+            assert_eq!(burst.status, str0m::PaddingStatus::Completed);
+            let stats = rtc.direct_api().remote_feedback_stats();
+            let replayed: u64 = stats.iter().map(|s| s.packets_probe_rtx).sum();
+            if primary_padding {
+                assert_eq!(replayed, 0);
+                assert_eq!(burst.sent_packets, 4);
+            } else {
+                assert!((1..=6).contains(&burst.sent_packets));
+                assert_eq!(burst.sent_packets + 1, replayed);
+                assert!(stats.iter().all(|s| s.bytes_probe_rtx <= s.bytes_rtx));
+            }
+        }
         if independent_padding && tick == 1750 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             rtc.direct_api()
                 .request_probe_packets(
-                    crate::feedback::probe_packet_count(1100),
+                    4,
                     Duration::from_millis(100),
                     now,
                     None,
