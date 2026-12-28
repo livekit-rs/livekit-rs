@@ -1360,8 +1360,13 @@ fn update_media(
     }
 
     // Narrowing/ordering of of PT
-    let pts: Vec<Pt> = m
-        .rtp_params()
+    let remote_params = m.rtp_params();
+    media.remote_rtx = remote_params
+        .iter()
+        .filter(|p| p.resend().is_some())
+        .map(|p| p.pt())
+        .collect();
+    let pts: Vec<Pt> = remote_params
         .into_iter()
         .filter_map(|p| config.sdp_match_remote(p, m.direction()))
         .collect();

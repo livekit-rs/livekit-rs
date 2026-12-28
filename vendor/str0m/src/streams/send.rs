@@ -142,6 +142,7 @@ pub struct StreamTx {
     /// Per-downtrack estimator participation. Header extensions and TWCC
     /// send registration are suppressed for configured unmanaged tracks only.
     bwe_participating: bool,
+    primary_padding_muted: bool,
     /// Unique identifier of the remote encoded stream.
     ssrc: Ssrc,
 
@@ -169,6 +170,10 @@ pub struct StreamTx {
     /// The last seq_no that we sent, either by increasing seq_no ourselves (media API), or by
     /// direct RTP mode writing.
     last_sent_seq_no: SeqNo,
+    // Extra wire sequence numbers consumed by primary-SSRC padding.
+    primary_offset: u64,
+    primary_boundary: Option<(Pt, u32)>,
+    primary_barrier: Option<SeqNo>,
     debug_primary: debug::PrimaryPacketHistory,
     rr_rtt: crate::receiver_report_rtt::Tracker,
 
@@ -395,6 +400,7 @@ impl StreamTx {
 
         StreamTx {
             bwe_participating: true,
+            primary_padding_muted: false,
             ssrc,
             rtx,
             midrid,
@@ -404,6 +410,9 @@ impl StreamTx {
             seq_no: SeqNo::default(),
             seq_no_rtx: SeqNo::default(),
             last_sent_seq_no: SeqNo::default(),
+            primary_offset: 0,
+            primary_boundary: None,
+            primary_barrier: None,
             debug_primary: Default::default(),
             rr_rtt: Default::default(),
             last_used: already_happened(),
@@ -657,6 +666,12 @@ impl StreamTx {
             self.last_rtp_write_seq = Some(seq_no);
         }
 
+        // Keep the caller's logical counter intact (including direct RTP
+        // writers). Never map a late packet onto an inserted padding index.
+        if self.primary_barrier.is_some_and(|barrier| seq_no <= barrier) {
+            return;
+        }
+        let seq_no: SeqNo = (*seq_no + self.primary_offset).into();
         let header = RtpHeader {
             csrc_count,
             has_padding: padding_only,
@@ -705,13 +720,29 @@ impl StreamTx {
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
     ) -> Option<PacketReceipt> {
-        self.poll_packet_inner(now, exts, twcc, params, buf, false)
+        self.poll_packet_inner(now, exts, twcc, params, buf, None)
     }
 
-    /// Independent blank RTX padding; never consumes queued media or NACK RTX.
+    /// Suppress primary-stream padding while the video track is muted.
+    pub fn set_primary_padding_muted(&mut self, muted: bool) {
+        self.primary_padding_muted = muted;
+    }
+
+    pub(crate) fn primary_padding_pt(&self) -> Option<Pt> {
+        if self.primary_padding_muted || self.ssrc.is_probe() {
+            return None;
+        }
+        let (pt, _) = self.primary_boundary?;
+        let last = self.last_rtp_write_seq?;
+        (self.send_queue.is_empty() && *last + self.primary_offset == *self.last_sent_seq_no)
+            .then_some(pt)
+    }
+
+    /// Independent blank RTP padding; never consumes queued media or NACK RTX.
     /// The scalar authorization exists only during this synchronous poll.
     pub(crate) fn poll_independent_padding(
         &mut self,
+        primary: bool,
         now: Instant,
         exts: &ExtensionMap,
         twcc: Option<&mut u64>,
@@ -719,14 +750,13 @@ impl StreamTx {
         buf: &mut Vec<u8>,
     ) -> Option<PacketReceipt> {
         if self.ssrc.is_probe()
-            || self.rtx.is_none()
-            || self.pt_for_padding.is_none()
+            || (!primary && (self.rtx.is_none() || self.pt_for_padding.is_none()))
             || self.padding != 0
         {
             return None;
         }
         self.padding = MAX_BLANK_PADDING_PAYLOAD_SIZE;
-        let result = self.poll_packet_inner(now, exts, twcc, params, buf, true);
+        let result = self.poll_packet_inner(now, exts, twcc, params, buf, Some(primary));
         self.padding = 0;
         result
     }
@@ -738,8 +768,10 @@ impl StreamTx {
         twcc: Option<&mut u64>,
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
-        independent_padding: bool,
+        padding_on_primary: Option<bool>,
     ) -> Option<PacketReceipt> {
+        let independent_padding = padding_on_primary.is_some();
+        let primary_padding = padding_on_primary == Some(true);
         // Polling returns a packet borrowing this stream. Copy the policy
         // before that borrow, just like the existing MID/SSRC policy fields.
         let bwe_participating = self.bwe_participating;
@@ -754,7 +786,25 @@ impl StreamTx {
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
         let retained_opus_nack = self.retained_opus_nack;
 
-        let (mut next, is_padding) = if independent_padding {
+        let (mut next, is_padding) = if primary_padding {
+            let pt = self.primary_padding_pt()?;
+            let (_, timestamp) = self.primary_boundary?;
+            let seq_no: SeqNo = (*self.last_sent_seq_no + 1).into();
+            let pkt = &mut self.blank_packet;
+            pkt.header = RtpHeader {
+                ssrc: self.ssrc,
+                sequence_number: *seq_no as u16,
+                payload_type: pt,
+                timestamp,
+                ..Default::default()
+            };
+            pkt.seq_no = seq_no;
+            (NextPacket {
+                kind: NextPacketKind::Blank(MAX_BLANK_PADDING_PAYLOAD_SIZE as u8),
+                seq_no,
+                pkt,
+            }, true)
+        } else if independent_padding {
             (self.poll_packet_padding_inner(now, false)?, true)
         } else if let Some(next) = self.poll_packet_resend(now) {
             (next, false)
@@ -850,6 +900,7 @@ impl StreamTx {
 
                 header_ref.clone()
             }
+            NextPacketKind::Blank(_) if primary_padding => header_ref.clone(),
             NextPacketKind::Blank(_) if is_probe => {
                 // Non-media probes use their negotiated main PT and own sequence
                 // counter, rather than rewriting the header for an RTX stream.
@@ -992,7 +1043,14 @@ impl StreamTx {
         let seq_no = next.seq_no;
         let kind = next.kind;
         let is_retransmission = matches!(kind, NextPacketKind::Resend(_));
+        if primary_padding {
+            self.primary_barrier = self.last_rtp_write_seq;
+            self.primary_offset += 1;
+            self.last_sent_seq_no = seq_no;
+        }
         if kind == NextPacketKind::Regular {
+            self.primary_boundary = (header.marker && !header.has_padding)
+                .then_some((header.payload_type, header.timestamp));
             self.last_sent_seq_no = seq_no;
             self.rr_rtt.primary(*seq_no);
             self.debug_primary
@@ -1682,6 +1740,10 @@ impl StreamTx {
         // Reset sequence numbers
         self.seq_no = SeqNo::default();
         self.seq_no_rtx = SeqNo::default();
+        self.primary_padding_muted = false;
+        self.primary_offset = 0;
+        self.primary_boundary = None;
+        self.primary_barrier = None;
         self.debug_primary = Default::default();
         self.rr_rtt = Default::default();
 

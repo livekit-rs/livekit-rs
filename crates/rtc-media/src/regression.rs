@@ -9347,28 +9347,34 @@ fn red_sender_disables_opus_nack_stickily_for_single_and_dual_pc_only() {
 /// known HIGH must still wait for that RID's real VP8 keyframe.
 #[test]
 fn open_quality_settings_reach_three_layer_srtp_forwarding_and_keyframe_resume() {
-    three_layer_srtp_quality_and_padding(false, false, false);
+    three_layer_srtp_quality_and_padding(false, false, false, false);
 }
 
 #[test]
 fn node_padding_telemetry_matches_real_remote_feedback_rtx_srtp_output() {
-    three_layer_srtp_quality_and_padding(true, false, false);
+    three_layer_srtp_quality_and_padding(true, false, false, false);
 }
 
 #[test]
 fn reference_layer_dynacast_waits_for_real_sender_report_over_three_layer_srtp() {
-    three_layer_srtp_quality_and_padding(false, true, false);
+    three_layer_srtp_quality_and_padding(false, true, false, false);
 }
 
 #[test]
 fn authenticated_source_restart_clears_reference_reports_before_new_layer_forwarding() {
-    three_layer_srtp_quality_and_padding(false, true, true);
+    three_layer_srtp_quality_and_padding(false, true, true, false);
+}
+
+#[test]
+fn primary_padding_without_rtx_preserves_encrypted_video() {
+    three_layer_srtp_quality_and_padding(true, false, false, true);
 }
 
 fn three_layer_srtp_quality_and_padding(
     independent_padding: bool,
     reference_sr: bool,
     source_restart: bool,
+    primary_padding: bool,
 ) {
     use crate::net::Datagram;
     use rtc_core::media_api::{DownTrackSpec, MediaCommand, PublishedTrackSpec};
@@ -9546,7 +9552,28 @@ fn three_layer_srtp_quality_and_padding(
             negotiated,
         ));
     } else {
-        answer_server_offer(&mut engine, &mut subscriber, sub_tid, negotiated);
+        if primary_padding {
+            let mut events = Vec::new();
+            engine.drain_events(&mut events);
+            let (sdp, id) = events.iter().find_map(|event| match event {
+                MediaEvent::LocalDescription { transport, kind: SdpType::Offer, sdp, id, .. }
+                    if *transport == sub_tid => Some((sdp, *id)),
+                _ => None,
+            }).unwrap();
+            let answer = subscriber.sdp_api()
+                .accept_offer(str0m::change::SdpOffer::from_sdp_string(sdp).unwrap())
+                .unwrap().to_sdp_string();
+            assert!(answer.contains("a=rtpmap:97 rtx/90000"));
+            let answer = answer.lines().filter(|line| {
+                !line.starts_with("a=rtpmap:97 ") && !line.starts_with("a=fmtp:97 ")
+            }).map(|line| {
+                if line.starts_with("m=video ") { line.replace(" 97", "") } else { line.to_owned() }
+            }).collect::<Vec<_>>().join("\r\n") + "\r\n";
+            engine.on_remote_description(sub_tid, SdpType::Answer, answer, id, negotiated);
+            engine.run(negotiated);
+        } else {
+            answer_server_offer(&mut engine, &mut subscriber, sub_tid, negotiated);
+        }
     }
     let di = engine.down_by_key[&("PA_test".into(), sid.clone())];
     let mut quality_events = Vec::new();
@@ -9556,6 +9583,8 @@ fn three_layer_srtp_quality_and_padding(
     let mut counts = [0usize; 4];
     let mut received_before_high_keyframe = 0usize;
     let mut wire_padding = (0u64, 0u64);
+    let mut last_primary = None;
+    let mut media_after_padding = false;
     let mut lost_up_ssrc = None;
     let mut lost_down_ssrc = None;
     let mut lost_up = 0;
@@ -9598,10 +9627,10 @@ fn three_layer_srtp_quality_and_padding(
                     .unwrap()
                     .payload_params()
                     .any(|payload| payload.spec().codec == str0m::format::Codec::Vp8
-                        && payload.resend().is_some()),
-                "real accepted subscriber SDP must contain VP8 RTX before requesting padding"
+                        && (primary_padding || payload.resend().is_some())),
+                "subscriber must negotiate the requested VP8 retransmission mode"
             );
-            // The only video stream has RR and RTX, but disabling BWE
+            // The only video stream has RR, but disabling BWE
             // removes both timing extensions, so it cannot carry a probe.
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             rtc.direct_api()
@@ -9790,6 +9819,19 @@ fn three_layer_srtp_quality_and_padding(
             engine.drain_events(&mut Vec::new());
         }
         for (destination, bytes) in packets.0.lock().unwrap().drain(..) {
+            if primary_padding && destination == sub_addr && bytes.len() >= 12
+                && bytes[0] >> 6 == 2 && bytes[1] & 0x7f == 96
+            {
+                let seq = u16::from_be_bytes([bytes[2], bytes[3]]);
+                let padding = bytes[0] & 0x20 != 0;
+                if let Some((prior, was_padding)) = last_primary {
+                    if padding || was_padding {
+                        assert_eq!(seq, u16::wrapping_add(prior, 1));
+                        media_after_padding |= !padding;
+                    }
+                }
+                last_primary = Some((seq, padding));
+            }
             if independent_padding
                 && destination == sub_addr
                 && tick >= 1250
@@ -9813,6 +9855,10 @@ fn three_layer_srtp_quality_and_padding(
                 && bytes[0] & 0x20 != 0
                 && !(192..=223).contains(&bytes[1])
             {
+                if primary_padding {
+                    assert_eq!(bytes[1] & 0x7f, 96);
+                    assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), lost_down_ssrc.unwrap());
+                }
                 let auth_tag = subscriber.receive_srtp_auth_tag_len().unwrap();
                 wire_padding.0 += (bytes.len() - auth_tag) as u64;
                 wire_padding.1 += 1;
@@ -10154,6 +10200,9 @@ fn three_layer_srtp_quality_and_padding(
             up.nacks_received + down.nacks_received,
             "NACKs arriving on either transport are attributed to `outgoing` alone"
         );
+    }
+    if primary_padding {
+        assert!(media_after_padding, "primary video must resume after padding");
     }
     let actual_padding = engine.transports[&sub_tid].rtc.media_traffic_stats();
     if independent_padding {

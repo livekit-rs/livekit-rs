@@ -355,13 +355,15 @@ impl Session {
         let medias = &self.medias;
         let mut fallback = None;
         for stream in self.streams.streams_tx() {
-            let Some(pt) = stream.padding_pt() else {
+            let Some(media) = medias.iter().find(|m| m.mid() == stream.mid()) else {
                 continue;
             };
-            if stream.rtx().is_none() {
-                continue;
-            }
-            let Some(media) = medias.iter().find(|m| m.mid() == stream.mid()) else {
+            let rtx = stream.padding_pt().filter(|pt| {
+                stream.rtx().is_some() && (!burst || media.remote_rtx.contains(pt))
+            });
+            let Some(pt) = rtx.or_else(|| {
+                if burst { stream.primary_padding_pt() } else { None }
+            }) else {
                 continue;
             };
             if media.stopped()
@@ -1911,7 +1913,9 @@ impl Session {
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
         let receipt = if independent_padding {
-            stream.poll_independent_padding(now, exts, twcc, params, buf)?
+            let primary = self.remote_padding.is_burst() && (stream.rtx().is_none()
+                || !stream.padding_pt().is_some_and(|pt| media.remote_rtx.contains(&pt)));
+            stream.poll_independent_padding(primary, now, exts, twcc, params, buf)?
         } else {
             stream.poll_packet(now, exts, twcc, params, buf)?
         };
