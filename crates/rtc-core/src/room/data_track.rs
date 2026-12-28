@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use super::participant::DataSubscription;
+use super::participant::{DataDemand, DataSubscription};
 use super::*;
 use crate::session::{DataTrackSubscriptionUpdate, PublishDataTrack, RequestOutcome};
 
@@ -96,6 +96,11 @@ impl Room {
             p.info.data_tracks.push(info.clone());
         }
         self.signal(sid, SignalEvent::DataTrackPublished(info.clone()));
+        // Upstream calls `StartDemandUpdates()` (`participant_data_track.go:170`) between the field-27
+        // answer and the publisher marking, and that method reports unconditionally
+        // (`datatrack.go:205-211`), so the first frame a publisher sees for a fresh handle says
+        // "no subscribers" even though nobody has been able to subscribe yet.
+        self.start_data_demand(sid, &info.sid, info.pub_handle);
         self.broadcast_participant(sid, false, true, now);
         // Upstream `participant_data_track.go:157-171` marks only after `AddPublishedDataTrack` has
         // run the room broadcast, so that broadcast snapshots a participant that is not yet flagged:
@@ -126,9 +131,10 @@ impl Room {
                     subscribe: true,
                     target_fps: None,
                 }],
+                now,
             );
         }
-        self.reconcile_data_subscriptions();
+        self.reconcile_data_subscriptions(now);
     }
 
     fn valid_data_encoding(&self, encoding: Option<&DataTrackEncoding>) -> bool {
@@ -187,6 +193,7 @@ impl Room {
             // `DataTrack.Close()` (`datatrack.go:91-104`) only stops the off-timer and breaks the fuse:
             // a handle that disappears mid-demand never reports `false`, because the publisher has no
             // track left to stop sending for.
+            p.data_track_demand.remove(&info.sid);
             // Only the request handler marks (`participant_data_track.go:205`). `SetPermission`
             // marks once for the whole grant (`participant.go:954`) and the manager route marks
             // nothing, so a revoke costs one version however many handles it drops.
@@ -239,7 +246,7 @@ impl Room {
         }
     }
 
-    pub(super) fn subscribe_existing_data_tracks(&mut self, sid: &ParticipantSid) {
+    pub(super) fn subscribe_existing_data_tracks(&mut self, sid: &ParticipantSid, now: Instant) {
         if !self
             .participants
             .get(sid)
@@ -274,6 +281,7 @@ impl Room {
                     target_fps: None,
                 })
                 .collect(),
+            now,
         );
     }
 
@@ -281,6 +289,7 @@ impl Room {
         &mut self,
         sid: &ParticipantSid,
         updates: Vec<DataTrackSubscriptionUpdate>,
+        now: Instant,
     ) {
         let Some(p) = self.participants.get_mut(sid) else {
             return;
@@ -299,13 +308,13 @@ impl Room {
                 removed |= p.data_subscriptions.remove(&update.track_sid).is_some();
             }
         }
-        self.reconcile_data_subscriptions();
+        self.reconcile_data_subscriptions(now);
         if removed {
             self.send_data_handles(sid);
         }
     }
 
-    pub(super) fn reconcile_data_subscriptions(&mut self) {
+    pub(super) fn reconcile_data_subscriptions(&mut self, now: Instant) {
         let candidates: Vec<_> = self
             .participants
             .iter()
@@ -372,8 +381,148 @@ impl Room {
         }
         changed.sort();
         changed.dedup();
+        // Go reports demand from inside `AddSubscriber`/`RemoveSubscriber`
+        // (`subscriptionmanager.go:1259`, `:1278`, `:1284`, `:1304`), which run before the subscriber's
+        // handle frame goes out (`notifyDataTrackSubscriberHandles`, `:176`) -- measured on the
+        // reference as the demand frame leading the handle frame by a fraction of a millisecond.
+        self.refresh_data_demand(now);
         for subscriber in changed {
             self.send_data_handles(&subscriber);
+        }
+    }
+
+    /// Go `DataTrack.wantsDataLocked` (`datatrack.go:239-241`) minus `subscriberNodeEnables`, which has
+    /// no production writer in the pinned source: `NotifySubscriptionNode` is reached only from
+    /// `mediatrack.go:216` for media and from tests for data, so no data track ever moves it there.
+    /// No activity gate belongs here either -- the reference reports demand for a subscriber that never
+    /// reached ACTIVE, because `subscribedTracks` records the binding, not the state.
+    pub(super) fn data_track_wants(&self, publisher: &ParticipantSid, track: &TrackSid) -> bool {
+        self.participants.iter().any(|(subscriber, p)| {
+            subscriber != publisher
+                && !p.is_disconnected()
+                && p.data_subscriptions
+                    .get(track)
+                    .is_some_and(|s| s.handle.is_some())
+        })
+    }
+
+    /// Go `DataTrack.reportDemandLocked` (`:295-307`): the recorded value moves first, then the frame is
+    /// handed to the participant's `OpsQueue`. A repeat of the last value is a frame, not a no-op --
+    /// that is what `ResendDemand` relies on.
+    pub(super) fn report_data_demand(
+        &mut self,
+        publisher: &ParticipantSid,
+        track: &TrackSid,
+        has_subscribers: bool,
+    ) {
+        let Some(handle) = self
+            .participants
+            .get_mut(publisher)
+            .and_then(|p| p.data_track_demand.get_mut(track))
+            .map(|demand| {
+                demand.reported = has_subscribers;
+                demand.pub_handle
+            })
+        else {
+            return;
+        };
+        self.signal(
+            publisher,
+            SignalEvent::DataTrackDemand {
+                pub_handle: handle,
+                has_subscribers,
+            },
+        );
+    }
+
+    /// Go `DataTrack.StartDemandUpdates` (`:205-211`): arm reporting for a handle and make the first
+    /// report whatever demand currently is.
+    fn start_data_demand(&mut self, publisher: &ParticipantSid, track: &TrackSid, pub_handle: u32) {
+        let wants = self.data_track_wants(publisher, track);
+        if let Some(p) = self.participants.get_mut(publisher) {
+            p.data_track_demand.insert(
+                track.clone(),
+                DataDemand {
+                    pub_handle,
+                    reported: wants,
+                    off_at: None,
+                },
+            );
+        }
+        self.report_data_demand(publisher, track, wants);
+    }
+
+    /// Go `DataTrack.updateDemandLocked` (`:243-265`), and because it is idempotent per track
+    /// (`:250`, `:256`) the whole published set is re-read after any change to the binding graph rather
+    /// than threaded through each caller.
+    fn update_data_demand(&mut self, publisher: &ParticipantSid, track: &TrackSid, now: Instant) {
+        let Some((reported, off_armed)) = self
+            .participants
+            .get(publisher)
+            .and_then(|p| p.data_track_demand.get(track))
+            .map(|demand| (demand.reported, demand.off_at.is_some()))
+        else {
+            return;
+        };
+        if self.data_track_wants(publisher, track) {
+            // `:249` stops the countdown whether or not a report follows.
+            if let Some(p) = self.participants.get_mut(publisher)
+                && let Some(demand) = p.data_track_demand.get_mut(track)
+            {
+                demand.off_at = None;
+            }
+            if !reported {
+                self.report_data_demand(publisher, track, true);
+            }
+            return;
+        }
+        // `:256` -- only a track that is *currently believed watched* and not already counting down
+        // gets a pause delay, so a run of unbinds cannot stretch it.
+        if !reported || off_armed {
+            return;
+        }
+        let pause = self.policy.dynacast_pause_delay;
+        if pause.is_zero() {
+            self.report_data_demand(publisher, track, false);
+        } else if let Some(p) = self.participants.get_mut(publisher)
+            && let Some(demand) = p.data_track_demand.get_mut(track)
+        {
+            demand.off_at = Some(now + pause);
+        }
+    }
+
+    pub(super) fn refresh_data_demand(&mut self, now: Instant) {
+        let published: Vec<_> = self
+            .participants
+            .iter()
+            .flat_map(|(publisher, p)| {
+                p.data_track_demand
+                    .keys()
+                    .map(|track| (publisher.clone(), track.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (publisher, track) in published {
+            self.update_data_demand(&publisher, &track, now);
+        }
+    }
+
+    /// Go `UpDataTrackManager.ResendDataTrackDemand` (`updatatrackmanager.go:181-186`), run from both
+    /// connection-open seams (`participant_signal.go:257`, `:270`): every published track repeats its
+    /// last report, which the window where the signal was down may have dropped.
+    pub(super) fn resend_data_demand(&mut self, publisher: &ParticipantSid) {
+        let last: Vec<_> = self
+            .participants
+            .get(publisher)
+            .map(|p| {
+                p.data_track_demand
+                    .iter()
+                    .map(|(track, demand)| (track.clone(), demand.reported))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (track, reported) in last {
+            self.report_data_demand(publisher, &track, reported);
         }
     }
 

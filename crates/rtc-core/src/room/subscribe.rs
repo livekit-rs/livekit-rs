@@ -505,7 +505,7 @@ impl Room {
                 }
             }
         }
-        self.reconcile_data_subscriptions();
+        self.reconcile_data_subscriptions(now);
     }
 
     /// Re-evaluate everything a participant can no longer subscribe to.

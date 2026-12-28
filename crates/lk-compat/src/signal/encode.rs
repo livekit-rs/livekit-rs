@@ -513,6 +513,15 @@ pub fn encode_signal(
                     .collect(),
             })
         }
+        SignalEvent::DataTrackDemand {
+            pub_handle,
+            has_subscribers,
+        } => Resp::DataTrackDemandUpdate(pb::DataTrackDemandUpdate {
+            pub_handle,
+            // A plain proto3 bool (`livekit_rtc.proto:237-243`), so `false` is the field's absence --
+            // which is what the reference puts on the wire for a track that never had demand.
+            has_subscribers,
+        }),
         SignalEvent::TrackUnpublished { track_sid } => {
             Resp::TrackUnpublished(pb::TrackUnpublishedResponse {
                 track_sid: track_sid.0,
@@ -688,6 +697,24 @@ pub fn encode_signal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_track_demand_uses_response_field_32_and_omits_false() {
+        use prost::Message;
+        let client = ClientMeta::default();
+        let mut cache = RequestCache::default();
+        for (has_subscribers, wire) in [
+            (false, vec![0x82, 0x02, 2, 8, 7]),
+            (true, vec![0x82, 0x02, 4, 8, 7, 16, 1]),
+        ] {
+            let event = SignalEvent::DataTrackDemand {
+                pub_handle: 7,
+                has_subscribers,
+            };
+            let reply = encode_signal(event, &EncodeCtx { client: &client }, &mut cache).unwrap();
+            assert_eq!(reply.encode_to_vec(), wire);
+        }
+    }
 
     #[test]
     fn ping_answers_in_milliseconds() {

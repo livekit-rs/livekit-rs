@@ -158,6 +158,7 @@ impl Room {
             auto_subscribe_data_track: params.auto_subscribe_data_track,
             data_subscriptions: BTreeMap::new(),
             next_data_handle: 0,
+            data_track_demand: BTreeMap::new(),
             data_blobs: Vec::new(),
             adaptive_stream: params.adaptive_stream,
             disable_dynacast: false,
@@ -747,6 +748,11 @@ impl Room {
         let Some(mut p) = self.participants.remove(sid) else {
             return;
         };
+        // A departing subscriber is unbound from every data track it held a handle for
+        // (`participant.go:4980-4982`, `subscriptionmanager.go:175` -- and unbound the same way whether
+        // or not it is expected to resume), so each of those publishers starts its pause countdown now.
+        // With the member out of the map, that is exactly what the sweep sees.
+        self.refresh_data_demand(now);
         if self.by_identity.get(&p.info.identity) == Some(sid) {
             self.by_identity.remove(&p.info.identity);
         }

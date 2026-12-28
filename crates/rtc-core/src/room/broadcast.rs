@@ -68,6 +68,9 @@ impl Room {
     }
 
     pub(super) fn flush_queued_updates(&mut self, sid: &ParticipantSid, now: Instant) {
+        // Both Go connection-open seams repeat the demand reports before the held participant updates
+        // (`participant_signal.go:257` then `:260-264`, `:270` then `:276-279`).
+        self.resend_data_demand(sid);
         let queued: Vec<ParticipantInfo> = match self.participants.get_mut(sid) {
             Some(p) => std::mem::take(&mut p.queued_updates)
                 .into_values()

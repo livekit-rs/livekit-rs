@@ -53,6 +53,7 @@ fn test_policy() -> RoomPolicy {
         max_data_tracks_per_participant: 20,
         max_data_blob_key_length: 256,
         max_data_blob_size: 64000,
+        dynacast_pause_delay: Duration::from_secs(5),
         sync_streams: false,
         enable_full_room_in_webhooks: false,
         update_batch_target_size: 128 << 10,
@@ -8392,3 +8393,5 @@ mod update_cache_replay;
 
 mod departure_batching;
 mod publisher_update_throttle;
+
+mod data_track_demand;

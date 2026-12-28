@@ -5455,6 +5455,7 @@ mod f93_closed_write {
     }
     pub(super) fn f93_policy() -> RoomPolicy {
         RoomPolicy {
+            dynacast_pause_delay: Duration::from_secs(5),
             transport_fallback: Default::default(),
             enabled_codecs: vec![
                 CodecSpec {

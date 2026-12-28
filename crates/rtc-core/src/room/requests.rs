@@ -130,11 +130,15 @@ impl Room {
                 participant_identity,
                 key,
             } => self.get_data_blob(sid, request_id, participant_identity, key),
-            SessionRequest::UnpublishDataTrack { token, pub_handle } => {
-                self.unpublish_data_track(sid, DataUnpub::Request { token }, pub_handle, TrackClose::Announce, now)
-            }
+            SessionRequest::UnpublishDataTrack { token, pub_handle } => self.unpublish_data_track(
+                sid,
+                DataUnpub::Request { token },
+                pub_handle,
+                TrackClose::Announce,
+                now,
+            ),
             SessionRequest::DataSubscription(updates) => {
-                self.update_data_subscriptions(sid, updates)
+                self.update_data_subscriptions(sid, updates, now)
             }
             SessionRequest::Mute {
                 token,

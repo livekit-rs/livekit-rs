@@ -580,7 +580,7 @@ impl Room {
             participant: info,
         });
         self.subscribe_to_existing(sid, now);
-        self.subscribe_existing_data_tracks(sid);
+        self.subscribe_existing_data_tracks(sid, now);
         self.announce_promoted_publications(sid, promoted, now);
         self.release_deferred_publications(sid, None, now);
     }

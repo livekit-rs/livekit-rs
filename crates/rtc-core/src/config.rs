@@ -62,6 +62,10 @@ pub struct RoomPolicy {
     pub max_data_tracks_per_participant: i64,
     pub max_data_blob_key_length: i64,
     pub max_data_blob_size: u32,
+    /// Go `Video.DynacastPauseDelay` (`config.go:685`, default 5 s), which the media engine reads for
+    /// subscriber pause and the room reads for the data-track demand off-timer
+    /// (`datatrack.go:259-264`). Zero reports the loss of the last subscriber immediately (`:260-263`).
+    pub dynacast_pause_delay: Duration,
     pub enabled_codecs: Vec<CodecSpec>,
     pub max_participants: u32,
     pub empty_timeout: Duration,
@@ -125,6 +129,7 @@ impl From<&ServerConfig> for RoomPolicy {
             max_data_tracks_per_participant: cfg.limits.max_data_tracks_per_participant,
             max_data_blob_key_length: cfg.limits.max_data_blob_key_length,
             max_data_blob_size: cfg.limits.max_data_blob_size,
+            dynacast_pause_delay: cfg.video.dynacast_pause_delay,
             enabled_codecs: cfg.room.enabled_codecs.clone(),
             max_participants: cfg.room.max_participants,
             empty_timeout: cfg.room.empty_timeout,
@@ -1292,6 +1297,7 @@ mod room_policy_tests {
         cfg.limits.max_lk_attributes_size = Some(31);
         cfg.rtc.use_ice_lite = true;
         cfg.rtc.congestion_control.allow_pause = true;
+        cfg.video.dynacast_pause_delay = Duration::from_millis(4_321);
         cfg.region = "ap-custom".into();
         let policy = RoomPolicy::from(&cfg);
         assert_eq!(
@@ -1304,6 +1310,7 @@ mod room_policy_tests {
                 max_data_tracks_per_participant: 20,
                 max_data_blob_key_length: 256,
                 max_data_blob_size: 64000,
+                dynacast_pause_delay: Duration::from_millis(4_321),
                 enabled_codecs: codecs,
                 max_participants: 37,
                 empty_timeout: Duration::from_millis(73_456),
@@ -1365,6 +1372,7 @@ mod room_policy_tests {
                 max_data_tracks_per_participant: 20,
                 max_data_blob_key_length: 256,
                 max_data_blob_size: 64000,
+                dynacast_pause_delay: Duration::from_secs(5),
                 enabled_codecs: vec![],
                 max_participants: 0,
                 empty_timeout: Duration::ZERO,

@@ -467,6 +467,12 @@ pub enum SignalEvent {
     },
     DataTrackUnpublished(DataTrackInfo),
     DataTrackSubscriberHandles(BTreeMap<u32, DataTrackHandleInfo>),
+    /// `SignalResponse{data_track_demand_update=32}`: the publisher-side dynacast hint that a
+    /// published data track has or has lost subscribers (`datatrack.go:295-307`).
+    DataTrackDemand {
+        pub_handle: u32,
+        has_subscribers: bool,
+    },
     TrackUnpublished {
         track_sid: TrackSid,
     },

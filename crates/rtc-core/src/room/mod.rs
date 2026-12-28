@@ -593,6 +593,24 @@ impl Room {
             self.media(MediaCommand::ResendSubscribedQualities { participant });
         }
 
+        // Go's `demandOffTimer` (`datatrack.go:269-286`): the `DynacastPauseDelay` callback re-checks
+        // that no subscriber returned and that the track was not closed in the meantime -- the second
+        // half is automatic here, because unpublishing drops the demand entry (`data_track.rs`).
+        let mut demand_off = Vec::new();
+        for (publisher, p) in self.participants.iter_mut() {
+            for (track, demand) in &mut p.data_track_demand {
+                if demand.off_at.is_some_and(|due| due <= now) {
+                    demand.off_at = None;
+                    demand_off.push((publisher.clone(), track.clone()));
+                }
+            }
+        }
+        for (publisher, track) in demand_off {
+            if !self.data_track_wants(&publisher, &track) {
+                self.report_data_demand(&publisher, &track, false);
+            }
+        }
+
         let mut next = self.next_batch_flush;
         if let Some(due) = self.next_publisher_flush {
             next = next.min(due);
@@ -609,6 +627,11 @@ impl Room {
         for p in self.participants.values() {
             if let Some((due, _)) = p.dynacast_resend {
                 next = next.min(due);
+            }
+            for demand in p.data_track_demand.values() {
+                if let Some(due) = demand.off_at {
+                    next = next.min(due);
+                }
             }
             if p.subscriptions
                 .values()

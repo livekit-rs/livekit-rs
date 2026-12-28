@@ -126,6 +126,20 @@ pub(crate) struct DataSubscription {
     pub target_fps: Option<u32>,
 }
 
+/// Publisher-side demand state for one published data track, the Rust shape of the three
+/// `DataTrack` fields behind `datatrack.go:239-265`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DataDemand {
+    pub pub_handle: u32,
+    /// Go `DataTrack.hasSubscribers`: the last value *reported* to the publisher, which `ResendDemand`
+    /// repeats and `updateDemandLocked` compares against.
+    pub reported: bool,
+    /// Go `DataTrack.demandOffTimer`: when to report `false` unless demand returns first. Only ever
+    /// armed while `reported` is true, and one arm per report (`:256`), so a run of unbinds cannot
+    /// stretch the countdown.
+    pub off_at: Option<Instant>,
+}
+
 /// What the last connection-quality probe of this participant produced.
 ///
 /// Go keeps two different values out of one probe: `prometheus.RecordQuality` sees the raw fold
@@ -154,6 +168,8 @@ pub(crate) struct Participant {
     pub auto_subscribe_data_track: bool,
     pub data_subscriptions: BTreeMap<TrackSid, DataSubscription>,
     pub next_data_handle: u16,
+    /// Demand reports for the data tracks *this* participant published (`DataDemand` above).
+    pub data_track_demand: BTreeMap<TrackSid, DataDemand>,
     pub data_blobs: Vec<DataBlob>,
     pub adaptive_stream: bool,
     /// The server-side dynacast switch (`participant.go:218`, read at `:2906`

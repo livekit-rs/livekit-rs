@@ -318,7 +318,7 @@ impl Room {
             {
                 self.remove_published_data_tracks(&sid, TrackClose::Announce, now);
             }
-            self.reconcile_data_subscriptions();
+            self.reconcile_data_subscriptions(now);
             if let Some(publisher) = publisher_next {
                 // `participant.go:991-992`: the recomputed flag lands here, after every loop that
                 // broadcasts, and before the `OnParticipantUpdate` fan-out below.

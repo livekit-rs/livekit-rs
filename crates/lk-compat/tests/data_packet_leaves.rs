@@ -53,6 +53,7 @@ const ROOM: &str = "data-packet-leaves";
 
 fn policy() -> RoomPolicy {
     RoomPolicy {
+        dynacast_pause_delay: Duration::from_secs(5),
         transport_fallback: Default::default(),
         enable_data_tracks: true,
         enable_participant_data_blob: false,
