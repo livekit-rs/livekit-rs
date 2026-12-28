@@ -61,6 +61,8 @@ pub struct AliOssDestination {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub enum UploadDestination {
+    /// V2 StorageConfig is present but its provider oneof is unset.
+    EmptyStorage,
     S3(Box<S3Destination>),
     Gcp(GcpDestination),
     Azure(AzureDestination),
@@ -69,6 +71,7 @@ pub enum UploadDestination {
 impl std::fmt::Debug for UploadDestination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::EmptyStorage => "StorageConfig {}",
             Self::S3(_) => "S3(<redacted>)",
             Self::Gcp(_) => "Gcp(<redacted>)",
             Self::Azure(_) => "Azure(<redacted>)",

@@ -1800,7 +1800,10 @@ fn recording_preset(
                 storage: v
                     .storage
                     .as_ref()
-                    .and_then(|s| recording_destination(&s.s3, &s.gcp, &s.azure, &s.aliOSS)),
+                    .map(|s| {
+                        recording_destination(&s.s3, &s.gcp, &s.azure, &s.aliOSS)
+                            .unwrap_or(a::UploadDestination::EmptyStorage)
+                    }),
                 webhooks: v
                     .webhooks
                     .iter()
@@ -1823,7 +1826,10 @@ fn recording_preset(
             storage: v
                 .storage
                 .as_ref()
-                .and_then(|s| recording_destination(&s.s3, &s.gcp, &s.azure, &s.aliOSS)),
+                .map(|s| {
+                    recording_destination(&s.s3, &s.gcp, &s.azure, &s.aliOSS)
+                        .unwrap_or(a::UploadDestination::EmptyStorage)
+                }),
             webhooks: v
                 .webhooks
                 .iter()
@@ -1854,7 +1860,10 @@ fn config_output(
     let storage = v
         .storage
         .as_ref()
-        .and_then(|s| recording_destination(&s.s3, &s.gcp, &s.azure, &s.aliOSS));
+        .map(|s| {
+            recording_destination(&s.s3, &s.gcp, &s.azure, &s.aliOSS)
+                .unwrap_or(a::UploadDestination::EmptyStorage)
+        });
     // An occurrence with no oneof case is still an output upstream counts (`auto_egress_policy.rs`
     // mirrors the same `Output{}` as `Empty`), so the entry is kept in place.
     let kind = if let Some(x) = v.file.as_ref() {
@@ -1967,7 +1976,7 @@ mod automatic_recording_yaml_tests {
         use prost_reflect::prost::Message;
         use rtc_core::auto_egress as a;
         let mut config = crate::official::Config::default();
-        crate::official::decode_yaml("room:\n  room_configurations:\n    v2:\n      egress:\n        room:\n          audio_only: true\n        room_egress:\n          room_name: preset-name\n          preset: 7\n          outputs:\n            - file:\n                file_type: 1\n                filepath: room-{room_name}.mp4\n          storage:\n            s3:\n              bucket: b\n              metadata:\n                tier: gold\n        participant_egress:\n          prefer_screen_share: true\n          capture_data: true\n          preset: 1\n          outputs:\n            - segments:\n                segment_duration: 4\n                filename_prefix: p\n              storage:\n                gcp:\n                  bucket: g\n        track_egress:\n          preset: 1\n          outputs:\n            - file:\n                file_type: 2\n                filepath: t.ogg\n",true,&mut config).unwrap();
+        crate::official::decode_yaml("room:\n  room_configurations:\n    v2:\n      egress:\n        room:\n          audio_only: true\n        room_egress:\n          room_name: preset-name\n          preset: 7\n          outputs:\n            - file:\n                file_type: 1\n                filepath: room-{room_name}.mp4\n          storage:\n            s3:\n              bucket: b\n              metadata:\n                tier: gold\n        participant_egress:\n          prefer_screen_share: true\n          capture_data: true\n          preset: 1\n          outputs:\n            - segments:\n                segment_duration: 4\n                filename_prefix: p\n              storage:\n                gcp:\n                  bucket: g\n        track_egress:\n          storage: {}\n          preset: 1\n          outputs:\n            - file:\n                file_type: 2\n                filepath: t.ogg\n",true,&mut config).unwrap();
         let value = preset(config.room.room_configurations["v2"].as_ref().unwrap())
             .automatic_recording
             .unwrap();
@@ -2009,6 +2018,8 @@ mod automatic_recording_yaml_tests {
         assert_eq!(seg.segment_duration, 4);
         assert_eq!(seg.filename_prefix, "p");
         let track = value.track_config.unwrap();
+        assert_eq!(track.storage, Some(a::UploadDestination::EmptyStorage));
+        assert_eq!(track.outputs[0].storage, None);
         let a::ConfigOutputKind::File(file) = &track.outputs[0].kind else {
             panic!("v2 track file output lost")
         };

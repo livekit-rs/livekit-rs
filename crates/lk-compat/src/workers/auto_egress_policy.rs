@@ -118,7 +118,7 @@ macro_rules! storage_out {
             Some(core::UploadDestination::Gcp(v)) => Some($m::Output::Gcp(gcp_out(v))),
             Some(core::UploadDestination::Azure(v)) => Some($m::Output::Azure(azure_out(v))),
             Some(core::UploadDestination::AliOss(v)) => Some($m::Output::AliOss(ali_out(v))),
-            None => None,
+            Some(core::UploadDestination::EmptyStorage) | None => None,
         }
     };
 }
@@ -261,7 +261,7 @@ pub fn track_request(
         Some(core::UploadDestination::AliOss(v)) => {
             Some(pb::direct_file_output::Output::AliOss(ali_out(v)))
         }
-        None => None,
+        Some(core::UploadDestination::EmptyStorage) | None => None,
     };
     pb::TrackEgressRequest {
         room_name: room.into(),
@@ -446,24 +446,20 @@ pub fn composite_out(v: &core::RoomCompositeRecordingPolicy) -> pb::RoomComposit
             .collect(),
     }
 }
-fn storage_config_in(v: &pb::StorageConfig) -> Option<core::UploadDestination> {
+fn storage_config_in(v: &pb::StorageConfig) -> core::UploadDestination {
+    use pb::storage_config::Provider;
     match v.provider.as_ref() {
-        Some(pb::storage_config::Provider::S3(v)) => {
-            Some(core::UploadDestination::S3(Box::new(s3_in(v))))
-        }
-        Some(pb::storage_config::Provider::Gcp(v)) => Some(core::UploadDestination::Gcp(gcp_in(v))),
-        Some(pb::storage_config::Provider::Azure(v)) => {
-            Some(core::UploadDestination::Azure(azure_in(v)))
-        }
-        Some(pb::storage_config::Provider::AliOss(v)) => {
-            Some(core::UploadDestination::AliOss(ali_in(v)))
-        }
-        None => None,
+        Some(Provider::S3(v)) => core::UploadDestination::S3(Box::new(s3_in(v))),
+        Some(Provider::Gcp(v)) => core::UploadDestination::Gcp(gcp_in(v)),
+        Some(Provider::Azure(v)) => core::UploadDestination::Azure(azure_in(v)),
+        Some(Provider::AliOss(v)) => core::UploadDestination::AliOss(ali_in(v)),
+        None => core::UploadDestination::EmptyStorage,
     }
 }
 fn storage_config_out(v: &core::UploadDestination) -> pb::StorageConfig {
     pb::StorageConfig {
         provider: Some(match v {
+            core::UploadDestination::EmptyStorage => return pb::StorageConfig::default(),
             core::UploadDestination::S3(v) => pb::storage_config::Provider::S3(s3_out(v)),
             core::UploadDestination::Gcp(v) => pb::storage_config::Provider::Gcp(gcp_out(v)),
             core::UploadDestination::Azure(v) => pb::storage_config::Provider::Azure(azure_out(v)),
@@ -523,7 +519,7 @@ fn output_in(v: &pb::Output) -> core::ConfigOutput {
             // durable record upstream. The mirror keeps the entry in place instead of dropping it.
             None => core::ConfigOutputKind::Empty,
         },
-        storage: v.storage.as_ref().and_then(storage_config_in),
+        storage: v.storage.as_ref().map(storage_config_in),
     }
 }
 fn output_out(v: &core::ConfigOutput) -> pb::Output {
@@ -563,7 +559,7 @@ fn participant_config_in(v: &pb::ParticipantEgressConfig) -> core::ParticipantCo
             None => None,
         },
         outputs: outputs_in(&v.outputs),
-        storage: v.storage.as_ref().and_then(storage_config_in),
+        storage: v.storage.as_ref().map(storage_config_in),
         webhooks: v.webhooks.iter().map(webhook_in).collect(),
     }
 }
@@ -596,7 +592,7 @@ fn track_config_in(v: &pb::TrackEgressConfig) -> core::TrackConfigPolicy {
             None => None,
         },
         outputs: outputs_in(&v.outputs),
-        storage: v.storage.as_ref().and_then(storage_config_in),
+        storage: v.storage.as_ref().map(storage_config_in),
         webhooks: v.webhooks.iter().map(webhook_in).collect(),
     }
 }
@@ -1068,6 +1064,39 @@ pub fn validate_room_egress(cfg: &pb::RoomEgress) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v2_launch_preserves_empty_storage_and_absent_siblings() {
+        let outputs = vec![
+            pb::Output {
+                storage: Some(Default::default()),
+                ..Default::default()
+            },
+            pb::Output::default(),
+        ];
+        let input = pb::RoomEgress {
+            participant_egress: Some(pb::ParticipantEgressConfig {
+                storage: Some(Default::default()),
+                outputs: outputs.clone(),
+                ..Default::default()
+            }),
+            track_egress: Some(pb::TrackEgressConfig {
+                outputs: outputs.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let policy = room_egress_in(&input);
+        assert_eq!(room_egress_out(&policy), input);
+        let participant = auto_participant_request_v2(
+            policy.participant_config.as_ref().unwrap(), "room", "publisher",
+        );
+        let track = auto_track_request_v2(policy.track_config.as_ref().unwrap(), "room", "TR_1", true);
+        assert_eq!(participant.storage, Some(Default::default()));
+        assert_eq!(track.storage, None);
+        assert_eq!(participant.outputs, outputs);
+        assert_eq!(track.outputs, outputs);
+    }
+
     #[test]
     fn known_policy_preserves_present_empty_enums_credentials_and_source_request_quirks() {
         let value = pb::AutoTrackEgress {
