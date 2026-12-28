@@ -127,20 +127,7 @@ impl Room {
         self.signal(sid, SignalEvent::DataTrackPublished(info.clone()));
         self.start_data_demand(sid, &info.sid, info.pub_handle);
 
-        // Go setIsPublisher immediately announces the transition for active
-        // participants. The handler then dirties the next snapshot separately.
-        if let Some(p) = self.participants.get_mut(sid)
-            && !p.info.is_publisher
-        {
-            p.info.is_publisher = true;
-            p.mark_dirty();
-            if p.is_active() {
-                self.broadcast_participant(sid, true, false, now);
-            }
-        }
-        if let Some(p) = self.participants.get_mut(sid) {
-            p.mark_dirty();
-        }
+        self.mark_publisher(sid, Some(now));
         self.mark_room_dirty(false, now);
         for (other, p) in &mut self.participants {
             if other != sid && p.is_active() && p.auto_subscribe_data_track {

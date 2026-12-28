@@ -653,7 +653,7 @@ impl Room {
         };
         ready
             .into_iter()
-            .filter(|d| self.record_publication(sid, &d.info))
+            .filter(|d| self.record_publication(sid, &d.info, None))
             .collect()
     }
 
@@ -887,8 +887,27 @@ impl Room {
         }
     }
 
+    // A deferred SDP track was registered before activation. Its publisher
+    // flag travels with the activation row, without a separate active update.
+    pub(super) fn mark_publisher(&mut self, sid: &ParticipantSid, active_at: Option<Instant>) {
+        // Go setIsPublisher immediately announces the transition for active
+        // participants. The handler then dirties the next snapshot separately.
+        if let Some(p) = self.participants.get_mut(sid)
+            && !p.info.is_publisher
+        {
+            p.info.is_publisher = true;
+            p.mark_dirty();
+            if let Some(now) = active_at.filter(|_| p.is_active()) {
+                self.broadcast_participant(sid, true, false, now);
+            }
+        }
+        if let Some(p) = self.participants.get_mut(sid) {
+            p.mark_dirty();
+        }
+    }
+
     fn publish(&mut self, sid: &ParticipantSid, track: TrackInfo, now: Instant) {
-        if !self.record_publication(sid, &track) {
+        if !self.record_publication(sid, &track, Some(now)) {
             return;
         }
         self.announce_publication(sid, track, now);
@@ -897,15 +916,19 @@ impl Room {
     /// The synchronous half of a publication in fixed Go: `UpTrackManager.AddPublishedTrack`
     /// (`participant.go:3730`) makes the track part of the participant, and the publisher flag
     /// follows it. Returns false when the participant is gone and nothing was recorded.
-    fn record_publication(&mut self, sid: &ParticipantSid, track: &TrackInfo) -> bool {
+    fn record_publication(
+        &mut self,
+        sid: &ParticipantSid,
+        track: &TrackInfo,
+        active_at: Option<Instant>,
+    ) -> bool {
         {
             let Some(p) = self.participants.get_mut(sid) else {
                 return false;
             };
             p.info.tracks.push(track.clone());
-            p.info.is_publisher = true;
-            p.mark_dirty();
         }
+        self.mark_publisher(sid, active_at);
         if track.muted {
             self.media(MediaCommand::SetPublisherMuted {
                 track_sid: track.sid.clone(),

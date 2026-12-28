@@ -1499,6 +1499,28 @@ fn old_protocol_is_publisher_primary() {
 }
 
 #[test]
+fn active_media_publisher_transition_precedes_track_announcement() {
+    let (mut room, now) = room();
+    let owner = room.join(params("pub", 16, true), now).unwrap();
+    let sid = &owner.sid;
+    let transport = transport_of(&room.take_effects(), sid, PcRole::Single);
+    activate_data_participant(&mut room, sid, now);
+    update_audio_owner_track(&mut room, now, &owner, transport, TrackKind::Audio, false);
+    let before = room.participants.get_mut(sid).unwrap().snapshot();
+    assert!(!before.is_publisher);
+    update_audio_owner_bind(&mut room, now, &owner, transport, TrackKind::Audio);
+    let effects = room.take_effects();
+    let stored = &room.stored_participants[&before.identity];
+    assert!(stored.is_publisher);
+    assert_eq!(stored.tracks.len(), 1);
+    assert_eq!(stored.version, before.version + 2);
+    assert!(signals_to(&effects, sid).iter().any(|event| {
+        matches!(event, SignalEvent::ParticipantUpdate(rows) if rows.iter().any(|row|
+            row.is_publisher && row.version == before.version + 1 && row.tracks == stored.tracks))
+    }));
+}
+
+#[test]
 fn add_track_publishes_immediately_and_binds_on_media() {
     let (mut room, now) = room();
     let alice = room.join(params("alice", 16, true), now).unwrap();
