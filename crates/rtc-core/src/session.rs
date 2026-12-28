@@ -198,11 +198,23 @@ pub struct JoinParams {
     pub subscriber_allow_pause: Option<bool>,
     pub reconnect: bool,
     pub reconnect_reason: i32,
+    /// Client's last processed Pong in Unix milliseconds, forwarded unchanged.
+    pub last_pong_timestamp: i64,
     /// Only meaningful with `reconnect`; upstream never verifies it.
     pub participant_sid: Option<ParticipantSid>,
     /// `/rtc/v1` only: processed after join, in order.
     pub add_tracks: Vec<AddTrack>,
     pub publisher_offer: Option<(String, u32)>,
+}
+
+impl JoinParams {
+    /// Convert on the room owner so relay and queue time count toward the look-back.
+    pub fn last_pong_age(&self) -> Option<std::time::Duration> {
+        (self.last_pong_timestamp > 0).then(|| {
+            let elapsed = crate::util::unix_ms().saturating_sub(self.last_pong_timestamp);
+            std::time::Duration::from_millis(elapsed.max(0) as u64)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

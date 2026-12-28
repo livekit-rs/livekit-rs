@@ -26,6 +26,7 @@ fn params(key: &RoomKey, grants: Grants) -> JoinParams {
         subscriber_allow_pause: None,
         reconnect: false,
         reconnect_reason: 0,
+        last_pong_timestamp: 0,
         participant_sid: None,
         add_tracks: vec![],
         publisher_offer: None,

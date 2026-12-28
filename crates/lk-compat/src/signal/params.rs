@@ -106,6 +106,7 @@ pub fn parse_join(
     let subscriber_allow_pause;
     let reconnect;
     let reconnect_reason;
+    let last_pong_timestamp;
     let mut participant_sid = None;
     let mut metadata = String::new();
     let mut attributes: BTreeMap<String, String> = BTreeMap::new();
@@ -139,6 +140,7 @@ pub fn parse_join(
         publisher_offer = jr.publisher_offer.as_ref().map(|o| (o.sdp.clone(), o.id));
         reconnect = jr.reconnect;
         reconnect_reason = jr.reconnect_reason;
+        last_pong_timestamp = jr.last_pong_timestamp;
         if !jr.participant_sid.is_empty() {
             participant_sid = Some(ParticipantSid(jr.participant_sid.clone()));
         }
@@ -154,6 +156,10 @@ pub fn parse_join(
         reconnect = bool_value(query.get("reconnect"));
         reconnect_reason = query
             .get("reconnect_reason")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        last_pong_timestamp = query
+            .get("last_pong_timestamp")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         if reconnect {
@@ -244,6 +250,7 @@ pub fn parse_join(
         subscriber_allow_pause,
         reconnect,
         reconnect_reason,
+        last_pong_timestamp,
         participant_sid,
         add_tracks,
         publisher_offer,

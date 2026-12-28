@@ -663,3 +663,16 @@ async fn real_redis_cluster_initial_participant_store_error_still_starts_request
     )
     .await;
 }
+
+#[test]
+fn start_session_preserves_the_exact_resume_pong() {
+    for stamp in [0, -1, 1_700_000_000_123, i64::MAX] {
+        let mut params = join("carry-room", "participant");
+        params.last_pong_timestamp = stamp;
+        let start = codec::start_session(&params, vec![]).unwrap();
+        assert_eq!(start.last_pong_timestamp, stamp);
+        let restored = codec::join_params(&start).unwrap();
+        assert_eq!(restored.last_pong_timestamp, stamp);
+        assert_eq!(restored.last_pong_age().is_some(), stamp > 0);
+    }
+}

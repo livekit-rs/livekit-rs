@@ -324,7 +324,7 @@ impl Room {
             .get(sid)
             .map(|p| p.fallback.preference)
             .unwrap_or_default();
-        let (old_generation, signal_closed_at, capabilities, drop_signal) = {
+        let (old_generation, last_signal_at, capabilities, drop_signal) = {
             let Some(p) = self.participants.get_mut(sid) else {
                 return Err(JoinError::ReconnectStateMismatch);
             };
@@ -339,13 +339,13 @@ impl Room {
                 .expect("media recovery epoch exhausted");
             p.ready = false;
             p.signal_connected = true;
-            let closed_at = p.signal_closed_at.take();
+            p.signal_closed_at = None;
             p.transport_failed_at = None;
             p.client = params.client.clone();
             p.info.capabilities = params.client.capabilities.clone();
             p.capabilities = params.capabilities;
             let drop_signal = std::mem::take(&mut p.disconnect_on_resume);
-            (old, closed_at, p.capabilities, drop_signal)
+            (old, p.fallback.last_signal, p.capabilities, drop_signal)
         };
 
         self.media(MediaCommand::BeginTransportRecovery {
@@ -415,12 +415,21 @@ impl Room {
 
         // v>8: participants that disconnected while the signal was down.
         if capabilities.disconnected_update {
-            let since =
-                signal_closed_at.map(|t| t.checked_sub(Duration::from_secs(3)).unwrap_or(t));
+            // Go participant_signal.go:294-305. Buffered requests can advance
+            // last_signal even though the client has stopped receiving Pongs.
+            let look_back = now
+                .saturating_duration_since(last_signal_at)
+                .saturating_add(Duration::from_secs(3))
+                .max(
+                    params
+                        .last_pong_age()
+                        .map(|age| age.saturating_add(Duration::from_secs(1)))
+                        .unwrap_or_default(),
+                );
             let gone: Vec<ParticipantInfo> = self
                 .recently_disconnected
                 .iter()
-                .filter(|(t, _)| since.is_none_or(|s| *t >= s))
+                .filter(|(t, _)| now.saturating_duration_since(*t) <= look_back)
                 .map(|(_, info)| info.clone())
                 .collect();
             if !gone.is_empty() {

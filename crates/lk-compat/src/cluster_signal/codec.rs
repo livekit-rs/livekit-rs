@@ -37,6 +37,7 @@ pub(crate) fn start_session(
             .map(|s| s.0.clone())
             .unwrap_or_default(),
         reconnect_reason: params.reconnect_reason,
+        last_pong_timestamp: params.last_pong_timestamp,
         subscriber_allow_pause: params.subscriber_allow_pause,
         disable_ice_lite: params.disable_ice_lite,
         create_room: Some(crate::room_control::signal_create_request(params)),
@@ -103,6 +104,7 @@ pub(crate) fn join_params(start: &pb::StartSession) -> Result<JoinParams, RpcErr
         subscriber_allow_pause: start.subscriber_allow_pause,
         reconnect: start.reconnect,
         reconnect_reason: start.reconnect_reason,
+        last_pong_timestamp: start.last_pong_timestamp,
         participant_sid: (!start.participant_id.is_empty())
             .then(|| ParticipantSid(start.participant_id.clone())),
         add_tracks: start
