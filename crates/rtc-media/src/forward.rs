@@ -335,8 +335,46 @@ impl MediaEngine {
             .filter(|(_, up)| &up.sid == sid)
             .map(|(ui, _)| ui)
             .collect::<Vec<_>>();
+        // PubMute calls OnSubscriptionChanged in Go. Apply all codec receiver
+        // changes before reallocating each affected subscriber transport once.
+        let mut affected = std::collections::BTreeSet::new();
+        let mut resumed = Vec::new();
         for &ui in &receivers {
-            self.set_receiver_muted(ui, muted, now);
+            let Some(up) = self.ups.get_mut(ui) else {
+                continue;
+            };
+            if up.muted == muted {
+                continue;
+            }
+            up.muted = muted;
+            up.spec.muted = muted;
+            up.reset_stream_trackers();
+            up.set_dd_bitrate_muted(muted, now);
+            up.scorer.set_muted(muted);
+            if let Some(dynacast) = up.dynacast.as_mut() {
+                dynacast.set_muted(muted);
+            }
+            for &di in &up.subscribers {
+                let Some(d) = self.downs.get_mut(di) else {
+                    continue;
+                };
+                d.set_pub_muted(muted, now);
+                if d.negotiated
+                    && d.is_video()
+                    && let Some(tid) = d.transport
+                {
+                    affected.insert(tid);
+                }
+            }
+            if !muted {
+                resumed.push(ui);
+            }
+        }
+        for tid in affected {
+            self.allocate_transport(tid, now);
+        }
+        for ui in resumed {
+            self.resume_receiver(ui, now);
         }
         if !muted
             && let Some(ui) = receivers
@@ -347,21 +385,8 @@ impl MediaEngine {
         }
     }
 
-    fn set_receiver_muted(&mut self, ui: usize, muted: bool, now: Instant) {
-        let Some(up) = self.ups.get_mut(ui) else {
-            return;
-        };
-        if up.muted == muted {
-            return;
-        }
-        up.muted = muted;
-        up.spec.muted = muted;
-        up.reset_stream_trackers();
-        up.set_dd_bitrate_muted(muted, now);
-        up.scorer.set_muted(muted);
-        if let Some(dynacast) = up.dynacast.as_mut() {
-            dynacast.set_muted(muted);
-        }
+    /// Reacquire the layer granted by the new allocation, not the pre-mute cap.
+    fn resume_receiver(&mut self, ui: usize, now: Instant) {
         let Self {
             ups,
             downs,
@@ -377,17 +402,14 @@ impl MediaEngine {
         let mut want_pli = [false; 3];
         for &di in &up.subscribers {
             let Some(d) = downs.get_mut(di) else { continue };
-            d.set_pub_muted(muted, now);
-            if !muted {
-                d.refresh_target(available, configured_layers);
-                if d.wants_keyframe() {
-                    let rtt = d
-                        .transport
-                        .and_then(|t| transports.get(&t))
-                        .and_then(|t| t.rtt);
-                    d.next_pli_at = Some(now + pli_interval(rtt));
-                    want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
-                }
+            d.refresh_target(available, configured_layers);
+            if d.wants_keyframe() {
+                let rtt = d
+                    .transport
+                    .and_then(|t| transports.get(&t))
+                    .and_then(|t| t.rtt);
+                d.next_pli_at = Some(now + pli_interval(rtt));
+                want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
             }
         }
         // Unmute: post keyframe requests so the subscribers re-lock (downtrack.go:1451).

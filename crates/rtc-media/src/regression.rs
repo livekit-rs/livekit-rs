@@ -2138,6 +2138,22 @@ fn peer_stats_connected_fixture(
 }
 
 #[test]
+fn publisher_mute_reallocates_without_a_new_estimate_and_respects_subscriber_mute() {
+    let now = Instant::now();
+    let (mut engine, tid, di) = peer_stats_allocation_fixture(now);
+    let sid = engine.downs.get(di).unwrap().spec.track_sid.clone();
+    engine.set_publisher_muted(&sid, true, now);
+    assert_eq!(engine.transports[&tid].allocated_bps, 0);
+    engine.set_publisher_muted(&sid, false, now);
+    assert_eq!(engine.transports[&tid].allocated_bps, 500_000);
+    engine.set_publisher_muted(&sid, true, now);
+    engine.downs.get_mut(di).unwrap().settings.disabled = true;
+    engine.on_settings_applied(di, now);
+    engine.set_publisher_muted(&sid, false, now);
+    assert_eq!(engine.transports[&tid].allocated_bps, 0);
+}
+
+#[test]
 fn subscription_limits_reallocate_without_waiting_for_another_bandwidth_sample() {
     let now = Instant::now();
     let (mut engine, tid, di) = peer_stats_allocation_fixture(now);
