@@ -421,13 +421,16 @@ async fn start_remote(
     Err(failure)
 }
 
+// routing.NewDefaultMessageChannel is independent of the PSRPC stream buffer.
+const SIGNAL_RESPONSE_CAPACITY: usize = 200;
+
 async fn buffered_start_responses(
     relay: &mut RpcStream<rpc::RelaySignalRequest, rpc::RelaySignalResponse>,
 ) -> Option<RemoteSession> {
     // Session::finish drops the inbox sender before signaling closure. Only
     // buffered frames remain. Match routing.DefaultMessageChannelSize and
     // discard the whole result if any response is invalid or exceeds it.
-    let (tx, incoming) = mpsc::channel(200);
+    let (tx, incoming) = mpsc::channel(SIGNAL_RESPONSE_CAPACITY);
     let mut expected = 0;
     while let Some(frame) = relay.recv().await {
         let responses = codec::read_batch(
@@ -464,7 +467,7 @@ fn remote_session(
     parent: Cancellation,
 ) -> RemoteSession {
     let (outgoing, requests) = mpsc::channel(config.stream_buffer_size);
-    let (responses, incoming) = mpsc::channel(config.stream_buffer_size);
+    let (responses, incoming) = mpsc::channel(SIGNAL_RESPONSE_CAPACITY);
     let stop = Cancellation::default();
     let stopping = stop.clone();
     let (complete, completion) = watch::channel(false);
@@ -475,14 +478,51 @@ fn remote_session(
         let mut writer = tokio::spawn(write_batches(sending, requests, config, cancel, false));
         let mut expected = 0u64;
         let mut writer_joined = false;
+        let mut responses = Some(responses);
+        let closed = relay.closed_signal();
         let mut result = loop {
-            tokio::select! {biased;_=parent.cancelled()=>break Ok(()),_=stopping.cancelled()=>break Ok(()),result=&mut writer=>{writer_joined=true;break result.map_err(failure).and_then(|r|r)},value=relay.recv()=>{
-                let Some(value)=value else{break Ok(())};
-                let raw=match codec::read_batch("rpc.RelaySignalResponse","responses",&value.raw,value.message.seq,&mut expected){Ok(raw)=>raw,Err(error)=>break Err(error)};
-                for response in raw{tokio::select!{biased;_=stopping.cancelled()=>break, _=parent.cancelled()=>break,_=responses.send(response)=>{}}}
-                if value.message.close{break Ok(());}
-            }}
+            tokio::select! {
+                biased;
+                _ = parent.cancelled() => break Ok(()),
+                _ = stopping.cancelled() => break Ok(()),
+                // Drain frames admitted before peer closure even if the writer
+                // has already observed the terminal stream error.
+                value = relay.recv(), if responses.is_some() => {
+                    let Some(value) = value else { break Ok(()) };
+                    let batch = codec::read_batch(
+                        "rpc.RelaySignalResponse",
+                        "responses",
+                        &value.raw,
+                        value.message.seq,
+                        &mut expected,
+                    );
+                    let delivered = batch.and_then(|raw| {
+                        let tx = responses.as_ref().expect("response reader active");
+                        for response in raw {
+                            tx.try_send(response).map_err(|error| match error {
+                                mpsc::error::TrySendError::Full(_) => failure("channel is full"),
+                                mpsc::error::TrySendError::Closed(_) => failure("channel closed"),
+                            })?;
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = delivered {
+                        // Go closes the response channel on a copy error. The
+                        // request sink can still drain Leave before shutting down.
+                        tracing::warn!(error=%error, "remote signal reader ended");
+                        responses.take();
+                    } else if value.message.close {
+                        break Ok(());
+                    }
+                }
+                _ = closed.cancelled(), if responses.is_none() => break Ok(()),
+                result = &mut writer => {
+                    writer_joined = true;
+                    break result.map_err(failure).and_then(|r| r);
+                }
+            }
         };
+        drop(responses);
         stopping.cancel();
         if !writer_joined {
             let completed = (&mut writer)

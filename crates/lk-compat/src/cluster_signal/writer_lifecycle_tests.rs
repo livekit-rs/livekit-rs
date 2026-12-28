@@ -163,6 +163,62 @@ async fn exhausted_request_writer_closes_normally_only_while_draining() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn slow_controller_consumer_retains_only_the_admitted_response_prefix() {
+    for count in [200, 201] {
+        let (mut owner, client, mut listener) = pair().await;
+        let responses: Vec<_> = (0..count)
+            .map(|n| pb::SignalResponse {
+                message: Some(pb::signal_response::Message::Pong(n)),
+            })
+            .collect();
+        owner
+            .send(&rpc::RelaySignalResponse {
+                responses: responses.clone(),
+                close: count == 200,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Let the transport ACK the batch before the application starts.
+        // A peer close must not discard an already admitted terminal batch.
+        if count == 200 {
+            owner.close(None).await.unwrap();
+            client.closed_signal().cancelled().await;
+        }
+        let mut session = remote_session(client, relay_config(), Cancellation::default());
+        // The SDK has not read anything yet. Both EOF and overflow must
+        // complete without waiting for an SDK read to free a channel slot.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !session.incoming.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for expected in &responses[..200] {
+            assert_eq!(
+                session.incoming.recv().await,
+                Some(expected.encode_to_vec())
+            );
+        }
+        assert!(session.incoming.recv().await.is_none());
+        if count == 201 {
+            let leave = pb::SignalRequest {
+                message: Some(pb::signal_request::Message::Leave(Default::default())),
+            };
+            assert!(session.send(leave.encode_to_vec()).await);
+            session.begin_request_close();
+            let batch = owner.recv().await.unwrap();
+            assert_eq!(batch.message.requests, [leave]);
+            assert!(batch.message.close);
+        }
+        session.close().await;
+        let _ = owner.close(None).await;
+        listener.close().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn closed_stream_writer_exits_without_spinning_through_retry_budget() {
     let (mut server, mut client, mut listener) = pair().await;
     client.close(None).await.unwrap();
