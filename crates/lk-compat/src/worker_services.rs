@@ -1008,7 +1008,7 @@ fn automatic_recording_request(
     ),
     String,
 > {
-    use crate::workers::{auto_egress_policy as policy, egress, preserved::WireValue};
+    use crate::workers::{auto_egress_policy as policy, egress};
     use lk_protocol::livekit as pb;
     use rtc_core::auto_egress::RecordingLaunch;
     let (start, request) = match action {
@@ -1024,7 +1024,7 @@ fn automatic_recording_request(
             let request = policy::participant_request(&options, &room.name.0, &identity.0);
             (
                 egress::wrap_participant_wire(
-                    WireValue::from_message(request.clone()),
+                    policy::launch_wire::<pb::AutoParticipantEgress, _>(request.clone(), options.source.as_ref()),
                     String::new(),
                 ),
                 pb::egress_info::Request::Participant(request),
@@ -1041,7 +1041,7 @@ fn automatic_recording_request(
             }
             let request = policy::track_request(&options, &room.name.0, &track_sid.0);
             (
-                egress::wrap_track_wire(WireValue::from_message(request.clone()), String::new()),
+                egress::wrap_track_wire(policy::launch_wire::<pb::AutoTrackEgress, _>(request.clone(), options.source.as_ref()), String::new()),
                 pb::egress_info::Request::Track(request),
             )
         }
@@ -1058,7 +1058,7 @@ fn automatic_recording_request(
             // `egress` arm rather than the v1 `participant` arm.
             let request = policy::auto_participant_request_v2(&options, &room.name.0, &identity.0);
             (
-                egress::wrap_start_wire(WireValue::from_message(request.clone()), String::new()),
+                egress::wrap_start_wire(policy::launch_wire::<pb::ParticipantEgressConfig, _>(request.clone(), options.source.as_ref()), String::new()),
                 pb::egress_info::Request::Egress(request),
             )
         }
@@ -1075,7 +1075,7 @@ fn automatic_recording_request(
             let request =
                 policy::auto_track_request_v2(&options, &room.name.0, &track_sid.0, audio);
             (
-                egress::wrap_start_wire(WireValue::from_message(request.clone()), String::new()),
+                egress::wrap_start_wire(policy::launch_wire::<pb::TrackEgressConfig, _>(request.clone(), options.source.as_ref()), String::new()),
                 pb::egress_info::Request::Egress(request),
             )
         }
@@ -1118,6 +1118,45 @@ mod automatic_recording_adapter_tests {
             },
         }
     }
+    #[test]
+    fn publish_keeps_worker_extensions_but_rewrites_track_filename() {
+        use crate::workers::{auto_egress_policy as policy, preserved::WireValue};
+        use lk_protocol::livekit as pb;
+        use prost::Message;
+
+        let mut file = pb::FileOutput {
+            filepath: "capture-{track_id}.ogg".into(),
+            ..Default::default()
+        }.encode_to_vec();
+        file.extend_from_slice(&[0xa0, 0x1f, 7]);
+        let file = WireValue::<pb::FileOutput>::decode(&file).unwrap();
+        let mut output = WireValue::from_message(pb::Output::default());
+        output.wire.replace_nested("file", Some(&file.wire));
+        let mut track = WireValue::from_message(pb::TrackEgressConfig::default());
+        track.wire.replace_repeated("outputs", [output.wire]);
+        let mut stored = WireValue::from_message(pb::RoomInternal::default());
+        stored.wire.replace_nested("track_egress_config", Some(&track.wire));
+        let mut recording = policy::room_egress_in(&pb::RoomEgress {
+            track_egress: Some(track.wire.project()),
+            ..Default::default()
+        });
+        policy::retain_launch_options(&mut recording, &stored.wire, true);
+        let room = room();
+        let (launch, _) = automatic_recording_request(&room, RecordingLaunch::TrackConfig {
+            room_sid: room.sid.clone(),
+            participant_sid: "PA_pub".into(),
+            identity: "publisher".into(),
+            track_sid: "TR_audio".into(),
+            audio: true,
+            policy: recording.track_config.unwrap(),
+        }).unwrap();
+        let sent = WireValue::<lk_protocol::rpc::StartEgressRequest>::decode(&launch.encode()).unwrap();
+        let request = sent.wire.nested("egress").unwrap();
+        let file = request.repeated("outputs")[0].nested("file").unwrap();
+        assert_eq!(file.project::<pb::FileOutput>().filepath, "capture-TR_audio.ogg");
+        assert_eq!(file.unknown_wire(), &[0xa0, 0x1f, 7]);
+    }
+
     #[test]
     fn failed_launch_shape_has_actual_request_and_no_invented_worker_identity_or_completion() {
         let room = room();

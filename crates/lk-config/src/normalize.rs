@@ -1702,6 +1702,7 @@ fn recording_preset(
     };
     a::AutomaticRecording {
         tracks: e.tracks.as_ref().map(|v| a::TrackRecordingPolicy {
+            source: None,
             filepath: v.filepath.clone(),
             disable_manifest: v.disable_manifest,
             destination: recording_destination(&v.s3, &v.gcp, &v.azure, &v.aliOSS),
@@ -1710,6 +1711,7 @@ fn recording_preset(
             .participant
             .as_ref()
             .map(|v| a::ParticipantRecordingPolicy {
+                source: None,
                 encoding: recording_encoding(&v.preset, &v.advanced),
                 files: v.file_outputs.iter().map(file).collect(),
                 segments: v.segment_outputs.iter().map(segments).collect(),
@@ -1793,6 +1795,7 @@ fn recording_preset(
             .participant_egress
             .as_ref()
             .map(|v| a::ParticipantConfigPolicy {
+                source: None,
                 prefer_screen_share: v.prefer_screen_share,
                 capture_data: v.capture_data,
                 encoding: recording_encoding(&v.preset, &v.advanced),
@@ -1821,6 +1824,7 @@ fn recording_preset(
                     .collect(),
             }),
         track_config: e.track_egress.as_ref().map(|v| a::TrackConfigPolicy {
+            source: None,
             encoding: recording_encoding(&v.preset, &v.advanced),
             outputs: v.outputs.iter().map(config_output).collect(),
             storage: v

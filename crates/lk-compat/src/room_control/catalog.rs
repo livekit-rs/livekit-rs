@@ -1316,7 +1316,8 @@ pub fn runtime_config(room: &SharedRoom) -> RoomConfig {
     let i = room.internal.as_ref().map(|v| &v.message);
     RoomConfig {
         tags: Default::default(),
-        automatic_recording: i.and_then(|v| {
+        automatic_recording: room.internal.as_ref().and_then(|record| {
+            let v = &record.message;
             if v.participant_egress.is_none()
                 && v.track_egress.is_none()
                 && v.participant_egress_config.is_none()
@@ -1324,7 +1325,7 @@ pub fn runtime_config(room: &SharedRoom) -> RoomConfig {
             {
                 None
             } else {
-                Some(crate::workers::auto_egress_policy::room_egress_in(
+                let mut policy = crate::workers::auto_egress_policy::room_egress_in(
                     &pb::RoomEgress {
                         participant: v.participant_egress.clone(),
                         tracks: v.track_egress.clone(),
@@ -1332,7 +1333,11 @@ pub fn runtime_config(room: &SharedRoom) -> RoomConfig {
                         track_egress: v.track_egress_config.clone(),
                         ..Default::default()
                     },
-                ))
+                );
+                crate::workers::auto_egress_policy::retain_launch_options(
+                    &mut policy, &record.wire, true,
+                );
+                Some(policy)
             }
         }),
         empty_timeout_s: Some(r.empty_timeout),

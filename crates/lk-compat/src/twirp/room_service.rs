@@ -426,7 +426,14 @@ async fn create_local_owner(
 ) -> TwirpResult<pb::Room> {
     // RoomManager validates the resolved recording policy after checking
     // for a live generation and resolving its preset, as Go's allocator does.
-    let config = room_config_from_request(&req);
+    let mut config = room_config_from_request(&req);
+    if let Some(policy) = config.automatic_recording.as_mut()
+        && let Some(bytes) = raw.as_deref()
+        && let Ok(create) = crate::workers::preserved::WireValue::<pb::CreateRoomRequest>::decode(bytes)
+        && let Some(egress) = create.wire.nested("egress")
+    {
+        crate::workers::auto_egress_policy::retain_launch_options(policy, &egress, false);
+    }
     let lease = manager
         .create_room_lease_with_preset(key, CreateRoomOptions { config }, &req.room_preset)
         .await?;

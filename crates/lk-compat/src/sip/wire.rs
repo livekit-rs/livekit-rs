@@ -36,6 +36,9 @@ impl PreservedMessage {
         Self::decode(&T::full_name(), &value.encode_to_vec())
             .expect("fixed generated message descriptor must exist")
     }
+    pub(crate) fn has_unknown(&self) -> bool {
+        self.raw.has_unknown()
+    }
     /// Unknown values at this message level only; child ownership stays nested.
     pub fn unknown_wire(&self) -> &[u8] {
         self.raw.unknown_wire()

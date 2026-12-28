@@ -117,14 +117,27 @@ pub struct SegmentedFilePolicy {
     pub live_playlist_name: String,
     pub destination: Option<UploadDestination>,
 }
+/// Opaque launch options for worker versions newer than the server.
+/// Share within a room generation and never log storage credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecordingSource(pub std::sync::Arc<[u8]>);
+
+impl std::fmt::Debug for RecordingSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecordingSource(<redacted>)")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParticipantRecordingPolicy {
+    pub source: Option<RecordingSource>,
     pub encoding: Option<RecordingEncoding>,
     pub files: Vec<EncodedFilePolicy>,
     pub segments: Vec<SegmentedFilePolicy>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrackRecordingPolicy {
+    pub source: Option<RecordingSource>,
     pub filepath: String,
     /// `AutoTrackEgress.disable_manifest`, copied by the auto-track builder like the
     /// other four switch fields (`egress/auto.go:142-155`). Retained through the
@@ -228,6 +241,7 @@ pub enum ConfigOutputKind {
 /// `livekit.ParticipantEgressConfig`, the v2 alternative stored in `RoomInternal` field 9.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParticipantConfigPolicy {
+    pub source: Option<RecordingSource>,
     pub prefer_screen_share: bool,
     pub capture_data: bool,
     pub encoding: Option<RecordingEncoding>,
@@ -238,6 +252,7 @@ pub struct ParticipantConfigPolicy {
 /// `livekit.TrackEgressConfig`, the v2 alternative stored in `RoomInternal` field 10.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrackConfigPolicy {
+    pub source: Option<RecordingSource>,
     pub encoding: Option<RecordingEncoding>,
     pub outputs: Vec<ConfigOutput>,
     pub storage: Option<UploadDestination>,

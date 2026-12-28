@@ -124,6 +124,7 @@ macro_rules! storage_out {
 }
 pub fn track_in(v: &pb::AutoTrackEgress) -> core::TrackRecordingPolicy {
     core::TrackRecordingPolicy {
+        source: None,
         filepath: v.filepath.clone(),
         disable_manifest: v.disable_manifest,
         destination: storage_in!(v.output.as_ref(), auto_track_egress),
@@ -210,6 +211,7 @@ fn advanced_out(v: &core::AdvancedEncoding) -> pb::EncodingOptions {
 }
 pub fn participant_in(v: &pb::AutoParticipantEgress) -> core::ParticipantRecordingPolicy {
     core::ParticipantRecordingPolicy {
+        source: None,
         encoding: match &v.options {
             Some(pb::auto_participant_egress::Options::Preset(p)) => {
                 Some(core::RecordingEncoding::Preset(*p))
@@ -547,6 +549,7 @@ fn outputs_out(list: &[core::ConfigOutput]) -> Vec<pb::Output> {
 }
 fn participant_config_in(v: &pb::ParticipantEgressConfig) -> core::ParticipantConfigPolicy {
     core::ParticipantConfigPolicy {
+        source: None,
         prefer_screen_share: v.prefer_screen_share,
         capture_data: v.capture_data,
         encoding: match v.encoding.as_ref() {
@@ -582,6 +585,7 @@ fn participant_config_out(v: &core::ParticipantConfigPolicy) -> pb::ParticipantE
 }
 fn track_config_in(v: &pb::TrackEgressConfig) -> core::TrackConfigPolicy {
     core::TrackConfigPolicy {
+        source: None,
         encoding: match v.encoding.as_ref() {
             Some(pb::track_egress_config::Encoding::Preset(p)) => {
                 Some(core::RecordingEncoding::Preset(*p))
@@ -627,6 +631,70 @@ pub fn room_egress_in(v: &pb::RoomEgress) -> core::AutomaticRecording {
         room_egress_wire: v.room_egress.as_ref().map(|v| v.encode_to_vec()),
     }
 }
+/// The create request and RoomInternal use different names for the same
+/// four policies. Keep only the selected child, never the entire room.
+pub(crate) fn retain_launch_options(
+    policy: &mut core::AutomaticRecording,
+    wire: &crate::sip::wire::PreservedMessage,
+    internal: bool,
+) {
+    let capture = |public, stored| {
+        wire.nested(if internal { stored } else { public })
+            .filter(|child| child.has_unknown())
+            .map(|child| core::RecordingSource(child.encode_to_vec().into()))
+    };
+    if let Some(p) = &mut policy.participant {
+        p.source = capture("participant", "participant_egress");
+    }
+    if let Some(p) = &mut policy.tracks {
+        p.source = capture("tracks", "track_egress");
+    }
+    if let Some(p) = &mut policy.participant_config {
+        p.source = capture("participant_egress", "participant_egress_config");
+    }
+    if let Some(p) = &mut policy.track_config {
+        p.source = capture("track_egress", "track_egress_config");
+    }
+}
+
+/// Match egress/auto.go: copy only submessages shared by config and
+/// request. The envelope, media selector and expanded filenames are new.
+pub(crate) fn launch_wire<C, R>(
+    message: R,
+    source: Option<&core::RecordingSource>,
+) -> crate::workers::preserved::WireValue<R>
+where
+    C: prost::Name,
+    R: prost::Message + prost::Name + Default,
+{
+    use crate::{sip::wire::PreservedMessage, workers::preserved::WireValue};
+    let mut result = WireValue::from_message(message);
+    let Some(config) = source.and_then(|s| PreservedMessage::decode(&C::full_name(), &s.0).ok()) else {
+        return result;
+    };
+    if let Some(mut file) = result.wire.nested("file") {
+        for name in ["s3", "gcp", "azure", "aliOSS"] {
+            if let Some(provider) = config.nested(name) {
+                file.replace_nested(name, Some(&provider));
+            }
+        }
+        result.wire.replace_nested("file", Some(&file));
+    } else {
+        for name in ["advanced", "storage"] {
+            if let Some(value) = config.nested(name) {
+                result.wire.replace_nested(name, Some(&value));
+            }
+        }
+        for name in ["outputs", "webhooks", "file_outputs", "segment_outputs"] {
+            let values = config.repeated(name);
+            if !values.is_empty() {
+                result.wire.replace_repeated(name, values);
+            }
+        }
+    }
+    result
+}
+
 pub fn room_egress_out(v: &core::AutomaticRecording) -> pb::RoomEgress {
     use prost::Message;
     // Carrier bytes are only ever written by `room_egress_in`, so an undecodable blob means a

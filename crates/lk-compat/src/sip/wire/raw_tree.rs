@@ -21,6 +21,14 @@ enum Children {
 }
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
 impl Tree {
+    pub(super) fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty() || self.children.values().any(|children| match children {
+            Children::Singular(child) => child.has_unknown(),
+            Children::Repeated(list) => list.iter().any(Self::has_unknown),
+            Children::Map(map) => map.values().any(Self::has_unknown),
+        })
+    }
+
     pub(super) fn unknown_wire(&self) -> &[u8] {
         &self.unknown
     }
