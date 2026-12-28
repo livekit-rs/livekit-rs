@@ -458,7 +458,14 @@ impl HttpsClient {
     /// per-socket idle timer for both protocols (`transport.go:1160-1166`,
     /// `h2_bundle.go:9388-9391`, `:10644-10655`).
     fn pooled(mut builder: Builder, pool: PoolLimits) -> Builder {
+        // LiveKit ResourceURLNotifier sets MaxResponseHeaderBytes to 64 KiB.
+        // Go's HTTP/2 transport adds ten fields of header-list accounting overhead.
+        // Adaptive buffers may have excess capacity and parse a complete oversized
+        // head before checking the limit. Use an exact HTTP/1 read buffer instead.
+        const HEADER_BYTES: usize = 64 * 1024;
         builder
+            .http1_read_buf_exact_size(HEADER_BYTES)
+            .http2_max_header_list_size(HEADER_BYTES as u32 + 10 * 32)
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(pool.idle_timeout)
             .pool_max_idle_per_host(pool.max_idle_per_host);
@@ -670,6 +677,36 @@ mod tests {
             }
         );
     }
+    #[tokio::test]
+    async fn webhook_response_headers_are_bounded_before_delivery() {
+        let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+        for size in [60 * 1024, 65536, 65537, 70 * 1024] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let prefix = "HTTP/1.1 200 OK\r\nX-Test: ";
+                let suffix = "\r\nContent-Length: 0\r\n\r\n";
+                let value = "a".repeat(size - prefix.len() - suffix.len());
+                let response = format!("{prefix}{value}{suffix}");
+                if size == 65537 {
+                    stream.write_all(&response.as_bytes()[..8192]).await.unwrap();
+                    tokio::task::yield_now().await;
+                    stream.write_all(&response.as_bytes()[8192..]).await.unwrap();
+                } else {
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let result = client.post(&url, HeaderMap::new(), Bytes::new()).await;
+            server.await.unwrap();
+            assert_eq!(result.is_ok(), size <= 65536, "response head size {size}");
+        }
+    }
+
     #[tokio::test]
     async fn webhook_redirect_retains_body_headers_only_while_replaying_post() {
         let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
