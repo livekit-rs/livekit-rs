@@ -198,6 +198,13 @@ impl UpTrack {
         seeder.seen = true;
     }
 
+    pub(crate) fn seed_after_dd_restart(&mut self, rid: Option<Rid>, now: Instant) {
+        let layer = self.tracker_spatial(rid);
+        if layer <= self.max_expected {
+            self.seeders[layer as usize].start(now);
+        }
+    }
+
     pub(crate) fn seed_deadline(&self) -> Option<Instant> {
         self.seeders.iter().filter_map(|s| s.window.map(|w| w.0)).min()
     }

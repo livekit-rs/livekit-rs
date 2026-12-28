@@ -49,6 +49,7 @@ impl Sources {
         pipeline: DdPipeline,
         now: Instant,
         restart: bool,
+        seed: &mut bool,
     ) -> Option<(u64, Option<PacketParsed>)> {
         let DdPipeline {
             codec,
@@ -97,7 +98,7 @@ impl Sources {
             Some(
                 encoding
                     .parser
-                    .parse(&packet.header.ext_vals, sequence, now, restart)?,
+                    .parse_with_recovery(&packet.header.ext_vals, sequence, now, restart, seed)?,
             )
         } else {
             None
@@ -159,13 +160,18 @@ impl MediaEngine {
             let spatial = up.tracker_spatial(data.rid);
             up.observe_layer_count(spatial, count, now);
         }
+        let mut seed = false;
         let Some((sequence, parsed)) = up.one_dd.observe(
             layer,
             data,
             pipeline,
             now,
             self.cfg.rtc.enable_rtp_stream_restart_detection,
+            &mut seed,
         ) else {
+            if seed {
+                up.seed_after_dd_restart(data.rid, now);
+            }
             return;
         };
         // An invalid nonempty VP9 descriptor is rejected by the source Buffer.

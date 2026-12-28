@@ -58,6 +58,7 @@ impl Receiver {
         self.integrity = Default::default();
         self.generation = self.generation.wrapping_add(1);
     }
+    #[cfg(test)]
     pub fn parse(
         &mut self,
         values: &ExtensionValues,
@@ -65,6 +66,18 @@ impl Receiver {
         now: Instant,
         restart_enabled: bool,
     ) -> Option<Parsed> {
+        self.parse_with_recovery(values, sequence, now, restart_enabled, &mut false)
+    }
+
+    pub fn parse_with_recovery(
+        &mut self,
+        values: &ExtensionValues,
+        sequence: u64,
+        now: Instant,
+        restart_enabled: bool,
+        seed: &mut bool,
+    ) -> Option<Parsed> {
+        *seed = false;
         let raw = &values.user_values.get::<RawDescriptor>()?.0;
         self.observed = true;
         let dd = descriptor::parse(raw, self.structure.as_ref())?;
@@ -77,6 +90,9 @@ impl Receiver {
                 .is_some_and(|last| now.saturating_duration_since(last) > Duration::from_secs(30))
         {
             self.restart();
+            // Once the old templates are gone, even the next delta descriptor
+            // cannot parse. Signal the receiver before the early returns below.
+            *seed = dd.attached.is_none();
             restarted = true;
         }
         if restart_enabled {
@@ -216,6 +232,36 @@ impl Parsed {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn timeout_seeds_only_when_the_resuming_descriptor_lacks_templates() {
+        let start = Instant::now();
+        let mut full = ExtensionValues::default();
+        full.user_values.set(RawDescriptor(Arc::from(
+            [0xc0, 0, 1, 0x80, 0x01, 0xba, 0x20],
+        )));
+        let mut delta = ExtensionValues::default();
+        delta.user_values.set(RawDescriptor(Arc::from([0xc0, 0, 2])));
+        for (seconds, packet, enabled, expected) in [
+            (30, &delta, true, false),
+            (31, &delta, false, false),
+            (31, &full, true, false),
+            (31, &delta, true, true),
+        ] {
+            let mut rx = Receiver::default();
+            rx.parse(&full, 1, start, enabled).unwrap();
+            let now = start + Duration::from_secs(seconds);
+            let mut seed = false;
+            let parsed = rx.parse_with_recovery(packet, 2, now, enabled, &mut seed);
+            assert_eq!(seed, expected);
+            assert_eq!(parsed.is_none(), expected);
+            if seed {
+                assert!(rx.parse_with_recovery(&delta, 3, now, enabled, &mut seed).is_none());
+                assert!(!seed);
+                rx.parse(&full, 4, now, enabled).unwrap();
+            }
+        }
+    }
 
     fn parsed(raw: &[u8]) -> Parsed {
         let mut values = ExtensionValues::default();
