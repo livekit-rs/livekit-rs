@@ -162,29 +162,41 @@ enum_map!(subscription_error_to_proto, subscription_error_from_proto, Subscripti
 
 pub fn sdk_to_proto(v: &SdkKind) -> i32 {
     use pb::client_info::Sdk;
-    (match v {
-        SdkKind::Unknown => Sdk::Unknown,
-        SdkKind::Js => Sdk::Js,
-        SdkKind::Swift => Sdk::Swift,
-        SdkKind::Android => Sdk::Android,
-        SdkKind::Flutter => Sdk::Flutter,
-        SdkKind::Go => Sdk::Go,
-        SdkKind::Unity => Sdk::Unity,
-        SdkKind::ReactNative => Sdk::ReactNative,
-        SdkKind::Rust => Sdk::Rust,
-        SdkKind::Python => Sdk::Python,
-        SdkKind::Cpp => Sdk::Cpp,
-        SdkKind::UnityWeb => Sdk::UnityWeb,
-        SdkKind::Node => Sdk::Node,
-        SdkKind::Unreal => Sdk::Unreal,
-        SdkKind::Esp32 => Sdk::Esp32,
-        SdkKind::DotNet => Sdk::Dotnet,
-    }) as i32
+    match v {
+        SdkKind::Unknown => Sdk::Unknown as i32,
+        SdkKind::Js => Sdk::Js as i32,
+        SdkKind::Swift => Sdk::Swift as i32,
+        SdkKind::Android => Sdk::Android as i32,
+        SdkKind::Flutter => Sdk::Flutter as i32,
+        SdkKind::Go => Sdk::Go as i32,
+        SdkKind::Unity => Sdk::Unity as i32,
+        SdkKind::ReactNative => Sdk::ReactNative as i32,
+        SdkKind::Rust => Sdk::Rust as i32,
+        SdkKind::Python => Sdk::Python as i32,
+        SdkKind::Cpp => Sdk::Cpp as i32,
+        SdkKind::UnityWeb => Sdk::UnityWeb as i32,
+        SdkKind::Node => Sdk::Node as i32,
+        SdkKind::Unreal => Sdk::Unreal as i32,
+        SdkKind::Esp32 => Sdk::Esp32 as i32,
+        SdkKind::DotNet => Sdk::Dotnet as i32,
+        SdkKind::Other(value) => *value,
+    }
 }
 
+/// `pkg/service/utils.go:299-301` bound, computed the way `pkg/utils/protocol.go:38-44` does: the
+/// highest number the pinned schema names (`DOTNET = 15` at protocol@74479d5d) plus 32. `sdk_pin_is_the_patched_schema`
+/// guards it, because the bound silently widens for every variant the next protocol re-pin adds.
+pub const MAX_CLIENT_SDK: i32 = pb::client_info::Sdk::Dotnet as i32 + 32;
+
+/// Wire value to the behaviour profile. A number this build does not name is carried as
+/// [`SdkKind::Other`] rather than folded into `Unknown`: Go only collapses an out-of-range value, and
+/// that collapse happens in `augment_client_info` (`utils.go:305-312`), which is the join ingress that
+/// mirrors it — not here, because the cluster carry path re-reads a `ClientInfo` that Go never
+/// re-bounds.
 pub fn sdk_from_proto(v: i32) -> SdkKind {
     use pb::client_info::Sdk;
     match Sdk::try_from(v) {
+        Ok(Sdk::Unknown) => SdkKind::Unknown,
         Ok(Sdk::Js) => SdkKind::Js,
         Ok(Sdk::Swift) => SdkKind::Swift,
         Ok(Sdk::Android) => SdkKind::Android,
@@ -200,7 +212,7 @@ pub fn sdk_from_proto(v: i32) -> SdkKind {
         Ok(Sdk::Unreal) => SdkKind::Unreal,
         Ok(Sdk::Esp32) => SdkKind::Esp32,
         Ok(Sdk::Dotnet) => SdkKind::DotNet,
-        _ => SdkKind::Unknown,
+        _ => SdkKind::Other(v),
     }
 }
 
@@ -341,6 +353,60 @@ mod tests {
         assert_eq!(track_source_from_claim("CAMERA"), TrackSource::Unknown);
         assert_eq!(sdk_from_query("ios"), SdkKind::Swift);
         assert_eq!(sdk_from_query("JS"), SdkKind::Unknown);
+    }
+}
+
+/// v1.14.1 bounds a client-sent SDK number rather than folding every unnamed one into UNKNOWN
+/// (`utils.go:299-312`), so the carrier has to hold the wire int.
+#[cfg(test)]
+mod client_sdk_bound_tests {
+    use super::*;
+
+    #[test]
+    fn max_client_sdk_is_the_pinned_enum_bound() {
+        // `pkg/utils/protocol.go:38-44`: highest named value + 32, and DOTNET = 15 at
+        // protocol@74479d5d. The next assertion is the re-pin tripwire: a schema that names a 16th
+        // SDK moves the bound to 48 and this constant silently keeps clients at 47.
+        assert_eq!(MAX_CLIENT_SDK, 47);
+        for named in 0..=15 {
+            assert!(
+                pb::client_info::Sdk::try_from(named).is_ok(),
+                "{named}: sdk_to_proto writes a number the pin must name"
+            );
+        }
+        assert!(pb::client_info::Sdk::try_from(16).is_err());
+    }
+
+    #[test]
+    fn unnamed_values_are_carried_and_the_bound_is_not_applied_here() {
+        for (raw, expected) in [
+            (0, SdkKind::Unknown),
+            (1, SdkKind::Js),
+            (11, SdkKind::UnityWeb),
+            (15, SdkKind::DotNet),
+            (16, SdkKind::Other(16)),
+            (20, SdkKind::Other(20)),
+            (46, SdkKind::Other(MAX_CLIENT_SDK - 1)),
+            (47, SdkKind::Other(MAX_CLIENT_SDK)),
+            (i32::MAX, SdkKind::Other(i32::MAX)),
+            (-1, SdkKind::Other(-1)),
+            (i32::MIN, SdkKind::Other(i32::MIN)),
+        ] {
+            let kind = sdk_from_proto(raw);
+            assert_eq!(kind, expected, "{raw}");
+            assert_eq!(sdk_to_proto(&kind), raw, "{raw} round trip");
+        }
+    }
+
+    #[test]
+    fn prom_label_follows_the_generated_enum_string_fallback() {
+        // `protoimpl.X.EnumStringOf` (protobuf@v1.36.12, internal/impl/api_export.go:74-80) returns
+        // the name when the schema has one and the decimal otherwise, so a kept future SDK is its own
+        // series rather than UNKNOWN. Same caliber already pinned for TrackKind in rtc-core.
+        assert_eq!(SdkKind::DotNet.prom_label(), "DOTNET");
+        assert_eq!(SdkKind::Unknown.prom_label(), "UNKNOWN");
+        assert_eq!(SdkKind::Other(20).prom_label(), "20");
+        assert_eq!(SdkKind::Other(-1).prom_label(), "-1");
     }
 }
 

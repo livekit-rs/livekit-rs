@@ -64,6 +64,33 @@ pub(crate) fn pair_inline_ice_components(sdp: &str) -> String {
     answer
 }
 
+/// Go resolves an `actpass` offer against its configured answering role, and that role is a
+/// client-info policy: `transport.go:465-467` pins pion to `DTLSRoleServer` only when
+/// `ClientInfo.SupportsAnswerDTLSRoleServer()` (`clientinfo.go:128-131`), so an UNKNOWN or ESP32
+/// publisher is answered `a=setup:active` (`transport_test.go:1369-1413`). str0m always takes
+/// Passive for `actpass` (`vendor/str0m/src/change/sdp.rs:770-788`) and has no answering-role knob,
+/// so for those clients the attribute the engine reads is flipped: inverting `passive` yields
+/// `Active`, which is what the answer then renders. An explicit peer role is left alone because
+/// pion mirrors it regardless of the configured answering role.
+pub(crate) fn flip_actpass_for_active_answer(sdp: &str) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let body = strip_eol(line);
+        match body.split_once(':') {
+            Some((name, value))
+                if name.eq_ignore_ascii_case("a=setup")
+                    && value.eq_ignore_ascii_case("actpass") =>
+            {
+                out.push_str(name);
+                out.push_str(":passive");
+                out.push_str(&line[body.len()..]);
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// Value of the first `a=<name>:` attribute in a section.
 pub(crate) fn attr<'a>(section: &'a str, name: &str) -> Option<&'a str> {
     section.split_inclusive('\n').find_map(|l| {

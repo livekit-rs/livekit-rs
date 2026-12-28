@@ -362,6 +362,15 @@ pub(crate) fn augment_client_info(
     headers: &HeaderMap,
     remote: Option<std::net::SocketAddr>,
 ) {
+    use rtc_core::session::SdkKind;
+    // `utils.go:305-312`. A join may carry any SDK number: one below the bound is **kept** even when
+    // this build does not name it, because every Go SDK predicate is an equality against a named
+    // value; only a negative or out-of-range one collapses to `UNKNOWN`.
+    if let SdkKind::Other(value) = client.sdk
+        && !(0..crate::convert::MAX_CLIENT_SDK).contains(&value)
+    {
+        client.sdk = SdkKind::Unknown;
+    }
     let header = |name: &str| {
         headers
             .get(name)
@@ -377,7 +386,6 @@ pub(crate) fn augment_client_info(
         .or_else(|| remote.map(|r| r.ip().to_string()))
         .unwrap_or_default();
 
-    use rtc_core::session::SdkKind;
     let web = matches!(
         client.sdk,
         SdkKind::Js | SdkKind::ReactNative | SdkKind::Flutter | SdkKind::Unity | SdkKind::Unknown
@@ -1243,5 +1251,24 @@ mod publish_retirement_tests {
         .finish()
         .unwrap();
         assert_eq!(params.identity.0, "ali#native");
+    }
+}
+
+#[test]
+fn dtls_sdk_ingress_preserves_only_bounded_future_values() {
+    use rtc_core::session::SdkKind;
+    for (raw, expected) in [
+        (-1, SdkKind::Unknown),
+        (0, SdkKind::Unknown),
+        (20, SdkKind::Other(20)),
+        (46, SdkKind::Other(46)),
+        (47, SdkKind::Unknown),
+    ] {
+        let mut client = ClientMeta {
+            sdk: convert::sdk_from_proto(raw),
+            ..Default::default()
+        };
+        augment_client_info(&mut client, &HeaderMap::new(), None);
+        assert_eq!(client.sdk, expected);
     }
 }

@@ -92,6 +92,8 @@ pub struct TransportSpec {
     pub primary: bool,
     /// Client is Firefox / Safari / supports RED (codec negotiation tweaks).
     pub client_supports_red: bool,
+    /// Answer an actpass offer as the DTLS server when supported by the client.
+    pub answer_dtls_role_server: bool,
     pub codec_restrictions: crate::client_codecs::CodecRestrictions,
     /// Downstream codec changes require replacing the negotiated sender.
     pub codec_switch_requires_renegotiation: bool,

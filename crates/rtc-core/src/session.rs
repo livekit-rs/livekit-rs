@@ -51,30 +51,37 @@ pub enum SdkKind {
     Unreal,
     Esp32,
     DotNet,
+    /// A wire `ClientInfo.sdk` number this build does not name. Go keeps it (only an out-of-range
+    /// value collapses to `UNKNOWN`, `utils.go:305-312`), and every SDK predicate is an equality
+    /// against a named value, so a future SDK must not be mistaken for an unknown one.
+    Other(i32),
 }
 
 impl SdkKind {
     /// Label value for the `sdk` dimension of `livekit_participant_join_total`,
     /// matching the upstream Go `protobuf.Enum` name of the corresponding
-    /// `participant_sdk.Sdk` value (`UNKNOWN`, `JS`, `GO`, ...).
-    pub fn prom_label(self) -> &'static str {
+    /// `participant_sdk.Sdk` value (`UNKNOWN`, `JS`, `GO`, ...). An unnamed number falls back to
+    /// the decimal, which is what protoc-gen-go's `String()` does
+    /// (`protoimpl.X.EnumStringOf`, google.golang.org/protobuf `internal/impl/api_export.go:74-80`).
+    pub fn prom_label(self) -> String {
         match self {
-            SdkKind::Unknown => "UNKNOWN",
-            SdkKind::Js => "JS",
-            SdkKind::Swift => "SWIFT",
-            SdkKind::Android => "ANDROID",
-            SdkKind::Flutter => "FLUTTER",
-            SdkKind::Go => "GO",
-            SdkKind::Unity => "UNITY",
-            SdkKind::ReactNative => "REACT_NATIVE",
-            SdkKind::Rust => "RUST",
-            SdkKind::Python => "PYTHON",
-            SdkKind::Cpp => "CPP",
-            SdkKind::UnityWeb => "UNITY_WEB",
-            SdkKind::Node => "NODE",
-            SdkKind::Unreal => "UNREAL",
-            SdkKind::Esp32 => "ESP32",
-            SdkKind::DotNet => "DOTNET",
+            SdkKind::Unknown => "UNKNOWN".to_string(),
+            SdkKind::Js => "JS".to_string(),
+            SdkKind::Swift => "SWIFT".to_string(),
+            SdkKind::Android => "ANDROID".to_string(),
+            SdkKind::Flutter => "FLUTTER".to_string(),
+            SdkKind::Go => "GO".to_string(),
+            SdkKind::Unity => "UNITY".to_string(),
+            SdkKind::ReactNative => "REACT_NATIVE".to_string(),
+            SdkKind::Rust => "RUST".to_string(),
+            SdkKind::Python => "PYTHON".to_string(),
+            SdkKind::Cpp => "CPP".to_string(),
+            SdkKind::UnityWeb => "UNITY_WEB".to_string(),
+            SdkKind::Node => "NODE".to_string(),
+            SdkKind::Unreal => "UNREAL".to_string(),
+            SdkKind::Esp32 => "ESP32".to_string(),
+            SdkKind::DotNet => "DOTNET".to_string(),
+            SdkKind::Other(value) => value.to_string(),
         }
     }
 }

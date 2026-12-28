@@ -73,6 +73,11 @@ impl Room {
         let ice_lite =
             self.policy.use_ice_lite && !params.disable_ice_lite && params.capabilities.ice_lite;
         let supports_red = params.capabilities.audio_red;
+        // Pion initiates DTLS for unknown and ESP32 publishers (clientinfo.go).
+        let answer_dtls_role_server = !matches!(
+            params.client.sdk,
+            crate::session::SdkKind::Unknown | crate::session::SdkKind::Esp32
+        );
 
         let mut transports = Vec::new();
 
@@ -221,6 +226,7 @@ impl Room {
                 disable_playout_delay: self.sync_streams
                     && params.capabilities.disable_playout_delay_for_sync,
                 allow_pause,
+                answer_dtls_role_server,
             };
             self.media(MediaCommand::CreateTransport(spec));
         }

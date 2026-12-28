@@ -28,6 +28,7 @@ fn source_ice_preference_filters_actual_both_pc_sdp_and_trickle_and_remote_admis
                     primary: true,
                     client_supports_red: false,
                     codec_restrictions: Default::default(),
+                    answer_dtls_role_server: true,
                     codec_switch_requires_renegotiation: false,
                     disable_playout_delay: false,
                     allow_pause: true,

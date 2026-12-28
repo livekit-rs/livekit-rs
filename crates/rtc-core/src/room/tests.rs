@@ -2606,6 +2606,53 @@ fn explicit_capabilities_not_metadata_select_join_transport_behavior() {
 }
 
 #[test]
+fn answering_dtls_role_follows_the_client_info_sdk_only() {
+    // `clientinfo.go:128-131` is the whole rule: UNKNOWN and ESP32 are the only SDKs whose
+    // transport does not `SetAnsweringDTLSRole(DTLSRoleServer)` (`transport.go:465-467`), so their
+    // answer resolves pion's default and says `a=setup:active` (`transport_test.go:1369-1413`).
+    // Nothing about the offer, the protocol version or the browser participates.
+    for (sdk, server_role) in [
+        (SdkKind::Unknown, false),
+        (SdkKind::Esp32, false),
+        (SdkKind::Js, true),
+        (SdkKind::Go, true),
+        (SdkKind::Rust, true),
+        (SdkKind::Python, true),
+        (SdkKind::Unity, true),
+        // A number this build does not name is still not UNKNOWN (`utils.go:305-312` only collapses
+        // an out-of-range one, and `augment_client_info` is where that happens), so it keeps the
+        // server answering role.
+        (SdkKind::Other(20), true),
+    ] {
+        for single_pc in [false, true] {
+            let (mut room, now) = room();
+            let mut p = params("dtls-role", 16, single_pc);
+            p.client.sdk = sdk;
+            room.join(p, now).unwrap();
+            let effects = room.take_effects();
+            let specs: Vec<_> = effects
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::Media(MediaCommand::CreateTransport(spec)) => Some(spec),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(specs.len(), if single_pc { 1 } else { 2 });
+            assert!(
+                specs
+                    .iter()
+                    .all(|spec| spec.answer_dtls_role_server == server_role),
+                "{sdk:?} single_pc={single_pc}: {:?}",
+                specs
+                    .iter()
+                    .map(|s| (s.role, s.answer_dtls_role_server))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
 fn resume_replaces_capabilities_before_disconnected_updates_and_keeps_reconnect_first() {
     for supports_after in [false, true] {
         let (mut room, now) = room();

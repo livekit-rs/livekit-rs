@@ -451,7 +451,15 @@ impl MediaEngine {
         let filtered = self
             .transports
             .get(&tid)
-            .map(|t| crate::ice_fallback::filter_sdp_candidates(sdp, t.spec.ice_preference))
+            .map(|t| {
+                let offered =
+                    crate::ice_fallback::filter_sdp_candidates(sdp, t.spec.ice_preference);
+                if t.spec.answer_dtls_role_server {
+                    offered
+                } else {
+                    crate::sdp_munge::flip_actpass_for_active_answer(&offered)
+                }
+            })
             .unwrap_or_else(|| sdp.to_owned());
         let sdp = filtered.as_str();
         let offer = match SdpOffer::from_sdp_string(sdp) {

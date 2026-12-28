@@ -133,6 +133,7 @@ fn transport_spec(tid: TransportId, role: PcRole) -> TransportSpec {
         primary: true,
         client_supports_red: false,
         codec_restrictions: Default::default(),
+        answer_dtls_role_server: true,
         codec_switch_requires_renegotiation: false,
         disable_playout_delay: false,
         // `pkg/config/config.go: AllowPause` defaults to false, and the
@@ -935,6 +936,7 @@ fn dual_pc_publisher_and_subscriber_exchange_opus_and_reliable_data() {
             primary: true,
             client_supports_red: false,
             codec_restrictions: Default::default(),
+            answer_dtls_role_server: true,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -1365,6 +1367,7 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
             primary: true,
             client_supports_red: false,
             codec_restrictions: Default::default(),
+            answer_dtls_role_server: true,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -3808,6 +3811,7 @@ fn one_shot_final_answer_contains_a_real_late_subscription_and_ordinary_offer_is
             primary: true,
             client_supports_red: false,
             codec_restrictions: Default::default(),
+            answer_dtls_role_server: true,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -4228,6 +4232,7 @@ fn one_shot_sendrecv_offer_binds_real_publication_and_subscription_on_same_mid()
             primary: true,
             client_supports_red: false,
             codec_restrictions: Default::default(),
+            answer_dtls_role_server: true,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -9187,6 +9192,7 @@ fn three_layer_srtp_quality_and_padding(
             primary: true,
             client_supports_red: false,
             codec_restrictions: Default::default(),
+            answer_dtls_role_server: true,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: false,
@@ -10263,6 +10269,7 @@ mod pc_started_public_api;
 mod publisher_established;
 
 mod selected_ice_liveness;
+mod dtls_answer_role;
 
 mod av1_original_packets;
 

@@ -104,6 +104,7 @@ fn same_room_chrome_firefox_safari_consume_independent_playout_sdp_and_encrypted
                     primary: true,
                     client_supports_red: false,
                     codec_restrictions: Default::default(),
+                    answer_dtls_role_server: true,
                     codec_switch_requires_renegotiation: false,
                     disable_playout_delay: disable,
                     allow_pause: true,

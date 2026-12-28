@@ -61,7 +61,7 @@ fn connect_selected(
     }
     panic!("actual authenticated ICE+DTLS did not connect");
 }
-fn exchange(
+pub(super) fn exchange(
     engine: &mut MediaEngine,
     peer: &mut Rtc,
     tid: TransportId,
@@ -248,6 +248,7 @@ fn connect_selected_subscriber(
             primary: true,
             client_supports_red: false,
             codec_restrictions: Default::default(),
+            answer_dtls_role_server: true,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -454,6 +455,7 @@ fn dual_pc_recovery_fences_publisher_old_pair_and_requires_both_real_restart_exc
             primary: true,
             client_supports_red: false,
             codec_restrictions: Default::default(),
+            answer_dtls_role_server: true,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -755,6 +757,7 @@ fn subscriber_only_resume_leaves_unused_publisher_idle_beyond_fifteen_seconds() 
             primary: false,
             client_supports_red: false,
             codec_restrictions: Default::default(),
+            answer_dtls_role_server: true,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
