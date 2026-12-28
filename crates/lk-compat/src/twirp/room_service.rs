@@ -406,14 +406,8 @@ async fn create_local_owner(
     deadline: std::time::Instant,
     expiry_ns: i64,
 ) -> TwirpResult<pb::Room> {
-    // Same allocator clause as the shared-catalog path (`catalog::create_locked`): an
-    // owner-local preset is already core-projected, so the request carries every shape
-    // `ValidateRoomEgress` can reject here.
-    if let Some(egress) = req.egress.as_ref()
-        && let Err(reason) = crate::workers::auto_egress_policy::validate_room_egress(egress)
-    {
-        return Err(TwirpError::new(Code::InvalidArgument, reason));
-    }
+    // RoomManager validates the resolved recording policy after checking
+    // for a live generation and resolving its preset, as Go's allocator does.
     let config = room_config_from_request(&req);
     let lease = manager
         .create_room_lease_with_preset(key, CreateRoomOptions { config }, &req.room_preset)
@@ -2663,6 +2657,26 @@ mod create_room_egress_shape_tests {
         .await
         .unwrap();
         assert_eq!(room.name, ok);
+        // A live room bypasses allocation, including validation of a new
+        // composite that would be rejected for a fresh room.
+        let reused = create_local_owner(
+            state.manager().clone(),
+            None,
+            state.room_key(&ok),
+            pb::CreateRoomRequest {
+                name: ok,
+                egress: Some(pb::RoomEgress {
+                    room_egress: Some(pb::StartEgressRequest::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            std::time::Instant::now(),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reused.sid, room.sid);
         state.manager().close_all().await;
         net.shutdown();
     }
