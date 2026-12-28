@@ -340,11 +340,12 @@ impl WebhookNotifier {
     }
 
     /// Stop accepting events. `drain = true` lets every queue finish (upstream
-    /// `Stop(false)`); `drain = false` drops queued events and aborts in-flight
-    /// deliveries (`Stop(true)`).
+    /// `Stop(false)`); `drain = false` returns immediately, letting active
+    /// deliveries finish while discarding the backlog (`Stop(true)`).
     pub async fn stop(&self, drain: bool) {
         let target = if drain { DRAINING } else { DROPPING };
-        self.inner.state.store(target, Ordering::SeqCst);
+        // A later graceful shutdown must never re-enable a discarded backlog.
+        self.inner.state.fetch_max(target, Ordering::SeqCst);
         let mut workers = Vec::new();
         for u in self
             .inner
@@ -359,11 +360,12 @@ impl WebhookNotifier {
                 workers.push(entry.worker);
             }
         }
-        for w in workers {
-            if !drain {
-                w.abort();
+        // Dropping a JoinHandle detaches the worker. Like Go's Process,
+        // an active POST can finish before the worker observes DROPPING.
+        if drain {
+            for w in workers {
+                let _ = w.await;
             }
-            let _ = w.await;
         }
     }
 }
@@ -1598,6 +1600,37 @@ mod extra_tests {
     /// at 0.6016 s with `queue_duration_s: 0` and `sent_at_zero: true`, and `fast` never saw that
     /// event -- its only two posts arrived at 0.001 s and 0.301 s. A slow endpoint costs a later
     /// endpoint nothing but the events the slow endpoint's own queue had to reject.
+    #[tokio::test]
+    async fn forced_stop_finishes_only_the_active_delivery() {
+        let mut sink = slow_server(Duration::from_millis(200)).await;
+        let c = config(vec![sink.url.clone()], "key");
+        let n = WebhookNotifier::new(&c, keys(), false).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            n.notify_webhook(event("room_started"));
+            sink.rx.recv().await.unwrap();
+            let worker = n.inner.urls[0]
+                .queues
+                .lock()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()
+                .worker
+                .abort_handle();
+            n.notify_webhook(event("room_started"));
+            n.stop(false).await;
+            assert!(!worker.is_finished());
+            n.stop(true).await;
+            while !worker.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(n.delivered_count(), 1);
+            assert!(sink.rx.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn a_full_first_endpoint_ends_the_fanout_before_the_later_endpoints() {
         let mut fast = server().await;
