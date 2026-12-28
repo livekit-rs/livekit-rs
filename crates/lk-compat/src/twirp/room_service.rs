@@ -670,11 +670,12 @@ async fn revoke_after_removal(
     not_before: SystemTime,
     result: TwirpResult<pb::RemoveParticipantResponse>,
 ) -> TwirpResult<pb::RemoveParticipantResponse> {
-    let removable = result.is_ok()
-        || result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.code == Code::NotFound);
+    // Go's isParticipantNotFound also recognizes wrapped PSRPC messages.
+    // A generic not_found (for example, a missing room) must survive a stamped removal.
+    let removable = match &result {
+        Ok(_) => true,
+        Err(error) => error.msg.contains("participant does not exist"),
+    };
     if !removable || !state.revocations.is_enabled() {
         return result;
     }
@@ -2091,6 +2092,37 @@ mod room_service_api_method_tests {
             .unwrap()
             .expect("the revocation is stored even when the participant does not exist");
         assert!((cutoff - now).abs() <= 2, "cutoff {cutoff}");
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stamped_revocation_distinguishes_wrapped_participant_errors_from_missing_rooms() {
+        use crate::service_bus::rpc::RpcError;
+        use crate::token_revocation::LocalRevocationStore;
+        let (mut state, net) = crate::test_support::state().await;
+        state.enable_token_revocation(std::sync::Arc::new(LocalRevocationStore::default()));
+        for (identity, code, message, revoke) in [
+            ("gone", "internal", "peer: participant does not exist", true),
+            ("other", "not_found", "room does not exist", false),
+        ] {
+            let req = pb::RoomParticipantIdentity {
+                room: "remote".into(),
+                identity: identity.into(),
+                revoke_token_ts: now_secs(),
+                ..Default::default()
+            };
+            let error = crate::twirp::worker_error::failure(RpcError::new(code, message));
+            let cutoff = revocation_cutoff(req.revoke_token_ts).unwrap();
+            let result = revoke_after_removal(&state, &req, cutoff, Err(error)).await;
+            assert_eq!(result.is_ok(), revoke);
+            if let Err(error) = result {
+                assert_eq!(error.code, Code::NotFound);
+                assert_eq!(error.msg, message);
+            }
+            let stored = state.token_revocations().revoked_at(identity, "remote").await.unwrap();
+            assert_eq!(stored, revoke.then_some(req.revoke_token_ts + 60));
+        }
         state.manager().close_all().await;
         net.shutdown();
     }
