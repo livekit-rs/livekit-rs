@@ -1777,6 +1777,22 @@ impl MediaEngine {
                 }
                 continue;
             }
+            // The bounded padding producer can expire before the observer
+            // reaches its byte goal. Close that cluster once, then let the
+            // detector settle real feedback without adopting a vendor verdict.
+            if let Some(id) = t.native_padding_id {
+                use str0m::bwe::BweValidationStatus::{Pending, Running};
+                let live = t.rtc.bwe().snapshot().and_then(|s| s.last_validation)
+                    .is_some_and(|window| {
+                        window.id == id && matches!(window.status, Pending | Running)
+                    });
+                if !live {
+                    t.native_padding_id = None;
+                    if let Some(send_side) = &mut t.send_side {
+                        send_side.stop_probe_cluster(now);
+                    }
+                }
+            }
             let inputs = crate::send_side_bwe::ProbeInputs {
                 last_bwe_output: t.rtc.direct_api().last_bwe_output(),
                 allow_pause: t.spec.allow_pause,
@@ -1800,6 +1816,7 @@ impl MediaEngine {
             // A reset may also start a replacement cluster on this ping.
             // Close the old padding window before opening its successor.
             if cancel {
+                t.native_padding_id = None;
                 t.rtc.bwe().cancel_validation(now);
             }
             Self::apply_probe_actions(t, &actions, now);
@@ -1919,6 +1936,7 @@ impl MediaEngine {
             t.native_probes.started += 1;
             let rate = Bitrate::bps(desired_bps as u64);
             let id = t.rtc.bwe().start_validation_with_pacing(rate, rate, now);
+            t.native_padding_id = id;
             if id.is_none() {
                 // Upstream cannot reach this state: its pacer owns the probe
                 // traffic, so a cluster always has a producer. Here the padding
@@ -1997,6 +2015,7 @@ impl MediaEngine {
                 // `maybeStopProbe`: an unclear channel must not keep a probe
                 // running; the cluster stays active until it finalizes.
                 if send_side.stop_probe_cluster(at).is_some() {
+                    t.native_padding_id = None;
                     t.rtc.bwe().cancel_validation(at);
                     t.prober_deadline = None;
                 }
@@ -2032,6 +2051,8 @@ impl MediaEngine {
             // estimator finalizes it on the next ping.
             let pci = send_side.end_probe_cluster(completed.id, at);
             if pci.id != crate::send_side_bwe::PROBE_CLUSTER_ID_INVALID {
+                t.native_padding_id = None;
+                t.prober_deadline = None;
                 t.rtc.bwe().cancel_validation(at);
                 tracing::debug!(transport = %tid, cluster = pci.id,
                     probe_bytes = completed.result.bytes(),
@@ -2494,6 +2515,7 @@ impl MediaEngine {
         if was_deficient && !t.allocator_deficient {
             if let Some(send_side) = &mut t.send_side {
                 send_side.reset_allocator(now);
+                t.native_padding_id = None;
                 t.prober_deadline = None;
                 t.rtc.bwe().cancel_validation(now);
             }

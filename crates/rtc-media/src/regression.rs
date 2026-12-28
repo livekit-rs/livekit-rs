@@ -3316,6 +3316,37 @@ fn encrypted_probe_fixture(start: Instant) -> (MediaEngine, TransportId, Rtc) {
 }
 
 #[test]
+fn expired_padding_window_releases_the_probe_without_feedback() {
+    use str0m::bwe::BweValidationStatus;
+    let start = Instant::now();
+    let (mut engine, tid, _peer) = encrypted_probe_fixture(start);
+    let due = start + Duration::from_secs(5);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.allocator_deficient = true;
+    t.allocator_ping_at = Some(due);
+    t.send_side.as_mut().unwrap().note_allocation(0, Some(500_000));
+    engine.probe_ping(due);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    let cluster = t.send_side.as_ref().unwrap().probe_cluster_id();
+    assert_ne!(cluster, crate::send_side_bwe::PROBE_CLUSTER_ID_INVALID);
+    let expired = due + Duration::from_secs(3);
+    t.rtc.handle_input(str0m::Input::Timeout(expired)).unwrap();
+    let window = t.rtc.bwe().snapshot().unwrap().last_validation.unwrap();
+    assert_eq!(window.status, BweValidationStatus::Failed);
+    engine.probe_ping(expired);
+    let t = &engine.transports[&tid];
+    assert!(t.prober_deadline.is_none());
+    assert_eq!(t.send_side.as_ref().unwrap().probe_cluster_id(), cluster);
+    engine.probe_ping(expired + Duration::from_secs(1));
+    let t = &engine.transports[&tid];
+    assert_ne!(t.send_side.as_ref().unwrap().probe_cluster_id(), cluster);
+    // Zero delay and loss classify as NotCongesting in Go. The
+    // padding producer's timeout is not a detector congestion signal.
+    assert_eq!(t.native_probes.confirmed, 1);
+    assert!(t.native_padding_id.is_none());
+}
+
+#[test]
 fn native_warning_cancels_the_active_padding_window_before_finalization() {
     use str0m::bwe::BweValidationStatus;
     let start = Instant::now();

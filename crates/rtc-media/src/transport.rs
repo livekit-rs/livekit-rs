@@ -308,6 +308,8 @@ pub(crate) struct Transport {
     pub min_channel_capacity_bps: i64,
     /// `Prober.run`'s ticker re-arm: when the bucket clock next wants to run.
     pub prober_deadline: Option<Instant>,
+    /// Vendor padding window currently feeding the native probe observer.
+    pub native_padding_id: Option<u64>,
     pub allocator_ping_at: Option<Instant>,
     /// Lock state used when ranking deficient tracks for padding probes.
     pub probe_locks: Vec<(usize, bool)>,
@@ -480,6 +482,7 @@ impl Transport {
             allocator_deficient: false,
             min_channel_capacity_bps,
             prober_deadline: None,
+            native_padding_id: None,
             allocator_ping_at: None,
             probe_locks: Vec::new(),
             native_probes: NativeProbeCounters::default(),
