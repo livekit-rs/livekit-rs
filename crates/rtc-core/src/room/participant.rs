@@ -151,6 +151,9 @@ pub(crate) struct Participant {
     /// `rtc_success` and `rtc_canceled`; `rtc_connected` always exports `warp=""`.
     pub rtc_warp: bool,
     pub session_started_at: Instant,
+    /// Participant creation time, after admission. Go resumes the same participant
+    /// (roommanager.go:396-417), so an ICE restart retains this clock.
+    pub connected_at: Instant,
     pub join_deadline: Instant,
     pub transport_failed_at: Option<Instant>,
     pub media_recovery_epoch: u64,

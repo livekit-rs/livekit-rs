@@ -156,6 +156,7 @@ impl Room {
             ice_connected_once: false,
             rtc_warp: self.policy.enable_warp && !params.capabilities.one_shot,
             session_started_at,
+            connected_at: now,
             join_deadline: now + JOIN_VERIFY_TIMEOUT,
             transport_failed_at: None,
             media_recovery_epoch: 0,

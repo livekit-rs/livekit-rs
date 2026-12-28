@@ -299,3 +299,97 @@ fn dual_pc_resume_rejects_queued_old_epoch_failures_but_keeps_new_epoch_failure_
         "new epoch failure is never time-window deduplicated"
     );
 }
+
+#[test]
+fn an_answer_seeds_the_signaling_rtt_and_the_last_writer_wins() {
+    // Go's second writer: `HandleAnswer` stamps the join-to-answer cost
+    // (`participant.go:1431-1432`). Neither writer has an ordering rule, so the pair is last-writer-wins
+    // and a *smaller* later ping must be able to replace a larger cost.
+    let (mut room, now) = room();
+    let joined = room
+        .join(params("answer-seed", 16, false), now)
+        .expect("join");
+    room.take_effects();
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::Answer {
+            sdp: "v=0\r\n".into(),
+            id: 1,
+        },
+        now + Duration::from_millis(400),
+    );
+    let effects = room.take_effects();
+    let seed_at = effects
+        .iter()
+        .position(|effect| matches!(effect,Effect::Media(MediaCommand::SetSignalingRtt{participant,rtt_ms:400}) if *participant == joined.sid))
+        .expect("the seed must fan out to the native PCs like Go's SetSignalingRTT");
+    let answer_at = effects
+        .iter()
+        .position(|effect| {
+            matches!(
+                effect,
+                Effect::Media(MediaCommand::RemoteDescription {
+                    kind: SdpType::Answer,
+                    ..
+                })
+            )
+        })
+        .expect("the answer still reaches the transport manager");
+    assert!(
+        seed_at < answer_at,
+        "Go stamps before `TransportManager.HandleAnswer` (`participant.go:1431-1433`), so the description must never be set on a PC holding the previous value"
+    );
+    assert_eq!(room.participants[&joined.sid].signal_rtt_ms, 400);
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::SignalRtt(30),
+        now + Duration::from_millis(500),
+    );
+    assert_eq!(
+        room.participants[&joined.sid].signal_rtt_ms, 30,
+        "a plain ping store (`signalhandler.go:131-133`) still overwrites a larger answer cost"
+    );
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::Answer {
+            sdp: "v=0\r\n".into(),
+            id: 2,
+        },
+        now + Duration::from_millis(600),
+    );
+    assert_eq!(
+        room.participants[&joined.sid].signal_rtt_ms, 600,
+        "no max() exists on either side, so a renegotiation answer rewrites the value upward too"
+    );
+}
+
+#[test]
+fn a_resumed_answer_keeps_the_participant_connection_clock() {
+    let (mut room, now) = room();
+    let joined = room
+        .join(params("answer-resume", 16, false), now)
+        .expect("join");
+    room.take_effects();
+    let resumed_at = now + Duration::from_secs(30);
+    let mut resume = params("answer-resume", 16, false);
+    resume.reconnect = true;
+    resume.participant_sid = Some(joined.sid.clone());
+    let resumed = room.join(resume, resumed_at).expect("resume");
+    room.take_effects();
+    room.handle_request(
+        &resumed.sid,
+        resumed.generation,
+        SessionRequest::Answer {
+            sdp: "v=0\r\n".into(),
+            id: 1,
+        },
+        resumed_at + Duration::from_millis(120),
+    );
+    assert_eq!(
+        room.participants[&resumed.sid].signal_rtt_ms, 30_120,
+        "Go ResumeParticipant keeps the original ConnectedAt"
+    );
+}

@@ -80,6 +80,14 @@ impl Room {
                 }
             }
             SessionRequest::Answer { sdp, id } => {
+                // Go `HandleAnswer` (`participant.go:1431-1434`) stamps the signaling RTT with the
+                // join-to-answer cost *before* the description reaches the transport manager, and it
+                // does so whatever the description contains: the parse error is dropped at `:1418`, so
+                // an unparsable or missing subscriber transport still rewrites the value.
+                if let Some(p) = self.participants.get(sid) {
+                    let cost = now.saturating_duration_since(p.connected_at).as_millis() as u32;
+                    self.update_signaling_rtt(sid, cost);
+                }
                 let transport = self
                     .participants
                     .get(sid)
@@ -195,16 +203,7 @@ impl Room {
                 }
             }
             SessionRequest::SignalActivity => {} // owner freshness was updated after the generation fence
-            SessionRequest::SignalRtt(rtt) => {
-                if let Some(p) = self.participants.get_mut(sid) {
-                    p.signal_rtt_ms = rtt;
-                    p.fallback.signal_rtt(rtt);
-                }
-                self.media(MediaCommand::SetSignalingRtt {
-                    participant: sid.clone(),
-                    rtt_ms: rtt,
-                });
-            }
+            SessionRequest::SignalRtt(rtt) => self.update_signaling_rtt(sid, rtt),
             SessionRequest::Unsupported {
                 token,
                 request_id,
@@ -220,6 +219,20 @@ impl Room {
                 );
             }
         }
+    }
+
+    /// Go `TransportManager.UpdateSignalingRTT` (`transportmanager.go:1090-1099`): one store on the
+    /// manager plus `SetSignalingRTT` on every live PC, so the join-time ladder, the loss-driven gate
+    /// and each transport's TCP ICE timer all read the same last writer.
+    fn update_signaling_rtt(&mut self, sid: &ParticipantSid, rtt_ms: u32) {
+        if let Some(p) = self.participants.get_mut(sid) {
+            p.signal_rtt_ms = rtt_ms;
+            p.fallback.signal_rtt(rtt_ms);
+        }
+        self.media(MediaCommand::SetSignalingRtt {
+            participant: sid.clone(),
+            rtt_ms,
+        });
     }
 
     /// Error responses: only for clients that support RequestResponse.
