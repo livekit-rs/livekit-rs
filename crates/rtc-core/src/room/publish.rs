@@ -207,7 +207,7 @@ impl Room {
             .expect("checked")
             .capabilities
             .incomplete_rtcp_sender_reports;
-        let info = self.build_track_info(&req, incomplete_sr);
+        let info = self.build_track_info(&req, incomplete_sr, self.participants[sid].codec_restrictions);
         let spec = published_spec(&info, &req.cid);
         let transport = {
             let p = self.participants.get_mut(sid).expect("checked");
@@ -240,7 +240,12 @@ impl Room {
         }
     }
 
-    fn build_track_info(&self, req: &AddTrack, incomplete_sr: bool) -> TrackInfo {
+    fn build_track_info(
+        &self,
+        req: &AddTrack,
+        incomplete_sr: bool,
+        rules: crate::client_codecs::CodecRestrictions,
+    ) -> TrackInfo {
         let mut layers = req.layers.clone();
         layers.sort_by_key(|l| l.quality);
         let single_layer_mode = if incomplete_sr {
@@ -271,8 +276,8 @@ impl Room {
                 } else {
                     format!("{prefix}{}", c.codec)
                 };
-                if !self.codec_enabled(&mime) {
-                    mime = self.fallback_codec(req.kind);
+                if !rules.can_publish(&mime) || !self.codec_enabled(&mime) {
+                    mime = self.fallback_codec(req.kind, rules);
                 }
                 if codecs.iter().any(|tc: &TrackCodec| tc.mime_type == mime) {
                     continue;
@@ -394,7 +399,11 @@ impl Room {
             .any(|c| c.fmtp_line.is_empty() && normalized_mime(&c.mime) == normalized_mime(mime))
     }
 
-    fn fallback_codec(&self, kind: TrackKind) -> String {
+    fn fallback_codec(
+        &self,
+        kind: TrackKind,
+        rules: crate::client_codecs::CodecRestrictions,
+    ) -> String {
         if kind == TrackKind::Audio {
             return self
                 .info
@@ -404,7 +413,8 @@ impl Room {
                 .map_or_else(|| "audio/opus".into(), |c| c.mime.clone());
         }
         let candidates = self.info.enabled_codecs.iter().filter(|c| {
-            c.mime.starts_with("video/")
+            rules.can_publish(&c.mime)
+                && c.mime.starts_with("video/")
                 && !matches!(normalized_mime(&c.mime), Some("rtx" | "flexfec-03"))
         });
         // Go prepends each VP8, then appends H264 before the remaining codecs.

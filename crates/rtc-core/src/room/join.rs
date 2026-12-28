@@ -113,7 +113,9 @@ impl Room {
             capabilities: params.client.capabilities.clone(),
         };
 
+        let codec_restrictions = crate::client_codecs::CodecRestrictions::for_client(&params.client);
         let participant = Participant {
+            codec_restrictions,
             info,
             dirty: false,
             grants: params.grants.clone(),
@@ -212,6 +214,7 @@ impl Room {
                 enable_data_tracks: self.policy.enable_data_tracks,
                 primary: *id == primary,
                 client_supports_red: supports_red,
+                codec_restrictions,
                 codec_switch_requires_renegotiation: params
                     .capabilities
                     .codec_switch_requires_renegotiation,
@@ -226,7 +229,7 @@ impl Room {
 
         // JoinResponse is the first message; it shows our own state as JOINING.
         let others = self.visible_others(&sid);
-        let enabled_publish_codecs = self.enabled_publish_codecs();
+        let enabled_publish_codecs = self.enabled_publish_codecs(codec_restrictions);
         // Go's `Room: r.ToProto()` (`room.go:1051`) is the proxy's published message, so the
         // joiner is counted only once the room has actually been published with it in. The
         // participant list beside it is live (`:1052-1057`): the asymmetry is the oracle's.

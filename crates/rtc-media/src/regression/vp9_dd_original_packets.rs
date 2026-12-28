@@ -442,6 +442,7 @@ fn vp9_dd_original_packets_case(
                 enable_data_tracks: true,
                 primary: true,
                 client_supports_red: false,
+                codec_restrictions: Default::default(),
                 codec_switch_requires_renegotiation: false,
                 disable_playout_delay: false,
                 allow_pause: false,
@@ -928,6 +929,7 @@ fn encrypted_vp9_dd_zero_fps_retains_subscriber_temporal_cap() {
             enable_data_tracks: true,
             primary: true,
             client_supports_red: false,
+            codec_restrictions: Default::default(),
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: false,
@@ -1308,6 +1310,7 @@ fn dd_capacity_between_temporal_cells_grants_a_step_and_stops_enhancement_packet
             enable_data_tracks: true,
             primary: true,
             client_supports_red: false,
+            codec_restrictions: Default::default(),
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             // The witness battery ran with the pause override on, which is the shape where the

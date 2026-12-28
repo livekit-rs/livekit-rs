@@ -634,13 +634,32 @@ impl Room {
         self.by_identity.get(identity).cloned()
     }
 
-    fn enabled_publish_codecs(&self) -> Vec<CodecSpec> {
-        self.info
-            .enabled_codecs
-            .iter()
-            .filter(|c| !c.mime.eq_ignore_ascii_case("video/rtx"))
-            .cloned()
-            .collect()
+    fn enabled_publish_codecs(
+        &self,
+        rules: crate::client_codecs::CodecRestrictions,
+    ) -> Vec<CodecSpec> {
+        // ParticipantImpl.setupEnabledCodecs prepends each VP8, then H264,
+        // then other video and finally audio. RTX stays internal to negotiation.
+        let mut codecs = Vec::new();
+        let mut video = Vec::new();
+        let mut audio = Vec::new();
+        for c in &self.info.enabled_codecs {
+            if !rules.can_publish(&c.mime) || c.mime.eq_ignore_ascii_case("video/rtx") {
+                continue;
+            }
+            if c.mime.eq_ignore_ascii_case("video/vp8") {
+                codecs.insert(0, c.clone());
+            } else if c.mime.eq_ignore_ascii_case("video/h264") {
+                codecs.push(c.clone());
+            } else if c.mime.get(..6).is_some_and(|m| m.eq_ignore_ascii_case("audio/")) {
+                audio.push(c.clone());
+            } else {
+                video.push(c.clone());
+            }
+        }
+        codecs.extend(video);
+        codecs.extend(audio);
+        codecs
     }
 
     /// Stream id for a down track (sfu-media.md §10).

@@ -385,6 +385,7 @@ fn case(codec: Codec, mode: VideoLayerMode, scenario: Scenario<'_>) {
                 enable_data_tracks: true,
                 primary: true,
                 client_supports_red: false,
+                codec_restrictions: Default::default(),
                 codec_switch_requires_renegotiation: false,
                 allow_pause: false,
                 ice_preference: Default::default(),

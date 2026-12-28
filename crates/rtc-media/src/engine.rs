@@ -463,9 +463,24 @@ impl MediaEngine {
             .set_answer_in_offer_order(true)
             .set_send_buffer_audio(rtc_cfg.packet_buffer_size_audio.max(1))
             .set_send_buffer_video(rtc_cfg.packet_buffer_size_video.max(1));
+        // The single PC registers the union of publish and subscribe codecs.
+        let rules = spec.codec_restrictions;
+        let filtered;
+        let enabled = if rules == Default::default() {
+            &self.cfg.enabled_codecs
+        } else {
+            filtered = self.cfg.enabled_codecs.iter().filter(|codec| {
+                if spec.role == PcRole::Publisher && !spec.one_shot {
+                    rules.can_publish(&codec.mime)
+                } else {
+                    rules.can_subscribe(&codec.mime)
+                }
+            }).cloned().collect::<Vec<_>>();
+            &filtered
+        };
         cfg = codecs::configure_codecs(
             cfg,
-            &self.cfg.enabled_codecs,
+            enabled,
             spec.role,
             spec.one_shot,
             spec.client_supports_red,

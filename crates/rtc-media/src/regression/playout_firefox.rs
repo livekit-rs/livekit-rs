@@ -103,6 +103,7 @@ fn same_room_chrome_firefox_safari_consume_independent_playout_sdp_and_encrypted
                     enable_data_tracks: false,
                     primary: true,
                     client_supports_red: false,
+                    codec_restrictions: Default::default(),
                     codec_switch_requires_renegotiation: false,
                     disable_playout_delay: disable,
                     allow_pause: true,

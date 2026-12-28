@@ -92,6 +92,7 @@ pub struct TransportSpec {
     pub primary: bool,
     /// Client is Firefox / Safari / supports RED (codec negotiation tweaks).
     pub client_supports_red: bool,
+    pub codec_restrictions: crate::client_codecs::CodecRestrictions,
     /// Downstream codec changes require replacing the negotiated sender.
     pub codec_switch_requires_renegotiation: bool,
     /// Source browser/room policy, distinct from codec and stream-ID capabilities.

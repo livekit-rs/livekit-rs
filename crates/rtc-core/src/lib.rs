@@ -4,6 +4,7 @@
 //! (ARCH-01).
 
 pub mod auto_egress;
+pub mod client_codecs;
 pub mod config;
 pub mod data;
 pub mod events;

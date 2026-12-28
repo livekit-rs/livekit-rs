@@ -313,6 +313,7 @@ fn actual_dual_codec(
             enable_data_tracks: true,
             primary: true,
             client_supports_red: false,
+            codec_restrictions: Default::default(),
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: false,

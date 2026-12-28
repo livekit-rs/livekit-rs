@@ -27,6 +27,7 @@ fn source_ice_preference_filters_actual_both_pc_sdp_and_trickle_and_remote_admis
                     enable_data_tracks: false,
                     primary: true,
                     client_supports_red: false,
+                    codec_restrictions: Default::default(),
                     codec_switch_requires_renegotiation: false,
                     disable_playout_delay: false,
                     allow_pause: true,

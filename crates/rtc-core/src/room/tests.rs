@@ -1390,6 +1390,54 @@ mod c61_video_quality_publish {
 }
 
 #[test]
+fn client_codec_policy_filters_publish_order_and_preserves_subscribe_only_h264() {
+    let (mut room, now) = room();
+    room.info.enabled_codecs = [
+        "audio/opus",
+        "video/AV1",
+        "video/H264",
+        "video/VP9",
+        "video/VP8",
+        "video/rtx",
+    ]
+    .into_iter()
+    .map(|mime| CodecSpec {
+        mime: mime.into(),
+        fmtp_line: String::new(),
+    })
+    .collect();
+    let mut request = params("firefox", 16, false);
+    request.client.browser = "Firefox Mobile".into();
+    request.client.browser_version = "158".into();
+    request.client.os = "Android".into();
+    let joined = room.join(request, now).unwrap();
+    let effects = room.take_effects();
+    let signals = signals_to(&effects, &joined.sid);
+    let SignalEvent::Join(info) = &signals[0] else {
+        panic!("missing join")
+    };
+    let codecs: Vec<_> = info
+        .enabled_publish_codecs
+        .iter()
+        .map(|c| c.mime.as_str())
+        .collect();
+    assert_eq!(codecs, ["video/VP8", "video/VP9", "audio/opus"]);
+    let specs: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Media(MediaCommand::CreateTransport(spec)) => Some(spec),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(specs.len(), 2);
+    for spec in specs {
+        assert!(!spec.codec_restrictions.can_subscribe("video/av1"));
+        assert!(spec.codec_restrictions.can_subscribe("video/h264"));
+        assert!(!spec.codec_restrictions.can_publish("video/h264"));
+    }
+}
+
+#[test]
 fn join_response_is_first_and_shows_joining() {
     let (mut room, now) = room();
     let joined = room.join(params("alice", 16, false), now).unwrap();

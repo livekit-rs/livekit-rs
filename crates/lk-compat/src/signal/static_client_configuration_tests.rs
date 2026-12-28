@@ -70,17 +70,58 @@ fn old_public_static_config_exact_android_xiaomi_rule() {
     assert_eq!(codecs.codecs[0].mime, "video/AV1");
     assert_eq!(codecs.publish[0].mime, "video/H264");
 }
+/// Superseded name: `old_public_static_config_invalid_version_falls_back_to_original_string`.
+/// The Firefox inputs are kept, but v1.14.1 removed the browser-version clause from the Firefox AV1
+/// rule (`conf.go:58`), so none of these browsers can reach the string-compare fallback any more:
+/// every Firefox-family client loses AV1. The fallback is now pinned on the two rules that still
+/// compare a version.
 #[test]
-fn old_public_static_config_invalid_version_falls_back_to_original_string() {
+fn v1_14_1_static_config_invalid_version_falls_back_to_original_string() {
     for version in [
         "157rc",
         "157.0rc",
         "999999999999999999999999999999999999",
         "v157.0",
+        "0157",
     ] {
-        assert!(client_configuration(&meta("firefox", version, "linux", ""), false).is_none());
+        let config = client_configuration(&meta("firefox", version, "linux", ""), false).unwrap();
+        assert_eq!(
+            config.disabled_codecs.unwrap().codecs[0].mime,
+            "video/AV1",
+            "{version}: the version no longer gates the Firefox rule"
+        );
     }
-    assert!(client_configuration(&meta("firefox", "0157", "linux", ""), false).is_some());
+    for browser_version in ["157rc", "157.0rc"] {
+        assert!(
+            publish_codecs(client_configuration(
+                &meta("safari", browser_version, "macos", ""),
+                false
+            ))
+            .is_empty(),
+            "{browser_version}: string compare keeps Safari below 18.3"
+        );
+    }
+    for sdk_version in ["2.13.1rc", "v2.13.1"] {
+        let mut client = meta("safari", "18.4", "macos", "");
+        client.version = sdk_version.into();
+        assert!(
+            publish_codecs(client_configuration(&client, false)).is_empty(),
+            "{sdk_version}: string compare reads as a newer SDK"
+        );
+    }
+    let mut huge = meta("safari", "18.4", "macos", "");
+    huge.version = "999999999999999999999999999999999999".into();
+    assert!(
+        publish_codecs(client_configuration(&huge, false)).is_empty(),
+        "a valid release is ordered by component length, not by string"
+    );
+    let mut padded = meta("safari", "18.4", "macos", "");
+    padded.version = "02.13.1".into();
+    assert_eq!(
+        publish_codecs(client_configuration(&padded, false)),
+        vec!["video/VP9"],
+        "a leading zero is not a valid release, so the original string decides"
+    );
 }
 #[test]
 fn old_public_static_config_go_simple_lowercase() {
@@ -153,5 +194,76 @@ fn old_public_static_config_actual_source_matrix() {
             "case {} full protobuf result",
             case["id"]
         );
+    }
+}
+
+/// v1.14.1 changed two of the four static rules (`conf.go:42`, `:52-58`). The sealed case file above
+/// only carries browser/browser_version/os/model, so its 159 rows never set the SDK version that the
+/// new Safari clause reads; they stay valid unchanged, and this table owns the new axis.
+#[cfg(test)]
+mod v1_14_1_codec_rules {
+    use super::*;
+    fn client(browser: &str, browser_version: &str, sdk_version: &str) -> ClientMeta {
+        ClientMeta {
+            browser: browser.into(),
+            browser_version: browser_version.into(),
+            version: sdk_version.into(),
+            ..Default::default()
+        }
+    }
+    fn av1_disabled(c: &ClientMeta) -> bool {
+        client_configuration(c, false)
+            .and_then(|c| c.disabled_codecs)
+            .is_some_and(|d| d.codecs.iter().any(|x| x.mime == "video/AV1"))
+    }
+    #[test]
+    fn safari_vp9_publish_is_now_bounded_by_the_sdk_version() {
+        // `c.browser == "safari" && c.browser_version > "18.3" && c.version < "2.13.1"`
+        for (browser_version, sdk_version, vp9) in [
+            ("18.4", "2.13.0", true),
+            ("18.4", "2.13.1", false),
+            ("18.4", "2.13.2", false),
+            ("18.4", "2.14.0", false),
+            ("18.4", "2.9.0", true),
+            ("18.3", "2.12.0", false),
+            ("18.30", "2.1.0", true),
+            ("19.0.0", "", true),
+            ("18.4", "2.13.1-rc.1", true),
+            ("18.4", "2.13.1+build.1", false),
+        ] {
+            let c = client("safari", browser_version, sdk_version);
+            assert_eq!(
+                publish_codecs(client_configuration(&c, false)) == vec!["video/VP9"],
+                vp9,
+                "browser {browser_version} sdk {sdk_version:?}"
+            );
+            assert!(av1_disabled(&c), "the AV1 rule is not version-bound");
+        }
+    }
+    #[test]
+    fn firefox_av1_no_longer_reads_the_browser_version() {
+        for browser in ["firefox", "FIREFOX", "firefox mobile", "Firefox Mobile"] {
+            for browser_version in ["157", "158.0.1", "156", "", "157rc"] {
+                let c = client(browser, browser_version, "2.14.0");
+                assert!(
+                    av1_disabled(&c),
+                    "{browser} {browser_version}: v1.13.10 kept AV1 at or above 157"
+                );
+            }
+        }
+        // The script rules compare a lowered name, unlike the ClientInfo EqualFold predicates, so an
+        // adjacent-but-different browser label must not pick the rule up.
+        for browser in [
+            "ſirefox",
+            "firefox beta",
+            "vendor-firefox",
+            "firefoxmobile",
+            "chrome",
+        ] {
+            assert!(
+                !av1_disabled(&client(browser, "157", "2.14.0")),
+                "{browser}"
+            );
+        }
     }
 }
