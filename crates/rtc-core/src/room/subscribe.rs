@@ -27,14 +27,48 @@ impl Room {
         self.subscribe_existing_data_tracks(sid, now);
     }
 
-    /// Request a subscription. Records intent even if the track or permission is
-    /// missing, so it resolves when they appear.
+    fn media_publisher(&self, track: &TrackSid) -> Option<&ParticipantSid> {
+        self.track_owner.get(track).filter(|owner| {
+            self.participants
+                .get(*owner)
+                .is_some_and(|p| p.published(track).is_some())
+        })
+    }
+
+    fn media_permission(
+        &self,
+        publisher: &ParticipantSid,
+        track: &TrackSid,
+        subscriber: &ParticipantSid,
+        identity: &Identity,
+    ) -> bool {
+        self.is_exempt_from_track_permissions(subscriber)
+            || self
+                .participants
+                .get(publisher)
+                .is_some_and(|p| p.allows_subscriber(track, subscriber, identity))
+    }
+
+    /// Interactive requests retain intent for retries. One-shot signalling must
+    /// pass all synchronous admission checks before mutating even a cached entry.
     pub(super) fn subscribe(&mut self, sid: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
-        if let Some(p) = self.participants.get_mut(sid) {
-            // Only synchronous one-shot subscriptions fail before recording intent.
-            if p.capabilities.one_shot && !p.info.permission.can_subscribe {
+        let Some(subscriber) = self.participants.get(sid) else {
+            return;
+        };
+        let synchronous = subscriber.capabilities.one_shot;
+        if synchronous {
+            let Some(owner) = self.media_publisher(track_sid) else {
+                return;
+            };
+            if !subscriber.info.permission.can_subscribe
+                || owner == sid
+                || !self.media_permission(owner, track_sid, sid, &subscriber.info.identity)
+                || !self.within_subscription_limits(sid, track_sid)
+            {
                 return;
             }
+        }
+        if let Some(p) = self.participants.get_mut(sid) {
             if !p.subscriptions.contains_key(track_sid) && !p.can_create_subscription(track_sid) {
                 return;
             }
@@ -43,6 +77,10 @@ impl Room {
             if !entry.desired {
                 entry.attempt_reported = false;
                 entry.event_reported = false;
+            }
+            if synchronous {
+                // subscribeSynchronous records permission without an initial signal.
+                entry.reported_allowed = Some(true);
             }
             entry.desired = true;
             entry.keep_until = None;
@@ -109,15 +147,7 @@ impl Room {
         if already || !can_subscribe {
             return;
         }
-        let publisher = self
-            .track_owner
-            .get(track_sid)
-            .filter(|owner| {
-                self.participants
-                    .get(*owner)
-                    .is_some_and(|p| p.published(track_sid).is_some())
-            })
-            .cloned();
+        let publisher = self.media_publisher(track_sid).cloned();
         let Some(publisher) = publisher else {
             let interactive = self
                 .participants
@@ -156,11 +186,7 @@ impl Room {
         // OR-ed into `res.HasPermission` by both resolvers (room.go:734, :758): an
         // egress/recorder subscriber bypasses the publisher's list because auto-egress has
         // no way to know it. Capacity and `can_subscribe` still apply.
-        let allowed = self.is_exempt_from_track_permissions(sid)
-            || self
-                .participants
-                .get(&publisher)
-                .is_some_and(|pp| pp.allows_subscriber(track_sid, sid, &subscriber_identity));
+        let allowed = self.media_permission(&publisher, track_sid, sid, &subscriber_identity);
         self.report_permission(sid, &publisher, track_sid, allowed);
         if !allowed {
             return;
@@ -502,11 +528,7 @@ impl Room {
                 // RevokeDisallowedSubscribers skips exempt subscribers outright
                 // (mediatrackreceiver.go:625), so a recorder is neither torn down nor
                 // reported to.
-                let allowed = self.is_exempt_from_track_permissions(sub_sid)
-                    || self
-                        .participants
-                        .get(publisher)
-                        .is_some_and(|pp| pp.allows_subscriber(&track, sub_sid, sub_identity));
+                let allowed = self.media_permission(publisher, &track, sub_sid, sub_identity);
                 // A publisher-denied subscription has no active bind attempt. A later
                 // grant creates a fresh monitor, as source setHasPermission(true) does.
                 if !allowed {

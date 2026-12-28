@@ -4571,6 +4571,43 @@ fn room_generation_resolves_complete_playout_pair_once() {
 }
 
 #[test]
+fn one_shot_rejections_leave_no_retry_or_permission_signal() {
+    let (mut room, now) = room();
+    Arc::make_mut(&mut room.policy).subscription_limit_video = Some(1);
+    let mut join = params("once", 17, true);
+    join.auto_subscribe = false;
+    join.capabilities.one_shot = true;
+    let sid = room.join(join, now).unwrap().sid;
+    let mut publish = |name: &str| {
+        let owner = room.join(params(name, 17, true), now).unwrap();
+        let transport = room.participants[&owner.sid].primary;
+        let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+        (owner.sid, track)
+    };
+    let (owner, track) = publish("first");
+    let (_, other) = publish("second");
+    let permission = |all_participants| SubscriptionPermission {
+        all_participants,
+        track_permissions: vec![],
+    };
+    room.set_subscription_permission(&owner, permission(false), now);
+    room.take_effects();
+    room.subscribe(&sid, &TrackSid::from("TR_missing"), now);
+    room.subscribe(&sid, &track, now);
+    room.set_subscription_permission(&owner, permission(true), now);
+    assert!(room.participants[&sid].subscriptions.is_empty());
+    room.subscribe(&sid, &track, now);
+    room.subscribe(&sid, &other, now);
+    let subs = &room.participants[&sid].subscriptions;
+    assert!(subs[&track].requested);
+    assert!(!subs.contains_key(&other));
+    assert!(!signals_to(&room.take_effects(), &sid).iter().any(|event| matches!(
+        event,
+        SignalEvent::SubscriptionPermissionUpdate { .. } | SignalEvent::SubscriptionResponse { .. }
+    )));
+}
+
+#[test]
 fn one_shot_named_subscription_waits_for_actual_prepared_media_not_just_request_or_name() {
     let (mut room, now) = room();
     let alice = room.join(params("alice", 17, true), now).unwrap();
