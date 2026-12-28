@@ -299,6 +299,7 @@ pub(crate) struct RoomTask {
     /// Snapshot of `limits.max_agent_dispatches_per_room` (SPEC-0079 U1b): the
     /// cap enforced on dynamic dispatch creates. Zero is unlimited.
     max_agent_dispatches_per_room: i64,
+    token_revocation_enabled: bool,
     agent_events: crate::api::AgentEventSender,
     agent_publishers: HashSet<ParticipantSid>,
     agent_outbox: RefCell<VecDeque<crate::api::AgentWorkEvent>>,
@@ -375,6 +376,7 @@ impl RoomTask {
             agent_admissions: watch::channel(()).0,
             agent_dispatches: BTreeMap::new(),
             max_agent_dispatches_per_room: cfg.limits.max_agent_dispatches_per_room,
+            token_revocation_enabled: cfg.token_revocation.enabled,
             agent_events: Arc::new(Mutex::new(None)),
             agent_publishers: HashSet::new(),
             agent_outbox: RefCell::new(VecDeque::new()),
@@ -930,6 +932,7 @@ impl RoomTask {
                 update,
                 reply,
             } => {
+                let refresh = self.token_revocation_enabled && update.permission.is_some();
                 let res = self.room.api_update_participant(
                     &identity,
                     &update.name,
@@ -938,6 +941,9 @@ impl RoomTask {
                     update.permission,
                     now,
                 );
+                if refresh && res.is_ok() {
+                    self.room.refresh_participant_token(&identity);
+                }
                 self.project_directory();
                 let _ = reply.send(res);
             }
@@ -3585,6 +3591,45 @@ mod owner_metadata_api_tests {
     async fn setup() -> (crate::RoomManager, NetRouter, RoomKey, SessionHandle) {
         let mut config = super::tests::test_config();
         config.limits.max_participant_name_length = -1;
+        setup_with_config(config).await
+    }
+
+    #[tokio::test]
+    async fn token_revocation_refreshes_unchanged_permissions() {
+        let mut config = super::tests::test_config();
+        config.token_revocation.enabled = true;
+        let (manager, net, key, mut session) = setup_with_config(config).await;
+        let before = manager.get_participant(&key, &session.identity).await.unwrap();
+        manager
+            .update_participant(
+                &key,
+                &session.identity,
+                ParticipantUpdate {
+                    permission: Some(before.permission.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(output) = session.output.recv().await {
+                if let SessionOutput::Signal(SignalEvent::ClaimsChanged(claims)) = output {
+                    assert_eq!(claims.participant.permission, before.permission);
+                    return;
+                }
+            }
+            panic!("session closed before token refresh");
+        })
+        .await
+        .unwrap();
+        drop(session);
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    async fn setup_with_config(
+        config: ServerConfig,
+    ) -> (crate::RoomManager, NetRouter, RoomKey, SessionHandle) {
         let net = NetRouter::start(NetConfig {
             udp_enabled: false,
             udp_port: None,

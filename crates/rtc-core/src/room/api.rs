@@ -331,6 +331,18 @@ impl Room {
             .ok_or(OpError::NotFound(PARTICIPANT_NOT_FOUND))
     }
 
+    /// Go RoomManager.refreshToken runs after SetPermission even when the
+    /// supplied permissions were identical. Do not mutate or rebroadcast state.
+    pub fn refresh_participant_token(&mut self, identity: &Identity) {
+        if let Some(sid) = self.sid_by_identity(identity)
+            && let Some(p) = self.participants.get_mut(&sid)
+        {
+            let claims =
+                crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone());
+            self.signal(&sid, SignalEvent::ClaimsChanged(Box::new(claims)));
+        }
+    }
+
     pub fn api_update_subscriptions(
         &mut self,
         identity: &Identity,

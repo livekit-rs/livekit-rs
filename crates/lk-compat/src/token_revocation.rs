@@ -717,4 +717,56 @@ mod tests {
         assert!(revocation_applies(&store, &token));
         assert!(!revocation_applies(&TokenRevocation::disabled(), &token));
     }
+
+    /// Go's `refreshToken` mints a *brand new* AccessToken (`roommanager.go:1212-1222`), so the
+    /// refreshed token's `nbf`/`iat` are the mint second, and the gate compares the presented
+    /// token's own placement (`auth.go:114-125`). The consequence is upstream behaviour on both
+    /// engines: a participant revoked at T stays out with its original token, but is admitted again
+    /// once the server has pushed a refresh minted after T. Pinned so a future "carry the original
+    /// claims" optimisation in the mint cannot silently change either direction.
+    #[test]
+    fn a_refreshed_token_carries_its_own_mint_second_not_the_join_tokens() {
+        use crate::auth::{KeyStore, TokenClaims, TokenMinter, verify_token};
+        let keys = Arc::new(KeyStore::new(vec![("api".into(), "secret".into())]));
+        let minter = TokenMinter::new(keys.clone());
+        let join = minter
+            .mint(
+                "api",
+                &TokenClaims {
+                    identity: "alice".into(),
+                    video: Some(rtc_core::permission::VideoGrant {
+                        room: "room".into(),
+                        room_join: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Duration::from_secs(10 * 60),
+                1_000,
+            )
+            .unwrap();
+        let joined = verify_token(&keys, &join, 1_060.0).unwrap();
+        assert_eq!(joined.not_before, Some(1_000));
+
+        let refreshed = minter
+            .refresh_token_at(&joined.grants, None, 1_300)
+            .unwrap();
+        let minted = verify_token(&keys, &refreshed, 1_300.0).unwrap();
+        assert_eq!(minted.not_before, Some(1_300));
+        assert_eq!(minted.issued_at, Some(1_300));
+        assert_eq!(minted.grants.identity, "alice");
+
+        // `RemoveParticipant` with revoke_token_ts = 1_260 stores cutoff 1_260 + 60 (`roomservice.go:266-274`).
+        let cutoff = 1_320;
+        assert!(is_token_revoked(
+            joined.not_before,
+            joined.issued_at,
+            cutoff
+        ));
+        assert!(!is_token_revoked(
+            minted.not_before,
+            minted.issued_at,
+            cutoff
+        ));
+    }
 }

@@ -300,8 +300,8 @@ impl TokenMinter {
         sign(secret, &claims_json(api_key, claims, now_s, valid_for)?)
     }
 
-    /// Refreshed participant token (roommanager.go:1156-1191) signed with the
-    /// first configured key: identity, name, kind, metadata, attributes, video
+    /// Refreshed participant token (`roommanager.go:1196-1231`) signed by
+    /// `getSigningKeyPair`: identity, name, kind, metadata, attributes, video
     /// grant, room config and preset from `grants`;
     /// `validFor = max(10 min, time left on the original token)`.
     ///
@@ -337,7 +337,16 @@ impl TokenMinter {
         can_manage_agent_session: Option<bool>,
         now_s: i64,
     ) -> Result<String, MintError> {
-        let (api_key, secret) = self.keys.first().ok_or(MintError::NoKeys)?;
+        // `getSigningKeyPair` (roommanager.go:1273-1278) prefers the key that signed the join
+        // token "so refreshed tokens stay valid when other keys are rotated"; only a token whose
+        // key has no configured secret falls back to another pair.
+        let (api_key, secret) = self
+            .keys
+            .secret(&grants.api_key)
+            .filter(|_| !grants.api_key.is_empty())
+            .map(|secret| (grants.api_key.as_str(), secret))
+            .or_else(|| self.keys.first())
+            .ok_or(MintError::NoKeys)?;
         let remaining = grants.expires_at.saturating_sub(now_s);
         let valid_for = if remaining > REFRESH_MIN_TTL.as_secs() as i64 {
             Duration::from_secs(remaining as u64)
@@ -450,6 +459,55 @@ mod tests {
         let jwt = m.refresh_token_with_permission(&g, &perm, 1_000).unwrap();
         let t = verify_token(&keys, &jwt, 1_000.0).unwrap();
         assert_eq!(t.grants.expires_at, 1_000 + 7_200);
+    }
+
+    /// `getSigningKeyPair` (roommanager.go:1273-1278): the key that signed the join token signs the
+    /// refresh, so a refresh minted before a rotation of the *other* keys stays verifiable.
+    #[test]
+    fn refresh_signs_with_the_key_that_signed_the_join_token() {
+        let m = minter();
+        let mut g = Grants {
+            api_key: "k2".into(),
+            identity: "alice".into(),
+            ..Default::default()
+        };
+        g.video.room = "r".into();
+        let jwt = m.refresh_token_at(&g, None, 1_000).unwrap();
+        let both = KeyStore::new(vec![
+            ("k1".into(), "secret1".into()),
+            ("k2".into(), "secret2".into()),
+        ]);
+        let t = verify_token(&both, &jwt, 1_000.0).unwrap();
+        assert_eq!(t.grants.api_key, "k2");
+        // Only k2's secret verifies it: the token is not signed with the first configured pair.
+        let only_k2 = KeyStore::new(vec![("k2".into(), "secret2".into())]);
+        assert!(verify_token(&only_k2, &jwt, 1_000.0).is_ok());
+        let only_k1 = KeyStore::new(vec![("k1".into(), "secret1".into())]);
+        assert!(verify_token(&only_k1, &jwt, 1_000.0).is_err());
+
+        // Go falls back to another pair when the presented key is unknown (`secret == ""`) or
+        // absent, which is the `apiKey != ""` guard at roommanager.go:1274.
+        for stale in ["", "rotated"] {
+            g.api_key = stale.into();
+            let jwt = m.refresh_token_at(&g, None, 1_000).unwrap();
+            let t = verify_token(&only_k1, &jwt, 1_000.0).unwrap();
+            assert_eq!(t.grants.api_key, "k1", "fallback for api_key={stale:?}");
+        }
+
+        // A configured key with an empty secret is Go's `secret != ""` → fallback, not a signer.
+        let blank = TokenMinter::new(Arc::new(KeyStore::new(vec![
+            ("k1".into(), "secret1".into()),
+            ("k2".into(), String::new()),
+        ])));
+        g.api_key = "k2".into();
+        let jwt = blank.refresh_token_at(&g, None, 1_000).unwrap();
+        assert_eq!(
+            verify_token(&only_k1, &jwt, 1_000.0)
+                .unwrap()
+                .grants
+                .api_key,
+            "k1"
+        );
     }
 
     #[test]
