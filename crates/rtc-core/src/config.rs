@@ -95,6 +95,20 @@ pub struct RoomPolicy {
     pub region: String,
 }
 
+impl ServerConfig {
+    /// Go `config.IsTURNSEnabled` (`config.go:856-866`): a TLS transport exists if the embedded
+    /// server has a TLS listener **or** any configured external server speaks TLS. The ICE
+    /// preference ladder and the TLS-only ICE-server filter both key on this one predicate.
+    pub fn turns_enabled(&self) -> bool {
+        (self.turn.enabled && self.turn.tls_port.unwrap_or_default() != 0)
+            || self
+                .rtc
+                .turn_servers
+                .iter()
+                .any(|server| server.protocol == IceServerProtocol::Tls)
+    }
+}
+
 impl From<&ServerConfig> for RoomPolicy {
     fn from(cfg: &ServerConfig) -> Self {
         Self {
@@ -102,12 +116,8 @@ impl From<&ServerConfig> for RoomPolicy {
                 cfg.rtc.allow_tcp_fallback,
                 cfg.rtc.tcp_fallback_rtt_threshold,
                 cfg.rtc.allow_udp_unstable_fallback,
-                (cfg.turn.enabled && cfg.turn.tls_port.is_some())
-                    || cfg
-                        .rtc
-                        .turn_servers
-                        .iter()
-                        .any(|server| server.protocol == IceServerProtocol::Tls),
+                cfg.turns_enabled(),
+                cfg.rtc.tcp_port.unwrap_or_default() != 0,
             ),
             enable_data_tracks: cfg.enable_data_tracks,
             enable_participant_data_blob: cfg.enable_participant_data_blob,
@@ -1379,6 +1389,105 @@ mod room_policy_tests {
                 region: String::new(),
             }
         );
+    }
+
+    /// Go `IsTURNSEnabled` (`config.go:856-866`) is one predicate with three independent terms, and
+    /// `RoomPolicy::from` must carry *that* value: `transport_fallback.turns_enabled` is what lets
+    /// `IcePreference::Tls` survive the ladder (`transport_fallback.rs:83`), so a deployment whose only
+    /// TLS TURN is an external `tls` server has to keep the preference on both surfaces.
+    #[test]
+    fn turns_enabled_tracks_the_embedded_tls_listener_or_an_external_tls_server() {
+        let external = |protocol: IceServerProtocol| ExternalTurnServer {
+            host: "turn.example.test".into(),
+            port: 3478,
+            protocol,
+            username: "u".into(),
+            credential: "c".into(),
+            secret: None,
+            ttl: Duration::from_secs(300),
+        };
+        let mut cfg = normalized_config();
+        for (port, enabled) in [(None, false), (Some(0), false), (Some(7881), true)] {
+            cfg.rtc.tcp_port = port;
+            assert_eq!(RoomPolicy::from(&cfg).transport_fallback.node_tcp, enabled);
+        }
+        for (name, enabled, tls_port, external_tls, servers, want) in [
+            ("nothing configured", false, None, false, vec![], false),
+            ("disabled TLS port", true, Some(0), false, vec![], false),
+            (
+                "embedded TLS listener",
+                true,
+                Some(5349),
+                false,
+                vec![],
+                true,
+            ),
+            ("embedded UDP only", true, None, false, vec![], false),
+            (
+                "a TLS port without an enabled server",
+                false,
+                Some(5349),
+                false,
+                vec![],
+                false,
+            ),
+            (
+                "an external TLS server alone",
+                false,
+                None,
+                false,
+                vec![external(IceServerProtocol::Tls)],
+                true,
+            ),
+            (
+                "one TLS entry among external UDP and TCP servers",
+                false,
+                None,
+                false,
+                vec![
+                    external(IceServerProtocol::Udp),
+                    external(IceServerProtocol::Tls),
+                    external(IceServerProtocol::Tcp),
+                ],
+                true,
+            ),
+            (
+                "external non-TLS servers with no embedded TLS",
+                false,
+                None,
+                false,
+                vec![
+                    external(IceServerProtocol::Udp),
+                    external(IceServerProtocol::Tcp),
+                ],
+                false,
+            ),
+            // `turn.external_tls` only tells the listener that a terminator already handled TLS
+            // (`turn.go:263`), so Go's predicate ignores it: an external TLS server, not the flag.
+            (
+                "EXTERNAL_TLS alone on the embedded server",
+                true,
+                None,
+                true,
+                vec![],
+                false,
+            ),
+        ] {
+            cfg.turn.enabled = enabled;
+            cfg.turn.tls_port = tls_port;
+            cfg.turn.external_tls = external_tls;
+            cfg.rtc.turn_servers = servers.clone();
+            assert_eq!(
+                cfg.turns_enabled(),
+                want,
+                "{name}: turns_enabled disagrees with Go's predicate"
+            );
+            assert_eq!(
+                RoomPolicy::from(&cfg).transport_fallback.turns_enabled,
+                want,
+                "{name}: the projected policy does not derive from the shared predicate"
+            );
+        }
     }
 
     #[test]

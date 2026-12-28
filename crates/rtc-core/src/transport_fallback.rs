@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IcePreference {
     #[default]
     Any,
@@ -28,6 +28,13 @@ pub struct FallbackPolicy {
     pub rtt_threshold_ms: i64,
     pub allow_udp_unstable: bool,
     pub turns_enabled: bool,
+    /// Go `tcpEnabled := r.config.RTC.TCPPort != 0` (`roommanager.go:1262`): the node listens for
+    /// ICE/TCP, so a client preference for TCP or TLS can be honoured at all. The same predicate is
+    /// Go's `TCPMuxListener != nil` clause inside `canUseICETCP` (`transportmanager.go:1136`), which
+    /// gates the failure-driven step to TCP as well as the join-time lowering. Distinct from
+    /// `allow_tcp`, which is Go's `rtc.allow_tcp_fallback` gate on the failure-driven ladder.
+    /// Defaulted true because Go ships `TCPPort: 7881` (`config.go:661`), only disabled explicitly.
+    pub node_tcp: bool,
     cache: Arc<Cache>,
 }
 impl Default for FallbackPolicy {
@@ -37,6 +44,7 @@ impl Default for FallbackPolicy {
             rtt_threshold_ms: 0,
             allow_udp_unstable: false,
             turns_enabled: false,
+            node_tcp: true,
             cache: Arc::new(Cache::default()),
         }
     }
@@ -48,6 +56,7 @@ impl PartialEq for FallbackPolicy {
             && self.rtt_threshold_ms == other.rtt_threshold_ms
             && self.allow_udp_unstable == other.allow_udp_unstable
             && self.turns_enabled == other.turns_enabled
+            && self.node_tcp == other.node_tcp
     }
 }
 impl FallbackPolicy {
@@ -56,13 +65,45 @@ impl FallbackPolicy {
         rtt_threshold_ms: i64,
         allow_udp_unstable: bool,
         turns_enabled: bool,
+        node_tcp: bool,
     ) -> Self {
         Self {
             allow_tcp,
             rtt_threshold_ms,
             allow_udp_unstable,
             turns_enabled,
+            node_tcp,
             ..Self::default()
+        }
+    }
+    /// Go `supportedCandidateProtocol` (`roommanager.go:1261-1270`): lower a client preference to a
+    /// transport this node actually offers, because preferring TCP drops the UDP candidates the
+    /// server would otherwise gather. TLS survives only with TURN/TLS; TCP (or a TLS preference
+    /// without TURN/TLS) needs the ICE/TCP listener; anything else is no preference.
+    pub fn supported(&self, want: IcePreference) -> IcePreference {
+        match want {
+            IcePreference::Tls if self.turns_enabled => IcePreference::Tls,
+            IcePreference::Tcp | IcePreference::Tls if self.node_tcp => IcePreference::Tcp,
+            _ => IcePreference::Any,
+        }
+    }
+    /// Go `getIceConfig` (`roommanager.go:1246-1258`): the stronger of the learned fallback and the
+    /// client preference, where `Any < Tcp < Tls` mirrors `ICT_NONE < ICT_TCP < ICT_TLS`.
+    pub fn resolve(&self, cached: IcePreference, client: IcePreference) -> IcePreference {
+        let preferred = self.supported(client);
+        if preferred <= cached {
+            cached
+        } else {
+            preferred
+        }
+    }
+    /// Go `resumeCandidateProtocol` (`roommanager.go:1340-1345`): a resume without a preference
+    /// keeps the one the participant joined with.
+    pub fn resume_preference(requested: IcePreference, joined: IcePreference) -> IcePreference {
+        if requested != IcePreference::Any {
+            requested
+        } else {
+            joined
         }
     }
     pub fn cached(&self, room: &RoomKey, identity: &Identity, now: Instant) -> IcePreference {
@@ -158,6 +199,13 @@ impl TransportFallback {
         now.checked_duration_since(self.last_signal)
             .is_some_and(|d| d < Duration::from_secs(15))
     }
+    /// Go passes `iceConnectionInfo.Type` of the transport that failed
+    /// (`transportmanager.go:64-68`); the engine records the same thing per transport as its ICE path.
+    fn kind(&self, transport: TransportId) -> IceConnection {
+        self.paths
+            .get(&transport)
+            .map_or(IceConnection::Unknown, |(kind, _)| *kind)
+    }
     pub fn failed(
         &mut self,
         policy: &FallbackPolicy,
@@ -178,7 +226,8 @@ impl TransportFallback {
                 now.checked_duration_since(at)
                     .is_some_and(|d| d < Duration::from_secs(90))
             });
-        self.failed_inner(policy, short, signal_valid, one_shot, ice_tcp, now)
+        let failed = self.kind(transport);
+        self.failed_inner(policy, failed, short, signal_valid, one_shot, ice_tcp, now)
     }
     pub fn tcp_timed_out(
         &mut self,
@@ -192,7 +241,8 @@ impl TransportFallback {
         if !self.failed_transports.insert(transport) {
             return None;
         }
-        self.failed_inner(policy, true, signal_valid, one_shot, ice_tcp, now)
+        let failed = self.kind(transport);
+        self.failed_inner(policy, failed, true, signal_valid, one_shot, ice_tcp, now)
     }
 
     /// Fixed HandleClientReconnect resets reconfiguration only for a short
@@ -221,12 +271,14 @@ impl TransportFallback {
         self.last_failure = None;
         self.reconfigured = false;
         self.loss_bits = 0;
-        self.failed_inner(policy, true, signal_valid, one_shot, ice_tcp, now)
+        let failed = self.kind(transport);
+        self.failed_inner(policy, failed, true, signal_valid, one_shot, ice_tcp, now)
     }
 
     fn failed_inner(
         &mut self,
         policy: &FallbackPolicy,
+        failed: IceConnection,
         short: bool,
         signal_valid: bool,
         one_shot: bool,
@@ -241,6 +293,10 @@ impl TransportFallback {
             self.last_failure = None;
             return None;
         }
+        // Go `transportmanager.go:874-877`: a transport that never established a connection type
+        // cannot date itself, so with a preference in force it is treated as a short connection.
+        let short =
+            short || (failed == IceConnection::Unknown && self.preference != IcePreference::Any);
         let lowest = self
             .paths
             .values()
@@ -258,22 +314,40 @@ impl TransportFallback {
                 return None;
             }
         }
-        let next = match lowest {
-            IceConnection::Udp if self.preference == IcePreference::Any => {
-                if ice_tcp
-                    && (policy.rtt_threshold_ms == 0
-                        || i64::from(self.signal_rtt) < policy.rtt_threshold_ms)
-                {
-                    IcePreference::Tcp
-                } else if policy.turns_enabled {
-                    IcePreference::Tls
-                } else {
-                    IcePreference::Any
+        let next = if failed == IceConnection::Udp && self.preference != IcePreference::Any {
+            // Go `getNext` (`transportmanager.go:887-889`, absent from v1.13.10): the failed UDP pair
+            // is older than the preference in force, which this transport's ICE restart applies, so
+            // the ladder does not move.
+            self.preference
+        } else if failed == IceConnection::Unknown
+            && self.preference == IcePreference::Tcp
+            && policy.turns_enabled
+        {
+            // Go `transportmanager.go:891-893`: the transport never connected in TCP mode, so try
+            // TURN/TLS exactly as for a failed ICE/TCP connection.
+            IcePreference::Tls
+        } else {
+            match lowest {
+                IceConnection::Udp if self.preference == IcePreference::Any => {
+                    // Go `canUseICETCP` (`transportmanager.go:1134-1140`): TCP mode drops the UDP
+                    // candidates, so the node has to offer ICE/TCP itself, not merely the client.
+                    // The listener clause gates only this step; TURN/TLS stays reachable below.
+                    if ice_tcp
+                        && policy.node_tcp
+                        && (policy.rtt_threshold_ms == 0
+                            || i64::from(self.signal_rtt) < policy.rtt_threshold_ms)
+                    {
+                        IcePreference::Tcp
+                    } else if policy.turns_enabled {
+                        IcePreference::Tls
+                    } else {
+                        IcePreference::Any
+                    }
                 }
+                IceConnection::Tcp if policy.turns_enabled => IcePreference::Tls,
+                IceConnection::Tcp | IceConnection::Turn => self.preference,
+                _ => IcePreference::Any,
             }
-            IceConnection::Tcp if policy.turns_enabled => IcePreference::Tls,
-            IceConnection::Tcp | IceConnection::Turn => self.preference,
-            _ => IcePreference::Any,
         };
         if next == self.preference {
             return None;
@@ -328,7 +402,17 @@ impl TransportFallback {
             return false;
         }
         self.loss_bits = 0;
-        self.failed_inner(policy, true, signal_valid, one_shot, ice_tcp, now);
+        // Go `onMediaLossUpdate` names the failing type itself: `handleConnectionFailed(true,
+        // ICEConnectionTypeUDP)` (`transportmanager.go:1077`).
+        self.failed_inner(
+            policy,
+            IceConnection::Udp,
+            true,
+            signal_valid,
+            one_shot,
+            ice_tcp,
+            now,
+        );
         // Go always invokes its participant failure callback after this condition,
         // even if AllowTCPFallback disabled prevents a preference change.
         true
@@ -347,60 +431,57 @@ mod tests {
     #[test]
     fn source_fallback_short_failure_exact_rtt_capability_turn_and_signal_gates() {
         let now = Instant::now();
-        for (threshold, rtt, ice_tcp, turns, allow, signal_valid, one_shot, age, expected) in [
+        // Each row is the pre-existing eight ladder inputs, then `node_tcp` (Go's `TCPMuxListener !=
+        // nil` half of `canUseICETCP`, absent from v1.13.10) and the expected ladder move.
+        for (case, node_tcp, expected) in [
             (
-                0,
-                999,
+                (0, 999, true, false, true, true, false, 0),
                 true,
-                false,
-                true,
-                true,
-                false,
-                0,
                 Some(IcePreference::Tcp),
             ),
             (
-                50,
-                49,
+                (50, 49, true, false, true, true, false, 0),
                 true,
-                false,
-                true,
-                true,
-                false,
-                0,
                 Some(IcePreference::Tcp),
             ),
-            (50, 50, true, false, true, true, false, 0, None),
-            (-1, 0, true, false, true, true, false, 0, None),
+            ((50, 50, true, false, true, true, false, 0), true, None),
+            ((-1, 0, true, false, true, true, false, 0), true, None),
             (
-                50,
-                50,
+                (50, 50, true, true, true, true, false, 0),
                 true,
-                true,
-                true,
-                true,
-                false,
-                0,
                 Some(IcePreference::Tls),
             ),
             (
-                0,
-                0,
-                false,
+                (0, 0, false, true, true, true, false, 0),
                 true,
-                true,
-                true,
-                false,
-                0,
                 Some(IcePreference::Tls),
             ),
-            (0, 0, false, false, true, true, false, 0, None),
-            (0, 0, true, true, false, true, false, 0, None),
-            (0, 0, true, true, true, false, false, 0, None),
-            (0, 0, true, true, true, true, true, 0, None),
-            (0, 0, true, true, true, true, false, 15, None),
+            ((0, 0, false, false, true, true, false, 0), true, None),
+            ((0, 0, true, true, false, true, false, 0), true, None),
+            ((0, 0, true, true, true, false, false, 0), true, None),
+            ((0, 0, true, true, true, true, true, 0), true, None),
+            ((0, 0, true, true, true, true, false, 15), true, None),
+            // A node without an ICE/TCP listener cannot step onto TCP, so `getNext` falls through to
+            // `ICT_NONE` even though the client supports ICE/TCP and the threshold clause passes: the
+            // two halves of `canUseICETCP` are conjunctive.
+            ((0, 999, true, false, true, true, false, 0), false, None),
+            ((50, 49, true, false, true, true, false, 0), false, None),
+            // The listener removes only the TCP step, never the TURN/TLS fallback.
+            (
+                (0, 0, true, true, true, true, false, 0),
+                false,
+                Some(IcePreference::Tls),
+            ),
+            // Same inputs as the previous row with the listener back, so the refusal above is the
+            // listener's absence rather than this table's TURN or RTT values.
+            (
+                (0, 0, true, true, true, true, false, 0),
+                true,
+                Some(IcePreference::Tcp),
+            ),
         ] {
-            let policy = FallbackPolicy::new(allow, threshold, false, turns);
+            let (threshold, rtt, ice_tcp, turns, allow, signal_valid, one_shot, age) = case;
+            let policy = FallbackPolicy::new(allow, threshold, false, turns, node_tcp);
             let (mut state, id) = connected(now, IceConnection::Udp);
             state.signal_rtt(rtt);
             assert_eq!(
@@ -431,7 +512,7 @@ mod tests {
     #[test]
     fn source_lowest_priority_of_both_pcs_and_long_connection_two_failure_window() {
         let now = Instant::now();
-        let policy = FallbackPolicy::new(true, 0, false, true);
+        let policy = FallbackPolicy::new(true, 0, false, true, true);
         let (mut state, udp) = connected(now, IceConnection::Udp);
         let tcp = TransportId::next();
         state.path(tcp, IceConnection::Tcp, Some(now));
@@ -488,7 +569,7 @@ mod tests {
     #[test]
     fn source_actual_rr_loss_max_aggregation_twenty_of_thirtytwo_rtt_and_resume_reset() {
         let now = Instant::now();
-        let policy = FallbackPolicy::new(true, 100, true, false);
+        let policy = FallbackPolicy::new(true, 100, true, false, true);
         let (mut state, _) = connected(now, IceConnection::Udp);
         state.signal_rtt(10);
         state.media_rtt(100);
@@ -520,6 +601,220 @@ mod tests {
             state.preference,
             IcePreference::Any,
             "strict relative RTT comparison excludes equality"
+        );
+    }
+    #[test]
+    fn source_the_loss_driven_fallback_also_needs_the_node_listener() {
+        // Go reaches the same `getNext` arm from `onMediaLossUpdate` (`transportmanager.go:1059-1085`,
+        // which calls `handleConnectionFailed(true, ICEConnectionTypeUDP)`), so the v1.14.1 listener
+        // clause gates the loss-driven step too. The callback itself is Go's
+        // `OnSubscriberConnectionFailed`-equivalent invocation, which happens regardless of whether the
+        // ladder moved, so a refusal has to report `true` while leaving the preference alone.
+        let now = Instant::now();
+        for (node_tcp, turns, expected) in [
+            (true, false, IcePreference::Tcp),
+            (false, false, IcePreference::Any),
+            (false, true, IcePreference::Tls),
+        ] {
+            let policy = FallbackPolicy::new(true, 100, true, turns, node_tcp);
+            let (mut state, _) = connected(now, IceConnection::Udp);
+            state.signal_rtt(10);
+            state.media_rtt(100);
+            for i in 1..20 {
+                let at = now + Duration::from_millis(i * 1001);
+                state.signal(at);
+                assert!(
+                    !state.receiver_loss(&policy, 63, true, false, true, at),
+                    "node_tcp {node_tcp}: {i}th sample cannot fire yet"
+                );
+            }
+            let at = now + Duration::from_millis(20 * 1001);
+            state.signal(at);
+            assert!(
+                state.receiver_loss(&policy, 63, true, false, true, at),
+                "node_tcp {node_tcp}: the loss callback fires whatever the ladder decides"
+            );
+            assert_eq!(
+                state.preference, expected,
+                "node_tcp {node_tcp} turns {turns}"
+            );
+        }
+    }
+    #[test]
+    fn source_supported_candidate_protocol_lowers_to_a_transport_this_node_offers() {
+        // Go `supportedCandidateProtocol` (`roommanager.go:1261-1270`): the switch is ordered, so a
+        // TLS preference is honoured only by `IsTURNSEnabled` and otherwise degrades to ICE/TCP
+        // whenever the listener exists; an unknown or absent preference reaches the fall-through and
+        // is indistinguishable from no preference. The lowering is idempotent, which is why Go's
+        // resume path can lower an already-lowered value (`roommanager.go:1241`) without effect.
+        let now = Instant::now();
+        let room = RoomKey::new(crate::ids::ProjectId::local(), "supported");
+        let identity = Identity::from("one");
+        for (want, turns, node_tcp, expected) in [
+            (IcePreference::Any, false, false, IcePreference::Any),
+            (IcePreference::Any, true, true, IcePreference::Any),
+            (IcePreference::Tcp, false, false, IcePreference::Any),
+            (IcePreference::Tcp, false, true, IcePreference::Tcp),
+            (IcePreference::Tcp, true, true, IcePreference::Tcp),
+            (IcePreference::Tls, true, false, IcePreference::Tls),
+            (IcePreference::Tls, true, true, IcePreference::Tls),
+            (IcePreference::Tls, false, false, IcePreference::Any),
+            (IcePreference::Tls, false, true, IcePreference::Tcp),
+        ] {
+            let policy = FallbackPolicy::new(true, 0, false, turns, node_tcp);
+            assert_eq!(
+                policy.supported(want),
+                expected,
+                "want {want:?} turns {turns} node_tcp {node_tcp}"
+            );
+            assert_eq!(policy.supported(policy.supported(want)), expected);
+            // A join seeds the transport state through `resolve`, so the lowered value is what the
+            // client is configured with, never the raw request.
+            policy.remember(&room, &identity, IcePreference::Any, now);
+            assert_eq!(
+                policy.resolve(policy.cached(&room, &identity, now), want),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn source_get_ice_config_returns_the_cache_untouched_unless_the_client_is_stronger() {
+        // Go `getIceConfig` (`roommanager.go:1246-1258`): the comparison is against
+        // `PreferenceSubscriber` with `<=`, so an equal preference keeps the cached row (and its
+        // identity-scoped lifetime) rather than re-deriving one, and only a strictly stronger
+        // *lowered* client preference replaces it.
+        let now = Instant::now();
+        let room = RoomKey::new(crate::ids::ProjectId::local(), "get-ice-config");
+        let identity = Identity::from("one");
+        use crate::transport_fallback::IcePreference::{Any, Tcp, Tls};
+        for (cached, client, turns, node_tcp, expected) in [
+            (Any, Any, true, true, Any),
+            (Tcp, Any, true, true, Tcp),
+            (Any, Tcp, false, false, Any),
+            (Any, Tcp, false, true, Tcp),
+            (Tcp, Tls, false, true, Tcp),
+            (Tcp, Tls, true, true, Tls),
+            (Tls, Tcp, true, true, Tls),
+            (Tls, Any, true, true, Tls),
+        ] {
+            let policy = FallbackPolicy::new(true, 0, false, turns, node_tcp);
+            policy.remember(&room, &identity, cached, now);
+            let seen = policy.cached(&room, &identity, now);
+            assert_eq!(
+                seen, cached,
+                "the cache stores the learned preference verbatim"
+            );
+            assert_eq!(
+                policy.resolve(seen, client),
+                expected,
+                "cache {cached:?} client {client:?} turns {turns} node_tcp {node_tcp}"
+            );
+        }
+    }
+    #[test]
+    fn source_resume_preference_only_falls_back_to_the_join_value_for_udp() {
+        // Go `resumeCandidateProtocol` (`roommanager.go:1340-1345`) tests `requested != UDP`, so any
+        // named preference a resume carries wins, and only the zero value resurrects the one this
+        // participant joined with (`participant.GetCandidateProtocol()`, stored raw at
+        // `roommanager.go:567` and never lowered or overwritten).
+        for (requested, joined, expected) in [
+            (IcePreference::Any, IcePreference::Any, IcePreference::Any),
+            (IcePreference::Any, IcePreference::Tcp, IcePreference::Tcp),
+            (IcePreference::Any, IcePreference::Tls, IcePreference::Tls),
+            (IcePreference::Tcp, IcePreference::Tls, IcePreference::Tcp),
+            (IcePreference::Tls, IcePreference::Tcp, IcePreference::Tls),
+        ] {
+            assert_eq!(
+                FallbackPolicy::resume_preference(requested, joined),
+                expected,
+                "requested {requested:?} joined {joined:?}"
+            );
+        }
+    }
+    #[test]
+    fn source_never_connected_transport_is_short_only_with_a_preference_in_force() {
+        // Go `handleConnectionFailed` (`transportmanager.go:874-877`): `failed == Unknown` with a
+        // preference in force forces `isShortLived`, because a transport that never connected cannot
+        // date itself. Without a preference the same failure is long, so the first one only counts.
+        let now = Instant::now();
+        let policy = FallbackPolicy::new(true, 0, false, false, true);
+        let never = TransportId::next();
+        let at = now + Duration::from_secs(600);
+        let mut plain = TransportFallback::new(IcePreference::Any, at);
+        assert_eq!(
+            plain.failed(&policy, never, true, false, true, at),
+            None,
+            "the pre-existing rule still needs two failures inside a minute"
+        );
+        assert_eq!(plain.preference, IcePreference::Any);
+        assert_eq!(plain.failures, 1, "the counted failure is the only effect");
+        // The same failure with TLS in force moves immediately: `lowest` is Unknown too, so
+        // `getNext` falls through to `ICT_NONE` (`transportmanager.go:899, 925`).
+        let mut preferred = TransportFallback::new(IcePreference::Tls, at);
+        assert_eq!(
+            preferred.failed(&policy, never, true, false, true, at),
+            Some(IcePreference::Any),
+            "one never-connected failure is enough once a preference is in force"
+        );
+        assert!(preferred.reconfigured);
+    }
+    #[test]
+    fn source_failed_udp_pair_older_than_a_preference_leaves_the_ladder_alone() {
+        // Go `getNext` (`transportmanager.go:887-889`, absent from v1.13.10): the failing transport
+        // reached UDP and a preference is already in force, so the ladder answers with that
+        // preference and the caller sees no move, even though this failure is short and ICE/TCP plus
+        // TURN/TLS are both available.
+        let now = Instant::now();
+        let policy = FallbackPolicy::new(true, 0, false, true, true);
+        for preference in [IcePreference::Tcp, IcePreference::Tls] {
+            let (mut state, udp) = connected(now, IceConnection::Udp);
+            state.preference = preference;
+            assert_eq!(
+                state.failed(&policy, udp, true, false, true, now),
+                None,
+                "{preference:?} must survive a UDP failure"
+            );
+            assert!(
+                !state.reconfigured,
+                "{preference:?} must not consume the one restart per session"
+            );
+        }
+        // Same transport, no preference: the ladder does move, which is what makes the two rows
+        // above a decision rather than an absence of candidates.
+        let (mut control, udp) = connected(now, IceConnection::Udp);
+        control.signal_rtt(10);
+        assert_eq!(
+            control.failed(&policy, udp, true, false, true, now),
+            Some(IcePreference::Tcp)
+        );
+    }
+    #[test]
+    fn source_never_connected_tcp_preference_escalates_to_turn_tls() {
+        // Go `getNext` (`transportmanager.go:891-893`): a transport that never connected while
+        // preferring TCP tries TURN/TLS exactly as a failed ICE/TCP pair does. Without TURN the
+        // same failure falls through to `ICT_NONE`, so the escalation is the gate being graded.
+        let now = Instant::now();
+        let never = TransportId::next();
+        let turn = FallbackPolicy::new(true, 0, false, true, true);
+        let no_turn = FallbackPolicy::new(true, 0, false, false, true);
+        let mut state = TransportFallback::new(IcePreference::Tcp, now);
+        assert_eq!(
+            state.failed(&turn, never, true, false, true, now),
+            Some(IcePreference::Tls),
+            "never connected + TCP preference + TURN means TLS"
+        );
+        let mut state = TransportFallback::new(IcePreference::Tcp, now);
+        assert_eq!(
+            state.failed(&no_turn, never, true, false, true, now),
+            Some(IcePreference::Any),
+            "no TURN means the ladder falls through to no preference"
+        );
+        // An Any preference cannot take that branch even with TURN available.
+        let mut plain = TransportFallback::new(IcePreference::Any, now);
+        assert_eq!(
+            plain.failed(&turn, never, true, false, true, now),
+            None,
+            "no preference in force, so no escalation and no move to report"
         );
     }
 }

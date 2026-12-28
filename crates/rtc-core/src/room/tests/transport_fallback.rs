@@ -393,3 +393,64 @@ fn a_resumed_answer_keeps_the_participant_connection_clock() {
         "Go ResumeParticipant keeps the original ConnectedAt"
     );
 }
+
+#[test]
+fn a_node_without_an_ice_tcp_listener_never_steps_the_ladder_onto_tcp() {
+    // Go `canUseICETCP` reads the mux listener, not the client (`transportmanager.go:1136`), and the
+    // listener exists only when `rtc.tcp_port` is nonzero. On such a node the client still advertises
+    // ICE/TCP support, so without the clause the ladder would prefer a transport this node cannot
+    // serve; TURN/TLS has to stay reachable because the clause gates only the TCP step.
+    for (turns, expected) in [(false, IcePreference::Any), (true, IcePreference::Tls)] {
+        let (mut room, now) = room();
+        let policy = Arc::make_mut(&mut room.policy);
+        policy.transport_fallback.node_tcp = false;
+        policy.transport_fallback.turns_enabled = turns;
+        let joined = room.join(params("no-tcp", 16, false), now).unwrap();
+        let initial = room.take_effects();
+        let publisher = transport_of(&initial, &joined.sid, PcRole::Publisher);
+        let subscriber = transport_of(&initial, &joined.sid, PcRole::Subscriber);
+        for transport in [publisher, subscriber] {
+            room.handle_media_event(
+                MediaEvent::IcePath {
+                    transport,
+                    connection: IceConnection::Udp,
+                    first_connected: Some(now),
+                },
+                now,
+            );
+        }
+        room.take_effects();
+        room.handle_media_event(
+            MediaEvent::TransportFailed {
+                recovery_epoch: 0,
+                participant: joined.sid.clone(),
+                transport: publisher,
+            },
+            now,
+        );
+        let applied: Vec<IcePreference> = room
+            .take_effects()
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Media(MediaCommand::SetIcePreference { preference, .. }) => {
+                    Some(*preference)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !applied.contains(&IcePreference::Tcp),
+            "turns {turns}: TCP must not be configured on a node that cannot serve it"
+        );
+        assert_eq!(
+            room.participants[&joined.sid].fallback.preference, expected,
+            "turns {turns}"
+        );
+        if turns {
+            assert!(
+                !applied.is_empty() && applied.iter().all(|p| *p == IcePreference::Tls),
+                "the TURN/TLS fallback must survive the narrowed TCP step"
+            );
+        }
+    }
+}
