@@ -746,6 +746,25 @@ async fn owner_session(
         }
     };
     context.client = handle.client.clone();
+    // RoomManager.StartSession applies the relay's inventory only after
+    // ResumeParticipant succeeds. Use the same decoder and generation-bound
+    // room input as a later SyncState signal, before draining queued requests.
+    if start.reconnect
+        && let Some(sync) = start.sync_state
+    {
+        let request = pb::SignalRequest {
+            message: Some(pb::signal_request::Message::SyncState(sync)),
+        };
+        if let crate::signal::encode::Inbound::Forward(request) =
+            crate::signal::encode::decode_request(request, &context.client, &mut context.cache)
+        {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                _ = handle.send(request) => {}
+            }
+        }
+    }
     let sid = handle.participant_sid.clone();
     let identity = handle.identity.clone();
     let admission =

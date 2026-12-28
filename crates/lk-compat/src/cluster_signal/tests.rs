@@ -603,6 +603,9 @@ async fn two_node_remote_join_case(
     )
     .await;
     remote.close().await;
+    if !fail_initial_store {
+        verify_relay_resume_inventory(states[0].cluster_signal.as_ref().unwrap(), &room).await;
+    }
     controls[0]
         .delete_room(pb::DeleteRoomRequest { room: room.clone() })
         .await
@@ -747,4 +750,67 @@ fn start_session_preserves_the_exact_resume_pong() {
         assert_eq!(restored.last_pong_timestamp, stamp);
         assert_eq!(restored.last_pong_age().is_some(), stamp > 0);
     }
+}
+
+async fn verify_relay_resume_inventory(signal: &ClusterSignal, room: &str) {
+    let identity = rtc_core::ids::new_sid("resume_");
+    // An unversioned JS client suppresses ReconnectResponse. Use a profile
+    // that receives it so a missing original session cannot pass this check.
+    let mut params = join(room, &identity);
+    params.client.version = "1.6.3".into();
+    params.capabilities = crate::profile::capabilities(&params.client);
+    let SignalConnection::Remote(mut initial) =
+        signal.connect(params.clone(), vec![]).await.unwrap()
+    else {
+        panic!("expected remote owner")
+    };
+    let first = initial.incoming.recv().await.unwrap();
+    let Some(pb::signal_response::Message::Join(joined)) =
+        pb::SignalResponse::decode(first.as_slice())
+            .unwrap()
+            .message
+    else {
+        panic!("missing initial join")
+    };
+    params.reconnect = true;
+    params.participant_sid = Some(rtc_core::ids::ParticipantSid(
+        joined.participant.unwrap().sid,
+    ));
+    let SignalConnection::Remote(mut resumed) = signal
+        .connect_attempts(params, 1, true, |params| {
+            let mut start = codec::start_session(params, vec![])?;
+            start.sync_state = Some(pb::SyncState {
+                publish_data_tracks: vec![pb::PublishDataTrackResponse { info: None }],
+                ..Default::default()
+            });
+            Ok(start)
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected remote resume")
+    };
+    let leave = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut reconnected = false;
+        while let Some(raw) = resumed.incoming.recv().await {
+            match pb::SignalResponse::decode(raw.as_slice()).unwrap().message {
+                Some(pb::signal_response::Message::Reconnect(_)) => reconnected = true,
+                Some(pb::signal_response::Message::Leave(leave)) => {
+                    assert!(
+                        reconnected,
+                        "must resume an existing session before rejecting inventory"
+                    );
+                    return leave;
+                }
+                _ => {}
+            }
+        }
+        panic!("resume closed without Leave")
+    })
+    .await
+    .expect("invalid publication inventory must force a full reconnect");
+    assert_eq!(leave.reason, pb::DisconnectReason::StateMismatch as i32);
+    assert_eq!(leave.action, pb::leave_request::Action::Reconnect as i32);
+    resumed.close().await;
+    initial.close().await;
 }
