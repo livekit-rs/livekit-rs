@@ -1797,6 +1797,11 @@ impl MediaEngine {
                     ping.probe_finalized,
                 )
             };
+            // A reset may also start a replacement cluster on this ping.
+            // Close the old padding window before opening its successor.
+            if cancel {
+                t.rtc.bwe().cancel_validation(now);
+            }
             Self::apply_probe_actions(t, &actions, now);
             if let Some((signal, channel_capacity)) = finalized {
                 // Go logs this pair as `stream allocator: probe result`; the
@@ -1819,9 +1824,6 @@ impl MediaEngine {
                 tracing::debug!(transport = %tid, probe_signal = ?signal,
                     channel_capacity_bps = channel_capacity,
                     "probe cluster finalized");
-            }
-            if cancel {
-                t.rtc.bwe().cancel_validation(now);
             }
             t.prober_deadline = t
                 .send_side
@@ -1994,7 +1996,10 @@ impl MediaEngine {
             if change.to != CongestionState::None {
                 // `maybeStopProbe`: an unclear channel must not keep a probe
                 // running; the cluster stays active until it finalizes.
-                send_side.stop_probe_cluster(at);
+                if send_side.stop_probe_cluster(at).is_some() {
+                    t.rtc.bwe().cancel_validation(at);
+                    t.prober_deadline = None;
+                }
             }
             if change.from == CongestionState::EarlyWarning
                 && change.to == CongestionState::None

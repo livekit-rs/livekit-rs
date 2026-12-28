@@ -3278,13 +3278,10 @@ fn peer_stats_native_cancel_is_consumed_even_without_a_capacity_change() {
     );
 }
 
-#[test]
-fn peer_stats_native_cancel_reaches_actual_rtc_validation_without_capacity_change() {
+fn encrypted_probe_fixture(start: Instant) -> (MediaEngine, TransportId, Rtc) {
     use crate::net::Datagram;
-    use str0m::bwe::{Bitrate, BweEstimateCause, BweValidationStatus};
     use str0m::net::{Protocol, Receive};
     use str0m::{Input, Output};
-    let start = Instant::now();
     let (mut engine, tid, _, mut peer, packets) = peer_stats_connected_fixture(start);
     let server_addr = "127.0.0.1:9401".parse().unwrap();
     let peer_addr = "127.0.0.1:9402".parse().unwrap();
@@ -3315,6 +3312,43 @@ fn peer_stats_native_cancel_reaches_actual_rtc_validation_without_capacity_chang
         peer.is_connected(),
         "real ICE/DTLS handshake required before native request"
     );
+    (engine, tid, peer)
+}
+
+#[test]
+fn native_warning_cancels_the_active_padding_window_before_finalization() {
+    use str0m::bwe::BweValidationStatus;
+    let start = Instant::now();
+    let (mut engine, tid, _peer) = encrypted_probe_fixture(start);
+    let due = start + Duration::from_secs(5);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.allocator_deficient = true;
+    t.allocator_ping_at = Some(due);
+    // Keep the probe byte goal above the 36 KB feedback replay.
+    t.send_side
+        .as_mut()
+        .unwrap()
+        .note_allocation(0, Some(10_000_000));
+    engine.probe_ping(due);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    let window = t.rtc.bwe().snapshot().unwrap().last_validation.unwrap();
+    assert_eq!(window.status, BweValidationStatus::Pending);
+    let cluster = t.send_side.as_ref().unwrap().probe_cluster_id();
+    assert_ne!(cluster, crate::send_side_bwe::PROBE_CLUSTER_ID_INVALID);
+    drive_esmj30x_group(&mut engine, tid, start, 0);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    let stopped = t.rtc.bwe().snapshot().unwrap().last_validation.unwrap();
+    assert_eq!(stopped.id, window.id);
+    assert_eq!(stopped.status, BweValidationStatus::Cancelled);
+    assert!(t.prober_deadline.is_none());
+    assert_eq!(t.send_side.as_ref().unwrap().probe_cluster_id(), cluster);
+}
+
+#[test]
+fn peer_stats_native_cancel_reaches_actual_rtc_validation_without_capacity_change() {
+    use str0m::bwe::{Bitrate, BweEstimateCause, BweValidationStatus};
+    let start = Instant::now();
+    let (mut engine, tid, _peer) = encrypted_probe_fixture(start);
     // A cancellation only exists while a request is outstanding, so arm the
     // request without letting it prove. The budget therefore stays cold, which
     // is what makes the vendor estimate in the receipt below a discriminator:
