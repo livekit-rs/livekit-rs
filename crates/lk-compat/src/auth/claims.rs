@@ -106,7 +106,15 @@ pub(crate) fn decode_room_config_proto(
     value: &serde_json::Value,
 ) -> Result<pb::RoomConfiguration, DecodeError> {
     let bytes = serde_json::to_vec(value).map_err(|e| DecodeError(e.to_string()))?;
-    let mut config: pb::RoomConfiguration = lk_protocol::json::decode(&bytes)
+    decode_room_config_bytes(&bytes, value)
+}
+
+/// Keep the original JSON bytes until ProtoJSON has rejected duplicate fields.
+pub(crate) fn decode_room_config_bytes(
+    bytes: &[u8],
+    value: &serde_json::Value,
+) -> Result<pb::RoomConfiguration, DecodeError> {
+    let mut config: pb::RoomConfiguration = lk_protocol::json::decode(bytes)
         .map_err(|e| DecodeError(format!("proto: (line 1): {e}")))?;
     for role in ["participant", "room"] {
         let raw = value.pointer(&format!("/egress/{role}/advanced"));

@@ -164,7 +164,9 @@ pub fn claims_json(
 
 /// Pinned RoomConfiguration default ProtoJSON, including a present negative
 /// floating zero. Prost/pbjson both otherwise treat -0 as the implicit +0.
-fn room_config_json(config: &lk_protocol::livekit::RoomConfiguration) -> Result<Value, MintError> {
+pub(crate) fn room_config_json(
+    config: &lk_protocol::livekit::RoomConfiguration,
+) -> Result<Value, MintError> {
     use lk_protocol::livekit as pb;
     let mut value: Value = serde_json::from_slice(&lk_protocol::json::encode_default(config)?)?;
     if let Some(egress) = &config.egress {
@@ -281,11 +283,13 @@ impl TokenMinter {
     pub(crate) fn mint_payload(
         &self,
         api_key: &str,
-        room_config: Option<&RoomConfig>,
+        room_config: Option<&lk_protocol::livekit::RoomConfiguration>,
         payload: &Value,
     ) -> Result<String, MintError> {
         let secret = self.keys.secret(api_key).ok_or(MintError::UnknownKey)?;
-        check_room_config_credentials(room_config, false)?;
+        if room_config.is_some_and(room_config_has_sensitive_credentials) {
+            return Err(MintError::SensitiveCredentials);
+        }
         sign(secret, payload)
     }
 

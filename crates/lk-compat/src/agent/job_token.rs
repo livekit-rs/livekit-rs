@@ -48,10 +48,9 @@ pub struct JobTokenGrants {
     pub agent_thread: Option<AgentThreadClaims>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_database: Option<AgentDatabaseClaims>,
-    // Passed through rather than re-modelled: `livekit.RoomConfiguration` is a
-    // third-level message and only its credential presence matters to the mint.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub room_config: Option<Value>,
+    // Decode the original field before serde_json::Value can collapse duplicate keys.
+    #[serde(deserialize_with = "read_room_config", skip_serializing)]
+    pub room_config: Option<pb::RoomConfiguration>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub room_preset: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -60,6 +59,19 @@ pub struct JobTokenGrants {
     pub metadata: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
+}
+
+fn read_room_config<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<pb::RoomConfiguration>, D::Error> {
+    use serde::de::Error;
+    let Some(raw) = Option::<Box<serde_json::value::RawValue>>::deserialize(input)? else {
+        return Ok(None);
+    };
+    let value = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+    crate::auth::claims::decode_room_config_bytes(raw.get().as_bytes(), &value)
+        .map(Some)
+        .map_err(D::Error::custom)
 }
 
 /// Pointer-valued grants are `Option<bool>` so an explicit `false` survives, as it does
@@ -288,6 +300,11 @@ pub fn job_token_payload(
     else {
         return Err(JobTokenError::Mint("no grants".into()));
     };
+    if let Some(config) = &grants.room_config {
+        let value = crate::auth::minter::room_config_json(config)
+            .map_err(|e| JobTokenError::Mint(e.to_string()))?;
+        m.insert("roomConfig".into(), value);
+    }
     let exp = now_s.saturating_add(JOB_TOKEN_VALID_FOR.as_secs() as i64);
     m.insert("iss".into(), Value::String(api_key.to_string()));
     if !grants.identity.is_empty() {
@@ -347,15 +364,8 @@ fn build_job_token(
     let payload = job_token_payload(api_key, &grants, now_s)?;
     // `ToJWT` refuses a roomConfig that carries credentials unless the caller opted in,
     // and the job-token path never opts in.
-    let room_config = grants
-        .room_config
-        .as_ref()
-        .map(crate::auth::claims::decode_room_config_proto)
-        .transpose()
-        .map_err(|e| JobTokenError::Mint(e.to_string()))?
-        .map(|c| crate::auth::claims::room_config_from_proto(&c));
     minter
-        .mint_payload(api_key, room_config.as_ref(), &payload)
+        .mint_payload(api_key, grants.room_config.as_ref(), &payload)
         .map_err(|e| JobTokenError::Mint(e.to_string()))
 }
 
@@ -617,6 +627,42 @@ mod tests {
         assert!(!res.error.is_empty());
         assert_eq!(res.token, "");
         assert_eq!(res.expires_at, 0);
+    }
+
+    #[test]
+    fn job_room_config_uses_protojson_before_signing() {
+        let signer = minter();
+        let issue = |claims: &str| {
+            create_job_token(
+                &signer,
+                "PA_k",
+                true,
+                &[],
+                &pb::CreateJobTokenRequest {
+                    claims: claims.into(),
+                    ..Default::default()
+                },
+                1000,
+            )
+        };
+        let ok = issue(r#"{"roomConfig":{"max_participants":5,"empty_timeout":0,"future":true}}"#);
+        assert_eq!(
+            decode(&ok.token)["roomConfig"],
+            serde_json::json!({"maxParticipants":5})
+        );
+        let duplicate = issue(r#"{"roomConfig":{"maxParticipants":1,"maxParticipants":2}}"#);
+        assert!(duplicate.token.is_empty());
+        assert!(
+            duplicate.error.starts_with("invalid claims:"),
+            "{}",
+            duplicate.error
+        );
+        let secret = issue(r#"{"roomConfig":{"egress":{"tracks":{"s3":{"secret":"fixture"}}}}}"#);
+        assert!(secret.token.is_empty());
+        assert_eq!(
+            secret.error,
+            "room configuration should not contain sensitive credentials"
+        );
     }
 
     fn minter() -> crate::auth::TokenMinter {
