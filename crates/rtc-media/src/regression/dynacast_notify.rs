@@ -1882,3 +1882,28 @@ fn fixed_go_notification_snapshot_differential() {
     assert_eq!(reference.len(), 6);
     assert_eq!(actual, reference);
 }
+
+#[test]
+fn publication_resize_refreshes_subscribers_on_every_codec() {
+    let now = Instant::now();
+    let (mut engine, tracks) = fixture(2, Duration::ZERO, now);
+    for &(ui, di) in &tracks {
+        let down = engine.downs.get_mut(di).unwrap();
+        down.settings.width = 180;
+        down.settings.height = 640;
+        down.settings.disabled = false;
+        engine.refresh_down_layers(ui, now);
+        assert_eq!(engine.downs.get(di).unwrap().max_spatial, 2);
+    }
+    let mut spec = engine.published[&SID.into()].clone();
+    spec.dimensions = (540, 960);
+    engine.update_published(spec.clone(), now);
+    for &(_, di) in &tracks {
+        assert_eq!(engine.downs.get(di).unwrap().max_spatial, 0);
+    }
+    spec.dimensions = (960, 540);
+    engine.update_published(spec, now);
+    for &(_, di) in &tracks {
+        assert_eq!(engine.downs.get(di).unwrap().max_spatial, 2);
+    }
+}

@@ -305,35 +305,33 @@ impl MediaEngine {
             }
         }
         self.published.insert(spec.sid.clone(), spec.clone());
-        let alternate = self
-            .ups
-            .iter()
-            .filter(|(_, up)| up.sid == spec.sid)
-            .map(|(ui, _)| ui)
-            .collect::<Vec<_>>();
-        for ui in alternate {
-            if let Some(up) = self.ups.get_mut(ui) {
-                up.update_spec(spec.clone(), now);
+        let primary = self.up_by_sid.get(&spec.sid).copied();
+        let mut refresh = Vec::new();
+        let mut affected = std::collections::BTreeSet::new();
+        let mut mute_changed = false;
+        // Go UpdateVideoLayers reapplies settings to every subscriber, including
+        // those bound to a different codec of the same publication. Finish all
+        // layer changes before spending a shared subscriber transport's budget.
+        for (ui, up) in self.ups.iter_mut() {
+            if up.sid != spec.sid {
+                continue;
             }
+            mute_changed |= up.muted != spec.muted;
+            up.update_spec(spec.clone(), now);
+            let changes = Self::refresh_subscriber_limits(up, &mut self.downs);
+            if changes.changed || Some(ui) == primary {
+                refresh.push(ui);
+            }
+            affected.extend(changes.transports);
         }
-        let Some(&ui) = self.up_by_sid.get(&spec.sid) else {
-            return;
-        };
-        let sid = spec.sid.clone();
-        let muted = spec.muted;
-        let was_muted = match self.ups.get_mut(ui) {
-            Some(u) => {
-                let was = u.muted;
-                u.update_spec(spec, now);
-                u.muted = was;
-                u.spec.muted = was;
-                was
-            }
-            None => return,
-        };
-        self.refresh_down_layers(ui, now);
-        if muted != was_muted {
-            self.set_publisher_muted(&sid, muted, now);
+        for ui in refresh {
+            self.update_dynacast(ui, now);
+        }
+        for tid in affected {
+            self.allocate_transport(tid, now);
+        }
+        if mute_changed {
+            self.set_publisher_muted(&spec.sid, spec.muted, now);
         }
     }
 
