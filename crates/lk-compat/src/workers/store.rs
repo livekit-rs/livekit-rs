@@ -566,14 +566,22 @@ fn state_order(old: &pb::IngressState, new: &pb::IngressState) -> StateOrder {
     }
 }
 fn parse_ended(value: &str) -> Result<(&str, i64), IoError> {
-    let parts: Vec<_> = value.split('|').collect();
-    if parts.len() != 2 {
-        return Err(IoError::ordinary("invalid egressEnded value"));
-    }
-    let at = parts[1]
-        .parse()
-        .map_err(|_| IoError::ordinary("invalid endedAt"))?;
-    Ok((parts[0], at))
+    // A room name may itself contain any number of separators.
+    let (room, timestamp) = value
+        .rsplit_once('|')
+        .ok_or_else(|| IoError::ordinary("invalid egressEnded value"))?;
+    let at = timestamp.parse::<i64>().map_err(|error| {
+        use std::num::IntErrorKind;
+        let reason = match error.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => "value out of range",
+            _ => "invalid syntax",
+        };
+        IoError::ordinary(format!(
+            "strconv.ParseInt: parsing {}: {reason}",
+            crate::twirp::error::go_quote(timestamp)
+        ))
+    })?;
+    Ok((room, at))
 }
 #[cfg(test)]
 mod tests {
@@ -641,19 +649,17 @@ mod tests {
         );
         assert_eq!(state_order(&old, &old), StateOrder::Write);
         assert_eq!(parse_ended("room|123").unwrap(), ("room", 123));
-        assert!(parse_ended("room|a|123").is_err());
-        // The two name shapes the writer actually produces for them: an empty room name keeps
-        // its leading field empty and stays parseable (`egressEndedValue("", 123)` is `|123`),
-        // while a name that carries the separator yields three parts and aborts the sweep with
-        // Go's text. `redisstore.go:517-531`.
+        assert_eq!(parse_ended("room|a|123").unwrap(), ("room|a", 123));
         assert_eq!(parse_ended("|123").unwrap(), ("", 123));
+        assert_eq!(parse_ended("a||b||-1").unwrap(), ("a||b|", -1));
         assert_eq!(
-            parse_ended("a|b|123").unwrap_err().message,
-            "invalid egressEnded value"
+            parse_ended("room|a").unwrap_err().message,
+            r#"strconv.ParseInt: parsing "a": invalid syntax"#
         );
-        // A non-numeric tail aborts too; only the message is Rust's own, because the store's
-        // writer can never produce one (`{}` of an int64) and Go would surface `strconv`'s.
-        assert!(parse_ended("room|a").is_err());
+        assert_eq!(
+            parse_ended("room|9223372036854775808").unwrap_err().message,
+            r#"strconv.ParseInt: parsing "9223372036854775808": value out of range"#
+        );
         assert!(parse_ended("").is_err());
     }
 

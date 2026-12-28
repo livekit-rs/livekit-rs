@@ -459,8 +459,16 @@ impl IoInfo {
                     tokio::time::Instant::now() + Duration::from_secs(1800),
                     Duration::from_secs(1800),
                 );
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    tokio::select! {_=shutdown.changed()=>break,_=tick.tick()=>{let now=rtc_core::util::unix_ms().saturating_mul(1_000_000);if let Err(error)=store.clean_ended_egress(now).await{tracing::warn!(code=error.code,"egress cleanup failed");}}}
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = tick.tick() => {
+                            if let Err(error) = store.clean_ended_egress(rtc_core::util::unix_ns()).await {
+                                tracing::warn!(code = error.code, "egress cleanup failed");
+                            }
+                        }
+                    }
                 }
             }
         });
