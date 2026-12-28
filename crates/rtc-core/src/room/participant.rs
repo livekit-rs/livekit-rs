@@ -122,6 +122,8 @@ pub(crate) struct Subscription {
 
 #[derive(Debug)]
 pub(crate) struct DataSubscription {
+    /// A settings-only entry has no live route until explicitly subscribed again.
+    pub keep_until: Option<Instant>,
     pub desired_since: Instant,
     /// First resolved permission and later changes are signalled independently of binding.
     pub reported_allowed: Option<bool>,

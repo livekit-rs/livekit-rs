@@ -208,9 +208,12 @@ impl Room {
             .participants
             .iter_mut()
             .filter_map(|(subscriber, p)| {
-                p.data_subscriptions
-                    .remove(&info.sid)
-                    .map(|_| subscriber.clone())
+                let sub = p.data_subscriptions.get(&info.sid)?;
+                if sub.keep_until.is_some() {
+                    return None;
+                }
+                p.data_subscriptions.remove(&info.sid);
+                Some(subscriber.clone())
             })
             .collect();
         for subscriber in affected {
@@ -296,26 +299,28 @@ impl Room {
         };
         let mut removed = false;
         for update in updates {
+            if !p.data_subscriptions.contains_key(&update.track_sid)
+                && !p.can_create_subscription(&update.track_sid)
+            {
+                continue;
+            }
+            let sub = p.data_subscriptions.entry(update.track_sid).or_insert(DataSubscription {
+                desired_since: now,
+                keep_until: None,
+                reported_allowed: None,
+                handle: None,
+                target_fps: None,
+            });
             if update.subscribe {
-                if !p.data_subscriptions.contains_key(&update.track_sid)
-                    && !p.can_create_subscription(&update.track_sid)
-                {
-                    continue;
-                }
-                p.data_subscriptions
-                    .entry(update.track_sid)
-                    .and_modify(|s| {
-                        s.target_fps = update.target_fps;
-                        s.desired_since = now;
-                    })
-                    .or_insert(DataSubscription {
-                        desired_since: now,
-                        reported_allowed: None,
-                        handle: None,
-                        target_fps: update.target_fps,
-                    });
+                sub.keep_until = None;
+                sub.target_fps = update.target_fps;
+                sub.desired_since = now;
             } else {
-                removed |= p.data_subscriptions.remove(&update.track_sid).is_some();
+                // Room.onUpdateDataSubscriptions clears options even when there
+                // was no route. keepForSubscribe holds the entry for one minute.
+                removed |= sub.handle.take().is_some();
+                sub.target_fps = None;
+                sub.keep_until = Some(now + std::time::Duration::from_secs(60));
             }
         }
         self.reconcile_data_subscriptions(now);
@@ -330,8 +335,9 @@ impl Room {
             .iter()
             .flat_map(|(subscriber, p)| {
                 p.data_subscriptions
-                    .keys()
-                    .map(|track| (subscriber.clone(), track.clone()))
+                    .iter()
+                    .filter(|(_, sub)| sub.keep_until.is_none())
+                    .map(|(track, _)| (subscriber.clone(), track.clone()))
                     .collect::<Vec<_>>()
             })
             .collect();

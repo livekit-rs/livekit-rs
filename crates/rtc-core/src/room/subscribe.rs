@@ -251,17 +251,20 @@ impl Room {
             if participant.info.state == ParticipantState::Disconnected {
                 continue;
             }
-            // Go retries permission failures indefinitely. Only a track that
-            // never resolved can expire here. Unpublish removes resolved entries.
-            if participant.info.permission.can_subscribe {
-                let before = participant.data_subscriptions.len();
-                participant.data_subscriptions.retain(|_, sub| {
-                    sub.reported_allowed.is_some()
-                        || now.saturating_duration_since(sub.desired_since) <= Duration::from_secs(60)
-                });
-                if participant.data_subscriptions.len() != before {
-                    expired_data.push(sid.clone());
+            // Settings-only entries expire even while CanSubscribe is false.
+            // Desired subscriptions retry permission failures indefinitely.
+            let before = participant.data_subscriptions.len();
+            let can_subscribe = participant.info.permission.can_subscribe;
+            participant.data_subscriptions.retain(|_, sub| {
+                if let Some(until) = sub.keep_until {
+                    return now < until;
                 }
+                !can_subscribe
+                    || sub.reported_allowed.is_some()
+                    || now.saturating_duration_since(sub.desired_since) <= Duration::from_secs(60)
+            });
+            if participant.data_subscriptions.len() != before {
+                expired_data.push(sid.clone());
             }
             let expired: Vec<_> = participant
                 .subscriptions

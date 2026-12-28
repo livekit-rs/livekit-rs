@@ -4093,9 +4093,31 @@ fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe
         }]),
         now,
     );
+    let held = &room.participants[&subscriber.sid].data_subscriptions[&info.sid];
+    assert_eq!(held.handle, None);
+    assert_eq!(held.target_fps, None);
+    room.reconcile_data_subscriptions(now);
     room.take_effects();
     room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &packet);
     assert!(room.take_effects().is_empty());
+
+    let update = |subscribe| DataTrackSubscriptionUpdate {
+        track_sid: info.sid.clone(),
+        subscribe,
+        target_fps: Some(12),
+    };
+    room.update_data_subscriptions(&subscriber.sid, vec![update(true)], now);
+    let rebound = &room.participants[&subscriber.sid].data_subscriptions[&info.sid];
+    assert!(rebound.handle.unwrap() > handle);
+    assert_eq!(rebound.target_fps, Some(12));
+    assert!(!signals_to(&room.take_effects(), &subscriber.sid).iter().any(|event|
+        matches!(event, SignalEvent::SubscriptionPermissionUpdate { .. })
+    ));
+    room.update_data_subscriptions(&subscriber.sid, vec![update(false)], now);
+    room.reconcile_missing_subscriptions(now + Duration::from_secs(57));
+    assert!(room.participants[&subscriber.sid].data_subscriptions.contains_key(&info.sid));
+    room.reconcile_missing_subscriptions(now + Duration::from_secs(60));
+    assert!(!room.participants[&subscriber.sid].data_subscriptions.contains_key(&info.sid));
 }
 
 #[test]
