@@ -234,6 +234,17 @@ pub struct SelectionOptions {
     pub short_circuit_timeout: Option<Duration>,
 }
 
+impl SelectionOptions {
+    // selectServerUntil installs only positive timers. A disabled timer
+    // leaves the existing RPC deadline in force.
+    pub(crate) fn deadline(self, limit: Instant) -> Instant {
+        self.affinity_timeout
+            .filter(|delay| !delay.is_zero())
+            .and_then(|delay| Instant::now().checked_add(delay))
+            .map_or(limit, |value| value.min(limit))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CallOptions {
     pub timeout: Duration,
@@ -699,32 +710,23 @@ impl RpcClient {
         };
         if spec.require_claim {
             let mut state = SelectionState::default();
-            let started = Instant::now();
-            let mut until = options
-                .selection
-                .affinity_timeout
-                .and_then(|d| started.checked_add(d))
-                .unwrap_or(deadline)
-                .min(deadline);
-            let mut shorted = false;
+            let until = options.selection.deadline(deadline);
             let selected = loop {
                 tokio::select! {
                     biased;
                     _=self.close.cancelled(),if self.bus.is_local()=>return Err(RpcError::closed()),
                     _=options.cancel.cancelled(),if self.bus.is_local()=>break state.finish()?,
-                    _=tokio::time::sleep_until(until.into())=>break state.finish()?,
+                    _=tokio::time::sleep_until(state.until(until).into())=>break state.finish()?,
                     bytes=async{match local_claims.as_mut(){Some(receiver)=>receiver.recv().await.ok_or(TransportError::Disconnected),None=>subscriptions.claims.as_mut().expect("claim registered").recv().await}}=>{
                         let claim=self.bus.decode::<pb::ClaimRequest>(&bytes?).map_err(|_|RpcError::malformed_response("invalid claim envelope"))?.message;
                         if claim.request_id!=id {continue;}
                         if let Some(selection)=state.claim(claim,options.selection) {break selection;}
-                        if !shorted && state.has_eligible && let Some(timeout)=options.selection.short_circuit_timeout {
-                            until=until.min(Instant::now().checked_add(timeout).unwrap_or(until));shorted=true;
-                        }
                     }
                     bytes=async{match local_responses.as_mut(){Some(receiver)=>receiver.recv().await.ok_or(TransportError::Disconnected),None=>subscriptions.responses.as_mut().expect("response registered").recv().await}}=>{
                         let response=received_response_for_bus(&self.bus,&bytes?)?;
                         if response.message.request_id!=id {continue;}
-                        if response.message.error.is_empty() || spec.queue {return Ok(response);}
+                        // Even a queue RPC can receive an error before a valid bid.
+                        if response.message.error.is_empty() {return Ok(response);}
                         state.remote_error=Some(RpcError::remote_received(response));
                     }
                 }
@@ -805,7 +807,7 @@ pub(crate) struct SelectionState {
     affinity: f32,
     claims: usize,
     remote_error: Option<RpcError>,
-    pub(crate) has_eligible: bool,
+    short_circuit: Option<Instant>,
 }
 impl SelectionState {
     pub(crate) fn claim(
@@ -815,7 +817,11 @@ impl SelectionState {
     ) -> Option<Selected> {
         self.claims += 1;
         if options.minimum_affinity <= 0.0 || claim.affinity >= options.minimum_affinity {
-            self.has_eligible = true;
+            if self.short_circuit.is_none()
+                && let Some(delay) = options.short_circuit_timeout.filter(|d| !d.is_zero())
+            {
+                self.short_circuit = Instant::now().checked_add(delay);
+            }
             if options.accept_first
                 || options.maximum_affinity > 0.0 && claim.affinity >= options.maximum_affinity
             {
@@ -830,8 +836,12 @@ impl SelectionState {
         }
         None
     }
+    pub(crate) fn until(&self, limit: Instant) -> Instant {
+        self.short_circuit.map_or(limit, |at| at.min(limit))
+    }
+
     pub(crate) fn finish(self) -> Result<Selected, RpcError> {
-        if let Some(server) = self.best {
+        if let Some(server) = self.best.filter(|id| !id.is_empty()) {
             return Ok(Selected { server });
         }
         if let Some(error) = self.remote_error {

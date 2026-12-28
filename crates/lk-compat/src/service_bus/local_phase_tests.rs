@@ -748,3 +748,45 @@ async fn per_request_reply_routes_bids_and_results_and_skips_only_queue_claims()
         server.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn queue_selection_waits_past_early_error_for_success() {
+    let local = local();
+    let bus = RpcBus::from(local.clone());
+    let spec = spec();
+    let mut requests = local.subscribe(&spec.request_channel(), true).await;
+    let client = RpcClient::new(local, 4).unwrap();
+    let body = lk_protocol::livekit::AgentDispatch {
+        id: "AD_late_success".into(),
+        ..Default::default()
+    };
+    let mut options = CallOptions::new(Duration::from_secs(2));
+    options.selection.affinity_timeout = Some(Duration::ZERO);
+    let worker = async {
+        let bytes = requests.recv().await.unwrap();
+        let req = wire::decode::<pb::Request>(&bytes, bus.limits().wire).unwrap().message;
+        let target = channels::response(&spec.service, &req.client_id);
+        for reply in [
+            pb::Response {
+                request_id: req.request_id.clone(),
+                code: "internal".into(),
+                error: "early failure".into(),
+                ..Default::default()
+            },
+            pb::Response {
+                request_id: req.request_id,
+                raw_response: req.raw_request,
+                ..Default::default()
+            },
+        ] {
+            bus.publish(&target, &reply).await.unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(
+        client.unary::<_, lk_protocol::livekit::AgentDispatch>(&spec, &body, options),
+        worker
+    );
+    assert_eq!(result.unwrap(), body);
+    requests.unsubscribe(&spec.request_channel()).await.unwrap();
+    client.close_and_wait().await;
+}

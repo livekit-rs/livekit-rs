@@ -606,3 +606,29 @@ async fn actual_redis_attempt_advertises_the_whole_configured_timeout() {
     assert!(started.elapsed() >= timeout);
     client.close();
 }
+
+#[test]
+fn selection_only_starts_positive_timers_on_eligible_bids() {
+    let limit = Instant::now() + Duration::from_secs(60);
+    let mut opts = SelectionOptions {
+        minimum_affinity: 0.5,
+        affinity_timeout: Some(Duration::ZERO),
+        short_circuit_timeout: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    assert_eq!(opts.deadline(limit), limit);
+    let mut state = SelectionState::default();
+    state.claim(claim("eligible", 0.5), opts);
+    assert_eq!(state.until(limit), limit);
+
+    opts.short_circuit_timeout = Some(Duration::from_secs(1));
+    let mut state = SelectionState::default();
+    state.claim(claim("low", 0.25), opts);
+    assert_eq!(state.until(limit), limit);
+    state.claim(claim("first", 0.6), opts);
+    let first = state.until(limit);
+    assert!(first < limit);
+    state.claim(claim("better", 0.9), opts);
+    assert_eq!(state.until(limit), first);
+    assert_eq!(state.finish().unwrap().server, "better");
+}

@@ -836,25 +836,16 @@ pub async fn open_stream<
         bus.publish(&stream.session.target, &request).await?;
         if let Some(claims) = claims.as_mut() {
             let mut state = SelectionState::default();
-            let mut until = options
-                .selection
-                .affinity_timeout
-                .and_then(|d| Instant::now().checked_add(d))
-                .unwrap_or(deadline)
-                .min(deadline);
-            let mut shorted = false;
+            let until = options.selection.deadline(deadline);
             let selected = loop {
                 tokio::select! {
                     biased;
                     _=options.cancel.cancelled()=>return Err(canceled()),
-                    _=tokio::time::sleep_until(until.into())=>break state.finish()?,
+                    _=tokio::time::sleep_until(state.until(until).into())=>break state.finish()?,
                     bytes=claims.recv()=>{
                         let claim=bus.decode::<pb::ClaimRequest>(&bytes?).map_err(|_|RpcError::new("malformed_response","invalid stream claim"))?.message;
                         if claim.request_id!=request.request_id {continue;}
                         if let Some(selected)=state.claim(claim,options.selection){break selected;}
-                        if !shorted && state.has_eligible && let Some(short)=options.selection.short_circuit_timeout{
-                            until=until.min(Instant::now().checked_add(short).unwrap_or(until));shorted=true;
-                        }
                     }
                 }
             };
