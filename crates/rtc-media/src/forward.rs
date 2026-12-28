@@ -1796,33 +1796,37 @@ impl MediaEngine {
                 continue;
             };
             t.allocator_ping_at = Some(now + allocator_interval(t.allocator_deficient));
-            let connected = t.probe_path_connected();
             if let Some(remote) = &mut t.remote_feedback {
                 if t.allocator_deficient {
                     remote.maybe_reset_paused(&mut t.rtc, t.spec.allow_pause, now);
                 }
                 if remote.allocator_ping(&mut t.rtc, now)
-                    && t.allocator_deficient && t.bw_override_bps == 0
+                    && t.allocator_deficient
+                    && t.bw_override_bps == 0
                 {
-                    // Reprice the next transition after spending the new headroom.
-                    reallocate.push((tid, AllocationPass::CatchUp));
-                    continue;
+                    // handleSignalPeriodicPing spends headroom before maybeProbe.
+                    // The start-based interval can expire during the previous
+                    // cluster. Re-read both deficiency and the newly priced step.
+                    self.update_transport_allocation(tid, now, AllocationPass::CatchUp);
                 }
-                if t.allocator_deficient {
-                    if connected && t.bw_override_bps == 0 {
-                        if remote.media_probe_due(now) {
-                            reallocate.push((tid, AllocationPass::ReceiverMediaProbe));
-                        } else if remote.maybe_start(
-                            remote.next_probe_payload,
-                            connected,
-                            t.bw_override_bps > 0,
-                            &mut t.rtc,
-                            now,
-                        ) {
-                            // Drive immediately so the padding deadline participates
-                            // in poll_timeout even when no media is flowing.
-                            self.mark_dirty(tid);
-                        }
+                let Some(t) = self.transports.get_mut(&tid) else {
+                    continue;
+                };
+                let connected = t.probe_path_connected();
+                let overridden = t.bw_override_bps > 0;
+                if t.allocator_deficient && connected && !overridden
+                    && let Some(remote) = &mut t.remote_feedback
+                {
+                    if remote.media_probe_due(now) {
+                        reallocate.push((tid, AllocationPass::ReceiverMediaProbe));
+                    } else if remote.maybe_start(
+                        remote.next_probe_payload,
+                        connected,
+                        overridden,
+                        &mut t.rtc,
+                        now,
+                    ) {
+                        self.mark_dirty(tid);
                     }
                 }
                 continue;

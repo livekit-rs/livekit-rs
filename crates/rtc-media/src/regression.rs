@@ -2931,6 +2931,38 @@ fn probe_ping_refreshes_the_upgrade_after_spatial_lock_without_regranting() {
 }
 
 #[test]
+fn receiver_ping_reprobes_after_settlement_without_an_extra_tick() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let mut cfg = e.cfg.rtc.congestion_control.clone();
+    cfg.use_send_side_bwe = false;
+    cfg.use_send_side_bwe_interceptor = false;
+    // Keep the track deficient even at the initial 100 Mbps estimate.
+    let ui = e.downs.get(di).unwrap().up;
+    e.ups.get_mut(ui).unwrap().layers[0].bitrate = 150_000_000;
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.send_side = None;
+    t.remote_feedback = Some(crate::feedback::Feedback::new(&cfg, now));
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.allocator_ping_at = None;
+    e.allocate_transport(tid, now);
+    let first = now + Duration::from_secs(4);
+    e.probe_ping(first);
+    let t = e.transports.get_mut(&tid).unwrap();
+    assert_eq!(t.probe_counters().0, 1);
+    // A long-running probe has already waited out the start-based interval.
+    let end = first + Duration::from_secs(5);
+    t.remote_feedback.as_mut().unwrap().finish(&mut t.rtc, &[], false, end);
+    let settled = end + Duration::from_secs(1);
+    e.probe_ping(settled);
+    let t = &e.transports[&tid];
+    assert!(t.allocator_deficient);
+    assert_eq!(t.probe_counters().0, 2, "next attempt on the settlement ping");
+    assert_eq!(t.allocator_ping_at, Some(settled + Duration::from_millis(100)));
+}
+
+#[test]
 fn receiver_ping_wakes_idle_padding_only_when_due() {
     let now = Instant::now();
     let mut e = engine(now);
