@@ -105,7 +105,9 @@ fn three_publisher_rows_in_one_window_arrive_as_two() {
         "the window has not run out"
     );
     assert_eq!(quiet, now + Duration::from_millis(120));
-    room.tick(now + Duration::from_millis(120));
+    room.flush_due_publisher_updates(now + Duration::from_millis(119));
+    assert!(rows_about(&room.take_effects(), &observer.sid, &who).is_empty());
+    room.flush_due_publisher_updates(now + Duration::from_millis(120));
     let released = rows_about(&room.take_effects(), &observer.sid, &who);
     assert_eq!(
         released

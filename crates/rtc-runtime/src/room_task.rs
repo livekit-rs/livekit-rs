@@ -603,6 +603,9 @@ impl RoomTask {
                 .room_deadline
                 .min(self.next_idle_check)
                 .min(now + MAX_SLEEP);
+            if let Some(due) = self.room.publisher_flush_deadline() {
+                deadline = deadline.min(due);
+            }
             if let Some(t) = self.engine.poll_timeout() {
                 deadline = deadline.min(t);
             }
@@ -658,6 +661,10 @@ impl RoomTask {
             self.engine.handle_timeout(now);
             if now >= self.room_deadline {
                 self.room_deadline = self.room.tick(now);
+            } else {
+                // A broadcast may arm a timer between housekeeping ticks.
+                // Run only its callback, leaving the periodic deadline intact.
+                self.room.flush_due_publisher_updates(now);
             }
             if now >= self.next_idle_check {
                 self.next_idle_check = now + IDLE_CHECK;

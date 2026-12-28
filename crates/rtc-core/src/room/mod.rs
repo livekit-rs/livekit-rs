@@ -522,9 +522,7 @@ impl Room {
 
     /// Periodic housekeeping. Returns the next time `tick` must run.
     pub fn tick(&mut self, now: Instant) -> Instant {
-        if self.next_publisher_flush.is_some_and(|due| now >= due) {
-            self.flush_publisher_updates(now);
-        }
+        self.flush_due_publisher_updates(now);
         if now >= self.next_batch_flush {
             self.flush_batched_updates(now);
             self.next_batch_flush = now + UPDATE_BATCH_INTERVAL;

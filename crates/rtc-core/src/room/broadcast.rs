@@ -306,7 +306,10 @@ impl Room {
     /// Go `Room.flushPublisherUpdates` (`room.go:1656-1681`): release the publisher rows whose window
     /// has run out, fan them out through the same chunked path as the 3 s batch worker, and re-arm for
     /// the earliest window that is still open.
-    pub(super) fn flush_publisher_updates(&mut self, now: Instant) {
+    pub fn flush_due_publisher_updates(&mut self, now: Instant) {
+        if self.next_publisher_flush.is_none_or(|due| now < due) {
+            return;
+        }
         self.next_publisher_flush = None;
         let held = std::mem::take(&mut self.publisher_pending);
         let mut released: Vec<BatchedUpdate> = Vec::new();
