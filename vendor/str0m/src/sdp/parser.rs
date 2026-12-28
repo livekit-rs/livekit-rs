@@ -1,10 +1,8 @@
-use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
-
+use crate::Candidate;
 use crate::crypto::Fingerprint;
+#[cfg(test)]
 use crate::io::TcpType;
 use crate::rtp_::{Direction, Extension, Frequency, Mid, Pt, SessionId, Ssrc};
-use crate::{Candidate, CandidateKind};
 use combine::error::*;
 use combine::parser::char::*;
 use combine::parser::combinator::*;
@@ -204,124 +202,20 @@ where
     ))
 }
 
-/// Parser for candidate, without attribute prefix (a=).
-fn candidate<Input>() -> impl Parser<Input, Output = Candidate>
-where
-    Input: Stream<Token = char>,
-    Input::Error: ParseError<Input::Token, Input::Range, Input::Position>,
-{
-    // Reference: https://datatracker.ietf.org/doc/html/rfc5245#section-15.1
-    let port = || {
-        not_sp::<Input>().and_then(|s| {
-            s.parse::<u16>()
-                .map_err(StreamErrorFor::<Input>::message_format)
-        })
-    };
-
-    let ip_addr = || {
-        not_sp().and_then(|s| {
-            s.parse::<IpAddr>()
-                .map_err(StreamErrorFor::<Input>::message_format)
-        })
-    };
-
-    let kind = choice((
-        string("host").map(|_| CandidateKind::Host),
-        string("prflx").map(|_| CandidateKind::PeerReflexive),
-        string("srflx").map(|_| CandidateKind::ServerReflexive),
-        string("relay").map(|_| CandidateKind::Relayed),
-    ));
-
-    (
-        string("candidate:").and_then(|s| {
-            s.parse::<String>()
-                .map_err(StreamErrorFor::<Input>::message_format)
-        }),
-        not_sp(),
-        token(' '),
-        not_sp().and_then(|s| {
-            s.parse::<u16>()
-                .map_err(StreamErrorFor::<Input>::message_format)
-        }),
-        token(' '),
-        not_sp().and_then(|s| {
-            s.as_str().try_into().map_err(|_| {
-                StreamErrorFor::<Input>::message_format(format!("invalid protocol: {}", s))
-            })
-        }),
-        token(' '),
-        not_sp().and_then(|s| {
-            s.parse::<u32>()
-                .map_err(StreamErrorFor::<Input>::message_format)
-        }),
-        token(' '),
-        ip_addr(),
-        token(' '),
-        port(),
-        string(" typ "),
-        kind,
-        optional((
-            attempt(string(" raddr ")),
-            ip_addr(),
-            string(" rport "),
-            port(),
-        )),
-        optional((
-            attempt(string(" tcptype ")),
-            not_sp().and_then(|s| {
-                TcpType::from_str(s.as_str()).map_err(StreamErrorFor::<Input>::message_format)
-            }),
-        )),
-        optional((attempt(string(" generation ")), not_sp())),
-        optional((attempt(string(" network-id ")), not_sp())),
-        optional((attempt(string(" ufrag ")), not_sp())),
-        optional((attempt(string(" network-cost ")), not_sp())),
-    )
-        .map(
-            |(
-                _,
-                found,
-                _,
-                comp_id,
-                _,
-                proto,
-                _,
-                prio,
-                _,
-                addr,
-                _,
-                port,
-                _,
-                kind,
-                raddr,   // (" raddr ", addr, " rport ", port)
-                tcptype, // (" tcptype ", tcptype)
-                _,       // (" generation ", generation)
-                _,       // (" network-id ", network_id)
-                ufrag,   // (" ufrag ", ufrag)
-                _,       // ("network-cost", network_cost)
-            )| {
-                Candidate::from_parts(
-                    found,
-                    comp_id,
-                    proto,
-                    prio, // remote candidates calculate prio on their side
-                    SocketAddr::from((addr, port)),
-                    kind,
-                    raddr.map(|(_, addr, _, port)| SocketAddr::from((addr, port))),
-                    tcptype.map(|(_, tcptype)| tcptype),
-                    ufrag.map(|(_, u)| u),
-                )
-            },
-        )
-}
-
 /// Parser for a=candidate lines.
 pub(crate) fn candidate_attribute<Input>() -> impl Parser<Input, Output = Candidate>
 where
     Input: Stream<Token = char>,
     Input::Error: ParseError<Input::Token, Input::Range, Input::Position>,
 {
-    (string("a="), candidate(), line_end()).map(|(_, c, _)| c)
+    // Use the trickle parser so extension pairs may appear in any order.
+    string("a=")
+        .with(look_ahead(string("candidate:")))
+        .with(any_value())
+        .skip(line_end())
+        .and_then(|raw| {
+            Candidate::from_sdp_string(&raw).map_err(StreamErrorFor::<Input>::message_format)
+        })
 }
 
 /// Session line with a key we ignore (spec says we should validate them, but meh).

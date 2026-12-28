@@ -16,11 +16,18 @@ pub(crate) fn filter_sdp_candidates(sdp: &str, preference: IcePreference) -> Str
     sdp.split_inclusive('\n')
         .filter(|line| {
             let line = line.trim_end_matches(['\r', '\n']);
-            !line.starts_with("a=candidate:")
-                || line
-                    .split_whitespace()
-                    .nth(2)
-                    .is_some_and(|protocol| protocol.eq_ignore_ascii_case("tcp"))
+            // Go leaves unparseable rows for ICE validation. Removing them
+            // here would turn a malformed-only offer into an empty trickle.
+            let Some(raw) = line
+                .strip_prefix("a=")
+                .filter(|s| s.starts_with("candidate:"))
+            else {
+                return true;
+            };
+            match str0m::Candidate::from_sdp_string(raw) {
+                Ok(candidate) => candidate.proto() == str0m::net::Protocol::Tcp,
+                Err(_) => true,
+            }
         })
         .collect()
 }

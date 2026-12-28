@@ -86,6 +86,51 @@ impl Sdp {
         }
     }
 
+    // Unparsed attributes are preserved by the SDP parser. Pion only fails
+    // ICE extraction for malformed rows if none of the selected rows parsed.
+    pub(crate) fn only_malformed_candidates(&self) -> bool {
+        let Some(media) = self.ice_media() else {
+            return false;
+        };
+        if media.ice_candidates().next().is_some() {
+            return false;
+        }
+        media.attrs.iter().any(|attr| {
+            let MediaAttribute::Unused(line) = attr else {
+                return false;
+            };
+            let Some(raw) = line.strip_prefix("candidate:") else {
+                return line == "candidate";
+            };
+            let mut fields = raw.split_ascii_whitespace();
+            let [
+                Some(_),
+                Some(component),
+                Some(network),
+                Some(priority),
+                Some(address),
+                Some(port),
+                Some(key),
+                Some(kind),
+            ] = std::array::from_fn(|_| fields.next())
+            else {
+                return true;
+            };
+            if component.parse::<u16>().is_err()
+                || priority.parse::<u32>().is_err()
+                || port.parse::<u16>().is_err()
+            {
+                return true;
+            }
+            // Unknown network and candidate types are ignored by Pion.
+            // mDNS names may be filtered without failing the description.
+            key == "typ"
+                && matches!(kind, "host" | "srflx" | "prflx" | "relay")
+                && (network.eq_ignore_ascii_case("tcp") || network.eq_ignore_ascii_case("udp"))
+                && !address.ends_with(".local")
+        })
+    }
+
     /// Remote candidates from the selected media section in SDP order.
     pub fn ice_candidates(&self) -> impl Iterator<Item = &Candidate> {
         self.ice_media()

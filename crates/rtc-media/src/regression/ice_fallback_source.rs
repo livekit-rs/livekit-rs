@@ -221,6 +221,38 @@ fn post_ice_timeout_skips_established_and_reset_transports() {
 }
 
 #[test]
+fn candidate_extensions_and_malformed_rows_follow_pion_admission() {
+    let now = Instant::now();
+    let mut sender = client(now);
+    let mut api = sender.sdp_api();
+    api.add_channel("_reliable".into());
+    let (offer, _) = api.apply().unwrap();
+    let base = offer.to_sdp_string();
+    let bad = "a=candidate:1 1 udp not-a-priority 192.0.2.1 5000 typ host\r\n";
+    let valid = "a=candidate:2 1 udp 123 192.0.2.2 5001 typ host network-cost 4 generation 0 x-extra value network-id 1\r\n";
+    let unknown = "a=candidate:3 1 udp 123 192.0.2.3 5002 typ future\r\n";
+    let filtered =
+        crate::ice_fallback::filter_sdp_candidates(&format!("{bad}{valid}"), IcePreference::Tcp);
+    assert_eq!(filtered, bad);
+    for (rows, count, accepted) in [
+        (format!("{bad}{valid}"), 1, true),
+        (format!("{valid}{bad}"), 1, true),
+        (bad.to_owned(), 0, false),
+        (unknown.to_owned(), 0, true),
+        (String::new(), 0, true),
+    ] {
+        let sdp = str0m::change::SdpOffer::from_sdp_string(&format!("{base}{rows}")).unwrap();
+        assert_eq!(sdp.ice_candidates().count(), count, "{rows}");
+        let mut receiver = client(now);
+        assert_eq!(
+            receiver.sdp_api().accept_offer(sdp).is_ok(),
+            accepted,
+            "{rows}"
+        );
+    }
+}
+
+#[test]
 fn bundled_ice_candidates_come_only_from_the_selected_media_in_wire_order() {
     let header = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
     let candidate = |port| format!("a=candidate:1 1 udp 123 192.0.2.1 {port} typ host\r\n");

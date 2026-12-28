@@ -725,6 +725,9 @@ fn add_ice_details(
     sdp: &Sdp,
     pending: Option<&SdpPendingOffer>,
 ) -> Result<(), RtcError> {
+    if sdp.only_malformed_candidates() {
+        return Err(RtcError::RemoteSdp("no valid ICE candidate".into()));
+    }
     let Some(creds) = sdp.ice_creds() else {
         return Err(RtcError::RemoteSdp("missing a=ice-ufrag/pwd".into()));
     };
