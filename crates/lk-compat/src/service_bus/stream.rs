@@ -166,6 +166,16 @@ impl Session {
             // Every later close/owner shutdown waits for the same completion.
             let session = self.clone();
             tokio::spawn(async move {
+                // The peer drops messages that arrive after the close, so the
+                // terminal frame is published only once every pending Send has
+                // been acked (each carries its own deadline).
+                loop {
+                    let changed = session.pending_changed.notified();
+                    if lock(&session.state).acks.is_empty() {
+                        break;
+                    }
+                    changed.await;
+                }
                 let value = frame(
                     &session.id,
                     session.timeout,
@@ -181,15 +191,6 @@ impl Session {
                 .await
                 .map_err(|_| timeout())
                 .and_then(|r| r.map(|_| ()).map_err(Into::into));
-                // Source Close publishes the terminal frame, then waits for
-                // already pending Send operations, each with its own deadline.
-                loop {
-                    let changed = session.pending_changed.notified();
-                    if lock(&session.state).acks.is_empty() {
-                        break;
-                    }
-                    changed.await;
-                }
                 session.finish(error);
                 session.close_result.send_replace(Some(result));
             });

@@ -1272,3 +1272,4 @@ async fn shared_client_identity_recovers_with_fresh_identity_after_loss() {
     listener.close().await;
     identity.close().await;
 }
+mod close_drain;
