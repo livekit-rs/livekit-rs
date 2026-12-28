@@ -274,6 +274,8 @@ fn actual_dual_codec(
             } else {
                 "video/vp8"
             },
+            None,
+            false,
         ))
     });
     engine.on_remote_description(pub_tid, SdpType::Offer, offered, 1, start);
@@ -315,6 +317,7 @@ fn actual_dual_codec(
             client_supports_red: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
+            trims_publisher_answer_codecs: false,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: false,

@@ -134,6 +134,7 @@ fn transport_spec(tid: TransportId, role: PcRole) -> TransportSpec {
         client_supports_red: false,
         codec_restrictions: Default::default(),
         answer_dtls_role_server: true,
+        trims_publisher_answer_codecs: false,
         codec_switch_requires_renegotiation: false,
         disable_playout_delay: false,
         // `pkg/config/config.go: AllowPause` defaults to false, and the
@@ -937,6 +938,7 @@ fn dual_pc_publisher_and_subscriber_exchange_opus_and_reliable_data() {
             client_supports_red: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
+            trims_publisher_answer_codecs: false,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -1368,6 +1370,7 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
             client_supports_red: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
+            trims_publisher_answer_codecs: false,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -3812,6 +3815,7 @@ fn one_shot_final_answer_contains_a_real_late_subscription_and_ordinary_offer_is
             client_supports_red: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
+            trims_publisher_answer_codecs: false,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -4233,6 +4237,7 @@ fn one_shot_sendrecv_offer_binds_real_publication_and_subscription_on_same_mid()
             client_supports_red: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
+            trims_publisher_answer_codecs: false,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: true,
@@ -5537,6 +5542,7 @@ mod f93_closed_write {
                 non_error_signal_response: true,
                 request_response: true,
                 audio_red: true,
+                ignores_answer_codec_order: false,
             },
             auto_subscribe: true,
             auto_subscribe_data_track: false,
@@ -9193,6 +9199,7 @@ fn three_layer_srtp_quality_and_padding(
             client_supports_red: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
+            trims_publisher_answer_codecs: false,
             codec_switch_requires_renegotiation: false,
             disable_playout_delay: false,
             allow_pause: false,
@@ -10323,3 +10330,5 @@ mod flexfec_receive;
 
 #[path = "regression/flexfec_send.rs"]
 mod flexfec_send;
+
+mod publisher_codec_order;

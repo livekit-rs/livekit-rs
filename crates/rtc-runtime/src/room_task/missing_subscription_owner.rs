@@ -62,6 +62,7 @@ fn params(identity: &str, protocol: i32, single_pc: bool) -> JoinParams {
             non_error_signal_response: true,
             request_response: true,
             audio_red: true,
+            ignores_answer_codec_order: false,
         },
         auto_subscribe: true,
         auto_subscribe_data_track: false,

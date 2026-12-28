@@ -138,6 +138,7 @@ pub struct ClientCapabilities {
     pub non_error_signal_response: bool,
     pub request_response: bool,
     pub audio_red: bool,
+    pub ignores_answer_codec_order: bool,
 }
 
 /// Actual named subscription object to await before a one-shot final answer.

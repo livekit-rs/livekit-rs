@@ -858,71 +858,179 @@ a=ssrc-group:FID 1234 5678\r\n";
     }
 }
 
+fn mline_formats(section: &str) -> Vec<String> {
+    let mline = section.split(['\r', '\n']).next().unwrap_or_default();
+    mline
+        .split_whitespace()
+        .skip(3)
+        .map(str::to_string)
+        .collect()
+}
+
+fn fmtp_for(section: &str, pt: &str) -> (bool, Option<String>) {
+    let mut named = false;
+    let mut value = None;
+    for line in section.split_inclusive('\n') {
+        let Some(rest) = strip_eol(line).strip_prefix("a=fmtp:") else {
+            continue;
+        };
+        let (line_pt, text) = match rest.split_once(' ') {
+            Some((p, v)) => (p, Some(v.to_string())),
+            None => (rest, None),
+        };
+        if line_pt == pt {
+            named = true;
+            if value.is_none() {
+                value = text;
+            }
+        }
+    }
+    (named, value)
+}
+
+/// `mime.NormalizeMimeTypeCodec`: `strings.EqualFold` over the closed codec table, so an unrecognized
+/// name is `MimeTypeCodecUnknown` and two unrecognized names compare *equal* — which is why the table is
+/// walked instead of comparing strings.
+fn normalize_mime_codec(name: &str) -> &'static str {
+    const KNOWN: [&str; 14] = [
+        "H264",
+        "H265",
+        "opus",
+        "red",
+        "VP8",
+        "VP9",
+        "AV1",
+        "G722",
+        "PCMU",
+        "PCMA",
+        "rtx",
+        "flexfec",
+        "ulpfec",
+        "flexfec-03",
+    ];
+    KNOWN
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(name))
+        .unwrap_or(MIME_CODEC_UNKNOWN)
+}
+
+/// `mime.GetMimeTypeCodec`: the codec identity of a full mime, i.e. whatever follows the **first** `/`.
+/// A value with no `/` at all is unknown, so a slash-less declaration never reaches the table.
+fn get_mime_codec(value: &str) -> &'static str {
+    match value.split_once('/') {
+        Some((_, name)) => normalize_mime_codec(name),
+        None => MIME_CODEC_UNKNOWN,
+    }
+}
+
+const MIME_CODEC_UNKNOWN: &str = "MimeTypeCodecUnknown";
+
+/// Codec name of `a=rtpmap:<pt> <name>/<clock>`. The receiver's parameters carry the media engine's
+/// full mime (`codecsFromMediaDescription`), whose subtype is what this text line names.
+fn rtpmap_codec<'a>(section: &'a str, pt: &str) -> Option<&'a str> {
+    section.split_inclusive('\n').find_map(|line| {
+        let (line_pt, value) = strip_eol(line).strip_prefix("a=rtpmap:")?.split_once(' ')?;
+        (line_pt == pt).then(|| value.split('/').next())?
+    })
+}
+
 /// The LiveKit SDK selects its encoder from the server's answer, using the
 /// primary codec agreed through AddTrack (its offer itself can still list VP8
 /// first). Reorder only negotiated payload types; their attributes stay intact.
-pub(crate) fn prioritize_publisher_codec(answer: &str, mime: &str) -> String {
-    let Some((kind, codec)) = mime.split_once('/') else {
-        return answer.to_string();
-    };
-    if !section_kind(answer).is_some_and(|section| section.eq_ignore_ascii_case(kind)) {
-        return answer.to_string();
+///
+/// `configureReceiverCodecs` (`transport.go:3607-3671`) partitions the receiver's codecs — which are
+/// the offerer's own list, so `a=fmtp` is read from `offered` — into the declared codec and everything
+/// else, and answers `[declared…] + [rest in offer order]`: no separate tier for the repair streams.
+/// A build that ignores the answer's order (`clientinfo.go:110-112`, carried as `trims`) gets the
+/// video-only arm at `transport.go:3648-3666` instead: each declared payload type's RTX *only* when its
+/// `a=fmtp` text is exactly `apt=<pt>` (so `APT=96`, `apt=96;maxrun=10` and `" apt=96"` are dropped),
+/// plus every flexfec-03. pion then writes only those codecs, so the trimmed payload types lose their
+/// `a=rtpmap`/`a=fmtp`/`a=rtcp-fb` lines — including a flexfec-03 whose `apt` names a trimmed primary,
+/// which keeps its dangling parameter line because pion emits the offerer's text verbatim.
+pub(crate) fn prioritize_publisher_codec(
+    answer: &str,
+    mime: &str,
+    offered: Option<&str>,
+    trims: bool,
+) -> String {
+    let want = get_mime_codec(mime);
+    let formats = mline_formats(answer);
+    let codec_of =
+        |pt: &str| -> Option<&'static str> { rtpmap_codec(answer, pt).map(normalize_mime_codec) };
+    let mut preferred: Vec<String> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    for pt in &formats {
+        if codec_of(pt) == Some(want) {
+            preferred.push(pt.clone());
+        } else {
+            left.push(pt.clone());
+        }
     }
-    let preferred: Vec<&str> = answer
-        .lines()
-        .filter_map(|line| {
-            let value = line.strip_prefix("a=rtpmap:")?;
-            let (pt, encoding) = value.split_once(' ')?;
-            encoding
-                .split('/')
-                .next()?
-                .eq_ignore_ascii_case(codec)
-                .then_some(pt)
-        })
-        .collect();
     if preferred.is_empty() {
         return answer.to_string();
     }
-    let repairs: Vec<&str> = answer
-        .lines()
-        .filter_map(|line| {
-            let (pt, params) = line.strip_prefix("a=fmtp:")?.split_once(' ')?;
-            params
-                .split(';')
-                .any(|param| {
-                    param
-                        .trim()
-                        .strip_prefix("apt=")
-                        .is_some_and(|apt| preferred.contains(&apt))
-                })
-                .then_some(pt)
-        })
-        .collect();
-    let Some((answer_line, tail)) = answer.split_once('\n') else {
-        return answer.to_string();
-    };
-    let parts: Vec<_> = answer_line.split_whitespace().collect();
-    if parts.len() < 4 {
-        return answer.to_string();
-    }
-    let mut payloads = parts[3..].to_vec();
-    payloads.sort_by_key(|pt| {
-        if preferred.contains(pt) {
-            0
-        } else if repairs.contains(pt) {
-            1
-        } else {
-            2
+    let mut kept: Vec<String> = preferred.clone();
+    // `tr.Kind() == webrtc.RTPCodecTypeAudio` appends the rest unconditionally (`:3667-3669`), and the
+    // audio-red call site hardcodes `compliesWithCodecOrderInSDPAnswer = true` (`participant_sdp.go:309`).
+    let trim = trims && section_kind(answer) == Some("video");
+    if !trim {
+        kept.extend(left.into_iter());
+    } else {
+        let apts: Vec<String> = preferred.iter().map(|pt| format!("apt={pt}")).collect();
+        let fmtp_of = |pt: &str| -> Option<String> {
+            let (named, value) = fmtp_for(offered.unwrap_or(answer), pt);
+            named.then(|| value.unwrap_or_default())
+        };
+        for pt in &left {
+            if codec_of(pt) != Some("rtx") {
+                continue;
+            }
+            if let Some(text) = fmtp_of(pt)
+                && apts.iter().any(|apt| *apt == text)
+            {
+                kept.push(pt.clone());
+            }
         }
-    });
-    let mut result = parts[..3].join(" ");
-    for pt in payloads {
-        result.push(' ');
-        result.push_str(pt);
+        for pt in &left {
+            if codec_of(pt) == Some("flexfec-03") {
+                kept.push(pt.clone());
+            }
+        }
     }
-    result.push_str(eol(answer));
-    result.push_str(tail);
-    result
+    if kept == formats {
+        return answer.to_string();
+    }
+    let nl = eol(answer);
+    let mut out = String::with_capacity(answer.len());
+    for (i, line) in answer.split_inclusive('\n').enumerate() {
+        if i == 0 {
+            let body = strip_eol(line);
+            let head: Vec<&str> = body.split_whitespace().take(3).collect();
+            out.push_str(&head.join(" "));
+            for pt in &kept {
+                out.push(' ');
+                out.push_str(pt);
+            }
+            out.push_str(nl);
+            continue;
+        }
+        if trim {
+            let body = strip_eol(line);
+            let pt_keyed = body
+                .strip_prefix("a=rtpmap:")
+                .or_else(|| body.strip_prefix("a=fmtp:"))
+                .or_else(|| body.strip_prefix("a=rtcp-fb:"));
+            if let Some(rest) = pt_keyed {
+                let pt = rest.split([' ', ':']).next().unwrap_or_default();
+                // `a=rtcp-fb:*` is not a payload type, so no codec trim removes it.
+                if pt != "*" && !kept.iter().any(|k| k == pt) {
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -931,29 +1039,54 @@ mod codec_order_tests {
     #[test]
     fn prefer_negotiated_audio_red_without_changing_its_opus_association() {
         let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 109 112 0\r\na=mid:4\r\na=recvonly\r\na=rtpmap:109 opus/48000/2\r\na=rtpmap:112 red/48000/2\r\na=fmtp:112 109/109\r\n";
-        let preferred = prioritize_publisher_codec(audio, "audio/red");
+        let preferred = prioritize_publisher_codec(audio, "audio/red", None, false);
         assert!(preferred.starts_with("m=audio 9 UDP/TLS/RTP/SAVPF 112 109 0\r\n"));
         assert_eq!(
             preferred.split_once('\n').unwrap().1,
             audio.split_once('\n').unwrap().1
         );
-        assert_eq!(prioritize_publisher_codec(audio, "video/red"), audio);
+        // `GetMimeTypeCodec` cuts at the *first* `/`, so the prefix of a declaration is invisible: an
+        // `audio/red` and a `video/red` declaration partition the same receiver list (`transport.go:3633`).
+        assert_eq!(
+            prioritize_publisher_codec(audio, "video/red", None, false),
+            preferred
+        );
+        // The audio-red call site is the one site that hardcodes compliance (`participant_sdp.go:309`),
+        // and the arm is video-only anyway, so a chain type is never trimmed out of an audio answer.
+        assert_eq!(
+            prioritize_publisher_codec(audio, "audio/red", None, true),
+            preferred
+        );
         let plain = "m=audio 9 UDP/TLS/RTP/SAVPF 109\r\na=rtpmap:109 opus/48000/2\r\n";
-        assert_eq!(prioritize_publisher_codec(plain, "audio/red"), plain);
+        assert_eq!(
+            prioritize_publisher_codec(plain, "audio/red", None, false),
+            plain
+        );
     }
 
     #[test]
     fn add_track_primary_codec_wins_without_adding_codecs_or_changing_parameters() {
         let answer = "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99\r\na=mid:8\r\na=recvonly\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:98 VP9/90000\r\na=fmtp:99 apt=98\r\n";
-        let out = prioritize_publisher_codec(answer, "video/vp9");
-        assert!(out.starts_with("m=video 9 UDP/TLS/RTP/SAVPF 98 99 96 97\r\n"));
+        let out = prioritize_publisher_codec(answer, "video/vp9", None, false);
+        // A stable partition, not a grouping: the reference appends the untouched codecs in their own
+        // order (`transport.go:3643-3647`), so a repair stream stays where the offerer put it.
+        assert!(out.starts_with("m=video 9 UDP/TLS/RTP/SAVPF 98 96 97 99\r\n"));
         assert_eq!(
             out.split_once('\n').unwrap().1,
             answer.split_once('\n').unwrap().1
         );
-        assert_eq!(prioritize_publisher_codec(&out, "video/VP9"), out);
-        assert_eq!(prioritize_publisher_codec(answer, "video/av1"), answer);
-        assert_eq!(prioritize_publisher_codec(answer, "audio/opus"), answer);
+        assert_eq!(
+            prioritize_publisher_codec(&out, "video/VP9", None, false),
+            out
+        );
+        assert_eq!(
+            prioritize_publisher_codec(answer, "video/av1", None, false),
+            answer
+        );
+        assert_eq!(
+            prioritize_publisher_codec(answer, "audio/opus", None, false),
+            answer
+        );
     }
 
     #[test]
@@ -994,6 +1127,238 @@ a=rtpmap:111 opus/48000/2\r\na=rtpmap:122 red/48000/2\r\na=fmtp:122 apt=111\r\n"
             audio_red_pts(sdp),
             vec![("a".to_string(), 63u8), ("b".to_string(), 122u8)]
         );
+    }
+}
+
+/// The `configureReceiverCodecs` answer shape, sealed by batch `s5-u22q-codec-order-answer-*/out`: leg A
+/// (the predicate, 187 rows identical at both pins), leg B (`receiver.GetParameters().Codecs` before and
+/// after the call, 8 codecs per fixture) and leg C (the real answer's `m=`/`a=rtpmap`/`a=fmtp` lists).
+/// The 13 pin-drifting rows are all `comply=false` video legs, and the ablated v1.14.1 build reproduces
+/// v1.13.10 row-for-row, so the retention arm is the whole delta.
+#[cfg(test)]
+mod codec_order_answer_tests {
+    use super::*;
+
+    /// leg C's offer as the pre-munge answer section: the declared codec's own RTX (124), a second media
+    /// codec with its RTX (126/127), flexfec-03 (116) and a plain-flexfec twin (117). pion never answers
+    /// 117 because the publisher engine registers only `flexfec-03` (`mediaengine.go:138-147`); it is kept
+    /// here so the name test is visible in the text rather than only through leg B's params rows.
+    const VIDEO: &str = "m=video 9 UDP/TLS/RTP/SAVPF 120 124 126 127 116 117\r\na=mid:1\r\na=recvonly\r\n\
+a=rtpmap:120 VP8/90000\r\na=rtcp-fb:120 nack\r\na=rtcp-fb:120 transport-cc\r\n\
+a=rtpmap:124 rtx/90000\r\na=fmtp:124 apt=120\r\n\
+a=rtpmap:126 H264/90000\r\na=fmtp:126 profile-level-id=42e01f\r\na=rtcp-fb:126 nack pli\r\n\
+a=rtpmap:127 rtx/90000\r\na=fmtp:127 apt=126\r\n\
+a=rtpmap:116 flexfec-03/90000\r\na=fmtp:116 apt=120\r\n\
+a=rtpmap:117 flexfec/90000\r\na=fmtp:117 apt=120\r\n";
+
+    fn formats(section: &str) -> String {
+        mline_formats(section).join(" ")
+    }
+
+    /// `C|comply=true|trim=true|prefer="video/H264"`: `[declared] + [rest in offer order]`, so the VP8
+    /// repair stream at 124 keeps its slot ahead of 127 instead of being grouped behind its own primary.
+    #[test]
+    fn a_complying_build_gets_the_partition_and_the_whole_offered_list() {
+        let out = prioritize_publisher_codec(VIDEO, "video/H264", None, false);
+        assert_eq!(formats(&out), "126 120 124 127 116 117");
+        assert_eq!(
+            out.split_once('\n').unwrap().1,
+            VIDEO.split_once('\n').unwrap().1,
+            "reordering the list never touches an attribute line"
+        );
+    }
+
+    /// `C|comply=false|trim=true|prefer="video/VP8"` => `m=[120 124 116]`,
+    /// `rtpmaps=[116 flexfec-03/90000 120 VP8/90000 124 rtx/90000]`, `fmtps=[116 apt=120 124 apt=120]`.
+    #[test]
+    fn a_non_complying_build_answers_with_the_declared_codec_its_rtx_and_flexfec_03() {
+        let out = prioritize_publisher_codec(VIDEO, "video/VP8", None, true);
+        assert_eq!(formats(&out), "120 124 116");
+        for gone in [
+            "a=rtpmap:126",
+            "a=fmtp:127",
+            "a=rtcp-fb:126 nack pli",
+            "a=rtpmap:117",
+        ] {
+            assert!(!out.contains(gone), "{gone} survived the trim");
+        }
+        for kept in [
+            "a=rtpmap:120 VP8/90000",
+            "a=rtcp-fb:120 transport-cc",
+            "a=rtpmap:124 rtx/90000",
+            "a=fmtp:124 apt=120",
+            "a=rtpmap:116 flexfec-03/90000",
+        ] {
+            assert!(out.contains(kept), "{kept} was dropped");
+        }
+        // Trimming twice is the same trim, and the complying partition is idempotent too.
+        assert_eq!(
+            prioritize_publisher_codec(&out, "video/VP8", None, true),
+            out
+        );
+        assert_eq!(
+            prioritize_publisher_codec(VIDEO, "video/VP8", None, false),
+            VIDEO,
+            "120 already leads the offered list, so compliance is invisible on this fixture"
+        );
+    }
+
+    /// `C|comply=false|trim=true|prefer="video/H264"` => `m=[126 127 116]` with `fmtps` still naming
+    /// `116 apt=120`: pion answers an RTX/flexfec stream with the offerer's verbatim parameters, so the
+    /// retained repair keeps pointing at a payload type the answer no longer lists.
+    #[test]
+    fn a_retained_flexfec_stream_keeps_its_dangling_apt() {
+        let out = prioritize_publisher_codec(VIDEO, "video/H264", None, true);
+        assert_eq!(formats(&out), "126 127 116");
+        assert!(out.contains("a=fmtp:116 apt=120\r\n"));
+        assert!(!out.contains("a=rtpmap:120"));
+        // The 127 RTX survives because its apt names the declared 126, and nothing else does.
+        assert!(out.contains("a=fmtp:127 apt=126\r\n"));
+        assert!(!out.contains("a=fmtp:124 apt=120\r\n"));
+    }
+
+    /// `B|apt_not_exact_false` (102 `" apt=96"`, 103 `"APT=96"`, 99 `"apt=96;maxrun=10"`) plus the
+    /// no-parameter and absent-line RTX of `B|sloppy`: the gate is a whole-string map lookup.
+    #[test]
+    fn only_an_apt_line_that_is_exactly_the_declared_binding_is_retained() {
+        let answer = "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 102 103 104\r\na=mid:2\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n\
+a=rtpmap:98 VP9/90000\r\n\
+a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=96;maxrun=10\r\n\
+a=rtpmap:102 rtx/90000\r\na=fmtp:102  apt=96\r\n\
+a=rtpmap:103 rtx/90000\r\na=fmtp:103 APT=96\r\n\
+a=rtpmap:104 rtx/90000\r\n";
+        let out = prioritize_publisher_codec(answer, "video/VP8", None, true);
+        assert_eq!(formats(&out), "96 97");
+        assert_eq!(out.matches("a=rtpmap:").count(), 2);
+        assert_eq!(out.matches("a=fmtp:").count(), 1);
+        // None of those variants is a second declared codec either: 98 stays trimmed.
+        assert!(!out.contains("a=rtpmap:98"));
+    }
+
+    /// `B|orphan_rtx_false` and `B|fec_pair_false`: an RTX bound to a *trimmed* primary is dropped even
+    /// though its apt names a real payload type, and an RTX bound to the retained flexfec-03 is dropped
+    /// too because flexfec-03 is not a declared codec.
+    #[test]
+    fn a_repair_of_a_trimmed_stream_is_not_a_repair_of_a_kept_one() {
+        let answer = "m=video 9 UDP/TLS/RTP/SAVPF 96 98 99 112 113\r\na=mid:3\r\n\
+a=rtpmap:96 VP8/90000\r\na=rtpmap:98 H264/90000\r\na=fmtp:99 apt=98\r\n\
+a=rtpmap:99 rtx/90000\r\na=rtpmap:112 flexfec-03/90000\r\na=fmtp:112 apt=98\r\n\
+a=rtpmap:113 rtx/90000\r\na=fmtp:113 apt=112\r\n";
+        let out = prioritize_publisher_codec(answer, "video/VP8", None, true);
+        assert_eq!(formats(&out), "96 112");
+        assert!(!out.contains("a=fmtp:99 apt=98"));
+        assert!(!out.contains("a=fmtp:113 apt=112"));
+        assert!(out.contains("a=fmtp:112 apt=98\r\n"));
+    }
+
+    /// `C|comply=false|trim=true|prefer="video/H265"` => the answer is byte-identical: no receiver codec
+    /// is H265, so the reference returns before it reorders and never trims on a declaration the client
+    /// did not offer.
+    #[test]
+    fn a_declaration_the_offered_list_does_not_carry_neither_trims_nor_reorders() {
+        for (mime, trims) in [
+            ("video/H265", true),
+            ("video/AV1", true),
+            ("VP8", true),
+            ("", true),
+        ] {
+            assert_eq!(
+                prioritize_publisher_codec(VIDEO, mime, None, trims),
+                VIDEO,
+                "{mime:?}"
+            );
+        }
+    }
+
+    /// `B|prefer_no_slash_false` is inert only because every codec in that fixture is a *known* name:
+    /// `GetMimeTypeCodec` yields `MimeTypeCodecUnknown` for a slash-less declaration and for an unknown
+    /// name alike, and two unknown values compare equal.
+    #[test]
+    fn two_unrecognized_codec_names_match_each_other_through_the_unknown_identity() {
+        let answer = "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98\r\na=mid:4\r\n\
+a=rtpmap:96 bogus/90000\r\na=rtpmap:97 VP8/90000\r\na=fmtp:97 apt=96\r\n\
+a=rtpmap:98 rtx/90000\r\na=fmtp:98 apt=96\r\n";
+        let out = prioritize_publisher_codec(answer, "VP8", None, true);
+        assert_eq!(formats(&out), "96 98");
+        assert!(!out.contains("a=rtpmap:97"));
+        assert_eq!(
+            formats(&prioritize_publisher_codec(
+                answer,
+                "video/bogus",
+                None,
+                true
+            )),
+            "96 98",
+            "a known-prefix/unknown-name declaration is the same identity"
+        );
+        assert_eq!(
+            formats(&prioritize_publisher_codec(answer, "video/VP9", None, true)),
+            "96 97 98",
+            "the slash-less form never reaches the table, so VP9 does not name 97"
+        );
+    }
+
+    /// The `a=fmtp` that pion compares is the *receiver's*, i.e. the offerer's verbatim text
+    /// (`codecsFromMediaDescription`), not whatever the answerer rendered locally.
+    #[test]
+    fn the_apt_compare_reads_the_offered_text_and_not_the_answer_s_own() {
+        let answer = "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=mid:5\r\n\
+a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n";
+        let offered = "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=mid:5\r\n\
+a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97  apt=96\r\n";
+        assert_eq!(
+            formats(&prioritize_publisher_codec(
+                answer,
+                "video/VP8",
+                Some(offered),
+                true
+            )),
+            "96",
+            "the offer's leading space is part of the string the reference looks up"
+        );
+        assert_eq!(
+            formats(&prioritize_publisher_codec(answer, "video/VP8", None, true)),
+            "96 97",
+            "with no peer description to read, the answer's own line stands in"
+        );
+        assert_eq!(
+            formats(&prioritize_publisher_codec(
+                answer,
+                "video/VP8",
+                Some(offered),
+                false
+            )),
+            "96 97",
+            "a complying build never consults it"
+        );
+    }
+
+    /// A payload-type-keyed delete must not eat a wildcard feedback line, and an LF-only section keeps
+    /// its line endings.
+    #[test]
+    fn a_trim_keeps_the_wildcard_feedback_and_the_line_ending_style() {
+        let lf = "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98\na=mid:6\na=rtcp-fb:* transport-cc\n\
+a=rtcp-fb:* nack\na=rtpmap:96 VP8/90000\na=rtpmap:98 H264/90000\n";
+        let out = prioritize_publisher_codec(lf, "video/VP8", None, true);
+        assert_eq!(
+            out,
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\na=mid:6\na=rtcp-fb:* transport-cc\n\
+a=rtcp-fb:* nack\na=rtpmap:96 VP8/90000\n"
+        );
+    }
+    /// The cut is at the **first** `/` and the prefix is never inspected, so a declaration no media engine
+    /// would write still selects the same identity (`transport.go:3633`).
+    #[test]
+    fn an_unrecognized_media_prefix_still_names_the_codec() {
+        for mime in ["webrtc/H264", "H264/h264", "/H264"] {
+            assert_eq!(
+                prioritize_publisher_codec(VIDEO, mime, None, true),
+                prioritize_publisher_codec(VIDEO, "video/H264", None, true),
+                "{mime:?}"
+            );
+        }
     }
 }
 

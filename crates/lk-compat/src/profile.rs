@@ -1,12 +1,12 @@
-//! LiveKit v1.13.10 client behavior profile. Kept outside the neutral room
-//! engine; browser matching follows the fixed ClientInfo exact EqualFold rules.
+//! LiveKit v1.14.1 client behavior profile. Kept outside the neutral room
+//! engine; browser and OS matching follows the fixed ClientInfo exact EqualFold rules.
 use rtc_core::session::{ClientCapabilities, ClientMeta, SdkKind};
 
 // EqualFold against ASCII names uses Unicode simple folding, not lowercase
 // expansion and not the static ClientConfiguration strings.ToLower rule.
 // Go SimpleFold's only non-ASCII orbits touching ASCII are long-s/S/s and
 // Kelvin-sign/K/k. Dotted-I is NOT equivalent to ASCII I/i in EqualFold.
-fn browser_equal_fold(value: &str, expected: &str) -> bool {
+fn equal_fold(value: &str, expected: &str) -> bool {
     debug_assert!(expected.is_ascii());
     value
         .chars()
@@ -18,11 +18,24 @@ fn browser_equal_fold(value: &str, expected: &str) -> bool {
         .eq(expected.chars().map(|c| c.to_ascii_lowercase()))
 }
 pub fn is_firefox(client: &ClientMeta) -> bool {
-    browser_equal_fold(&client.browser, "firefox")
-        || browser_equal_fold(&client.browser, "firefox mobile")
+    equal_fold(&client.browser, "firefox") || equal_fold(&client.browser, "firefox mobile")
 }
 pub fn is_safari(client: &ClientMeta) -> bool {
-    browser_equal_fold(&client.browser, "safari")
+    equal_fold(&client.browser, "safari")
+}
+/// `clientinfo.go:51-57`. Only these two OS labels make a Firefox build ignore the answer's codec order.
+pub fn is_linux(client: &ClientMeta) -> bool {
+    equal_fold(&client.os, "linux")
+}
+pub fn is_android(client: &ClientMeta) -> bool {
+    equal_fold(&client.os, "android")
+}
+/// `clientinfo.go:37-45`. WebKit is an OS-level property for the two SDK labels that run inside a
+/// browser: on iOS every one of them is a WebKit build regardless of the reported browser name, and
+/// Unity WebGL runs livekit-client in the browser. A native SDK on iOS is not WebKit.
+pub fn is_webkit(client: &ClientMeta) -> bool {
+    is_safari(client)
+        || (matches!(client.sdk, SdkKind::Js | SdkKind::UnityWeb) && equal_fold(&client.os, "ios"))
 }
 
 /// Project every capability after request metadata/UA augmentation. A neutral
@@ -50,8 +63,18 @@ pub fn capabilities(client: &ClientMeta) -> ClientCapabilities {
         regions_in_leave: protocol > 12,
         non_error_signal_response: protocol > 14,
         request_response: client.sdk != SdkKind::Rust || protocol >= 10,
-        audio_red: !firefox && !is_safari(client),
+        audio_red: !firefox && !is_webkit(client),
+        ignores_answer_codec_order: !complies_with_codec_order_in_sdp_answer(client),
     }
+}
+
+/// `clientinfo.go:110-112`. The predicate itself is byte-identical at v1.13.10 (`:100`) and v1.14.1 and
+/// depends on neither the SDK label nor the version; what it decides is whether the publisher answer keeps
+/// the whole offered codec list (`participant_sdp.go:245` -> `transport.go:3647`) or is trimmed to the
+/// declared codec, its RTX and flexfec-03 (`transport.go:3648-3666`). A client with no reported OS or
+/// browser complies.
+pub fn complies_with_codec_order_in_sdp_answer(client: &ClientMeta) -> bool {
+    (!is_linux(client) && !is_android(client)) || !is_firefox(client)
 }
 
 #[cfg(test)]
@@ -249,5 +272,218 @@ fn source_playout_delay_incompatibility_is_firefox_family_only() {
             profile.disable_playout_delay_for_sync, expected,
             "{browser}"
         );
+    }
+}
+
+/// v1.14.1 replaced the Safari-only audio-RED exclusion with the WebKit one
+/// (`clientinfo.go:64`, was `!c.isFirefox() && !c.isSafari()` at v1.13.10), so an iOS browser that
+/// does not name itself Safari lost RED too. Only the two in-browser SDK labels carry the rule.
+#[cfg(test)]
+mod webkit_scope_tests {
+    use super::*;
+    use rtc_core::session::SdkKind::{Js, Node, Swift, Unity, UnityWeb, Unknown};
+    fn ios_meta(sdk: SdkKind, os: &str, browser: &str) -> ClientMeta {
+        ClientMeta {
+            sdk,
+            os: os.into(),
+            browser: browser.into(),
+            protocol: 16,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn audio_red_follows_the_webkit_rule_not_the_reported_browser() {
+        for (sdk, os, browser, webkit) in [
+            (Js, "iOS", "Safari", true),
+            (Js, "iOS", "Chrome", true),
+            (Js, "iOS", "", true),
+            (Js, "ios", "Edge", true),
+            (Js, "Ios", "Crios", true),
+            (UnityWeb, "iOS", "Chrome", true),
+            (Js, "iOS ", "Chrome", false),
+            (Js, "1os", "Chrome", false),
+            (Js, "macOS", "Chrome", false),
+            (Js, "Android", "Chrome", false),
+            (Js, "", "Chrome", false),
+            (Unknown, "iOS", "Chrome", false),
+            (Node, "iOS", "Chrome", false),
+            (Unity, "iOS", "Chrome", false),
+            (Swift, "iOS", "Chrome", false),
+        ] {
+            let client = ios_meta(sdk, os, browser);
+            assert_eq!(is_webkit(&client), webkit, "{sdk:?} {os:?} {browser:?}");
+            assert_eq!(
+                capabilities(&client).audio_red,
+                !is_firefox(&client) && !webkit,
+                "{sdk:?} {os:?} {browser:?}"
+            );
+        }
+    }
+    #[test]
+    fn webkit_scope_does_not_widen_the_firefox_only_predicates() {
+        let client = ios_meta(Js, "iOS", "Chrome");
+        let profile = capabilities(&client);
+        assert!(!profile.audio_red, "the RED sender is not registered");
+        assert!(
+            profile.ice_lite && profile.sync_stream_id,
+            "the OS is not a Firefox substitute for the transport predicates"
+        );
+        assert!(!profile.disable_playout_delay_for_sync);
+        assert!(profile.ice_tcp);
+    }
+    #[test]
+    fn sealed_case_shape_without_an_os_or_sdk_label_is_unchanged() {
+        // `client_browser_cases.json` carries only browser and protocol, so every one of its 144
+        // rows projects through the default label and the default OS.
+        for browser in ["safari", "SAFARI", "chrome", "firefox", "vendor-safari"] {
+            let client = ios_meta(Unknown, "", browser);
+            assert_eq!(is_webkit(&client), is_safari(&client), "{browser}");
+            assert_eq!(
+                capabilities(&client).audio_red,
+                !is_firefox(&client) && !is_safari(&client),
+                "{browser} must keep the v1.13.10 answer on the sealed input shape"
+            );
+        }
+    }
+}
+
+/// Oracle rows: batch `s5-u22q-codec-order-answer-*/out/v1141_rows.txt` leg A -- 187 rows, identical at
+/// v1.13.10 and v1.14.1, so this predicate is a pin-invariant gate and only its *effect* drifted.
+#[cfg(test)]
+mod codec_order_tests {
+    use super::*;
+    use rtc_core::session::SdkKind::{
+        Android, Go, Js, Node, Other, Rust, Swift, UnityWeb, Unknown,
+    };
+
+    fn ignores(os: &str, browser: &str) -> bool {
+        capabilities(&ClientMeta {
+            os: os.into(),
+            browser: browser.into(),
+            protocol: 17,
+            ..Default::default()
+        })
+        .ignores_answer_codec_order
+    }
+
+    /// Both halves of the disjunction at once: `(linux | android) & firefox`, where `firefox` is an
+    /// `EqualFold` over the two browser labels only, and `EqualFold` neither trims nor tokenizes.
+    #[test]
+    fn the_os_and_browser_gates_are_exact_fold_equal_matches() {
+        let browsers = [
+            ("firefox", true),
+            ("Firefox", true),
+            ("FIREFOX", true),
+            ("firefox mobile", true),
+            ("fIrEfOx MoBiLe", true),
+            ("Firefox Focus", false),
+            ("firefox-lite", false),
+            ("chrome", false),
+            ("chromium", false),
+            ("safari", false),
+            ("OBS", false),
+            ("edge", false),
+            ("", false),
+        ];
+        let mut wrong = vec![];
+        for (os, os_counts) in [
+            ("linux", true),
+            ("Linux", true),
+            ("LINUX", true),
+            ("android", true),
+            ("Android", true),
+            ("linux ", false),
+            (" android", false),
+            ("iOS", false),
+            ("windows", false),
+            ("mac os", false),
+            ("ubuntu", false),
+            ("alpine", false),
+            ("", false),
+        ] {
+            for (browser, firefox) in browsers {
+                if ignores(os, browser) != (os_counts && firefox) {
+                    wrong.push(format!("os={os:?} browser={browser:?}"));
+                }
+            }
+        }
+        // One report for the whole grid: a per-row assert aborts at the first mismatch, so a mutant that
+        // breaks the OS half and one that breaks the browser half would print the same red set.
+        assert!(wrong.is_empty(), "sealed leg-A rows disagreed: {wrong:?}");
+    }
+
+    /// `A|sdk=<any>|linux_firefox => comply=false` and `A|version=<any>|linux_firefox => comply=false`:
+    /// the predicate reads neither field, so the JS reconnect ladder and the Swift ICE/TCP ladder must not
+    /// leak into this one.
+    #[test]
+    fn neither_the_sdk_label_nor_the_version_narrows_the_predicate() {
+        let mut wrong = vec![];
+        for sdk in [
+            Unknown,
+            Js,
+            Rust,
+            Go,
+            Swift,
+            Android,
+            UnityWeb,
+            Node,
+            Other(999),
+            Other(-1),
+        ] {
+            for version in ["", "0.0.1", "1.6.2", "1.6.3", "99.99.99"] {
+                let client = ClientMeta {
+                    sdk,
+                    version: version.into(),
+                    os: "linux".into(),
+                    browser: "firefox".into(),
+                    protocol: 17,
+                    ..Default::default()
+                };
+                if !capabilities(&client).ignores_answer_codec_order {
+                    wrong.push(format!("{sdk:?} {version:?}"));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "labels or versions that comply on a Linux Firefox: {wrong:?}"
+        );
+        // `A|zero` and `A|empty_info`: a client that reported nothing complies, so the unprojected default
+        // answer keeps the whole offered codec list.
+        assert!(!capabilities(&ClientMeta::default()).ignores_answer_codec_order);
+        assert!(!ClientCapabilities::default().ignores_answer_codec_order);
+        assert!(complies_with_codec_order_in_sdp_answer(
+            &ClientMeta::default()
+        ));
+    }
+
+    /// A refusal of the answer's *order* is not a Firefox substitute for the transport predicates, and a
+    /// browser that is not Firefox gains nothing from a Linux/Android OS.
+    #[test]
+    fn the_new_axis_stays_out_of_the_firefox_and_webkit_predicates() {
+        let linux_firefox = ClientMeta {
+            os: "linux".into(),
+            browser: "Firefox".into(),
+            protocol: 17,
+            ..Default::default()
+        };
+        let profile = capabilities(&linux_firefox);
+        assert!(profile.ignores_answer_codec_order);
+        assert!(!profile.ice_lite && !profile.sync_stream_id && !profile.audio_red);
+        assert!(profile.disable_playout_delay_for_sync);
+        let linux_chrome = ClientMeta {
+            browser: "Chrome".into(),
+            ..linux_firefox.clone()
+        };
+        let profile = capabilities(&linux_chrome);
+        assert!(
+            !profile.ignores_answer_codec_order,
+            "the OS alone never trims the answer"
+        );
+        assert!(
+            profile.ice_lite && profile.sync_stream_id,
+            "the browser half holds"
+        );
+        assert!(!profile.disable_playout_delay_for_sync);
     }
 }

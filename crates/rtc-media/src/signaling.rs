@@ -741,6 +741,7 @@ impl MediaEngine {
                 ..
             } = self;
             let t = transports.get_mut(&tid).expect("transport exists");
+            let trims_answer_codecs = t.spec.trims_publisher_answer_codecs;
             let mut claimed: Vec<TrackSid> = Vec::new();
             text = sdp_munge::map_sections(&text, |mid_str, sec| {
                 let mid = Mid::from(mid_str?);
@@ -800,7 +801,7 @@ impl MediaEngine {
                         });
                     let ordered = primary.map_or_else(
                         || sec.to_string(),
-                        |mime| sdp_munge::prioritize_publisher_codec(sec, mime),
+                        |mime| sdp_munge::prioritize_publisher_codec(sec, mime, Some(offered), trims_answer_codecs),
                     );
                     let hinted = sdp_munge::preserve_video_bitrate_hints(&ordered, offered);
                     // Go registers flexfec-03 in the publisher media engine only while its

@@ -387,6 +387,7 @@ fn case(codec: Codec, mode: VideoLayerMode, scenario: Scenario<'_>) {
                 client_supports_red: false,
                 codec_restrictions: Default::default(),
                 answer_dtls_role_server: true,
+                trims_publisher_answer_codecs: false,
                 codec_switch_requires_renegotiation: false,
                 allow_pause: false,
                 ice_preference: Default::default(),

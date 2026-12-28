@@ -99,6 +99,8 @@ fn sender() -> Sender {
         Some(crate::sdp_munge::prioritize_publisher_codec(
             section,
             declarations[index].0,
+            None,
+            false,
         ))
     });
     engine.on_remote_description(tid, SdpType::Offer, offered, 1, start);

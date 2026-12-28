@@ -199,6 +199,7 @@ fn chain_case(timing_enabled: bool) {
                 client_supports_red: false,
                 codec_restrictions: Default::default(),
                 answer_dtls_role_server: true,
+                trims_publisher_answer_codecs: false,
                 codec_switch_requires_renegotiation: false,
                 disable_playout_delay: false,
                 allow_pause: false,

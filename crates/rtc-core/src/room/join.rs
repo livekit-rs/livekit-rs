@@ -227,6 +227,7 @@ impl Room {
                     && params.capabilities.disable_playout_delay_for_sync,
                 allow_pause,
                 answer_dtls_role_server,
+                trims_publisher_answer_codecs: params.capabilities.ignores_answer_codec_order,
             };
             self.media(MediaCommand::CreateTransport(spec));
         }

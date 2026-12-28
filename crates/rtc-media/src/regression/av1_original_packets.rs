@@ -212,6 +212,7 @@ fn original_packets_case(timing_enabled: bool, dropped_slot: bool) {
                 client_supports_red: false,
                 codec_restrictions: Default::default(),
                 answer_dtls_role_server: true,
+                trims_publisher_answer_codecs: false,
                 codec_switch_requires_renegotiation: false,
                 disable_playout_delay: index == 1,
                 allow_pause: false,
