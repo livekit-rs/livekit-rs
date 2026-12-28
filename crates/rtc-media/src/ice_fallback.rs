@@ -54,7 +54,7 @@ impl MediaEngine {
             return;
         };
         if connected {
-            t.ice_first_connected_at.get_or_insert(now);
+            t.record_ice_connected(now);
         }
         let connection = t
             .rtc

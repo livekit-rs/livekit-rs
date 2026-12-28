@@ -198,6 +198,7 @@ pub(crate) struct Transport {
     pub selected_ice_last_receive: Option<Instant>,
     pub ice_started_at: Option<Instant>,
     pub tcp_ice_deadline: Option<Instant>,
+    pub post_ice_deadline: Option<Instant>,
     /// The remote closed DTLS/SCTP on a connected PC. Fixed pion keeps the PC
     /// connected until ICE consent expires, so failure waits for the source
     /// selected-pair deadline instead of firing on the close itself.
@@ -422,6 +423,7 @@ impl Transport {
             selected_ice_last_receive: None,
             ice_started_at: None,
             tcp_ice_deadline: None,
+            post_ice_deadline: None,
             remote_closed_at: None,
             ice_checking_since: None,
             ice_next_check_at: None,
@@ -632,6 +634,32 @@ impl Transport {
         }
     }
 
+    pub(crate) fn fully_established(&self) -> bool {
+        self.fully_established_connected
+            && (self.spec.one_shot
+                || self.first_remote_offer_has_data == Some(false)
+                || self.opened_data_kinds == [true, true])
+    }
+
+    /// Go PCTransport.setICEConnectedAt bounds DTLS and data channel setup.
+    /// Derive from the first ICE pair so path changes never extend the timer.
+    pub(crate) fn record_ice_connected(&mut self, connected: Instant) {
+        if self.ice_first_connected_at.is_some() {
+            return;
+        }
+        self.ice_first_connected_at = Some(connected);
+        self.tcp_ice_deadline = None;
+        let max_wait = Duration::from_secs(20);
+        // A missing checking event corresponds to Go's zero start time.
+        let wait = self.ice_started_at.map_or(max_wait, |start| {
+            connected
+                .saturating_duration_since(start)
+                .saturating_mul(3)
+                .clamp(Duration::from_secs(10), max_wait)
+        });
+        self.post_ice_deadline = Some(connected + wait);
+    }
+
     /// Source First is never cleared by resetShortConn; only Last is reset.
     pub(crate) fn record_data_connection_proof(&mut self) -> bool {
         self.fully_established_connected = true;
@@ -645,6 +673,7 @@ impl Transport {
         self.ice_first_connected_at = None;
         self.ice_started_at = None;
         self.tcp_ice_deadline = None;
+        self.post_ice_deadline = None;
         true
     }
 

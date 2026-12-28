@@ -2158,12 +2158,7 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
         };
-        if !t.fully_established_reported
-            && t.fully_established_connected
-            && (t.spec.one_shot
-                || t.first_remote_offer_has_data == Some(false)
-                || t.opened_data_kinds == [true, true])
-        {
+        if !t.fully_established_reported && t.fully_established() {
             t.fully_established_reported = true;
             self.events.push(MediaEvent::PrimaryTransportEstablished {
                 participant: t.spec.participant.clone(),

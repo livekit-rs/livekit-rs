@@ -981,6 +981,7 @@ impl MediaEngine {
                 );
                 take(Self::next_initial_ice_check(t));
                 take(t.tcp_ice_deadline);
+                take(t.post_ice_deadline);
                 take(
                     Self::selected_ice_failure_deadline(t)
                         .or_else(|| t.disconnected_since.map(|s| s + DISCONNECT_TIMEOUT)),
@@ -1455,6 +1456,7 @@ impl MediaEngine {
         {
             t.failed = true;
             t.tcp_ice_deadline = None;
+            t.post_ice_deadline = None;
             // A recoverable ICE failure does not close the source interceptor.
             // t.failed fences late input until a real accepted ICE restart.
             let participant = t.spec.participant.clone();
@@ -1497,6 +1499,13 @@ impl MediaEngine {
                 t.failed = false; // emit a current-epoch failure even if old ICE had already failed
                 failed.push(t.id());
                 continue;
+            }
+            if t.post_ice_deadline.is_some_and(|deadline| now >= deadline) {
+                t.post_ice_deadline = None;
+                if !t.failed && t.recovery_pending.is_none() && !t.fully_established() {
+                    failed.push(t.id());
+                    continue;
+                }
             }
             if t.recovery_pending.is_none()
                 && t.tcp_ice_deadline.is_some_and(|deadline| deadline <= now)

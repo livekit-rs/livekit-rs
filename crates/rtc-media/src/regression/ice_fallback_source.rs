@@ -176,6 +176,51 @@ fn source_ice_preference_filters_actual_both_pc_sdp_and_trickle_and_remote_admis
 }
 
 #[test]
+fn post_ice_timeout_bounds_handshake_and_waits_for_both_data_channels() {
+    for (ice_secs, timeout) in [(1, 10), (5, 15), (9, 20)] {
+        let now = Instant::now();
+        let mut engine = engine(now);
+        let tid = transport(&mut engine, PcRole::Publisher, now);
+        let t = engine.transports.get_mut(&tid).unwrap();
+        t.ice_started_at = Some(now - Duration::from_secs(ice_secs));
+        t.fully_established_connected = ice_secs != 1;
+        t.opened_data_kinds = [true, false];
+        engine.observe_ice_path(tid, true, now);
+        let deadline = now + Duration::from_secs(timeout);
+        engine.observe_ice_path(tid, true, now + Duration::from_secs(1));
+        assert_eq!(engine.transports[&tid].post_ice_deadline, Some(deadline));
+        engine.handle_timeout(deadline - Duration::from_millis(1));
+        assert!(!engine.transports[&tid].failed);
+        engine.handle_timeout(deadline);
+        assert!(engine.transports[&tid].failed);
+        assert_eq!(engine.transports[&tid].post_ice_deadline, None);
+    }
+}
+
+#[test]
+fn post_ice_timeout_skips_established_and_reset_transports() {
+    for mode in 0..4 {
+        let now = Instant::now();
+        let mut engine = engine(now);
+        let tid = transport(&mut engine, PcRole::Publisher, now);
+        engine.observe_ice_path(tid, true, now);
+        let t = engine.transports.get_mut(&tid).unwrap();
+        t.fully_established_connected = true;
+        match mode {
+            0 => t.spec.one_shot = true,
+            1 => t.first_remote_offer_has_data = Some(false),
+            2 => t.opened_data_kinds = [true, true],
+            _ => {
+                t.reset_established_on_ice_restart = true;
+                assert!(t.consume_short_connection_reset());
+            }
+        }
+        engine.handle_timeout(now + Duration::from_secs(21));
+        assert!(!engine.transports[&tid].failed);
+    }
+}
+
+#[test]
 fn actual_remote_sdp_starts_one_shot_tcp_checking_timer_and_close_releases_it() {
     for (rtt, delay) in [
         (0, Some(5000)),

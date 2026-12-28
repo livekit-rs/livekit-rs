@@ -39,6 +39,7 @@ fn connect_selected(
     peer.add_local_candidate(str0m::Candidate::host(peer_addr, "udp").unwrap());
     offer(&mut engine, &mut peer, tid, start, |change| {
         change.add_channel("_reliable".into());
+        change.add_channel("_lossy".into());
     });
     for step in 0..1000 {
         let now = start + Duration::from_millis(step * 10);
@@ -49,6 +50,7 @@ fn connect_selected(
         if peer.is_connected()
             && engine.transports[&tid].rtc.is_connected()
             && engine.transports[&tid].ice_first_connected_at.is_some()
+            && engine.transports[&tid].fully_established()
         {
             assert!(
                 engine.transports[&tid]
@@ -489,6 +491,7 @@ fn dual_pc_recovery_fences_publisher_old_pair_and_requires_both_real_restart_exc
             && subscriber.is_connected()
             && [pub_id, sub_id].iter().all(|id| {
                 engine.transports[id].rtc.is_connected()
+                    && engine.transports[id].fully_established()
                     && engine.transports[id].selected_ice_last_receive.is_some()
             })
         {
