@@ -305,6 +305,30 @@ fn frame_tracker_uses_authenticated_vp8_markers_before_depacketization() {
     assert_eq!(engine.downs.get(di).unwrap().subscriber_temporal_limit, 0);
     assert_eq!(up.svc_temporal_cap_for_spatial(0, 20), 0);
     assert_eq!(up.svc_temporal_cap_for_spatial(0, 40), 1);
+    // OFF has no spatial FPS samples. Re-enabling with fps=0 leaves the
+    // preceding temporal maximum in place, so it must not inherit T0.
+    use rtc_core::model::{TrackSettings, VideoQuality};
+    let mut now = start + Duration::from_secs(4);
+    for (quality, fps) in [(VideoQuality::Off, 20), (VideoQuality::High, 0)] {
+        engine.handle_command(
+            MediaCommand::UpdateTrackSettings {
+                subscriber: "PA_early".into(),
+                track_sid: sid.clone(),
+                settings: TrackSettings {
+                    quality,
+                    fps,
+                    ..Default::default()
+                },
+            },
+            now,
+        );
+        now += crate::downtrack::SETTINGS_DEBOUNCE;
+        assert!(engine.downs.get_mut(di).unwrap().poll_settings(now));
+        engine.on_settings_applied(di, now);
+        let down = engine.downs.get(di).unwrap();
+        assert_eq!(down.max_spatial < 0, quality == VideoQuality::Off);
+        assert_eq!(down.subscriber_temporal_limit, 3);
+    }
     assert!(
         first.is_some_and(|origin| origin < 450),
         "test did not exercise every timing window"

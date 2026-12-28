@@ -793,10 +793,12 @@ impl UpTrack {
         self.source_rates.per_encoding()
     }
     pub(crate) fn svc_temporal_cap_for_spatial(&self, spatial: i32, fps: u32) -> u8 {
-        if fps == 0 {
-            return 3;
+        // OFF has no receiver FPS samples. Clamping it to S0 would leave
+        // that layer's cap in place on a later update with unspecified FPS.
+        if fps == 0 || !(0..=layers::MAX_SPATIAL).contains(&spatial) {
+            return layers::MAX_TEMPORAL as u8;
         }
-        temporal_layer_for_spatial_fps(self.temporal_rates(spatial.max(0) as usize), fps)
+        temporal_layer_for_spatial_fps(self.temporal_rates(spatial as usize), fps)
     }
     /// Layer-0 temporal cap, the entry the temporal-rate tests and the SVC
     /// forward-timing regression drive; forwarding names the spatial layer.
