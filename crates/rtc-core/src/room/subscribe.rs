@@ -12,25 +12,29 @@ impl Room {
         let wants = self
             .participants
             .get(sid)
-            .is_some_and(|p| p.auto_subscribe && p.info.permission.can_subscribe);
-        if !wants {
-            return;
+            .is_some_and(|p| p.auto_subscribe);
+        if wants {
+            let tracks: Vec<TrackSid> = self
+                .track_owner
+                .iter()
+                .filter(|(_, owner)| *owner != sid)
+                .map(|(t, _)| t.clone())
+                .collect();
+            for track in tracks {
+                self.subscribe(sid, &track, now);
+            }
         }
-        let tracks: Vec<TrackSid> = self
-            .track_owner
-            .iter()
-            .filter(|(_, owner)| *owner != sid)
-            .map(|(t, _)| t.clone())
-            .collect();
-        for track in tracks {
-            self.subscribe(sid, &track, now);
-        }
+        self.subscribe_existing_data_tracks(sid, now);
     }
 
     /// Request a subscription. Records intent even if the track or permission is
     /// missing, so it resolves when they appear.
     pub(super) fn subscribe(&mut self, sid: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
         if let Some(p) = self.participants.get_mut(sid) {
+            // Only synchronous one-shot subscriptions fail before recording intent.
+            if p.capabilities.one_shot && !p.info.permission.can_subscribe {
+                return;
+            }
             if !p.subscriptions.contains_key(track_sid) && !p.can_create_subscription(track_sid) {
                 return;
             }

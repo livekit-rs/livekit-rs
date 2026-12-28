@@ -300,7 +300,7 @@ impl Room {
                 if !new_perm.can_subscribe {
                     self.revoke_all_subscriptions(&sid);
                 } else if !old_perm.can_subscribe {
-                    self.subscribe_to_existing(&sid, now);
+                    // Reconcile existing intent without undoing explicit unsubscriptions.
                     let requested: Vec<_> = self
                         .participants
                         .get(&sid)

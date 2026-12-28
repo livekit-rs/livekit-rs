@@ -894,9 +894,7 @@ impl Room {
         let subscribers: Vec<ParticipantSid> = self
             .participants
             .iter()
-            .filter(|(s, p)| {
-                *s != sid && p.is_active() && p.auto_subscribe && p.info.permission.can_subscribe
-            })
+            .filter(|(s, p)| *s != sid && p.is_active() && p.auto_subscribe)
             .map(|(s, _)| s.clone())
             .collect();
         for subscriber in subscribers {

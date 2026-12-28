@@ -4161,6 +4161,94 @@ fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe
 }
 
 #[test]
+fn fast_start_subscribes_existing_data_independently_of_media() {
+    for (single, fast) in [(true, false), (false, true), (false, false)] {
+        let (mut room, now) = room();
+        let publisher = room.join(params("publisher", 17, true), now).unwrap();
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::PublishDataTrack(data_publish(1, "position")),
+            now,
+        );
+        let track = room.participants[&publisher.sid].info.data_tracks[0].sid.clone();
+        let mut join = params("subscriber", 17, single);
+        join.auto_subscribe = false;
+        join.auto_subscribe_data_track = true;
+        join.capabilities.fast_start = fast;
+        let sid = room.join(join, now).unwrap().sid;
+        let handle = |room: &Room| {
+            room.participants[&sid].data_subscriptions
+                .get(&track)
+                .and_then(|s| s.handle)
+        };
+        let early = handle(&room);
+        assert_eq!(early.is_some(), single || fast);
+        activate_data_participant(&mut room, &sid, now);
+        let bound = handle(&room).unwrap();
+        assert_eq!(early.unwrap_or(bound), bound);
+    }
+}
+
+#[test]
+fn subscription_new_publication_waits_for_grant_except_one_shot() {
+    let (mut room, now) = room();
+    let owner = room.join(params("owner", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let mut join = params("waiting", 17, true);
+    join.grants.video.can_subscribe = Some(false);
+    let sid = room.join(join, now).unwrap().sid;
+    activate_data_participant(&mut room, &sid, now);
+    let mut once = params("once", 17, true);
+    once.capabilities.one_shot = true;
+    once.grants.video.can_subscribe = Some(false);
+    let one = room.join(once, now).unwrap().sid;
+    activate_data_participant(&mut room, &one, now);
+    let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    assert!(!room.participants[&one].subscriptions.contains_key(&track));
+    assert!(!room.participants[&sid].subscriptions[&track].requested);
+    room.api_update_participant(
+        &Identity::from("waiting"),
+        "",
+        "",
+        &BTreeMap::new(),
+        Some(crate::permission::ParticipantPermission::default()),
+        now,
+    )
+    .unwrap();
+    assert!(room.participants[&sid].subscriptions[&track].requested);
+}
+
+#[test]
+fn subscription_grant_retries_only_desired_media() {
+    let (mut room, now) = room();
+    let owner = room.join(params("owner", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    for (name, cancel) in [("waiting", false), ("cancelled", true)] {
+        let mut join = params(name, 17, true);
+        join.grants.video.can_subscribe = Some(false);
+        let sid = room.join(join, now).unwrap().sid;
+        let sub = &room.participants[&sid].subscriptions[&track];
+        assert!(sub.desired && !sub.requested);
+        if cancel {
+            room.unsubscribe(&sid, &track, now);
+        }
+        room.api_update_participant(
+            &Identity::from(name),
+            "",
+            "",
+            &BTreeMap::new(),
+            Some(crate::permission::ParticipantPermission::default()),
+            now,
+        )
+        .unwrap();
+        let sub = room.participants[&sid].subscriptions.get(&track);
+        assert_eq!(sub.is_some_and(|s| s.requested), !cancel);
+    }
+}
+
+#[test]
 fn data_track_activation_reopens_retained_entries_and_preserves_live_options() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();
