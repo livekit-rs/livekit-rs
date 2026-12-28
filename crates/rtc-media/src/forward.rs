@@ -26,6 +26,13 @@ use crate::quality;
 use crate::transport::{IoCounters, Transport};
 use crate::uptrack::UpTrack;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllocationPass {
+    Rebuild,
+    Retain,
+    CatchUp,
+}
+
 /// Go `BufferBase` stamps each packet with the temporal id its payload descriptor
 /// carries (`buffer_base.go:1362-1427`): VP8 the partition `TID`, VP9 the layer
 /// octet `TID`. H264/AV1-without-DD keep the default temporal 0.
@@ -229,7 +236,7 @@ impl MediaEngine {
         self.update_dynacast(d.up, now);
         if let Some(tid) = d.transport {
             // Go RemoveTrack posts AdjustState, not AllocateAllTracks.
-            self.update_transport_allocation(tid, now, true);
+            self.update_transport_allocation(tid, now, AllocationPass::Retain);
         }
         self.events.push(MediaEvent::SubscriptionRemoved {
             subscriber: d.spec.subscriber,
@@ -1777,14 +1784,16 @@ impl MediaEngine {
                 }
             }
             if repost {
-                reallocate.push(tid);
+                let pass = if finalized.is_some() && !inputs.override_active && inputs.deficient {
+                    AllocationPass::CatchUp
+                } else {
+                    AllocationPass::Rebuild
+                };
+                reallocate.push((tid, pass));
             }
         }
-        // Go commits the probed capacity and immediately runs
-        // `maybeBoostDeficientTracks`/`adjustState`, which is this port's
-        // allocation pass over the tracks.
-        for tid in reallocate {
-            self.allocate_transport(tid, now);
+        for (tid, pass) in reallocate {
+            self.update_transport_allocation(tid, now, pass);
         }
     }
 
@@ -2070,10 +2079,17 @@ impl MediaEngine {
 
     /// Allocate measured subscriber capacity, then drive native TWCC probes.
     pub(crate) fn allocate_transport(&mut self, tid: TransportId, now: Instant) {
-        self.update_transport_allocation(tid, now, false);
+        self.update_transport_allocation(tid, now, AllocationPass::Rebuild);
     }
 
-    fn update_transport_allocation(&mut self, tid: TransportId, now: Instant, retain_grants: bool) {
+    fn update_transport_allocation(
+        &mut self,
+        tid: TransportId,
+        now: Instant,
+        pass: AllocationPass,
+    ) {
+        let retain_grants = pass == AllocationPass::Retain;
+        let catch_up = pass == AllocationPass::CatchUp;
         let disable_unmanaged_estimation = self
             .cfg
             .rtc
@@ -2163,8 +2179,8 @@ impl MediaEngine {
                 };
                 let available = u.available(now);
                 let mut charge_temporal = temporal_cap;
-                if retain_grants || hold {
-                    let grant = if retain_grants {
+                if retain_grants || catch_up || hold {
+                    let grant = if retain_grants || catch_up {
                         d.last_grant
                     } else {
                         allocator::warning_hold(
@@ -2301,7 +2317,10 @@ impl MediaEngine {
         } else {
             None
         };
-        let mut plan = if retain_grants || hold {
+        if catch_up && let Some(budget) = capacity {
+            allocator::catch_up(&tracks, &mut fixed_grants, budget);
+        }
+        let mut plan = if retain_grants || catch_up || hold {
             allocator::plan_for_grants(capacity, &tracks, audio_count, &fixed_grants)
         } else {
             allocator::plan_with_unmanaged_policy(

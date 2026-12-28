@@ -470,6 +470,43 @@ pub(crate) struct ProbeCandidate {
     pub delta: i64,
 }
 
+/// Go maybeBoostDeficientTracks spends only spare capacity. Re-rank after
+/// each step, skipping a track whose immediate next layer does not fit.
+pub(crate) fn catch_up(tracks: &[AllocTrack], grants: &mut [LayerGrant], capacity: u64) {
+    let mut spare = capacity.saturating_sub(AllocationPlan::video_cost(tracks, grants));
+    while spare > 0 {
+        let choice = tracks
+            .iter()
+            .zip(grants.iter())
+            .enumerate()
+            .filter_map(|(index, (track, &grant))| {
+                if !is_deficient(track, grant) {
+                    return None;
+                }
+                let next = next_boost_layer(&track.bitrates, grant, track.cap())?;
+                let available = spare.saturating_add(track.cost(grant));
+                let remaining = available.checked_sub(track.cost(next))?;
+                Some((
+                    track.priority,
+                    recovery_distance(track, grant),
+                    index,
+                    next,
+                    remaining,
+                ))
+            })
+            .max_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| b.2.cmp(&a.2))
+            });
+        let Some((_, _, index, next, remaining)) = choice else {
+            break;
+        };
+        grants[index] = next;
+        spare = remaining;
+    }
+}
+
 /// MaxDistanceSorter ranks deficient managed tracks by priority, then distance.
 /// Select the first reachable transition without sorting or allocating a list.
 pub(crate) fn probe_candidate(
@@ -744,6 +781,30 @@ mod tests {
     }
 
     const B: [u64; 3] = [150_000, 500_000, 1_700_000];
+
+    #[test]
+    fn probe_catch_up_keeps_existing_layers_and_skips_unaffordable_steps() {
+        let tracks = [
+            track(PRIORITY_SCREENSHARE, 1, [100, 800, 0]),
+            track(PRIORITY_DEFAULT, 2, [100, 300, 400]),
+        ];
+        let mut grants = [
+            LayerGrant {
+                spatial: 0,
+                temporal: MAX_TEMPORAL,
+            },
+            LayerGrant {
+                spatial: 1,
+                temporal: MAX_TEMPORAL,
+            },
+        ];
+        catch_up(&tracks, &mut grants, 399);
+        assert_eq!(spatial(&grants), [0, 1]);
+        catch_up(&tracks, &mut grants, 500);
+        assert_eq!(spatial(&grants), [0, 2]);
+        catch_up(&tracks, &mut grants, 1200);
+        assert_eq!(spatial(&grants), [1, 2]);
+    }
 
     #[test]
     fn disabled_unmanaged_estimation_preserves_optimal_share_but_does_not_charge_managed_budget() {
