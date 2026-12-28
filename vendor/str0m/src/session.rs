@@ -162,6 +162,7 @@ pub(crate) struct Session {
 
     enable_twcc_feedback: bool,
     send_transport_cc: bool,
+    pub(crate) send_abs_time: bool,
     rtp_output_started: bool,
     remote_feedback_enabled: bool,
     pub(crate) last_bwe_output: Option<Instant>,
@@ -292,6 +293,7 @@ impl Session {
             bwe_last_event: None,
             enable_twcc_feedback: false,
             send_transport_cc: true,
+            send_abs_time: true,
             rtp_output_started: false,
             remote_feedback_enabled: false,
             last_bwe_output: None,
@@ -376,7 +378,7 @@ impl Session {
                 // DownTrack.WriteProbePackets requires an active timing
                 // extension. Skip ineligible owners before selecting fallback.
                 let exts = media.remote_extmap();
-                let stamped = exts.id_of(Extension::AbsoluteSendTime).is_some()
+                let stamped = (self.send_abs_time && exts.id_of(Extension::AbsoluteSendTime).is_some())
                     || (self.send_transport_cc
                         && exts.id_of(Extension::TransportSequenceNumber).is_some());
                 if media.kind() == crate::media::MediaKind::Audio
@@ -1916,6 +1918,7 @@ impl Session {
         let params = &self.codec_config;
         let exts = media.remote_extmap();
         stream.retained_opus_nack = media.retained_opus_nack;
+        stream.send_abs_time = self.send_abs_time;
 
         // TWCC might not be enabled for this m-line. Firefox do use TWCC, but not
         // for audio. This is indiciated via the SDP.
@@ -2131,7 +2134,7 @@ impl Session {
             // Go's pacer patches abs-send-time into every packet it writes, repairs included
             // (`pkg/sfu/pacer/base.go:148-163`), under the same m-line gate the media path uses
             // (`streams/send.rs:902-908`), so the entry the engine reserved carries a real send time.
-            if bwe_participating && let Some(id) = exts.id_of(Extension::AbsoluteSendTime) {
+            if self.send_abs_time && bwe_participating && let Some(id) = exts.id_of(Extension::AbsoluteSendTime) {
                 header.ext_vals.abs_send_time = Some(now);
                 let mut stamped = [0u8; 3];
                 if !Extension::AbsoluteSendTime

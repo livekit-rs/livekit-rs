@@ -596,6 +596,10 @@ impl MediaEngine {
         // Keep GCC/TWCC/media pacing, but do not run a second short-train policy.
         rtc.bwe().set_automatic_probing(false);
         if sending && mode != rtc_core::config::FeedbackMode::NativeSendSide {
+            // Single-PC negotiates the union of receive and send extensions.
+            // Select one outgoing timing source for the Pion feedback modes.
+            rtc.direct_api()
+                .set_send_abs_time(mode == rtc_core::config::FeedbackMode::ReceiverEstimate);
             rtc.direct_api().set_remote_feedback_meter(true);
             rtc.direct_api()
                 .set_send_transport_cc(mode == rtc_core::config::FeedbackMode::InterceptorEstimate);

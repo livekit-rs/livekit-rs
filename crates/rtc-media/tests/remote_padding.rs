@@ -442,6 +442,7 @@ fn outgoing_twcc_gate_keeps_abs_and_actual_incoming_feedback() {
         && h.ext_vals.transport_cc.is_none()
         && h.ext_vals.abs_send_time.is_some()));
     a.direct_api().set_send_transport_cc(true);
+    a.direct_api().set_send_abs_time(false);
     seen.headers.clear();
     seen.wire_headers.clear();
     write_frame(&mut a, mid, at + Duration::from_millis(200), 1500);
@@ -460,6 +461,9 @@ fn outgoing_twcc_gate_keeps_abs_and_actual_incoming_feedback() {
             .iter()
             .any(|h| h.ext_vals.transport_cc.is_some())
     );
+    assert!(seen.wire_headers.iter().any(|h| h.extension_ids.contains(&cc)));
+    assert!(seen.wire_headers.iter().all(|h| !h.extension_ids.contains(&abs)),
+        "send-side mode should omit absolute send time");
 }
 #[test]
 fn padding_rejects_unready_and_native_bwe_without_enabling_or_mutating_it() {

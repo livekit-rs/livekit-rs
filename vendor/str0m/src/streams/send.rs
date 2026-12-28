@@ -216,6 +216,7 @@ pub struct StreamTx {
     rtx_cache: RtxCache,
 
     pub(crate) retained_opus_nack: bool,
+    pub(crate) send_abs_time: bool,
 
     /// Determines retransmitted bytes ratio value to clear queued resends.
     rtx_ratio_cap: Option<f32>,
@@ -429,6 +430,7 @@ impl StreamTx {
             blank_packet: RtpPacket::blank(),
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             retained_opus_nack: false,
+            send_abs_time: true,
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             rtx_budget: None,
             rtx_capped: [0, 0],
@@ -786,6 +788,7 @@ impl StreamTx {
         let ssrc_rtx = self.rtx;
         let remote_acked_ssrc = self.remote_acked_ssrc;
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
+        let send_abs_time = self.send_abs_time;
         let retained_opus_nack = self.retained_opus_nack;
 
         let (mut next, is_padding) = if primary_padding {
@@ -957,7 +960,7 @@ impl StreamTx {
         // declaring we support.
 
         // Absolute Send Time might not be enabled for this m-line.
-        if bwe_participating && exts.id_of(Extension::AbsoluteSendTime).is_some() {
+        if send_abs_time && bwe_participating && exts.id_of(Extension::AbsoluteSendTime).is_some() {
             header.ext_vals.abs_send_time = Some(now);
         } else {
             // Do not leak an upstream/cache extension onto an unmanaged SSRC.

@@ -801,12 +801,9 @@ impl Transport {
         }
         // Go freezes the ids off the sender's negotiated header extensions (`pkg/sfu/downtrack.go:876-930`):
         // `absSendTimeExtID` and `transportWideExtID` under their own bandwidth-estimation gates, plus the
-        // negotiated transport-cc id recorded whether or not anything writes it. Here the writer is str0m
-        // rather than Go's pacer, so abs-send-time follows str0m's own condition
-        // (`vendor/str0m/src/streams/send.rs:903`): a stream that participates in estimation stamps it
-        // whenever the section negotiated it. Protecting a stamped value instead of zeros would leave the
-        // receiver unable to match the packet it recovers, because a FlexFEC receiver zeroes both mutable
-        // entries of a media packet before comparing (`pkg/sfu/pacer/base.go:96-104`).
+        // negotiated transport-cc id recorded whether or not anything writes it.
+        // Mirror the sender gate: the interceptor uses only TWCC, while native
+        // str0m retains its own timing policy. FEC must clear every stamped id.
         let exts = self
             .rtc
             .media(mid)
@@ -828,7 +825,7 @@ impl Transport {
             twcc_ext_id: 0,
             fec_twcc_ext_id: negotiated_twcc,
         };
-        if estimated {
+        if estimated && mode != rtc_core::config::FeedbackMode::InterceptorEstimate {
             cfg.abs_send_time_ext_id = exts
                 .id_of(str0m::rtp::Extension::AbsoluteSendTime)
                 .unwrap_or(0);

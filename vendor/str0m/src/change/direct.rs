@@ -47,6 +47,11 @@ impl<'a> DirectApi<'a> {
         DirectApi { rtc }
     }
 
+    /// Control outgoing absolute send time without changing the receive extension map.
+    pub fn set_send_abs_time(&mut self, enabled: bool) {
+        self.rtc.session.send_abs_time = enabled;
+    }
+
     /// Suppress outgoing transport sequence insertion only. Receiving TWCC,
     /// generating receiver feedback and negotiated SDP maps are unchanged.
     /// Defaults to true; the native BWE path must retain true.
