@@ -59,6 +59,7 @@ fn report_after(
         MediaCommand::ExpectTrack {
             transport: tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 sid: sid.clone(),
                 kind: TrackKind::Video,
                 source,

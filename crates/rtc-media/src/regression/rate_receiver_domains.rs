@@ -111,6 +111,7 @@ fn case(with_dd: bool, require_original: bool) {
         MediaCommand::ExpectTrack {
             transport: tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 sid: sid.clone(),
                 kind: TrackKind::Video,
                 source: TrackSource::Camera,

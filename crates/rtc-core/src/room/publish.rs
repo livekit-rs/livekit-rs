@@ -1234,6 +1234,7 @@ fn webhook_participant(p: &ParticipantInfo) -> ParticipantInfo {
 
 pub(super) fn published_spec(track: &TrackInfo, cid: &str) -> PublishedTrackSpec {
     PublishedTrackSpec {
+        dimensions: (track.width, track.height),
         backup_codec_policy: track.backup_codec_policy,
         sid: track.sid.clone(),
         kind: track.kind,

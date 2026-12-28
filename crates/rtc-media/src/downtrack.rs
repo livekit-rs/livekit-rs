@@ -338,9 +338,10 @@ impl DownTrack {
         }
         let quality = if self.settings.width > 0 {
             layers::quality_for_dimension(
-                &up.layers,
+                up.declared_layers(&up.mime),
                 up.media_sizes.available(),
-                self.settings.height,
+                up.spec.dimensions,
+                (self.settings.width, self.settings.height),
             )
         } else {
             self.settings.quality

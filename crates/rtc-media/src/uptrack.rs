@@ -230,7 +230,7 @@ impl UpTrack {
         t
     }
 
-    fn layers_for_mime(&self, mime: &str) -> Vec<VideoLayer> {
+    pub(crate) fn declared_layers(&self, mime: &str) -> &[VideoLayer] {
         let codec = if self.sdp_rids.is_empty() {
             self.spec
                 .codecs
@@ -243,8 +243,14 @@ impl UpTrack {
                 .find(|c| c.mime_type.eq_ignore_ascii_case(mime))
                 .or_else(|| self.spec.codecs.iter().find(|c| c.mime_type.is_empty()))
         };
-        let codec_layers = codec.map(|c| c.layers.clone()).filter(|l| !l.is_empty());
-        let mut l = codec_layers.unwrap_or_else(|| self.spec.layers.clone());
+        codec
+            .map(|c| c.layers.as_slice())
+            .filter(|layers| !layers.is_empty())
+            .unwrap_or(&self.spec.layers)
+    }
+
+    fn layers_for_mime(&self, mime: &str) -> Vec<VideoLayer> {
+        let mut l = self.declared_layers(mime).to_vec();
         if l.is_empty() {
             l = layers::synthesize_layers(&self.sdp_rids);
         }
@@ -1380,6 +1386,7 @@ mod svc_tests {
     pub(super) fn track(now: Instant) -> UpTrack {
         UpTrack::new(
             PublishedTrackSpec {
+                dimensions: (0, 0),
                 backup_codec_policy: Default::default(),
                 sid: TrackSid::from("TR_svc"),
                 kind: TrackKind::Video,

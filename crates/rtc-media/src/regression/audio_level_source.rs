@@ -18,6 +18,7 @@ fn source_audio_rtp_first_sample_has_zero_age_and_short_windows_emit_unclipped_l
             MediaCommand::ExpectTrack {
                 transport: tid,
                 track: PublishedTrackSpec {
+                    dimensions: (0, 0),
                     sid: sid.clone(),
                     kind: TrackKind::Audio,
                     source: TrackSource::Microphone,

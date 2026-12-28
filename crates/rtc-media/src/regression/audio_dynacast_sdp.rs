@@ -99,6 +99,7 @@ fn codec_list(primary: &str) -> Vec<TrackCodec> {
 /// encoder fallback policy.
 fn audio_spec(primary: &str) -> PublishedTrackSpec {
     PublishedTrackSpec {
+        dimensions: (0, 0),
         backup_codec_policy: BackupCodecPolicy::Simulcast,
         sid: TrackSid::from(SDP_SID),
         kind: TrackKind::Audio,

@@ -372,6 +372,7 @@ fn vp9_dd_original_packets_case(
         MediaCommand::ExpectTrack {
             transport: pub_tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 sid: sid.clone(),
                 kind: TrackKind::Video,
                 source: TrackSource::Camera,
@@ -859,6 +860,7 @@ fn encrypted_vp9_dd_zero_fps_retains_subscriber_temporal_cap() {
         MediaCommand::ExpectTrack {
             transport: pub_tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 sid: sid.clone(),
                 kind: TrackKind::Video,
                 source: TrackSource::Camera,
@@ -1243,6 +1245,7 @@ fn dd_capacity_between_temporal_cells_grants_a_step_and_stops_enhancement_packet
         MediaCommand::ExpectTrack {
             transport: pub_tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 sid: sid.clone(),
                 kind: TrackKind::Video,
                 source: TrackSource::Camera,

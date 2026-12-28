@@ -2288,6 +2288,7 @@ fn red_enabled(spec: &PublishedTrackSpec) -> bool {
 
 fn minimal_spec(sid: &TrackSid, kind: TrackKind) -> PublishedTrackSpec {
     PublishedTrackSpec {
+        dimensions: (0, 0),
         backup_codec_policy: Default::default(),
         sid: sid.clone(),
         kind,

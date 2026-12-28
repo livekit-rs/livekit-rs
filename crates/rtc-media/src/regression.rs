@@ -1632,6 +1632,7 @@ fn add_track_vp9_primary_selects_vp9_even_when_browser_offers_vp8_first() {
         MediaCommand::ExpectTrack {
             transport: tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 backup_codec_policy: Default::default(),
                 sid: TrackSid::from("TR_vp9"),
                 kind: TrackKind::Video,
@@ -4165,6 +4166,7 @@ fn audio_interval_controls_real_engine_levels_and_timer_without_minimum_clamp() 
         let tid = transport(&mut engine, PcRole::Publisher, now);
         let track = crate::uptrack::UpTrack::new(
             PublishedTrackSpec {
+                dimensions: (0, 0),
                 backup_codec_policy: Default::default(),
                 sid: TrackSid::from("TR_audio_interval"),
                 kind: TrackKind::Audio,
@@ -5005,6 +5007,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             MediaCommand::ExpectTrack {
                 transport: tid,
                 track: PublishedTrackSpec {
+                    dimensions: (0, 0),
                     backup_codec_policy: Default::default(),
                     sid: TrackSid::from("TR_whip_audio"),
                     kind: TrackKind::Audio,
@@ -5186,6 +5189,7 @@ fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payloa
             MediaCommand::ExpectTrack {
                 transport: tid,
                 track: PublishedTrackSpec {
+                    dimensions: (0, 0),
                     backup_codec_policy: Default::default(),
                     sid: sid.clone(),
                     kind: TrackKind::Audio,
@@ -9608,6 +9612,7 @@ fn three_layer_srtp_quality_and_padding(
         MediaCommand::ExpectTrack {
             transport: pub_tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 backup_codec_policy: Default::default(),
                 sid: sid.clone(),
                 kind: TrackKind::Video,

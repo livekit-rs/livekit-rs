@@ -32,6 +32,7 @@ fn publisher(now: Instant, trims: bool) -> (MediaEngine, TransportId) {
         MediaCommand::ExpectTrack {
             transport: tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 sid,
                 kind: TrackKind::Video,
                 source: TrackSource::Camera,

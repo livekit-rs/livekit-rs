@@ -198,6 +198,7 @@ fn loopback(protect: bool) -> Loopback {
         MediaCommand::ExpectTrack {
             transport: pub_tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 sid: track.clone(),
                 kind: TrackKind::Video,
                 source: TrackSource::Camera,
@@ -1012,6 +1013,7 @@ fn a_single_pc_subscriber_gets_repairs_from_the_answer_it_declared() {
         MediaCommand::ExpectTrack {
             transport: tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 sid: track.clone(),
                 kind: TrackKind::Video,
                 source: TrackSource::Camera,

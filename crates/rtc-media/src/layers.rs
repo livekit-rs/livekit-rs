@@ -256,19 +256,29 @@ pub(crate) fn synthesize_layers(sdp_rids: &[String]) -> Vec<VideoLayer> {
 pub(crate) fn quality_for_dimension(
     layers: &[VideoLayer],
     media_sizes: &[(u32, u32)],
-    height: u32,
+    (width, height): (u32, u32),
+    (requested_width, requested_height): (u32, u32),
 ) -> VideoQuality {
+    if height == 0 && media_sizes.is_empty() {
+        return VideoQuality::High;
+    }
+    let mut requested = requested_height;
     let mut sizes: Vec<u32> =
         if layers.first().is_none_or(|l| l.height == 0) && !media_sizes.is_empty() {
             media_sizes.iter().map(|&(_, h)| h).collect()
+        } else if layers.is_empty() {
+            // Without declared or measured layers Go compares the short side.
+            if width < height {
+                requested = requested_width;
+            }
+            vec![180, 360, width.min(height)]
         } else {
             layers.iter().map(|l| l.height).collect()
         };
-    if !sizes.iter().any(|&h| h > 0) {
-        return VideoQuality::High;
+    if !layers.is_empty() || !media_sizes.is_empty() {
+        sizes.sort_unstable();
     }
-    sizes.sort_unstable();
-    let requested = (height as f32 * 0.9_f32) as u32;
+    let requested = (requested as f32 * 0.9_f32) as u32;
     let mut quality = 0usize;
     for (i, s) in sizes.iter().enumerate() {
         quality = i;
@@ -460,7 +470,21 @@ mod tests {
     }
 
     #[test]
+    fn dimension_to_quality_without_declared_layers() {
+        assert_eq!(quality_for_dimension(&[], &[], (540, 960), (200, 400)), Low);
+        assert_eq!(
+            quality_for_dimension(&[], &[], (1080, 720), (200, 250)),
+            Medium
+        );
+        assert_eq!(quality_for_dimension(&[], &[], (0, 0), (180, 320)), High);
+    }
+
+    #[test]
     fn dimension_to_quality_with_tolerance() {
+        let quality_for_dimension = |layers: &[VideoLayer], sizes: &[(u32, u32)], h| {
+            let height = layers.iter().map(|l| l.height).max().unwrap_or(0);
+            super::quality_for_dimension(layers, sizes, (1280, height), (320, h))
+        };
         let layers = vec![layer(Low, 180), layer(Medium, 360), layer(High, 720)];
         assert_eq!(quality_for_dimension(&layers, &[], 180), Low);
         assert_eq!(quality_for_dimension(&layers, &[], 201), Low);

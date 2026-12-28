@@ -17,6 +17,7 @@ const RED: &str = "audio/red";
 
 fn published(codecs: &[&str], kind: TrackKind) -> PublishedTrackSpec {
     PublishedTrackSpec {
+        dimensions: (0, 0),
         backup_codec_policy: BackupCodecPolicy::Simulcast,
         sid: TrackSid::from(SID),
         kind,

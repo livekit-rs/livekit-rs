@@ -55,6 +55,7 @@ fn sender() -> Sender {
         MediaCommand::ExpectTrack {
             transport: tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 backup_codec_policy: BackupCodecPolicy::PreferRegression,
                 sid: sid.clone(),
                 kind: TrackKind::Video,
@@ -355,6 +356,7 @@ fn actual_three_codec_windows_discard_old_backup_delta_and_flush_current_window_
         MediaCommand::ExpectTrack {
             transport: s.tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 backup_codec_policy: BackupCodecPolicy::PreferRegression,
                 sid: next.clone(),
                 kind: TrackKind::Video,

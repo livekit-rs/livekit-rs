@@ -113,6 +113,7 @@ impl TransportSpec {
 /// What the media layer needs to know about a track being published.
 #[derive(Clone, Debug)]
 pub struct PublishedTrackSpec {
+    pub dimensions: (u32, u32),
     pub backup_codec_policy: BackupCodecPolicy,
     pub sid: TrackSid,
     pub kind: TrackKind,

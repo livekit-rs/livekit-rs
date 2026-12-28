@@ -1140,6 +1140,7 @@ mod tests {
                 repair_ssrc: 0,
             };
             let spec = PublishedTrackSpec {
+                dimensions: (0, 0),
                 backup_codec_policy: Default::default(),
                 sid: TrackSid::from("TR_declared_dd"),
                 kind: TrackKind::Video,

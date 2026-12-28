@@ -47,6 +47,7 @@ fn fixture_with_demand(
     let mut engine = engine(now);
     let sid = TrackSid::from(SID);
     let spec = PublishedTrackSpec {
+        dimensions: (0, 0),
         backup_codec_policy: BackupCodecPolicy::Simulcast,
         sid: sid.clone(),
         kind: TrackKind::Video,
@@ -510,6 +511,7 @@ fn codec_regression_wakes_backup_to_high_then_decays_forced() {
     let mut engine = engine(now);
     engine.cfg.video.dynacast_pause_delay = Duration::from_secs(1);
     let spec = PublishedTrackSpec {
+        dimensions: (0, 0),
         backup_codec_policy: BackupCodecPolicy::Regression,
         sid: sid.clone(),
         kind: TrackKind::Video,

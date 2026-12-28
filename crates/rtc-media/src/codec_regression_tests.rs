@@ -225,6 +225,7 @@ fn actual_dual_codec(
         MediaCommand::ExpectTrack {
             transport: pub_tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 backup_codec_policy: policy,
                 sid: sid.clone(),
                 kind: TrackKind::Video,

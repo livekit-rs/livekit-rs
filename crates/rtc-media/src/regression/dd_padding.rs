@@ -192,6 +192,7 @@ fn case_padding(
         MediaCommand::ExpectTrack {
             transport: pub_tid,
             track: PublishedTrackSpec {
+                dimensions: (0, 0),
                 sid: sid.clone(),
                 kind: TrackKind::Video,
                 source: TrackSource::Camera,
