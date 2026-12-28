@@ -195,33 +195,7 @@ impl Room {
         }
         let publisher = self.media_publisher(track_sid).cloned();
         let Some(publisher) = publisher else {
-            let interactive = self
-                .participants
-                .get(sid)
-                .is_some_and(|p| !p.capabilities.one_shot);
-            if interactive
-                && desired_since.is_some_and(|start| {
-                    now.saturating_duration_since(start) > Duration::from_secs(60)
-                })
-            {
-                // The resolver reports a terminal missing-source failure. Go
-                // eventSent is set before retirement, so this is not a cancel.
-                if let Some(sub) = self
-                    .participants
-                    .get_mut(sid)
-                    .and_then(|p| p.subscriptions.get_mut(track_sid))
-                {
-                    sub.record_failure(&mut self.lifecycle, "track cannot be found", true);
-                }
-                self.unsubscribe(sid, track_sid, now);
-                self.signal(
-                    sid,
-                    SignalEvent::SubscriptionResponse {
-                        track_sid: track_sid.clone(),
-                        error: SubscriptionError::TrackNotFound,
-                    },
-                );
-            }
+            self.missing_subscription_source(sid, track_sid, desired_since, now);
             return;
         };
         if &publisher == sid {
@@ -316,7 +290,7 @@ impl Room {
                 None
             };
             sub.requested = true;
-            sub.desired_since = None;
+            sub.desired_since.get_or_insert(now);
         }
         self.subscription_monitors
             .entry((sid.clone(), track_sid.clone()))
@@ -748,6 +722,7 @@ impl Room {
                 if !s.requested || !p.info.permission.can_subscribe {
                     return;
                 }
+                s.desired_since = None;
                 s.resume_attempt(&mut self.lifecycle);
                 s.outcome_recorded = true;
                 if !s.bound {
@@ -788,6 +763,42 @@ impl Room {
         }
     }
 
+    fn missing_subscription_source(
+        &mut self,
+        sid: &ParticipantSid,
+        track_sid: &TrackSid,
+        desired_since: Option<Instant>,
+        now: Instant,
+    ) {
+        let interactive = self
+            .participants
+            .get(sid)
+            .is_some_and(|p| !p.capabilities.one_shot);
+        if interactive
+            && desired_since.is_some_and(|start| {
+                now.saturating_duration_since(start) > Duration::from_secs(60)
+            })
+        {
+            // The resolver reports a terminal missing-source failure. Go
+            // eventSent is set before retirement, so this is not a cancel.
+            if let Some(sub) = self
+                .participants
+                .get_mut(sid)
+                .and_then(|p| p.subscriptions.get_mut(track_sid))
+            {
+                sub.record_failure(&mut self.lifecycle, "track cannot be found", true);
+            }
+            self.unsubscribe(sid, track_sid, now);
+            self.signal(
+                sid,
+                SignalEvent::SubscriptionResponse {
+                    track_sid: track_sid.clone(),
+                    error: SubscriptionError::TrackNotFound,
+                },
+            );
+        }
+    }
+
     pub(super) fn subscription_failed(
         &mut self,
         subscriber: &ParticipantSid,
@@ -795,6 +806,26 @@ impl Room {
         error: SubscriptionError,
         now: Instant,
     ) {
+        // The room can see a publication before the media receiver exists.
+        // Retry on the normal reconcile tick without restarting the missing timer.
+        if error == SubscriptionError::TrackNotFound
+            && let Some(p) = self.participants.get_mut(subscriber)
+            && !p.capabilities.one_shot
+        {
+            let Some(sub) = p.subscriptions.get_mut(track_sid) else {
+                return;
+            };
+            if !sub.desired || !sub.requested || sub.closing || sub.bound || sub.prepared {
+                return;
+            }
+            self.subscription_monitors
+                .remove(&(subscriber.clone(), track_sid.clone()));
+            sub.requested = false;
+            sub.pace_delays = None;
+            let start = sub.desired_since;
+            self.missing_subscription_source(subscriber, track_sid, start, now);
+            return;
+        }
         // FailTrackBind is a nonfatal, terminal outcome for this intent.
         // Keep requested set until unsubscribe queues the media teardown.
         if error == SubscriptionError::CodecUnsupported {
@@ -833,6 +864,7 @@ impl Room {
         {
             // A real failure response is an outcome, not a user cancellation.
             s.event_reported = true;
+            s.desired_since = None;
             s.requested = false;
             s.bound = false;
             s.prepared = false;

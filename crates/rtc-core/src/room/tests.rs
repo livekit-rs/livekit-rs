@@ -3489,6 +3489,47 @@ fn unpublish_retires_observed_subscriptions_but_keeps_settings_only() {
 }
 
 #[test]
+fn subscription_media_lookup_retries_until_recovery_or_missing_timeout() {
+    for recover in [true, false] {
+        let (mut room, now) = room();
+        let owner = room.join(params("owner", 17, true), now).unwrap();
+        let transport = room.participants[&owner.sid].primary;
+        let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+        let mut join = params("viewer", 17, true);
+        join.auto_subscribe = false;
+        let sid = room.join(join, now).unwrap().sid;
+        room.subscribe(&sid, &track, now);
+        let attempts = room.lifecycle_counters().track_subscribe_attempts;
+        for seconds in [0, 60] {
+            let at = now + Duration::from_secs(seconds);
+            room.take_effects();
+            room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at);
+            assert!(room.take_effects().is_empty());
+            let sub = &room.participants[&sid].subscriptions[&track];
+            assert!(sub.desired && !sub.requested && !sub.event_reported);
+            room.reconcile_missing_subscriptions(at + Duration::from_secs(3));
+            assert!(room.participants[&sid].subscriptions[&track].requested);
+        }
+        if recover {
+            room.subscription_bound(&sid, &track);
+            assert!(room.participants[&sid].subscriptions[&track].bound);
+        } else {
+            let at = now + Duration::from_secs(63);
+            room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at);
+            assert!(!room.participants[&sid].subscriptions.contains_key(&track));
+            room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at);
+            let counters = room.lifecycle_counters();
+            assert_eq!(counters.track_subscribe_cancels, 0);
+            assert_eq!(
+                counters.subscribe_failures.get(&("track cannot be found", true)),
+                Some(&1)
+            );
+        }
+        assert_eq!(room.lifecycle_counters().track_subscribe_attempts, attempts);
+    }
+}
+
+#[test]
 fn subscription_limit_timeout_recovers_as_one_new_attempt() {
     let (mut room, now) = room();
     Arc::make_mut(&mut room.policy).subscription_limit_video = Some(1);
