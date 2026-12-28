@@ -1444,6 +1444,20 @@ impl RoomTask {
                             self.launch_agent_targets(None, Some(participant.clone()), 1);
                         }
                     }
+                    EngineEvent::TrackUnpublished {
+                        room,
+                        participant,
+                        track,
+                    } => {
+                        if let Some(recording) = self.recording.as_mut() {
+                            recording.unpublished(
+                                &room.sid,
+                                &participant.identity,
+                                &participant.sid,
+                                &track.sid,
+                            );
+                        }
+                    }
                     EngineEvent::ParticipantLeft {
                         participant,
                         reason,
