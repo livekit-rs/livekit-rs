@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 
 use str0m::FecSendSample;
 
-use crate::flexfec::zero_extensions;
+use crate::flexfec::zero_extensions_with;
 use crate::flexfec_tx::{
     EncoderState, FecEncoder, LossAggregator, NetworkStats, OverheadEstimate, Protection,
     ProtectionMode, RtpHeader,
@@ -193,7 +193,7 @@ impl FecSendFlow {
             if *sample.ssrc != self.cfg.media {
                 continue;
             }
-            let Some(wire) = cleared_media(sample, &self.cfg) else {
+            let Some((wire, timing)) = cleared_media(sample, &self.cfg) else {
                 continue;
             };
             let timestamp = u32::from_be_bytes([
@@ -204,7 +204,7 @@ impl FecSendFlow {
             ]);
             let key = self.key_frames.get(&timestamp).copied().unwrap_or(false);
             for repair in self.encoder.encode_at(now_ns, &wire, key) {
-                let stamped = reserve_extensions(&repair.wire, &self.cfg);
+                let stamped = reserve_extensions(&repair.wire, &timing);
                 out.push(stamped);
             }
         }
@@ -357,15 +357,30 @@ fn overhead_percent_changed(from: u32, to: u32) -> bool {
 /// The media header as the encoder must see it: the same bytes that went out, with the mutable
 /// extension values cleared in place. `None` when the sample is too short to carry a header, which
 /// str0m cannot produce.
-fn cleared_media(sample: &FecSendSample, cfg: &FecSendCfg) -> Option<Vec<u8>> {
+fn cleared_media(sample: &FecSendSample, cfg: &FecSendCfg) -> Option<(Vec<u8>, FecSendCfg)> {
+    if sample.wire.len() < 12 {
+        return None;
+    }
     let mut wire = sample.wire.clone();
     let ids = [
         cfg.abs_send_time_ext_id,
         cfg.twcc_ext_id,
         cfg.fec_twcc_ext_id,
     ];
-    zero_extensions(&mut wire, &ids);
-    Some(wire)
+    // Estimation can change after binding. Inherit only the timing fields
+    // present on the packet that triggered repair, without resetting the encoder.
+    let mut timing = *cfg;
+    timing.abs_send_time_ext_id = 0;
+    timing.twcc_ext_id = 0;
+    zero_extensions_with(&mut wire, &ids, |id| {
+        if id == cfg.abs_send_time_ext_id {
+            timing.abs_send_time_ext_id = id;
+        }
+        if id == cfg.twcc_ext_id {
+            timing.twcc_ext_id = id;
+        }
+    });
+    Some((wire, timing))
 }
 
 /// Go: the pacer re-adds the abs-send-time and transport-wide-cc entries to each repair packet
@@ -514,6 +529,25 @@ mod tests {
         assert_eq!(flow.protection(), want);
     }
 
+    #[test]
+    fn repair_timing_tracks_estimation_changes_without_rebinding() {
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
+        fixed(&mut flow);
+        for (index, estimated) in [true, false, true].into_iter().enumerate() {
+            let ts = 1000 + index as u32 * 3000;
+            flow.note_frame(ts, true);
+            let mut packet = media(index as u16 + 1, ts, true, &[1; 400]);
+            if !estimated {
+                // Remove the two timing entries, retaining an unrelated extension.
+                packet.wire[16..24].copy_from_slice(&[0x50, 1, 0, 0, 0, 0, 0, 0]);
+            }
+            let repairs = flow.encode(&[packet], index as i64 * 33_000_000);
+            assert_eq!(repairs.len(), 1);
+            let header = RtpHeader::unmarshal(&repairs[0]).unwrap();
+            assert_eq!(header.extensions.len(), if estimated { 2 } else { 0 });
+        }
+    }
+
     /// The repairs of a protected frame leave as complete packets whose header carries the two
     /// reserved entries in pion's order, so the sender can patch the values without moving bytes.
     #[test]
@@ -648,7 +682,7 @@ mod tests {
     #[test]
     fn the_senders_mutable_values_are_protected_as_zeros() {
         let sample = media(7, 1000, true, b"payload");
-        let cleared = cleared_media(&sample, &cfg()).unwrap();
+        let (cleared, _) = cleared_media(&sample, &cfg()).unwrap();
         assert_eq!(
             cleared.len(),
             sample.wire.len(),
@@ -664,7 +698,7 @@ mod tests {
             fec_twcc_ext_id: 0,
             ..cfg()
         };
-        assert_eq!(cleared_media(&sample, &none).unwrap(), sample.wire);
+        assert_eq!(cleared_media(&sample, &none).unwrap().0, sample.wire);
     }
 
     #[test]

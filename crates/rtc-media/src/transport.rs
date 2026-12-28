@@ -809,11 +809,8 @@ impl Transport {
             .media(mid)
             .map(|m| m.remote_extmap().clone())
             .unwrap_or_else(str0m::rtp::ExtensionMap::empty);
-        let estimated = self
-            .rtc
-            .direct_api()
-            .stream_tx_by_mid(mid, None)
-            .is_some_and(|s| s.bwe_participating());
+        // Preserve eligible ids even if this stream is currently unmanaged.
+        // The encoder checks which fields were stamped on each media packet.
         let negotiated_twcc = exts
             .id_of(str0m::rtp::Extension::TransportSequenceNumber)
             .unwrap_or(0);
@@ -825,7 +822,7 @@ impl Transport {
             twcc_ext_id: 0,
             fec_twcc_ext_id: negotiated_twcc,
         };
-        if estimated && mode != rtc_core::config::FeedbackMode::InterceptorEstimate {
+        if mode != rtc_core::config::FeedbackMode::InterceptorEstimate {
             cfg.abs_send_time_ext_id = exts
                 .id_of(str0m::rtp::Extension::AbsoluteSendTime)
                 .unwrap_or(0);

@@ -839,6 +839,11 @@ fn parse_flexfec03_header(data: &[u8]) -> Result<FlexFec, FlexFecError> {
 /// extensions in a raw RTP packet. A malformed extension block is left as it is. Mutates `raw` in
 /// place, which in Go is the copy inside `mediaPacketBuf` (decoder.go:338).
 pub(crate) fn zero_extensions(raw: &mut [u8], ids: &[u8]) {
+    zero_extensions_with(raw, ids, |_| {});
+}
+
+/// Report the entries actually cleared without a second RTP header parse.
+pub(crate) fn zero_extensions_with(raw: &mut [u8], ids: &[u8], mut cleared: impl FnMut(u8)) {
     if ids.is_empty() || raw.len() < 12 || raw[0] & 0x10 == 0 {
         return; // decoder.go:346-348
     }
@@ -885,6 +890,7 @@ pub(crate) fn zero_extensions(raw: &mut [u8], ids: &[u8]) {
             return; // :380-382
         }
         if ids.contains(&id) {
+            cleared(id);
             ext[i + header_size..i + header_size + size].fill(0); // :383-385
         }
         i += header_size + size; // :386
