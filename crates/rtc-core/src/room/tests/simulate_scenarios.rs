@@ -3,6 +3,55 @@ use super::*;
 use crate::session::Simulate;
 use crate::transport_fallback::IcePreference;
 
+#[test]
+fn resume_disconnects_have_independent_windows_and_response_order() {
+    for expired in [false, true] {
+        let (mut room, now) = room();
+        let alice = room.join(params("alice", 16, true), now).unwrap();
+        room.take_effects();
+        simulate(&mut room, &alice, Simulate::DisconnectSignalOnResume, now);
+        simulate(
+            &mut room,
+            &alice,
+            Simulate::DisconnectSignalOnResumeNoMessages,
+            now,
+        );
+        assert!(room.take_effects().is_empty());
+        for attempt in 0..5 {
+            let mut resume = params("alice", 16, true);
+            resume.reconnect = true;
+            resume.participant_sid = Some(alice.sid.clone());
+            let delay = if expired { 5000 } else { 100 * attempt };
+            let joined = room
+                .join(resume, now + Duration::from_millis(delay))
+                .unwrap();
+            assert!(joined.resumed);
+            let effects = room.take_effects();
+            let close = effects
+                .iter()
+                .position(|e| matches!(e, Effect::CloseSignal { .. }));
+            assert_eq!(close.is_some(), !expired && attempt < 4);
+            if !expired && attempt < 3 {
+                assert_eq!(effects.len(), 1);
+            } else {
+                let response = effects
+                    .iter()
+                    .position(|e| {
+                        matches!(
+                            e,
+                            Effect::Signal {
+                                event: SignalEvent::Reconnect(_),
+                                ..
+                            }
+                        )
+                    })
+                    .unwrap();
+                assert!(close.is_none_or(|index| index > response));
+            }
+        }
+    }
+}
+
 fn simulate(room: &mut Room, joined: &Joined, sim: Simulate, now: Instant) {
     room.handle_request(
         &joined.sid,

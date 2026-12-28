@@ -232,6 +232,9 @@ pub struct Room {
     speakers: BTreeMap<ParticipantSid, f32>,
     /// `simulate speaker_update`: inactive speaker updates due at the given time.
     simulated_speaker_clears: Vec<(Instant, ParticipantSid)>,
+    // Resume simulations follow the identity across signal generations.
+    disconnect_after_resume: HashMap<Identity, Instant>,
+    disconnect_before_resume: HashMap<Identity, (Instant, u8)>,
     publication_monitors:
         BTreeMap<(ParticipantSid, TrackSid), error_supervision::PublicationMonitor>,
     subscription_monitors:
@@ -381,6 +384,8 @@ impl Room {
             room_proto_cache: None,
             speakers: BTreeMap::new(),
             simulated_speaker_clears: Vec::new(),
+            disconnect_after_resume: HashMap::new(),
+            disconnect_before_resume: HashMap::new(),
             publication_monitors: BTreeMap::new(),
             subscription_monitors: BTreeMap::new(),
             publisher_connected: Default::default(),
@@ -529,6 +534,9 @@ impl Room {
 
     /// Periodic housekeeping. Returns the next time `tick` must run.
     pub fn tick(&mut self, now: Instant) -> Instant {
+        self.disconnect_after_resume.retain(|_, until| now < *until);
+        self.disconnect_before_resume
+            .retain(|_, (until, _)| now < *until);
         self.flush_due_publisher_updates(now);
         if now >= self.next_batch_flush {
             self.flush_batched_updates(now);

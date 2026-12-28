@@ -507,10 +507,15 @@ impl Room {
                 self.remove_participant(sid, DisconnectReason::Migration, false, now);
             }
             Simulate::DisconnectSignalOnResume | Simulate::DisconnectSignalOnResumeNoMessages => {
-                if let Some(p) = self.participants.get_mut(sid) {
-                    p.disconnect_on_resume = true;
+                if let Some(p) = self.participants.get(sid) {
+                    let identity = p.info.identity.clone();
+                    let until = now + Duration::from_secs(5);
+                    if matches!(sim, Simulate::DisconnectSignalOnResumeNoMessages) {
+                        self.disconnect_before_resume.insert(identity, (until, 3));
+                    } else {
+                        self.disconnect_after_resume.insert(identity, until);
+                    }
                 }
-                self.effects.push(Effect::CloseSignal { to: sid.clone() });
             }
             Simulate::SubscriberBandwidth(bps) => {
                 self.media(MediaCommand::SetBandwidthOverride {

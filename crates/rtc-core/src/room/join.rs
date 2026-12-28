@@ -211,7 +211,6 @@ impl Room {
             ),
             candidate_protocol: params.candidate_protocol,
             media_rtt: super::media_rtt::MediaRtt::new(now),
-            disconnect_on_resume: false,
             last_probe: None,
         };
 
@@ -367,6 +366,27 @@ impl Room {
             }
             let old = p.generation;
             p.generation = p.generation.bump();
+            let identity = &p.info.identity;
+            // Swap the signal session, but leave ICE and queued updates untouched
+            // when Go would close the new sink before writing any response.
+            if let Some((until, left)) = self.disconnect_before_resume.remove(identity)
+                && now < until
+            {
+                if left > 1 {
+                    self.disconnect_before_resume
+                        .insert(identity.clone(), (until, left - 1));
+                }
+                p.signal_connected = false;
+                self.effects.push(Effect::CloseSignal { to: sid.clone() });
+                return Ok(Joined {
+                    sid: sid.clone(),
+                    generation: p.generation,
+                    resumed: true,
+                    client: p.client.clone(),
+                    one_shot: p.capabilities.one_shot,
+                    replaced_generation: Some(old),
+                });
+            }
             p.media_recovery_epoch = p
                 .media_recovery_epoch
                 .checked_add(1)
@@ -377,7 +397,10 @@ impl Room {
             p.transport_failed_at = None;
             // ResumeParticipant swaps the signal source and sink on the existing
             // participant. Its SDK, protocol and negotiated capabilities stay fixed.
-            let drop_signal = std::mem::take(&mut p.disconnect_on_resume);
+            let drop_signal = self
+                .disconnect_after_resume
+                .remove(identity)
+                .is_some_and(|until| now < until);
             (old, p.fallback.last_signal, p.capabilities, drop_signal)
         };
 
@@ -555,14 +578,16 @@ impl Room {
             }
         }
 
+        if drop_signal {
+            self.participants.get_mut(sid).unwrap().signal_connected = false;
+            self.effects.push(Effect::CloseSignal { to: sid.clone() });
+        }
+
         let claims = self.participants.get_mut(sid).map(|p| {
             crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone())
         });
         if let Some(claims) = claims {
             self.signal(sid, SignalEvent::ClaimsChanged(Box::new(claims)));
-        }
-        if drop_signal {
-            self.effects.push(Effect::CloseSignal { to: sid.clone() });
         }
 
         let generation = self

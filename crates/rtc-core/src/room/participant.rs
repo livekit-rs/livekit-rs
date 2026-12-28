@@ -250,8 +250,6 @@ pub(crate) struct Participant {
     pub fallback: crate::transport_fallback::TransportFallback,
     pub candidate_protocol: crate::transport_fallback::IcePreference,
     pub media_rtt: super::media_rtt::MediaRtt,
-    /// `simulate disconnect_signal_on_resume`: drop the next resumed signal.
-    pub disconnect_on_resume: bool,
     pub last_probe: Option<QualityProbe>,
 }
 
