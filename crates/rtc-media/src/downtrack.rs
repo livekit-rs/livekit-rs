@@ -120,9 +120,30 @@ struct Vp8Counters {
 struct Vp8DdHistory {
     last: Option<u64>,
     wide: bool,
-    last_raw: u64,
+    total_wrap: u64,
+    last_wrap: u64,
     missing: std::collections::VecDeque<(u64, u16)>,
     dropped: std::collections::VecDeque<u64>,
+}
+
+impl Vp8DdHistory {
+    // The previous picture's M bit sets the wrap width. A late packet
+    // from before that wrap must look up the previous extended ID.
+    fn extend(&mut self, raw: u64) -> u64 {
+        let Some(last) = self.last else {
+            return raw;
+        };
+        let candidate = self.total_wrap + raw;
+        if self.last_wrap != 0 && candidate > last + self.last_wrap / 2 {
+            return candidate - self.last_wrap;
+        }
+        let modulus = if self.wide { 32768 } else { 128 };
+        if raw + modulus / 2 < (last & (modulus - 1)) {
+            self.last_wrap = modulus;
+            self.total_wrap += modulus;
+        }
+        self.total_wrap + raw
+    }
 }
 
 pub(crate) struct DownTrack {
@@ -830,25 +851,19 @@ impl DownTrack {
         let wide = payload[2] & 0x80 != 0;
         let restart = history.last.is_none();
         let last = history.last.unwrap_or(raw);
-        let modulus = if history.wide { 32768 } else { 128 };
+        let id = history.extend(raw);
         let ids = &mut self.vp8_ids;
         let picture = if late {
-            let mask = if wide { 0x7fff } else { 0x7f };
-            let &(id, offset) = history.missing.iter().rev().find(|(n, _)| {
-                (n.wrapping_sub(last).wrapping_add(history.last_raw) & mask) == raw
-            })?;
+            let &(_, offset) = history.missing.iter().rev().find(|(n, _)| *n == id)?;
             (id as u16).wrapping_sub(offset) & 0x7fff
         } else {
-            let mut id = if restart { raw } else { last - history.last_raw + raw };
-            if raw + modulus / 2 < history.last_raw {
-                id += modulus;
-            }
             history.last = Some(id);
-            history.last_raw = raw;
             history.wide = wide;
             if gap && !restart {
                 for n in last.max(id.saturating_sub(49))..=id {
-                    if !history.dropped.contains(&n) {
+                    if !history.dropped.contains(&n)
+                        && !history.missing.iter().any(|(cached, _)| *cached == n)
+                    {
                         if history.missing.len() == 50 {
                             history.missing.pop_front();
                         }
@@ -1260,6 +1275,40 @@ mod tests {
         assert!(!down.select_vp8_temporal(1, true, false, 0));
         assert!(down.select_vp8_temporal(0, false, true, 2));
         assert!(down.select_vp8_temporal(2, false, false, 2));
+    }
+
+    #[test]
+    fn vp8_dd_mixed_width_reordering_uses_the_previous_wrap_size() {
+        let mut history = Vp8DdHistory {
+            last: Some(32766),
+            wide: true,
+            ..Default::default()
+        };
+        assert_eq!(history.extend(5), 32773);
+        history.last = Some(32893);
+        history.wide = false;
+        assert_eq!(history.extend(5), 32901);
+        history.last = Some(32901);
+        assert_eq!(history.extend(73), 32841);
+        assert_eq!(history.extend(6), 32902);
+    }
+
+    #[test]
+    fn vp8_dd_late_packet_must_match_the_extended_missing_picture() {
+        let mut d = video(Instant::now());
+        let send = |d: &mut DownTrack, id: u8, gap, late| {
+            let bytes = std::sync::Arc::<[u8]>::from([0x90, 0x80, id, 0x55]);
+            let header = str0m::rtp::Vp8Descriptor::parse(&bytes).unwrap();
+            d.vp8_dd_payload(&bytes, &header, true, gap, late)
+        };
+        send(&mut d, 10, false, false).unwrap();
+        send(&mut d, 12, true, false).unwrap();
+        assert_eq!(send(&mut d, 11, false, true).unwrap()[2], 11);
+        for id in (13..=127).chain(0..=12) {
+            send(&mut d, id, false, false).unwrap();
+        }
+        // The old hole at 11 must not admit a late fragment of picture 139.
+        assert!(send(&mut d, 11, false, true).is_none());
     }
 
     #[test]
