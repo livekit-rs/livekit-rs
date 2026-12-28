@@ -852,14 +852,38 @@ impl Session {
             return false;
         }
 
-        stream.ensure_media_register(false);
-        let seq_no = {
-            let lookup = &self.max_rx_seq_lookup;
-            stream.extend_seq(&header, false, |ssrc| lookup.get(&ssrc).copied())
-        };
-        if !stream.is_new_packet(false, seq_no) {
+        // BufferBase feeds accepted FEC recoveries through the same source
+        // accounting as RTX. A later original is a duplicate, but recovery
+        // itself is neither a wire arrival nor a new source generation.
+        if !stream.receive_traffic.is_started() {
             return false;
         }
+        let candidate = stream.extend_seq(&header, false, |_| None);
+        if !stream.is_new_packet(false, candidate) {
+            return false;
+        }
+        let admission = stream.receive_traffic.receive(
+            wire.len(),
+            params.spec().codec,
+            params.pt(),
+            true,
+            false,
+            *candidate,
+            Some(header.sequence_number),
+            wire.len() > header.header_len,
+            header.timestamp,
+            clock_rate.get(),
+            false,
+            now,
+        );
+        let Some(flow) = admission.flow() else {
+            return false;
+        };
+        if admission.duplicated() {
+            return false;
+        }
+        let seq_no = flow.seq.into();
+        stream.set_admitted_timestamp(flow.timestamp);
         let receipt = stream.update_register(now, &header, clock_rate, false, seq_no);
         // The FlexFEC decoder re-enters the media buffer as a repair (buffer_base.go:1220), so the
         // recovered sequence number stays lost in this publisher's reception report. `protects` was
@@ -884,7 +908,7 @@ impl Session {
                     temporal: None,
                     extension_index: 0,
                     received: now,
-                    out_of_order: receipt.hole_fill,
+                    out_of_order: !flow.in_order,
                     buffered: false,
                 }),
             ));
@@ -892,7 +916,7 @@ impl Session {
         if observes_packet(self.video_packet_events, self.all_video_packet_events, codec) {
             self.pending_media_packets.push_back(crate::media::MediaPacket {
                 source_id: stream.receive_traffic.source_id(),
-                received_out_of_order: receipt.hole_fill,
+                received_out_of_order: !flow.in_order,
                 logical_rtp_bytes: wire.len(),
                 mid,
                 rid,
@@ -3295,6 +3319,7 @@ mod tests {
         let encrypted = tx.protect_rtp(&wire, &header, 105);
         session.handle_rtp_receive(now, &encrypted);
         let traffic = session.node_traffic;
+        let before = session.streams.take_receive_traffic().pop().unwrap();
         for seq in [103, 104] {
             wire[3] = seq;
             wire[17] = seq;
@@ -3313,6 +3338,20 @@ mod tests {
             }
         }
         assert_eq!(sequences, [105, 103, 104]);
+        let recovered = session.streams.take_receive_traffic().pop().expect("recovery updates the media source");
+        assert_eq!(recovered.bytes, before.bytes + 2 * wire.len() as u64);
+        assert_eq!(recovered.packets, before.packets + 2);
+        assert_eq!(recovered.expected_packets, before.expected_packets);
+        assert_eq!(recovered.duplicates, before.duplicates);
+
+        // The real 104 arrives after FEC. Count a wire duplicate but never forward it twice.
+        let header = RtpHeader::parse(&wire, &ExtensionMap::empty()).unwrap();
+        let late = tx.protect_rtp(&wire, &header, 104);
+        session.handle_rtp_receive(now, &late);
+        let after = session.streams.take_receive_traffic().pop().unwrap();
+        assert_eq!(after.duplicates, recovered.duplicates + 1);
+        assert_eq!(after.bytes, recovered.bytes + wire.len() as u64);
+        assert!(session.pending_media_packets.is_empty());
         session.remove_media(mid);
         assert!(session.pending_media_packets.is_empty());
         assert!(session.streams.stream_rx(&101.into()).is_none());
@@ -3650,6 +3689,18 @@ mod tests {
         assert_eq!(data.data.as_ref(), &[0x80, 0, 0x81, 0, 0x82, 0]);
     }
 
+    // Feedback eligibility is looked up by MID even in direct RTP mode.
+    fn add_twcc_video(session: &mut Session, pt: Pt, exts: ExtensionMap) {
+        let mut media = Media::from_direct_api(
+            Mid::from("v"),
+            0,
+            crate::media::MediaKind::Video,
+            exts,
+        );
+        media.set_remote_pts(vec![pt]);
+        session.add_media(media);
+    }
+
     #[test]
     fn authenticated_duplicate_osn_and_replay_still_acknowledge_fresh_transport_sequences() {
         let now = Instant::now();
@@ -3675,6 +3726,7 @@ mod tests {
         );
         let mut exts = ExtensionMap::empty();
         exts.set(3, Extension::TransportSequenceNumber);
+        add_twcc_video(&mut session, params.pt(), exts.clone());
         session.exts = exts.clone();
         let mut feed = |session: &mut Session, repair: bool, sn: u16, tcc: u16, payload: &[u8]| {
             let mut bytes = vec![
@@ -3759,6 +3811,7 @@ mod tests {
                 .expect_stream_rx(101.into(), None, MidRid(mid, None), false);
             let mut exts = ExtensionMap::empty();
             exts.set(3, Extension::TransportSequenceNumber);
+            add_twcc_video(&mut session, params.pt(), exts.clone());
             session.exts = exts.clone();
             let mut feed = |session: &mut Session, sn: u16, ts: u32, transport: u16, ms: u64| {
                 let mut bytes = vec![0u8; 12];
@@ -3901,6 +3954,7 @@ mod tests {
         // transport sequence399 must be acknowledged without poisoning SN100.
         let mut exts = ExtensionMap::empty();
         exts.set(3, Extension::TransportSequenceNumber);
+        add_twcc_video(&mut session, params.pt(), exts.clone());
         session.exts = exts.clone();
         let mut padding = vec![0u8; 12];
         padding[0] = 0xb0;
@@ -4084,6 +4138,7 @@ mod tests {
             .expect_stream_rx(101.into(), Some(201.into()), MidRid(mid, None), false);
         let mut exts = ExtensionMap::empty();
         exts.set(3, Extension::TransportSequenceNumber);
+        add_twcc_video(&mut session, params.pt(), exts.clone());
         session.exts = exts.clone();
 
         let mut send = |session: &mut Session,
