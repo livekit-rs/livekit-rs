@@ -411,12 +411,7 @@ impl MediaEngine {
                             i32::from(parsed.spatial()),
                         );
                         if resuming {
-                            events.push(MediaEvent::StreamState {
-                                subscriber: d.spec.subscriber.clone(),
-                                publisher: d.spec.publisher.clone(),
-                                track_sid: d.spec.track_sid.clone(),
-                                state: StreamState::Active,
-                            });
+                            d.notify_stream_state(StreamState::Active, events);
                         }
                     }
                     (PacketSlot::Padding(sequence), _) => {

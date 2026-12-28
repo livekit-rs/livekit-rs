@@ -7,8 +7,8 @@
 use std::time::{Duration, Instant};
 
 use rtc_core::ids::TransportId;
-use rtc_core::media_api::DownTrackSpec;
-use rtc_core::model::{TrackKind, TrackSettings, VideoQuality};
+use rtc_core::media_api::{DownTrackSpec, MediaEvent};
+use rtc_core::model::{StreamState, TrackKind, TrackSettings, VideoQuality};
 use str0m::media::{Frequency, MediaTime, Mid, Pt};
 
 use crate::layers::{self, INVALID_SPATIAL, MAX_SPATIAL};
@@ -155,6 +155,7 @@ pub(crate) struct DownTrack {
     pub sub_muted: bool,
     pub pub_muted: bool,
     pub bw_paused: bool,
+    stream_state: Option<StreamState>,
 
     // layer selection
     pub target: i32,
@@ -260,6 +261,7 @@ impl DownTrack {
             alloc_temporal_cap: crate::layers::MAX_TEMPORAL as u8,
             pub_muted: false,
             bw_paused: false,
+            stream_state: None,
             target: INVALID_SPATIAL,
             current: INVALID_SPATIAL,
             reference_spatial: None,
@@ -321,6 +323,9 @@ impl DownTrack {
     /// Recompute `max_spatial` from the applied settings and the publisher layers.
     pub(crate) fn apply_settings_layers(&mut self, up: &UpTrack) {
         self.sub_muted = self.settings.disabled;
+        if self.sub_muted {
+            self.stream_state = None;
+        }
         if !self.is_video() {
             self.max_spatial = 0;
             return;
@@ -529,6 +534,33 @@ impl DownTrack {
     /// Current temporal admission, after the actual keyframe-gated decision.
     pub(crate) fn forwarded_temporal_cap(&self) -> u8 {
         self.svc_temporal
+    }
+
+    /// Go tracks client-visible state separately from the forwarding lock.
+    /// Mute silently sets inactive, while feed loss leaves this state alone.
+    pub(crate) fn notify_stream_state(&mut self, state: StreamState, events: &mut Vec<MediaEvent>) {
+        if self.stream_state.replace(state) == Some(state) {
+            return;
+        }
+        events.push(MediaEvent::StreamState {
+            subscriber: self.spec.subscriber.clone(),
+            publisher: self.spec.publisher.clone(),
+            track_sid: self.spec.track_sid.clone(),
+            state,
+        });
+    }
+
+    pub(crate) fn pause_video(&mut self, deficient: bool, events: &mut Vec<MediaEvent>) {
+        if self.target >= 0 || self.current >= 0 {
+            self.stop_forwarding();
+        }
+        self.target = INVALID_SPATIAL;
+        self.alloc_cap = INVALID_SPATIAL;
+        self.bw_paused = deficient;
+        self.scorer.set_paused(deficient);
+        if deficient {
+            self.notify_stream_state(StreamState::Paused, events);
+        }
     }
 
     /// Stop forwarding (mute/pause/disable); the next frame needs a resync.
@@ -886,6 +918,7 @@ impl DownTrack {
         }
         self.pub_muted = muted;
         if muted {
+            self.stream_state = None;
             let was_flowing = self.current >= 0;
             self.stop_forwarding();
             if !self.is_video() {
@@ -1741,6 +1774,26 @@ mod tests {
         assert_eq!((d.current, d.target), (1, 1));
         assert!(!d.wants_keyframe());
         assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+    }
+
+    #[test]
+    fn dry_feed_and_relock_do_not_duplicate_client_stream_state() {
+        let now = Instant::now();
+        let mut d = video(now);
+        let mut events = Vec::new();
+        d.notify_stream_state(StreamState::Active, &mut events);
+        d.pause_video(false, &mut events);
+        assert!(!d.bw_paused);
+        assert_eq!(d.effective_max(), INVALID_SPATIAL);
+        d.notify_stream_state(StreamState::Active, &mut events);
+        assert_eq!(events.len(), 1);
+        d.pause_video(true, &mut events);
+        d.pause_video(true, &mut events);
+        assert_eq!(events.len(), 2);
+        d.set_pub_muted(true, now);
+        d.set_pub_muted(false, now);
+        d.pause_video(true, &mut events);
+        assert_eq!(events.len(), 3);
     }
 
     #[test]

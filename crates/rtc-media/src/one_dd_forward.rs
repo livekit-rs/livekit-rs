@@ -410,12 +410,7 @@ impl MediaEngine {
                     admissions.accepted(spatial, temporal, spatial);
                     fec_frame = Some(time.numer() as u32);
                     if resumed {
-                        self.events.push(MediaEvent::StreamState {
-                            subscriber: down.spec.subscriber.clone(),
-                            publisher: down.spec.publisher.clone(),
-                            track_sid: down.spec.track_sid.clone(),
-                            state: StreamState::Active,
-                        });
+                        down.notify_stream_state(StreamState::Active, &mut self.events);
                     }
                 }
                 PacketSlot::Media(sequence) | PacketSlot::Padding(sequence) => {

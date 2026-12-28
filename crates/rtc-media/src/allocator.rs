@@ -628,6 +628,18 @@ pub(crate) fn allocate_with_unmanaged_policy(
         }
     }
 
+    // Go allocateAllTracks takes the Pause path before inspecting the
+    // ladders when exempt streams have exhausted the channel. A dry feed
+    // loses its target too, but does not become bandwidth-deficient.
+    if remaining == 0 && allow_pause {
+        for (track, grant) in tracks.iter().zip(&mut grants) {
+            if !track.exempt {
+                *grant = LayerGrant::PAUSED;
+            }
+        }
+        return grants;
+    }
+
     // Tracks without any measurement inside the subscribed layer are not
     // constrained: nothing in the ladder can be charged for them, which is the
     // same pass Go takes when `brs` is empty below `maxLayer`.
@@ -863,6 +875,19 @@ mod tests {
         share.exempt = true;
         let t = vec![share, track(1, 2, B)];
         assert_eq!(spatial(&allocate(Some(2_700_000), &t, false)), vec![0, 1]);
+    }
+
+    #[test]
+    fn dry_feed_loses_its_target_without_bandwidth_deficiency_at_zero_budget() {
+        let mut share = track(2, 0, [500_000, 0, 0]);
+        share.exempt = true;
+        let tracks = [share, track(1, 2, [0; 3]), track(1, 2, B)];
+        let exhausted = plan(Some(500_000), &tracks, 0, true);
+        assert_eq!(exhausted.caps, [0, -1, -1]);
+        assert!(!is_deficient(&tracks[1], exhausted.grant(1)));
+        assert!(is_deficient(&tracks[2], exhausted.grant(2)));
+        assert_eq!(plan(Some(500_001), &tracks, 0, true).caps[1], 2);
+        assert_eq!(plan(Some(500_000), &tracks, 0, false).caps[1], 2);
     }
 
     #[test]

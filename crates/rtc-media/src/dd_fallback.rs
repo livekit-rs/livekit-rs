@@ -587,12 +587,7 @@ impl MediaEngine {
                         admissions.accepted(layer.0, layer.1, layer.0);
                         fec_frame = Some(time.numer() as u32);
                         if !was_active {
-                            events.push(MediaEvent::StreamState {
-                                subscriber: d.spec.subscriber.clone(),
-                                publisher: d.spec.publisher.clone(),
-                                track_sid: d.spec.track_sid.clone(),
-                                state: StreamState::Active,
-                            });
+                            d.notify_stream_state(StreamState::Active, events);
                         }
                     }
                     crate::av1::PacketSlot::Padding(sequence) => {

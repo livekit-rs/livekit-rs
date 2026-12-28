@@ -1233,12 +1233,7 @@ impl MediaEngine {
                     dirty.push(out_tid);
                 }
                 if resumed && is_video {
-                    events.push(MediaEvent::StreamState {
-                        subscriber: d.spec.subscriber.clone(),
-                        publisher: d.spec.publisher.clone(),
-                        track_sid: d.spec.track_sid.clone(),
-                        state: StreamState::Active,
-                    });
+                    d.notify_stream_state(StreamState::Active, events);
                 }
             }
             for (s, want) in want_pli.iter().enumerate() {
@@ -2383,11 +2378,12 @@ impl MediaEngine {
         }
         t.allocated_bps = plan.allocated_bps;
         t.allocation_overshoot_bps = plan.overshoot_bps;
-        t.paused_video_tracks = plan
-            .caps
+        t.paused_video_tracks = tracks
             .iter()
-            .zip(&tracks)
-            .filter(|(cap, track)| **cap < 0 && track.max_spatial >= 0)
+            .enumerate()
+            .filter(|(k, track)| {
+                !plan.grant(*k).valid() && allocator::is_deficient(track, plan.grant(*k))
+            })
             .count();
         // Go `adjustState` at the end of `allocateAllTracks`: any managed track
         // still below its desired layer leaves the channel Deficient, and only a
@@ -2413,18 +2409,7 @@ impl MediaEngine {
                 }
                 let cap = caps[k];
                 if cap < 0 {
-                    if !d.bw_paused {
-                        d.bw_paused = true;
-                        d.stop_forwarding();
-                        d.target = INVALID_SPATIAL;
-                        d.scorer.set_paused(true);
-                        events.push(MediaEvent::StreamState {
-                            subscriber: d.spec.subscriber.clone(),
-                            publisher: d.spec.publisher.clone(),
-                            track_sid: d.spec.track_sid.clone(),
-                            state: StreamState::Paused,
-                        });
-                    }
+                    d.pause_video(allocator::is_deficient(&tracks[k], d.last_grant), events);
                     continue;
                 }
                 let resumed = d.bw_paused;
