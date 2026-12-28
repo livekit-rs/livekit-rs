@@ -418,6 +418,22 @@ mod analytics_tests {
         ev.webhook.as_ref().expect("webhook payload")
     }
 
+    #[tokio::test]
+    async fn each_destination_records_its_own_enqueue_time() {
+        let first = receiver(StatusCode::OK, None, false).await;
+        let second = receiver(StatusCode::OK, None, false).await;
+        let mut cfg = config(&first.url);
+        cfg.urls.push(second.url.clone());
+        let cap = Arc::new(Capture::default());
+        let notifier = WebhookNotifier::new(&cfg, keys(), false).unwrap();
+        notifier.attach_analytics(cap.clone());
+        notifier.notify_webhook(event("egress_started"));
+        notifier.stop(true).await;
+        let events = cap.all();
+        assert_eq!(events.len(), 2);
+        assert_ne!(info(&events[0]).queued_at, info(&events[1]).queued_at);
+    }
+
     /// The delivered leg: Go's envelope plus every dispatch field the attempt
     /// records, and the two fields upstream leaves untouched
     /// (`events.go:572-581`, `resource_url_notifier.go:343-358`).

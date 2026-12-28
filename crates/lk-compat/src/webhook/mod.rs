@@ -408,15 +408,17 @@ impl Inner {
         self: &Arc<Self>,
         urlq: &Arc<UrlQueues>,
         key: &str,
-        item: Item,
+        make_item: impl FnOnce() -> Item,
     ) -> Result<(), WebhookError> {
         if self.state.load(Ordering::SeqCst) != OPEN {
             // Go returns `errClosed` before it reaches a counter
             // (`resource_url_notifier.go:197-199`), so this drop has no series.
+            let item = make_item();
             self.note_drop(&item.url, &item.event, "notifier is closed");
             return Err(WebhookError::Closed);
         }
         if self.max_depth == 0 {
+            let item = make_item();
             self.note_drop(&item.url, &item.event, REASON_QUEUE_FULL);
             self.stats.inc_drop(REASON_QUEUE_FULL);
             self.report(&item, analytics::Report::dropped_at_enqueue());
@@ -433,10 +435,13 @@ impl Inner {
         };
         let mut map = urlq.queues.lock().unwrap_or_else(|e| e.into_inner());
         if self.state.load(Ordering::SeqCst) != OPEN {
+            let item = make_item();
             self.note_drop(&item.url, &item.event, "notifier is closed");
             return Err(WebhookError::Closed);
         }
-        let mut item = Some(item);
+        // Go timestamps each resourceQueue.Enqueue independently, after
+        // destination lookup. Earlier destinations must not age this item.
+        let mut item = Some(make_item());
         // A closed channel (idle retirement racing the lookup) is replaced once.
         for _ in 0..2 {
             if !map.contains_key(key) {
@@ -680,25 +685,19 @@ impl WebhookNotifier {
                 .map_err(|e| WebhookError::Encoding(e.to_string()))?,
         );
         let key = events::event_key(&ev);
-        let now = Instant::now();
-        let queued_at = SystemTime::now();
         let seed = Arc::new(analytics::seed_info(&ev));
         if static_allowed {
             for urlq in &inner.urls {
-                inner.enqueue(
-                    urlq,
-                    &key,
-                    Item {
-                        url: urlq.url.clone(),
-                        api_key: inner.api_key.clone(),
-                        event: ev.event.clone(),
-                        body: body.clone(),
-                        enqueued: now,
-                        queued_at,
-                        reports: true,
-                        seed: seed.clone(),
-                    },
-                )?;
+                inner.enqueue(urlq, &key, || Item {
+                    url: urlq.url.clone(),
+                    api_key: inner.api_key.clone(),
+                    event: ev.event.clone(),
+                    body: body.clone(),
+                    enqueued: Instant::now(),
+                    queued_at: SystemTime::now(),
+                    reports: true,
+                    seed: seed.clone(),
+                })?;
             }
         }
         for extra in extras {
@@ -722,22 +721,18 @@ impl WebhookNotifier {
             }
             // Per-request filter_params is intentionally ignored by the fixed
             // source; global filters do not leak into this independent queue.
-            inner.enqueue(
-                &inner.extra,
-                &key,
-                Item {
-                    url: extra.url.clone(),
-                    api_key: api_key.clone(),
-                    event: ev.event.clone(),
-                    body: body.clone(),
-                    enqueued: now,
-                    queued_at,
-                    // Upstream's extra-webhook notifier is built without ever
-                    // receiving the processed hook, so nothing on this queue reports.
-                    reports: false,
-                    seed: seed.clone(),
-                },
-            )?;
+            inner.enqueue(&inner.extra, &key, || Item {
+                url: extra.url.clone(),
+                api_key: api_key.clone(),
+                event: ev.event.clone(),
+                body: body.clone(),
+                enqueued: Instant::now(),
+                queued_at: SystemTime::now(),
+                // Upstream's extra-webhook notifier is built without ever
+                // receiving the processed hook, so nothing on this queue reports.
+                reports: false,
+                seed: seed.clone(),
+            })?;
         }
         Ok(())
     }
