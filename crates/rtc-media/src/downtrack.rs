@@ -930,12 +930,11 @@ impl DownTrack {
             {
                 self.svc_temporal = temporal;
             }
-            // Spatial scale-down (current > target, at E) and scale-up (keyframe
-            // with a higher layer) are exclusive in Go and both resolve to the
-            // clamped target.
-            if (self.current > self.target && ending)
-                || (self.current < self.target && keyframe && highest > self.current)
-            {
+            // E may end a lower component before the target arrives.
+            // Only an upgrade depends on the layer of this packet.
+            if self.current > self.target && ending {
+                self.current = self.target;
+            } else if self.current < self.target && keyframe && highest > self.current {
                 self.current = self.target.min(highest);
             }
         }
@@ -2102,6 +2101,16 @@ mod vp9_temporal_source_tests {
         let payload = picture.selected_payload(b"abcdefgh", mask).unwrap();
         assert_eq!(payload.ends, [None, Some(3), Some(6)]);
         assert_eq!(&payload.data[..6], b"cdefgh");
+
+        // S2 -> S1 on a predicted picture. S0 ends first, then S1
+        // must still be forwarded and marked without another keyframe.
+        d.target = 1;
+        d.svc_temporal = 0;
+        let predicted = crate::svc::Vp9Layers { temporal: 0, ..picture };
+        let (_, mask, marker) = d.select_vp9_picture(predicted, false, 0, flags, [false; 3]);
+        assert_eq!((mask, marker, d.current), (0b011, true, 1));
+
+        d.target = 2;
         d.current = 0;
         d.svc_temporal = 0;
         let base = crate::svc::Vp9Layers { ends: [Some(2), None, None], temporal: 0 };
