@@ -219,6 +219,68 @@ async fn slow_controller_consumer_retains_only_the_admitted_response_prefix() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn owner_reports_start_errors_before_hijack_and_drains_after_admission_failure() {
+    let (mut state, net) = crate::test_support::state().await;
+    state.room_control = None;
+    for (first, expected) in [
+        (None, "timeout waiting for start session"),
+        (
+            Some(rpc::RelaySignalRequest::default()),
+            "expected start session message",
+        ),
+        (
+            Some(rpc::RelaySignalRequest {
+                start_session: Some(pb::StartSession::default()),
+                ..Default::default()
+            }),
+            "failed to read participant from session: unexpected end of JSON input",
+        ),
+        (
+            Some(rpc::RelaySignalRequest {
+                start_session: Some(pb::StartSession {
+                    grants_json: "{}".into(),
+                    room_name: "rejected".into(),
+                    identity: "participant".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            "",
+        ),
+    ] {
+        let (owner, mut client, mut listener) = pair().await;
+        let mut config = relay_config();
+        if let Some(request) = first {
+            client.send(&request).await.unwrap();
+        } else {
+            config.retry_timeout = Duration::from_millis(10);
+        }
+        let task = tokio::spawn(run_owner(
+            state.clone(),
+            owner,
+            config,
+            Cancellation::default(),
+        ));
+        if expected.is_empty() {
+            let terminal = client.recv().await.unwrap().message;
+            assert!(terminal.close && terminal.responses.is_empty());
+            assert_eq!(terminal.seq, 0);
+        }
+        assert!(client.recv().await.is_none());
+        let cause = client.error().unwrap();
+        if expected.is_empty() {
+            assert_eq!(cause.message, "stream closed");
+        } else {
+            assert_eq!(cause.code, "unknown");
+            assert_eq!(cause.message, expected);
+        }
+        assert!(task.await.unwrap().is_err());
+        listener.close().await;
+    }
+    net.shutdown();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn closed_stream_writer_exits_without_spinning_through_retry_budget() {
     let (mut server, mut client, mut listener) = pair().await;
     client.close(None).await.unwrap();

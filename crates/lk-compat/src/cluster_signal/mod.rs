@@ -553,35 +553,75 @@ impl Drop for Completion {
     }
 }
 
+// After RelaySignal hijacks the stream, a rejected session closes the
+// application sink first. Use its normal retry and ACK path even for an
+// empty final batch so the controller observes EOF before transport close.
+async fn finish_rejected_session(
+    relay: &mut RpcStream<rpc::RelaySignalResponse, rpc::RelaySignalRequest>,
+    config: RelayConfig,
+    stop: Cancellation,
+    response: Option<Vec<u8>>,
+) {
+    let (tx, pending) = mpsc::channel(1);
+    if let Some(raw) = response {
+        let _ = tx.try_send(raw);
+    }
+    drop(tx);
+    let _ = write_batches(relay.sender(), pending, config, stop, true).await;
+    let _ = relay.close(None).await;
+}
+
 async fn run_owner(
     state: AppState,
     mut relay: RpcStream<rpc::RelaySignalResponse, rpc::RelaySignalRequest>,
     config: RelayConfig,
     stop: Cancellation,
 ) -> Result<(), RpcError> {
-    let first = tokio::select! {biased;_=stop.cancelled()=>return Ok(()),value=tokio::time::timeout(config.retry_timeout,relay.recv())=>value.map_err(|_|RpcError::new("deadline_exceeded","timeout waiting for start session"))?.ok_or_else(||RpcError::new("unavailable","stream closed before start session"))?};
-    let start = first
-        .message
-        .start_session
-        .ok_or_else(|| RpcError::new("invalid_argument", "expected start session message"))?;
-    let params = codec::join_params(&start)?;
+    let first = tokio::select! {
+        biased;
+        _ = stop.cancelled() => return Ok(()),
+        value = tokio::time::timeout(config.retry_timeout, relay.recv()) => value,
+    };
+    // Before Hijack the PSRPC handler returns the setup error directly,
+    // without emitting a RelaySignalResponse.
+    let setup = match first {
+        Ok(None) => return Ok(()),
+        Err(_) => Err(failure("timeout waiting for start session")),
+        Ok(Some(first)) => first
+            .message
+            .start_session
+            .ok_or_else(|| failure("expected start session message"))
+            .and_then(|start| {
+                let params = codec::join_params(&start).map_err(|error| {
+                    failure(format!(
+                        "failed to read participant from session: {}",
+                        error.message
+                    ))
+                })?;
+                Ok((start, params))
+            }),
+    };
+    let (start, params) = match setup {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = relay.close(Some(error.clone())).await;
+            return Err(error);
+        }
+    };
     if let Err(message) = crate::signal::check_owner_profile_sizes(&state, &params) {
-        // Fixed RelaySignal closes its application sink on a StartSession
-        // rejection. Retire the relay after the empty final response, so a
-        // fast rejection cannot race the ingress's StartSession ACK as a
-        // transport-level setup failure.
-        let (responses, pending) = mpsc::channel(1);
-        drop(responses);
-        let _ = write_batches(relay.sender(), pending, config, stop, true).await;
-        let _ = relay.close(None).await;
+        finish_rejected_session(&mut relay, config, stop, None).await;
         return Err(RpcError::new("invalid_argument", message));
     }
+    let Some(control) = state.room_control.as_ref() else {
+        finish_rejected_session(&mut relay, config, stop, None).await;
+        return Err(RpcError::new(
+            "failed_precondition",
+            "room authority missing",
+        ));
+    };
     let session_started_at = tokio::time::Instant::now().into_std();
     let prepared =
-        state
-            .room_control
-            .as_ref()
-            .ok_or_else(|| RpcError::new("failed_precondition", "room authority missing"))?
+        control
             .prepare_signal_room(start.create_room.clone().unwrap_or_else(|| {
                 pb::CreateRoomRequest {
                     name: start.room_name.clone(),
@@ -596,6 +636,7 @@ async fn run_owner(
             params.client.sdk,
             state.config.rtc.enable_warp && !params.capabilities.one_shot,
         );
+        finish_rejected_session(&mut relay, config, stop, None).await;
         return Err(error);
     }
     let mut cache = crate::signal::encode::RequestCache::default();
@@ -618,16 +659,14 @@ async fn run_owner(
                 reason: rtc_core::model::DisconnectReason::StateMismatch,
                 action: rtc_core::session::LeaveAction::Reconnect,
             };
-            if let Some(raw) =
-                context.compose_wire(event, &rtc_core::ids::ParticipantSid::default())
-            {
-                let raw = codec::response_batch(0, true, &[raw])?;
-                let _ = relay.send_raw(&raw, config.retry_timeout).await;
-            }
-            let _ = relay.close(None).await;
+            let response = context.compose_wire(event, &rtc_core::ids::ParticipantSid::default());
+            finish_rejected_session(&mut relay, config, stop, response).await;
             return Ok(());
         }
-        Err(error) => return Err(failure(error)),
+        Err(error) => {
+            finish_rejected_session(&mut relay, config, stop, None).await;
+            return Err(failure(error));
+        }
     };
     context.client = handle.client.clone();
     let sid = handle.participant_sid.clone();

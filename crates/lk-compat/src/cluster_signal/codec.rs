@@ -90,10 +90,26 @@ pub(crate) fn start_session(
     })
 }
 pub(crate) fn join_params(start: &pb::StartSession) -> Result<JoinParams, RpcError> {
-    let value: serde_json::Value = serde_json::from_str(&start.grants_json).map_err(failure)?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| RpcError::new("invalid_argument", "invalid grants JSON"))?;
+    use serde_json::Value;
+    let value: Value = serde_json::from_str(&start.grants_json).map_err(|error| {
+        if error.is_eof() {
+            failure("unexpected end of JSON input")
+        } else {
+            failure(error)
+        }
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        let kind = match value {
+            Value::Array(_) => "array",
+            Value::Bool(_) => "bool",
+            Value::String(_) => "string",
+            Value::Number(_) => "number",
+            _ => return failure("invalid grants JSON"),
+        };
+        failure(format!(
+            "json: cannot unmarshal {kind} into Go value of type auth.ClaimGrants"
+        ))
+    })?;
     let decoded = crate::auth::claims::decode_grants(object).map_err(failure)?;
     let client = crate::convert::client_info_to_meta(&start.client.clone().unwrap_or_default());
     let mut capabilities = crate::profile::capabilities(&client);
