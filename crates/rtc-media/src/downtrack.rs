@@ -166,6 +166,9 @@ pub(crate) struct DownTrack {
     reference_reports: [bool; 3],
     vp8_temporal: u8,
     vp8_ids: Vp8Counters,
+    // Input picture IDs are extended by the depacketizer and scoped to one source.
+    vp8_previous_picture: Option<u64>,
+    vp8_exempt: std::collections::VecDeque<u64>,
     svc_temporal: u8,
     svc_temporal_target: u8,
     pub(crate) subscriber_temporal_limit: u8,
@@ -265,6 +268,8 @@ impl DownTrack {
             reference_reports: [false; 3],
             vp8_temporal: 0,
             vp8_ids: Vp8Counters::default(),
+            vp8_previous_picture: None,
+            vp8_exempt: Default::default(),
             svc_temporal: 3,
             svc_temporal_target: 3,
             subscriber_temporal_limit: 3,
@@ -585,18 +590,33 @@ impl DownTrack {
         if self.current != before {
             self.vp8_temporal = frame.layer_index;
         }
-        // Go's VP8 munger exempts the picture following a sequence gap:
-        // the missing packets may belong to it. Still advance selector state.
-        if self.select_vp8_temporal(frame.layer_index, frame.sync, frame.is_keyframe, target)
-            || source_gap
-        {
-            verdict
-        } else {
-            if frame.picture_id.is_some() {
+        if self.current != before || self.resync {
+            self.vp8_previous_picture = None;
+            self.vp8_exempt.clear();
+        }
+        let selected =
+            self.select_vp8_temporal(frame.layer_index, frame.sync, frame.is_keyframe, target);
+        let previous = std::mem::replace(&mut self.vp8_previous_picture, frame.picture_id);
+        if selected {
+            return verdict;
+        }
+        // Go's VP8.UpdateAndGet keeps the whole picture after a sequence gap,
+        // even when later fragments arrive contiguously above the temporal cap.
+        if let Some(id) = frame.picture_id {
+            if self.vp8_exempt.contains(&id) {
+                return verdict;
+            }
+            if source_gap {
+                const MAX_EXEMPT_PICTURES: usize = 20;
+                if self.vp8_exempt.len() == MAX_EXEMPT_PICTURES {
+                    self.vp8_exempt.pop_front();
+                }
+                self.vp8_exempt.push_back(id);
+            } else if previous != Some(id) {
                 self.vp8_ids.picture.offset = self.vp8_ids.picture.offset.wrapping_add(1);
             }
-            Forward::Drop
         }
+        if source_gap { verdict } else { Forward::Drop }
     }
 
     pub(crate) fn vp8_forwarding(
@@ -899,8 +919,22 @@ mod tests {
             is_keyframe: false,
         };
         assert_eq!(down.on_vp8_frame(0, frame, false, 0, now), Forward::Drop);
+        // A repeated filtered picture consumes only one subscriber ID.
+        assert_eq!(down.on_vp8_frame(0, frame, false, 0, now), Forward::Drop);
         hint.picture_id = Some(0);
         assert_eq!(down.vp8_forwarding(hint).picture_id, Some(32767));
+        let gap = str0m::format::Vp8CodecExtra {
+            picture_id: Some(32769),
+            ..frame
+        };
+        for missing in [true, false] {
+            assert!(matches!(
+                down.on_vp8_frame(0, gap, missing, 0, now),
+                Forward::Send { .. }
+            ));
+        }
+        down.resync = true;
+        assert_eq!(down.on_vp8_frame(0, gap, false, 0, now), Forward::Drop);
         down.resync = true;
         hint.picture_id = Some(90);
         hint.tl0 = Some(88);
