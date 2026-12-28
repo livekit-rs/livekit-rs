@@ -213,6 +213,7 @@ pub(crate) struct Participant {
     pub last_reliable_seq: u32,
     /// Source per-participant joining queue: encoded unsequenced reliable bytes.
     pub joining_reliable: VecDeque<Vec<u8>>,
+    pub joining_first_sequences: HashMap<ParticipantSid, u32>,
     pub joining_reliable_bytes: usize,
     /// Latched after source fully-established, not ACTIVE or a signal resume.
     pub can_write_reliable: bool,

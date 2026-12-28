@@ -202,6 +202,7 @@ pub struct Room {
     effects: Vec<Effect>,
     batch_pending: Vec<(Identity, BatchedUpdate)>,
     participant_update_sizer: Option<Arc<dyn ParticipantUpdateSizer>>,
+    reliable_cache: data::ReliableCache,
     next_batch_flush: Instant,
     /// Go `room.publisherUpdatesSentAt` (`room.go:144`): when the last publisher row for an identity
     /// went out. A key is removed by that identity's departure row (`:1642`), never by a timer.
@@ -365,6 +366,7 @@ impl Room {
             data_bytes_in: 0,
             data_packets_in: 0,
             participant_update_sizer: None,
+            reliable_cache: data::ReliableCache::new(now),
             next_batch_flush: now + UPDATE_BATCH_INTERVAL,
             room_update_dirty: false,
             room_refreshed_at: now,
@@ -611,7 +613,7 @@ impl Room {
             }
         }
 
-        let mut next = self.next_batch_flush;
+        let mut next = self.next_batch_flush.min(self.reliable_cache.prune(now));
         if let Some(due) = self.next_publisher_flush {
             next = next.min(due);
         }

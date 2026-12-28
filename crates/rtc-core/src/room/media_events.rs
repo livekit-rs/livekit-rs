@@ -358,7 +358,7 @@ impl Room {
                 label,
                 payload,
             } => {
-                self.data_received(&participant, kind, &label, &payload);
+                self.data_received_at(&participant, kind, &label, &payload, now);
             }
             MediaEvent::SubscriptionBound {
                 subscriber,

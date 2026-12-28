@@ -184,6 +184,7 @@ impl Room {
             track_subscribed_sent: HashSet::new(),
             last_reliable_seq: 0,
             joining_reliable: VecDeque::new(),
+            joining_first_sequences: HashMap::new(),
             joining_reliable_bytes: 0,
             can_write_reliable: false,
             joining_replay_in_progress: false,

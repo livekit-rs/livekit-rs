@@ -8395,3 +8395,5 @@ mod departure_batching;
 mod publisher_update_throttle;
 
 mod data_track_demand;
+
+mod join_reliable_queue;

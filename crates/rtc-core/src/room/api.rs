@@ -391,7 +391,7 @@ impl Room {
             payload,
             destination_identities,
             destination_sids,
-            false,
+            0,
         );
     }
 
