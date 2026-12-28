@@ -62,6 +62,10 @@ impl<T> EvictingBuffer<T> {
         }
     }
 
+    pub(crate) fn max_size(&self) -> usize {
+        self.max_size
+    }
+
     fn index_for_position(&self, position: u64) -> usize {
         (position % self.buf.len() as u64) as usize
     }

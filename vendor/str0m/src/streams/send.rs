@@ -486,9 +486,9 @@ impl StreamTx {
         bytes: usize,
         primary: bool,
         padding: bool,
-        capacity: usize,
         now: Instant,
     ) {
+        let capacity = self.rtx_cache.capacity();
         let meter = self.remote_feedback.get_or_insert_with(|| {
             crate::remote_feedback::RemoteFeedbackMeter::new(self.midrid.mid(), capacity)
         });
@@ -586,6 +586,7 @@ impl StreamTx {
     ) {
         // Dump old cache to avoid having to deal with resizing logic inside the cache impl.
         self.rtx_cache = RtxCache::new(max_packets, max_age);
+        self.clear_retransmissions();
         if rtx_ratio_cap.is_some() {
             self.stats
                 .bytes_transmitted
@@ -695,6 +696,7 @@ impl StreamTx {
             header,
             payload,
             vp8_patch,
+            source_at: wallclock,
             nackable,
             // The overall idea for str0m is to only drive time forward from handle_input. If we
             // used a "now" argument to write_rtp(), we effectively get a second point that also need
@@ -1457,7 +1459,7 @@ impl StreamTx {
 
             // Go resolves sequencer eligibility before the spatial filter.
             let repeated = if let Some(meter) = &mut self.remote_feedback {
-                match meter.reserve_nack(*seq_no, self.remote_feedback_rtt, now) {
+                match meter.reserve_nack(*seq_no, self.remote_feedback_rtt, packet.source_at, now) {
                     Some(repeated) => repeated,
                     None => continue,
                 }
@@ -1741,20 +1743,21 @@ impl StreamTx {
     pub(crate) fn clear_retransmissions(&mut self) {
         self.rtx_cache.clear();
         self.resends.clear();
+        if let Some(meter) = &mut self.remote_feedback {
+            meter.reset_history(self.rtx_cache.capacity());
+        }
     }
 
     /// Flush old receiver retransmission history without resetting this
     /// subscriber's outgoing RTP sequence, clock, crypto or logical binding.
     pub fn flush_receiver_restart_history(&mut self) {
-        self.rtx_cache.clear();
-        self.resends.clear();
+        self.clear_retransmissions();
     }
 
     pub(crate) fn reset_buffers(&mut self) {
         self.send_queue.clear();
         self.queue_info = None;
-        self.rtx_cache.clear();
-        self.resends.clear();
+        self.clear_retransmissions();
         self.padding = 0;
     }
 
@@ -1946,6 +1949,59 @@ mod test {
     }
 
     #[test]
+    fn nack_history_tracks_sender_cache_and_flushes_without_resetting_stats() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        let mut stream = nacked_stream(start, Some(MediaKind::Audio));
+        stream.set_rtx_cache(2, DEFAULT_RTX_CACHE_DURATION, None);
+        assert!(stream.resends.is_empty());
+        for seq in 7..=9 {
+            stream.observe_remote_output(seq, 1000, true, false, start);
+        }
+        let meter = stream.remote_feedback.as_mut().unwrap();
+        assert_eq!(meter.reserve_nack(7, Duration::ZERO, start, later), None);
+        assert_eq!(meter.reserve_nack(8, Duration::ZERO, start, later), Some(false));
+        stream.flush_receiver_restart_history();
+        let meter = stream.remote_feedback.as_mut().unwrap();
+        assert_eq!(meter.reserve_nack(9, Duration::ZERO, start, later), None);
+        assert_eq!(meter.stats.packets_primary, 3);
+        stream.set_rtx_cache(4, DEFAULT_RTX_CACHE_DURATION, None);
+        for seq in 10..=13 {
+            stream.observe_remote_output(seq, 1000, true, false, start);
+        }
+        let meter = stream.remote_feedback.as_mut().unwrap();
+        assert_eq!(meter.reserve_nack(10, Duration::ZERO, start, later), Some(false));
+        assert_eq!(meter.stats.packets_primary, 7);
+    }
+
+    #[test]
+    fn first_nack_uses_source_time_even_after_pacer_delay() {
+        let arrival = Instant::now();
+        let sent = arrival + Duration::from_millis(95);
+        let mut stream = nacked_stream(arrival, Some(MediaKind::Video));
+        stream.set_rtx_cache(32, DEFAULT_RTX_CACHE_DURATION, None);
+        stream.write_rtp(
+            RtpWrite::new(96.into(), 7.into(), 90_000, arrival, vec![0x10u8; 100])
+                .nackable(true),
+        );
+        stream.send_queue.handle_timeout(sent);
+        let packet = stream.send_queue.pop(sent).unwrap();
+        assert_eq!(packet.timestamp, sent);
+        stream.rtx_cache.cache_sent_packet(packet, sent);
+        stream.observe_remote_output(7, 1000, true, false, sent);
+        let nack = || [NackEntry { pid: 7, blp: 0 }].into_iter();
+        for (elapsed, accepted) in [(100, false), (101, true), (201, false), (202, true)] {
+            stream.handle_nack(nack(), arrival + Duration::from_millis(elapsed));
+            assert_eq!(!stream.resends.is_empty(), accepted, "elapsed={elapsed}");
+            stream.resends.clear();
+        }
+        assert_eq!(
+            stream.remote_feedback_stats().unwrap().last_output_at,
+            Some(sent)
+        );
+    }
+
+    #[test]
     fn capped_nacks_refund_retry_slots_and_keep_the_cooldown() {
         let start = Instant::now();
         let exts = ExtensionMap::standard();
@@ -1962,7 +2018,7 @@ mod test {
         stream.resends.clear();
         // The newest request hits the cap, the other is still queued.
         for seq in [7, 8] {
-            stream.observe_remote_output(seq, 1000, true, false, 32, start);
+            stream.observe_remote_output(seq, 1000, true, false, start);
         }
         let nack = || [NackEntry { pid: 7, blp: 1 }].into_iter();
         for i in 1..=4 {

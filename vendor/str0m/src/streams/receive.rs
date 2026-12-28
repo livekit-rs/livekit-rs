@@ -705,6 +705,7 @@ impl StreamRx {
             header,
             payload,
             vp8_patch: None,
+            source_at: now,
             nackable: false,
             last_sender_info: self.sender_info.as_ref().map(|l| l.info),
             timestamp: now,

@@ -2080,7 +2080,6 @@ impl Session {
                 plain_size,
                 primary,
                 is_padding,
-                self.send_buffer_video,
                 now,
             );
         }

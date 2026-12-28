@@ -59,6 +59,10 @@ pub struct RtpPacket {
 
     vp8_patch: Option<Vp8Patch>,
 
+    // The SFU supplies the original network arrival as the RTP write clock.
+    // Unlike timestamp, this survives send-queue timestamping and pacing.
+    source_at: Instant,
+
     /// str0m server timestamp.
     ///
     /// This timestamp has nothing to do with RTP itself. For outgoing packets, this is when
@@ -119,6 +123,7 @@ impl RtpPacket {
             },
             payload: Arc::default(), // This payload is never used. See RtpHeader::create_padding_packet
             vp8_patch: None,
+            source_at: already_happened(),
             nackable: false,
             last_sender_info: None,
             timestamp: already_happened(),

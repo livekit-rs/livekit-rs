@@ -29,6 +29,10 @@ impl RtxCache {
         }
     }
 
+    pub fn capacity(&self) -> usize {
+        self.packet_by_seq_no.max_size()
+    }
+
     pub fn cache_sent_packet(&mut self, packet: RtpPacket, now: Instant) {
         assert!(packet.nackable);
         let seq_no = packet.seq_no;
@@ -91,6 +95,7 @@ mod test {
             time: MediaTime::from_90khz(0),
             payload: millis.to_be_bytes().into(),
             vp8_patch: None,
+            source_at: after(now, millis),
             timestamp: after(now, millis),
             last_sender_info: None,
             nackable: true,
