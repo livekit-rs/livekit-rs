@@ -11,6 +11,13 @@ use tokio::sync::{mpsc, oneshot};
 pub const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ASSIGN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `pkg/agent/worker.go:76-78`: a job's attempts, and the versions of its state, stay
+/// ordered across nodes whatever their clocks, so a stamp never moves backwards. The
+/// increment mirrors Go's int64 wrap rather than clamping.
+fn advance(prev: i64, now: i64) -> i64 {
+    now.max(prev.wrapping_add(1))
+}
+
 pub struct Outbound {
     pub message: pb::ServerMessage,
     /// Complete only after the actual WebSocket writer succeeds/fails. Queueing
@@ -541,14 +548,15 @@ impl Registry {
             .get_mut(&update.job_id)
             .ok_or(WorkerError::UpdateNotFound)?;
         let s = job.state.get_or_insert_with(Default::default);
-        s.updated_at = now_ns;
+        s.updated_at = advance(s.updated_at, now_ns);
         if s.status == 0 && update.status != 0 {
             s.started_at = now_ns;
         }
         s.status = update.status;
         s.error = update.error.clone();
         if matches!(update.status, 2 | 3) {
-            s.ended_at = now_ns;
+            // the attempt may have started past this node's clock (`worker.go:696-697`)
+            s.ended_at = advance(s.started_at, now_ns);
         }
         let result = s.clone();
         if matches!(update.status, 2 | 3) {
@@ -607,9 +615,17 @@ impl Registry {
         let s = job.state.get_or_insert_with(Default::default);
         s.worker_id = id.into();
         s.agent_id = registration.agent_id.clone();
-        s.updated_at = now_ns;
-        s.started_at = now_ns;
+        s.updated_at = advance(s.updated_at, now_ns);
+        // StartedAt identifies the attempt: after the one the request carries, the job's
+        // previous attempt or its creation (`worker.go:496-498`).
+        s.started_at = advance(s.started_at, now_ns);
         s.status = 1;
+        // a retry carries the previous attempt's times (`worker.go:500-501`)
+        s.accepted_at = 0;
+        s.assigned_at = 0;
+        // Go measures both later stamps against this instant, so an attempt that started
+        // past this node's clock keeps its ordering (`worker.go:492,526,561`).
+        let attempt = std::time::Instant::now();
         send_message(
             &outbound,
             pb::ServerMessage {
@@ -628,15 +644,19 @@ impl Registry {
             .map_err(|_| WorkerError::Closed)?;
         if response.terminate {
             let s = job.state.as_mut().unwrap();
-            s.ended_at = now_ns;
+            s.ended_at = advance(s.started_at, now_ns);
             s.status = 2;
             return Ok(s.clone());
         }
         if !response.available {
             return Err(WorkerError::Unavailable);
         }
+        let elapsed = || -> i64 { i64::try_from(attempt.elapsed().as_nanos()).unwrap_or(i64::MAX) };
+        let started = job.state.as_ref().unwrap().started_at;
+        job.state.as_mut().unwrap().accepted_at = started.wrapping_add(elapsed());
         job.state.as_mut().unwrap().participant_identity = response.participant_identity.clone();
         let token = token(&registration, &job, &response)?;
+        job.state.as_mut().unwrap().assigned_at = started.wrapping_add(elapsed());
         let result = job.state.clone().unwrap();
         {
             let mut state = self.inner.lock().unwrap();

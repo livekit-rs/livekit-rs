@@ -271,3 +271,169 @@ fn source_weighted_selection_uses_available_status_and_does_not_mistake_draining
         WorkerError::NoCapacity
     );
 }
+
+/// Drives one `assign` to the point where the worker answers availability, mirroring the
+/// order in `availability_accept_then_assignment_registers_running_before_worker_updates_and_ends_only_on_real_update`.
+async fn offer_one(
+    copy: &Registry,
+    job: pb::Job,
+    now_ns: i64,
+) -> tokio::task::JoinHandle<Result<pb::JobState, WorkerError>> {
+    let copy = copy.clone();
+    tokio::spawn(async move {
+        copy.assign("AW_test", job, now_ns, |_, _, _| {
+            Ok("unit-test-token-factory".into())
+        })
+        .await
+    })
+}
+
+/// `pkg/agent/worker.go:492-561`: a fresh attempt stamps StartedAt with this node's clock
+/// and then measures AcceptedAt and AssignedAt as offsets from it, so a retry whose
+/// StartedAt came from a node with a faster clock still orders its own attempt
+/// (`advance`, `:76-78`). The skew here is minutes, not nanoseconds: a few hundred ns of
+/// real elapsed time would otherwise let a stamp taken from this node's clock clear a
+/// `>= StartedAt` bound by accident.
+#[tokio::test]
+async fn assign_stamps_the_attempt_times_relative_to_started_at() {
+    let r = Registry::new(Limits::default());
+    let (tx, mut rx) = mpsc::channel(2);
+    r.register(registration(), tx).unwrap();
+    // a previous attempt written by a node ahead of this clock
+    let carried = 5_000_000_000_000;
+    let task = offer_one(
+        &r,
+        pb::Job {
+            state: Some(pb::JobState {
+                started_at: carried,
+                updated_at: carried,
+                accepted_at: carried - 100_000_000_000,
+                assigned_at: carried - 50_000_000_000,
+                ..Default::default()
+            }),
+            ..job()
+        },
+        100,
+    )
+    .await;
+    let offer = rx.recv().await.unwrap();
+    let offered = match offer.message.message {
+        Some(pb::server_message::Message::Availability(req)) => req.job.unwrap().state.unwrap(),
+        other => panic!("expected an availability request, got {other:?}"),
+    };
+    assert_eq!(
+        offered.started_at,
+        carried + 1,
+        "advance(5e12, 100) orders the retry after the attempt it replaces"
+    );
+    assert_eq!(
+        offered.accepted_at, 0,
+        "a retry carries no previous attempt's times"
+    );
+    assert_eq!(offered.assigned_at, 0, "worker.go:500-501");
+    assert_eq!(
+        offered.updated_at,
+        carried + 1,
+        "UpdatedAt advances too (worker.go:495)"
+    );
+    let _ = offer.written.send(Ok(()));
+    r.availability(
+        "AW_test",
+        pb::AvailabilityResponse {
+            job_id: "AJ_test".into(),
+            available: true,
+            participant_identity: "agent".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let assignment = rx.recv().await.unwrap();
+    let _ = assignment.written.send(Ok(()));
+    let state = task.await.unwrap().unwrap();
+    assert!(
+        state.accepted_at > carried && state.accepted_at < carried + 10_000_000_000,
+        "AcceptedAt is StartedAt plus the elapsed offer (worker.go:526), not this node's \
+         clock (now_ns=100), got {}",
+        state.accepted_at
+    );
+    assert!(
+        state.assigned_at >= state.accepted_at,
+        "AssignedAt is measured after the token mint (worker.go:561), got {}",
+        state.assigned_at
+    );
+    assert!(
+        state.assigned_at < carried + 10_000_000_000,
+        "AssignedAt stays an offset from the attempt, bounded by AssignJobTimeout \
+         (worker.go:561, :102), got {}",
+        state.assigned_at
+    );
+    assert_eq!(state.ended_at, 0, "the attempt is running");
+}
+
+/// The terminate branch ends the attempt without ever accepting it
+/// (`worker.go:515-519`), and the end stamp follows StartedAt, not this node's clock.
+#[tokio::test]
+async fn terminate_ends_the_attempt_without_accept_or_assignment() {
+    let r = Registry::new(Limits::default());
+    let (tx, mut rx) = mpsc::channel(1);
+    r.register(registration(), tx).unwrap();
+    let task = offer_one(&r, job(), 100).await;
+    let offer = rx.recv().await.unwrap();
+    let _ = offer.written.send(Ok(()));
+    r.availability(
+        "AW_test",
+        pb::AvailabilityResponse {
+            job_id: "AJ_test".into(),
+            terminate: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let state = task.await.unwrap().unwrap();
+    assert_eq!(state.status, 2);
+    assert_eq!(state.accepted_at, 0);
+    assert_eq!(state.assigned_at, 0);
+    assert_eq!(
+        state.ended_at, 101,
+        "advance(StartedAt=100, 100) ends strictly after the attempt (worker.go:517)"
+    );
+}
+
+/// `worker.go:686,696-697`: an update that arrives with a clock behind the attempt moves
+/// neither UpdatedAt nor EndedAt backwards.
+#[tokio::test]
+async fn update_job_never_regresses_the_attempt_clock() {
+    let r = Registry::new(Limits::default());
+    let (tx, mut rx) = mpsc::channel(2);
+    r.register(registration(), tx).unwrap();
+    let task = offer_one(&r, job(), 900).await;
+    let offer = rx.recv().await.unwrap();
+    let _ = offer.written.send(Ok(()));
+    r.availability(
+        "AW_test",
+        pb::AvailabilityResponse {
+            job_id: "AJ_test".into(),
+            available: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let assignment = rx.recv().await.unwrap();
+    let _ = assignment.written.send(Ok(()));
+    let running = task.await.unwrap().unwrap();
+    assert_eq!(running.started_at, 900);
+    let end = r
+        .update_job(
+            "AW_test",
+            &pb::UpdateJobStatus {
+                job_id: "AJ_test".into(),
+                status: 3,
+                error: "failed".into(),
+                join_timing: None,
+            },
+            500,
+        )
+        .unwrap();
+    assert_eq!(end.updated_at, 901, "advance(900, 500) (worker.go:686)");
+    assert_eq!(end.ended_at, 901, "advance(StartedAt, 500) (worker.go:697)");
+}

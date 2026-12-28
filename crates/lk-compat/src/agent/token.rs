@@ -23,6 +23,16 @@ pub fn mint_assignment(
         .into_iter()
         .collect();
     attributes.insert("lk.agent_name".into(), registration.key.agent_name.clone());
+    // `worker.go:534` names the attempt the token was issued for (`worker.go:59,69-71`),
+    // where the attempt is the job's StartedAt (`worker.go:64-66`).
+    attributes.insert(
+        "lk.agent.job_attempt".into(),
+        format!(
+            "{}:{}",
+            job.id,
+            job.state.as_ref().map_or(0, |s| s.started_at)
+        ),
+    );
     let claims = TokenClaims {
         identity: response.participant_identity.clone(),
         name: response.participant_name.clone(),
@@ -125,6 +135,60 @@ mod tests {
         assert_eq!(auth.grants.video.can_subscribe_metrics, Some(true));
         assert_eq!(auth.grants.attributes["lk.agent_name"], "source-agent");
         assert_eq!(auth.grants.expires_at, now + 3600);
+    }
+
+    /// `worker.go:534` names the attempt the token was issued for as
+    /// `<jobID>:<StartedAt>` (`worker.go:59,64-66,69-71`), so the room can tell an agent of
+    /// a superseded attempt from the current one.
+    #[test]
+    fn assignment_token_names_the_job_attempt() {
+        let keys = Arc::new(crate::auth::KeyStore::new(vec![(
+            "unit-agent-key".into(),
+            "public-unit-fixture-secret".into(),
+        )]));
+        let minter = TokenMinter::new(keys.clone());
+        let registration =
+            Registration::from_request("AW_unit".into(), 1, &pb::RegisterWorkerRequest::default())
+                .unwrap();
+        let job = pb::Job {
+            id: "AJ_unit".into(),
+            room: Some(pb::Room {
+                name: "unit-room".into(),
+                ..Default::default()
+            }),
+            state: Some(pb::JobState {
+                started_at: 1_700_000_000_123_456_789,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let response = pb::AvailabilityResponse {
+            participant_identity: "agent-identity".into(),
+            participant_attributes: [(
+                "lk.agent.job_attempt".into(),
+                "worker-supplied-must-be-overwritten".into(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let token = mint_assignment(
+            &minter,
+            "unit-agent-key",
+            &registration,
+            &job,
+            &response,
+            // a live expiry: the verifier rejects an expired claim
+            rtc_core::util::unix_ms() / 1000,
+        )
+        .unwrap();
+        let auth = crate::auth::authenticate_token(&keys, Some(&token))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            auth.grants.attributes["lk.agent.job_attempt"],
+            "AJ_unit:1700000000123456789"
+        );
     }
 
     /// `BuildAgentToken` calls `SetCanReceiveSensitiveData`

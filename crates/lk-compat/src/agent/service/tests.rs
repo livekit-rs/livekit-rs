@@ -1113,6 +1113,8 @@ async fn delete_during_in_flight_launch_terminates_late_job_and_drains() {
             status: 2,
             error: String::new(),
             started_at_ns: 1,
+            accepted_at_ns: 0,
+            assigned_at_ns: 0,
             ended_at_ns: 1,
             updated_at_ns: 1,
             participant_identity: "inflight-agent".into(),

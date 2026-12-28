@@ -79,6 +79,8 @@ pub struct AgentJobState {
     pub status: i32,
     pub error: String,
     pub started_at_ns: i64,
+    pub accepted_at_ns: i64,
+    pub assigned_at_ns: i64,
     pub ended_at_ns: i64,
     pub updated_at_ns: i64,
     pub participant_identity: String,
