@@ -109,17 +109,16 @@ fn decode_key_file(path: &Path) -> Result<KeyMap, ConfigError> {
     Ok(keys)
 }
 
-/// `LoadTURNSecrets` secret-file part. Returns the trimmed secret.
-pub(crate) fn load_turn_secret_file(host: &str, path: &Path) -> Result<Vec<u8>, ConfigError> {
+fn read_turn_file(path: &Path, kind: &str) -> Result<Vec<u8>, ConfigError> {
     let meta = std::fs::metadata(path).map_err(|e| path_error("stat", path, &e))?;
     if others_bits_set(&meta) {
-        return Err(ConfigError::msg(
-            "turn secret file others permissions must be set to 0",
-        ));
+        return Err(ConfigError::msg(format!(
+            "turn {kind} file others permissions must be set to 0"
+        )));
     }
     let quoted_path = quote_bytes(path.as_os_str().as_encoded_bytes());
     let read_error = |op, error: &std::io::Error| {
-        let mut message = format!("reading turn secret file {quoted_path}: ").into_bytes();
+        let mut message = format!("reading turn {kind} file {quoted_path}: ").into_bytes();
         message.extend(path_error(op, path, error).stdout_bytes());
         ConfigError::raw(message)
     };
@@ -127,6 +126,25 @@ pub(crate) fn load_turn_secret_file(host: &str, path: &Path) -> Result<Vec<u8>, 
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| read_error("read", &error))?;
+    Ok(bytes)
+}
+
+pub(crate) fn load_turn_credentials_file(path: &Path) -> Result<(String, String), ConfigError> {
+    let bytes = read_turn_file(path, "credentials")?;
+    let mut pair = crate::official::TurnCredentials::default();
+    // YAML type errors can include the contents of the credentials file.
+    crate::yamlv3::unmarshal(&bytes, &mut pair, "config.TURNCredentials").map_err(|_| {
+        let quoted_path = quote_bytes(path.as_os_str().as_encoded_bytes());
+        ConfigError::msg(format!(
+            "invalid YAML in turn credentials file {quoted_path}"
+        ))
+    })?;
+    Ok((pair.username, pair.credential))
+}
+
+pub(crate) fn load_turn_secret_file(host: &str, path: &Path) -> Result<Vec<u8>, ConfigError> {
+    let bytes = read_turn_file(path, "secret")?;
+    let quoted_path = quote_bytes(path.as_os_str().as_encoded_bytes());
     let secret = trim_space_bytes(&bytes);
     if secret.is_empty() {
         return Err(ConfigError::msg(format!(

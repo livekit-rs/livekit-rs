@@ -387,13 +387,14 @@ fn apply_dev_mode(cfg: &mut Config, notices: &mut Vec<String>) {
     }
 }
 
-/// `LoadTURNSecrets` (`config.go:857-898`).
+/// Load dynamic secrets and static TURN credential pairs before validation.
 fn load_turn_secrets(
     cfg: &mut Config,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(usize, Vec<u8>)>, ConfigError> {
     let mut binary_secrets = Vec::new();
     for (index, s) in cfg.rtc.turn_servers.iter_mut().enumerate() {
+        let mut binary = false;
         let inline = s.secret.trim().to_string();
         if !s.secret_file.is_empty() && !inline.is_empty() {
             warnings.push(format!(
@@ -408,13 +409,25 @@ fn load_turn_secrets(
                 Err(error) => {
                     s.secret.clear();
                     binary_secrets.push((index, error.into_bytes()));
-                    continue;
+                    binary = true;
                 }
             }
         } else {
             s.secret = inline;
         }
-        let has_dynamic = !s.secret.is_empty();
+        if !s.credentials_file.is_empty() {
+            // Inline fields take precedence as a pair, even if incomplete.
+            if !s.username.is_empty() || !s.credential.is_empty() {
+                warnings.push(format!(
+                    "both static credentials and credentials_file are set for TURN server, the inline values will be used (host {}, port {})",
+                    s.host, s.port
+                ));
+            } else {
+                (s.username, s.credential) =
+                    crate::keys::load_turn_credentials_file(Path::new(&s.credentials_file))?;
+            }
+        }
+        let has_dynamic = binary || !s.secret.is_empty();
         let has_static = !s.username.is_empty() && !s.credential.is_empty();
         if !has_dynamic && !has_static {
             return Err(ConfigError::msg(format!(

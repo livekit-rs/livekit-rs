@@ -367,12 +367,18 @@ yaml_struct! { BatchIoConfig => "rtcconfig.BatchIOConfig" {
     max_flush_interval: GoDuration = GoDuration::ZERO,
 }}
 
+yaml_struct! { TurnCredentials => "config.TURNCredentials" {
+    username: String = String::new(),
+    credential: String = String::new(),
+}}
+
 yaml_struct! { TurnServer => "config.TURNServer" {
     host: String = String::new(),
     port: i64 = 0,
     protocol: String = String::new(),
     username: String = String::new(),
     credential: String = String::new(),
+    credentials_file: String = String::new(),
     secret: String = String::new(),
     secret_file: String = String::new(),
     ttl: i64 = 0,

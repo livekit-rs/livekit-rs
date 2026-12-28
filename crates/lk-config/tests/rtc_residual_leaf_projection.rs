@@ -1510,3 +1510,48 @@ fn rtc_external_ip_non_positive_leaves_keep_the_package_defaults() {
         }
     }
 }
+
+#[test]
+fn rtc_turn_server_credentials_file_keeps_static_pairs_together() {
+    let path = temp_path("turn-pair");
+    write_secret(
+        &path,
+        b"username: turn-user\ncredential: ' turn-password '\n",
+        0o640,
+    );
+    let body = format!(
+        "rtc:\n  turn_servers:\n  - host: turn.example.com\n    credentials_file: {}\n",
+        path.display()
+    );
+    let load = |body: &str| rtc(&["--config-body", body], &Env::default());
+    let error = |body: &str| entry_action_text(&["--config-body", body], &Env::default());
+    let config = load(&body);
+    assert_eq!(config.turn_servers[0].username, "turn-user");
+    assert_eq!(config.turn_servers[0].credential, " turn-password ");
+    let dynamic = temp_path("turn-dynamic");
+    write_secret(&dynamic, &[0xff, 0xfe], 0o600);
+    let both = format!("{body}    secret_file: {}\n", dynamic.display());
+    let combined = load(&both);
+    assert_eq!(
+        combined.turn_servers[0].secret.as_deref(),
+        Some(&[0xff, 0xfe][..])
+    );
+    assert_eq!(combined.turn_servers[0].username, "turn-user");
+    std::fs::remove_file(dynamic).unwrap();
+    for field in ["username", "credential"] {
+        assert!(error(&format!("{body}    {field}: inline\n")).contains("no usable credentials"));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o604)).unwrap();
+    assert!(error(&body).contains("turn credentials file others permissions must be set to 0"));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&path, b"private-scalar").unwrap();
+    let msg = error(&body);
+    assert!(msg.contains("invalid YAML in turn credentials file"));
+    assert!(!msg.contains("private-scalar"));
+    std::fs::remove_file(path).unwrap();
+    let inline = load(&format!(
+        "{body}    username: ' u '\n    credential: ' c '\n"
+    ));
+    assert_eq!(inline.turn_servers[0].username, " u ");
+    assert_eq!(inline.turn_servers[0].credential, " c ");
+}
