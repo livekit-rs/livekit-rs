@@ -1202,11 +1202,22 @@ impl StreamTx {
                     // dropping them, `pkg/sfu/downtrack.go:2601-2603`).
                     let slot = if self.is_audio() { 0 } else { 1 };
                     self.rtx_capped[slot] += 1 + self.resends.len() as u64;
+                    if let Some(meter) = &mut self.remote_feedback {
+                        meter.unmark_capped(*resend.seq_no, resend.queued_at);
+                        for pending in &self.resends {
+                            meter.unmark_capped(*pending.seq_no, pending.queued_at);
+                        }
+                    }
                     self.resends.clear();
                     return None;
                 }
             }
 
+            if resend.repeated {
+                if let Some(meter) = &mut self.remote_feedback {
+                    meter.record_repeat();
+                }
+            }
             break seq_no;
         };
 
@@ -1444,24 +1455,25 @@ impl StreamTx {
                 continue;
             };
 
-            // Filter before feedback accounting and budget consumption. Keep
-            // the packet cached for requests after bandwidth recovery.
+            // Go resolves sequencer eligibility before the spatial filter.
+            let repeated = if let Some(meter) = &mut self.remote_feedback {
+                match meter.reserve_nack(*seq_no, self.remote_feedback_rtt, now) {
+                    Some(repeated) => repeated,
+                    None => continue,
+                }
+            } else {
+                false
+            };
             if self
                 .rtx_max_spatial
                 .is_some_and(|max| i32::from(packet.header.ext_vals.rtx_source_spatial) > max)
             {
                 continue;
             }
-            if let Some(meter) = &mut self.remote_feedback {
-                // Only explicit Remote/interceptor owners select source-style
-                // packet eligibility. Native RTX behavior stays unchanged.
-                if !meter.nack(*seq_no, self.remote_feedback_rtt, now) {
-                    continue;
-                }
-            }
             let resend = Resend {
                 seq_no,
                 queued_at: now,
+                repeated,
                 payload_size: packet.payload.len(),
             };
             self.resends.push_back(resend);
@@ -1815,6 +1827,7 @@ enum NextPacketKind {
 struct Resend {
     seq_no: SeqNo,
     queued_at: Instant,
+    repeated: bool,
     payload_size: usize,
 }
 
@@ -1930,6 +1943,46 @@ mod test {
             );
             assert_eq!(stream.bwe_participating(), enabled);
         }
+    }
+
+    #[test]
+    fn capped_nacks_refund_retry_slots_and_keep_the_cooldown() {
+        let start = Instant::now();
+        let exts = ExtensionMap::standard();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut buf = vec![];
+        let mut twcc = 0;
+        let mut stream = nacked_stream(start, Some(MediaKind::Video));
+        stream.set_rtx_budget(0.5, 0);
+        let mut repair = |s: &mut StreamTx, now| {
+            next_repair(s, now, &exts, codecs.params(), &mut twcc, &mut buf)
+        };
+        assert_eq!(repair(&mut stream, start), Some(9));
+        assert_eq!(repair(&mut stream, start), Some(8));
+        stream.resends.clear();
+        // The newest request hits the cap, the other is still queued.
+        for seq in [7, 8] {
+            stream.observe_remote_output(seq, 1000, true, false, 32, start);
+        }
+        let nack = || [NackEntry { pid: 7, blp: 1 }].into_iter();
+        for i in 1..=4 {
+            let at = start + Duration::from_millis(101 * i);
+            stream.handle_nack(nack(), at);
+            assert_eq!(stream.resends.len(), 2);
+            assert_eq!(repair(&mut stream, at), None);
+            stream.handle_nack(nack(), at + Duration::from_millis(100));
+            assert!(stream.resends.is_empty());
+            assert_eq!(stream.remote_feedback_stats().unwrap().repeated_nacks, 0);
+        }
+        assert_eq!(stream.rtx_capped(), [0, 8]);
+        stream.set_rtx_budget(0.0, 0);
+        for i in 5..=8 {
+            let at = start + Duration::from_millis(101 * i);
+            stream.handle_nack(nack(), at);
+            assert_eq!(repair(&mut stream, at), (i < 8).then_some(7));
+            assert_eq!(repair(&mut stream, at), (i < 8).then_some(8));
+        }
+        assert_eq!(stream.remote_feedback_stats().unwrap().repeated_nacks, 4);
     }
 
     #[test]
@@ -2202,6 +2255,7 @@ mod test {
         stream.resends.push_back(Resend {
             seq_no: 7.into(),
             queued_at: now,
+            repeated: false,
             payload_size: 100,
         });
         stream.generate_padding(3000);
@@ -2467,6 +2521,7 @@ mod test {
         stream.resends.push_back(Resend {
             seq_no: 7.into(),
             queued_at: first_unsent,
+            repeated: false,
             payload_size: 123,
         });
         stream.queue_state(now);
@@ -2573,6 +2628,7 @@ mod test {
             stream.resends.push_back(Resend {
                 seq_no: seq.into(),
                 queued_at: now,
+                repeated: false,
                 payload_size: 1000,
             });
         }
@@ -2696,6 +2752,7 @@ mod test {
         stream.resends.push_back(Resend {
             seq_no: 7.into(),
             queued_at: now,
+            repeated: false,
             payload_size: 1000,
         });
 

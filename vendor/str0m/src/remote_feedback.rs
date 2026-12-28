@@ -95,31 +95,43 @@ impl RemoteFeedbackMeter {
             self.stats.packets_rtx += 1;
         }
     }
-    // Fixed Go sequencer.go:385 + downtrack.go:2489. Call only after actual
-    // retransmission-cache lookup succeeded; don't count NACK message length.
-    pub fn nack(&mut self, seq: u64, rtt: Duration, now: Instant) -> bool {
-        let Some(highest) = self.order.back().copied() else {
-            return false;
-        };
+    // Reserve a sequencer slot and report whether this is a repeat.
+    // Only count repeats once the sender has admitted them to the RTX budget.
+    pub fn reserve_nack(&mut self, seq: u64, rtt: Duration, now: Instant) -> Option<bool> {
+        let highest = self.order.back().copied()?;
         if seq > highest || highest - seq >= self.capacity as u64 {
-            return false;
+            return None;
         }
-        let Some(entry) = self.sent.get_mut(&seq) else {
-            return false;
-        };
+        let entry = self.sent.get_mut(&seq)?;
         let minimum_ms = 100_u128.min(rtt.as_millis().saturating_mul(2));
-        let Some(elapsed) = now.checked_duration_since(entry.last_nack) else {
-            return false;
-        };
-        if entry.count < 3 && elapsed.as_millis() > minimum_ms {
-            entry.count += 1;
-            entry.last_nack = now;
-            if entry.count > 1 {
-                self.stats.repeated_nacks = self.stats.repeated_nacks.wrapping_add(1);
-            }
-            return true;
+        let elapsed = now.checked_duration_since(entry.last_nack)?;
+        if entry.count >= 3 || elapsed.as_millis() <= minimum_ms {
+            return None;
         }
-        false
+        entry.count += 1;
+        entry.last_nack = now;
+        Some(entry.count > 1)
+    }
+
+    pub fn record_repeat(&mut self) {
+        self.stats.repeated_nacks = self.stats.repeated_nacks.wrapping_add(1);
+    }
+
+    // Go sequencer.unmarkNacked preserves the duplicate window. Do not refund
+    // a newer reservation if this packet waited in the pacing queue.
+    pub fn unmark_capped(&mut self, seq: u64, queued_at: Instant) {
+        if let Some(entry) = self.sent.get_mut(&seq) {
+            if entry.last_nack == queued_at {
+                entry.count = entry.count.saturating_sub(1);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn nack(&mut self, seq: u64, rtt: Duration, now: Instant) {
+        if self.reserve_nack(seq, rtt, now) == Some(true) {
+            self.record_repeat();
+        }
     }
 }
 #[cfg(test)]
