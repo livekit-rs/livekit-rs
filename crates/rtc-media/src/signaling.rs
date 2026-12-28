@@ -30,8 +30,36 @@ use crate::transport::{
 };
 use crate::uptrack::UpTrack;
 
-/// Remote candidates received before the first remote description are queued.
-const MAX_QUEUED_CANDIDATES: usize = 64;
+const MAX_ICE_CANDIDATES: usize = 256;
+
+/// Go validates each description independently of the trickle counter.
+/// Count the original attributes before filtering candidates or rewriting SDP.
+fn remote_sdp_within_limits(sdp: &str) -> bool {
+    if sdp.len() > 2 * 1024 * 1024 {
+        return false;
+    }
+    let mut sections = 0;
+    let mut attributes = 0;
+    let mut candidates = 0;
+    for line in sdp.lines() {
+        if let Some(media) = line.strip_prefix("m=") {
+            sections += 1;
+            attributes = 0;
+            if sections > 1028 || media.split_ascii_whitespace().skip(3).count() > 128 {
+                return false;
+            }
+        } else if let Some(attr) = line.strip_prefix("a=") {
+            attributes += 1;
+            if attr.starts_with("candidate:") || attr == "candidate" {
+                candidates += 1;
+            }
+            if attributes > 1024 || candidates > MAX_ICE_CANDIDATES {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 /// One audio/video section of a client offer (text-level info str0m does not expose).
 struct OfferSection {
@@ -448,6 +476,14 @@ impl MediaEngine {
     }
 
     fn handle_offer(&mut self, tid: TransportId, sdp: &str, id: u32, now: Instant) {
+        if !remote_sdp_within_limits(sdp) {
+            self.reject_one_shot_offer(
+                tid,
+                id,
+                "remote description exceeds transport limits".into(),
+            );
+            return;
+        }
         let filtered = self
             .transports
             .get(&tid)
@@ -509,6 +545,7 @@ impl MediaEngine {
             if let Some(ice) = offer_ice.as_ref()
                 && t.remote_offer_ice.as_ref().is_some_and(|old| old != ice)
             {
+                t.trickled_candidates = 0;
                 t.consume_short_connection_reset();
             }
             match t.rtc.sdp_api().accept_offer(offer) {
@@ -1009,6 +1046,9 @@ impl MediaEngine {
     }
 
     fn handle_answer(&mut self, tid: TransportId, sdp: &str, id: u32, now: Instant) {
+        if !remote_sdp_within_limits(sdp) {
+            return;
+        }
         let filtered = self
             .transports
             .get(&tid)
@@ -1555,6 +1595,7 @@ impl MediaEngine {
         let mut restart_ufrag = None;
         if t.ice_restart_pending {
             t.ice_restart_pending = false;
+            t.trickled_candidates = 0;
             restart_ufrag = Some(api.ice_restart(true).ufrag);
             t.selected_ice_last_receive = None;
             t.disconnected_since = None;
@@ -1651,10 +1692,15 @@ impl MediaEngine {
     // ------------------------------------------------------------------
 
     pub(crate) fn on_remote_candidate(&mut self, tid: TransportId, init: CandidateInit) {
-        if self
-            .transports
-            .get(&tid)
-            .is_some_and(|t| crate::ice_fallback::prefer_tcp(t.spec.ice_preference))
+        let Some(t) = self.transports.get_mut(&tid) else {
+            return;
+        };
+        // PCTransport.AddICECandidate charges before parsing or TCP filtering.
+        if t.trickled_candidates >= MAX_ICE_CANDIDATES {
+            return;
+        }
+        t.trickled_candidates += 1;
+        if crate::ice_fallback::prefer_tcp(t.spec.ice_preference)
             && !init.candidate.to_lowercase().contains("tcp")
         {
             return;
@@ -1682,13 +1728,10 @@ impl MediaEngine {
         {
             c.set_ufrag(uf);
         }
-        let Some(t) = self.transports.get_mut(&tid) else {
-            return;
-        };
         if t.remote_description_applied {
             t.rtc.add_remote_candidate(c);
             self.mark_dirty(tid);
-        } else if t.queued_remote_candidates.len() < MAX_QUEUED_CANDIDATES {
+        } else {
             t.queued_remote_candidates.push(c);
         }
     }
@@ -2432,6 +2475,30 @@ mod tests {
         assert!(
             match_expected(&list, TrackKind::Video, "cid-a", &[TrackSid::from("TR_v")]).is_none()
         );
+    }
+
+    #[test]
+    fn remote_sdp_limits_apply_per_section_and_across_candidate_lists() {
+        let media = "m=audio 9 RTP/AVP 0\r\n";
+        let attr = "a=sendrecv\r\n";
+        let candidate = "a=candidate:1 1 udp 1 192.0.2.1 5000 typ host\r\n";
+        for (line, limit) in [(media, 1028), (attr, 1024), (candidate, 256)] {
+            assert!(remote_sdp_within_limits(&line.repeat(limit)));
+            assert!(!remote_sdp_within_limits(&line.repeat(limit + 1)));
+        }
+        assert!(remote_sdp_within_limits(&format!(
+            "{}{media}{attr}",
+            attr.repeat(1024)
+        )));
+        assert!(!remote_sdp_within_limits(&format!(
+            "{}{media}{candidate}",
+            candidate.repeat(256)
+        )));
+        for n in [128, 129] {
+            let sdp = format!("m=audio 9 RTP/AVP{}\r\n", " 0".repeat(n));
+            assert_eq!(remote_sdp_within_limits(&sdp), n == 128);
+        }
+        assert!(!remote_sdp_within_limits(&"x".repeat(2 * 1024 * 1024 + 1)));
     }
 
     #[test]

@@ -202,7 +202,9 @@ fn actual_new_ice_credentials_clear_old_received_deadline_without_replacing_tran
         api.ice_restart(true);
         api.apply().expect("real credential restart offer")
     };
+    engine.transports.get_mut(&tid).unwrap().trickled_candidates = 256;
     engine.on_remote_description(tid, SdpType::Offer, offer.to_sdp_string(), 77, at);
+    assert_eq!(engine.transports[&tid].trickled_candidates, 0);
     assert_eq!(
         engine.transports[&tid].selected_ice_last_receive, None,
         "accepted new credentials retire old arrival epoch"
@@ -288,6 +290,7 @@ fn connect_selected_subscriber(
     panic!("actual dual-PC subscriber ICE+DTLS+SCTP not connected");
 }
 fn begin_pending_restart(engine: &mut MediaEngine, tid: TransportId, at: Instant) -> (u32, String) {
+    engine.transports.get_mut(&tid).unwrap().trickled_candidates = 256;
     let mut old = vec![];
     engine.drain_events(&mut old);
     engine.handle_command(
@@ -298,6 +301,7 @@ fn begin_pending_restart(engine: &mut MediaEngine, tid: TransportId, at: Instant
         engine.transports[&tid].pending_restart_ufrag.is_some(),
         "real native pending local credential offer"
     );
+    assert_eq!(engine.transports[&tid].trickled_candidates, 0);
     assert_eq!(engine.transports[&tid].selected_ice_last_receive, None);
     assert_eq!(engine.transports[&tid].disconnected_since, None);
     let mut events = vec![];

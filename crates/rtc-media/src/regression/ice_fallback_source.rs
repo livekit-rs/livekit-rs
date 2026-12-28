@@ -221,6 +221,38 @@ fn post_ice_timeout_skips_established_and_reset_transports() {
 }
 
 #[test]
+fn trickled_ice_candidates_share_a_per_transport_budget_before_filtering() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    for filtered in [false, true] {
+        let tid = transport(&mut engine, PcRole::Publisher, now);
+        for i in 0..257 {
+            let t = engine.transports.get_mut(&tid).unwrap();
+            t.spec.ice_preference = if filtered && i < 250 {
+                IcePreference::Tcp
+            } else {
+                IcePreference::Any
+            };
+            engine.on_remote_candidate(
+                tid,
+                CandidateInit {
+                    candidate: format!("candidate:{i} 1 udp 1 192.0.2.1 {} typ host", 10000 + i),
+                    sdp_mid: None,
+                    sdp_mline_index: None,
+                    username_fragment: None,
+                },
+            );
+        }
+        let t = &engine.transports[&tid];
+        assert_eq!(
+            t.queued_remote_candidates.len(),
+            if filtered { 6 } else { 256 }
+        );
+        assert!(!t.failed && !t.negotiation_failed);
+    }
+}
+
+#[test]
 fn actual_remote_sdp_starts_one_shot_tcp_checking_timer_and_close_releases_it() {
     for (rtt, delay) in [
         (0, Some(5000)),
