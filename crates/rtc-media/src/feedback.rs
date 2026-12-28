@@ -688,7 +688,17 @@ impl Feedback {
                     }
                     return false;
                 }
-                _ => active.padding_id = None,
+                Some(s) if s.id == id && s.status == PaddingStatus::Completed => {
+                    active.padding_id = None;
+                }
+                _ => {
+                    // Only a completed chunk authorizes the next bucket.
+                    // A missing, replaced or failed burst must settle with
+                    // the bytes actually sent. Leave any other owner alone.
+                    active.padding_id = None;
+                    self.finish(rtc, &stats, false, now);
+                    return false;
+                }
             }
         }
         let sent = counts
@@ -810,6 +820,30 @@ mod tests {
     /// the pinned Go run asked for with the same formula and an unpaused track: 2.04 Mbps
     /// (`adding probe` rows on 2026-12-22 r1-go, against a 2_203_431 bps top layer). So the goal
     /// difference is not a formula difference; it is `expected`, and `expected` is the allocation.
+    #[test]
+    fn lost_burst_ownership_ends_the_cluster_before_another_bucket() {
+        let start = Instant::now();
+        let mut r = rtc(start);
+        let mut f = Feedback::new(&CongestionControl::default(), start);
+        f.update_tracks(vec![Mid::new()], 0);
+        let now = start + Duration::from_secs(4);
+        assert!(f.maybe_start(Some(121_277), true, false, &mut r, now));
+        // The executor no longer has the burst the allocator issued.
+        // Poll before another bucket is due to distinguish immediate abort
+        // from a later failure to request the next burst.
+        let active = f.active.as_mut().unwrap();
+        assert!(active.schedule.poll(now, 0) > 0);
+        active.padding_id = Some(1);
+        assert!(!f.service(&mut r, true, now));
+        let active = f.active.as_ref().unwrap();
+        assert!(active.done);
+        assert!(!active.result.is_completed);
+        assert!(active.padding_id.is_none());
+        f.service(&mut r, true, now + Duration::from_secs(1));
+        assert!(f.active.is_none());
+        assert!(f.deadline().is_none());
+    }
+
     #[test]
     fn stable_receiver_cancels_pending_probe_without_a_late_commit() {
         let start = Instant::now();
