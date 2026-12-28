@@ -2813,6 +2813,29 @@ fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
 }
 
 #[test]
+fn receiver_ping_wakes_idle_padding_only_when_due() {
+    let now = Instant::now();
+    let mut e = engine(now);
+    e.cfg.rtc.congestion_control.use_send_side_bwe = false;
+    e.cfg.rtc.congestion_control.use_send_side_bwe_interceptor = false;
+    let tid = transport(&mut e, PcRole::Single, now);
+    let due = now + Duration::from_secs(4);
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.connected = true;
+    t.allocator_deficient = true;
+    t.allocator_ping_at = Some(due);
+    t.remote_feedback.as_mut().unwrap().next_probe_payload = Some(121_277);
+    e.dirty.clear();
+    e.probe_ping(due - Duration::from_millis(1));
+    assert!(e.dirty.is_empty());
+    e.probe_ping(due);
+    assert!(e.dirty.contains(&tid));
+    let t = &e.transports[&tid];
+    assert_eq!(t.probe_counters().0, 1);
+    assert_eq!(t.allocator_ping_at, Some(due + Duration::from_millis(100)));
+}
+
+#[test]
 fn media_probe_resumes_a_paused_sender_without_a_capacity_commit() {
     let now = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(now);

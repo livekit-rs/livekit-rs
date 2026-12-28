@@ -144,6 +144,7 @@ pub(crate) struct Feedback {
     allocator: StreamAllocatorConfig,
     committed: i64,
     active: Option<Active>,
+    pub(crate) next_probe_payload: Option<u64>,
     next_id: u32,
     expected: i64,
     video_mids: Vec<Mid>,
@@ -179,6 +180,7 @@ impl Feedback {
             allocator: config.stream_allocator.clone(),
             committed: 100_000_000,
             active: None,
+            next_probe_payload: None,
             next_id: 0,
             expected: 0,
             video_mids: vec![],
@@ -364,6 +366,21 @@ impl Feedback {
                 .any(|s| s.ssrc == *ssrc || s.rtx_ssrc == Some(*ssrc))
         });
     }
+    pub(crate) fn reset_allocator(&mut self, rtc: &mut Rtc, now: Instant) {
+        if self.active.is_some() {
+            let stats = rtc.direct_api().remote_feedback_stats();
+            self.finish(rtc, &stats, false, now);
+            self.active = None;
+            self.next_poll = None;
+        }
+        // The allocator retains committed capacity across estimator resets.
+        self.policy.reset(now);
+    }
+
+    pub(crate) fn media_probe_due(&self, now: Instant) -> bool {
+        self.allocator.probe_mode == "media" && self.active.is_none() && self.policy.can_probe(now)
+    }
+
     pub fn maybe_reset_paused(&mut self, rtc: &mut Rtc, eligible: bool, now: Instant) {
         if !eligible || self.policy.state() == CongestionState::None {
             return;
@@ -372,11 +389,7 @@ impl Feedback {
         // current video inventory. Its initial zero predates any wait window.
         let last = rtc.direct_api().last_bwe_output();
         if crate::allocator::pacer_idle(last, now, self.allocator.paused_min_wait) {
-            let stats = rtc.direct_api().remote_feedback_stats();
-            self.finish(rtc, &stats, false, now);
-            self.active = None;
-            self.next_poll = None;
-            self.policy.reset(now); // committed allocator capacity deliberately unchanged.
+            self.reset_allocator(rtc, now);
             self.counters.paused_resets += 1;
             tracing::info!(at=?now, last_output_at=?last, "remote stream allocator resetting receiver policy to enable probing");
         }
@@ -797,6 +810,23 @@ mod tests {
     /// the pinned Go run asked for with the same formula and an unpaused track: 2.04 Mbps
     /// (`adding probe` rows on 2026-12-22 r1-go, against a 2_203_431 bps top layer). So the goal
     /// difference is not a formula difference; it is `expected`, and `expected` is the allocation.
+    #[test]
+    fn stable_receiver_cancels_pending_probe_without_a_late_commit() {
+        let start = Instant::now();
+        let mut r = rtc(start);
+        let mut f = Feedback::new(&CongestionControl::default(), start);
+        f.update_tracks(vec![Mid::new()], 0);
+        let now = start + Duration::from_secs(4);
+        let committed = f.capacity();
+        assert!(f.maybe_start(Some(121_277), true, false, &mut r, now));
+        f.reset_allocator(&mut r, now);
+        assert!(f.deadline().is_none());
+        assert!(f.active.is_none());
+        assert!(!f.service(&mut r, true, now + Duration::from_secs(1)));
+        assert_eq!(f.capacity(), committed);
+        assert_eq!((f.counters.successes, f.counters.failures), (0, 0));
+    }
+
     #[test]
     fn a_plan_that_grants_nothing_probes_only_to_the_floor() {
         let start = Instant::now();

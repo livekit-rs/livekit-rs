@@ -40,6 +40,7 @@ enum AllocationPass {
     Rebuild,
     Retain,
     CatchUp,
+    ReceiverMediaProbe,
 }
 
 /// Go `BufferBase` stamps each packet with the temporal id its payload descriptor
@@ -1706,7 +1707,7 @@ impl MediaEngine {
             .map(|t| {
                 // Statistics alone are not a congestion or layer change.
                 // Keep probe gains until a real allocation event arrives.
-                let pass = if t.send_side.is_some() && t.allocator_deficient && t.bw_override_bps == 0 {
+                let pass = if t.has_bwe && t.allocator_deficient && t.bw_override_bps == 0 {
                     AllocationPass::Retain
                 } else {
                     AllocationPass::Rebuild
@@ -1719,7 +1720,7 @@ impl MediaEngine {
         }
     }
 
-    /// Go `StreamAllocator.handleSignalPeriodicPing` for the native transports,
+    /// Go `StreamAllocator.handleSignalPeriodicPing` for both estimator modes,
     /// on its own pass rather than inside the allocation pass, because upstream
     /// runs it from its own ping timer. The allocation pass has already
     /// published the deficient state, the expected usage and the next-higher
@@ -1731,7 +1732,7 @@ impl MediaEngine {
             .transports
             .values()
             .filter(|t| {
-                t.has_bwe && t.send_side.is_some() && t.sends_media() && t.usable()
+                t.has_bwe && t.sends_media() && t.usable()
                     && t.allocator_ping_at.is_some_and(|due| due <= now)
             })
             .map(|t| t.id())
@@ -1742,6 +1743,28 @@ impl MediaEngine {
                 continue;
             };
             t.allocator_ping_at = Some(now + allocator_interval(t.allocator_deficient));
+            let connected = t.probe_path_connected();
+            if let Some(remote) = &mut t.remote_feedback {
+                if t.allocator_deficient {
+                    remote.maybe_reset_paused(&mut t.rtc, t.spec.allow_pause, now);
+                    if connected && t.bw_override_bps == 0 {
+                        if remote.media_probe_due(now) {
+                            reallocate.push((tid, AllocationPass::ReceiverMediaProbe));
+                        } else if remote.maybe_start(
+                            remote.next_probe_payload,
+                            connected,
+                            t.bw_override_bps > 0,
+                            &mut t.rtc,
+                            now,
+                        ) {
+                            // Drive immediately so the padding deadline participates
+                            // in poll_timeout even when no media is flowing.
+                            self.mark_dirty(tid);
+                        }
+                    }
+                }
+                continue;
+            }
             let inputs = crate::send_side_bwe::ProbeInputs {
                 last_bwe_output: t.rtc.direct_api().last_bwe_output(),
                 allow_pause: t.spec.allow_pause,
@@ -2116,6 +2139,8 @@ impl MediaEngine {
     ) {
         let retain_grants = pass == AllocationPass::Retain;
         let catch_up = pass == AllocationPass::CatchUp;
+        let receiver_probe = pass == AllocationPass::ReceiverMediaProbe;
+        let use_current = retain_grants || catch_up || receiver_probe;
         let disable_unmanaged_estimation = self
             .cfg
             .rtc
@@ -2205,8 +2230,8 @@ impl MediaEngine {
                 };
                 let available = u.available(now);
                 let mut charge_temporal = temporal_cap;
-                if retain_grants || catch_up || hold {
-                    let grant = if retain_grants || catch_up {
+                if use_current || hold {
+                    let grant = if use_current {
                         d.last_grant
                     } else {
                         allocator::warning_hold(
@@ -2346,7 +2371,7 @@ impl MediaEngine {
         if catch_up && let Some(budget) = capacity {
             allocator::catch_up(&tracks, &mut fixed_grants, budget);
         }
-        let mut plan = if retain_grants || catch_up || hold {
+        let mut plan = if use_current || hold {
             allocator::plan_for_grants(capacity, &tracks, audio_count, &fixed_grants)
         } else {
             allocator::plan_with_unmanaged_policy(
@@ -2383,7 +2408,13 @@ impl MediaEngine {
             if demands.len() == plan.caps.len() {
                 let grants: Vec<_> = (0..plan.caps.len()).map(|k| plan.grant(k)).collect();
                 let grants = if let Some(remote) = &mut t.remote_feedback {
-                    remote.media_caps(&demands, &grants, connected, t.bw_override_bps > 0, now)
+                    remote.media_caps(
+                        &demands,
+                        &grants,
+                        connected && receiver_probe,
+                        t.bw_override_bps > 0,
+                        now,
+                    )
                 } else if let Some(send_side) = &mut t.send_side {
                     send_side.media_caps(&demands, &grants, connected, t.bw_override_bps > 0, now)
                 } else {
@@ -2438,14 +2469,17 @@ impl MediaEngine {
         let was_deficient = t.allocator_deficient;
         t.allocator_deficient =
             !hold && (0..tracks.len()).any(|k| allocator::is_deficient(&tracks[k], plan.grant(k)));
-        if let Some(send_side) = &mut t.send_side {
-            if was_deficient != t.allocator_deficient || t.allocator_ping_at.is_none() {
-                t.allocator_ping_at = Some(now + allocator_interval(t.allocator_deficient));
-            }
-            if was_deficient && !t.allocator_deficient {
+        if t.has_bwe && (was_deficient != t.allocator_deficient || t.allocator_ping_at.is_none()) {
+            t.allocator_ping_at = Some(now + allocator_interval(t.allocator_deficient));
+        }
+        if was_deficient && !t.allocator_deficient {
+            if let Some(send_side) = &mut t.send_side {
                 send_side.reset_allocator(now);
                 t.prober_deadline = None;
                 t.rtc.bwe().cancel_validation(now);
+            }
+            if let Some(remote) = &mut t.remote_feedback {
+                remote.reset_allocator(&mut t.rtc, now);
             }
         }
         tracing::debug!(transport=%tid, capacity_bps=?t.capacity(), constrained_bps=?capacity,
@@ -2502,18 +2536,12 @@ impl MediaEngine {
                 .filter_map(|di| downs.get(*di).and_then(|d| d.mid))
                 .collect();
             remote.update_tracks(mids, plan.video_bps);
-            remote.maybe_reset_paused(
-                &mut t.rtc,
-                t.spec.allow_pause && t.allocator_deficient,
-                now,
-            );
+            remote.next_probe_payload = probe.map(|candidate| candidate.payload);
             if !connected || t.bw_override_bps > 0 {
                 let stats = t.rtc.direct_api().remote_feedback_stats();
                 remote.finish(&mut t.rtc, &stats, false, now);
             }
             if t.has_bwe {
-                let next = probe.map(|candidate| candidate.payload);
-                remote.maybe_start(next, connected, t.bw_override_bps > 0, &mut t.rtc, now);
                 if !dirty.contains(&tid) {
                     dirty.push(tid);
                 }

@@ -954,7 +954,7 @@ impl MediaEngine {
             }
             take(t.debounce_at);
             take(t.prober_deadline);
-            if t.usable() && t.sends_media() && t.send_side.is_some() && t.has_bwe {
+            if t.usable() && t.sends_media() && t.has_bwe {
                 take(t.allocator_ping_at);
             }
             take(t.recovery_pending.map(|pending| pending.deadline));
