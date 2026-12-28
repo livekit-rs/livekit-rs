@@ -1363,6 +1363,8 @@ impl MediaEngine {
             Event::ChannelData(d) => self.on_channel_data(tid, d),
             Event::ChannelClose(id) => {
                 if let Some(t) = self.transports.get_mut(&tid) {
+                    t.remote_channel_ids.remove(&id);
+                    t.local_channel_ids.retain(|local| *local != id);
                     // Record only a real formerly-open data-packet writer. A
                     // close itself is not an error callback; the next actual
                     // attempted write observes the closed-writer result.

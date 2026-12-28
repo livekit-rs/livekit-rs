@@ -244,6 +244,9 @@ pub(crate) struct Transport {
 
     // ---- data channels ----
     pub channels: Vec<ChannelEntry>,
+    // Admission follows SCTP channel lifetime, independent of writer replacement.
+    pub local_channel_ids: Vec<ChannelId>,
+    pub remote_channel_ids: HashSet<ChannelId>,
     pub data_track_writer: Option<(ChannelId, crate::data_track_writer::DataTrackWriter)>,
     /// Two bounded terminal writer slots, only after an actual open/close pair.
     pub closed_data_kinds: [bool; 2],
@@ -453,6 +456,8 @@ impl Transport {
             offered: Vec::new(),
             channels_created: false,
             channels: Vec::new(),
+            local_channel_ids: Vec::new(),
+            remote_channel_ids: HashSet::new(),
             data_track_writer: None,
             closed_data_kinds: [false; 2],
             ordinary_data_writers: HashMap::new(),

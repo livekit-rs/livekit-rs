@@ -1506,25 +1506,28 @@ impl MediaEngine {
 
         let mut api = t.rtc.sdp_api();
         if t.spec.server_data_channels && !t.channels_created {
-            api.add_channel_with_config(ChannelConfig {
+            let id = api.add_channel_with_config(ChannelConfig {
                 label: LABEL_RELIABLE.to_string(),
                 ordered: true,
                 reliability: Reliability::Reliable,
                 ..Default::default()
             });
-            api.add_channel_with_config(ChannelConfig {
+            t.local_channel_ids.push(id);
+            let id = api.add_channel_with_config(ChannelConfig {
                 label: LABEL_LOSSY.to_string(),
                 ordered: false,
                 reliability: Reliability::MaxRetransmits { retransmits: 0 },
                 ..Default::default()
             });
+            t.local_channel_ids.push(id);
             if t.spec.enable_data_tracks {
-                api.add_channel_with_config(ChannelConfig {
+                let id = api.add_channel_with_config(ChannelConfig {
                     label: LABEL_DATA_TRACK.to_string(),
                     ordered: false,
                     reliability: Reliability::MaxRetransmits { retransmits: 0 },
                     ..Default::default()
                 });
+                t.local_channel_ids.push(id);
             }
             t.channels_created = true;
         }
@@ -2093,10 +2096,32 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
         };
+        // Go PCTransport.onDataChannel limits concurrent remote channels per
+        // peer connection. Labels are peer-controlled and cannot identify origin.
+        const MAX_REMOTE_DATA_CHANNELS: usize = 32;
+        let remote = !t.local_channel_ids.contains(&id);
+        if remote
+            && !t.remote_channel_ids.contains(&id)
+            && t.remote_channel_ids.len() >= MAX_REMOTE_DATA_CHANNELS
+        {
+            t.rtc.direct_api().close_data_channel(id);
+            if !t.negotiation_failed {
+                t.negotiation_failed = true;
+                self.events.push(MediaEvent::NegotiationFailed {
+                    participant: t.spec.participant.clone(),
+                    recovery_epoch: t.recovery_epoch,
+                });
+            }
+            self.mark_dirty(tid);
+            return;
+        }
         if label == LABEL_DATA_TRACK && !t.spec.enable_data_tracks {
             t.rtc.direct_api().close_data_channel(id);
             self.mark_dirty(tid);
             return;
+        }
+        if remote {
+            t.remote_channel_ids.insert(id);
         }
         let kind = match label.as_str() {
             LABEL_RELIABLE => Some(DataKind::Reliable),

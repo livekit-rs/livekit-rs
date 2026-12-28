@@ -281,6 +281,7 @@ fn connect_selected_subscriber(
                 .is_some()
         {
             assert!(engine.transports[&tid].selected_ice_last_receive.is_some());
+            assert!(engine.transports[&tid].remote_channel_ids.is_empty());
             return (engine, peer, tid, queue, server, peer_addr, now);
         }
     }

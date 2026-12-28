@@ -369,6 +369,46 @@ fn reliable_and_lossy_data_channels_do_not_substitute_for_each_other() {
 }
 
 #[test]
+fn remote_channel_admission_releases_closed_slots_and_fails_once_on_overflow() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let tid = transport(&mut engine, PcRole::Single, now);
+    let open = |engine: &mut MediaEngine, n: usize| {
+        let label = format!("custom-{n}");
+        let t = engine.transports.get_mut(&tid).unwrap();
+        let id = t.rtc.sdp_api().add_channel(label.clone());
+        engine.on_channel_open(tid, id, label);
+        id
+    };
+    for n in 0..32 {
+        open(&mut engine, n);
+    }
+    let first = engine.transports[&tid].channels[0].id;
+    engine.handle_event(tid, str0m::Event::ChannelClose(first), now);
+    open(&mut engine, 32);
+    assert_eq!(engine.transports[&tid].channels.len(), 32);
+    let mut events = Vec::new();
+    engine.drain_events(&mut events);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, MediaEvent::NegotiationFailed { .. }))
+    );
+    for n in 33..36 {
+        open(&mut engine, n);
+    }
+    assert_eq!(engine.transports[&tid].channels.len(), 32);
+    engine.drain_events(&mut events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, MediaEvent::NegotiationFailed { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn disabled_remote_data_track_channel_is_not_registered_or_delivered() {
     let now = Instant::now();
     let mut engine = engine(now);
@@ -386,6 +426,7 @@ fn disabled_remote_data_track_channel_is_not_registered_or_delivered() {
         },
     );
     assert!(engine.transports[&tid].channels.is_empty());
+    assert!(engine.transports[&tid].remote_channel_ids.is_empty());
     assert!(
         !engine
             .events
