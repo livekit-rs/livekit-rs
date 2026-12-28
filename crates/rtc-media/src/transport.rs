@@ -309,6 +309,8 @@ pub(crate) struct Transport {
     /// `Prober.run`'s ticker re-arm: when the bucket clock next wants to run.
     pub prober_deadline: Option<Instant>,
     pub allocator_ping_at: Option<Instant>,
+    /// Lock state used when ranking deficient tracks for padding probes.
+    pub probe_locks: Vec<(usize, bool)>,
     /// Native-mode probe outcome telemetry: what this transport's own probe
     /// lifecycle started and how each cluster ended. In native mode this, not
     /// [`Self::probes`], is the source of the engine's probe counters.
@@ -479,6 +481,7 @@ impl Transport {
             min_channel_capacity_bps,
             prober_deadline: None,
             allocator_ping_at: None,
+            probe_locks: Vec::new(),
             native_probes: NativeProbeCounters::default(),
             last_rtt_pull: now,
             layer_bitrates: Default::default(),

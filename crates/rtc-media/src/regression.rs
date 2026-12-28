@@ -2813,6 +2813,37 @@ fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
 }
 
 #[test]
+fn probe_ping_refreshes_the_upgrade_after_spatial_lock_without_regranting() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let d = e.downs.get_mut(di).unwrap();
+    d.max_spatial = 1;
+    let up = e.ups.get_mut(d.up).unwrap();
+    let mut high = up.layers[0].clone();
+    high.spatial_layer = 1;
+    high.bitrate = 1_500_000;
+    high.ssrc = 2;
+    up.layers[0].quality = rtc_core::model::VideoQuality::Low;
+    up.layers.push(high);
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.bw_override_bps = 550_000;
+    e.allocate_transport(tid, now);
+    e.transports.get_mut(&tid).unwrap().bw_override_bps = 0;
+    let t = &e.transports[&tid];
+    assert_eq!(t.probe_locks, [(di, false)]);
+    assert!(t.probes.awaiting_layer);
+    let due = t.allocator_ping_at.unwrap();
+    let before = t.allocated_bps;
+    e.downs.get_mut(di).unwrap().current = 0;
+    e.probe_ping(due);
+    let t = &e.transports[&tid];
+    assert_eq!(t.probe_locks, [(di, true)]);
+    assert!(!t.probes.awaiting_layer);
+    assert_eq!(t.allocated_bps, before);
+    assert_eq!(e.downs.get(di).unwrap().last_grant.spatial, 0);
+}
+
+#[test]
 fn receiver_ping_wakes_idle_padding_only_when_due() {
     let now = Instant::now();
     let mut e = engine(now);

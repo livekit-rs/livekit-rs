@@ -1739,6 +1739,18 @@ impl MediaEngine {
             .collect();
         let mut reallocate = Vec::new();
         for tid in tids {
+            // A keyframe or a temporal switching point can land between
+            // allocations. Go reads GetCurrent on every padding probe. Only
+            // refresh the ranking when a tracked layer changed lock state.
+            let t = &self.transports[&tid];
+            if t.allocator_deficient && t.probe_locks.iter().any(|&(di, locked)| {
+                let Some(d) = self.downs.get(di).filter(|d| d.transport == Some(tid)) else {
+                    return true;
+                };
+                self.ups.get(d.up).is_none_or(|up| d.grant_locked(d.last_grant, up) != locked)
+            }) {
+                self.update_transport_allocation(tid, now, AllocationPass::Retain);
+            }
             let Some(t) = self.transports.get_mut(&tid) else {
                 continue;
             };
@@ -2424,11 +2436,13 @@ impl MediaEngine {
             }
         }
         let mut pending_layer = hold;
+        t.probe_locks.clear();
         let probe = allocator::probe_candidate(&tracks, &plan, |index, grant| {
             let Some(d) = downs.get(video[index]) else {
                 return false;
             };
             let locked = ups.get(d.up).is_some_and(|up| d.grant_locked(grant, up));
+            t.probe_locks.push((video[index], locked));
             pending_layer |= !locked;
             locked
         });
