@@ -380,10 +380,15 @@ impl DownTrack {
     /// UpdateTrackSettings with 100 ms debounce, immediate on disabled→enabled.
     /// Returns true when settings were applied now.
     pub(crate) fn update_settings(&mut self, s: TrackSettings, now: Instant) -> bool {
-        if self.pending_settings.is_none() && s == self.settings {
+        // Compare against the latest request, even while its application is deferred.
+        let latest = self
+            .pending_settings
+            .as_ref()
+            .map_or(&self.settings, |(pending, _)| pending);
+        if &s == latest {
             return false;
         }
-        if self.settings.disabled && !s.disabled {
+        if latest.disabled && !s.disabled {
             self.pending_settings = None;
             self.settings = s;
             return true;
@@ -2054,6 +2059,36 @@ mod tests {
         assert!(d.poll_settings(t0 + SETTINGS_DEBOUNCE));
         s.disabled = false;
         assert!(d.update_settings(s, t0));
+    }
+
+    #[test]
+    fn settings_debounce_ignores_retries() {
+        let now = Instant::now();
+        let mut d = video(now);
+        let s = TrackSettings {
+            quality: VideoQuality::Medium,
+            ..Default::default()
+        };
+        assert!(!d.update_settings(s.clone(), now));
+        assert!(!d.update_settings(s, now + SETTINGS_DEBOUNCE / 2));
+        assert!(d.poll_settings(now + SETTINGS_DEBOUNCE));
+        assert_eq!(d.settings.quality, VideoQuality::Medium);
+    }
+
+    #[test]
+    fn settings_debounce_reenable_before_disable_applies() {
+        let now = Instant::now();
+        let mut d = video(now);
+        let mut s = TrackSettings {
+            disabled: true,
+            ..Default::default()
+        };
+        assert!(!d.update_settings(s.clone(), now));
+        s.disabled = false;
+        s.quality = VideoQuality::Low;
+        assert!(d.update_settings(s, now + SETTINGS_DEBOUNCE / 2));
+        assert_eq!(d.settings_deadline(), None);
+        assert_eq!(d.settings.quality, VideoQuality::Low);
     }
 
     #[test]
