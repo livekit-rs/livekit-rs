@@ -3903,6 +3903,54 @@ fn data_track_count_limit_enforces_go_priority_order_and_per_participant_budget(
 }
 
 #[test]
+fn data_track_handle_exhaustion_preserves_existing_routes_and_never_wraps() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("publisher", 17, true), now).unwrap();
+    let mut sp = params("recorder", 17, true);
+    sp.auto_subscribe_data_track = true;
+    let subscriber = room.join(sp, now).unwrap().sid;
+    activate_data_participant(&mut room, &subscriber, now);
+    let p = room.participants.get_mut(&subscriber).unwrap();
+    p.info.permission.recorder = true;
+    p.next_data_handle = u16::MAX - 1;
+
+    // Recorder privileges bypass publisher restrictions, not track resolution.
+    let missing = TrackSid::from("DTR_missing");
+    room.handle_request(
+        &subscriber,
+        SessionGeneration::default(),
+        SessionRequest::DataSubscription(vec![DataTrackSubscriptionUpdate {
+            track_sid: missing.clone(),
+            subscribe: true,
+            target_fps: None,
+        }]),
+        now,
+    );
+    assert_eq!(room.participants[&subscriber].data_subscriptions[&missing].handle, None);
+    for (handle, name) in [(3, "first"), (4, "second")] {
+        room.handle_request(
+            &publisher.sid,
+            SessionGeneration::default(),
+            SessionRequest::PublishDataTrack(data_publish(handle, name)),
+            now,
+        );
+    }
+    let tracks = &room.participants[&publisher.sid].info.data_tracks;
+    let subs = &room.participants[&subscriber].data_subscriptions;
+    assert_eq!(subs[&tracks[0].sid].handle, Some(u16::MAX));
+    assert_eq!(subs[&tracks[1].sid].handle, None);
+    room.take_effects();
+    for handle in [3, 4] {
+        room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &data_packet(handle));
+    }
+    let packets: Vec<_> = room.take_effects().into_iter().filter_map(|effect| match effect {
+        Effect::Media(MediaCommand::SendDataTrack { payload, .. }) => Some(payload),
+        _ => None,
+    }).collect();
+    assert_eq!(packets, vec![data_packet(u16::MAX)]);
+}
+
+#[test]
 fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();

@@ -327,24 +327,25 @@ impl Room {
             .collect();
         let mut changed = Vec::new();
         for (subscriber, track) in candidates {
+            // Resolve the track before considering the recorder exemption. A
+            // pending subscription has no downtrack and must not consume a handle.
+            let publisher = self.data_publisher(&track);
             let allowed = self.participants.get(&subscriber).is_some_and(|sp| {
                 sp.info.permission.can_subscribe
                     && !sp.is_disconnected()
-                    // DataTrack.RevokeDisallowedSubscribers / ResolveDataTrackForSubscriber
-                    // both honour the recorder exemption (datatrack.go:178, room.go:758).
-                    && (self.is_exempt_from_track_permissions(&subscriber)
-                        || self.participants.iter().any(|(publisher, pp)| {
-                            publisher != &subscriber
-                                && !pp.is_disconnected()
-                                && pp.info.data_tracks.iter().any(|t| t.sid == track)
-                                && pp.allows_subscriber(&track, &subscriber, &sp.info.identity)
-                        }))
+                    && publisher.as_ref().is_some_and(|sid| {
+                        sid != &subscriber
+                            && self.participants.get(sid).is_some_and(|pp| {
+                                !pp.is_disconnected()
+                                    && (sp.is_recorder()
+                                        || pp.allows_subscriber(&track, &subscriber, &sp.info.identity))
+                            })
+                    })
             });
             // `subscribeDataTrack` ends with the same `markSubscribedTo` the media path does
             // (`subscriptionmanager.go:1290`), so a data handle that is a subscriber's first route
             // to this publisher fires the room's subscribe-time quality probe too. Read the state
             // before the handle exists.
-            let publisher = self.data_publisher(&track);
             let first_to_publisher = publisher
                 .as_ref()
                 .is_some_and(|publisher| !self.subscribes_to_participant(&subscriber, publisher));
@@ -356,11 +357,12 @@ impl Room {
                     .and_then(|s| s.handle)
                     .is_some();
                 if allowed && !bound {
-                    p.next_data_handle = p.next_data_handle.wrapping_add(1);
-                    if p.next_data_handle == 0 {
-                        p.next_data_handle = 1;
-                    }
-                    let handle = p.next_data_handle;
+                    // Handles are unique for the entire session, including resumes.
+                    // Exhaustion leaves the subscription unbound and existing routes intact.
+                    let Some(handle) = p.next_data_handle.checked_add(1) else {
+                        continue;
+                    };
+                    p.next_data_handle = handle;
                     if let Some(s) = p.data_subscriptions.get_mut(&track) {
                         s.handle = Some(handle);
                     }
