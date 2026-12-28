@@ -612,9 +612,14 @@ impl HttpsClient {
                 if hop == 9 {
                     return Err(HttpsError::Request("stopped after 10 redirects".into()));
                 }
-                let location = location
-                    .to_str()
+                // HeaderValue::to_str rejects raw UTF-8. Let URL resolution
+                // percent-encode non-ASCII paths like Go's net/http, but never
+                // let it silently strip embedded control bytes.
+                let location = std::str::from_utf8(location.as_bytes())
                     .map_err(|e| HttpsError::Request(e.to_string()))?;
+                if location.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(HttpsError::Request("control byte in redirect URL".into()));
+                }
                 let next = url
                     .join(location)
                     .map_err(|e| HttpsError::Request(e.to_string()))?;
@@ -787,14 +792,18 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for (method, status) in [("POST", 307), ("POST", 303), ("GET", 200)] {
+            for (method, path, status) in [
+                ("POST", "/", 307),
+                ("POST", "/%e5%bd%95%e5%88%b6", 303),
+                ("GET", "/%e5%bd%95%e5%88%b6", 200),
+            ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
                 while !buf.ends_with(b"\r\n\r\n") {
                     buf.push(stream.read_u8().await.unwrap());
                 }
                 let head = String::from_utf8(buf).unwrap().to_ascii_lowercase();
-                assert!(head.starts_with(&method.to_ascii_lowercase()));
+                assert!(head.starts_with(&format!("{} {path} ", method.to_ascii_lowercase())));
                 for field in [
                     "content-type",
                     "content-language",
@@ -807,7 +816,7 @@ mod tests {
                     assert_eq!(stream.read_u8().await.unwrap(), b'x');
                 }
                 let reply = format!(
-                    "HTTP/1.1 {status} Test\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} Test\r\nLocation: /录制\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 stream.write_all(reply.as_bytes()).await.unwrap();
             }
