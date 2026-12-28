@@ -38,7 +38,7 @@ impl Sdp {
     pub(crate) fn bundle_mids(&self) -> Option<&[Mid]> {
         self.session.attrs.iter().find_map(|a| {
             if let SessionAttribute::Group { typ, mids } = a {
-                if typ == "BUNDLE" {
+                if typ.eq_ignore_ascii_case("BUNDLE") {
                     return Some(mids.as_slice());
                 }
             }
@@ -59,10 +59,28 @@ impl Sdp {
             .or_else(|| self.media_lines.iter().find_map(|m| m.fingerprint()))
     }
 
-    pub(crate) fn ice_creds(&self) -> Option<IceCreds> {
-        self.session
-            .ice_creds()
-            .or_else(|| self.media_lines.iter().find_map(|m| m.ice_creds()))
+    /// Resolve one credential pair like LiveKit's ExtractICECredential.
+    /// A rejected m-line can still carry credentials from a previous restart.
+    pub fn ice_creds(&self) -> Option<IceCreds> {
+        let session_ufrag = self.session.attrs.iter().find_map(|attr| match attr {
+            SessionAttribute::IceUfrag(value) => Some(value),
+            _ => None,
+        });
+        let creds = if session_ufrag.is_some_and(|value| !value.is_empty()) {
+            self.session.ice_creds()?
+        } else {
+            let media = match self.bundle_mids().and_then(|mids| mids.first()) {
+                // Called before consistency checks, so a missing MID must not panic.
+                Some(tag) => self.media_lines.iter().find(|line| {
+                    line.attrs
+                        .iter()
+                        .any(|attr| matches!(attr, MediaAttribute::Mid(mid) if mid == tag))
+                }),
+                None => self.media_lines.first(),
+            }?;
+            media.ice_creds()?
+        };
+        (!creds.ufrag.is_empty() && !creds.pass.is_empty()).then_some(creds)
     }
 
     pub(crate) fn ice_candidates(&self) -> impl Iterator<Item = &Candidate> {

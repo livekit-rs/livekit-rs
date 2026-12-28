@@ -221,6 +221,47 @@ fn post_ice_timeout_skips_established_and_reset_transports() {
 }
 
 #[test]
+fn bundle_tag_drives_native_and_room_ice_restart_detection() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    let mut peer = client(now);
+    let mut api = peer.sdp_api();
+    let first = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    let tag = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let (offer, _) = api.apply().unwrap();
+    let text = offer.to_sdp_string();
+    let submit = |engine: &mut MediaEngine, other: &str, selected: &str| {
+        let mut section = 0;
+        let mut sdp = String::new();
+        for line in text.lines() {
+            if line.starts_with("m=") {
+                section += 1;
+            }
+            if line.starts_with("a=group:") {
+                sdp.push_str(&format!("a=group:BUNDLE {tag} {first}"));
+            } else if line.starts_with("a=ice-ufrag:") {
+                sdp.push_str("a=ice-ufrag:");
+                sdp.push_str(if section == 1 { other } else { selected });
+            } else {
+                sdp.push_str(line);
+            }
+            sdp.push_str("\r\n");
+        }
+        engine.on_remote_description(tid, SdpType::Offer, sdp, 1, now);
+        let t = engine.transports.get_mut(&tid).unwrap();
+        assert_eq!(t.remote_offer_ice.as_ref().unwrap().0, selected);
+        t.rtc.direct_api().local_ice_credentials()
+    };
+    let initial = submit(&mut engine, "other1", "tagged1");
+    engine.transports.get_mut(&tid).unwrap().trickled_candidates = 7;
+    assert_eq!(submit(&mut engine, "other2", "tagged1"), initial);
+    assert_eq!(engine.transports[&tid].trickled_candidates, 7);
+    assert_ne!(submit(&mut engine, "other2", "tagged2"), initial);
+    assert_eq!(engine.transports[&tid].trickled_candidates, 0);
+}
+
+#[test]
 fn trickled_ice_candidates_share_a_per_transport_budget_before_filtering() {
     let now = Instant::now();
     let mut engine = engine(now);

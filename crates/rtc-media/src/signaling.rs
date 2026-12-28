@@ -506,15 +506,9 @@ impl MediaEngine {
                 return;
             }
         };
-        // These public parsed fields are the same session/first-media ICE
-        // credential projection as the native parser. Source-valid SDP has one
-        // consistent pair across all sections; no reset is inferred from text
-        // containing merely an ICE restart request or a rejected description.
-        let offer_ice = offer
-            .session
-            .ice_creds()
-            .or_else(|| offer.media_lines.iter().find_map(|m| m.ice_creds()))
-            .map(|c| (c.ufrag, c.pass));
+        // Use the transport's credential selection for restart accounting.
+        // A non-tagged section can change without restarting bundled ICE.
+        let offer_ice = offer.ice_creds().map(|c| (c.ufrag, c.pass));
         let sections = offer_sections(sdp);
         if let Some(t) = self.transports.get_mut(&tid)
             && t.first_remote_offer_has_data.is_none()
