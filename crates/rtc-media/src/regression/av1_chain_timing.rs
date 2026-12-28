@@ -95,6 +95,33 @@ fn raw_chain_descriptor(frame: u16, template: u8, attached: bool) -> Vec<u8> {
     }
     bytes
 }
+
+#[test]
+fn dd_layer_lock_requires_a_decodable_target_after_a_known_drop() {
+    let now = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+    let down = engine.downs.get_mut(di).unwrap();
+    down.current = 0;
+    down.target = 0;
+    let mut rx = crate::av1::PacketReceiver::default();
+    for (frame, template, attached, needs_key) in [
+        (1, 0, true, false),
+        (2, 2, false, false),
+        (3, 1, false, true),
+        (4, 0, true, false),
+    ] {
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        ext.user_values.set(crate::av1::RawDescriptor(
+            raw_chain_descriptor(frame, template, attached).into(),
+        ));
+        let packet = rx.parse(&ext, u64::from(frame), now, false).unwrap();
+        down.av1_packet_selector.select(&packet, 0, 0, true);
+        down.update_dd_lock_timer(now, None);
+        assert_eq!(down.wants_keyframe(), needs_key, "frame {frame}");
+        assert_eq!(down.next_pli_at.is_some(), needs_key, "frame {frame}");
+    }
+}
+
 fn chain_case(timing_enabled: bool) {
     let mixed = false;
     let independent_high_only = false;

@@ -178,7 +178,7 @@ impl Parsed {
         )
     }
 
-    fn target_max_layer(&self, target: usize) -> (usize, usize) {
+    pub(super) fn target_max_layer(&self, target: usize) -> (usize, usize) {
         self.structure
             .templates
             .iter()

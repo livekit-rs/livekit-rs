@@ -497,7 +497,7 @@ impl DownTrack {
         self.target = t;
         if t < 0 {
             self.stop_forwarding();
-        } else if t == self.current {
+        } else if !self.wants_keyframe() {
             self.next_pli_at = None;
         }
         true
@@ -692,11 +692,27 @@ impl DownTrack {
         })
     }
 
+    pub(crate) fn update_dd_lock_timer(&mut self, now: Instant, rtt: Option<Duration>) {
+        if !self.wants_keyframe() {
+            self.next_pli_at = None;
+        } else if self.next_pli_at.is_none() {
+            self.next_pli_at = Some(now + pli_interval(rtt));
+        }
+    }
+
     /// Needs a keyframe from the publisher to lock onto the target.
     pub(crate) fn wants_keyframe(&self) -> bool {
         // Fixed Base.CheckSync uses requested spatial only. A temporal-only
         // upgrade waits for codec switching metadata rather than sending PLI.
-        self.is_video() && self.target >= 0 && self.current != self.target
+        if !self.is_video() || self.target < 0 {
+            return false;
+        }
+        if !self.dd_fallback.disabled
+            && let Some(locked) = self.av1_packet_selector.layer_locked(self.target)
+        {
+            return self.current < 0 || !locked;
+        }
+        self.current != self.target
     }
 
     /// VP8 Select operates at packet boundaries in Go. Here the depacketizer

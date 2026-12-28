@@ -33,6 +33,8 @@ pub(crate) struct Selector {
     generation: Option<u64>,
     keyframe: Option<u64>,
     valid: bool,
+    target_layers: Vec<(u8, u8)>,
+    decodable: u8,
     wrapper: FrameNumberWrapper,
 }
 pub(crate) struct Selected {
@@ -42,7 +44,16 @@ pub(crate) struct Selected {
     pub marker: bool,
 }
 impl Selector {
+    // Before the first DD packet, leave the base selector in charge.
+    pub fn layer_locked(&self, spatial: i32) -> Option<bool> {
+        self.generation.map(|_| {
+            self.valid && (0..8).contains(&spatial) && self.decodable & (1 << spatial) != 0
+        })
+    }
+
     pub fn restart(&mut self) {
+        self.decodable = 0;
+        self.target_layers.clear();
         self.state = Default::default();
         self.valid = false;
         self.keyframe = None;
@@ -67,6 +78,12 @@ impl Selector {
             return None;
         }
         if parsed.structure_updated {
+            self.target_layers.clear();
+            self.target_layers
+                .extend((0..parsed.structure.targets).map(|target| {
+                    let (s, t) = parsed.target_max_layer(target);
+                    (s as u8, t as u8)
+                }));
             self.valid = true;
             self.keyframe = Some(parsed.keyframe);
         }
@@ -88,23 +105,32 @@ impl Selector {
             keyframe: dd.attached.is_some(),
             resolutions: parsed.structure.resolutions.clone(),
         };
-        if !self
+        let admitted = self
             .state
-            .observe_integrity(&picture, spatial, temporal, parsed.integrity)
-        {
+            .observe_integrity(&picture, spatial, temporal, parsed.integrity);
+        // A rejected packet can break the last usable chain. Update sync
+        // before returning, even if the forwarded spatial layer did not move.
+        self.decodable = 0;
+        for (target, &(s, _)) in self.target_layers.iter().enumerate() {
+            if parsed.active & (1 << target) != 0
+                && (parsed.structure.chains == 0
+                    || parsed
+                        .structure
+                        .protected_by_chain
+                        .get(target)
+                        .and_then(|index| self.state.source_chains.get(*index))
+                        .is_some_and(|chain| !chain.broken))
+            {
+                self.decodable |= 1 << s;
+            }
+        }
+        if !admitted {
             return None;
         }
         let (selected_spatial, selected_temporal) = *self.state.selected_layers.get(&dd.frame)?;
         let mut active = 0u32;
-        for target in 0..parsed.structure.targets {
-            let mut layer = (0u8, 0u8);
-            for t in &parsed.structure.templates {
-                if t.indications.get(target).is_some_and(|dti| *dti != 0) {
-                    layer.0 = layer.0.max(t.spatial);
-                    layer.1 = layer.1.max(t.temporal);
-                }
-            }
-            if layer.0 <= selected_spatial && layer.1 <= selected_temporal {
+        for (target, &(s, t)) in self.target_layers.iter().enumerate() {
+            if s <= selected_spatial && t <= selected_temporal {
                 active |= 1u32 << target;
             }
         }
