@@ -1,0 +1,86 @@
+diff --git a/src/fec_egress.rs b/src/fec_egress.rs
+index efaac70..950560b 100644
+--- a/src/fec_egress.rs
++++ b/src/fec_egress.rs
+@@ -73,11 +73,25 @@ impl FecSendSample {
+     }
+ }
+ 
++/// Repairs emitted for a primary sender during one pacer batch.
++#[derive(Debug)]
++pub struct FecRepairSent {
++    /// Protected primary SSRC.
++    pub media: Ssrc,
++    /// Number of emitted repairs.
++    pub packets: usize,
++    /// Payload bytes excluding RTP headers.
++    pub payload_bytes: usize,
++    /// Complete RTP bytes before SRTP protection.
++    pub rtp_bytes: usize,
++}
++
+ #[derive(Debug, Default)]
+ pub struct FecEgress {
+     pairs: HashMap<Ssrc, FecSendPair>,
+     samples: VecDeque<FecSendSample>,
+     repairs: VecDeque<Vec<u8>>,
++    pub(crate) sent: Vec<FecRepairSent>,
+     /// Repair SSRC -> (last short sequence number, rolled-over count), which is the per-SSRC
+     /// extended sequence number space a pion writer keeps for the stream that sends the repairs.
+     seq_state: HashMap<Ssrc, (u16, u64)>,
+diff --git a/src/lib.rs b/src/lib.rs
+index 66423e3..9598436 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -726,7 +726,7 @@ use crate::crypto::dtls::DtlsOutput;
+ use crate::crypto::{CryptoProvider, DtlsError, from_feature_flags};
+ use crate::dtls::is_would_block;
+ use dtls::Dtls;
+-pub use fec_egress::{FecSendPair, FecSendSample, ReceiverReportCounters};
++pub use fec_egress::{FecRepairSent, FecSendPair, FecSendSample, ReceiverReportCounters};
+ pub use fec_repair::{FecInput, FecPair};
+ pub use media_telemetry::MediaTraffic;
+ pub use receive_traffic::ReceiveTraffic;
+@@ -1562,6 +1562,18 @@ impl Rtc {
+         self.session.fec_egress.push_repairs(repairs);
+     }
+ 
++    /// Drain emitted repairs after the current pacer batch has finished. Discarded
++    /// repairs do not contribute to the sender's measured overhead.
++    pub fn take_sent_fec_repairs(&mut self) -> impl Iterator<Item = FecRepairSent> + '_ {
++        let egress = &mut self.session.fec_egress;
++        let count = if egress.has_repair() {
++            0
++        } else {
++            egress.sent.len()
++        };
++        egress.sent.drain(..count)
++    }
++
+     /// Keep the reception-report counters of a media stream reaching the engine while it has a
+     /// downstream FlexFEC flow that is not currently protecting anything. Go feeds its per-track
+     /// loss aggregator from every report of the media SSRC regardless of the protection mode
+diff --git a/src/session.rs b/src/session.rs
+index 5a28d0d..473bcb9 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -2162,6 +2162,19 @@ impl Session {
+                 bwe.on_media_sent(payload_size.into(), false, now);
+             }
+             self.pacer.register_send(now, wire.len().into(), route);
++            let sent = &mut self.fec_egress.sent;
++            if let Some(batch) = sent.iter_mut().find(|batch| batch.media == pair.media) {
++                batch.packets += 1;
++                batch.payload_bytes += payload_size;
++                batch.rtp_bytes += wire.len();
++            } else {
++                sent.push(crate::FecRepairSent {
++                    media: pair.media,
++                    packets: 1,
++                    payload_bytes: payload_size,
++                    rtp_bytes: wire.len(),
++                });
++            }
+ 
+             return Some(protected.into());
+         }

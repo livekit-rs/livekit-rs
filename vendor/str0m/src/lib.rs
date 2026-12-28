@@ -726,7 +726,7 @@ use crate::crypto::dtls::DtlsOutput;
 use crate::crypto::{CryptoProvider, DtlsError, from_feature_flags};
 use crate::dtls::is_would_block;
 use dtls::Dtls;
-pub use fec_egress::{FecSendPair, FecSendSample, ReceiverReportCounters};
+pub use fec_egress::{FecRepairSent, FecSendPair, FecSendSample, ReceiverReportCounters};
 pub use fec_repair::{FecInput, FecPair};
 pub use media_telemetry::MediaTraffic;
 pub use receive_traffic::ReceiveTraffic;
@@ -1560,6 +1560,18 @@ impl Rtc {
     /// with its own sequence space, exactly as Go sends the encoder's output.
     pub fn push_fec_repairs(&mut self, repairs: Vec<Vec<u8>>) {
         self.session.fec_egress.push_repairs(repairs);
+    }
+
+    /// Drain emitted repairs after the current pacer batch has finished. Discarded
+    /// repairs do not contribute to the sender's measured overhead.
+    pub fn take_sent_fec_repairs(&mut self) -> impl Iterator<Item = FecRepairSent> + '_ {
+        let egress = &mut self.session.fec_egress;
+        let count = if egress.has_repair() {
+            0
+        } else {
+            egress.sent.len()
+        };
+        egress.sent.drain(..count)
     }
 
     /// Keep the reception-report counters of a media stream reaching the engine while it has a

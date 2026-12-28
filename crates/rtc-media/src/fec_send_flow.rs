@@ -184,22 +184,11 @@ impl FecSendFlow {
     /// abs-send-time and the transport-wide sequence number in, and a receiver zeroes both before
     /// recovery, so protecting them as zeros is what makes a recovered packet byte-identical to the
     /// original (`pkg/sfu/pacer/base.go:92-105`).
-    ///
-    /// Every repair that leaves is booked into `sent`, the transport's downstream
-    /// `livekit_fec_*` counters, because Go's `onSent` runs outside the protection-mode gate
-    /// (`pkg/sfu/flexfec/encoder.go:395-415`).
-    pub(crate) fn protect(
-        &mut self,
-        samples: &[FecSendSample],
-        now_ns: i64,
-        sent: &mut FecSendStats,
-    ) -> Vec<Vec<u8>> {
+    pub(crate) fn encode(&mut self, samples: &[FecSendSample], now_ns: i64) -> Vec<Vec<u8>> {
         if !self.enabled() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let mut payload_bytes = 0usize;
-        let mut rtp_bytes = 0usize;
         for sample in samples {
             if *sample.ssrc != self.cfg.media {
                 continue;
@@ -216,25 +205,47 @@ impl FecSendFlow {
             let key = self.key_frames.get(&timestamp).copied().unwrap_or(false);
             for repair in self.encoder.encode_at(now_ns, &wire, key) {
                 let stamped = reserve_extensions(&repair.wire, &self.cfg);
-                rtp_bytes += stamped.len();
-                payload_bytes += repair.payload_len;
                 out.push(stamped);
             }
         }
-        // Go books exactly the repairs that left the pacer (`base.go:118-135`); here every repair
-        // handed back is queued on the send path, so it counts as sent.
+        out
+    }
+
+    /// The pacer accounts for successful writes together after sending a repair group.
+    pub(crate) fn record_sent(
+        &mut self,
+        now_ns: i64,
+        count: usize,
+        payload_bytes: usize,
+        rtp_bytes: usize,
+        sent: &mut FecSendStats,
+    ) {
         if let Some((packets, bytes)) =
-            self.encoder
-                .record_sent_at(now_ns, out.len(), payload_bytes, rtp_bytes)
+            self.encoder.record_sent_at(now_ns, count, payload_bytes, rtp_bytes)
         {
             sent.packets_sent += packets as u64;
             sent.bytes_sent += bytes as u64;
         }
-        // Go: `onFECSent` re-checks the estimate for every repair that left
-        // (`downtrack_fec.go:107-117`).
-        if !out.is_empty() {
+        if count != 0 {
             self.overhead_changed();
         }
+    }
+
+    /// In encoder-only tests the in-memory sink accepts every generated packet.
+    #[cfg(test)]
+    pub(crate) fn protect(
+        &mut self,
+        samples: &[FecSendSample],
+        now_ns: i64,
+        sent: &mut FecSendStats,
+    ) -> Vec<Vec<u8>> {
+        let out = self.encode(samples, now_ns);
+        let bytes = out.iter().map(Vec::len).sum();
+        let payload = out
+            .iter()
+            .map(|wire| wire.len() - RtpHeader::unmarshal(wire).unwrap().consumed)
+            .sum();
+        self.record_sent(now_ns, out.len(), payload, bytes, sent);
         out
     }
 

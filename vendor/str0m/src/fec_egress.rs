@@ -73,11 +73,25 @@ impl FecSendSample {
     }
 }
 
+/// Repairs emitted for a primary sender during one pacer batch.
+#[derive(Debug)]
+pub struct FecRepairSent {
+    /// Protected primary SSRC.
+    pub media: Ssrc,
+    /// Number of emitted repairs.
+    pub packets: usize,
+    /// Payload bytes excluding RTP headers.
+    pub payload_bytes: usize,
+    /// Complete RTP bytes before SRTP protection.
+    pub rtp_bytes: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct FecEgress {
     pairs: HashMap<Ssrc, FecSendPair>,
     samples: VecDeque<FecSendSample>,
     repairs: VecDeque<Vec<u8>>,
+    pub(crate) sent: Vec<FecRepairSent>,
     /// Repair SSRC -> (last short sequence number, rolled-over count), which is the per-SSRC
     /// extended sequence number space a pion writer keeps for the stream that sends the repairs.
     seq_state: HashMap<Ssrc, (u16, u64)>,

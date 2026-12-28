@@ -717,19 +717,14 @@ impl Transport {
         }
         let now = rtc_core::util::unix_ns();
         let mut repairs = Vec::new();
-        let mut sent = crate::fec_send_flow::FecSendStats::default();
         // Match the pacer's per-packet RecordSent boundary and keep repairs in
         // media order even when samples from multiple senders are interleaved.
         for sample in &samples {
             let Some(flow) = self.fec_send.get_mut(&sample.ssrc) else {
                 continue;
             };
-            repairs.extend(flow.protect(std::slice::from_ref(sample), now, &mut sent));
-            if flow.take_alloc_due() {
-                self.fec_alloc_due = true;
-            }
+            repairs.extend(flow.encode(std::slice::from_ref(sample), now));
         }
-        self.fec_send_stats += sent;
         if repairs.is_empty() {
             return false;
         }
@@ -1023,16 +1018,31 @@ impl Transport {
         let mut soft_errors = 0usize;
         for _ in 0..MAX_DRIVE_ROUNDS {
             let timeout = loop {
-                match self.rtc.poll_output() {
+                let output = self.rtc.poll_output();
+                if let Ok(Output::Transmit(t)) = &output {
+                    self.owned_out.as_deref().unwrap_or(out).send(
+                        Proto::from_str0m(t.proto),
+                        t.source,
+                        t.destination,
+                        &t.contents,
+                    );
+                }
+                for batch in self.rtc.take_sent_fec_repairs() {
+                    if let Some(flow) = self.fec_send.get_mut(&batch.media) {
+                        flow.record_sent(
+                            rtc_core::util::unix_ns(),
+                            batch.packets,
+                            batch.payload_bytes,
+                            batch.rtp_bytes,
+                            &mut self.fec_send_stats,
+                        );
+                        self.fec_alloc_due |= flow.take_alloc_due();
+                    }
+                }
+                match output {
                     Ok(Output::Transmit(t)) => {
                         io.bytes_out += t.contents.len() as u64;
                         io.packets_out += 1;
-                        self.owned_out.as_deref().unwrap_or(out).send(
-                            Proto::from_str0m(t.proto),
-                            t.source,
-                            t.destination,
-                            &t.contents,
-                        );
                         // Go protects inside the pacer write, so a group's repairs leave right
                         // behind the media that completed them (`pkg/sfu/pacer/base.go:84-136`).
                         // The repair queue is drained by the next `poll_output` of this same loop.
