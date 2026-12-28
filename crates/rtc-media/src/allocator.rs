@@ -316,6 +316,32 @@ pub(crate) struct AllocationPlan {
 }
 
 impl AllocationPlan {
+    /// Go ProvisionalAllocateCommit keeps a dry feed on its current layer
+    /// only while that spatial layer is still allowed. The grant has no cost.
+    pub(crate) fn commit_dry_target(
+        &mut self,
+        index: usize,
+        track: &AllocTrack,
+        current: LayerGrant,
+    ) -> bool {
+        if self.video_budget_bps.is_none()
+            || track.exempt
+            || track.recovery.is_none()
+            || !self.grant(index).valid()
+            || optimal(track).1 != 0
+        {
+            return false;
+        }
+        let target = if current.valid() && current.spatial <= track.max_spatial {
+            current
+        } else {
+            LayerGrant::PAUSED
+        };
+        self.caps[index] = target.spatial;
+        self.temporals[index] = target.temporal;
+        true
+    }
+
     pub(crate) fn grant(&self, index: usize) -> LayerGrant {
         LayerGrant {
             spatial: self.caps[index],
@@ -1619,6 +1645,26 @@ mod tests {
             warning_hold(LayerGrant::PAUSED, 2, 2, active, None),
             LayerGrant::PAUSED
         );
+    }
+
+    #[test]
+    fn dry_feed_keeps_only_an_admissible_current_layer_on_commit() {
+        let mut camera = ladder(1, 1, [[0; 4]; 3]);
+        camera.recovery = recovery_target(camera.cap(), Some(2), &camera.bitrates, [false; 3]);
+        let current = LayerGrant { spatial: 0, temporal: 2 };
+        let above = LayerGrant { spatial: 2, temporal: 0 };
+        for (budget, layer, expected) in [
+            (500, current, current),
+            (500, above, LayerGrant::PAUSED),
+            (500, LayerGrant::PAUSED, LayerGrant::PAUSED),
+            (0, current, LayerGrant::PAUSED),
+        ] {
+            let mut result = plan(Some(budget), std::slice::from_ref(&camera), 0, true);
+            result.commit_dry_target(0, &camera, layer);
+            assert_eq!(result.grant(0), expected);
+            assert_eq!(result.video_bps, 0);
+            assert!(!is_deficient(&camera, expected));
+        }
     }
 
     #[test]

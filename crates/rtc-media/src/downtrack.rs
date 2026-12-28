@@ -628,6 +628,23 @@ impl DownTrack {
         }
     }
 
+    fn current_temporal(&self, up: &UpTrack) -> Option<u8> {
+        if up.mime.eq_ignore_ascii_case("video/vp8") {
+            Some(self.vp8_temporal)
+        } else if up.svc || up.mime.eq_ignore_ascii_case("video/av1") {
+            Some(self.svc_temporal)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn current_layer(&self, up: &UpTrack) -> crate::allocator::LayerGrant {
+        crate::allocator::LayerGrant {
+            spatial: self.current,
+            temporal: i32::from(self.current_temporal(up).unwrap_or(0)),
+        }
+    }
+
     pub(crate) fn grant_locked(&self, grant: crate::allocator::LayerGrant, up: &UpTrack) -> bool {
         if self.current != grant.spatial {
             return false;
@@ -637,11 +654,7 @@ impl DownTrack {
         let Some(highest) = up.max_seen_temporal else {
             return true;
         };
-        let current = if up.mime.eq_ignore_ascii_case("video/vp8") {
-            self.vp8_temporal
-        } else if up.svc || up.mime.eq_ignore_ascii_case("video/av1") {
-            self.svc_temporal
-        } else {
+        let Some(current) = self.current_temporal(up) else {
             return true;
         };
         i32::from(current).min(highest) == grant.temporal.min(highest)

@@ -2532,15 +2532,18 @@ impl MediaEngine {
             costs=?cost_dbg, ladder=?ladder_dbg, "alloc cost sample");
         let mut reacquire = Vec::new();
         if !retain_grants && tracks.len() == video.len() && !tracks.is_empty() {
-            let caps = &plan.caps;
             for (k, &di) in video.iter().enumerate() {
                 let Some(d) = downs.get_mut(di) else { continue };
+                let dry = !use_current && !hold && capacity.is_some()
+                    && ups.get(d.up).is_some_and(|up| {
+                        plan.commit_dry_target(k, &tracks[k], d.current_layer(up))
+                    });
                 d.last_grant = plan.grant(k);
-                d.last_requested_bps = tracks[k].cost(d.last_grant);
+                d.last_requested_bps = if dry { 0 } else { tracks[k].cost(d.last_grant) };
                 if tracks[k].max_spatial < 0 {
                     continue;
                 }
-                let cap = caps[k];
+                let cap = d.last_grant.spatial;
                 if cap < 0 {
                     d.pause_video(allocator::is_deficient(&tracks[k], d.last_grant), events);
                     continue;
@@ -2567,6 +2570,13 @@ impl MediaEngine {
                 } else {
                     temporal.max(0) as u8
                 };
+                if dry {
+                    // Keep the locked layer even if a stale tracker still
+                    // advertises another RID. No new keyframe is needed.
+                    d.target = cap;
+                    d.next_pli_at = None;
+                    continue;
+                }
                 let awaiting_first_frame = t.connected && d.current < 0 && d.next_pli_at.is_none();
                 if resumed || old_cap != d.alloc_cap || awaiting_first_frame {
                     reacquire.push(di);
