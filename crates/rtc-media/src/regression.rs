@@ -3024,6 +3024,13 @@ fn simulated_bandwidth_replaces_native_allocation_without_rewriting_the_estimate
         "clearing the override hands the estimator's commit back, which is only \
          observable because the override never rewrote it"
     );
+    // Clearing the override does not itself schedule a new allocation.
+    assert_eq!(t.allocated_bps, 500_000);
+    assert!(!engine.downs.get(di).unwrap().bw_paused);
+
+    let now = now + Duration::from_secs(1);
+    commit_congested_capacity(&mut engine, tid, now);
+    let t = &engine.transports[&tid];
     assert_eq!(t.allocated_bps, 0);
     assert!(engine.downs.get(di).unwrap().bw_paused);
 }

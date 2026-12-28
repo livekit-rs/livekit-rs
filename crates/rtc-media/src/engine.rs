@@ -805,8 +805,11 @@ impl MediaEngine {
                         t.bw_override_bps = bps;
                     }
                 }
-                // Re-allocate right away.
-                self.next_tick_at = now;
+                // Go handleSignalSetChannelCapacity allocates on a positive
+                // override. Clearing it only restores the estimator authority.
+                if bps > 0 {
+                    self.next_tick_at = now;
+                }
             }
             MediaCommand::RemoveParticipant(p) => self.remove_participant(&p, now),
         }

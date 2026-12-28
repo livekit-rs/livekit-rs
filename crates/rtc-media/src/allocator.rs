@@ -515,7 +515,7 @@ pub(crate) fn catch_up(tracks: &[AllocTrack], grants: &mut [LayerGrant], capacit
             .enumerate()
             .filter_map(|(index, (track, &grant))| {
                 let track = &track.for_recovery();
-                if !is_deficient(track, grant) {
+                if !deficient_at_rates(track, grant) {
                     return None;
                 }
                 let next = next_boost_layer(&track.bitrates, grant, track.cap())?;
@@ -555,7 +555,7 @@ pub(crate) fn probe_candidate(
         let track = &track.for_recovery();
         // GetNextHigherTransition waits for a valid target to lock. A
         // paused track has no target and can still probe for its base layer.
-        if !is_deficient(track, grant) || (grant.valid() && !locked(index, grant)) {
+        if !deficient_at_rates(track, grant) || (grant.valid() && !locked(index, grant)) {
             continue;
         }
         let Some((_, next_cost)) = next_higher_cell(track, grant) else {
@@ -638,6 +638,12 @@ pub(crate) fn column_cost(column: &[u64; 4]) -> u64 {
 /// track. Serving a lower temporal of the wanted spatial is still deficient, which is
 /// what keeps a ladder step scheduled after the base cell is granted.
 pub(crate) fn is_deficient(track: &AllocTrack, grant: LayerGrant) -> bool {
+    // A silent encoding can have a reservation but cannot make a subscriber
+    // deficient. A dry feed has zero optimal demand even when paused.
+    deficient_at_rates(&track.for_recovery(), grant)
+}
+
+fn deficient_at_rates(track: &AllocTrack, grant: LayerGrant) -> bool {
     if track.exempt || track.max_spatial < 0 {
         return false;
     }
@@ -649,7 +655,7 @@ pub(crate) fn desired_usage(tracks: &[AllocTrack]) -> u64 {
     tracks
         .iter()
         .filter(|t| t.max_spatial >= 0)
-        .map(|t| optimal(t).1)
+        .map(|t| optimal(&t.for_recovery()).1)
         .fold(0u64, u64::saturating_add)
 }
 
@@ -1598,6 +1604,34 @@ mod tests {
             warning_hold(LayerGrant::PAUSED, 2, 2, active, None),
             LayerGrant::PAUSED
         );
+    }
+
+    #[test]
+    fn demand_and_deficiency_follow_live_layers_after_bootstrap() {
+        let mut camera = ladder(1, 2, [[110, 0, 0, 0], [0; 4], [880, 0, 0, 0]]);
+        let base = LayerGrant { spatial: 0, temporal: 0 };
+        let demand = |t: &AllocTrack| desired_usage(std::slice::from_ref(t));
+        assert_eq!(demand(&camera), 880);
+        assert!(is_deficient(&camera, base));
+
+        // The high RID stopped. Keep the base layer's repair overhead,
+        // but do not let a historical high price keep the channel deficient.
+        let mut rates = [[0; 4]; 3];
+        rates[0][0] = 100;
+        camera.recovery = recovery_target(camera.cap(), Some(0), &rates, [true, false, false]);
+        assert_eq!(demand(&camera), 110);
+        assert!(!is_deficient(&camera, base));
+        assert!(is_deficient(&camera, LayerGrant::PAUSED));
+
+        rates[0][0] = 0;
+        camera.recovery = recovery_target(camera.cap(), Some(0), &rates, [false; 3]);
+        assert_eq!(demand(&camera), 0);
+        assert!(!is_deficient(&camera, LayerGrant::PAUSED));
+
+        rates[2][0] = 800;
+        camera.recovery = recovery_target(camera.cap(), Some(0), &rates, [false, false, true]);
+        assert_eq!(demand(&camera), 880);
+        assert!(is_deficient(&camera, base));
     }
 
     #[test]
