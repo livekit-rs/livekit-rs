@@ -872,13 +872,21 @@ impl DownTrack {
         self.scorer.set_muted(muted || self.sub_muted);
     }
 
-    /// Timer deadline (settings debounce, silence injection). `next_pli_at` is only a
-    /// rate limit checked when frames arrive, not a wake-up.
+    /// Keep Go's layer-lock requester running even if no more RTP arrives.
+    pub(crate) fn layer_lock_deadline(&self) -> Option<Instant> {
+        self.next_pli_at
+            .filter(|_| self.negotiated && self.effective_max() >= 0 && self.wants_keyframe())
+    }
+
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        match (self.settings_deadline(), self.silence_next) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [
+            self.settings_deadline(),
+            self.silence_next,
+            self.layer_lock_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 

@@ -2138,6 +2138,30 @@ fn peer_stats_connected_fixture(
 }
 
 #[test]
+fn idle_layer_lock_retries_without_rtp_and_sleeps_after_lock() {
+    let start = Instant::now();
+    let (mut engine, _, di, _, _) = peer_stats_connected_fixture(start);
+    engine.on_settings_applied(di, start);
+    let d = engine.downs.get(di).unwrap();
+    let first = d.next_pli_at.expect("initial acquisition");
+    assert_eq!(d.next_deadline(), Some(first));
+    let before = engine.io.plis;
+    // No incoming media. The receiver throttle outlasts the first retry.
+    engine.down_timers(first);
+    let second = engine.downs.get(di).unwrap().next_pli_at.unwrap();
+    assert!(second > first);
+    assert_eq!(engine.io.plis, before);
+    engine.down_timers(second + Duration::from_secs(1));
+    assert_eq!(engine.io.plis, before + 1);
+    let d = engine.downs.get_mut(di).unwrap();
+    let retry = d.next_pli_at.unwrap();
+    d.current = d.target;
+    assert_eq!(d.next_deadline(), None);
+    engine.down_timers(retry + Duration::from_secs(1));
+    assert_eq!(engine.io.plis, before + 1);
+}
+
+#[test]
 fn publisher_mute_reallocates_without_a_new_estimate_and_respects_subscriber_mute() {
     let now = Instant::now();
     let (mut engine, tid, di) = peer_stats_allocation_fixture(now);

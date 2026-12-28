@@ -1291,10 +1291,13 @@ impl MediaEngine {
 
     pub(crate) fn down_timers(&mut self, now: Instant) {
         let mut applied = Vec::new();
+        let mut retries = Vec::new();
         let mut silence = Vec::new();
         for (i, d) in self.downs.iter_mut() {
             if d.poll_settings(now) {
                 applied.push(i);
+            } else if d.layer_lock_deadline().is_some_and(|t| t <= now) {
+                retries.push(i);
             }
             if d.silence_next.is_some_and(|t| t <= now) {
                 silence.push(i);
@@ -1302,6 +1305,17 @@ impl MediaEngine {
         }
         for di in applied {
             self.on_settings_applied(di, now);
+        }
+        // Applying settings may have reallocated other tracks and already
+        // requested a keyframe. Recheck before servicing each expired timer.
+        for di in retries {
+            let Some(d) = self.downs.get_mut(di) else {
+                continue;
+            };
+            if d.layer_lock_deadline().is_some_and(|t| t <= now) {
+                d.next_pli_at = None;
+                self.refresh_subscription_target(di, now);
+            }
         }
         for di in silence {
             self.inject_silence(di, now);
