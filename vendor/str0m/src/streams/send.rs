@@ -712,6 +712,7 @@ impl StreamTx {
         (self.ssrc.is_probe() || self.rtx.is_some()) && self.pt_for_padding.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn poll_packet(
         &mut self,
         now: Instant,
@@ -720,7 +721,7 @@ impl StreamTx {
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
     ) -> Option<PacketReceipt> {
-        self.poll_packet_inner(now, exts, twcc, params, buf, None)
+        self.poll_packet_inner(now, exts, twcc, params, buf, None, None)
     }
 
     /// Suppress primary-stream padding while the video track is muted.
@@ -756,12 +757,12 @@ impl StreamTx {
             return None;
         }
         self.padding = MAX_BLANK_PADDING_PAYLOAD_SIZE;
-        let result = self.poll_packet_inner(now, exts, twcc, params, buf, Some(primary));
+        let result = self.poll_packet_inner(now, exts, twcc, params, buf, Some(primary), None);
         self.padding = 0;
         result
     }
 
-    fn poll_packet_inner(
+    pub(crate) fn poll_packet_inner(
         &mut self,
         now: Instant,
         exts: &ExtensionMap,
@@ -769,6 +770,7 @@ impl StreamTx {
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
         padding_on_primary: Option<bool>,
+        remote_rtx: Option<&[Pt]>,
     ) -> Option<PacketReceipt> {
         let independent_padding = padding_on_primary.is_some();
         let primary_padding = padding_on_primary == Some(true);
@@ -806,7 +808,7 @@ impl StreamTx {
             }, true)
         } else if independent_padding {
             (self.poll_packet_padding_inner(now, false)?, true)
-        } else if let Some(next) = self.poll_packet_resend(now) {
+        } else if let Some(next) = self.poll_packet_resend(now, remote_rtx) {
             (next, false)
         } else if let Some(next) = self.poll_packet_regular(now) {
             (next, false)
@@ -855,6 +857,11 @@ impl StreamTx {
             return None;
         };
 
+        // A local RTX codec is only an offer. DownTrack retransmits on
+        // the original SSRC unless the peer accepted RTX for this PT.
+        let use_rtx = ssrc_rtx.is_some()
+            && param.resend().is_some()
+            && remote_rtx.is_none_or(|pts| pts.contains(&pt_main));
         let mut set_pt_for_padding = None;
         let mut set_cr = None;
 
@@ -869,21 +876,17 @@ impl StreamTx {
                 // primary SSRC/PT; audio does not require an RFC 4588 RTX PT.
                 let opus_nack = param.spec().codec == crate::format::Codec::Opus
                     && (param.fb_nack() || retained_opus_nack);
-                let rtx_possible = (param.resend().is_some() || opus_nack) && !is_red_packet;
+                let video_nack = param.spec().codec.is_video() && param.fb_nack();
+                let can_resend = (use_rtx || video_nack || opus_nack) && !is_red_packet;
 
-                if param.resend().is_some() && rtx_possible {
+                if use_rtx && can_resend {
                     // Remember PT We want to set these directly on `self` here, but can't
                     // because we already have a mutable borrow. We are using pt_main
                     // since the above loop figuring out param needs to be correct also
                     // for the NextPacketKind::Blank case.
                     set_pt_for_padding = Some(pt_main);
                 }
-                if !rtx_possible {
-                    // If the PT we're sending on doesn't have a corresponding RTX PT,
-                    // the packet is de-facto not nackable.
-                    //
-                    // This blocks incoming NACK requests and thus ensures there are no
-                    // entries in self.retries without a RTX PT.
+                if !can_resend {
                     next.pkt.nackable = false;
                 }
 
@@ -910,10 +913,9 @@ impl StreamTx {
                 header.sequence_number = *next.seq_no as u16;
                 header
             }
-            NextPacketKind::Resend(original) if param.resend().is_none() => {
+            NextPacketKind::Resend(original) if !use_rtx => {
                 next.seq_no = original;
-                // Opus without RTX: same SSRC, PT, sequence and payload, with
-                // no two-byte original-sequence prefix. Keep video RTX intact.
+                // Primary retransmissions carry no original-sequence prefix.
                 header_ref.clone()
             }
             NextPacketKind::Resend(_) | NextPacketKind::Blank(_) => {
@@ -983,7 +985,7 @@ impl StreamTx {
         // For resends, the original seq_no is inserted before the payload.
         let mut original_seq_len = 0;
         if let NextPacketKind::Resend(orig_seq_no) = next.kind
-            && param.resend().is_some()
+            && use_rtx
         {
             original_seq_len = RtpHeader::write_original_sequence_number(body_out, orig_seq_no);
             body_out = &mut body_out[original_seq_len..];
@@ -1145,7 +1147,7 @@ impl StreamTx {
         ratio
     }
 
-    fn poll_packet_resend(&mut self, now: Instant) -> Option<NextPacket<'_>> {
+    fn poll_packet_resend(&mut self, now: Instant, remote_rtx: Option<&[Pt]>) -> Option<NextPacket<'_>> {
         if let Some(ratio_cap) = self.rtx_ratio_cap {
             let ratio = self.rtx_ratio_downsampled(now);
 
@@ -1213,7 +1215,9 @@ impl StreamTx {
         }
 
         let orig_seq_no = pkt.seq_no;
-        let seq_no = if self.rtx.is_none() {
+        let seq_no = if self.rtx.is_none()
+            || remote_rtx.is_some_and(|pts| !pts.contains(&pkt.header.payload_type))
+        {
             orig_seq_no
         } else {
             self.seq_no_rtx.inc()

@@ -9589,6 +9589,8 @@ fn three_layer_srtp_quality_and_padding(
     let mut lost_down_ssrc = None;
     let mut lost_up = 0;
     let mut lost_down = 0;
+    let mut missing_primary = std::collections::HashSet::new();
+    let mut recovered_primary = 0;
     let mut peer_nack_sent = 0u64;
     let mut peer_nack_received = 0u64;
     let mut multi_sn_nack = false;
@@ -9824,6 +9826,11 @@ fn three_layer_srtp_quality_and_padding(
             {
                 let seq = u16::from_be_bytes([bytes[2], bytes[3]]);
                 let padding = bytes[0] & 0x20 != 0;
+                let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+                let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                if !padding && missing_primary.remove(&(ssrc, seq, timestamp, bytes.len())) {
+                    recovered_primary += 1;
+                }
                 if let Some((prior, was_padding)) = last_primary {
                     if padding || was_padding {
                         assert_eq!(seq, u16::wrapping_add(prior, 1));
@@ -9845,6 +9852,9 @@ fn three_layer_srtp_quality_and_padding(
                     lost_down_ssrc = Some(ssrc);
                 }
                 if lost_down_ssrc == Some(ssrc) {
+                    let seq = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
+                    let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                    missing_primary.insert((ssrc, seq, timestamp, bytes.len()));
                     lost_down += 1;
                     continue;
                 }
@@ -10202,6 +10212,10 @@ fn three_layer_srtp_quality_and_padding(
         );
     }
     if primary_padding {
+        assert_eq!(
+            recovered_primary, lost_down,
+            "all dropped packets must return on the original primary stream"
+        );
         assert!(media_after_padding, "primary video must resume after padding");
     }
     let actual_padding = engine.transports[&sub_tid].rtc.media_traffic_stats();

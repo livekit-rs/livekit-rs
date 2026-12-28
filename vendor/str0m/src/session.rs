@@ -1917,7 +1917,8 @@ impl Session {
                 || !stream.padding_pt().is_some_and(|pt| media.remote_rtx.contains(&pt)));
             stream.poll_independent_padding(primary, now, exts, twcc, params, buf)?
         } else {
-            stream.poll_packet(now, exts, twcc, params, buf)?
+            let remote_rtx = (!media.remote_pts().is_empty()).then_some(media.remote_rtx.as_slice());
+            stream.poll_packet_inner(now, exts, twcc, params, buf, None, remote_rtx)?
         };
 
         let PacketReceipt {
