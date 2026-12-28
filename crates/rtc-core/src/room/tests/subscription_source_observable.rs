@@ -220,6 +220,18 @@ impl SourceFixture {
             _ => panic!("undeclared original source operation"),
         }
         self.consume(now);
+        if op == "deny" {
+            // Model the media engine acknowledging a permission-driven teardown.
+            assert!(self.r.participants[&self.subscriber.sid].subscriptions[&self.track].closing);
+            self.r.handle_media_event(
+                MediaEvent::SubscriptionRemoved {
+                    subscriber: self.subscriber.sid.clone(),
+                    track_sid: self.track.clone(),
+                },
+                now,
+            );
+            self.consume(now);
+        }
     }
 }
 fn boolean(s: &str) -> bool {

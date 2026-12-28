@@ -84,6 +84,7 @@ fn actual_permission_regrant_does_not_reuse_old_bound_subscription_deadline() {
         );
         let revoked = r.take_effects();
         assert!(revoked.iter().any(|e|matches!(e,Effect::Media(MediaCommand::Unsubscribe{subscriber,track_sid})if subscriber==&b.sid&&track_sid==&track)));
+        r.subscription_removed(&b.sid, &track, at + Duration::from_secs(21));
         r.tick(at + Duration::from_secs(40));
         r.take_effects();
         r.handle_request(
@@ -285,6 +286,7 @@ fn publisher_denial_only_retires_the_denied_recipient_monitor() {
         at + Duration::from_secs(10),
     );
     r.take_effects();
+    r.subscription_removed(&b.sid, &track, at + Duration::from_secs(10));
     r.tick(at + Duration::from_secs(16));
     let effects = r.take_effects();
     assert!(effects.iter().any(|e|matches!(e,Effect::Signal{to,event:SignalEvent::SubscriptionResponse{track_sid,..}}if to==&c.sid&&track_sid==&track)),"unrelated actual attempt deadline must survive publisher policy change");

@@ -2451,6 +2451,7 @@ fn explicit_subscription_survives_permission_revocation() {
     assert!(!room.participants[&bob.sid].subscriptions[&track].requested);
     room.subscription_bound(&bob.sid, &track);
     assert!(!room.participants[&bob.sid].subscriptions[&track].bound);
+    room.subscription_removed(&bob.sid, &track, now);
     room.take_effects();
     room.api_update_participant(
         &Identity::from("bob"),
@@ -3603,6 +3604,8 @@ fn subscription_capacity_released_by_publisher_change() {
                 },
                 now,
             );
+            assert!(!room.participants[&sid].subscriptions[&second].requested);
+            room.subscription_removed(&sid, &first, now);
         } else {
             room.unpublish_track(&owner, &first, true, TrackClose::Announce, now);
         }
@@ -4420,6 +4423,39 @@ fn subscription_new_publication_waits_for_grant_except_one_shot() {
     )
     .unwrap();
     assert!(room.participants[&sid].subscriptions[&track].requested);
+}
+
+#[test]
+fn subscription_regrant_waits_for_removal_and_discards_old_bind_deadline() {
+    let (mut room, now) = room();
+    let owner = room.join(params("owner", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    let sid = room.join(params("viewer", 17, true), now).unwrap().sid;
+    room.subscription_bound(&sid, &track);
+    assert!(room.participants[&sid].subscriptions[&track].bound);
+    let later = now + Duration::from_secs(30);
+    for can_subscribe in [false, true] {
+        room.api_update_participant(
+            &Identity::from("viewer"),
+            "",
+            "",
+            &BTreeMap::new(),
+            Some(crate::permission::ParticipantPermission {
+                can_subscribe,
+                ..Default::default()
+            }),
+            later,
+        )
+        .unwrap();
+    }
+    let sub = &room.participants[&sid].subscriptions[&track];
+    assert!(sub.desired && sub.closing && !sub.requested);
+    room.subscription_bound(&sid, &track);
+    assert!(!room.participants[&sid].subscriptions[&track].bound);
+    room.subscription_removed(&sid, &track, later);
+    assert!(room.participants[&sid].subscriptions[&track].requested);
+    assert_eq!(room.subscription_monitors[&(sid, track)].started, later);
 }
 
 #[test]

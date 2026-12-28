@@ -605,26 +605,13 @@ impl Room {
                 let allowed = self.media_permission(publisher, &track, sub_sid, sub_identity);
                 // A publisher-denied subscription has no active bind attempt. A later
                 // grant creates a fresh monitor, as source setHasPermission(true) does.
-                if !allowed {
+                if !allowed && !requested {
                     self.subscription_monitors
                         .remove(&(sub_sid.clone(), track.clone()));
                 }
                 if requested && !allowed {
-                    self.media(MediaCommand::Unsubscribe {
-                        subscriber: sub_sid.clone(),
-                        track_sid: track.clone(),
-                    });
-                    if let Some(p) = self.participants.get_mut(sub_sid)
-                        && let Some(s) = p.subscriptions.get_mut(&track)
-                    {
-                        s.requested = false;
-                        s.bound = false;
-                        s.prepared = false;
-                    }
+                    self.revoke_subscription(sub_sid, &track, now);
                     self.report_permission(sub_sid, publisher, &track, false);
-                    if let Some(&kind) = self.track_kinds.get(&track) {
-                        self.retry_capacity_waiters(sub_sid, kind, now);
-                    }
                 } else if !requested && allowed {
                     self.resolve_subscription(sub_sid, &track, now);
                 }
@@ -634,7 +621,7 @@ impl Room {
     }
 
     /// Re-evaluate everything a participant can no longer subscribe to.
-    pub(super) fn revoke_all_subscriptions(&mut self, sid: &ParticipantSid) {
+    pub(super) fn revoke_all_subscriptions(&mut self, sid: &ParticipantSid, now: Instant) {
         let tracks: Vec<TrackSid> = match self.participants.get(sid) {
             Some(p) => p
                 .subscriptions
@@ -644,23 +631,33 @@ impl Room {
                 .collect(),
             None => return,
         };
-        for t in tracks {
-            if let Some(sub) = self
-                .participants
-                .get_mut(sid)
-                .and_then(|p| p.subscriptions.get_mut(&t))
-            {
-                // Permission temporarily suppresses the requested subscription;
-                // it does not erase the client's explicit subscription intent.
-                sub.requested = false;
-                sub.bound = false;
-                sub.prepared = false;
-            }
-            self.media(MediaCommand::Unsubscribe {
-                subscriber: sid.clone(),
-                track_sid: t,
-            });
+        for track in tracks {
+            self.revoke_subscription(sid, &track, now);
         }
+    }
+
+    fn revoke_subscription(&mut self, sid: &ParticipantSid, track: &TrackSid, now: Instant) {
+        let Some(sub) = self
+            .participants
+            .get_mut(sid)
+            .and_then(|p| p.subscriptions.get_mut(track))
+        else {
+            return;
+        };
+        // Preserve intent, but keep the slot occupied until SubscriptionRemoved.
+        // A rapid regrant must not bind the old downtrack to a new attempt.
+        sub.requested = false;
+        sub.closing = true;
+        sub.bound = false;
+        sub.prepared = false;
+        sub.pace_delays = None;
+        sub.desired_since = Some(now);
+        self.subscription_monitors
+            .remove(&(sid.clone(), track.clone()));
+        self.media(MediaCommand::Unsubscribe {
+            subscriber: sid.clone(),
+            track_sid: track.clone(),
+        });
     }
 
     pub(super) fn update_track_settings(

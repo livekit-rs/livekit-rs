@@ -298,7 +298,7 @@ impl Room {
                     self.unpublish_track(&sid, &t, true, TrackClose::Announce, now);
                 }
                 if !new_perm.can_subscribe {
-                    self.revoke_all_subscriptions(&sid);
+                    self.revoke_all_subscriptions(&sid, now);
                 } else if !old_perm.can_subscribe {
                     // Reconcile existing intent without undoing explicit unsubscriptions.
                     let requested: Vec<_> = self
