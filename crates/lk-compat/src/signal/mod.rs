@@ -136,7 +136,7 @@ async fn prepare(
     query: &HashMap<String, String>,
     v1: bool,
     strict: bool,
-) -> Result<(JoinParams, Vec<pb::AddTrackRequest>), Response> {
+) -> Result<(JoinParams, params::JoinWire), Response> {
     let token = crate::auth::extract_token(headers, query).map_err(IntoResponse::into_response)?;
     let verified = crate::auth::authenticate_token(&state.keys, token.as_deref())
         .map_err(IntoResponse::into_response)?;
@@ -152,7 +152,7 @@ async fn prepare(
     // Go merges the query/`join_request` overrides into the claims (`utils.go:406-429`), runs
     // `CheckConnectLimits` on the merged claims (:436) and only then consults the room catalog and
     // node capacity (:441/:453), so `finish` has to precede both the gate and admission.
-    let tracks = std::mem::take(&mut parsed.tracks);
+    let wire = std::mem::take(&mut parsed.wire);
     let params = parsed.finish().map_err(failure)?;
     // Go retired the legacy v0 `publish=<suffix>` identity rewrite by refusing it outright
     // (`utils.go:432-433`), after the claim merge (:427) and ahead of `CheckConnectLimits` (:436),
@@ -167,7 +167,7 @@ async fn prepare(
     crate::whip::http_policy::connect_limits(&params, &state.config.limits)
         .map_err(policy_failure)?;
     validate_admission(state, &params).await.map_err(failure)?;
-    Ok((params, tracks))
+    Ok((params, wire))
 }
 
 async fn validate(
@@ -292,7 +292,7 @@ async fn connect(
         return StatusCode::NOT_FOUND.into_response();
     }
     let query = crate::auth::first_query_values(query.as_deref().unwrap_or_default());
-    let (mut params, tracks) = match prepare(&state, remote, &headers, &query, v1, false).await {
+    let (mut params, wire) = match prepare(&state, remote, &headers, &query, v1, false).await {
         Ok(p) => p,
         Err(r) => {
             state
@@ -329,7 +329,7 @@ async fn connect(
     let client = params.client.clone();
     let grants = params.grants.clone();
     let started = start::retry_start(state.signal_connect_attempts, |_, budget| {
-        start::attempt(&state, params.clone(), tracks.clone(), budget)
+        start::attempt(&state, params.clone(), &wire, budget)
     })
     .await;
     if started.is_err() {
@@ -382,7 +382,7 @@ async fn connect(
 
     let mut cache = RequestCache::default();
     // Match the one-based tokens assigned by parse_join.
-    for (index, req) in tracks.into_iter().enumerate() {
+    for (index, req) in wire.tracks.into_iter().enumerate() {
         let token = index as u32 + 1;
         cache.store_with(token, pb::request_response::Request::AddTrack(req));
     }
@@ -1290,7 +1290,8 @@ mod binary_join_cache_regressions {
         grants.video.room = "test".into();
         let parse = |q| parse_join(Some(grants.clone()), q, &HeaderMap::new(), None, true, false);
         let parsed = parse(&query).unwrap();
-        let tracks = parsed.tracks;
+        assert_eq!(parsed.wire.subscribe_data, Some(false));
+        let tracks = parsed.wire.tracks;
         assert_eq!(tracks.len(), 1);
         assert_eq!(parsed.params.add_tracks[0].token, 1);
         assert_eq!(tracks[0].cid, "cid-kept");

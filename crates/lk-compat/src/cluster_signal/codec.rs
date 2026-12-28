@@ -18,6 +18,16 @@ fn preference_to_number(preference: IcePreference) -> i32 {
     }
 }
 
+pub(crate) fn rtc_start_session(
+    params: &JoinParams,
+    wire: &crate::signal::params::JoinWire,
+) -> Result<pb::StartSession, RpcError> {
+    let mut start = start_session(params, wire.tracks.clone())?;
+    start.publisher_offer.clone_from(&wire.offer);
+    start.auto_subscribe_data_track = wire.subscribe_data;
+    Ok(start)
+}
+
 pub(crate) fn start_session(
     params: &JoinParams,
     tracks: Vec<pb::AddTrackRequest>,
@@ -26,6 +36,13 @@ pub(crate) fn start_session(
     let mut claims = json!({"identity":params.identity.0,"name":params.name,"metadata":params.metadata,"attributes":params.attributes,
         "kind":crate::convert::participant_kind_to_claim(grants.kind),"video":crate::auth::minter::video_grant_json(&grants.video,grants.video.can_manage_agent_session),
         "roomPreset":grants.room_preset,"sha256":grants.sha256});
+    if !grants.kind_details.is_empty() {
+        let details: Vec<_> = grants.kind_details.iter()
+            .filter_map(|&value| pb::participant_info::KindDetail::try_from(value).ok())
+            .map(|detail| detail.as_str_name().to_ascii_lowercase())
+            .collect();
+        claims["kindDetails"] = json!(details);
+    }
     if let Some(config) = &grants.room_config {
         claims["roomConfig"] =
             serde_json::to_value(crate::auth::claims::room_config_to_proto(config))

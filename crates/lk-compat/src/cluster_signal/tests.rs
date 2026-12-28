@@ -111,6 +111,7 @@ pub(super) fn join(room: &str, identity: &str) -> JoinParams {
 #[test]
 fn fixed_start_session_round_trip_keeps_permissions_metadata_reconnect_and_offer() {
     let mut params = join("start-room", "participant");
+    params.grants.kind_details = vec![5, 0, 3, 5];
     params.grants.api_key = "join-key-2".into();
     params.grants.expires_at = 123456;
     params.reconnect = true;
@@ -130,6 +131,17 @@ fn fixed_start_session_round_trip_keeps_permissions_metadata_reconnect_and_offer
     assert!(start.connection_id.starts_with("CO_"));
     let restored = codec::join_params(&start).unwrap();
     assert_eq!(restored.grants.api_key, "join-key-2");
+    assert_eq!(restored.grants.kind_details, params.grants.kind_details);
+    let mut wire = crate::signal::params::JoinWire {
+        tracks: vec![track.clone()],
+        offer: start.publisher_offer.clone(),
+        subscribe_data: None,
+    };
+    wire.offer.as_mut().unwrap().mid_to_track_id.insert("0".into(), "TR_audio".into());
+    let relay = codec::rtc_start_session(&params, &wire).unwrap();
+    assert_eq!(relay.publisher_offer, wire.offer);
+    assert_eq!(relay.auto_subscribe_data_track, None);
+    assert_eq!(relay.add_track_requests, wire.tracks);
     assert_eq!(restored.grants.expires_at, 123456);
     let mut legacy = start.clone();
     legacy.api_key.clear();

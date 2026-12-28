@@ -3,7 +3,7 @@ use crate::{
     cluster_signal::{RemoteSession, SignalConnection},
     state::AppState,
 };
-use lk_protocol::livekit as pb;
+use super::params::JoinWire;
 use rtc_core::session::{JoinError, JoinParams, SessionOutput};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ pub(super) enum StartError {
 pub(super) async fn attempt(
     state: &AppState,
     params: JoinParams,
-    tracks: Vec<pb::AddTrackRequest>,
+    wire: &JoinWire,
     budget: Duration,
 ) -> Result<Started, StartError> {
     let admission_room = state
@@ -32,7 +32,7 @@ pub(super) async fn attempt(
         .as_ref()
         .map(|_| params.room.name.0.clone());
     let connected = match &state.cluster_signal {
-        Some(cluster) => cluster.connect_once(params, tracks).await,
+        Some(cluster) => cluster.connect_once(params, wire).await,
         None => match super::check_owner_profile_sizes(state, &params) {
             Ok(()) => state
                 .manager
@@ -264,8 +264,9 @@ mod tests {
                 ..Default::default()
             },
         );
+        let wire = JoinWire::default();
         let started = retry_start(state.signal_connect_attempts, |_, budget| {
-            attempt(&state, params.clone(), vec![], budget)
+            attempt(&state, params.clone(), &wire, budget)
         })
         .await
         .unwrap();

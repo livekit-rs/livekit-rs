@@ -43,9 +43,17 @@ const NO_PERMISSION: &str = "no permissions to access the room";
 /// Parsed join before the room and its owner have passed admission.
 pub struct ParsedJoin {
     pub params: JoinParams,
-    pub(super) tracks: Vec<pb::AddTrackRequest>,
+    pub(super) wire: JoinWire,
     metadata_override: String,
     attribute_overrides: BTreeMap<String, String>,
+}
+
+/// Preserve protobuf fields that the local engine does not need but a remote owner does.
+#[derive(Default)]
+pub(crate) struct JoinWire {
+    pub tracks: Vec<pb::AddTrackRequest>,
+    pub offer: Option<pb::SessionDescription>,
+    pub subscribe_data: Option<bool>,
 }
 
 impl ParsedJoin {
@@ -138,7 +146,6 @@ pub fn parse_join(
 
     let mut client = ClientMeta::default();
     let auto_subscribe;
-    let auto_subscribe_data_track;
     let adaptive_stream;
     let disable_ice_lite;
     let candidate_protocol;
@@ -149,8 +156,7 @@ pub fn parse_join(
     let mut participant_sid = None;
     let mut metadata = String::new();
     let mut attributes: BTreeMap<String, String> = BTreeMap::new();
-    let mut tracks = Vec::new();
-    let mut publisher_offer = None;
+    let mut wire = JoinWire::default();
     let single_pc = join_request.is_some();
 
     if let Some(raw) = join_request {
@@ -164,15 +170,15 @@ pub fn parse_join(
         subscriber_allow_pause = cs.subscriber_allow_pause;
         disable_ice_lite = cs.disable_ice_lite;
         candidate_protocol = candidate_protocol_by_number(cs.candidate_protocol);
-        auto_subscribe_data_track = cs.auto_subscribe_data_track.unwrap_or(false);
+        wire.subscribe_data = Some(cs.auto_subscribe_data_track.unwrap_or(false));
         metadata = jr.metadata.clone();
         attributes = jr
             .participant_attributes
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        tracks = jr.add_track_requests;
-        publisher_offer = jr.publisher_offer.as_ref().map(|o| (o.sdp.clone(), o.id));
+        wire.tracks = jr.add_track_requests;
+        wire.offer = jr.publisher_offer;
         reconnect = jr.reconnect;
         reconnect_reason = jr.reconnect_reason;
         last_pong_timestamp = jr.last_pong_timestamp;
@@ -182,7 +188,7 @@ pub fn parse_join(
         // Upstream ignores JoinRequest.sync_state on this entry path.
     } else {
         auto_subscribe = opt_bool(query.get("auto_subscribe")).unwrap_or(true);
-        auto_subscribe_data_track = bool_value(query.get("auto_subscribe_data_track"));
+        wire.subscribe_data = opt_bool(query.get("auto_subscribe_data_track"));
         adaptive_stream = bool_value(query.get("adaptive_stream"));
         disable_ice_lite = bool_value(query.get("disable_ice_lite"));
         candidate_protocol = query
@@ -275,7 +281,7 @@ pub fn parse_join(
         capabilities: crate::profile::capabilities(&client),
         client,
         auto_subscribe,
-        auto_subscribe_data_track,
+        auto_subscribe_data_track: wire.subscribe_data.unwrap_or(false),
         adaptive_stream,
         single_pc,
         disable_ice_lite,
@@ -285,17 +291,17 @@ pub fn parse_join(
         reconnect_reason,
         last_pong_timestamp,
         participant_sid,
-        add_tracks: tracks
+        add_tracks: wire.tracks
             .iter()
             .enumerate()
             .map(|(i, r)| add_track_from_proto(r, i as u32 + 1))
             .collect(),
-        publisher_offer,
+        publisher_offer: wire.offer.as_ref().map(|o| (o.sdp.clone(), o.id)),
         grants,
     };
     Ok(ParsedJoin {
         params,
-        tracks,
+        wire,
         metadata_override: metadata,
         attribute_overrides: attributes,
     })
@@ -612,12 +618,14 @@ mod capability_parse_tests {
             let query = HashMap::from([
                 ("auto_subscribe".into(), raw.into()),
                 ("subscriber_allow_pause".into(), raw.into()),
+                ("auto_subscribe_data_track".into(), raw.into()),
                 ("reconnect_reason".into(), "4294967297".into()),
                 ("last_pong_timestamp".into(), "9223372036854775808".into()),
             ]);
             let parsed = parse_join(Some(grants()), &query, &HeaderMap::new(), None, false, true).unwrap();
             assert_eq!(parsed.params.auto_subscribe, subscribe);
             assert_eq!(parsed.params.subscriber_allow_pause, pause);
+            assert_eq!(parsed.wire.subscribe_data, pause);
             assert_eq!(parsed.params.reconnect_reason, 1);
             assert_eq!(parsed.params.last_pong_timestamp, i64::MAX);
         }

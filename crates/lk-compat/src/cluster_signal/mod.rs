@@ -148,24 +148,27 @@ impl ClusterSignal {
         params: JoinParams,
         tracks: Vec<pb::AddTrackRequest>,
     ) -> Result<SignalConnection, JoinError> {
-        self.connect_attempts(params, tracks, self.config.connect_attempts, false)
-            .await
+        self.connect_attempts(params, self.config.connect_attempts, false, |join| {
+            codec::start_session(join, tracks)
+        })
+        .await
     }
     /// HTTP RTCService owns complete start+first-message attempts; do not nest
     /// the relay's historical stream-setup retry loop under that policy.
     pub(crate) async fn connect_once(
         &self,
         params: JoinParams,
-        tracks: Vec<pb::AddTrackRequest>,
+        wire: &crate::signal::params::JoinWire,
     ) -> Result<SignalConnection, JoinError> {
-        self.connect_attempts(params, tracks, 1, true).await
+        self.connect_attempts(params, 1, true, |join| codec::rtc_start_session(join, wire))
+            .await
     }
     async fn connect_attempts(
         &self,
         params: JoinParams,
-        tracks: Vec<pb::AddTrackRequest>,
         attempts: usize,
         admission_validated: bool,
+        encode: impl FnOnce(&JoinParams) -> Result<pb::StartSession, RpcError>,
     ) -> Result<SignalConnection, JoinError> {
         let _admission = self.admission.read().await;
         if self.stop.is_cancelled() {
@@ -220,8 +223,7 @@ impl ClusterSignal {
                 .await
                 .map(SignalConnection::Local);
         }
-        let start =
-            codec::start_session(&params, tracks).map_err(|e| JoinError::Internal(e.message))?;
+        let start = encode(&params).map_err(|e| JoinError::Internal(e.message))?;
         let mut error = None;
         for _ in 0..attempts {
             if self.stop.is_cancelled() {
