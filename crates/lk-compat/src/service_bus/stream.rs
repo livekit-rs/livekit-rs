@@ -903,7 +903,9 @@ pub async fn open_stream<
         source.cleanup().await;
     }));
     let operation = async {
-        bus.publish(&stream.session.target, &request).await?;
+        bus.publish(&stream.session.target, &request)
+            .await
+            .map_err(RpcError::publish_failed)?;
         if spec.require_claim {
             let mut state = SelectionState::default();
             let until = options.selection.deadline(deadline);
@@ -936,7 +938,8 @@ pub async fn open_stream<
                     server_id: selected.server,
                 },
             )
-            .await?;
+            .await
+            .map_err(RpcError::publish_failed)?;
         }
         tokio::select! {
             biased;

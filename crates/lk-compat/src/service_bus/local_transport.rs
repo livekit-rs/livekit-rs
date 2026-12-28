@@ -506,6 +506,23 @@ mod tests {
         assert!(bus.groups.lock().unwrap().is_empty());
     }
     #[tokio::test]
+    async fn unary_publish_failure_is_internal_without_retrying() {
+        let client = RpcClient::new(bus(16), 8).unwrap();
+        // The protobuf fits the request limit, but the full PSRPC envelope
+        // exceeds the bus limit and fails during Publish, before selection.
+        let request = pb::DeleteRoomRequest {
+            room: "r".repeat((1 << 20) - 12),
+        };
+        let error = client
+            .unary::<_, pb::Room>(&method(), &request, options())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "internal");
+        assert!(!error.is_transport());
+        assert!(!error.is_remote());
+    }
+
+    #[tokio::test]
     async fn real_shared_rpc_claim_grant_and_remote_application_error_use_local_wire() {
         let bus = bus(16);
         let spec = method();

@@ -92,7 +92,7 @@ impl RpcClient {
             _=self.close.cancelled()=>return Err(RpcError::closed()),
             _=options.cancel.cancelled()=>return Err(RpcError::canceled()),
             _=tokio::time::sleep_until(deadline.into())=>return Err(RpcError::timed_out()),
-            result=self.bus.publish(&request_channel,&message)=>{result?;}
+            result=self.bus.publish(&request_channel,&message)=>{result.map_err(RpcError::publish_failed)?;}
         }
         let (out, incoming) = mpsc::channel(self.bus.limits().inbox_messages);
         let stop = Cancellation::default();

@@ -40,6 +40,7 @@ pub enum RpcErrorOrigin {
     Application,
     Remote,
     NoResponse,
+    Publish,
     Transport,
     Canceled,
     Deadline,
@@ -94,6 +95,11 @@ impl RpcError {
     }
     pub fn is_remote(&self) -> bool {
         self.origin == RpcErrorOrigin::Remote
+    }
+    // PSRPC wraps client Publish failures in Internal. Treating these like
+    // subscription disconnects would retry even a rejected request envelope.
+    pub(super) fn publish_failed(error: TransportError) -> Self {
+        Self::new("internal", error.to_string()).with_origin(RpcErrorOrigin::Publish)
     }
     fn no_response() -> Self {
         Self::new("unavailable", "no response from servers").with_origin(RpcErrorOrigin::NoResponse)
@@ -689,7 +695,10 @@ impl RpcClient {
             metadata: options.metadata.clone().into_iter().collect(),
             ..Default::default()
         };
-        self.bus.publish(&spec.request_channel(), &request).await?;
+        self.bus
+            .publish(&spec.request_channel(), &request)
+            .await
+            .map_err(RpcError::publish_failed)?;
         // Source creates its method timeout context after synchronous Publish, so the
         // caller's own bound sits one publish past the expiry it just advertised and a
         // handler answering at that expiry is adopted rather than losing the race to a
@@ -739,7 +748,7 @@ impl RpcClient {
             tokio::select! {
                 biased;
                 _=tokio::time::sleep_until(deadline.into())=>return Err(RpcError::timed_out()),
-                granted=self.bus.publish(&claim_channel, &grant)=>granted?,
+                granted=self.bus.publish(&claim_channel, &grant)=>granted.map_err(RpcError::publish_failed)?,
             };
         }
         loop {
