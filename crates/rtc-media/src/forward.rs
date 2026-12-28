@@ -1939,13 +1939,9 @@ impl MediaEngine {
                 && change.to == CongestionState::None
                 && !t.allocator_deficient
             {
-                // Go releases an early-warning hold here with an *unconstrained*
-                // `AllocateOptimal` pass per track. This allocator has no
-                // early-warning hold to release (no sub-optimal hold state is
-                // ever recorded), so the branch is deliberately inert: routing it
-                // through the capacity-bounded pass would pause tracks Go leaves
-                // at their optimal layer. Tracked as remaining in SPEC-0077.
-                tracing::debug!(transport = %tid, "early warning cleared: no hold to release");
+                // Release the temporary cap immediately without installing
+                // the detector's early-warning estimate as capacity.
+                reallocate = true;
             }
             if change.to == CongestionState::Congested {
                 send_side.clear_media_boosts();
@@ -2142,6 +2138,14 @@ impl MediaEngine {
         // the track it measured, so the slot order is published alongside it (same index, `tracks`
         // order) rather than left to be inferred from a max.
         let mut slot_dbg: Vec<(String, String)> = Vec::new();
+        let hold = t.has_bwe
+            && t.remote_feedback.is_none()
+            && !t.allocator_deficient
+            && t.bw_override_bps == 0
+            && t.send_side.as_ref().is_some_and(|bwe| {
+                bwe.congestion_state() == crate::send_side_bwe::CongestionState::EarlyWarning
+            });
+        let mut fixed_grants = Vec::new();
         let tracks: Vec<AllocTrack> = video
             .iter()
             .filter_map(|&di| {
@@ -2161,6 +2165,30 @@ impl MediaEngine {
                         d.max_spatial.min(0)
                     }
                 };
+                let available = u.available(now);
+                let mut charge_temporal = temporal_cap;
+                if retain_grants || hold {
+                    let grant = if retain_grants {
+                        d.last_grant
+                    } else {
+                        allocator::warning_hold(
+                            allocator::LayerGrant {
+                                spatial: max_spatial,
+                                temporal: temporal_cap,
+                            },
+                            d.current,
+                            d.target,
+                            available,
+                            u.max_seen_temporal,
+                        )
+                    };
+                    // An unmeasured encoding has one whole-layer charge.
+                    // Keep it on the granted cell while holding at T0.
+                    if grant.valid() {
+                        charge_temporal = grant.temporal;
+                    }
+                    fixed_grants.push(grant);
+                }
                 Some(AllocTrack {
                     priority: if u.is_screenshare() {
                         PRIORITY_SCREENSHARE
@@ -2176,7 +2204,7 @@ impl MediaEngine {
                         },
                         u.max_seen_temporal,
                         &obs.bitrates,
-                        u.available(now),
+                        available,
                     ),
                     bitrates: {
                         let mut declared = [0u64; 3];
@@ -2187,7 +2215,7 @@ impl MediaEngine {
                         }
                         let mut resolved =
                             t.layer_bitrates
-                                .resolve(&u.sid, obs, declared, temporal_cap, now);
+                                .resolve(&u.sid, obs, declared, charge_temporal, now);
                         // Go reserves the repair overhead on every allocator input of the track, so
                         // a protected ladder costs more than the encoder's media rate
                         // (`pkg/sfu/downtrack_fec.go:162-180`).
@@ -2277,16 +2305,8 @@ impl MediaEngine {
         } else {
             None
         };
-        let mut plan = if retain_grants {
-            let grants: Vec<_> = video
-                .iter()
-                .filter_map(|&di| {
-                    let d = downs.get(di)?;
-                    ups.get(d.up)?;
-                    Some(d.last_grant)
-                })
-                .collect();
-            allocator::plan_for_grants(capacity, &tracks, audio_count, &grants)
+        let mut plan = if retain_grants || hold {
+            allocator::plan_for_grants(capacity, &tracks, audio_count, &fixed_grants)
         } else {
             allocator::plan_with_unmanaged_policy(
                 capacity,
@@ -2297,6 +2317,7 @@ impl MediaEngine {
             )
         };
         if !retain_grants
+            && !hold
             && t.has_bwe
             && (t.remote_feedback.is_some()
                 || t.send_side.as_ref().is_some_and(|s| s.probes_with_media()))
@@ -2330,7 +2351,7 @@ impl MediaEngine {
                 plan = allocator::plan_for_grants(capacity, &tracks, audio_count, &grants);
             }
         }
-        let mut pending_layer = false;
+        let mut pending_layer = hold;
         let probe = allocator::probe_candidate(&tracks, &plan, |index, grant| {
             let Some(d) = downs.get(video[index]) else {
                 return false;
@@ -2339,6 +2360,7 @@ impl MediaEngine {
             pending_layer |= !locked;
             locked
         });
+        let probe = probe.filter(|_| !hold);
         let next_layer_wire_bps = probe.map(|candidate| candidate.wire_budget());
         let payload_demand = allocator::desired_usage(&tracks);
         let desired_wire = payload_demand.saturating_add(payload_demand.div_ceil(9));
@@ -2370,8 +2392,9 @@ impl MediaEngine {
         // still below its desired layer leaves the channel Deficient, and only a
         // fully served set is Stable. An exempt (unmanaged) track always has its
         // optimal layer, so it can never make the channel deficient.
+        // A temporary optimal-allocation hold is not channel deficiency.
         t.allocator_deficient =
-            (0..tracks.len()).any(|k| allocator::is_deficient(&tracks[k], plan.grant(k)));
+            !hold && (0..tracks.len()).any(|k| allocator::is_deficient(&tracks[k], plan.grant(k)));
         tracing::debug!(transport=%tid, capacity_bps=?t.capacity(), constrained_bps=?capacity,
             allocated_bps=plan.allocated_bps, video_budget_bps=?plan.video_budget_bps,
             caps=?plan.caps, temporals=?plan.temporals, slots=?slot_dbg,
@@ -2411,13 +2434,13 @@ impl MediaEngine {
                 }
                 // A cap at or above the desired layer does not constrain later
                 // settings upgrades. Same rule per axis of the granted layer.
-                d.alloc_cap = if capacity.is_none() || cap >= tracks[k].max_spatial {
+                d.alloc_cap = if (!hold && capacity.is_none()) || cap >= tracks[k].max_spatial {
                     MAX_SPATIAL
                 } else {
                     cap
                 };
                 let temporal = plan.temporals[k];
-                d.alloc_temporal_cap = if capacity.is_none()
+                d.alloc_temporal_cap = if !hold && capacity.is_none()
                     || temporal >= tracks[k].max_temporal
                     || temporal >= crate::layers::MAX_TEMPORAL
                 {

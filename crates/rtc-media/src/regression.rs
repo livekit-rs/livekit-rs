@@ -2775,6 +2775,24 @@ fn peer_stats_native_cut_with_clean_stats_still_applies_allocation_immediately()
 }
 
 #[test]
+fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
+    let start = Instant::now();
+    let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);
+    let at = drive_esmj30x_group(&mut engine, tid, start, 0);
+    engine.allocate_transport(tid, at);
+    let d = engine.downs.get(di).unwrap();
+    assert_eq!(d.alloc_temporal_cap, 0);
+    assert!(!d.bw_paused);
+    assert!(!engine.transports[&tid].allocator_deficient);
+    assert_eq!(engine.transports[&tid].capacity(), Some(0));
+    let clear = at + Duration::from_millis(1);
+    engine.transports.get_mut(&tid).unwrap().send_side.as_mut().unwrap().reset(clear);
+    engine.allocate_transport(tid, clear);
+    assert_eq!(engine.downs.get(di).unwrap().alloc_temporal_cap, crate::layers::MAX_TEMPORAL as u8);
+    assert_eq!(engine.transports[&tid].capacity(), Some(0));
+}
+
+#[test]
 fn media_probe_resumes_a_paused_sender_without_a_capacity_commit() {
     let now = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(now);

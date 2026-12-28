@@ -90,6 +90,36 @@ impl AllocTrack {
     }
 }
 
+/// Go AllocateOptimal(hold=true) keeps a locked or temporarily dry
+/// stream running. A new stream or a changed request starts at the
+/// lowest active spatial layer and temporal zero.
+pub(crate) fn warning_hold(
+    cap: LayerGrant,
+    current: i32,
+    requested: i32,
+    available: [bool; 3],
+    max_seen_temporal: Option<i32>,
+) -> LayerGrant {
+    if !cap.valid() {
+        return LayerGrant::PAUSED;
+    }
+    let highest = available.iter().rposition(|&active| active);
+    let desired = (0..=cap.spatial)
+        .rev()
+        .find(|&s| available[s as usize])
+        .or_else(|| highest.map(|s| s as i32));
+    if current >= 0 && (desired.is_none() || (current == requested && desired == Some(current))) {
+        return LayerGrant {
+            spatial: current,
+            temporal: cap.temporal.min(max_seen_temporal.unwrap_or(cap.temporal)),
+        };
+    }
+    LayerGrant {
+        spatial: available.iter().position(|&active| active).unwrap_or(0) as i32,
+        temporal: 0,
+    }
+}
+
 /// Bitrate of the highest measured cell within the subscribed layer, as Go's
 /// `getOptimalBandwidthNeeded` (forwarder.go:2524-2545) walks it: spatial first,
 /// temporal within it.
@@ -1412,6 +1442,28 @@ mod tests {
         );
         let full = plan(Some(3_000_000), &tracks, 1, true);
         assert_eq!(next_probe_budget(&tracks, &full), None);
+    }
+
+    #[test]
+    fn warning_hold_preserves_locked_and_dry_tracks_but_limits_switches() {
+        let cap = LayerGrant {
+            spatial: 2,
+            temporal: 2,
+        };
+        let active = [false, true, true];
+        assert_eq!(warning_hold(cap, 2, 2, active, None), cap);
+        assert_eq!(warning_hold(cap, 2, 2, [false; 3], None), cap);
+        let low = LayerGrant {
+            spatial: 1,
+            temporal: 0,
+        };
+        assert_eq!(warning_hold(cap, 1, 1, active, None), low);
+        assert_eq!(warning_hold(cap, -1, -1, active, None), low);
+        assert_eq!(warning_hold(cap, 2, 2, [false, true, false], None), low);
+        assert_eq!(
+            warning_hold(LayerGrant::PAUSED, 2, 2, active, None),
+            LayerGrant::PAUSED
+        );
     }
 
     #[test]
