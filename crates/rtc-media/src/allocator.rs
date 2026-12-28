@@ -358,19 +358,53 @@ pub(crate) fn next_boost_layer(
     next_layer_in_ladder(bitrates, from, cap, 0, false)
 }
 
-/// One reachable upgrade, in upstream's max-distance-first order: the wire
-/// budget the whole allocation needs to hold it and the per-track bandwidth
-/// delta of that same transition.
-fn probe_candidates(tracks: &[AllocTrack], plan: &AllocationPlan) -> Vec<(bool, u8, u64, i64)> {
-    let mut candidates = Vec::new();
+/// Go getDistanceToDesired normalizes a spatial step by the temporal
+/// ladder width. Use the highest observed temporal cell across all rows,
+/// including cells above the subscriber's cap. Pausing costs one spatial step.
+pub(crate) fn recovery_distance(track: &AllocTrack, grant: LayerGrant) -> f64 {
+    let width = track
+        .bitrates
+        .iter()
+        .filter_map(|row| row.iter().rposition(|&cost| cost != 0))
+        .max()
+        .map_or(1, |last| last + 1) as f64;
+    let desired = optimal(track).0;
+    let position = |layer: LayerGrant| {
+        if layer.valid() {
+            f64::from(layer.spatial) + f64::from(layer.temporal) / width
+        } else {
+            -1.0
+        }
+    };
+    position(desired) - position(grant)
+}
+
+struct ProbeCandidate {
+    priority: u8,
+    distance: f64,
+    wire: u64,
+    delta: i64,
+}
+
+/// MaxDistanceSorter ranks deficient managed tracks by priority, then distance.
+/// Select the first reachable transition without sorting or allocating a list.
+fn probe_candidate(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<ProbeCandidate> {
+    let mut best: Option<ProbeCandidate> = None;
     for (index, track) in tracks.iter().enumerate() {
-        if track.exempt || track.max_spatial < 0 {
+        let grant = plan.grant(index);
+        if !is_deficient(track, grant) {
             continue;
         }
-        let grant = plan.grant(index);
         let Some((_, next_cost)) = next_higher_cell(track, grant) else {
             continue;
         };
+        let distance = recovery_distance(track, grant);
+        if best.as_ref().is_some_and(|prior| {
+            prior.priority > track.priority
+                || (prior.priority == track.priority && prior.distance >= distance)
+        }) {
+            continue;
+        }
         let current = track.cost(grant);
         let payload = plan
             .allocated_bps
@@ -380,28 +414,26 @@ fn probe_candidates(tracks: &[AllocTrack], plan: &AllocationPlan) -> Vec<(bool, 
         // `Forwarder.GetNextHigherTransition`: the delta is the two layer
         // bitrates of this track, not the total budget it implies.
         let delta = next_cost.saturating_sub(current) as i64;
-        candidates.push((grant.spatial < 0, track.priority, wire, delta));
+        best = Some(ProbeCandidate {
+            priority: track.priority,
+            distance,
+            wire,
+            delta,
+        });
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-    candidates
+    best
 }
 
-/// Wire budget needed for the next useful layer transition. Probe toward a
-/// reachable allocation, rather than adding fixed increments below an expensive
-/// next layer forever. Paused tracks acquire a base layer before upgrades.
+/// Wire budget for the same transition used to set the probe goal.
 pub(crate) fn next_probe_budget(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<u64> {
-    probe_candidates(tracks, plan)
-        .first()
-        .map(|candidate| candidate.2)
+    probe_candidate(tracks, plan).map(|candidate| candidate.wire)
 }
 
 /// `Track.GetNextHigherTransition` for the track `maybeProbeWithPadding` would
 /// pick: `Some(delta)` is upstream's `available == true` (a zero delta still
 /// probes), `None` means no higher layer is reachable and nothing is scheduled.
 pub(crate) fn next_probe_transition(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<i64> {
-    probe_candidates(tracks, plan)
-        .first()
-        .map(|candidate| candidate.3)
+    probe_candidate(tracks, plan).map(|candidate| candidate.delta)
 }
 
 /// The spatial projection of a cost matrix: the cost of the highest measured cell, which is what
@@ -1297,5 +1329,34 @@ mod tests {
         assert_eq!(next_probe_budget(&tracks, &paused), Some(237_778));
         let full = plan(Some(3_000_000), &tracks, 1, true);
         assert_eq!(next_probe_budget(&tracks, &full), None);
+    }
+
+    #[test]
+    fn recovery_probe_prioritizes_track_priority_then_normalized_layer_distance() {
+        let mut tracks = [
+            ladder(PRIORITY_SCREENSHARE, 0, [[100, 400, 0, 0], [0; 4], [0; 4]]),
+            ladder(PRIORITY_DEFAULT, 0, [[50, 0, 0, 0], [0; 4], [0; 4]]),
+        ];
+        let mut allocation = AllocationPlan {
+            caps: vec![0, -1],
+            temporals: vec![0, -1],
+            allocated_bps: 100,
+            video_budget_bps: Some(100),
+            overshoot_bps: 0,
+        };
+        // A paused camera cannot displace a higher priority screen share.
+        assert_eq!(next_probe_transition(&tracks, &allocation), Some(300));
+        assert_eq!(next_probe_budget(&tracks, &allocation), Some(445));
+        tracks[0].priority = PRIORITY_DEFAULT;
+        assert_eq!(next_probe_transition(&tracks, &allocation), Some(50));
+
+        // At equal priority the second track lacks two of three temporal
+        // steps, versus one of two on the first. Its upgrade costs more.
+        tracks[1].bitrates[0] = [50, 500, 650, 0];
+        allocation.caps[1] = 0;
+        allocation.temporals[1] = 0;
+        allocation.allocated_bps = 150;
+        assert_eq!(next_probe_transition(&tracks, &allocation), Some(450));
+        assert_eq!(next_probe_budget(&tracks, &allocation), Some(667));
     }
 }

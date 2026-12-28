@@ -485,14 +485,27 @@ impl Feedback {
             .iter()
             .zip(&result)
             .enumerate()
-            .filter(|(_, (d, grant))| {
-                !d.exempt && d.desired.spatial >= 0 && grant.spatial < d.desired.spatial
+            .filter_map(|(index, (d, grant))| {
+                let track = crate::allocator::AllocTrack {
+                    priority: d.priority,
+                    max_spatial: d.desired.spatial,
+                    max_temporal: d.desired.temporal,
+                    bitrates: d.rates,
+                    exempt: d.exempt,
+                };
+                if !crate::allocator::is_deficient(&track, *grant) {
+                    return None;
+                }
+                let layer = crate::allocator::next_boost_layer(&d.rates, *grant, d.desired)?;
+                let distance = crate::allocator::recovery_distance(&track, *grant);
+                Some((d.priority, distance, index, layer))
             })
-            .max_by_key(|(_, (d, grant))| (d.desired.spatial - grant.spatial, d.priority))
-            .and_then(|(index, (d, grant))| {
-                crate::allocator::next_boost_layer(&d.rates, *grant, d.desired)
-                    .map(|layer| (index, layer))
-            });
+            .max_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| b.2.cmp(&a.2))
+            })
+            .map(|(_, _, index, layer)| (index, layer));
         if let Some((index, layer)) = choice {
             self.media_targets.insert(demands[index].mid, layer);
             result[index] = layer;
@@ -794,6 +807,56 @@ mod tests {
             "the same formula reaches the top layer in one step once the allocation is non-zero \
              - reproducing the sealed Go goal of 2.04 Mbps, so the fix belongs upstream of here"
         );
+    }
+
+    #[test]
+    fn media_probe_recovers_temporal_layers_at_the_spatial_cap() {
+        use crate::allocator::LayerGrant;
+        let now = Instant::now();
+        let mut cfg = CongestionControl::default();
+        cfg.stream_allocator.probe_mode = "media".into();
+        let mut f = Feedback::new(&cfg, now);
+        f.committed = 100_000;
+        let grant = LayerGrant {
+            spatial: 0,
+            temporal: 0,
+        };
+        let track = MediaDemand {
+            mid: Mid::new(),
+            desired: LayerGrant {
+                spatial: 0,
+                temporal: 2,
+            },
+            priority: 2,
+            exempt: false,
+            rates: [[100_000, 180_000, 300_000, 0], [0; 4], [0; 4]],
+        };
+        let paused = MediaDemand {
+            mid: Mid::new(),
+            priority: 1,
+            ..track
+        };
+        let grants = [
+            grant,
+            LayerGrant {
+                spatial: -1,
+                temporal: -1,
+            },
+        ];
+        let tracks = [track, paused];
+        for temporal in 1..=2 {
+            let at = now + Duration::from_secs(temporal as u64);
+            let boosted = f.media_caps(&tracks, &grants, true, false, at);
+            assert_eq!(
+                boosted[0],
+                LayerGrant {
+                    spatial: 0,
+                    temporal
+                }
+            );
+            assert_eq!(boosted[1], grants[1]);
+        }
+        assert_eq!(f.capacity(), 100_000);
     }
 
     #[test]
