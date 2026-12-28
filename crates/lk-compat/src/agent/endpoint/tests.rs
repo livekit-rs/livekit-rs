@@ -853,6 +853,7 @@ async fn client_response_drop_cancels_driver_and_releases_capacity() {
         .unwrap();
     let response = client.await.unwrap().unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
     assert_eq!(reg.inflight(), 1);
     drop(response);
     settled(&reg).await;

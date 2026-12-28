@@ -15,6 +15,7 @@ pub mod cluster_signal;
 pub mod convert;
 pub mod data;
 pub mod http;
+pub(crate) mod http_sniff;
 mod local_allocation;
 mod local_dispatch;
 mod local_mutations;

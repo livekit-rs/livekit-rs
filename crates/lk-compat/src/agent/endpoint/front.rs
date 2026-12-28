@@ -742,14 +742,44 @@ impl Exchange {
         let (mut parts, body) = response.into_parts();
         hop_headers(&mut parts.headers);
         reserved(&mut parts.headers);
-        Ok(Response::from_parts(
-            parts,
-            Body::new(ResponseBody {
-                body,
-                driver: guard,
-                _tunnel: tunnel_lease,
-            }),
-        ))
+        let mut body = ResponseBody {
+            body,
+            driver: guard,
+            _tunnel: tunnel_lease,
+            prefix: None,
+        };
+        // Go's `net/http` sniffs the first body chunk for a `Content-Type` whenever the handler left the
+        // header unset (`server.go:1487-1496`). The relay's hop-by-hop filter has already removed any
+        // `Transfer-Encoding` the worker declared, so Go's `hasTE` guard is false on every proxied
+        // exchange, and a non-blank `Content-Encoding` is the only other reason it declines to sniff.
+        if crate::http_sniff::body_allowed_for_status(parts.status.as_u16())
+            && !parts.headers.contains_key(header::CONTENT_TYPE)
+            && parts
+                .headers
+                .get(header::CONTENT_ENCODING)
+                .is_none_or(|value| value.is_empty())
+        {
+            // Keep one frame for replay. Reading through ResponseBody also
+            // enforces completion trailers when the worker returns no data.
+            while let Some(frame) =
+                std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+            {
+                if let Ok(frame) = &frame
+                    && let Some(data) = frame.data_ref()
+                {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    parts.headers.insert(
+                        header::CONTENT_TYPE,
+                        header::HeaderValue::from_static(crate::http_sniff::detect_content_type(data)),
+                    );
+                }
+                body.prefix = Some(frame);
+                break;
+            }
+        }
+        Ok(Response::from_parts(parts, Body::new(body)))
     }
 }
 // Hyper may cancel the request sender while its connection task observes a
@@ -979,6 +1009,8 @@ struct ResponseBody {
     body: Incoming,
     driver: Driver,
     _tunnel: Option<super::TunnelLease>,
+    // Bytes already taken from `body` to sniff a `Content-Type` before the head went out.
+    prefix: Option<Result<Frame<Bytes>, io::Error>>,
 }
 impl Drop for ResponseBody {
     fn drop(&mut self) {
@@ -992,6 +1024,9 @@ impl HttpBody for ResponseBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Some(frame) = self.prefix.take() {
+            return Poll::Ready(Some(frame));
+        }
         match Pin::new(&mut self.body).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => match frame.into_trailers() {
                 Ok(mut headers) => {
@@ -1018,9 +1053,13 @@ impl HttpBody for ResponseBody {
         }
     }
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        if self.prefix.is_none() {
+            self.body.size_hint()
+        } else {
+            SizeHint::new()
+        }
     }
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.prefix.is_none() && self.body.is_end_stream()
     }
 }
