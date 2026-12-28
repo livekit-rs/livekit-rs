@@ -505,11 +505,7 @@ impl MediaEngine {
         } = self;
         let Some(d) = downs.get_mut(di) else { return };
         let Some(up) = ups.get_mut(d.up) else { return };
-        let was_stopped = d.current < 0;
         let changed = d.refresh_target(up.available(now), up.configured_layers());
-        if changed && was_stopped {
-            d.restart_acquisition(now);
-        }
         if d.negotiated && d.wants_keyframe() && (changed || d.next_pli_at.is_none_or(|t| t <= now))
         {
             let rtt = d
@@ -2361,7 +2357,6 @@ impl MediaEngine {
                 if resumed {
                     d.bw_paused = false;
                     d.scorer.set_paused(false);
-                    d.restart_acquisition(now);
                 }
                 // A cap at or above the desired layer does not constrain later
                 // settings upgrades. Same rule per axis of the granted layer.

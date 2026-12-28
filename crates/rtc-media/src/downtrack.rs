@@ -20,8 +20,6 @@ pub(crate) const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(100);
 /// Keyframe request re-arm bounds (`keyFrameIntervalMin/Max`, downtrack.go:64-65).
 const PLI_INTERVAL_MIN: Duration = Duration::from_millis(200);
 const PLI_INTERVAL_MAX: Duration = Duration::from_millis(1000);
-/// Initial acquisition grace (`initialLayerAcquisitionGrace`, forwarder.go:63).
-const ACQUISITION_GRACE: Duration = Duration::from_secs(1);
 /// `RTPBlankFramesMuteSeconds = 1.0` at 20 ms per opus frame.
 pub(crate) const SILENCE_FRAMES: u32 = 50;
 pub(crate) const SILENCE_INTERVAL: Duration = Duration::from_millis(20);
@@ -63,16 +61,13 @@ pub(crate) fn switch_on_keyframe(
     target: i32,
     layer: i32,
     keyframe: bool,
-    grace_over: bool,
 ) -> Option<i32> {
-    if !keyframe || target < 0 || current == target {
+    if !keyframe || layer < 0 || target < 0 || current == target {
         return None;
     }
-    if current < 0 {
-        // Start / resume: aim at the target during the grace period, then accept any
-        // keyframe at or below it.
-        return (layer == target || (grace_over && layer < target)).then_some(layer);
-    }
+    // The OSS room manager leaves EnableStartAtDesiredQuality false.
+    // Starting at INVALID_SPATIAL follows the same opportunistic upgrade
+    // rule as an active subscription, including immediately after resume.
     let upgrade = current < layer && layer <= target;
     let downgrade = target <= layer && layer < current;
     (upgrade || downgrade).then_some(layer)
@@ -173,7 +168,6 @@ pub(crate) struct DownTrack {
     svc_temporal: u8,
     svc_temporal_target: u8,
     pub(crate) subscriber_temporal_limit: u8,
-    started_at: Instant,
     pub next_pli_at: Option<Instant>,
 
     // time continuity
@@ -210,7 +204,7 @@ impl DownTrack {
         up: usize,
         encrypted: bool,
         mime: &str,
-        now: Instant,
+        _now: Instant,
     ) -> Self {
         let mut settings = spec.settings.clone();
         if kind == TrackKind::Video && spec.adaptive_stream {
@@ -275,7 +269,6 @@ impl DownTrack {
             svc_temporal: 3,
             svc_temporal_target: 3,
             subscriber_temporal_limit: 3,
-            started_at: now,
             next_pli_at: None,
             ts_offset: 0,
             last_out: None,
@@ -468,13 +461,12 @@ impl DownTrack {
         true
     }
 
-    pub(crate) fn one_dd_spatial(&self, layer: i32, key: bool, now: Instant) -> Option<i32> {
+    pub(crate) fn one_dd_spatial(&self, layer: i32, key: bool, _now: Instant) -> Option<i32> {
         if self.target < 0 {
             return None;
         }
-        let grace_over = now.saturating_duration_since(self.started_at) >= ACQUISITION_GRACE;
-        let current = switch_on_keyframe(self.current, self.target, layer, key, grace_over)
-            .unwrap_or(self.current);
+        let current =
+            switch_on_keyframe(self.current, self.target, layer, key).unwrap_or(self.current);
         (layer == current).then_some(layer)
     }
 
@@ -664,7 +656,7 @@ impl DownTrack {
     }
 
     /// Decide for one incoming frame of `layer`.
-    pub(crate) fn on_frame(&mut self, layer: i32, keyframe: bool, now: Instant) -> Forward {
+    pub(crate) fn on_frame(&mut self, layer: i32, keyframe: bool, _now: Instant) -> Forward {
         if self.target < 0 {
             return Forward::Drop;
         }
@@ -676,11 +668,8 @@ impl DownTrack {
             }
             return Forward::Send { resumed: false };
         }
-        let grace_over = now.saturating_duration_since(self.started_at) >= ACQUISITION_GRACE;
         let mut resumed = false;
-        if let Some(new) =
-            switch_on_keyframe(self.current, self.target, layer, keyframe, grace_over)
-        {
+        if let Some(new) = switch_on_keyframe(self.current, self.target, layer, keyframe) {
             resumed = self.current < 0;
             self.current = new;
             self.resync = true;
@@ -783,11 +772,6 @@ impl DownTrack {
         }
     }
 
-    /// Restart the acquisition grace (new subscription target after (un)mute).
-    pub(crate) fn restart_acquisition(&mut self, now: Instant) {
-        self.started_at = now;
-    }
-
     /// Late source RTP retains its original timestamp without moving the
     /// forward clock anchor used on a later pause/resume or source switch.
     pub(crate) fn out_original_packet_time(
@@ -867,7 +851,6 @@ impl DownTrack {
         } else {
             self.silence_left = 0;
             self.silence_next = None;
-            self.restart_acquisition(now);
         }
         self.scorer.set_muted(muted || self.sub_muted);
     }
@@ -1307,7 +1290,6 @@ mod tests {
                     }
                     "unmuted" => {
                         down.sub_muted = false;
-                        down.restart_acquisition(now);
                     }
                     "pub_muted" => down.set_pub_muted(true, now),
                     "pub_unmuted" => down.set_pub_muted(false, now),
@@ -1621,14 +1603,14 @@ mod tests {
 
     #[test]
     fn switching_requires_keyframes() {
-        assert_eq!(switch_on_keyframe(0, 2, 2, false, true), None);
-        assert_eq!(switch_on_keyframe(0, 2, 1, true, true), Some(1));
-        assert_eq!(switch_on_keyframe(2, 0, 1, true, true), Some(1));
-        assert_eq!(switch_on_keyframe(2, 0, 0, true, true), Some(0));
-        assert_eq!(switch_on_keyframe(1, 1, 0, true, true), None);
-        assert_eq!(switch_on_keyframe(-1, 2, 0, true, false), None);
-        assert_eq!(switch_on_keyframe(-1, 2, 0, true, true), Some(0));
-        assert_eq!(switch_on_keyframe(-1, 2, 2, true, false), Some(2));
+        assert_eq!(switch_on_keyframe(0, 2, 2, false), None);
+        assert_eq!(switch_on_keyframe(0, 2, 1, true), Some(1));
+        assert_eq!(switch_on_keyframe(2, 0, 1, true), Some(1));
+        assert_eq!(switch_on_keyframe(2, 0, 0, true), Some(0));
+        assert_eq!(switch_on_keyframe(1, 1, 0, true), None);
+        assert_eq!(switch_on_keyframe(-1, 2, 0, false), None);
+        assert_eq!(switch_on_keyframe(-1, 2, 0, true), Some(0));
+        assert_eq!(switch_on_keyframe(-1, 2, 2, true), Some(2));
     }
 
     #[test]
@@ -1704,8 +1686,10 @@ mod tests {
         assert!(d.refresh_target([true, true, true], [true; 3]));
         assert!(d.wants_keyframe());
         assert_eq!(d.on_frame(2, false, t0), Forward::Drop);
-        assert_eq!(d.on_frame(0, true, t0), Forward::Drop);
-        assert_eq!(d.on_frame(2, true, t0), Forward::Send { resumed: true });
+        assert_eq!(d.one_dd_spatial(0, true, t0), Some(0));
+        assert_eq!(d.on_frame(0, true, t0), Forward::Send { resumed: true });
+        assert!(d.wants_keyframe());
+        assert_eq!(d.on_frame(2, true, t0), Forward::Send { resumed: false });
         assert!(!d.wants_keyframe());
         assert_eq!(d.on_frame(2, false, t0), Forward::Send { resumed: false });
         assert_eq!(d.on_frame(1, true, t0), Forward::Drop);
