@@ -206,7 +206,7 @@ impl Session {
                 )
                 .await
                 .map_err(|_| timeout())
-                .and_then(|r| r.map(|_| ()).map_err(Into::into));
+                .and_then(|r| r.map(|_| ()).map_err(RpcError::publish_failed));
                 session.finish(error);
                 session.close_result.send_replace(Some(result));
             });
@@ -286,7 +286,8 @@ impl Session {
                     Duration::from_nanos(value.expiry.saturating_sub(now()).max(0) as u64);
                 tokio::time::timeout(remaining, self.bus.publish(&self.target, &ack))
                     .await
-                    .map_err(|_| timeout())??;
+                    .map_err(|_| timeout())?
+                    .map_err(RpcError::publish_failed)?;
             }
             _ => {}
         }
@@ -425,7 +426,8 @@ impl<Send: Message + Default + prost::Name> StreamSender<Send> {
             self.session
                 .bus
                 .publish(&self.session.target, &value)
-                .await?;
+                .await
+                .map_err(RpcError::publish_failed)?;
             // Only an actual ACK sends Ok(()). Terminal retirement drops the
             // sender, which must propagate the stream cause instead of success.
             match waiting.await {

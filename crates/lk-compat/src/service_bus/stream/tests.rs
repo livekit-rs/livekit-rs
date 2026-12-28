@@ -78,6 +78,39 @@ async fn exchange(bus: RpcBus, claimed: bool) {
     listener.close().await;
 }
 #[tokio::test]
+async fn local_failed_publish_keeps_both_stream_directions_usable() {
+    let mut bounds = limits();
+    bounds.wire.encoded_bytes = 1024;
+    let bus: RpcBus = LocalTransport::new(bounds).unwrap().into();
+    let method = spec(false);
+    let mut listener =
+        register_stream::<lk::Room, lk::Room>(bus.clone(), method.clone(), config(), None)
+            .await
+            .unwrap();
+    let (client, server) = tokio::join!(
+        open_stream::<lk::Room, lk::Room>(bus, &method, config(), options()),
+        listener.accept(),
+    );
+    let mut client = client.unwrap();
+    let mut server = server.unwrap();
+    let oversized = request(&"x".repeat(2048));
+    for endpoint in [&client, &server] {
+        let error = endpoint.send(&oversized).await.unwrap_err();
+        assert_eq!(error.code, "internal");
+        assert!(lock(&endpoint.session.state).acks.is_empty());
+    }
+    client.send(&request("offer")).await.unwrap();
+    assert_eq!(server.recv().await.unwrap().message.name, "offer");
+    server.send(&request("answer")).await.unwrap();
+    assert_eq!(client.recv().await.unwrap().message.name, "answer");
+    let cause = RpcError::new("unknown", "x".repeat(2048));
+    let failure = client.close(Some(cause)).await.unwrap_err();
+    assert_eq!(failure.code, "internal");
+    server.close(None).await.unwrap();
+    listener.close().await;
+}
+
+#[tokio::test]
 async fn local_open_ack_bidirectional_message_close() {
     exchange(LocalTransport::new(limits()).unwrap().into(), false).await;
 }
