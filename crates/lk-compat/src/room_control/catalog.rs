@@ -1,5 +1,5 @@
 //! Fixed RedisStore room catalog. Runtime participant state belongs to one task.
-use super::registry::{RedisRegistry, RegistryError, node_available};
+use super::registry::{RedisRegistry, RegistryError, node_available, now_unix};
 use crate::redis_endpoint::{ManagedLease, RedisEndpoint, SharedConnection};
 use crate::{convert, workers::preserved::WireValue};
 use lk_protocol::livekit as pb;
@@ -1144,9 +1144,10 @@ impl RoomAllocator {
         Ok((shared, req, created))
     }
     pub async fn select_owner(&self, name: &str, explicit: &str) -> Result<String, CatalogError> {
-        let now = rtc_core::util::unix_ms() / 1000;
+        // A Redis lookup can outlast the remainder of the heartbeat window.
+        // Like SelectRoomNode, check freshness only after the lookup completes.
         match self.registry.get_node_for_room(name).await {
-            Ok(existing) if node_available(&existing.message, now) => {
+            Ok(existing) if node_available(&existing.message, now_unix()) => {
                 if self.selector.at_capacity(&existing.message) {
                     return Err(CatalogError::Invalid(
                         "reached configured limit for node".into(),
@@ -1164,27 +1165,14 @@ impl RoomAllocator {
                 .await?
                 .into_iter()
                 .map(|v| v.message)
-                .filter(|n| node_available(n, now) && n.state == pb::NodeState::Serving as i32)
+                .filter(|n| {
+                    node_available(n, now_unix()) && n.state == pb::NodeState::Serving as i32
+                })
                 .collect();
             self.selector.select(&available)?
         } else {
-            // Go's SelectRoomNode (pkg/service/roomallocator.go:157-169) trusts a
-            // caller-supplied node id with no IsAvailable/SERVING check and no
-            // second ListNodes pass, so an explicit pin is adopted verbatim here.
-            // The only upstream-visible honesty gap is that this port can also be
-            // reached with a *stale* mapping already in place (the reuse branch
-            // above was skipped), where Go would still route to the old owner.
-            // Report which authority was used instead of silently re-pinning.
-            if !matches!(
-                self.registry.get_node_for_room(name).await,
-                Err(RegistryError::NotFound)
-            ) {
-                tracing::debug!(
-                    room = name,
-                    pinned = explicit,
-                    "explicit create pin overrides an existing stale room assignment"
-                );
-            }
+            // Once reuse fails, Go writes the requested node directly without
+            // a second lookup or a SERVING check on the explicit target.
             explicit.to_owned()
         };
         self.registry.set_node_for_room(name, &id).await?;

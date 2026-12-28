@@ -25,7 +25,9 @@ pub enum RegistryError {
         context: &'static str,
         source: redis::RedisError,
     },
-    #[error("invalid node protobuf: {0}")]
+    /// Upstream `GetNode` returns the `proto.Unmarshal` error unwrapped, so every
+    /// HTTP site that propagates this text has to show the bare decoder message.
+    #[error("{0}")]
     NodeWire(String),
     #[error("node protobuf exceeds explicit {0}-byte limit")]
     NodeSize(usize),
@@ -33,10 +35,9 @@ pub enum RegistryError {
 
 impl RegistryError {
     /// Go's startup sweep wraps HVALS, and returns HDEL and the decoded
-    /// protobuf error unwrapped. Other registry callers retain their context.
+    /// protobuf error unwrapped. The wire variant already displays bare.
     pub fn go_startup_prune_text(&self) -> String {
         match self {
-            Self::NodeWire(message) => message.clone(),
             Self::Redis {
                 context: LIST_NODES_ERROR,
                 source,
@@ -288,6 +289,19 @@ mod tests {
             ..Default::default()
         };
         assert!(node_available(&n, 100));
+    }
+
+    #[test]
+    fn wire_failure_displays_the_bare_decoder_message() {
+        // Upstream `GetNode` hands the `proto.Unmarshal` error back unwrapped and
+        // `HandleError` writes `err.Error()` as the response body, so an invented
+        // prefix reaches the client as a difference from the open-source answer.
+        let error = RegistryError::NodeWire("proto: cannot parse invalid wire-format data".into());
+        assert_eq!(
+            error.to_string(),
+            "proto: cannot parse invalid wire-format data"
+        );
+        assert_eq!(error.go_startup_prune_text(), error.to_string());
     }
 }
 #[cfg(test)]
