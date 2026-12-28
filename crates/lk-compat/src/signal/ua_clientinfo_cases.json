@@ -1,0 +1,4219 @@
+[
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Linux",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-chrome_linux",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "B-chrome_mac",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-chrome_win",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile iOS",
+   "browser_version": "120.0.6099",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-crios",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile iOS",
+   "browser_version": "120.0.6099",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "18.0",
+   "device_model": "iPhone"
+  },
+  "id": "B-crios_120",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "curl",
+   "browser_version": "8.4.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-curl",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "curl/8.4.0"
+ },
+ {
+  "expect": {
+   "browser": "Edge Mobile",
+   "browser_version": "120.0.2210",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "14",
+   "device_model": "Pixel 8"
+  },
+  "id": "B-edge_android",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 EdgA/120.0.2210.77"
+ },
+ {
+  "expect": {
+   "browser": "Edge",
+   "browser_version": "17.17134",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-edge_legacy",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/64.0.3282.140 Safari/537.36 Edge/17.17134"
+ },
+ {
+  "expect": {
+   "browser": "Edge",
+   "browser_version": "120.0.2210",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-edge_win",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.2210.91"
+ },
+ {
+  "expect": {
+   "browser": "Edge Mobile",
+   "browser_version": "120.2251.53",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-edgios",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) EdgiOS/120.2251.53 Version/17.0 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Electron",
+   "browser_version": "29.1.1",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "B-electron",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) livekit-rtc/1.1.7 Chrome/122.0.6261.69 Electron/29.1.1 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-empty",
+  "labels": true,
+  "no_ua": true,
+  "sdk": "Unknown"
+ },
+ {
+  "expect": {
+   "browser": "Android",
+   "browser_version": "14",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "14",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "B-fenix",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Android 14; Mobile; rv:121.0) Gecko/121.0 Fenix/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Firefox Mobile",
+   "browser_version": "121.0",
+   "conf": "video/AV1/video/H264",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "B-firefox_android",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Android 13; Mobile; rv:121.0) Gecko/121.0 Firefox/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Firefox",
+   "browser_version": "121.0",
+   "conf": "video/AV1/",
+   "os": "Ubuntu",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-firefox_ubuntu",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Firefox",
+   "browser_version": "121.0",
+   "conf": "video/AV1/",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-firefox_win",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Firefox iOS",
+   "browser_version": "41.0",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-fxios",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/41.0 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Go-http-client",
+   "browser_version": "2.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-go_http",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Go-http-client/2.0"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "17.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "B-ipad_desktop",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "18.0",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "18.0",
+   "device_model": "iPhone"
+  },
+  "id": "B-ipad_safari_18",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-lk_rust",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "livekit-rust/0.3.5"
+ },
+ {
+  "expect": {
+   "browser": "OBS Studio",
+   "browser_version": "30.1.2",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-obs_bare",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "OBS-Studio/30.1.2"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "112.0.5615",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-obs_cef",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) OBS-Studio/30.1.2 (30.1.2) CEF/112.0.5615.165 Chrome/112.0.5615.165 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "OBS Studio",
+   "browser_version": "31.0.4",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-obs_curl",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "OBS-Studio/31.0.4-libcurl/8.4.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "112.0.5615",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-obs_slash",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) OBS/30.0.2 Chrome/112.0.5615.165 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Opera",
+   "browser_version": "105.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-opera",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 OPR/105.0.0.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "14",
+   "device_model": "Pixel 8"
+  },
+  "id": "B-pixel_android",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-python",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "python-aiohttp/3.9.3"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "17.4",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPad"
+  },
+  "id": "B-safari_ipad",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "17.4",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-safari_iphone",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "17.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "B-safari_mac",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Samsung Internet",
+   "browser_version": "23.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Samsung SM-G991B SM-G991B"
+  },
+  "id": "B-samsung",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 13; SAMSUNG SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/23.0 Chrome/110.0.5481.154 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile WebView",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "2201117TI"
+  },
+  "id": "B-webview_android",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "16.6",
+   "device_model": "iPhone"
+  },
+  "id": "B-wechat_ios",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.44(0x18002c2d) NetType/WIFI Language/zh_CN"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "2201117TI"
+  },
+  "id": "B-xiaomi_android",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "XiaoMi Redmi Note 12 Redmi Note 12"
+  },
+  "id": "B-xiaomi_word",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Linux",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-uw-chrome_linux",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "B-uw-chrome_mac",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-uw-chrome_win",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile iOS",
+   "browser_version": "120.0.6099",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-uw-crios",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile iOS",
+   "browser_version": "120.0.6099",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "18.0",
+   "device_model": "iPhone"
+  },
+  "id": "B-uw-crios_120",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "curl",
+   "browser_version": "8.4.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-uw-curl",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "curl/8.4.0"
+ },
+ {
+  "expect": {
+   "browser": "Edge Mobile",
+   "browser_version": "120.0.2210",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "14",
+   "device_model": "Pixel 8"
+  },
+  "id": "B-uw-edge_android",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 EdgA/120.0.2210.77"
+ },
+ {
+  "expect": {
+   "browser": "Edge",
+   "browser_version": "17.17134",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-uw-edge_legacy",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/64.0.3282.140 Safari/537.36 Edge/17.17134"
+ },
+ {
+  "expect": {
+   "browser": "Edge",
+   "browser_version": "120.0.2210",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-uw-edge_win",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.2210.91"
+ },
+ {
+  "expect": {
+   "browser": "Edge Mobile",
+   "browser_version": "120.2251.53",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-uw-edgios",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) EdgiOS/120.2251.53 Version/17.0 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Electron",
+   "browser_version": "29.1.1",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "B-uw-electron",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) livekit-rtc/1.1.7 Chrome/122.0.6261.69 Electron/29.1.1 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-uw-empty",
+  "labels": true,
+  "no_ua": true,
+  "sdk": "UnityWeb"
+ },
+ {
+  "expect": {
+   "browser": "Android",
+   "browser_version": "14",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "14",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "B-uw-fenix",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Android 14; Mobile; rv:121.0) Gecko/121.0 Fenix/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Firefox Mobile",
+   "browser_version": "121.0",
+   "conf": "video/AV1/video/H264",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "B-uw-firefox_android",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Android 13; Mobile; rv:121.0) Gecko/121.0 Firefox/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Firefox",
+   "browser_version": "121.0",
+   "conf": "video/AV1/",
+   "os": "Ubuntu",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-uw-firefox_ubuntu",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Firefox",
+   "browser_version": "121.0",
+   "conf": "video/AV1/",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-uw-firefox_win",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Firefox iOS",
+   "browser_version": "41.0",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-uw-fxios",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/41.0 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Go-http-client",
+   "browser_version": "2.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-uw-go_http",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Go-http-client/2.0"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "17.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "B-uw-ipad_desktop",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "18.0",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "18.0",
+   "device_model": "iPhone"
+  },
+  "id": "B-uw-ipad_safari_18",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-uw-lk_rust",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "livekit-rust/0.3.5"
+ },
+ {
+  "expect": {
+   "browser": "OBS Studio",
+   "browser_version": "30.1.2",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-uw-obs_bare",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "OBS-Studio/30.1.2"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "112.0.5615",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-uw-obs_cef",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) OBS-Studio/30.1.2 (30.1.2) CEF/112.0.5615.165 Chrome/112.0.5615.165 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "OBS Studio",
+   "browser_version": "31.0.4",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-uw-obs_curl",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "OBS-Studio/31.0.4-libcurl/8.4.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "112.0.5615",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-uw-obs_slash",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) OBS/30.0.2 Chrome/112.0.5615.165 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Opera",
+   "browser_version": "105.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-uw-opera",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 OPR/105.0.0.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "14",
+   "device_model": "Pixel 8"
+  },
+  "id": "B-uw-pixel_android",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-uw-python",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "python-aiohttp/3.9.3"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "17.4",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPad"
+  },
+  "id": "B-uw-safari_ipad",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "17.4",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-uw-safari_iphone",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "17.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "B-uw-safari_mac",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Samsung Internet",
+   "browser_version": "23.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Samsung SM-G991B SM-G991B"
+  },
+  "id": "B-uw-samsung",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Linux; Android 13; SAMSUNG SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/23.0 Chrome/110.0.5481.154 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile WebView",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "2201117TI"
+  },
+  "id": "B-uw-webview_android",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "16.6",
+   "device_model": "iPhone"
+  },
+  "id": "B-uw-wechat_ios",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.44(0x18002c2d) NetType/WIFI Language/zh_CN"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "2201117TI"
+  },
+  "id": "B-uw-xiaomi_android",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "XiaoMi Redmi Note 12 Redmi Note 12"
+  },
+  "id": "B-uw-xiaomi_word",
+  "labels": true,
+  "sdk": "UnityWeb",
+  "ua": "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-JS-chrome_win",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "17.4",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-JS-safari_iphone",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "curl",
+   "browser_version": "8.4.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-JS-curl",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "curl/8.4.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-REACT_NATIVE-chrome_win",
+  "labels": true,
+  "sdk": "ReactNative",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "17.4",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-REACT_NATIVE-safari_iphone",
+  "labels": true,
+  "sdk": "ReactNative",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "curl",
+   "browser_version": "8.4.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-REACT_NATIVE-curl",
+  "labels": true,
+  "sdk": "ReactNative",
+  "ua": "curl/8.4.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-FLUTTER-chrome_win",
+  "labels": true,
+  "sdk": "Flutter",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "17.4",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-FLUTTER-safari_iphone",
+  "labels": true,
+  "sdk": "Flutter",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "curl",
+   "browser_version": "8.4.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-FLUTTER-curl",
+  "labels": true,
+  "sdk": "Flutter",
+  "ua": "curl/8.4.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "B-UNITY-chrome_win",
+  "labels": true,
+  "sdk": "Unity",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "17.4",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "B-UNITY-safari_iphone",
+  "labels": true,
+  "sdk": "Unity",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "curl",
+   "browser_version": "8.4.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "B-UNITY-curl",
+  "labels": true,
+  "sdk": "Unity",
+  "ua": "curl/8.4.0"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-GO-chrome_win",
+  "labels": true,
+  "sdk": "Go",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-GO-empty",
+  "labels": true,
+  "no_ua": true,
+  "sdk": "Go"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-NODE-chrome_win",
+  "labels": true,
+  "sdk": "Node",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-NODE-empty",
+  "labels": true,
+  "no_ua": true,
+  "sdk": "Node"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-PYTHON-chrome_win",
+  "labels": true,
+  "sdk": "Python",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-PYTHON-empty",
+  "labels": true,
+  "no_ua": true,
+  "sdk": "Python"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-RUST-chrome_win",
+  "labels": true,
+  "sdk": "Rust",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-RUST-empty",
+  "labels": true,
+  "no_ua": true,
+  "sdk": "Rust"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-SWIFT-chrome_win",
+  "labels": true,
+  "sdk": "Swift",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "",
+   "browser_version": "",
+   "conf": "-",
+   "os": "",
+   "os_version": "",
+   "device_model": ""
+  },
+  "id": "B-SWIFT-empty",
+  "labels": true,
+  "no_ua": true,
+  "sdk": "Swift"
+ },
+ {
+  "expect": {
+   "browser": "report-me",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "C-safari_mac-browser_only",
+  "labels": true,
+  "pre": {
+   "browser": "report-me"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "report-me",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "C-chrome_win-browser_only",
+  "labels": true,
+  "pre": {
+   "browser": "report-me"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "report-me",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "2201117TI"
+  },
+  "id": "C-xiaomi_android-browser_only",
+  "labels": true,
+  "pre": {
+   "browser": "report-me"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "17.4",
+   "conf": "video/AV1/",
+   "os": "report-me",
+   "os_version": "",
+   "device_model": "Mac"
+  },
+  "id": "C-safari_mac-os_only",
+  "labels": true,
+  "pre": {
+   "os": "report-me"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "report-me",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "C-chrome_win-os_only",
+  "labels": true,
+  "pre": {
+   "os": "report-me"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "report-me",
+   "os_version": "",
+   "device_model": "2201117TI"
+  },
+  "id": "C-xiaomi_android-os_only",
+  "labels": true,
+  "pre": {
+   "os": "report-me"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "17.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "report-me"
+  },
+  "id": "C-safari_mac-model_only",
+  "labels": true,
+  "pre": {
+   "device_model": "report-me"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "report-me"
+  },
+  "id": "C-chrome_win-model_only",
+  "labels": true,
+  "pre": {
+   "device_model": "report-me"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "report-me"
+  },
+  "id": "C-xiaomi_android-model_only",
+  "labels": true,
+  "pre": {
+   "device_model": "report-me"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "report-me",
+   "browser_version": "1.0",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "C-safari_mac-browser+version",
+  "labels": true,
+  "pre": {
+   "browser": "report-me",
+   "browser_version": "1.0"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "report-me",
+   "browser_version": "1.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "C-chrome_win-browser+version",
+  "labels": true,
+  "pre": {
+   "browser": "report-me",
+   "browser_version": "1.0"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "report-me",
+   "browser_version": "1.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "2201117TI"
+  },
+  "id": "C-xiaomi_android-browser+version",
+  "labels": true,
+  "pre": {
+   "browser": "report-me",
+   "browser_version": "1.0"
+  },
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "D-past_1024",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp qqqqqqqqqqqqqqqqqqqq OBS-Studio/30.1.2 Chrome/120.0.0.0"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "D-straddle",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp qqqqqqqqqqqqqqOBS-Studio/30.1.2"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "D-chrome_past",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp qqqqqqqqqqqqqqqqqqqqChrome/120.0.0.0"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "D-utf8_straddle",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrré OBS-Studio/30.1.2"
+ },
+ {
+  "expect": {
+   "browser": "Firefox",
+   "browser_version": "156.0",
+   "conf": "video/AV1/",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "D-window_early",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 Firefox/156.0 padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-x"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "D-window_late",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx Chrome/120.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "D-rune_straddle",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxé Chrome/120.0"
+ },
+ {
+  "expect": {
+   "browser": "Electron",
+   "browser_version": "29.1.1",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "E-electron-none",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) livekit-rtc/1.1.7 Chrome/122.0.6261.69 Electron/29.1.1 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Firefox Mobile",
+   "browser_version": "121.0",
+   "conf": "video/AV1/video/H264",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "E-firefox_android-none",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Android 13; Mobile; rv:121.0) Gecko/121.0 Firefox/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "17.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "E-ipad_desktop-none",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "OBS Studio",
+   "browser_version": "30.1.2",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "E-obs_bare-none",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "OBS-Studio/30.1.2"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "112.0.5615",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "E-obs_cef-none",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) OBS-Studio/30.1.2 (30.1.2) CEF/112.0.5615.165 Chrome/112.0.5615.165 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "OBS Studio",
+   "browser_version": "31.0.4",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "E-obs_curl-none",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "OBS-Studio/31.0.4-libcurl/8.4.0"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "18.3",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "E-safari_18_3-2.13.0",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+  "version": "2.13.0"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "18.4",
+   "conf": "video/AV1/video/VP9",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "E-safari_18_4-none",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "18.4",
+   "conf": "video/AV1/video/VP9",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "E-safari_18_4-2.13.0",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
+  "version": "2.13.0"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "18.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "E-safari_18_4-2.13.1",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
+  "version": "2.13.1"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "18.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "E-safari_18_4-2.14.0",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
+  "version": "2.14.0"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "17.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "E-safari_mac-2.13.0",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+  "version": "2.13.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile WebView",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "2201117TI"
+  },
+  "id": "E-webview_android-none",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "2201117TI"
+  },
+  "id": "E-xiaomi_android-none",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "2201117TI"
+  },
+  "id": "E-xiaomi_android-2.14.0",
+  "labels": true,
+  "sdk": "Js",
+  "ua": "Mozilla/5.0 (Linux; Android 13; 2201117TI) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+  "version": "2.14.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Samsung SM-A515F SM-A515F"
+  },
+  "id": "G-chrome_3comp_mobile",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 13; SM-A515F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile WebView",
+   "browser_version": "120.0.6099",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Pixel 6"
+  },
+  "id": "G-chrome_wv_marker",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 13; Pixel 6 Build/TP1A) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.6099.193 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chromium",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Linux",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "G-chromium",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chromium/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile iOS",
+   "browser_version": "116.0",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "16.0",
+   "device_model": "iPhone"
+  },
+  "id": "G-crios_3comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/116.0 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "9.0",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "9.3.4",
+   "device_model": "iPod"
+  },
+  "id": "G-ipod",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPod touch; CPU iPhone OS 9_3_4 like Mac OS X) AppleWebKit/601.1.46 (KHTML, like Gecko) Version/9.0 Mobile/13B335 Safari/601.1"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "17.4",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "",
+   "device_model": "Mac"
+  },
+  "id": "G-macos_noversion",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/537.36 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "5.1",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.6.8",
+   "device_model": "Mac"
+  },
+  "id": "G-macos_old",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_8; en-US) AppleWebKit/534.50 (KHTML, like Gecko) Version/5.1 Safari/534.50"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "16.6",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "16.6",
+   "device_model": "iPhone"
+  },
+  "id": "G-opera_mobile",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 OPR/10.0"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "G-safari_noversion",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "156.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "G-synth_chrome_short",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 Chrome/156.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Firefox",
+   "browser_version": "156.0",
+   "conf": "video/AV1/",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "G-synth_firefox",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 Firefox/156.0"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0",
+   "conf": "-",
+   "os": "Linux",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "G-synth_linux_chrome",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "18.0",
+   "conf": "video/AV1/",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "G-synth_safari_ver",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 Version/18.0 Safari/605.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "109.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "7",
+   "device_model": "Other"
+  },
+  "id": "G-win7",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Edge Mobile",
+   "browser_version": "15.15063",
+   "conf": "-",
+   "os": "Windows Phone",
+   "os_version": "10.0",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "G-win_phone",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows Phone 10.0; Android 6.0.1; Microsoft; RM-1152) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/52.0.2743.116 Mobile Safari/537.36 Edge/15.15063"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile iOS",
+   "browser_version": "120.0.6099",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "H-crios_5comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.6099.119.5 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Chrome OS",
+   "os_version": "14541.0.0",
+   "device_model": "Other"
+  },
+  "id": "H-cros",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "curl",
+   "browser_version": "8",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "H-curl_1comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "curl/8"
+ },
+ {
+  "expect": {
+   "browser": "curl",
+   "browser_version": "8.4.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "H-curl_4comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "curl 8.4.0.9"
+ },
+ {
+  "expect": {
+   "browser": "Edge",
+   "browser_version": "120.0.2210",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "H-edge_then_safari",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15 Edg/120.0.2210.91"
+ },
+ {
+  "expect": {
+   "browser": "Edge Mobile",
+   "browser_version": "120.2251.53",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "H-edgios_4comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) EdgiOS/120.2251.53.1 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "122.0.6261",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "H-electron_2comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) livekit-rtc/1.1.7 Chrome/122.0.6261.69 Electron/29.1 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Android",
+   "browser_version": "13.5",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13.5",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "H-fenix_minor",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Android 13.5; Mobile; rv:121.0) Gecko/121.0 Fenix/121.0"
+ },
+ {
+  "expect": {
+   "browser": "Firefox iOS",
+   "browser_version": "41.0..1234",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPhone"
+  },
+  "id": "H-fxios_4comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/41.0.1234.56 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "16.0",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "16.0",
+   "device_model": "iPhone"
+  },
+  "id": "H-gap_iphone_safari",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Pixel 6"
+  },
+  "id": "H-gap_version_chrome",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa Chrome/120.0.0.0 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Go-http-client",
+   "browser_version": "2",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "H-go_http_1comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Go-http-client/2"
+ },
+ {
+  "expect": {
+   "browser": "Go-http-client",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "H-go_http_nover",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Go-http-client"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "17.4",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "17.4",
+   "device_model": "iPad"
+  },
+  "id": "H-ipados",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (iPad; CPU iPad OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mini",
+   "browser_version": ".5",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Feature Phone Feature Phone"
+  },
+  "id": "H-leaddot_att",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera Mini/att/.5"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mini",
+   "browser_version": ".5",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Feature Phone Feature Phone"
+  },
+  "id": "H-leaddot_minor",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera Mini/.5"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mini",
+   "browser_version": ".2.3",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Feature Phone Feature Phone"
+  },
+  "id": "H-leaddot_two",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera Mini/.2.3"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "120.0.0",
+   "conf": "-",
+   "os": "Linux Mint",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "H-linux_mint",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (X11; Linux Mint; x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "OBS Studio",
+   "browser_version": "30.1.2.4",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "H-obs_4comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "OBS-Studio/30.1.2.4"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "H-obs_lower",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "obs-studio/30.1.2"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "H-obs_nover",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "OBS-Studio/"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "",
+   "conf": "video/AV1/",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "H-safari_1comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "18.4.5",
+   "conf": "video/AV1/video/VP9",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "H-safari_3comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4.5 Safari/605.1.15"
+ },
+ {
+  "expect": {
+   "browser": "Apple Mail",
+   "browser_version": "605.1.15",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "10.15.7",
+   "device_model": "Mac"
+  },
+  "id": "H-safari_noslash",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari"
+ },
+ {
+  "expect": {
+   "browser": "Samsung Internet",
+   "browser_version": "23.0",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Samsung SM-G991B SM-G991B"
+  },
+  "id": "H-samsung_3comp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/23.0.1 Chrome/110.0.5481.154 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "40.0.0",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "8.1",
+   "device_model": "Other"
+  },
+  "id": "H-win_81",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 6.3; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/40.0.0.0 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Chrome",
+   "browser_version": "49.0.2623",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "XP",
+   "device_model": "Other"
+  },
+  "id": "H-win_xp",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Windows NT 5.1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/49.0.2623.112 Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "IE Mobile",
+   "browser_version": "10.0",
+   "conf": "-",
+   "os": "Windows Phone",
+   "os_version": "8.0",
+   "device_model": "Lumia 920"
+  },
+  "id": "H-wp8",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (compatible; MSIE 10.0; Windows Phone 8.0; Trident/6.0; IEMobile/10.0; ARM; Touch; NOKIA; Lumia 920)"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile WebView",
+   "browser_version": "120.0.6099",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "13",
+   "device_model": "Pixel 6"
+  },
+  "id": "H-wv_marker",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mozilla/5.0 (Linux; Android 13; Pixel 6; wv) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.193 Mobile Safari/537.36"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows Phone",
+   "os_version": "1.1",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "I-os12",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows Phone 1.1"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "1.1.1",
+   "device_model": "Other"
+  },
+  "id": "I-os149",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iOS 1_1_1"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-os153",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iPod"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Chrome OS",
+   "os_version": "1.1.1",
+   "device_model": "Other"
+  },
+  "id": "I-os155",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "CrOS a 1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Debian",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-os156",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Debian"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Linux Mint",
+   "os_version": "1",
+   "device_model": "Other"
+  },
+  "id": "I-os157",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Linux Mint/1"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Fedora",
+   "os_version": "1.1.1.1",
+   "device_model": "Other"
+  },
+  "id": "I-os191",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Fedora/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Gentoo",
+   "os_version": "1.1.1",
+   "device_model": "Other"
+  },
+  "id": "I-os192",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Linux 1.1.1xgentoo"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-os194",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Ubuntu",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-os195",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Ubuntu"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Linux",
+   "os_version": "1.1.1",
+   "device_model": "Other"
+  },
+  "id": "I-os196",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Linux 1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Linux",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-os198",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "(linux-gnu)"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Linux",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-os201",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "linux"
+ },
+ {
+  "expect": {
+   "browser": "Android",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "1.1.a",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "I-os20",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Android 1.1.a"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows Mobile",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-os37",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "WindowsMobile"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "I-os38",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows 10"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "XP",
+   "device_model": "Other"
+  },
+  "id": "I-os39",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 5.2"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "7",
+   "device_model": "Other"
+  },
+  "id": "I-os40",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 6.1"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "Vista",
+   "device_model": "Other"
+  },
+  "id": "I-os41",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 6.0"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "ME",
+   "device_model": "Other"
+  },
+  "id": "I-os42",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Win 9x 4.90"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "RT",
+   "device_model": "Other"
+  },
+  "id": "I-os43",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 6.2; ARM;"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "8",
+   "device_model": "Other"
+  },
+  "id": "I-os44",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 6.2"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "RT 8.1",
+   "device_model": "Other"
+  },
+  "id": "I-os45",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 6.3; ARM;"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "8.1",
+   "device_model": "Other"
+  },
+  "id": "I-os46",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 6.3"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "I-os47",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 6.4"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "10",
+   "device_model": "Other"
+  },
+  "id": "I-os48",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 10.0"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "2000",
+   "device_model": "Other"
+  },
+  "id": "I-os49",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows NT 5.0"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "NT 4.0",
+   "device_model": "Other"
+  },
+  "id": "I-os50",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "WinNT4x0"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "CE",
+   "device_model": "Other"
+  },
+  "id": "I-os51",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "WindowsCE"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "95",
+   "device_model": "Other"
+  },
+  "id": "I-os52",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Win95"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile iOS",
+   "browser_version": "1",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "",
+   "device_model": "Mac"
+  },
+  "id": "I-os57",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Intel Mac OS XxCriOS/1"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "1.1.1",
+   "device_model": "Other"
+  },
+  "id": "I-os58",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MacOS X 1_1_1"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "1.1.1",
+   "device_model": "Mac"
+  },
+  "id": "I-os59",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mac OS X x 1x1x1"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Mac OS X",
+   "os_version": "",
+   "device_model": "Mac"
+  },
+  "id": "I-os66",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "PPC Mac OS X"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "1.1.1",
+   "device_model": "Other"
+  },
+  "id": "I-os70",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "CPU OS 1_1_1"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "",
+   "device_model": "iPhone"
+  },
+  "id": "I-os71",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iPhone; Opera"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "1.1",
+   "device_model": "iPhone"
+  },
+  "id": "I-os72",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iPhonexMac OS XxVersion/1.1"
+ },
+ {
+  "expect": {
+   "browser": "Opera Tablet",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Tablet Tablet"
+  },
+  "id": "I-ua100",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera TabletxVersion/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mini",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Feature Phone Feature Phone"
+  },
+  "id": "I-ua101",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera Mini/att1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mobile",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "I-ua102",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera/xOpera MobixVersion/1.1"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mobile",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "I-ua103",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera/1.1xOpera Mobi"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mobile",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "I-ua104",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera MobixOpera/1.1"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mobile",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "I-ua105",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera Mobi"
+ },
+ {
+  "expect": {
+   "browser": "Opera",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua106",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Opera/9x80xVersion/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mobile",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Feature Phone Feature Phone"
+  },
+  "id": "I-ua107",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mobile SafarixOPR/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Opera",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua108",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "ChromexOPR/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Opera Coast",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua109",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Coast/1x1x1"
+ },
+ {
+  "expect": {
+   "browser": "Opera Mini",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua110",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "OPiOS/1x1x1"
+ },
+ {
+  "expect": {
+   "browser": "Huawei Browser",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Huawei Browser Browser"
+  },
+  "id": "I-ua131",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "HuaweiBrowser/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "AVG",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua132",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "AVG/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Avast Secure Browser",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua133",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "AvastSecureBrowser/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Aloha Browser",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua135",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "AlohaBrowser/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Brave",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua136",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Brave/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Amazon Silk",
+   "browser_version": "1.1.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Spider Desktop"
+  },
+  "id": "I-ua137",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Silk/1.1.0"
+ },
+ {
+  "expect": {
+   "browser": "Puffin",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua138",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Puffin/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Edge Mobile",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "I-ua139",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows Phone xEdge/1.1"
+ },
+ {
+  "expect": {
+   "browser": "Edge Mobile",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua140",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "EdgiOS/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Samsung Internet",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Feature Phone Feature Phone"
+  },
+  "id": "I-ua142",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "SamsungBrowser/1.1"
+ },
+ {
+  "expect": {
+   "browser": "MiuiBrowser",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua150",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MiuiBrowser/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "QQ Browser Mini",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua154",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MQQBrowser/Mini1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "QQ Browser Mobile",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua155",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MQQBrowser/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "QQ Browser",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua156",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "QQBrowser/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "DuckDuckGo Mobile",
+   "browser_version": "1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua157",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MozillaxMobilexDuckDuckGo/1"
+ },
+ {
+  "expect": {
+   "browser": "DuckDuckGo",
+   "browser_version": "1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua158",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MozillaxDuckDuckGo/1"
+ },
+ {
+  "expect": {
+   "browser": "DuckDuckGo Mobile",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua159",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MozillaxMobilexDdg/1.1"
+ },
+ {
+  "expect": {
+   "browser": "DuckDuckGo",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua160",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MozillaxDdg/1.1"
+ },
+ {
+  "expect": {
+   "browser": "VivoBrowser",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua164",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "VivoBrowser/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile WebView",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua166",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Version/xChrome/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile WebView",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua167",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "; wv)xChrome/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua168",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "CrMo/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile iOS",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua169",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "CriOS/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua170",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Chrome/1.1.1.1 Mobile "
+ },
+ {
+  "expect": {
+   "browser": "Chrome Mobile",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua171",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": " Mobile xChrome/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Chrome Frame",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua172",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "chromeframe/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Yandex Browser",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua178",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "YaBrowser/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "MobileIron",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Feature Phone Feature Phone"
+  },
+  "id": "I-ua192",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MobileIron/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Vivaldi",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua205",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Vivaldi/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Edge",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua206",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Edg/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Iron",
+   "browser_version": "1.1.11",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua207",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Chrome/1.1.11 Ironz"
+ },
+ {
+  "expect": {
+   "browser": "HeadlessChrome",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua209",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "HeadlessChrome/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Bolt",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua212",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Bolt/1.1"
+ },
+ {
+  "expect": {
+   "browser": "Chromium",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua213",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Chromium/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "IE Mobile",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua214",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "IEMobile 1.1"
+ },
+ {
+  "expect": {
+   "browser": "bPod",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua216",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "bPod"
+ },
+ {
+  "expect": {
+   "browser": "Lunascape",
+   "browser_version": "1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua255",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Lunascape 1"
+ },
+ {
+  "expect": {
+   "browser": "Google",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua283",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iPodxGSA/1.1.1.1 Mobile"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua284",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iPodxVersion/1.1.1x Safari"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "",
+   "device_model": "iPod"
+  },
+  "id": "I-ua285",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iPod;xCPUxOS 1_1_1x AppleNews/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua286",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iPodxVersion/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari",
+   "browser_version": "",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua287",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iPodx Safari"
+ },
+ {
+  "expect": {
+   "browser": "Mobile Safari UI/WKWebView",
+   "browser_version": "",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua288",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "iPod"
+ },
+ {
+  "expect": {
+   "browser": "WebKit Nightly",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua317",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "AppleWebKit/1.1+ x Safari"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "1.1.1",
+   "conf": "video/AV1/",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua318",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Version/1.1.1xSafari/"
+ },
+ {
+  "expect": {
+   "browser": "Safari",
+   "browser_version": "",
+   "conf": "video/AV1/",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua319",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Safari/1"
+ },
+ {
+  "expect": {
+   "browser": "IE",
+   "browser_version": "11.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua325",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Trident/7.0"
+ },
+ {
+  "expect": {
+   "browser": "IE",
+   "browser_version": "10.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua326",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Trident/6.0"
+ },
+ {
+  "expect": {
+   "browser": "IE",
+   "browser_version": "9.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua327",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Trident/5.0"
+ },
+ {
+  "expect": {
+   "browser": "IE",
+   "browser_version": "8.0",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua328",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Trident/4.0"
+ },
+ {
+  "expect": {
+   "browser": "Apple Mail",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua330",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "AppleWebKit/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Firefox",
+   "browser_version": "1.1.1",
+   "conf": "video/AV1/",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua331",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Firefox/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Firefox",
+   "browser_version": "1.1.pre",
+   "conf": "video/AV1/",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua332",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Firefox/1.1pre"
+ },
+ {
+  "expect": {
+   "browser": "IE",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua333",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "IE 1.1"
+ },
+ {
+  "expect": {
+   "browser": "Python Requests",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua334",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "python-requests/1.1"
+ },
+ {
+  "expect": {
+   "browser": "Windows-Update-Agent",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Windows",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua335",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Windows-Update-Agent 1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Python aiohttp",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua343",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Python/3.1 aiohttp/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Google-HTTP-Java-Client",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Spider Desktop"
+  },
+  "id": "I-ua49",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Google-HTTP-Java-Client 1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Facebook Messenger",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua57",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "[FBAN/MessengerForiOS;FBAV/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Facebook",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua58",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "[FBx;FBAV/1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Facebook",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua59",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "[FBx;"
+ },
+ {
+  "expect": {
+   "browser": "Instagram",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua69",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MozillaxMobilexInstagramx1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Flipboard",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua70",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MozillaxMobilexFlipboardx1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Flipboard-Briefing",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua71",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MozillaxMobilexFlipboard-Briefingx1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Onefootball",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Android",
+   "os_version": "",
+   "device_model": "Generic Smartphone Smartphone"
+  },
+  "id": "I-ua72",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MozillaxMobilexOnefootball/Androidx1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Snapchat",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua73",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Snapchat/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Twitter",
+   "browser_version": "1.1",
+   "conf": "-",
+   "os": "iOS",
+   "os_version": "1.1",
+   "device_model": "iPhone"
+  },
+  "id": "I-ua74",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Twitter for iPhone/1.1"
+ },
+ {
+  "expect": {
+   "browser": "Phantom",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua75",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "MozillaxMobilexPhantom/iosx1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "Firefox Mobile",
+   "browser_version": "1.1",
+   "conf": "video/AV1/",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Feature Phone Feature Phone"
+  },
+  "id": "I-ua83",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Mobile;xFirefox/1.1"
+ },
+ {
+  "expect": {
+   "browser": "Firefox Alpha",
+   "browser_version": "1.1.a1a",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua85",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Firefox/1.1a1a"
+ },
+ {
+  "expect": {
+   "browser": "Firefox Beta",
+   "browser_version": "1.1.b1a",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua86",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Firefox/1.1b1a"
+ },
+ {
+  "expect": {
+   "browser": "Firefox iOS",
+   "browser_version": "1.1..1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua92",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "FxiOS/1.1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "UC Browser",
+   "browser_version": "1.1.1",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "I-ua99",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "UBrowser1.1.1"
+ },
+ {
+  "expect": {
+   "browser": "bPod",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "J-anchor_exact",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "bPod"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "J-anchor_lead",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": " bPod"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "J-anchor_tab",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "\tbPod"
+ },
+ {
+  "expect": {
+   "browser": "Other",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Other"
+  },
+  "id": "J-anchor_trail",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "bPod "
+ },
+ {
+  "expect": {
+   "browser": "Pocket Casts",
+   "browser_version": "",
+   "conf": "-",
+   "os": "Other",
+   "os_version": "",
+   "device_model": "Generic Feature Phone Feature Phone"
+  },
+  "id": "J-casts_exact",
+  "labels": true,
+  "sdk": "Unknown",
+  "ua": "Pocket Casts"
+ }
+]

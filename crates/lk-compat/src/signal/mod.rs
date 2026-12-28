@@ -9,6 +9,7 @@ pub(crate) mod params;
 mod remote;
 pub(crate) mod session;
 mod start;
+pub(crate) mod uaparse;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -1326,6 +1327,9 @@ mod binary_join_cache_regressions {
 
 #[cfg(test)]
 mod rtc_capacity_tests;
+
+#[cfg(test)]
+mod uaparse_tests;
 
 #[cfg(test)]
 #[path = "nonpositive_attempt_tests.rs"]

@@ -388,48 +388,56 @@ pub(crate) fn augment_client_info(
 
     let web = matches!(
         client.sdk,
-        SdkKind::Js | SdkKind::ReactNative | SdkKind::Flutter | SdkKind::Unity | SdkKind::Unknown
+        SdkKind::Js
+            | SdkKind::UnityWeb
+            | SdkKind::ReactNative
+            | SdkKind::Flutter
+            | SdkKind::Unity
+            | SdkKind::Unknown
     );
-    if web && let Some(ua) = header("User-Agent") {
+    // The UA gate is by SDK, not by header presence: an absent header is the empty string and still
+    // writes the `Other` fallback (`utils.go:321-339`, oracle `B|empty|JS => b=Other|os=Other`).
+    if web {
+        // Deliberately not the `header` closure above, which trims. Go hands `req.UserAgent()` — the
+        // `Header.Get` map value verbatim (`net/http/request.go:428-430`) — straight to the parser, so
+        // padding on either side of the header defeats a rule anchored with `^...$`
+        // (oracle rows `I|ua171`, `J|anchor_lead`, `J|anchor_trail`, `J|anchor_tab`). Whitespace is
+        // removed one layer lower, while the header line is parsed, and the two engines differ there:
+        // Go trims leading `" \t"` only (`net/textproto/reader.go:579`), this engine's HTTP layer trims
+        // both ends (`httparse-1.10.1/src/lib.rs:1228`). That asymmetry is outside this function's
+        // contract and is disclosed in the unit notes rather than papered over here.
+        let ua_header = headers
+            .get("User-Agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let ua = truncate_user_agent(ua_header);
+        let (browser, browser_version, os, os_version, device) = super::uaparse::labels(ua);
+        if client.device_model.is_empty() {
+            client.device_model = device;
+        }
         if client.browser.is_empty() {
-            client.browser = browser_from_ua(&ua).to_string();
+            client.browser = browser;
+            client.browser_version = browser_version;
         }
         if client.os.is_empty() {
-            client.os = os_from_ua(&ua).to_string();
+            client.os = os;
+            client.os_version = os_version;
         }
     }
 }
 
-fn browser_from_ua(ua: &str) -> &'static str {
-    let l = ua.to_ascii_lowercase();
-    if l.contains("firefox/") {
-        "Firefox"
-    } else if l.contains("edg/") {
-        "Edge"
-    } else if l.contains("chrome/") || l.contains("crios/") {
-        "Chrome"
-    } else if l.contains("safari/") {
-        "Safari"
-    } else {
-        ""
+/// `utils.go:327-330`: the parser only sees the first 1024 header bytes. Go slices bytes, so a rune
+/// can be cut in half; the cut here is moved back to a rune boundary, which only differs when a
+/// marker straddles byte 1024.
+fn truncate_user_agent(ua: &str) -> &str {
+    if ua.len() <= 1024 {
+        return ua;
     }
-}
-
-fn os_from_ua(ua: &str) -> &'static str {
-    let l = ua.to_ascii_lowercase();
-    if l.contains("android") {
-        "Android"
-    } else if l.contains("iphone") || l.contains("ipad") {
-        "iOS"
-    } else if l.contains("mac os x") {
-        "macOS"
-    } else if l.contains("windows") {
-        "Windows"
-    } else if l.contains("linux") {
-        "Linux"
-    } else {
-        ""
+    let mut end = 1024;
+    while !ua.is_char_boundary(end) {
+        end -= 1;
     }
+    &ua[..end]
 }
 
 /// `AddTrackRequest` → engine `AddTrack`; `token` lets the session echo the
@@ -510,22 +518,6 @@ mod tests {
         let err = decode_join_request("@@@").unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.body, "cannot base64 decode wrapped join request");
-    }
-
-    #[test]
-    fn ua_detection() {
-        assert_eq!(
-            browser_from_ua(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
-            ),
-            "Safari"
-        );
-        assert_eq!(
-            browser_from_ua(
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-            ),
-            "Chrome"
-        );
     }
 }
 
@@ -619,6 +611,195 @@ mod capability_parse_tests {
                 request_response
             );
             assert_eq!(parsed.params.client.protocol.to_string(), protocol);
+        }
+    }
+}
+
+/// The join ingress is where v1.14.1 bounds a client-sent SDK number (`utils.go:305-312`) and where
+/// the UA-parse scope gained UNITY_WEB (`utils.go:319-324`). Every cell is graded through a
+/// capability, not just the representation, so an ablation of either clause has to turn red.
+#[cfg(test)]
+mod sdk_bound_ingress_tests {
+    use super::*;
+    use rtc_core::permission::VideoGrant;
+    use rtc_core::session::SdkKind;
+
+    fn grants() -> Grants {
+        Grants {
+            identity: "sdk-bound-user".into(),
+            video: VideoGrant {
+                room_join: true,
+                room: "sdk-bound-room".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn join_with_sdk(raw: i32, user_agent: &str) -> JoinParams {
+        let jr = pb::JoinRequest {
+            client_info: Some(pb::ClientInfo {
+                sdk: raw,
+                protocol: 16,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wrapped = pb::WrappedJoinRequest {
+            compression: pb::wrapped_join_request::Compression::None as i32,
+            join_request: jr.encode_to_vec(),
+        };
+        let query = HashMap::from([(
+            "join_request".into(),
+            base64::engine::general_purpose::URL_SAFE.encode(wrapped.encode_to_vec()),
+        )]);
+        let mut headers = HeaderMap::new();
+        headers.insert("User-Agent", user_agent.parse().unwrap());
+        parse_join(Some(grants()), &query, &headers, None, true, true)
+            .unwrap()
+            .params
+    }
+
+    const IPHONE_SAFARI: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) \
+        AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+    #[test]
+    fn a_kept_sdk_number_is_not_an_unknown_browser_client() {
+        for raw in [16, 20, 46] {
+            let params = join_with_sdk(raw, IPHONE_SAFARI);
+            assert_eq!(params.client.sdk, SdkKind::Other(raw), "{raw}");
+            assert_eq!(
+                params.client.browser, "",
+                "{raw}: outside the UA-parse scope"
+            );
+            assert_eq!(params.client.os, "", "{raw}: outside the UA-parse scope");
+            // Go `clientinfo.go:77` and `:124-131` compare against named values, so a future SDK is
+            // neither of the two values that suppress these capabilities.
+            assert!(
+                !params.capabilities.codec_switch_requires_renegotiation,
+                "{raw}"
+            );
+            assert!(
+                params.capabilities.audio_red,
+                "{raw}: no browser was learned"
+            );
+            assert!(params.capabilities.ice_lite, "{raw}: not Firefox");
+        }
+    }
+
+    #[test]
+    fn only_a_negative_or_out_of_range_sdk_collapses_to_unknown() {
+        for raw in [47, 100_000, -1, i32::MIN] {
+            let params = join_with_sdk(raw, IPHONE_SAFARI);
+            assert_eq!(params.client.sdk, SdkKind::Unknown, "{raw}");
+            // Oracle `B|ipad_safari_18|UNKNOWN => b=Mobile Safari UI/WKWebView|bv=18.0|os=iOS|ov=18.0`.
+            assert_eq!(params.client.browser, "Mobile Safari UI/WKWebView", "{raw}");
+            assert_eq!(params.client.os, "iOS", "{raw}");
+            // collapsing to UNKNOWN re-opens the UA gate and re-closes the codec-change one.
+            assert!(
+                params.capabilities.codec_switch_requires_renegotiation,
+                "{raw}"
+            );
+            // `clientinfo.go:37-45`: WebKit is a `Safari` *name*, or a JS/UnityWeb SDK on iOS. The SDK
+            // here collapsed to UNKNOWN and the learned family is not `Safari`, so neither clause holds —
+            // RED stays supported. Under the old, wrong `Safari` label this cell passed for the reason
+            // that no longer exists.
+            assert!(
+                params.capabilities.audio_red,
+                "{raw}: an UNKNOWN sdk is not a WebKit client"
+            );
+        }
+    }
+
+    #[test]
+    fn unity_web_joined_the_user_agent_parser_scope_at_v1_14_1() {
+        let crios = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 \
+            (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1";
+        let params = join_with_sdk(pb::client_info::Sdk::UnityWeb as i32, crios);
+        assert_eq!(params.client.sdk, SdkKind::UnityWeb);
+        // Oracle `B|crios_120|UNITY_WEB => b=Chrome Mobile iOS|bv=120.0.6099|os=iOS|ov=18.0`; v1.13.10
+        // left this empty because UNITY_WEB was outside the parse scope.
+        assert_eq!(
+            params.client.browser, "Chrome Mobile iOS",
+            "v1.13.10 left this empty"
+        );
+        assert_eq!(params.client.os, "iOS");
+        // u22b's is_webkit: the JS/UnityWebGL SDK on iOS is WebKit whatever the browser label says.
+        assert!(
+            !params.capabilities.audio_red,
+            "the RED sender must not be registered"
+        );
+    }
+
+    /// The label → capability edge on its own row. `unity_web_joined_...` asserts the learned browser
+    /// *before* the RED flag, so a scope change that empties the labels aborts there and the WebKit
+    /// clause (`clientinfo.go:37-45`: a JS/UnityWeb SDK on a learned iOS) is never the reason a run goes
+    /// red. Same header, both directions of the clause.
+    #[test]
+    fn a_learned_ios_label_is_what_makes_a_web_sdk_a_webkit_client() {
+        let crios = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 \
+            (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1";
+        let web = join_with_sdk(pb::client_info::Sdk::UnityWeb as i32, crios);
+        assert_eq!(web.client.os, "iOS", "oracle `B|crios_120|UNITY_WEB`");
+        assert!(!web.capabilities.audio_red, "iOS + a web SDK is WebKit");
+        let kept = join_with_sdk(16, crios);
+        assert_eq!(
+            kept.client.os,
+            "",
+            "{raw}: outside the parse scope",
+            raw = 16
+        );
+        assert!(
+            kept.capabilities.audio_red,
+            "no learned OS, so neither clause holds"
+        );
+    }
+
+    #[test]
+    fn the_user_agent_parser_only_sees_the_first_1024_bytes() {
+        let early = format!(
+            "Mozilla/5.0 Firefox/156.0 {}x",
+            "padding-padding-padding-".repeat(60)
+        );
+        assert!(early.len() > 1100);
+        assert_eq!(
+            join_with_sdk(pb::client_info::Sdk::Js as i32, &early)
+                .client
+                .browser,
+            "Firefox",
+            "a marker inside the window is still read"
+        );
+        let late = format!("{} Chrome/120.0 Safari/537.36", "x".repeat(1100));
+        assert_eq!(
+            join_with_sdk(pb::client_info::Sdk::Js as i32, &late)
+                .client
+                .browser,
+            "Other",
+            "the marker starts beyond byte 1024, so only the fallback is learned"
+        );
+        // 1023 filler bytes + a two-byte rune puts rune 1024 mid-character. Go slices the byte
+        // sequence, this build steps back to the rune boundary; the graded outcome is identical
+        // because the marker is outside the window either way.
+        let straddle = format!("{}é Chrome/120.0", "x".repeat(1023));
+        assert_eq!(
+            join_with_sdk(pb::client_info::Sdk::Js as i32, &straddle)
+                .client
+                .browser,
+            "Other",
+            "a cut at a rune boundary must not pull the window past byte 1024"
+        );
+    }
+
+    #[test]
+    fn the_query_route_cannot_produce_a_carrier_value() {
+        // Go `ParseClientInfo` (`utils.go:201-229`) switches over SDK *names*, so a numeric `sdk=`
+        // yields UNKNOWN there; only the JoinRequest protobuf carries an arbitrary int.
+        for raw in ["20", "-1", "47"] {
+            let query =
+                HashMap::from([("sdk".into(), raw.into()), ("protocol".into(), "16".into())]);
+            let parsed =
+                parse_join(Some(grants()), &query, &HeaderMap::new(), None, false, true).unwrap();
+            assert_eq!(parsed.params.client.sdk, SdkKind::Unknown, "{raw}");
         }
     }
 }
