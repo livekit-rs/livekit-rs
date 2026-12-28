@@ -12,7 +12,7 @@ pub mod selector;
 
 use crate::service_bus::{
     redis_transport::RedisTransport,
-    rpc::{CallOptions, MethodSpec, RpcClient, RpcError, RpcServer, ServerGroup, ServerLimits},
+    rpc::{CallOptions, MethodSpec, RawRequest, RpcClient, RpcError, RpcServer, ServerGroup, ServerLimits},
 };
 use crate::workers::{
     preserved::WireValue,
@@ -374,8 +374,9 @@ impl RoomControl {
                         return Err(RpcError::new("unavailable", "room control is not ready"));
                     }
                     control
-                        .create_owner_with_expiry(
+                        .create_owner_wire(
                             request.message,
+                            Some(request.raw),
                             Some(context.deadline),
                             Some(context.expiry_ns),
                         )
@@ -550,6 +551,14 @@ impl RoomControl {
         Ok(())
     }
     pub async fn create_room(&self, request: pb::CreateRoomRequest) -> Result<pb::Room, RpcError> {
+        self.create_room_wire(request, None).await
+    }
+
+    pub(crate) async fn create_room_wire(
+        &self,
+        request: pb::CreateRoomRequest,
+        raw: Option<Arc<[u8]>>,
+    ) -> Result<pb::Room, RpcError> {
         // Source public RoomService SelectRoomNode precedes node CreateRoom;
         // allocation/room-store locking belongs to the actual selected owner.
         let node = self
@@ -557,7 +566,7 @@ impl RoomControl {
             .select_owner(&request.name, &request.node_id)
             .await
             .map_err(RpcError::from)?;
-        self.create_on_selected_node(&create_spec(&node), &request, None)
+        self.create_on_selected_node(&create_spec(&node), request, raw, None)
             .await
     }
     /// Source caller request timeout/cancellation/deadline applies to every
@@ -572,13 +581,14 @@ impl RoomControl {
             .select_owner(&request.name, &request.node_id)
             .await
             .map_err(RpcError::from)?;
-        self.create_on_selected_node(&create_spec(&node), &request, Some(options))
+        self.create_on_selected_node(&create_spec(&node), request, None, Some(options))
             .await
     }
     async fn create_on_selected_node(
         &self,
         spec: &MethodSpec,
-        request: &pb::CreateRoomRequest,
+        request: pb::CreateRoomRequest,
+        raw: Option<Arc<[u8]>>,
         caller: Option<CreateRoomCallOptions>,
     ) -> Result<pb::Room, RpcError> {
         let mut retry = create_policy::CreateRoomRetry::new(&self.state.config.room);
@@ -587,7 +597,12 @@ impl RoomControl {
                 || CreateRoomCallOptions::new(Duration::ZERO).resolve(retry.configured_timeout()),
                 |caller| caller.resolve(retry.configured_timeout()),
             );
-            let result = self.client.unary(spec, request, options.clone()).await;
+            let result = if let Some(raw) = &raw {
+                let input = RawRequest { message: request.clone(), raw: raw.clone() };
+                self.client.unary_raw_request(spec, &input, options.clone()).await.map(|v| v.message)
+            } else {
+                self.client.unary(spec, &request, options.clone()).await
+            };
             match result {
                 Ok(room) => return Ok(room),
                 Err(failure) if retry.next(&failure) => {
@@ -633,6 +648,16 @@ impl RoomControl {
         deadline: Option<std::time::Instant>,
         expiry_ns: Option<i64>,
     ) -> Result<pb::Room, RpcError> {
+        self.create_owner_wire(request, None, deadline, expiry_ns).await
+    }
+
+    async fn create_owner_wire(
+        self: &Arc<Self>,
+        request: pb::CreateRoomRequest,
+        raw: Option<Arc<[u8]>>,
+        deadline: Option<std::time::Instant>,
+        expiry_ns: Option<i64>,
+    ) -> Result<pb::Room, RpcError> {
         let node_id = self.node.lock().await.message.id.clone();
         // Fixed upstream answers a create for a running room from the held
         // generation before the allocator runs (`roommanager.go:654-656` precedes
@@ -662,7 +687,12 @@ impl RoomControl {
         // RoomComposite is create-request-only. Retain stored participant/track
         // policy; do not invent a RoomInternal composite field or lose presence.
         if let Some(egress) = effective.egress.as_ref() {
-            let resolved = crate::workers::auto_egress_policy::room_egress_in(egress);
+            let mut resolved = crate::workers::auto_egress_policy::room_egress_in(egress);
+            if egress.room_egress.is_some()
+                && let Some(bytes) = raw.as_deref().and_then(crate::workers::auto_egress_policy::room_leg_bytes)
+            {
+                resolved.room_egress_wire = Some(bytes);
+            }
             if let Some(current) = policy.automatic_recording.as_mut() {
                 current.room = resolved.room;
                 // `RoomEgress.room_egress` has no RoomInternal field either, yet its presence is

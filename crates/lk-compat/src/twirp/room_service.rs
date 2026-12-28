@@ -59,14 +59,14 @@ pub async fn call(
 ) -> TwirpResult<Response> {
     let s = state;
     match method {
-        "CreateRoom" => unary!(
-            codec,
-            body,
-            pb::CreateRoomRequest,
-            pb::Room,
-            tj::Room,
-            |r| create_room(s, auth, r)
-        ),
+        "CreateRoom" => {
+            let req: pb::CreateRoomRequest = decode(codec, body)?;
+            let raw = (codec == Codec::Protobuf
+                && req.egress.as_ref().is_some_and(|e| e.room_egress.is_some()))
+                .then_some(body);
+            let room = create_room_wire(s, auth, req, raw).await?;
+            Ok(encode::<pb::Room, tj::Room>(codec, &room))
+        }
         "ListRooms" => unary!(
             codec,
             body,
@@ -315,10 +315,20 @@ fn apply_preset(mut c: RoomConfig, p: &RoomConfig) -> RoomConfig {
     c
 }
 
+#[cfg(test)]
 async fn create_room(
     state: &AppState,
     auth: Auth<'_>,
     req: pb::CreateRoomRequest,
+) -> TwirpResult<pb::Room> {
+    create_room_wire(state, auth, req, None).await
+}
+
+async fn create_room_wire(
+    state: &AppState,
+    auth: Auth<'_>,
+    req: pb::CreateRoomRequest,
+    raw: Option<&[u8]>,
 ) -> TwirpResult<pb::Room> {
     ensure_create(auth)?;
     if req.egress.is_some() && state.worker_services.is_none() {
@@ -353,11 +363,12 @@ async fn create_room(
 
     if let Some(router) = &state.room_control {
         return router
-            .create_room(req)
+            .create_room_wire(req, raw.map(Into::into))
             .await
             .map_err(crate::twirp::worker_error::failure);
     }
-    create_local_owner_request(state, req).await
+    let leg = raw.and_then(crate::workers::auto_egress_policy::room_leg_bytes);
+    create_local_owner_wire(state, req, leg).await
 }
 
 /// Internal routing CreateRoom boundary shared by public RoomService and
@@ -366,6 +377,14 @@ async fn create_room(
 pub(crate) async fn create_local_owner_request(
     state: &AppState,
     req: pb::CreateRoomRequest,
+) -> TwirpResult<pb::Room> {
+    create_local_owner_wire(state, req, None).await
+}
+
+async fn create_local_owner_wire(
+    state: &AppState,
+    req: pb::CreateRoomRequest,
+    leg: Option<Vec<u8>>,
 ) -> TwirpResult<pb::Room> {
     state
         .check_local_room_allocation()
@@ -380,8 +399,9 @@ pub(crate) async fn create_local_owner_request(
             let workers = workers.clone();
             let key = key.clone();
             let request = req.clone();
+            let leg = leg.clone();
             async move {
-                create_local_owner(manager, workers, key, request, deadline, expiry_ns)
+                create_local_owner(manager, workers, key, request, leg, deadline, expiry_ns)
                     .await
                     .map_err(|error| {
                         let mut result =
@@ -403,12 +423,16 @@ async fn create_local_owner(
     workers: Option<std::sync::Arc<crate::worker_services::WorkerServices>>,
     key: rtc_core::ids::RoomKey,
     req: pb::CreateRoomRequest,
+    leg: Option<Vec<u8>>,
     deadline: std::time::Instant,
     expiry_ns: i64,
 ) -> TwirpResult<pb::Room> {
     // RoomManager validates the resolved recording policy after checking
     // for a live generation and resolving its preset, as Go's allocator does.
-    let config = room_config_from_request(&req);
+    let mut config = room_config_from_request(&req);
+    if let (Some(recording), Some(bytes)) = (&mut config.automatic_recording, leg) {
+        recording.room_egress_wire = Some(bytes);
+    }
     let lease = manager
         .create_room_lease_with_preset(key, CreateRoomOptions { config }, &req.room_preset)
         .await?;
@@ -2624,6 +2648,7 @@ mod create_room_egress_shape_tests {
                     egress: Some(egress),
                     ..Default::default()
                 },
+                None,
                 std::time::Instant::now(),
                 i64::MAX,
             )
@@ -2651,6 +2676,7 @@ mod create_room_egress_shape_tests {
                 }),
                 ..Default::default()
             },
+            None,
             std::time::Instant::now(),
             i64::MAX,
         )
@@ -2671,6 +2697,7 @@ mod create_room_egress_shape_tests {
                 }),
                 ..Default::default()
             },
+            None,
             std::time::Instant::now(),
             i64::MAX,
         )

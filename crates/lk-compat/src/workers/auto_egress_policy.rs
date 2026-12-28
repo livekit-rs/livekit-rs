@@ -781,6 +781,17 @@ pub fn auto_room_request_v2(
     req
 }
 
+/// Keep protobuf extensions inside the explicit v2 room leg when handing
+/// it to a newer worker. Presets and JSON use the typed projection.
+pub(crate) fn room_leg_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    crate::workers::preserved::WireValue::<pb::CreateRoomRequest>::decode(raw)
+        .ok()?
+        .wire
+        .nested("egress")?
+        .nested("room_egress")
+        .map(|leg| leg.encode_to_vec())
+}
+
 /// The create-only room launch for one resolved leg, as the internal frame the egress bus carries.
 /// Both arms take the allocated room name, never a name looked up after awaiting a worker, and the
 /// wrapper ids come from the caller as in `pkg/service/roommanager.go:773` and `pkg/service/egress.go:253`.
@@ -789,7 +800,7 @@ pub fn room_start_wire(
     room_name: &str,
     id: String,
 ) -> Option<crate::workers::preserved::WireValue<lk_protocol::rpc::StartEgressRequest>> {
-    use prost::Message;
+    use crate::workers::preserved::WireValue;
     match leg {
         core::RoomRecordingLeg::Composite(policy) => {
             let mut composite = composite_out(policy);
@@ -799,18 +810,11 @@ pub fn room_start_wire(
                 id,
             ))
         }
-        // Carrier bytes normally come from `room_egress_in`, which encoded a decoded message.
-        // An externally supplied undecodable blob launches nothing rather than panicking.
-        core::RoomRecordingLeg::StartEgress(raw) => pb::StartEgressRequest::decode(raw.as_slice())
-            .ok()
-            .map(|cfg| {
-                crate::workers::egress::wrap_start_wire(
-                    crate::workers::preserved::WireValue::from_message(auto_room_request_v2(
-                        &cfg, room_name,
-                    )),
-                    id,
-                )
-            }),
+        core::RoomRecordingLeg::StartEgress(raw) => {
+            let mut request = WireValue::<pb::StartEgressRequest>::decode(raw).ok()?;
+            request.message.room_name = room_name.to_owned();
+            Some(crate::workers::egress::wrap_start_wire(request, id))
+        }
     }
 }
 
@@ -1629,6 +1633,29 @@ mod tests {
             vec![1, 3, 16],
             "wrapper ids plus the v2 arm, never room_composite"
         );
+    }
+
+    #[test]
+    fn auto_egress_room_keeps_unknown_worker_fields_across_name_rewrite() {
+        use crate::workers::preserved::WireValue;
+        use prost::Message;
+        let mut leg = pb::StartEgressRequest {
+            room_name: "template".into(),
+            ..Default::default()
+        }.encode_to_vec();
+        // Unknown field 500, varint 7, from a newer client.
+        leg.extend_from_slice(&[0xa0, 0x1f, 7]);
+        let wire = WireValue::<pb::StartEgressRequest>::decode(&leg).unwrap();
+        let mut egress = WireValue::from_message(pb::RoomEgress::default());
+        egress.wire.replace_nested("room_egress", Some(&wire.wire));
+        let mut create = WireValue::from_message(pb::CreateRoomRequest::default());
+        create.wire.replace_nested("egress", Some(&egress.wire));
+        let raw = room_leg_bytes(&create.wire.encode_to_vec()).unwrap();
+        let start = room_start_wire(&core::RoomRecordingLeg::StartEgress(raw), "actual", "EG_1".into()).unwrap();
+        let sent = WireValue::<lk_protocol::rpc::StartEgressRequest>::decode(&start.encode()).unwrap();
+        let child = sent.wire.nested("egress").unwrap();
+        assert_eq!(child.project::<pb::StartEgressRequest>().room_name, "actual");
+        assert!(crate::test_support::wire_field_numbers(&child.encode_to_vec()).contains(&500));
     }
 
     /// `RoomEgress.room_egress` (field 4) is what a token carries for the join-side room launch, and
