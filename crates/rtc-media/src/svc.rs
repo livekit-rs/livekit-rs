@@ -1,8 +1,6 @@
 //! VP9 frame-mode SVC bridge. str0m exposes spatial boundaries after depayloading
-//! but its frame writer emits a single RTP spatial layer. A VP9 superframe index
-//! preserves the component boundaries for the decoder after repacketization.
-//! Selection keeps every lower spatial dependency. Upgrades and temporal changes
-//! are keyframe-gated; unknown or malformed metadata never reaches the decoder.
+//! and the packetizer uses the retained component offsets and original spatial IDs.
+//! Independent components may survive a lower layer's temporal rejection.
 
 use std::sync::Arc;
 use str0m::format::{CodecExtra, Vp9CodecExtra};
@@ -11,6 +9,11 @@ use str0m::format::{CodecExtra, Vp9CodecExtra};
 pub(crate) struct Vp9Layers {
     pub ends: [Option<usize>; 3],
     pub temporal: u8,
+}
+
+pub(crate) struct Vp9Payload {
+    pub data: Arc<[u8]>,
+    pub ends: [Option<usize>; 3],
 }
 
 impl Vp9Layers {
@@ -65,37 +68,61 @@ impl Vp9Layers {
             .map_or(-1, |i| i as i32)
     }
 
-    /// Reconstruct a standards-defined VP9 superframe, never just concatenate
-    /// elementary frames. Size fields are little endian and include no index.
-    pub(crate) fn payload(self, data: &[u8], spatial: i32) -> Option<Arc<[u8]>> {
+    #[cfg(test)]
+    fn payload(self, data: &[u8], spatial: i32) -> Option<Arc<[u8]>> {
         let spatial = usize::try_from(spatial).ok().filter(|s| *s < 3)?;
-        let mut sizes = Vec::with_capacity(spatial + 1);
+        Some(self.selected_payload(data, (2 << spatial) - 1)?.data)
+    }
+
+    /// Rebase byte offsets after filtering without renumbering spatial IDs.
+    pub(crate) fn selected_payload(self, data: &[u8], mask: u8) -> Option<Vp9Payload> {
+        let mut sizes = [0usize; 3];
+        let mut frame_count = 0;
+        let mut ends = [None; 3];
         let mut previous = 0;
-        for end in self.ends.iter().take(spatial + 1).flatten() {
-            sizes.push(end.checked_sub(previous).filter(|size| *size > 0)?);
-            previous = *end;
+        let mut end = 0;
+        for (index, boundary) in self.ends.into_iter().enumerate() {
+            let Some(stop) = boundary else { continue };
+            let size = stop.checked_sub(previous).filter(|n| *n > 0)?;
+            if stop > data.len() {
+                return None;
+            }
+            if mask & (1 << index) != 0 {
+                sizes[frame_count] = size;
+                frame_count += 1;
+                end += size;
+                ends[index] = Some(end);
+            }
+            previous = stop;
         }
-        let end = previous;
-        if sizes.is_empty() || end > data.len() {
-            return None;
-        }
-        if sizes.len() == 1 {
-            return Some(Arc::from(&data[..end]));
-        }
-        let frame_count = sizes.len();
+        let sizes = &sizes[..frame_count];
         let largest = *sizes.iter().max()?;
         let magnitude = (1..=4).find(|bytes| (largest as u64) < (1u64 << (bytes * 8)))?;
         let marker = 0xc0 | ((magnitude as u8 - 1) << 3) | (frame_count as u8 - 1);
-        let mut out = Vec::with_capacity(end + 2 + sizes.len() * magnitude);
-        out.extend_from_slice(&data[..end]);
+        let mut out = if frame_count > 1 {
+            Vec::with_capacity(end + 2 + sizes.len() * magnitude)
+        } else {
+            Vec::new()
+        };
+        previous = 0;
+        for (index, stop) in self.ends.into_iter().enumerate() {
+            let Some(stop) = stop else { continue };
+            if ends[index].is_some() {
+                if frame_count == 1 {
+                    return Some(Vp9Payload { data: Arc::from(&data[previous..stop]), ends });
+                }
+                out.extend_from_slice(&data[previous..stop]);
+            }
+            previous = stop;
+        }
         out.push(marker);
-        for size in sizes {
+        for &size in sizes {
             for byte in 0..magnitude {
                 out.push((size >> (8 * byte)) as u8);
             }
         }
         out.push(marker);
-        Some(out.into())
+        Some(Vp9Payload { data: out.into(), ends })
     }
 }
 

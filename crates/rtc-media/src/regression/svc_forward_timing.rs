@@ -605,9 +605,11 @@ fn original_go_per_packet_successful_writes_match_native_admission_union() {
             buffered: false,
         };
         let mut admissions = crate::forward_timing::ForwardingAdmissions::new(&[packet]);
-        admissions.accepted_vp9(0, 0, 0);
+        // A T0 ceiling restricts only the top spatial component of each subscription.
+        let base_time = packet.temporal == Some(0);
+        admissions.accepted_vp9_mask(if base_time { 0b001 } else { 0 }, 0);
         if row["case"].as_str().unwrap() != "low_only" && row["phase"].as_u64().unwrap() == 0 {
-            admissions.accepted_vp9(2, 0, 0)
+            admissions.accepted_vp9_mask(if base_time { 0b111 } else { 0b011 }, 0)
         }
         assert_eq!(
             u64::from(admissions.write_counts()[0]),

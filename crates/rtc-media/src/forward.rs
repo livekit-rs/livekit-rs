@@ -887,7 +887,7 @@ impl MediaEngine {
                     }
                 }
             }
-            let mut svc_payloads: [Option<std::sync::Arc<[u8]>>; 3] = Default::default();
+            let mut svc_payloads: [Option<crate::svc::Vp9Payload>; 8] = Default::default();
 
             for &di in &up.subscribers {
                 let Some(d) = downs.get_mut(di) else { continue };
@@ -910,14 +910,14 @@ impl MediaEngine {
                     )
                 } else if let Some(svc) = svc {
                     let temporal_limit = d.forwarded_temporal_limit(up, d.max_spatial);
-                    let (verdict, cap, complete) = d.select_vp9_picture(
+                    let (verdict, mask, complete) = d.select_vp9_picture(
                         svc,
                         keyframe,
                         temporal_limit,
                         vp9_flags,
                         vp9_up_components,
                     );
-                    vp9_output = Some((cap, complete));
+                    vp9_output = Some((mask, complete));
                     verdict
                 } else if !is_video || configured_layers[spatial.clamp(0, 2) as usize] {
                     if let str0m::format::CodecExtra::Vp8(frame) = data.codec_extra {
@@ -1106,13 +1106,12 @@ impl MediaEngine {
                 if let Some(prepared) = &av1_prepared {
                     w = w.user_extension_value(prepared.descriptor.clone());
                 }
-                if let (Some(svc), Some((cap, complete))) = (svc, vp9_output) {
-                    let mut ends = svc.ends;
-                    for (index, end) in ends.iter_mut().enumerate() {
-                        if index as i32 > cap {
-                            *end = None;
-                        }
+                let payload = if let (Some(svc), Some((mask, complete))) = (svc, vp9_output) {
+                    let slot = &mut svc_payloads[usize::from(mask)];
+                    if slot.is_none() {
+                        *slot = svc.selected_payload(&data.data, mask);
                     }
+                    let Some(payload) = slot.as_ref() else { continue };
                     let dependencies = data
                         .ext_vals
                         .user_values
@@ -1125,26 +1124,17 @@ impl MediaEngine {
                         flexible: vp9_flexible,
                         predicted: vp9_predicted,
                         reference_diffs: vp9_references,
-                        ends,
+                        ends: payload.ends,
                         temporal: svc.temporal,
                         switching_up: vp9_up_components,
                         dependent: dependencies.map(|d| d.unwrap_or(false)),
-                        target_spatial: cap as u8,
+                        target_spatial: mask.ilog2() as u8,
                         complete,
                         keyframe,
                     });
-                }
-                let payload = if let Some(prepared) = &av1_prepared {
+                    payload.data.clone()
+                } else if let Some(prepared) = &av1_prepared {
                     prepared.payload.clone()
-                } else if let (Some(svc), Some((cap, _))) = (svc, vp9_output) {
-                    let slot = &mut svc_payloads[cap as usize];
-                    if slot.is_none() {
-                        *slot = svc.payload(&data.data, cap);
-                    }
-                    let Some(payload) = slot.as_ref() else {
-                        continue;
-                    };
-                    payload.clone()
                 } else {
                     data.data.clone()
                 };
@@ -1189,10 +1179,10 @@ impl MediaEngine {
                     // The send-side encoder reads the frame flag off the packet, which Go gets from
                     // the forwarding layer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence
                     // numbers inside its send stream, so the identity travels by RTP timestamp.
-                    let sent_layer = vp9_output.map_or(d.current, |(cap, _)| cap);
+                    let sent_layer = vp9_output.map_or(d.current, |(mask, _)| mask.ilog2() as i32);
                     t.note_fec_frame(mid, rtp_time.numer() as u32, keyframe, sent_layer);
-                    let reference = if let Some(svc) = svc {
-                        svc.ends.iter().position(Option::is_some).map(|s| s as i32)
+                    let reference = if svc.is_some() {
+                        vp9_output.map(|(mask, _)| mask.trailing_zeros() as i32)
                     } else if up.svc {
                         av1.as_ref()
                             .zip(av1_prepared.as_ref())
@@ -1237,8 +1227,8 @@ impl MediaEngine {
                     if let (Some(picture), Some(prepared)) = (&av1, &av1_prepared) {
                         forwarding_admissions
                             .accepted_av1(picture.packet_frames(), &prepared.input_frames);
-                    } else if let (Some(svc), Some((cap, _))) = (svc, vp9_output) {
-                        forwarding_admissions.accepted_vp9(cap, svc.temporal, spatial);
+                    } else if let Some((mask, _)) = vp9_output {
+                        forwarding_admissions.accepted_vp9_mask(mask, spatial);
                     } else {
                         forwarding_admissions.accepted(
                             retained_spatial,

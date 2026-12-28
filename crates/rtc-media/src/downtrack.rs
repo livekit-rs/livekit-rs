@@ -865,9 +865,9 @@ impl DownTrack {
         limit: u8,
         flags: [u8; 3],
         switching: [bool; 3],
-    ) -> (Forward, i32, bool) {
+    ) -> (Forward, u8, bool) {
         let resumed = self.current < 0;
-        let mut cap = -1;
+        let mut mask = 0;
         let mut complete = false;
         for (index, end) in picture.ends.iter().enumerate() {
             if end.is_none() {
@@ -883,19 +883,16 @@ impl DownTrack {
                 switching[index],
             );
             if selected {
-                cap = spatial;
+                mask |= 1 << index;
                 complete = marker || flags[index] & 0x80 != 0;
-            } else {
-                // The superframe writer can only retain a dependency prefix.
-                break;
             }
         }
-        let verdict = if cap < 0 {
+        let verdict = if mask == 0 {
             Forward::Drop
         } else {
             Forward::Send { resumed }
         };
-        (verdict, cap, complete)
+        (verdict, mask, complete)
     }
 
     /// Select a VP9 SVC picture with the pinned Go dependency rules: temporal
@@ -2089,17 +2086,28 @@ mod vp9_temporal_source_tests {
         d.current = 0;
         d.svc_temporal = 2;
         let flags = [0x4c, 0x4c, 0xcc];
-        let (_, cap, complete) = d.select_vp9_picture(picture, false, 0, flags, [false; 3]);
-        assert_eq!((cap, complete, d.svc_temporal), (0, true, 0));
-        assert_eq!(picture.payload(b"abcdefgh", cap).unwrap().as_ref(), b"ab");
+        let (_, mask, complete) = d.select_vp9_picture(picture, false, 0, flags, [false; 3]);
+        assert_eq!((mask, complete, d.svc_temporal), (1, true, 0));
+        assert_eq!(picture.selected_payload(b"abcdefgh", mask).unwrap().data.as_ref(), b"ab");
         let (next, _, _) = d.select_vp9_picture(picture, false, 0, flags, [false; 3]);
         assert_eq!(next, Forward::Drop);
 
         d.target = 2;
+        // S0T2 is rejected at T0. S1 has U+B and is non-predicted;
+        // it may switch both dimensions before S2 joins the same picture.
+        let (_, mask, marker) = d.select_vp9_picture(
+            picture, false, 2, [0x4c, 0x0c, 0x8c], [false, true, false],
+        );
+        assert_eq!((mask, marker, d.current, d.svc_temporal), (6, true, 2, 2));
+        let payload = picture.selected_payload(b"abcdefgh", mask).unwrap();
+        assert_eq!(payload.ends, [None, Some(3), Some(6)]);
+        assert_eq!(&payload.data[..6], b"cdefgh");
+        d.current = 0;
+        d.svc_temporal = 0;
         let base = crate::svc::Vp9Layers { ends: [Some(2), None, None], temporal: 0 };
         for (bits, expected) in [(0x0c, false), (0x8c, true)] {
-            let (_, cap, marker) = d.select_vp9_picture(base, true, 0, [bits, 0, 0], [false; 3]);
-            assert_eq!((cap, marker), (0, expected));
+            let (_, mask, marker) = d.select_vp9_picture(base, true, 0, [bits, 0, 0], [false; 3]);
+            assert_eq!((mask, marker), (1, expected));
         }
     }
 

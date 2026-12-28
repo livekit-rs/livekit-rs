@@ -51,24 +51,17 @@ impl ForwardingAdmissions {
             sample.layer = spatial;
         }
     }
-    /// VP9's fixed original selector is spatial-first lexicographic. This
-    /// separate predicate must not change AV1's exact selected-frame union.
-    pub(crate) fn accepted_vp9(&mut self, spatial_cap: i32, temporal_cap: u8, source_spatial: i32) {
+    /// Only count spatial components actually included in this subscriber's write.
+    pub(crate) fn accepted_vp9_mask(&mut self, mask: u8, source_spatial: i32) {
         for sample in &mut self.packets {
-            if !sample.classified {
-                continue;
-            }
             let spatial = sample.packet.spatial.map_or(source_spatial, i32::from);
-            if spatial > spatial_cap
-                || (spatial == spatial_cap
-                    && sample.packet.temporal.is_some_and(|t| t > temporal_cap))
-            {
-                continue;
+            if sample.classified && (0..3).contains(&spatial) && mask & (1 << spatial) != 0 {
+                sample.writes = sample.writes.saturating_add(1);
+                sample.layer = spatial;
             }
-            sample.writes = sample.writes.saturating_add(1);
-            sample.layer = spatial;
         }
     }
+
     /// AV1 DTI selection need not retain a spatial prefix. Count exactly the
     /// original DD frame IDs retained by this successful writer admission.
     pub(crate) fn accepted_av1(&mut self, packet_frames: &[Option<u16>], retained_frames: &[u16]) {
