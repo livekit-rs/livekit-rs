@@ -1042,15 +1042,25 @@ impl Http1Transaction for Client {
 
         // Loop to skip information status code headers (100 Continue, etc).
         loop {
+            // A high field limit should not allocate two full-size scratch arrays
+            // for every short response. Even an empty field needs "X:\n"; allow
+            // one extra slot for a partial field and keep small heads inline.
+            let header_slots = ctx.h1_max_headers.and_then(|limit| {
+                if limit <= DEFAULT_MAX_HEADERS {
+                    return Some(limit);
+                }
+                let slots = limit.min(buf.len() / 3 + 1);
+                (slots > DEFAULT_MAX_HEADERS).then_some(slots)
+            });
             let mut headers_indices: SmallVec<[MaybeUninit<HeaderIndices>; DEFAULT_MAX_HEADERS]> =
-                match ctx.h1_max_headers {
+                match header_slots {
                     Some(cap) => smallvec![MaybeUninit::uninit(); cap],
                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
                 };
             let (len, status, reason, version, headers_len) = {
                 let mut headers: SmallVec<
                     [MaybeUninit<httparse::Header<'_>>; DEFAULT_MAX_HEADERS],
-                > = match ctx.h1_max_headers {
+                > = match header_slots {
                     Some(cap) => smallvec![MaybeUninit::uninit(); cap],
                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
                 };

@@ -464,6 +464,9 @@ impl HttpsClient {
         // head before checking the limit. Use an exact HTTP/1 read buffer instead.
         const HEADER_BYTES: usize = 64 * 1024;
         builder
+            // Hyper defaults to 100 fields. Allow as many as fit in the
+            // byte budget, including LF-terminated empty fields ("X:\n").
+            .http1_max_headers(HEADER_BYTES / 3)
             .http1_read_buf_exact_size(HEADER_BYTES)
             .http2_max_header_list_size(HEADER_BYTES as u32 + 10 * 32)
             .pool_timer(TokioTimer::new())
@@ -705,6 +708,37 @@ mod tests {
             server.await.unwrap();
             assert_eq!(result.is_ok(), size <= 65536, "response head size {size}");
         }
+    }
+
+    #[tokio::test]
+    async fn webhook_reused_connection_checks_each_response_head() {
+        let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for fields in [
+                "X-Test: ok\r\n".repeat(120),
+                "X-Large: ".to_owned() + &"x".repeat(70000) + "\r\n",
+            ] {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let response = format!("HTTP/1.1 200 OK\r\n{fields}Content-Length: 0\r\n\r\n");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let first = client
+            .post(&url, HeaderMap::new(), Bytes::new())
+            .await
+            .unwrap();
+        assert_eq!(first.1.get_all("x-test").iter().count(), 120);
+        let second = client.post(&url, HeaderMap::new(), Bytes::new()).await;
+        server.await.unwrap();
+        assert!(
+            matches!(second, Err(HttpsError::Transport(ref detail)) if detail.contains("message head is too large"))
+        );
     }
 
     #[tokio::test]
