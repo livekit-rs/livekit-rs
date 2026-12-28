@@ -1256,17 +1256,23 @@ impl UpTrack {
         if elapsed < interval {
             return;
         }
+        // Go StreamTracker and DependencyDescriptorTracker publish new
+        // prices every window, but only signal a change in layer availability
+        // when a raw temporal cell starts or stops carrying traffic.
+        let availability_changed = |before: [u64; 4], after: [u64; 4]| {
+            before.map(|bps| bps != 0) != after.map(|bps| bps != 0)
+        };
         let stat = &mut self.stats[layer];
         if self.dd_bitrate_aggregated {
             let rates = std::mem::take(&mut stat.dd_window_bytes)
                 .map(|bytes| (bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64);
-            self.bitrate_report_pending |= stat.dd_bitrates != rates;
+            self.bitrate_report_pending |= availability_changed(stat.dd_bitrates, rates);
             stat.dd_bitrates = rates;
         } else {
             let rates = std::mem::take(&mut stat.window_bytes_t)
                 .map(|bytes| (bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64);
             let rate = (stat.window_bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
-            self.bitrate_report_pending |= stat.bitrate_bps != rate || stat.bitrate_bps_t != rates;
+            self.bitrate_report_pending |= availability_changed(stat.bitrate_bps_t, rates);
             stat.bitrate_bps = rate;
             stat.bitrate_bps_t = rates;
         }
@@ -1857,6 +1863,39 @@ mod svc_tests {
             Some(None)
         );
     }
+    #[test]
+    fn bitrate_availability_tracks_zero_crossings_not_rate_jitter() {
+        let now = Instant::now();
+        for dd in [false, true] {
+            let mut up = track(now);
+            up.svc = false;
+            up.configure_bitrate_reports(Default::default());
+            up.dd_bitrate_aggregated = dd;
+            up.bitrate_started_at[0] = Some(now);
+            for (second, bytes, changed) in [
+                (1, [100, 0, 0, 0], true),
+                (2, [150, 0, 0, 0], false),
+                (3, [100, 50, 0, 0], true),
+                (4, [150, 0, 0, 0], true),
+                (5, [0; 4], true),
+                (6, [0; 4], false),
+            ] {
+                let stat = &mut up.stats[0];
+                if dd {
+                    stat.dd_window_bytes = bytes;
+                } else {
+                    stat.window_bytes = bytes.iter().sum();
+                    stat.window_bytes_t = bytes;
+                }
+                let at = now + Duration::from_secs(second);
+                assert_eq!(up.advance_bitrate_reports(at), changed, "dd={dd} t={second}");
+                let stat = &up.stats[0];
+                let rates = if dd { stat.dd_bitrates } else { stat.bitrate_bps_t };
+                assert_eq!(rates, bytes.map(|n| n * 8));
+            }
+        }
+    }
+
     #[test]
     fn temporal_ceiling_survives_quiet_windows_until_the_source_changes() {
         let now = Instant::now();

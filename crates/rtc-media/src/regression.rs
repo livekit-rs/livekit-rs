@@ -2932,6 +2932,15 @@ fn probe_ping_refreshes_the_upgrade_after_spatial_lock_without_regranting() {
 
 #[test]
 fn receiver_ping_reprobes_after_settlement_without_an_extra_tick() {
+    check_receiver_reprobe(false);
+}
+
+#[test]
+fn receiver_catch_up_prices_live_usage_without_recommitting_an_unchanged_layer() {
+    check_receiver_reprobe(true);
+}
+
+fn check_receiver_reprobe(keep_base: bool) {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
     let mut cfg = e.cfg.rtc.congestion_control.clone();
@@ -2939,14 +2948,33 @@ fn receiver_ping_reprobes_after_settlement_without_an_extra_tick() {
     cfg.use_send_side_bwe_interceptor = false;
     // Keep the track deficient even at the initial 100 Mbps estimate.
     let ui = e.downs.get(di).unwrap().up;
-    e.ups.get_mut(ui).unwrap().layers[0].bitrate = 150_000_000;
+    let up = e.ups.get_mut(ui).unwrap();
+    if keep_base {
+        let down = e.downs.get_mut(di).unwrap();
+        down.max_spatial = 1;
+        down.current = 0;
+        let mut high = up.layers[0].clone();
+        high.spatial_layer = 1;
+        high.ssrc = 2;
+        up.layers[0].quality = rtc_core::model::VideoQuality::Low;
+        up.layers.push(high);
+        up.configure_bitrate_reports(Default::default());
+        up.record_bitrate_bytes(0, 0, 62_500, now);
+        up.record_bitrate_bytes(1, 0, 18_750_000, now);
+        up.advance_bitrate_reports(now + Duration::from_secs(1));
+    } else {
+        up.layers[0].bitrate = 150_000_000;
+    }
     let t = e.transports.get_mut(&tid).unwrap();
     t.send_side = None;
     t.remote_feedback = Some(crate::feedback::Feedback::new(&cfg, now));
     t.spec.allow_pause = true;
     t.allocator_deficient = true;
     t.allocator_ping_at = None;
-    e.allocate_transport(tid, now);
+    e.allocate_transport(tid, now + Duration::from_secs(1));
+    if keep_base {
+        assert_eq!(e.downs.get(di).unwrap().last_requested_bps, 500_000);
+    }
     let first = now + Duration::from_secs(4);
     e.probe_ping(first);
     let t = e.transports.get_mut(&tid).unwrap();
@@ -2955,7 +2983,20 @@ fn receiver_ping_reprobes_after_settlement_without_an_extra_tick() {
     let end = first + Duration::from_secs(5);
     t.remote_feedback.as_mut().unwrap().finish(&mut t.rtc, &[], false, end);
     let settled = end + Duration::from_secs(1);
+    if keep_base {
+        // Nine seconds since the first sample. The base now costs 700 kbps
+        // and the upgrade is still above the available capacity.
+        let up = e.ups.get_mut(ui).unwrap();
+        let at = now + Duration::from_secs(1);
+        up.record_bitrate_bytes(0, 0, 787_500, at);
+        up.record_bitrate_bytes(1, 0, 168_750_000, at);
+        up.advance_bitrate_reports(settled);
+    }
     e.probe_ping(settled);
+    if keep_base {
+        assert_eq!(e.transports[&tid].allocated_bps, 700_000);
+        assert_eq!(e.downs.get(di).unwrap().last_requested_bps, 500_000);
+    }
     let t = &e.transports[&tid];
     assert!(t.allocator_deficient);
     assert_eq!(t.probe_counters().0, 2, "next attempt on the settlement ping");

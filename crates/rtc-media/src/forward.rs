@@ -2594,7 +2594,14 @@ impl MediaEngine {
                     && ups.get(d.up).is_some_and(|up| {
                         plan.commit_dry_target(k, &tracks[k], d.current_layer(up))
                     });
-                d.last_grant = plan.grant(k);
+                let grant = plan.grant(k);
+                // Go AllocateNextHigher updates lastAllocation only on a
+                // successful transition. Live rates still price the whole
+                // plan, but cannot replace an untouched track's fallback.
+                if use_current && grant == d.last_grant {
+                    continue;
+                }
+                d.last_grant = grant;
                 let deficient = allocator::is_deficient(&tracks[k], d.last_grant);
                 d.rtx_deficient = !hold && deficient;
                 d.last_requested_bps = if dry { 0 } else { tracks[k].cost(d.last_grant) };
