@@ -147,6 +147,7 @@ fn params(identity: &str, protocol: i32, single_pc: bool) -> JoinParams {
         subscriber_allow_pause: None,
         reconnect: false,
         reconnect_reason: 0,
+        candidate_protocol: Default::default(),
         last_pong_timestamp: 0,
         participant_sid: None,
         add_tracks: vec![],

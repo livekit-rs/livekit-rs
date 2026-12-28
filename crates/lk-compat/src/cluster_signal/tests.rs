@@ -155,6 +155,45 @@ fn fixed_start_session_round_trip_keeps_permissions_metadata_reconnect_and_offer
     assert_eq!(restored.grants.expires_at, params.grants.expires_at);
 }
 
+#[test]
+fn start_session_carries_the_candidate_protocol_and_a_nameless_number_lowers_to_none() {
+    // Go hands the preference to the owning node as `StartSession.candidate_protocol`
+    // (`routing/interfaces.go:282`) and reads it back with a raw cast (`:326`). `CandidateProtocol`
+    // and `ICECandidateType` share numbering (UDP/NONE, TCP, TLS — the comment at
+    // `roommanager.go:1249`), so the wire number *is* the engine preference, and a number this
+    // server cannot name renders as no preference through `supportedCandidateProtocol`
+    // (`roommanager.go:1261-1270`) rather than becoming a fourth state.
+    for (preference, number) in [
+        (rtc_core::transport_fallback::IcePreference::Any, 0),
+        (rtc_core::transport_fallback::IcePreference::Tcp, 1),
+        (rtc_core::transport_fallback::IcePreference::Tls, 2),
+    ] {
+        let mut params = join("carry-room", "participant");
+        params.candidate_protocol = preference;
+        let start = codec::start_session(&params, vec![]).unwrap();
+        assert_eq!(
+            start.candidate_protocol, number,
+            "{preference:?} must reach field 28 as its shared enum number"
+        );
+        assert_eq!(
+            codec::join_params(&start)
+                .unwrap()
+                .candidate_protocol,
+            preference
+        );
+    }
+    let params = join("carry-room", "participant");
+    let mut start = codec::start_session(&params, vec![]).unwrap();
+    start.candidate_protocol = 9;
+    assert_eq!(
+        codec::join_params(&start)
+            .unwrap()
+            .candidate_protocol,
+        rtc_core::transport_fallback::IcePreference::Any,
+        "a newer peer's unnamed number cannot select a transport here"
+    );
+}
+
 /// Full component integration against one explicitly supplied Redis. No process
 /// is launched; coordinator owns the fixture. Nodes/rooms use unique IDs, no
 /// fixture-wide deletion is permitted. Production binary+Go paired tests remain

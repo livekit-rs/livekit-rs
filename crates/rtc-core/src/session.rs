@@ -195,6 +195,10 @@ pub struct JoinParams {
     /// `/rtc/v1` or any `join_request`: one peer connection, client always offers.
     pub single_pc: bool,
     pub disable_ice_lite: bool,
+    /// Go `ParticipantParams.CandidateProtocol` (`roommanager.go:567`): the raw client preference from
+    /// the `candidate_protocol` query or `connection_settings` (`rtcservice.go:261/293`), lowered to
+    /// what this node supports wherever it is used (`roommanager.go:1261-1270`).
+    pub candidate_protocol: crate::transport_fallback::IcePreference,
     pub subscriber_allow_pause: Option<bool>,
     pub reconnect: bool,
     pub reconnect_reason: i32,

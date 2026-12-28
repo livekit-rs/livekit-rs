@@ -159,6 +159,7 @@ pub(crate) struct Participant {
     pub media_recovery_epoch: u64,
     pub signal_rtt_ms: u32,
     pub fallback: crate::transport_fallback::TransportFallback,
+    pub candidate_protocol: crate::transport_fallback::IcePreference,
     pub media_rtt: super::media_rtt::MediaRtt,
     /// `simulate disconnect_signal_on_resume`: drop the next resumed signal.
     pub disconnect_on_resume: bool,

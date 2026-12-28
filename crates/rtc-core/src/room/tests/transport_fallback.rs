@@ -112,7 +112,7 @@ fn actual_room_disabled_fallback_or_stale_signal_does_not_change_native_candidat
 }
 
 #[test]
-fn client_short_failure_preserves_original_resume_snapshot_then_restores_cached_preference() {
+fn client_short_failure_is_reflected_in_the_same_resume_response() {
     for reason in [2, 3] {
         let (mut room, now) = room();
         let joined = room.join(params("client-short", 16, false), now).unwrap();
@@ -139,7 +139,9 @@ fn client_short_failure_preserves_original_resume_snapshot_then_restores_cached_
                 .resumed
         );
         let effects = room.take_effects();
-        assert!(signals_to(&effects,&joined.sid).iter().any(|event|matches!(event,SignalEvent::Reconnect(info) if info.ice_preference==IcePreference::Any && info.ice_servers_preference==IcePreference::Any)));
+        assert!(signals_to(&effects, &joined.sid).iter().any(|event| matches!(
+            event, SignalEvent::Reconnect(info) if info.ice_preference == IcePreference::Tcp && info.ice_servers_preference == IcePreference::Tcp
+        )));
         let preferences = effects
             .iter()
             .filter_map(|effect| match effect {
@@ -155,8 +157,8 @@ fn client_short_failure_preserves_original_resume_snapshot_then_restores_cached_
         );
         assert_eq!(
             preferences.last(),
-            Some(&IcePreference::Any),
-            "fixed caller restores earlier cached snapshot before ICE restart"
+            Some(&IcePreference::Tcp),
+            "the ICE restart must keep the newly learned preference"
         );
     }
 }
@@ -453,4 +455,163 @@ fn a_node_without_an_ice_tcp_listener_never_steps_the_ladder_onto_tcp() {
             );
         }
     }
+}
+
+#[test]
+fn client_candidate_preference_seeds_both_pcs_and_suppresses_fast_publish() {
+    // Go lowers the request (`roommanager.go:1261-1270`), resolves it against the cache
+    // (`:1246-1258`) and applies the result to both peer connections
+    // (`transportmanager.go:962-967`), while `createJoinResponseLocked` (`room.go:1090-1118`)
+    // withholds fast publish whenever either preference is not `ICT_NONE`. The participant keeps the
+    // raw value (`roommanager.go:567`), which is what a later resume falls back to.
+    for (want, turns, expected) in [
+        (IcePreference::Any, false, IcePreference::Any),
+        (IcePreference::Tcp, false, IcePreference::Tcp),
+        (IcePreference::Tls, false, IcePreference::Tcp),
+        (IcePreference::Tls, true, IcePreference::Tls),
+    ] {
+        let (mut room, now) = room();
+        let policy = Arc::make_mut(&mut room.policy);
+        policy.transport_fallback.turns_enabled = turns;
+        let mut request = params("pref", 16, false);
+        request.grants.video.can_publish = Some(true);
+        request.candidate_protocol = want;
+        let joined = room.join(request, now).unwrap();
+        let effects = room.take_effects();
+        let specs: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Media(MediaCommand::CreateTransport(spec))
+                    if spec.participant == joined.sid =>
+                {
+                    Some(spec)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            specs.len(),
+            2,
+            "a protocol-16 join is publisher plus subscriber"
+        );
+        assert!(
+            specs.iter().all(|spec| spec.ice_preference == expected),
+            "both PCs are configured with the resolved preference for {want:?}"
+        );
+        let events = signals_to(&effects, &joined.sid);
+        let join = events
+            .iter()
+            .find_map(|event| match event {
+                SignalEvent::Join(info) => Some(info),
+                _ => None,
+            })
+            .expect("join response");
+        assert_eq!(join.ice_preference, expected);
+        assert_eq!(
+            join.fast_publish,
+            expected == IcePreference::Any,
+            "a preference in force cannot fast-publish ahead of the answer that carries it"
+        );
+        assert_eq!(
+            room.participants[&joined.sid].candidate_protocol, want,
+            "the stored join value is the raw request, never the lowered one"
+        );
+    }
+}
+
+#[test]
+fn resume_preference_follows_the_request_and_otherwise_the_join_value() {
+    // Go `resumeICE` (`roommanager.go:1240-1243`) = `getIceConfig(cache,
+    // resumeCandidateProtocol(supported(requested), joined))`. A resume that omits the preference
+    // keeps the one the participant joined with; a resume that names one wins even when it is
+    // weaker; and an unsupported name is lowered *before* the merge, so it cannot resurrect a
+    // preference the node stopped offering.
+    use crate::transport_fallback::IcePreference::{Any, Tcp, Tls};
+    for (joined_with, requested, turns, expected) in [
+        (Tls, Any, true, Tls),
+        (Tls, Any, false, Tcp),
+        (Tcp, Tls, true, Tls),
+        (Tls, Tcp, true, Tcp),
+        (Tcp, Tls, false, Tcp),
+    ] {
+        let (mut room, now) = room();
+        let policy = Arc::make_mut(&mut room.policy);
+        policy.transport_fallback.turns_enabled = turns;
+        let mut first = params("resume-pref", 16, false);
+        first.candidate_protocol = joined_with;
+        let joined = room.join(first, now).unwrap();
+        room.take_effects();
+        let mut resume = params("resume-pref", 16, false);
+        resume.reconnect = true;
+        resume.participant_sid = Some(joined.sid.clone());
+        resume.candidate_protocol = requested;
+        assert!(
+            room.join(resume, now + Duration::from_millis(1))
+                .unwrap()
+                .resumed
+        );
+        let effects = room.take_effects();
+        let events = signals_to(&effects, &joined.sid);
+        let info = events
+            .iter()
+            .find_map(|event| match event {
+                SignalEvent::Reconnect(info) => Some(info),
+                _ => None,
+            })
+            .expect("resume answers with one ICE preference");
+        assert_eq!(
+            info.ice_preference, expected,
+            "joined {joined_with:?} requested {requested:?} turns {turns}"
+        );
+        assert!(
+            !effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Media(MediaCommand::CreateTransport(spec)) if spec.participant == joined.sid
+            )),
+            "a resume restarts ICE on the existing peer connections instead of recreating them"
+        );
+        assert_eq!(
+            room.participants[&joined.sid].fallback.preference, expected,
+            "the transport state carries the preference the client was told"
+        );
+        assert_eq!(
+            room.participants[&joined.sid].candidate_protocol, joined_with,
+            "a resume never rewrites the value the participant joined with"
+        );
+    }
+}
+
+#[test]
+fn unsupported_client_preference_still_reaches_a_stronger_learned_cache() {
+    // Go `getIceConfig` compares the *lowered* client value with `<=` against the cached row
+    // learned TCP fallback survives the join unchanged and still configures both PCs.
+    let (mut room, now) = room();
+    let key = room.key.clone();
+    let policy = room.policy.clone();
+    policy
+        .transport_fallback
+        .remember(&key, &Identity::from("pref"), IcePreference::Tcp, now);
+    let mut request = params("pref", 16, false);
+    request.candidate_protocol = IcePreference::Tls;
+    let joined = room.join(request, now).unwrap();
+    let effects = room.take_effects();
+    let events = signals_to(&effects, &joined.sid);
+    let join = events
+        .iter()
+        .find_map(|event| match event {
+            SignalEvent::Join(info) => Some(info),
+            _ => None,
+        })
+        .expect("join response");
+    assert_eq!(
+        join.ice_preference,
+        IcePreference::Tcp,
+        "the cache is stronger than what the request could be lowered to"
+    );
+    assert!(!join.fast_publish);
+    assert_eq!(
+        room.participants[&joined.sid].candidate_protocol,
+        IcePreference::Tls,
+        "the raw TLS request is kept for a later resume even though it was not honoured"
+    );
 }

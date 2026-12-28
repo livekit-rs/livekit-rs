@@ -11,6 +11,7 @@ use lk_protocol::livekit as pb;
 use prost::Message as _;
 use rtc_core::ids::*;
 use rtc_core::permission::Grants;
+use rtc_core::transport_fallback::IcePreference;
 use rtc_core::session::{AddTrack, ClientMeta, JoinParams, SimulcastCodecRequest};
 
 use crate::convert;
@@ -74,6 +75,27 @@ fn opt_bool(s: Option<&String>) -> Option<bool> {
     s.map(|s| s == "1" || s == "true")
 }
 
+/// Go `livekit.CandidateProtocol_value[strings.ToUpper(query.Get("candidate_protocol"))]`
+/// (`rtcservice.go:261-263`): the enum renders as UDP/TCP/TLS, and a value outside that set — empty
+/// or not — leaves `ParticipantInit` at the zero `UDP`, i.e. no preference.
+fn candidate_protocol_by_name(value: &str) -> IcePreference {
+    match value.to_uppercase().as_str() {
+        "TCP" => IcePreference::Tcp,
+        "TLS" => IcePreference::Tls,
+        _ => IcePreference::Any,
+    }
+}
+
+/// Go `livekit.CandidateProtocol_name[int32(cs.CandidateProtocol)] != ""` (`rtcservice.go:293-295`):
+/// an out-of-range number is ignored rather than adopted, again reading as the zero UDP.
+pub(crate) fn candidate_protocol_by_number(value: i32) -> IcePreference {
+    match value {
+        1 => IcePreference::Tcp,
+        2 => IcePreference::Tls,
+        _ => IcePreference::Any,
+    }
+}
+
 /// Build join params. `v1` requires `join_request`; its presence on either path
 /// switches to single peer connection. No limit is consulted here: the emptiness clauses of
 /// `ValidateConnectRequest` (`utils.go:387`/`:402`) run before the override merge, and every size or
@@ -103,6 +125,7 @@ pub fn parse_join(
     let auto_subscribe_data_track;
     let adaptive_stream;
     let disable_ice_lite;
+    let candidate_protocol;
     let subscriber_allow_pause;
     let reconnect;
     let reconnect_reason;
@@ -124,6 +147,7 @@ pub fn parse_join(
         adaptive_stream = cs.adaptive_stream;
         subscriber_allow_pause = cs.subscriber_allow_pause;
         disable_ice_lite = cs.disable_ice_lite;
+        candidate_protocol = candidate_protocol_by_number(cs.candidate_protocol);
         auto_subscribe_data_track = cs.auto_subscribe_data_track.unwrap_or(false);
         metadata = jr.metadata.clone();
         attributes = jr
@@ -152,6 +176,11 @@ pub fn parse_join(
         auto_subscribe_data_track = bool_value(query.get("auto_subscribe_data_track"));
         adaptive_stream = bool_value(query.get("adaptive_stream"));
         disable_ice_lite = bool_value(query.get("disable_ice_lite"));
+        candidate_protocol = query
+            .get("candidate_protocol")
+            .map_or(IcePreference::Any, |value| {
+                candidate_protocol_by_name(value)
+            });
         subscriber_allow_pause = opt_bool(query.get("subscriber_allow_pause"));
         reconnect = bool_value(query.get("reconnect"));
         reconnect_reason = query
@@ -247,6 +276,7 @@ pub fn parse_join(
         adaptive_stream,
         single_pc,
         disable_ice_lite,
+        candidate_protocol,
         subscriber_allow_pause,
         reconnect,
         reconnect_reason,
@@ -784,6 +814,67 @@ mod connect_gate_tests {
             ..Default::default()
         };
         (cfg, grants)
+    }
+
+    #[test]
+    fn candidate_protocol_ingress_reads_only_the_two_go_branches() {
+        // Go prices the preference in exactly two mutually exclusive places: the uppercase *name*
+        // lookup of the query parameter (`rtcservice.go:261-263`, inside the no-join-request branch)
+        // and the numeric `connection_settings` field gated on the enum name map (`:293-295`, inside
+        // the join-request branch). Each branch ignores what the other accepts: a digit is not a
+        // name, and a number outside the enum has no name.
+        let (_, grants) = all_over();
+        for (value, expected) in [
+            ("tcp", IcePreference::Tcp),
+            ("TLS", IcePreference::Tls),
+            ("UDP", IcePreference::Any),
+            ("1", IcePreference::Any),
+            ("2", IcePreference::Any),
+            ("bogus", IcePreference::Any),
+        ] {
+            let mut query = HashMap::new();
+            query.insert("candidate_protocol".to_string(), value.to_string());
+            assert_eq!(
+                joined(grants.clone(), query, false).candidate_protocol,
+                expected,
+                "query candidate_protocol={value}"
+            );
+        }
+        // An absent parameter takes the zero value too (`rtcservice.go:261`), because the map lookup
+        // of the empty name fails.
+        assert_eq!(
+            joined(grants.clone(), HashMap::new(), false).candidate_protocol,
+            IcePreference::Any
+        );
+        for (number, expected) in [
+            (0, IcePreference::Any),
+            (1, IcePreference::Tcp),
+            (2, IcePreference::Tls),
+            (7, IcePreference::Any),
+            (-1, IcePreference::Any),
+        ] {
+            let jr = pb::JoinRequest {
+                connection_settings: Some(pb::ConnectionSettings {
+                    candidate_protocol: number,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let wrapped = pb::WrappedJoinRequest {
+                join_request: jr.encode_to_vec(),
+                ..Default::default()
+            };
+            let mut query = HashMap::new();
+            query.insert(
+                "join_request".to_string(),
+                base64::engine::general_purpose::URL_SAFE.encode(wrapped.encode_to_vec()),
+            );
+            assert_eq!(
+                joined(grants.clone(), query, true).candidate_protocol,
+                expected,
+                "connection_settings.candidate_protocol={number}"
+            );
+        }
     }
 
     #[test]

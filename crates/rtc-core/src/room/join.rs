@@ -162,11 +162,15 @@ impl Room {
             media_recovery_epoch: 0,
             signal_rtt_ms: 0,
             fallback: crate::transport_fallback::TransportFallback::new(
-                self.policy
-                    .transport_fallback
-                    .cached(&self.key, &params.identity, now),
+                self.policy.transport_fallback.resolve(
+                    self.policy
+                        .transport_fallback
+                        .cached(&self.key, &params.identity, now),
+                    params.candidate_protocol,
+                ),
                 now,
             ),
+            candidate_protocol: params.candidate_protocol,
             media_rtt: super::media_rtt::MediaRtt::new(now),
             disconnect_on_resume: false,
             last_probe: None,
@@ -240,7 +244,9 @@ impl Room {
             subscriber_primary,
             sif_trailer,
             enabled_publish_codecs,
-            fast_publish: can_publish,
+            fast_publish: can_publish
+                && self.participants[&sid].fallback.preference
+                    == crate::transport_fallback::IcePreference::Any,
             ping_interval_s: PING_INTERVAL_S,
             ping_timeout_s: PING_TIMEOUT_S,
         };
@@ -308,22 +314,6 @@ impl Room {
         params: JoinParams,
         now: Instant,
     ) -> Result<Joined, JoinError> {
-        // RoomManager captures these before HandleClientReconnect changes the
-        // live ICE policy. Preserve both source response and restart snapshots.
-        let cached_preference = self
-            .participants
-            .get(sid)
-            .map(|p| {
-                self.policy
-                    .transport_fallback
-                    .cached(&self.key, &p.info.identity, now)
-            })
-            .unwrap_or_default();
-        let response_preference = self
-            .participants
-            .get(sid)
-            .map(|p| p.fallback.preference)
-            .unwrap_or_default();
         let (old_generation, last_signal_at, capabilities, drop_signal) = {
             let Some(p) = self.participants.get_mut(sid) else {
                 return Err(JoinError::ReconnectStateMismatch);
@@ -388,6 +378,31 @@ impl Room {
                 participant: sid.clone(),
             });
         }
+        // Room.ResumeParticipant resolves ICE after HandleClientReconnect so the
+        // response includes any fallback learned from this very failure.
+        let cached_preference = self
+            .participants
+            .get(sid)
+            .map(|p| {
+                let policy = &self.policy.transport_fallback;
+                let requested = policy.supported(params.candidate_protocol);
+                policy.resolve(
+                    policy.cached(&self.key, &p.info.identity, now),
+                    crate::transport_fallback::FallbackPolicy::resume_preference(
+                        requested,
+                        p.candidate_protocol,
+                    ),
+                )
+            })
+            .unwrap_or_default();
+        self.participants
+            .get_mut(sid)
+            .expect("resume participant")
+            .fallback
+            .resume(cached_preference, now);
+        // Explicit client preferences do not populate the learned fallback cache.
+        self.apply_ice_preference(sid, false, now);
+
         let last_message_seq = self
             .participants
             .get(sid)
@@ -397,7 +412,7 @@ impl Room {
             sid,
             SignalEvent::Reconnect(ReconnectInfo {
                 last_message_seq,
-                ice_preference: response_preference,
+                ice_preference: cached_preference,
                 ice_servers_preference: cached_preference,
             }),
         );
@@ -471,14 +486,6 @@ impl Room {
         // which is the same asymmetry the join response has (`:1051-1057`).
         let room = self.published_room();
         self.signal(sid, SignalEvent::RoomUpdate(room));
-
-        let restore_changed = {
-            let p = self.participants.get_mut(sid).expect("resume participant");
-            let changed = p.fallback.preference != cached_preference;
-            p.fallback.resume(cached_preference, now);
-            changed
-        };
-        self.apply_ice_preference(sid, restore_changed, now);
 
         // Dual PC: the server restarts ICE on the subscriber transport. Single PC:
         // the client sends an ICE-restart offer.

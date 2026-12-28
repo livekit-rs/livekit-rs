@@ -4,8 +4,19 @@ use rtc_core::{
     ids::{Identity, ParticipantSid, ProjectId, RoomKey},
     permission::Grants,
     session::JoinParams,
+    transport_fallback::IcePreference,
 };
 use serde_json::json;
+
+/// `livekit.CandidateProtocol` and the engine preference share numbering (UDP=0, TCP=1, TLS=2), as
+/// the Go comment at `roommanager.go:1249` states for `ICECandidateType`.
+fn preference_to_number(preference: IcePreference) -> i32 {
+    match preference {
+        IcePreference::Any => 0,
+        IcePreference::Tcp => 1,
+        IcePreference::Tls => 2,
+    }
+}
 
 pub(crate) fn start_session(
     params: &JoinParams,
@@ -40,6 +51,9 @@ pub(crate) fn start_session(
         last_pong_timestamp: params.last_pong_timestamp,
         subscriber_allow_pause: params.subscriber_allow_pause,
         disable_ice_lite: params.disable_ice_lite,
+        // Go `ParticipantInit.ToStartSession` (`routing/interfaces.go:282`) carries the raw join
+        // preference across nodes; `ToParticipantInit` (`:326`) reads it back unfiltered.
+        candidate_protocol: preference_to_number(params.candidate_protocol),
         create_room: Some(crate::room_control::signal_create_request(params)),
         add_track_requests: tracks,
         publisher_offer: params
@@ -101,6 +115,12 @@ pub(crate) fn join_params(start: &pb::StartSession) -> Result<JoinParams, RpcErr
         adaptive_stream: start.adaptive_stream,
         single_pc: start.use_single_peer_connection,
         disable_ice_lite: start.disable_ice_lite,
+        // Go casts the wire number straight into `CandidateProtocol` (`routing/interfaces.go:326`);
+        // an out-of-range number lowers to "no preference" in `supportedCandidateProtocol`
+        // (`roommanager.go:1261-1270`), which is what the shared decoder reports.
+        candidate_protocol: crate::signal::params::candidate_protocol_by_number(
+            start.candidate_protocol,
+        ),
         subscriber_allow_pause: start.subscriber_allow_pause,
         reconnect: start.reconnect,
         reconnect_reason: start.reconnect_reason,
