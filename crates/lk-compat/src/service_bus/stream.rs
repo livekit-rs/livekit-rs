@@ -997,7 +997,7 @@ pub async fn register_stream<
                                     let (send,recv)=oneshot::channel();
                                     lock(&claims).insert(value.request_id.clone(),send);
                                     let _waiter=ClaimWaiter{claims:claims.clone(),id:value.request_id.clone()};
-                                    bus.publish(&channels::claim_request(&spec.service,&header.remote_id),&pb::ClaimRequest{request_id:value.request_id.clone(),server_id:server.clone(),affinity:score,handling:false}).await?;
+                                    bus.publish(&channels::claim_request(&spec.service,&header.remote_id),&pb::ClaimRequest{request_id:value.request_id.clone(),server_id:server.clone(),affinity:score}).await?;
                                     let grant=recv.await.map_err(|_|closed())?;
                                     if grant.server_id!=server{return Ok(());}
                                 }

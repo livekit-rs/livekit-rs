@@ -676,7 +676,6 @@ impl RpcClient {
             multi: false,
             raw_request: raw,
             metadata: options.metadata.clone().into_iter().collect(),
-            skip_claim: spec.queue,
             ..Default::default()
         };
         self.bus.publish(&spec.request_channel(), &request).await?;
@@ -730,18 +729,16 @@ impl RpcClient {
                     }
                 }
             };
-            if !selected.handling {
-                let grant = pb::ClaimResponse {
-                    request_id: id.into(),
-                    server_id: selected.server,
-                };
-                let claim_channel = spec.claim_channel();
-                tokio::select! {
-                    biased;
-                    _=tokio::time::sleep_until(deadline.into())=>return Err(RpcError::timed_out()),
-                    granted=self.bus.publish(&claim_channel, &grant)=>granted?,
-                };
-            }
+            let grant = pb::ClaimResponse {
+                request_id: id.into(),
+                server_id: selected.server,
+            };
+            let claim_channel = spec.claim_channel();
+            tokio::select! {
+                biased;
+                _=tokio::time::sleep_until(deadline.into())=>return Err(RpcError::timed_out()),
+                granted=self.bus.publish(&claim_channel, &grant)=>granted?,
+            };
         }
         loop {
             let bytes = if self.bus.is_local() {
@@ -786,9 +783,21 @@ impl Drop for RpcClient {
     }
 }
 
+// A per-request inbox carries both bids and replies on the same RES channel.
+fn answer_channel(
+    service: &str,
+    request: &pb::Request,
+    shared: fn(&str, &str) -> channels::Channel,
+) -> channels::Channel {
+    if request.per_request_reply {
+        channels::response(service, &format!("{}.{}", request.client_id, request.request_id))
+    } else {
+        shared(service, &request.client_id)
+    }
+}
+
 pub(crate) struct Selected {
     pub(crate) server: String,
-    handling: bool,
 }
 #[derive(Default)]
 pub(crate) struct SelectionState {
@@ -804,12 +813,6 @@ impl SelectionState {
         claim: pb::ClaimRequest,
         options: SelectionOptions,
     ) -> Option<Selected> {
-        if claim.handling {
-            return Some(Selected {
-                server: claim.server_id,
-                handling: true,
-            });
-        }
         self.claims += 1;
         if options.minimum_affinity <= 0.0 || claim.affinity >= options.minimum_affinity {
             self.has_eligible = true;
@@ -818,7 +821,6 @@ impl SelectionState {
             {
                 return Some(Selected {
                     server: claim.server_id,
-                    handling: false,
                 });
             }
             if claim.affinity > self.affinity {
@@ -830,10 +832,7 @@ impl SelectionState {
     }
     pub(crate) fn finish(self) -> Result<Selected, RpcError> {
         if let Some(server) = self.best {
-            return Ok(Selected {
-                server,
-                handling: false,
-            });
+            return Ok(Selected { server });
         }
         if let Some(error) = self.remote_error {
             return Err(error);
@@ -861,6 +860,7 @@ pub struct RequestContext {
 pub struct ServerLimits {
     pub concurrent: usize,
     pub max_request_duration: Duration,
+    /// Retained for source compatibility. Queue callers now negotiate no_claim on the wire.
     pub allow_skip_claim: bool,
 }
 
@@ -1614,46 +1614,41 @@ impl ServerRun {
         let deadline = received_at + remaining;
         let body = async {
             (self.validate)(&request.raw_request)?;
-            if self.spec.require_claim {
+            // Only a queue broker has already chosen one server. Fanout still
+            // needs the caller's grant, even if a caller sets no_claim.
+            if self.spec.require_claim && !(self.spec.queue && request.no_claim) {
                 let affinity = (self.affinity)(&request.raw_request);
                 if affinity < 0.0 {
                     return Ok(None);
                 }
-                let handling =
-                    self.spec.queue && request.skip_claim && self.limits.allow_skip_claim;
                 let (tx, rx) = oneshot::channel();
-                let _guard = if !handling {
+                let _guard = {
                     let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
                     if claims.contains_key(&request.request_id) {
                         return Ok(None);
                     }
                     claims.insert(request.request_id.clone(), tx);
-                    Some(ClaimGuard {
+                    ClaimGuard {
                         claims: self.claims.clone(),
                         id: request.request_id.clone(),
-                    })
-                } else {
-                    None
+                    }
                 };
                 self.bus
                     .publish(
-                        &channels::claim_request(&self.spec.service, &request.client_id),
+                        &answer_channel(&self.spec.service, &request, channels::claim_request),
                         &pb::ClaimRequest {
                             request_id: request.request_id.clone(),
                             server_id: self.server_id(),
                             affinity,
-                            handling,
                         },
                     )
                     .await?;
-                if !handling {
-                    let grant = rx.await.map_err(|_| {
-                        RpcError::new("canceled", "server is closed")
-                            .with_origin(RpcErrorOrigin::Closed)
-                    })?;
-                    if grant.server_id != self.server_id() {
-                        return Ok(None);
-                    }
+                let grant = rx.await.map_err(|_| {
+                    RpcError::new("canceled", "server is closed")
+                        .with_origin(RpcErrorOrigin::Closed)
+                })?;
+                if grant.server_id != self.server_id() {
+                    return Ok(None);
                 }
             }
             let ctx = RequestContext {
@@ -1717,7 +1712,7 @@ impl ServerRun {
             }
         };
         let body = response_provenance::encode_response_body(&response, &details);
-        let channel = channels::response(&self.spec.service, &request.client_id);
+        let channel = answer_channel(&self.spec.service, request, channels::response);
         let encoded = wire::encode_raw::<pb::Response>(
             &body,
             &channel.local,

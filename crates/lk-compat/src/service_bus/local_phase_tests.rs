@@ -295,7 +295,6 @@ async fn legal_claim_unknown_selects_actual_client_and_emits_real_grant() {
             request_id: request.request_id.clone(),
             server_id: "wire-observer".into(),
             affinity: 1.0,
-            handling: false,
         },
         true,
     )
@@ -675,4 +674,77 @@ async fn persistent_local_response_root_wrongkind_preserves_original_any_childre
     compare_source_legal("consumer-internal.Response");
     requests.unsubscribe(&spec.request_channel()).await.unwrap();
     client.close_and_wait().await;
+}
+
+#[tokio::test]
+async fn per_request_reply_routes_bids_and_results_and_skips_only_queue_claims() {
+    for (queue, no_claim) in [(true, true), (true, false), (false, true)] {
+        let local = local();
+        let bus = RpcBus::from(local.clone());
+        let mut spec = spec();
+        spec.queue = queue;
+        let server = RpcServer::register_with_raw(
+            local.clone(),
+            spec.clone(),
+            ServerLimits {
+                concurrent: 1,
+                max_request_duration: Duration::from_secs(3),
+                allow_skip_claim: false,
+            },
+            |_, req: RawRequest<lk_protocol::livekit::AgentDispatch>| async move { Ok(req.message) },
+            None,
+        )
+        .await
+        .unwrap();
+        let inbox = channels::response(&spec.service, "client.req");
+        // The shared inbox carries two protobuf types. Read the raw envelopes.
+        let mut replies = local.subscribe(&inbox, false).await;
+        let request = pb::Request {
+            request_id: "req".into(),
+            client_id: "client".into(),
+            sent_at: unix_ns(),
+            expiry: unix_ns() + 3_000_000_000,
+            no_claim,
+            per_request_reply: true,
+            raw_request: lk_protocol::livekit::AgentDispatch {
+                id: "AD_reply".into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        };
+        bus.publish(&spec.request_channel(), &request)
+            .await
+            .unwrap();
+        if !(queue && no_claim) {
+            let bytes = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let bid = wire::decode::<pb::ClaimRequest>(&bytes, bus.limits().wire)
+                .unwrap()
+                .message;
+            assert_eq!(bid.request_id, request.request_id);
+            bus.publish(
+                &spec.claim_channel(),
+                &pb::ClaimResponse {
+                    request_id: bid.request_id,
+                    server_id: bid.server_id,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let bytes = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = received_response(&bytes, bus.limits().wire)
+            .unwrap()
+            .message;
+        assert_eq!(reply.request_id, request.request_id);
+        assert_eq!(reply.raw_response, request.raw_request);
+        replies.unsubscribe(&inbox).await.unwrap();
+        server.shutdown().await;
+    }
 }

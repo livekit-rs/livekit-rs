@@ -391,7 +391,7 @@ async fn claimed_profile(short: bool, terminal: bool) {
     }
     for row in &workers {
         assert!(
-            !row.skip_claim,
+            !row.no_claim && !row.per_request_reply,
             "fixture requires real claim/grant, never skip-claim handling"
         );
         assert!(

@@ -37,7 +37,7 @@ fn selection_preserves_best_bid_minimum_early_error_and_empty_outcomes() {
 }
 
 #[test]
-fn selection_max_first_handling_and_zero_affinity_match_fixed_go() {
+fn selection_max_first_and_zero_affinity_match_fixed_go() {
     let mut state = SelectionState::default();
     let picked = state
         .claim(
@@ -49,7 +49,6 @@ fn selection_max_first_handling_and_zero_affinity_match_fixed_go() {
         )
         .unwrap();
     assert_eq!(picked.server, "max");
-    assert!(!picked.handling);
     let picked = SelectionState::default()
         .claim(
             claim("first", 0.01),
@@ -60,16 +59,6 @@ fn selection_max_first_handling_and_zero_affinity_match_fixed_go() {
         )
         .unwrap();
     assert_eq!(picked.server, "first");
-    let picked = SelectionState::default()
-        .claim(
-            pb::ClaimRequest {
-                handling: true,
-                ..claim("running", 0.0)
-            },
-            SelectionOptions::default(),
-        )
-        .unwrap();
-    assert!(picked.handling);
     let mut state = SelectionState::default();
     state.claim(claim("zero", 0.0), SelectionOptions::default());
     assert_eq!(state.finish().err().unwrap().code, "unavailable");
