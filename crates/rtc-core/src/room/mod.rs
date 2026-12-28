@@ -61,6 +61,8 @@ const DISCONNECT_CLEANUP: Duration = Duration::from_secs(5);
 const RECENT_DISCONNECT_MEMORY: usize = 64;
 const MAX_PENDING_TRACKS: usize = 20;
 const MAX_QUEUED_PER_CID: usize = 3;
+const MAX_DATA_TRACK_DESCRIPTION_BYTES: usize = 4096;
+const MAX_TRACK_IDENTIFIER_BYTES: usize = 256;
 const DYNACAST_RESEND_DELAY: Duration = Duration::from_secs(2);
 const DYNACAST_RESEND_MAX_DELAY: Duration = Duration::from_secs(8);
 

@@ -219,6 +219,7 @@ async fn stored_room_lags_a_count_that_changed_after_the_last_publication() {
             encryption: EncryptionType::None,
             frame_encoding: Some(DataTrackEncoding::WellKnown(7)),
             schema: None,
+            description_size: 0,
         }),
         now,
     );

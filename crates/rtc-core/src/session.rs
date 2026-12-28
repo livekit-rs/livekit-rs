@@ -555,6 +555,8 @@ pub struct PublishDataTrack {
     pub encryption: EncryptionType,
     pub frame_encoding: Option<DataTrackEncoding>,
     pub schema: Option<DataTrackSchema>,
+    /// Encoded size of PublishDataTrackRequest before conversion to the core model.
+    pub description_size: usize,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataTrackSubscriptionUpdate {

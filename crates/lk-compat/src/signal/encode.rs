@@ -340,9 +340,11 @@ pub fn decode_request(req: pb::SignalRequest, cache: &mut RequestCache) -> Inbou
         }
         Req::PublishDataTrackRequest(r) => {
             let token = cache.store(Echo::PublishDataTrack(r.clone()));
+            let description_size = prost::Message::encoded_len(&r);
             Inbound::Forward(SessionRequest::PublishDataTrack(PublishDataTrack {
                 token,
                 pub_handle: r.pub_handle,
+                description_size,
                 name: r.name,
                 encryption: convert::encryption_from_proto(r.encryption),
                 frame_encoding: r
@@ -916,6 +918,7 @@ mod profile_leave_tests {
             panic!("publish must reach room")
         };
         assert_eq!(request.pub_handle, 65535);
+        assert_eq!(request.description_size, original.encoded_len());
         assert_eq!(
             request.frame_encoding,
             Some(DataTrackEncoding::WellKnown(934))

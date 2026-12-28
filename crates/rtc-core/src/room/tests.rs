@@ -3344,6 +3344,7 @@ fn data_publish(handle: u32, name: &str) -> PublishDataTrack {
         encryption: EncryptionType::None,
         frame_encoding: Some(DataTrackEncoding::WellKnown(7)),
         schema: None,
+        description_size: 0,
     }
 }
 
@@ -3363,6 +3364,36 @@ fn data_packet(handle: u16) -> Vec<u8> {
     packet[2..4].copy_from_slice(&handle.to_be_bytes());
     packet.extend_from_slice(b"frame payload");
     packet
+}
+
+#[test]
+fn data_track_description_limits_count_bytes() {
+    let (mut room, now) = room();
+    let sid = room.join(params("publisher", 17, true), now).unwrap().sid;
+    for (size, name, allowed) in [
+        (4097, "x".into(), false),
+        (4096, "界".repeat(86), false),
+        (4096, "x".repeat(256), true),
+    ] {
+        let request = PublishDataTrack {
+            description_size: size,
+            schema: Some(DataTrackSchema { name, encoding: None }),
+            ..data_publish(1, "data")
+        };
+        room.handle_request(
+            &sid,
+            SessionGeneration::default(),
+            SessionRequest::PublishDataTrack(request),
+            now,
+        );
+        let signals = signals_to(&room.take_effects(), &sid);
+        assert_eq!(room.participants[&sid].info.data_tracks.len(), usize::from(allowed));
+        if !allowed {
+            assert!(signals.iter().any(|s| matches!(s, SignalEvent::RequestResponse {
+                outcome: RequestOutcome::InvalidRequest, message, ..
+            } if message == "data track description exceeds limits")));
+        }
+    }
 }
 
 #[test]

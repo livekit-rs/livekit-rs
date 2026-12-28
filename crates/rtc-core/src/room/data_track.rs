@@ -35,6 +35,16 @@ impl Room {
                 RequestOutcome::InvalidName,
                 "name should not be empty and should not exceed 256 characters",
             ))
+        } else if request.description_size > MAX_DATA_TRACK_DESCRIPTION_BYTES
+            || request
+                .schema
+                .as_ref()
+                .is_some_and(|schema| schema.name.len() > MAX_TRACK_IDENTIFIER_BYTES)
+        {
+            Some((
+                RequestOutcome::InvalidRequest,
+                "data track description exceeds limits",
+            ))
         } else if !self.valid_data_encoding(request.frame_encoding.as_ref())
             || !self.valid_data_encoding(request.schema.as_ref().and_then(|s| s.encoding.as_ref()))
         {
