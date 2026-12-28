@@ -101,7 +101,6 @@ impl FecFlow {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn cfg(&self) -> &FecFlowCfg {
         &self.cfg
     }

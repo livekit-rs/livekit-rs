@@ -1332,7 +1332,7 @@ impl MediaEngine {
     /// the mutable extension ids come from the protected track's negotiated `RTPParameters`, i.e.
     /// the offer's own media section (`:359-365`, `:392-393`), and only a single-peer-connection
     /// publisher leg registers `abs-send-time` at all (`pkg/rtc/config.go:150-201`).
-    fn note_fec_pairs(&mut self, tid: TransportId, sdp: &str, gate: bool) {
+    pub(crate) fn note_fec_pairs(&mut self, tid: TransportId, sdp: &str, gate: bool) {
         if !gate {
             return;
         }
@@ -1353,7 +1353,11 @@ impl MediaEngine {
                 };
                 t.rtc
                     .set_fec_pair(cfg.repair.into(), cfg.media.into(), cfg.payload_type.into());
-                t.fec_flows.insert(cfg.media, FecFlow::new(cfg));
+                // Like maybeCreateFECDecoderLocked, keep the current recovery window
+                // across offers that repeat the same negotiated repair parameters.
+                if t.fec_flows.get(&cfg.media).is_none_or(|flow| flow.cfg() != &cfg) {
+                    t.fec_flows.insert(cfg.media, FecFlow::new(cfg));
+                }
             }
         }
     }

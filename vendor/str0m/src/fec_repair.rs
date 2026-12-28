@@ -104,11 +104,13 @@ impl FecIngress {
     /// Declare (or re-declare) a repair flow. Re-declaring the same repair SSRC replaces the
     /// pair, matching `fecPair[fec] = base` in Go (`pkg/sfu/buffer/factory.go:243-248`).
     pub fn declare(&mut self, pair: FecPair) {
-        if let Some(old) = self.pairs.get(&pair.repair) {
+        self.protected.insert(pair.media);
+        if let Some(old) = self.pairs.insert(pair.repair, pair)
+            && old.media != pair.media
+            && !self.pairs.values().any(|other| other.media == old.media)
+        {
             self.protected.remove(&old.media);
         }
-        self.protected.insert(pair.media);
-        self.pairs.insert(pair.repair, pair);
     }
 
     /// The pair whose repair SSRC is `ssrc`, provided the packet carries the declared repair
@@ -151,6 +153,19 @@ mod tests {
             media: Ssrc::from(media),
             payload_type: Pt::from(pt),
         }
+    }
+
+    #[test]
+    fn moving_one_repair_keeps_the_other_media_feed_until_the_last_pair_moves() {
+        let mut f = FecIngress::default();
+        f.declare(pair(200, 100, 119));
+        f.declare(pair(201, 100, 119));
+        f.declare(pair(200, 101, 119));
+        assert!(f.protects(100u32.into()));
+        assert_eq!(f.media_of(201u32.into()), Some(100u32.into()));
+        f.declare(pair(201, 101, 119));
+        assert!(!f.protects(100u32.into()));
+        assert!(f.protects(101u32.into()));
     }
 
     /// A repair SSRC re-declared onto another media stream is the last declaration in Go

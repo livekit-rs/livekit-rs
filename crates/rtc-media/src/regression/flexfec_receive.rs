@@ -212,7 +212,7 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
     );
     assert_ne!(media_ssrc, repair_ssrc, "a pair needs two distinct sources");
 
-    engine.on_remote_description(tid, SdpType::Offer, text, 1, start);
+    engine.on_remote_description(tid, SdpType::Offer, text.clone(), 1, start);
     let mut events = vec![];
     engine.drain_events(&mut events);
     let answer = events
@@ -334,6 +334,9 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
         }
 
         if matches!(fill, Fill::Repair) && sent && !repair_sent && media_wire.len() == MEDIA_COUNT {
+            // An unrelated renegotiation repeats the pair after the media arrived
+            // but before its repair. Recovery still needs those earlier packets.
+            engine.note_fec_pairs(tid, &text, gate);
             let mut members: Vec<Vec<u8>> = media_wire
                 .iter()
                 .map(|raw| {
