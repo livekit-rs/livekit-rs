@@ -12,38 +12,45 @@ pub fn parse_candidate(s: &str) -> Result<Candidate, IceError> {
     parse_candidate_inner(s).map_err(|e| IceError::BadCandidate(format!("{}: {}", s, e)))
 }
 
+// Pion checks the wire width as well as the target integer range.
+fn decimal<T: FromStr>(token: &str, width: usize, field: &str) -> Result<T, String> {
+    if token.len() > width || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {field}"));
+    }
+    token.parse().map_err(|_| format!("invalid {field}"))
+}
+
 fn parse_candidate_inner(s: &str) -> Result<Candidate, String> {
     let s = s
         .strip_prefix("candidate:")
         .ok_or("missing 'candidate:' prefix")?;
 
-    let mut iter = s.split_whitespace();
-
-    let foundation = iter.next().ok_or("missing foundation")?.to_string();
-    let component_id: u16 = iter
-        .next()
-        .ok_or("missing component-id")?
-        .parse()
-        .map_err(|e| format!("bad component-id: {e}"))?;
+    // Keep an empty foundation in its own slot, as Pion does for legacy peers.
+    let (foundation, rest) = s.split_once(' ').ok_or("missing component-id")?;
+    if foundation.len() > 32
+        || !foundation
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return Err("invalid foundation".into());
+    }
+    let foundation = foundation.to_owned();
+    let mut iter = rest.split_ascii_whitespace();
+    let component_id: u16 = decimal(
+        iter.next().ok_or("missing component-id")?,
+        5,
+        "component-id",
+    )?;
     let proto_str = iter.next().ok_or("missing protocol")?;
     let proto = proto_str
         .try_into()
         .map_err(|_| format!("invalid protocol: {proto_str}"))?;
-    let prio: u32 = iter
-        .next()
-        .ok_or("missing priority")?
-        .parse()
-        .map_err(|e| format!("bad priority: {e}"))?;
-    let addr: IpAddr = iter
-        .next()
-        .ok_or("missing address")?
-        .parse()
-        .map_err(|e| format!("bad address: {e}"))?;
-    let port: u16 = iter
-        .next()
-        .ok_or("missing port")?
-        .parse()
-        .map_err(|e| format!("bad port: {e}"))?;
+    let prio: u32 = decimal(iter.next().ok_or("missing priority")?, 10, "priority")?;
+    // Zone identifiers refer to the sender's interfaces, never local ones.
+    let address = iter.next().ok_or("missing address")?;
+    let address = address.split_once('%').map_or(address, |(ip, _)| ip);
+    let addr: IpAddr = address.parse().map_err(|e| format!("bad address: {e}"))?;
+    let port: u16 = decimal(iter.next().ok_or("missing port")?, 5, "port")?;
 
     // expect "typ"
     match iter.next() {
@@ -74,7 +81,7 @@ fn parse_candidate_inner(s: &str) -> Result<Candidate, String> {
             }
             "rport" => {
                 let v = iter.next().ok_or("missing rport value")?;
-                rport = Some(v.parse::<u16>().map_err(|e| format!("bad rport: {e}"))?);
+                rport = Some(decimal::<u16>(v, 5, "rport")?);
             }
             "tcptype" => {
                 let v = iter.next().ok_or("missing tcptype value")?;

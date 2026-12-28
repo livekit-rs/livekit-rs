@@ -221,6 +221,41 @@ fn post_ice_timeout_skips_established_and_reset_transports() {
 }
 
 #[test]
+fn candidate_zone_ids_and_numeric_tokens_match_pion() {
+    let empty = "candidate: 1 udp 500 192.0.2.1 80 typ host";
+    assert_eq!(
+        Candidate::from_sdp_string(empty).unwrap().to_sdp_string(),
+        empty
+    );
+    for zone in ["%eth0", "%eth0%eth1"] {
+        let row = format!("candidate:750 1 udp 500 2001:db8::42{zone} 53987 typ host");
+        let expected = "[2001:db8::42]:53987".parse().unwrap();
+        assert_eq!(Candidate::from_sdp_string(&row).unwrap().addr(), expected);
+        let text = format!(
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+             m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendonly\r\n\
+             a=rtpmap:111 opus/48000/2\r\na={row}\r\n"
+        );
+        let offer = str0m::change::SdpOffer::from_sdp_string(&text).unwrap();
+        assert_eq!(offer.ice_candidates().next().unwrap().addr(), expected);
+    }
+    for row in [
+        "invalid_1 1 udp 123 192.0.2.1 80 typ host",
+        "123456789012345678901234567890123 1 udp 123 192.0.2.1 80 typ host",
+        "1 000001 udp 123 192.0.2.1 80 typ host",
+        "1 1 udp +123 192.0.2.1 80 typ host",
+        "1 1 udp 00000000001 192.0.2.1 80 typ host",
+        "1 1 udp 123 192.0.2.1 000080 typ host",
+        "1 1 udp 123 192.0.2.1 80 typ srflx raddr 192.0.2.2 rport 000081",
+    ] {
+        assert!(
+            Candidate::from_sdp_string(&format!("candidate:{row}")).is_err(),
+            "{row}"
+        );
+    }
+}
+
+#[test]
 fn candidate_extensions_and_malformed_rows_follow_pion_admission() {
     let now = Instant::now();
     let mut sender = client(now);
