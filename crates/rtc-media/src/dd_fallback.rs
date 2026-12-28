@@ -159,8 +159,7 @@ struct Payload {
     spatial: i32,
     temporal: u8,
     key: bool,
-    beginning: bool,
-    ending: bool,
+    flags: u8,
     switching_up: bool,
 }
 fn skip(data: &[u8], index: &mut usize, n: usize) -> Option<()> {
@@ -235,8 +234,7 @@ fn vp9(data: &[u8]) -> Option<Payload> {
         spatial,
         temporal,
         key,
-        beginning,
-        ending: flags & 4 != 0,
+        flags,
         switching_up,
     })
 }
@@ -336,8 +334,7 @@ impl MediaEngine {
                 spatial: 0,
                 temporal: 0,
                 key: false,
-                beginning: false,
-                ending: packet.header.marker,
+                flags: 0,
                 switching_up: false,
             }
         } else {
@@ -352,8 +349,7 @@ impl MediaEngine {
                     spatial: 0,
                     temporal: 0,
                     key: av1_key(&packet.payload),
-                    beginning: true,
-                    ending: packet.header.marker,
+                    flags: 0,
                     switching_up: false,
                 },
                 _ => return,
@@ -484,22 +480,22 @@ impl MediaEngine {
                 let before = (d.current, d.forwarded_temporal_cap());
                 let was_active = d.current >= 0;
                 let max_temporal = d.forwarded_temporal_limit(up, d.max_spatial);
+                let mut marker = packet.header.marker;
                 let selected = if trigger {
                     false
                 } else {
                     match codec {
                         Codec::Vp9 => {
-                            matches!(
-                                d.on_vp9_frame(
-                                    info.spatial,
-                                    info.temporal,
-                                    info.key,
-                                    max_temporal,
-                                    info.switching_up && info.beginning,
-                                    info.ending
-                                ),
-                                crate::downtrack::Forward::Send { .. }
-                            ) && info.spatial <= d.vp9_forwarded_spatial_cap(info.temporal)
+                            let (forward, end) = d.on_vp9_packet(
+                                info.spatial,
+                                info.temporal,
+                                info.key,
+                                max_temporal,
+                                info.flags,
+                                info.switching_up,
+                            );
+                            marker |= end;
+                            forward
                         }
                         Codec::Av1 => matches!(
                             d.on_frame(info.spatial, info.key, now),
@@ -553,8 +549,6 @@ impl MediaEngine {
                             extensions.play_delay_max =
                                 Some(str0m::media::MediaTime::from_millis(u64::from(max)));
                         }
-                        let marker = packet.header.marker
-                            || (codec == Codec::Vp9 && info.ending && d.current == info.spatial);
                         if !blank {
                             d.last_pt = Some((data.params.pt(), out_pt));
                         }

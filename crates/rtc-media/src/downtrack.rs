@@ -809,6 +809,53 @@ impl DownTrack {
     pub(crate) fn vp9_forwarded_spatial_cap(&self, temporal: u8) -> i32 {
         self.current - i32::from(temporal > self.svc_temporal)
     }
+    /// Original RTP after DD fallback. Go VP9.Select applies an upgrade
+    /// to this packet, but an E-bit downgrade only to subsequent packets.
+    /// Return selection and the additional marker for the forwarded layer.
+    pub(crate) fn on_vp9_packet(
+        &mut self,
+        spatial: i32,
+        temporal: u8,
+        keyframe: bool,
+        max_temporal: u8,
+        flags: u8,
+        switching_up: bool,
+    ) -> (bool, bool) {
+        let predicted = flags & 0x40 != 0;
+        let beginning = flags & 0x08 != 0;
+        let ending = flags & 0x04 != 0;
+        let previous = self.current;
+        let previous_tid = self.svc_temporal;
+        // Once locked, spatial switching uses the descriptor P/B bits.
+        // A higher component beyond the target cannot stand in for a missing one.
+        let spatial_switch = if previous < 0 {
+            keyframe
+        } else {
+            beginning && !predicted && spatial <= self.target
+        };
+        let verdict = self.on_vp9_frame(
+            spatial,
+            temporal,
+            spatial_switch,
+            max_temporal,
+            switching_up && beginning,
+            ending,
+        );
+        if self.target < 0 || (previous < 0 && verdict == Forward::Drop) {
+            return (false, false);
+        }
+        let this_spatial = previous.max(self.current);
+        let this_temporal = if previous < 0 {
+            self.svc_temporal
+        } else {
+            previous_tid.max(self.svc_temporal)
+        };
+        let selected = spatial < this_spatial
+            || (spatial == this_spatial && temporal <= this_temporal);
+        let marker = ending && spatial == this_spatial && (predicted || self.target <= self.current);
+        (selected, marker)
+    }
+
     /// Select a VP9 SVC picture with the pinned Go dependency rules: temporal
     /// scale-up on `U && B` and scale-down on `E`, then the spatial pair.
     pub(crate) fn on_vp9_frame(
@@ -847,7 +894,9 @@ impl DownTrack {
             // Spatial scale-down (current > target, at E) and scale-up (keyframe
             // with a higher layer) are exclusive in Go and both resolve to the
             // clamped target.
-            if (self.current > self.target && ending) || (keyframe && highest > self.current) {
+            if (self.current > self.target && ending)
+                || (self.current < self.target && keyframe && highest > self.current)
+            {
                 self.current = self.target.min(highest);
             }
         }
@@ -1972,6 +2021,42 @@ mod tests {
 #[cfg(test)]
 mod vp9_temporal_source_tests {
     use super::*;
+    #[test]
+    fn vp9_packet_downgrade_finishes_old_layer_and_marks_only_selected_end() {
+        let now = Instant::now();
+        let mut d = DownTrack::new(
+            DownTrackSpec {
+                subscriber: "PA_s".into(),
+                publisher: "PA_p".into(),
+                track_sid: "TR_v".into(),
+                stream_id: "s".into(),
+                settings: TrackSettings::default(),
+                adaptive_stream: false,
+            },
+            TrackKind::Video,
+            2,
+            false,
+            "video/VP9",
+            now,
+        );
+        d.target = 0;
+        d.current = 0;
+        d.svc_temporal = 2;
+        // P+E finishes T2 before applying the new T0 ceiling.
+        assert_eq!(d.on_vp9_packet(0, 2, false, 0, 0x44, false), (true, true));
+        assert!(!d.on_vp9_packet(0, 2, false, 0, 0x44, false).0);
+        d.target = 2;
+        // At the old layer a non-predicted end must not mark the
+        // whole picture while higher spatial components are expected.
+        assert_eq!(d.on_vp9_packet(0, 0, true, 0, 0x0c, false), (true, false));
+        assert_eq!(d.on_vp9_packet(1, 0, false, 0, 0x0c, false), (true, false));
+        assert_eq!(d.on_vp9_packet(2, 0, false, 0, 0x0c, false), (true, true));
+        d.target = 0;
+        assert_eq!(d.on_vp9_packet(2, 0, false, 0, 0x44, false), (true, true));
+        assert_eq!(d.current, 0);
+        assert!(!d.on_vp9_packet(2, 0, false, 0, 0x44, false).0);
+    }
+
     #[test]
     fn source_end_flag_downshifts_without_keyframe_and_up_requires_u_begin() {
         let now = Instant::now();
