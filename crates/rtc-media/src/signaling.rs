@@ -743,6 +743,9 @@ impl MediaEngine {
             let t = transports.get_mut(&tid).expect("transport exists");
             let trims_answer_codecs = t.spec.trims_publisher_answer_codecs;
             let mut claimed: Vec<TrackSid> = Vec::new();
+            let mut used_ssrcs: std::collections::HashSet<u32> =
+                sdp_munge::sdp_ssrcs(&text).into_iter().collect();
+            let mut fec_declared: Vec<(Mid, sdp_munge::FecSendDecl)> = Vec::new();
             text = sdp_munge::map_sections(&text, |mid_str, sec| {
                 let mid = Mid::from(mid_str?);
                 let mut out: Option<String> = None;
@@ -842,11 +845,45 @@ impl MediaEngine {
                         .find(|(m, _)| *m == mid)
                         .and_then(|(_, di)| downs.get(*di));
                     if let Some(d) = assigned {
-                        out = Some(sdp_munge::rewrite_msid(
+                        let rewritten = sdp_munge::rewrite_msid(
                             cur,
                             &d.spec.stream_id,
                             d.spec.track_sid.as_str(),
-                        ));
+                        );
+                        // A single-PC down track is a sender on a send-side peer connection, so
+                        // pion allocates it a repair stream and writes the group into the *answer*
+                        // (`rtpsender.go:210-212`, `sdp.go:477-487`); `create_offer`, which does the
+                        // same for the dual-PC subscriber, is never reached for this role.
+                        out = Some(if d.is_video() && flexfec_negotiate {
+                            let offered_section = offered_sections
+                                .iter()
+                                .copied()
+                                .find(|s| sdp_munge::section_mid(s) == mid_str)
+                                .unwrap_or("");
+                            sdp_munge::answer_fec_send(
+                                &rewritten,
+                                offered_section,
+                                t.fec_send_offers
+                                    .get(&mid)
+                                    .copied()
+                                    .filter(|old| used_ssrcs.insert(old.repair)),
+                                || loop {
+                                    let mut b = [0u8; 4];
+                                    rtc_core::util::fill_random(&mut b);
+                                    let ssrc = u32::from_be_bytes(b);
+                                    if ssrc != 0 && used_ssrcs.insert(ssrc) {
+                                        break ssrc;
+                                    }
+                                },
+                            )
+                            .map(|(munged, decl)| {
+                                fec_declared.push((mid, decl));
+                                munged
+                            })
+                            .unwrap_or(rewritten)
+                        } else {
+                            rewritten
+                        });
                     } else if sdp_munge::section_direction(cur) == Some("sendonly") {
                         out = Some(if t.retired.contains(&mid) {
                             sdp_munge::make_inactive(cur)
@@ -857,6 +894,46 @@ impl MediaEngine {
                 }
                 out
             });
+            if role == PcRole::Single {
+                // A new answer supersedes the previous negotiated pairs, including
+                // sections where the peer has stopped offering repair packets.
+                let retired: Vec<_> = t
+                    .fec_send_offers
+                    .iter()
+                    .filter(|(mid, old)| !fec_declared.iter().any(|(m, d)| m == *mid && d == *old))
+                    .map(|(mid, old)| (*mid, old.media))
+                    .collect();
+                for (mid, media) in retired {
+                    t.close_fec_send(media);
+                    t.fec_send_offers.remove(&mid);
+                    t.fec_send_answered.remove(&mid);
+                }
+            }
+            for (mid, decl) in fec_declared {
+                t.fec_send_offers.insert(mid, decl);
+                // On the route where the server answers, its own section list *is* the negotiated
+                // one, so the type pion would have kept from the offer is recorded here rather than
+                // by `handle_answer` reading a peer's answer.
+                t.fec_send_answered.insert(mid, decl.pt);
+            }
+        }
+
+        // A previously bound down track does not emit another Bound event when
+        // the peer adds FlexFEC or changes its payload type on a later offer.
+        if role == PcRole::Single {
+            let t = &self.transports[&tid];
+            let rebind: Vec<_> = t
+                .assigned
+                .iter()
+                .filter_map(|&(mid, di)| {
+                    let decl = t.fec_send_offers.get(&mid)?;
+                    (self.downs.get(di)?.bound_emitted && !t.fec_send.contains_key(&decl.media))
+                        .then_some(di)
+                })
+                .collect();
+            for di in rebind {
+                self.bind_fec_send_track(di);
+            }
         }
 
         // ---- RED policy for new audio down tracks ----

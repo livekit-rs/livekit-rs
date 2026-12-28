@@ -895,6 +895,493 @@ fn an_unprotected_subscriber_gets_media_and_no_repair_packets() {
     );
 }
 
+/// The payload type the client of the single-PC leg names flexfec-03 on. Deliberately *not* Go's offer
+/// constant: on the route where the server answers, pion keeps the offerer's type (`filterCodecs`), so
+/// this is the number every repair datagram of the leg has to carry.
+const CLIENT_FEC_PT: u8 = 53;
+
+/// Rewrite a receiving video section of a client offer so it names flexfec-03, which is what a browser
+/// does and what str0m cannot do for itself (it has no slot for the codec). Any line already on that
+/// payload type goes first, so the section states the type once.
+fn offer_names_flexfec(section: &str, pt: u8) -> String {
+    let owned = |line: &str| {
+        line.starts_with(&format!("a=rtpmap:{pt}"))
+            || line.starts_with(&format!("a=fmtp:{pt}"))
+            || line.starts_with(&format!("a=rtcp-fb:{pt}"))
+    };
+    let nl = if section.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = section
+        .lines()
+        .filter(|line| !owned(line))
+        .map(str::to_string)
+        .collect();
+    let head = lines
+        .iter()
+        .position(|line| line.starts_with("m=video"))
+        .expect("a video section has an m-line");
+    if !lines[head]
+        .split_whitespace()
+        .skip(3)
+        .any(|token| token == pt.to_string())
+    {
+        lines[head].push(' ');
+        lines[head].push_str(&pt.to_string());
+    }
+    lines.push(format!("a=rtpmap:{pt} flexfec-03/90000"));
+    lines.push(format!("a=fmtp:{pt} repair-window=10000000"));
+    let mut out = lines.join(nl);
+    out.push_str(nl);
+    out
+}
+
+/// The section of an SDP document that carries `mid`, as `(whole document, section)`.
+fn answer_section(sdp: &str, mid: Mid) -> Option<String> {
+    crate::sdp_munge::split_sections(sdp)
+        .1
+        .into_iter()
+        .find(|section| crate::sdp_munge::section_mid(section) == Some(mid.to_string().as_str()))
+        .map(str::to_string)
+}
+
+/// The single-PC (= fast-start `join_request`) downlink, where the server **answers** instead of
+/// offering. `create_offer` — the only place the offer route ran — is behind a role gate that this
+/// role never reaches, so the repair stream has to come out of the answer: Go registers flexfec-03 in
+/// a send-side media engine (`pkg/rtc/config.go:128-133`, unioned at `pkg/rtc/transport.go:366-372`
+/// because `IsSendSide` covers single-PC per `pkg/rtc/transportmanager.go:168`), pion then allocates
+/// `encoding.FEC.SSRC` per video sender (`rtpsender.go:210-212`) and `addSenderSDP` writes the group
+/// into an answer too (`sdp.go:477-487`). A negotiation-level assertion would not separate the answer
+/// munge from the sender, so this leg watches the wire: the repair datagrams must leave on the pair the
+/// *answer* named, on the client's own payload type.
+#[test]
+fn a_single_pc_subscriber_gets_repairs_from_the_answer_it_declared() {
+    let start = Instant::now();
+    let mut engine = engine(start);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "video/vp8".into(),
+        fmtp_line: String::new(),
+    });
+    // Downstream only, so the only reason either peer connection may negotiate the codec is the
+    // send-side union this leg is about.
+    engine.cfg.rtc.flexfec = FlexFec {
+        upstream_enabled: false,
+        downstream_enabled: true,
+    };
+    engine.cfg.rtc.congestion_control.enabled = false;
+    let packets = PacketQueue::default();
+    engine.out = Box::new(packets.clone());
+
+    let server_addr: std::net::SocketAddr = "127.0.0.1:9751".parse().unwrap();
+    let client_addr: std::net::SocketAddr = "127.0.0.1:9752".parse().unwrap();
+    let tid = transport(&mut engine, PcRole::Single, start);
+    {
+        let t = engine.transports.get_mut(&tid).unwrap();
+        let candidate = t
+            .rtc
+            .add_local_candidate(Candidate::host(server_addr, "udp").unwrap())
+            .unwrap()
+            .clone();
+        t.candidates.push(candidate);
+    }
+
+    let track = TrackSid::from("TR_single_fec");
+    let subscriber = ParticipantSid::from("PA_test");
+    engine.handle_command(
+        MediaCommand::ExpectTrack {
+            transport: tid,
+            track: PublishedTrackSpec {
+                sid: track.clone(),
+                kind: TrackKind::Video,
+                source: TrackSource::Camera,
+                cid: "single-src".into(),
+                layers: vec![VideoLayer {
+                    quality: VideoQuality::High,
+                    width: 1280,
+                    height: 720,
+                    bitrate: 1_200_000,
+                    ssrc: 0,
+                    spatial_layer: 0,
+                    rid: String::new(),
+                    repair_ssrc: 0,
+                }],
+                codecs: vec![],
+                stereo: false,
+                disable_dtx: false,
+                disable_red: false,
+                encrypted: false,
+                muted: false,
+                backup_codec_policy: Default::default(),
+            },
+        },
+        start,
+    );
+    let mut peer = client(start);
+    peer.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
+    let pub_mid = published_mid(&offer(&mut engine, &mut peer, tid, start, |change| {
+        change.add_media(
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            Some("single-src".into()),
+            None,
+        );
+    }));
+    engine.bind_track(tid, &pub_mid.to_string(), track.clone(), start);
+    let peer_pt = peer
+        .writer(pub_mid)
+        .unwrap()
+        .payload_params()
+        .find(|p| p.spec().codec == Codec::Vp8)
+        .unwrap()
+        .pt();
+    engine.subscribe(
+        DownTrackSpec {
+            subscriber: subscriber.clone(),
+            publisher: subscriber.clone(),
+            track_sid: track.clone(),
+            stream_id: format!("{subscriber}|{track}"),
+            settings: TrackSettings {
+                quality: VideoQuality::High,
+                fec: Some(PROTECTION),
+                ..Default::default()
+            },
+            adaptive_stream: false,
+        },
+        start,
+    );
+
+    // The subscription needs a section: the client renegotiates with a receiving video m-line that names
+    // the repair codec, which is the shape a browser's offer has.
+    let negotiated = start + Duration::from_millis(160);
+    let mut change = peer.sdp_api();
+    let requested = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let (pending_offer, pending) = change.apply().unwrap();
+    let offered = map_sections(&pending_offer.to_sdp_string(), |mid, section| {
+        (mid == Some(requested.to_string().as_str()))
+            .then(|| offer_names_flexfec(section, CLIENT_FEC_PT))
+    });
+    engine.on_remote_description(tid, SdpType::Offer, offered.clone(), 2, negotiated);
+    let mut events = Vec::new();
+    engine.drain_events(&mut events);
+    let answer = events
+        .iter()
+        .find_map(|e| match e {
+            MediaEvent::LocalDescription {
+                kind: SdpType::Answer,
+                sdp,
+                ..
+            } => Some(sdp.clone()),
+            _ => None,
+        })
+        .expect("the single PC answers its subscriber offer");
+    peer.sdp_api()
+        .accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap())
+        .expect("the client takes an answer that kept its offered repair type");
+    let down_mid = engine
+        .downs
+        .get(engine.down_by_key[&(subscriber.clone(), track.clone())])
+        .unwrap()
+        .mid
+        .expect("the offer assigns the subscription a section");
+    let section =
+        answer_section(&answer, down_mid).expect("the answer keeps the subscribed section");
+
+    // ---- the negotiation-level shape ----
+    let decl = *engine.transports[&tid]
+        .fec_send_offers
+        .get(&down_mid)
+        .expect("the answer declares a repair stream for the single-PC down track");
+    assert_eq!(
+        decl.pt, CLIENT_FEC_PT,
+        "pion answers with the type the offerer used: {section}"
+    );
+    assert_eq!(
+        engine.transports[&tid]
+            .fec_send_answered
+            .get(&down_mid)
+            .copied(),
+        Some(decl.pt),
+        "where the server answers, its own section list is the negotiated one"
+    );
+    assert!(
+        section.contains(&format!(
+            "a=ssrc-group:FEC-FR {} {}\r\n",
+            decl.media, decl.repair
+        )),
+        "the group must be written into the answer, not only an offer: {section}"
+    );
+    assert!(
+        section
+            .lines()
+            .next()
+            .expect("a section has an m-line")
+            .starts_with("m=video ")
+            && section
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .any(|token| token == CLIENT_FEC_PT.to_string()),
+        "the repair type joins the answered m-line: {section}"
+    );
+    assert!(
+        section.contains(&format!("a=rtpmap:{CLIENT_FEC_PT} flexfec-03/90000")),
+        "and the answered section states what it is: {section}"
+    );
+    let repair_lines = section
+        .lines()
+        .filter(|l| l.starts_with(&format!("a=ssrc:{} ", decl.repair)))
+        .count();
+    assert_eq!(
+        repair_lines,
+        section
+            .lines()
+            .filter(|l| l.starts_with(&format!("a=ssrc:{} ", decl.media)))
+            .count(),
+        "the repair stream mirrors the media's cname/msid, as pion's addSenderSDP does: {section}"
+    );
+    for mid in [pub_mid, requested] {
+        if mid == down_mid {
+            continue;
+        }
+        let other = answer_section(&answer, mid).unwrap_or_default();
+        assert!(
+            !other.contains("a=ssrc-group:FEC-FR"),
+            "only a section the server sends on gets a repair stream: {other}"
+        );
+    }
+    // str0m cannot depayload a codec it has no slot for, so this leg watches the server's wire rather
+    // than the client's reconstruction; no receive-side expectation is made for the repair stream.
+    assert_eq!(
+        engine
+            .transports
+            .get_mut(&tid)
+            .unwrap()
+            .rtc
+            .direct_api()
+            .stream_tx_by_mid(down_mid, None)
+            .map(|s| *s.ssrc()),
+        Some(decl.media),
+        "the answer named the sender's own media SSRC"
+    );
+
+    // ---- the wire ----
+    let mut egress: Vec<(u32, u8)> = Vec::new();
+    let mut media_ts: Vec<u32> = Vec::new();
+    let mut repair_ts: Vec<u32> = Vec::new();
+    let mut repairs = 0usize;
+    let mut media_count = 0usize;
+    let mut frames_rx = 0usize;
+    let mut frames_sent = 0usize;
+    let mut pub_seq = 0u64;
+    let mut declared = false;
+    let mut connected = (false, false);
+    for tick in 0..1500u64 {
+        let now = negotiated + Duration::from_millis(tick);
+        peer.handle_input(Input::Timeout(now)).unwrap();
+        if peer.is_connected() && frames_sent < FRAMES && (frames_sent == 0 || tick % 40 == 0) {
+            let parts = [keyframe_payload(frames_sent)];
+            let mut api = peer.direct_api();
+            for (idx, part) in parts.iter().enumerate() {
+                api.stream_tx_by_mid(pub_mid, None)
+                    .expect("the negotiated publisher stream")
+                    .write_rtp(
+                        RtpWrite::new(
+                            peer_pt,
+                            (u64::from(FIRST_SEQ) + pub_seq).into(),
+                            MEDIA_TS * (frames_sent as u32 + 1),
+                            now,
+                            part.clone(),
+                        )
+                        .marker(idx + 1 == parts.len()),
+                    );
+                pub_seq += 1;
+            }
+            frames_sent += 1;
+        }
+        loop {
+            match peer.poll_output().unwrap() {
+                Output::Transmit(p) => engine.handle_datagram(Datagram {
+                    transport: tid,
+                    proto: Proto::Udp,
+                    source: client_addr,
+                    destination: server_addr,
+                    data: &p.contents,
+                    received_at: now,
+                }),
+                Output::Timeout(_) => break,
+                _ => {}
+            }
+        }
+        engine.handle_timeout(now);
+        for bytes in packets.0.lock().unwrap().drain(..) {
+            let header = crate::flexfec_tx::RtpHeader::unmarshal(&bytes)
+                .filter(|h| !(200..=215).contains(&h.payload_type));
+            if let Some(header) = header {
+                if !egress
+                    .iter()
+                    .any(|(ssrc, pt)| *ssrc == header.ssrc && *pt == header.payload_type)
+                {
+                    egress.push((header.ssrc, header.payload_type));
+                }
+                if header.ssrc == decl.repair {
+                    assert_eq!(
+                        header.payload_type, decl.pt,
+                        "the repair stream leaves on the type the answer named"
+                    );
+                    repairs += 1;
+                    repair_ts.push(header.timestamp);
+                    // Counted, not handed over: str0m refuses to build a depacketizer for a codec it has
+                    // no slot for (`vendor/str0m/src/packet/mod.rs:404`), and what this leg proves is the
+                    // server's egress. The receiver-side walk lives in the dual-PC legs above.
+                    continue;
+                } else if header.ssrc == decl.media {
+                    media_ts.push(header.timestamp);
+                    media_count += 1;
+                }
+            }
+            peer.handle_input(Input::Receive(
+                now,
+                Receive::new(Protocol::Udp, server_addr, client_addr, &bytes).unwrap(),
+            ))
+            .unwrap();
+        }
+        loop {
+            match peer.poll_output().unwrap() {
+                Output::Event(Event::MediaData(data)) if data.mid == down_mid => frames_rx += 1,
+                Output::Transmit(p) => engine.handle_datagram(Datagram {
+                    transport: tid,
+                    proto: Proto::Udp,
+                    source: client_addr,
+                    destination: server_addr,
+                    data: &p.contents,
+                    received_at: now,
+                }),
+                Output::Timeout(_) => break,
+                _ => {}
+            }
+        }
+        declared = engine.transports[&tid]
+            .rtc
+            .fec_send_pair(decl.media.into())
+            .is_some();
+        connected = (
+            peer.is_connected(),
+            engine.transports[&tid].rtc.is_connected(),
+        );
+        if frames_sent == FRAMES && media_count >= FRAMES && repairs >= FRAMES {
+            break;
+        }
+    }
+    assert_eq!(connected, (true, true), "both sides finished the handshake");
+    assert!(
+        media_count >= FRAMES,
+        "the downlink forwarded every frame: egress={egress:?} decl={decl:?} \
+         media={media_count} repairs={repairs} sent={frames_sent} rx={frames_rx}"
+    );
+    assert_eq!(
+        repairs, media_count,
+        "a single-packet frame is one group, and Go's HIGH preset (35 %) puts exactly one repair \
+         on it (max(1, (count * 89 + 128) >> 8)): {repair_ts:?} vs {media_ts:?}"
+    );
+    assert!(
+        egress.contains(&(decl.repair, decl.pt)),
+        "a single-PC subscriber that asked for protection must get repairs on the pair its \
+         answer declared: egress={egress:?} decl={decl:?}"
+    );
+    assert!(
+        frames_rx > 0,
+        "the answer-declared repair stream did not stall the media path it protects"
+    );
+    assert!(
+        repair_ts.iter().all(|ts| media_ts.contains(ts)),
+        "every repair carries the timestamp of a group that left: {repair_ts:?} vs {media_ts:?}"
+    );
+    assert!(declared, "the answer-declared pair is what str0m holds");
+    let counters = engine.transports[&tid].fec_counters();
+    assert!(
+        counters.packets_sent >= repairs as u64 && counters.bytes_sent > 0,
+        "the repair traffic is booked by the same telemetry the exporter reads: {counters:?}"
+    );
+    let percents = engine
+        .transports
+        .get_mut(&tid)
+        .unwrap()
+        .fec_overhead_percents(down_mid);
+    assert!(
+        percents.iter().any(|p| *p > 0),
+        "the protected downlink reserves overhead on the ladder: {percents:?}"
+    );
+
+    // ---- renegotiation keeps the stream it already announced ----
+    // The peer does not have to take the third answer: what is under test is that the answer route
+    // re-announces the pair it minted in round two instead of seeding a new sequence space.
+    engine.on_remote_description(
+        tid,
+        SdpType::Offer,
+        offered,
+        3,
+        negotiated + Duration::from_millis(200),
+    );
+    let mut again = Vec::new();
+    engine.drain_events(&mut again);
+    let repeated = again
+        .iter()
+        .find_map(|e| match e {
+            MediaEvent::LocalDescription {
+                kind: SdpType::Answer,
+                sdp,
+                ..
+            } => Some(sdp.clone()),
+            _ => None,
+        })
+        .expect("a renegotiation answers again");
+    assert_eq!(
+        engine.transports[&tid]
+            .fec_send_offers
+            .get(&down_mid)
+            .copied(),
+        Some(decl),
+        "a renegotiation must not move the repair sequence space out from under the live encoder"
+    );
+    assert!(
+        answer_section(&repeated, down_mid)
+            .unwrap_or_default()
+            .contains(&format!(
+                "a=ssrc-group:FEC-FR {} {}\r\n",
+                decl.media, decl.repair
+            )),
+        "and it re-announces the same pair: {repeated}"
+    );
+
+    // Renegotiate the existing track without repairs and then re-enable them.
+    let plain = pending_offer.to_sdp_string();
+    for (id, enabled) in [(4, false), (5, true)] {
+        let offer = if enabled {
+            map_sections(&plain, |mid, section| {
+                (mid == Some(requested.to_string().as_str()))
+                    .then(|| offer_names_flexfec(section, CLIENT_FEC_PT))
+            })
+        } else {
+            plain.clone()
+        };
+        engine.on_remote_description(
+            tid,
+            SdpType::Offer,
+            offer,
+            id,
+            negotiated + Duration::from_millis(300 + id as u64 * 50),
+        );
+        let t = &engine.transports[&tid];
+        assert_eq!(t.fec_send_offers.contains_key(&down_mid), enabled);
+        assert_eq!(t.fec_send_answered.contains_key(&down_mid), enabled);
+        assert_eq!(t.fec_send.contains_key(&decl.media), enabled);
+    }
+}
+
 /// A media packet shaped like str0m's outbound write: one-byte extension block with the
 /// transport-wide counter then abs-send-time, both with live values the sender stamps after
 /// protection (`pkg/sfu/pacer/base.go:92-105`).
