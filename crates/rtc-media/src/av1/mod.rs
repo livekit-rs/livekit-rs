@@ -417,14 +417,13 @@ impl Forwarder {
         spatial: i32,
         temporal: u8,
     ) -> bool {
-        self.observe_integrity(picture, spatial, temporal, true, false, None)
+        self.observe_integrity(picture, spatial, temporal, false, None)
     }
     fn observe_integrity(
         &mut self,
         picture: &Picture,
         spatial: i32,
         temporal: u8,
-        integrity: bool,
         metadata_only: bool,
         packet_frame: Option<u64>,
     ) -> bool {
@@ -535,7 +534,8 @@ impl Forwarder {
                     }
                     self.selected_layers.insert(frame.frame, layer);
                 }
-                if integrity {
+                // The packet path must first serialize its rewritten descriptor.
+                if packet_frame.is_none() {
                     self.record_source_decision(source_frame, true);
                 }
             } else {

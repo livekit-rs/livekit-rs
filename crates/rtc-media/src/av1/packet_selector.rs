@@ -52,6 +52,25 @@ impl Selector {
         })
     }
 
+    fn update_decodable(&mut self, parsed: &Parsed) {
+        // A rejected packet can break the last usable chain. Update sync
+        // before returning, even if the forwarded spatial layer did not move.
+        self.decodable = 0;
+        for (target, &(s, _)) in self.target_layers.iter().enumerate() {
+            if parsed.active & (1 << target) != 0
+                && (parsed.structure.chains == 0
+                    || parsed
+                        .structure
+                        .protected_by_chain
+                        .get(target)
+                        .and_then(|index| self.state.source_chains.get(*index))
+                        .is_some_and(|chain| !chain.broken))
+            {
+                self.decodable |= 1 << s;
+            }
+        }
+    }
+
     pub fn restart(&mut self) {
         self.decodable = 0;
         self.target_layers.clear();
@@ -118,34 +137,14 @@ impl Selector {
         let closed_upgrade = current >= 0
             && i32::from(dd.dependency.spatial) > current
             && timestamp <= self.marker_timestamp;
-        let admitted = self.state.observe_integrity(
-            &picture,
-            spatial,
-            temporal,
-            parsed.integrity && !closed_upgrade,
-            dropped,
-            Some(parsed.frame),
-        );
+        let admitted =
+            self.state
+                .observe_integrity(&picture, spatial, temporal, dropped, Some(parsed.frame));
         if admitted && closed_upgrade {
             self.state.record_source_decision(parsed.frame, false);
         }
-        // A rejected packet can break the last usable chain. Update sync
-        // before returning, even if the forwarded spatial layer did not move.
-        self.decodable = 0;
-        for (target, &(s, _)) in self.target_layers.iter().enumerate() {
-            if parsed.active & (1 << target) != 0
-                && (parsed.structure.chains == 0
-                    || parsed
-                        .structure
-                        .protected_by_chain
-                        .get(target)
-                        .and_then(|index| self.state.source_chains.get(*index))
-                        .is_some_and(|chain| !chain.broken))
-            {
-                self.decodable |= 1 << s;
-            }
-        }
         if !admitted || closed_upgrade {
+            self.update_decodable(parsed);
             return None;
         }
         let (selected_spatial, selected_temporal) = *self.state.selected_layers.get(&dd.frame)?;
@@ -161,7 +160,13 @@ impl Selector {
         } else {
             active
         };
-        let descriptor = packet_descriptor::encode(dd, &parsed.structure, frame, active)?;
+        let descriptor = packet_descriptor::encode(dd, &parsed.structure, frame, active);
+        if descriptor.is_none() || parsed.integrity {
+            self.state
+                .record_source_decision(parsed.frame, descriptor.is_some());
+        }
+        self.update_decodable(parsed);
+        let descriptor = descriptor?;
         let marker = marker || (dd.last && dd.dependency.spatial == selected_spatial);
         if marker {
             self.marker_timestamp = self.marker_timestamp.max(timestamp);
@@ -178,6 +183,50 @@ impl Selector {
 #[cfg(test)]
 mod original_wrapper_oracle {
     use super::*;
+    #[test]
+    fn long_reference_lists_obey_the_wire_limit_and_failed_rewrites_are_dropped() {
+        use crate::av1::{PacketReceiver, RawDescriptor, descriptor};
+        let mut selector = Selector::default();
+        let mut rx = PacketReceiver::default();
+        let now = std::time::Instant::now();
+        let mut parse = |seq, bytes: &[u8]| {
+            let mut ext = str0m::rtp::ExtensionValues::default();
+            ext.user_values.set(RawDescriptor(Arc::from(bytes)));
+            rx.parse(&ext, seq, now, false).unwrap()
+        };
+        // Go DependencyDescriptorExtension.Marshal, one template with 32 targets.
+        let key = parse(
+            1,
+            &[
+                0xc0, 1, 0xf4, 0x80, 0x1f, 0xea, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0x80, 0,
+            ],
+        );
+        selector.select(&key, 0, 0, true, -1, 1).unwrap();
+        for (seq, count, length) in [(2, 33, 62), (3, 143, 255)] {
+            let mut bytes = descriptor::encode(
+                499 + seq,
+                false,
+                &(300..300 + count).collect::<Vec<_>>(),
+                (0, 0),
+            )
+            .unwrap();
+            bytes[0] = 0xc0;
+            assert_eq!(bytes.len(), length);
+            let packet = parse(u64::from(seq), &bytes);
+            assert_eq!(packet.descriptor.dependency.diffs.len(), usize::from(count));
+            let out = selector.select(&packet, 0, 0, true, 0, u64::from(seq));
+            assert_eq!(out.is_some(), count == 33);
+        }
+        // Adding the downstream mask to the 255-byte descriptor exceeded the limit.
+        assert_eq!(selector.state.source_decisions.get(502), Decision::Dropped);
+        assert_eq!(selector.marker_timestamp, 2);
+        let mut dependent = descriptor::encode(504, false, &[2], (0, 0)).unwrap();
+        dependent[0] = 0xc0;
+        let next = parse(4, &dependent);
+        assert_eq!(next.descriptor.dependency.diffs, vec![2]);
+        assert!(selector.select(&next, 0, 0, true, 0, 4).is_none());
+    }
+
     #[test]
     fn spatial_upgrade_respects_the_last_emitted_marker() {
         use crate::av1::{PacketReceiver, RawDescriptor};

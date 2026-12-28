@@ -109,9 +109,6 @@ fn structure(bits: &mut Bits<'_>) -> Option<Structure> {
     }
     for template in &mut templates {
         while bits.flag()? {
-            if template.diffs.len() >= 32 {
-                return None;
-            }
             template.diffs.push(bits.read(4)? as u16 + 1);
         }
     }
@@ -196,9 +193,6 @@ pub(super) fn parse(bytes: &[u8], previous: Option<&Structure>) -> Option<Descri
             if size == 0 {
                 break;
             }
-            if dependency.diffs.len() >= 32 {
-                return None;
-            }
             dependency.diffs.push(bits.read(size * 4)? as u16 + 1);
         }
     }
@@ -252,7 +246,9 @@ pub(super) fn encode(
     diffs: &[u16],
     resolution: (u32, u32),
 ) -> Option<Vec<u8>> {
-    if diffs.len() > 32 || diffs.iter().any(|diff| *diff == 0 || *diff > 4096) {
+    // The 32-target limit does not apply to frame references. Each
+    // custom reference costs at least six bits plus 31 fixed bits per packet.
+    if diffs.len() > (255 * 8 - 31) / 6 || diffs.iter().any(|diff| *diff == 0 || *diff > 4096) {
         return None;
     }
     let mut w = Writer::default();
@@ -299,7 +295,8 @@ pub(super) fn encode(
         }
         w.bits(0, 2);
     }
-    Some(w.finish())
+    let out = w.finish();
+    (out.len() <= 255).then_some(out)
 }
 
 #[cfg(test)]
