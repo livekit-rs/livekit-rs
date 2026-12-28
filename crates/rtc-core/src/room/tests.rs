@@ -4284,6 +4284,30 @@ fn data_track_disabled_or_publish_permission_missing_is_not_success_and_stale_ge
 }
 
 #[test]
+fn sync_state_disabled_track_uses_wire_defaults_before_subscription() {
+    let (mut room, now) = room();
+    let sub = room.join(params("subscriber", 17, true), now).unwrap();
+    let track = TrackSid::from("TR_resume");
+    room.handle_request(
+        &sub.sid,
+        sub.generation,
+        SessionRequest::SyncState(SyncState {
+            publish_tracks: vec![],
+            publish_data_tracks: vec![],
+            track_sids_disabled: vec![track.clone()],
+            subscribe: true,
+            subscription_track_sids: vec![track.clone()],
+        }),
+        now,
+    );
+    let participant = &room.participants[&sub.sid];
+    assert!(participant.subscriptions[&track].desired);
+    let settings = &participant.track_settings[&track];
+    assert!(settings.disabled);
+    assert_eq!(settings.quality, VideoQuality::Low);
+}
+
+#[test]
 fn data_track_resume_retains_publications_and_validates_reported_inventory() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();

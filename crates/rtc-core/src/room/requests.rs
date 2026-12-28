@@ -469,6 +469,8 @@ impl Room {
         if !state.track_sids_disabled.is_empty() {
             let settings = TrackSettings {
                 disabled: true,
+                // Go synthesizes UpdateTrackSettings{Disabled: true} with zero wire quality.
+                quality: VideoQuality::Low,
                 ..Default::default()
             };
             self.update_track_settings(sid, state.track_sids_disabled, settings, now);
