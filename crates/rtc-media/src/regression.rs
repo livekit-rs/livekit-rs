@@ -2775,6 +2775,26 @@ fn peer_stats_native_cut_with_clean_stats_still_applies_allocation_immediately()
 }
 
 #[test]
+fn h264_target_is_base_only_without_rewriting_subscriber_fps_limits() {
+    let now = Instant::now();
+    let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let d = engine.downs.get_mut(di).unwrap();
+    d.subscriber_temporal_limit = 2;
+    let ui = d.up;
+    // Isolate the allocator from SDP. The same unmeasured 500 kbps
+    // spatial encoding must retain its cost across codec changes.
+    for (mime, temporal) in [("video/H264", 0), ("video/vp8", 2)] {
+        engine.ups.get_mut(ui).unwrap().mime = mime.to_owned();
+        engine.allocate_transport(tid, now);
+        let d = engine.downs.get_mut(di).unwrap();
+        assert_eq!(d.last_grant.temporal, temporal);
+        assert_eq!(d.subscriber_temporal_limit, 2);
+        assert_eq!(d.forwarded_temporal_limit(engine.ups.get(ui).unwrap(), 0), temporal as u8);
+        assert_eq!(engine.transports[&tid].allocated_bps, 500_000);
+    }
+}
+
+#[test]
 fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
     let start = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);

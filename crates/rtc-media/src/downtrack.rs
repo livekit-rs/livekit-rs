@@ -356,13 +356,23 @@ impl DownTrack {
         self.subscriber_temporal_limit
     }
 
+    /// Forwarder.updateAllocation restricts H.264 targets to T0. Keep the
+    /// subscriber's own limit intact for a later change of codec.
+    pub(crate) fn allocation_temporal_limit(&self, up: &UpTrack) -> u8 {
+        if up.mime.eq_ignore_ascii_case("video/h264") || up.mime.eq_ignore_ascii_case("h264") {
+            0
+        } else {
+            self.subscriber_temporal_limit
+        }
+    }
+
     /// The temporal ceiling this downtrack may forward: the subscriber's own
     /// fps-derived limit ∧ the allocator's granted layer. Go intersects the same three
     /// maxima (`forwarder.go:2603-2605`: subscribed, seen, available), and `alloc_cap`
     /// is the spatial half of that intersection.
     pub(crate) fn forwarded_temporal_limit(&mut self, up: &UpTrack, spatial: i32) -> u8 {
-        self.subscriber_temporal_limit(up, spatial)
-            .min(self.alloc_temporal_cap)
+        self.subscriber_temporal_limit(up, spatial);
+        self.allocation_temporal_limit(up).min(self.alloc_temporal_cap)
     }
 
     /// UpdateTrackSettings with 100 ms debounce, immediate on disabled→enabled.

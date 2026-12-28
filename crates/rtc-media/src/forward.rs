@@ -2146,7 +2146,7 @@ impl MediaEngine {
             .filter_map(|&di| {
                 let d = downs.get(di)?;
                 let u = ups.get(d.up)?;
-                let temporal_cap = i32::from(d.subscriber_temporal_limit);
+                let temporal_cap = i32::from(d.allocation_temporal_limit(u));
                 let obs = u.bitrate_observation();
                 let exempt = u.unmanaged_screenshare();
                 let max_spatial = if d.sub_muted || d.pub_muted {
