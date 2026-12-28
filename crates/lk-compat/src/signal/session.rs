@@ -1,5 +1,6 @@
 //! One signal WebSocket: frames ⇄ engine session (signaling.md §1.5, §9, §10).
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
@@ -7,6 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use lk_protocol::livekit as pb;
 use pb::signal_response::Message as Resp;
 use prost::Message as _;
+use prost_reflect::MessageDescriptor;
 use rtc_core::permission::Grants;
 use rtc_core::session::SignalClaimsSnapshot;
 use rtc_core::session::{ClientMeta, JoinInfo, ReconnectInfo, SessionOutput, SignalEvent};
@@ -16,6 +18,7 @@ use crate::convert;
 use crate::signal::encode::{EncodeCtx, Inbound, RequestCache, decode_request, encode_signal};
 use crate::signal::ice;
 use crate::state::AppState;
+use crate::twirp::decode_budget;
 
 /// WS control ping frequency.
 const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
@@ -132,6 +135,41 @@ pub(crate) fn decode_text_request(text: &str) -> Result<pb::SignalRequest, serde
     lk_protocol::json::decode_frame(text.as_bytes())
 }
 
+/// `livekit.SignalRequest` from the pinned pool, the descriptor Go walks
+/// (`wsprotocol.go:130` passes `msg.ProtoReflect().Descriptor()`).
+fn signal_request_descriptor() -> Option<&'static MessageDescriptor> {
+    static DESC: OnceLock<Option<MessageDescriptor>> = OnceLock::new();
+    DESC.get_or_init(|| {
+        lk_protocol::json::descriptor_pool().get_message_by_name("livekit.SignalRequest")
+    })
+    .as_ref()
+}
+
+/// Go prices every websocket signal message before decoding it
+/// (`wsprotocol.go:130` binary, `:137` text), with the budget sized from
+/// `conf.Limit.SignalMessageSizeLimit` (`rtcservice.go:525` → `NewWSSignalConnection`). An over-budget
+/// frame takes the same exit as an undecodable one: the read loop returns
+/// (`rtcservice.go:658-666`) and the deferred cleanup closes with `CloseWithReason("")` (`:492`), which
+/// the client sees as close 1000 with an empty reason — measured on the sealed binary against a
+/// deliberately garbled frame, which is byte-identical, so this reuses the `invalid_frame` path rather
+/// than inventing a third termination.
+///
+/// `utils.DecodeBudget` sizes a non-positive limit from the 2 MiB default, and `nonzero_usize` already
+/// collapses a non-positive config value to `None`, so `unwrap_or(0)` reaches the same budget.
+pub(crate) fn signal_frame_over_budget(limit: Option<usize>, json: bool, body: &[u8]) -> bool {
+    // apibudget.go:37-41: without a descriptor the guard stays silent and the codec reports the decode
+    // error, which is what an unknown-message stream does in Go too.
+    let Some(input) = signal_request_descriptor() else {
+        return false;
+    };
+    decode_budget::exceeded(
+        input,
+        json,
+        body,
+        limit.unwrap_or(0) as u64,
+    )
+}
+
 impl SessionCtx {
     /// Compose the actual binary Blob response from its source provenance.
     fn compose_frame(
@@ -244,7 +282,7 @@ impl SessionCtx {
         }
     }
 
-    /// Refresh token with current claims (roommanager.go:1156-1191).
+    /// Refresh token with current claims (`roommanager.go:1196-1231`).
     pub(crate) fn refresh_token(&mut self, info: &SignalClaimsSnapshot) -> Option<String> {
         // Keep the stored grants in sync with server-side changes.
         self.grants.name = info.name.clone();
@@ -365,6 +403,10 @@ pub async fn run(
                 let (request, raw_request) = match frame {
                     Message::Binary(b) => {
                         mode = Mode::Binary;
+                        if signal_frame_over_budget(ctx.state.config.limits.signal_message_size_limit, false, &b) {
+                            invalid_frame = true;
+                            break;
+                        }
                         match decode_binary_request(b.as_ref()) {
                             Ok(r) => {
                                 let keep = matches!(&r.message, Some(pb::signal_request::Message::StoreDataBlobRequest(_) | pb::signal_request::Message::GetDataBlobRequest(_)));
@@ -378,6 +420,10 @@ pub async fn run(
                     }
                     Message::Text(t) => {
                         mode = Mode::Json;
+                        if signal_frame_over_budget(ctx.state.config.limits.signal_message_size_limit, true, t.as_bytes()) {
+                            invalid_frame = true;
+                            break;
+                        }
                         match decode_text_request(t.as_str()) {
                             Ok(r) => (r, None),
                             Err(_) => { invalid_frame = true; break; },
@@ -493,6 +539,129 @@ where
             Ok(())
         }
         _ => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod signal_decode_budget {
+    use super::*;
+
+    fn varint(mut n: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(b);
+                return out;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn tag(field: u64, wt: u64) -> Vec<u8> {
+        varint((field << 3) | wt)
+    }
+
+    fn signal_desc() -> &'static MessageDescriptor {
+        signal_request_descriptor().expect("livekit.SignalRequest is in the pinned pool")
+    }
+
+    #[test]
+    fn binary_signal_budget_counts_every_field_occurrence() {
+        // `utils.DecodeBudget(800)` gives MaxFields = 800/8 = 100. Field 200 is unknown to
+        // SignalRequest, so `wire.go` keeps each occurrence as unknown bytes (3 wire bytes: a 2-byte tag
+        // plus a 1-byte value) and `tally.count` charges one per occurrence.
+        let one = [tag(200, 0), varint(1)].concat();
+        let size_limit = 800;
+        assert!(
+            !decode_budget::exceeded(&signal_desc(), false, &one.repeat(100), size_limit),
+            "MaxFields itself is accepted"
+        );
+        assert!(
+            decode_budget::exceeded(&signal_desc(), false, &one.repeat(101), size_limit),
+            "one field past MaxFields is refused"
+        );
+    }
+
+    #[test]
+    fn json_signal_budget_counts_list_elements() {
+        // `protojson.go:131` charges the object key, then — because "a" is unknown to SignalRequest —
+        // `skip` (`protojson.go:344`) counts *every* remaining token, including the closing `]`. So a
+        // document with one key and n elements costs n + 2 counts, not n + 1.
+        let build = |n: usize| format!("{{\"a\":[{}]}}", vec!["1"; n].join(","));
+        let size_limit = 800; // MaxFields = 100
+        assert!(
+            !decode_budget::exceeded(&signal_desc(), true, build(98).as_bytes(), size_limit),
+            "98 elements + key + closing delimiter is exactly MaxFields"
+        );
+        assert!(
+            decode_budget::exceeded(&signal_desc(), true, build(99).as_bytes(), size_limit),
+            "the first element past MaxFields is refused"
+        );
+    }
+
+    #[test]
+    fn the_default_budget_leaves_real_signal_frames_alone() {
+        // An unset `signal_message_size_limit` still gets Go's 2 MiB budget (MaxFields 262 144), and no
+        // ordinary client message comes near it.
+        let cases: Vec<(bool, Vec<u8>)> = vec![
+            (false, Vec::new()),
+            (
+                false,
+                pb::SignalRequest {
+                    message: Some(pb::signal_request::Message::Ping(7)),
+                }
+                .encode_to_vec(),
+            ),
+            (
+                false,
+                pb::SignalRequest {
+                    message: Some(pb::signal_request::Message::Offer(pb::SessionDescription {
+                        r#type: "offer".into(),
+                        sdp: "v=0\r\n".repeat(2000),
+                        ..Default::default()
+                    })),
+                }
+                .encode_to_vec(),
+            ),
+            (true, br#"{"ping":"7"}"#.to_vec()),
+            (
+                true,
+                format!(
+                    r#"{{"offer":{{"type":"offer","sdp":"{}"}}}}"#,
+                    "v".repeat(400_000)
+                )
+                .into_bytes(),
+            ),
+        ];
+        for (json, body) in cases {
+            assert!(
+                !decode_budget::exceeded(&signal_desc(), json, &body, 0),
+                "{} frame of {} bytes refused by the default budget",
+                if json { "json" } else { "binary" },
+                body.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_configured_limit_tightens_the_walk() {
+        // `rtcservice.go:525` hands the same limit to both the transport cap and the budget, so lowering
+        // it must make a previously-cheap frame refuse-able rather than leaving the guard inert.
+        let one = [tag(200, 0), varint(1)].concat();
+        assert!(decode_budget::exceeded(
+            &signal_desc(),
+            false,
+            &one.repeat(3),
+            16
+        ));
+        assert!(!decode_budget::exceeded(
+            &signal_desc(),
+            false,
+            &one.repeat(2),
+            16
+        ));
     }
 }
 

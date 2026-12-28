@@ -346,7 +346,10 @@ async fn connect(
         }
         Ok(Some(start::Started::Remote(remote, first))) => {
             return ws.on_upgrade(move |socket| {
-                remote::run(socket, remote, first, client, state.manager.clone())
+                remote::run(
+                    socket, remote, first, client, state.manager.clone(),
+                    state.config.limits.signal_message_size_limit,
+                )
             });
         }
         Ok(Some(start::Started::Local(handle, first))) => (handle, *first),

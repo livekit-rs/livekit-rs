@@ -14,6 +14,7 @@ pub(super) async fn run(
     first: Vec<u8>,
     client: rtc_core::session::ClientMeta,
     manager: rtc_runtime::RoomManager,
+    limit: Option<usize>,
 ) {
     let (mut tx, mut rx) = socket.split();
     let mut json = false;
@@ -48,12 +49,37 @@ pub(super) async fn run(
                     }
                 };
                 let received_bytes=super::session::application_frame_len(&frame);
-                let raw=match frame{
-                    Message::Binary(raw)=>{json=false;if lk_protocol::wire::decode::<pb::SignalRequest>(&raw).is_err(){invalid=true;break;}raw.to_vec()},
-                    Message::Text(text)=>{json=true;match lk_protocol::json::decode_frame::<pb::SignalRequest>(text.as_bytes()){Ok(request)=>request.encode_to_vec(),Err(_)=>{invalid=true;break;}}},
-                    Message::Close(_)=>break,Message::Ping(_)|Message::Pong(_)=>continue,
+                // Apply the same ingress checks as the local owner, before
+                // re-encoding JSON. Keep the original binary wire for relay.
+                let (request, raw) = match frame {
+                    Message::Binary(raw) => {
+                        json = false;
+                        if super::session::signal_frame_over_budget(limit, false, &raw) {
+                            invalid = true;
+                            break;
+                        }
+                        let Ok(request) = super::session::decode_binary_request(&raw) else {
+                            invalid = true;
+                            break;
+                        };
+                        (request, raw.to_vec())
+                    }
+                    Message::Text(text) => {
+                        json = true;
+                        if super::session::signal_frame_over_budget(limit, true, text.as_bytes()) {
+                            invalid = true;
+                            break;
+                        }
+                        let Ok(request) = super::session::decode_text_request(&text) else {
+                            invalid = true;
+                            break;
+                        };
+                        let raw = request.encode_to_vec();
+                        (request, raw)
+                    }
+                    Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => continue,
                 };
-                let request=match lk_protocol::wire::decode::<pb::SignalRequest>(&raw){Ok(request)=>request,Err(_)=>{invalid=true;break;}};
                 manager.record_signaling(received_bytes.unwrap(),false);
                 let response_frame=if matches!(&request.message,Some(pb::signal_request::Message::Ping(_)|pb::signal_request::Message::PingReq(_))){
                     let mut cache=super::encode::RequestCache::default();

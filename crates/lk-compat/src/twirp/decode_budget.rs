@@ -20,15 +20,9 @@
 //! * legacy group wire types are refused outright (`wire.go:201`). This is why Go answers a
 //!   mis-aligned protobuf stream with the complexity message instead of a decode error.
 //!
-//! The third axis, estimated *decoded* bytes (`MaxDecodedBytes = sizeLimit * 16`), prices Go's
-//! generated struct layout, slice growth and reflection boxing (`decodebudget/cost.go`). It has no Rust
-//! counterpart and is deliberately not mirrored. It usually binds above `MaxFields` — on the API's 10 MiB
-//! budget, 1 310 719 fields of repeated empty `livekit.Output` in 2 621 438 wire bytes is accepted by Go
-//! (SPEC-0079 #368 §8) — but that is budget-dependent, not a general property: at the join path's 1 MiB
-//! budget Go refuses 57 533 empty nested `livekit.AddTrackRequest` occurrences, a count far below
-//! `MaxFields` = 131 072, i.e. ~297 bytes per nested struct against the 16 MiB estimate (SPEC-0079 u1l,
-//! `out/join-cost.json`). Mirroring it would mean reproducing Go's generated layouts, so the nested-message
-//! band between that flip and `MaxFields` stays an accepted residual rather than an approximate gate.
+//! Allocation accounting currently covers the JoinRequest root, metadata, participant SID
+//! and the repeated AddTrackRequest structs and pointer array. Other message layouts,
+//! maps and nested payloads still need separate allocation models.
 //!
 //! Well-known types are the one JSON asymmetry that is approximated: protojson walks `Struct`,
 //! `ListValue` and `Value` as their oneof/map contents (`protojson_wkt.go:105/121`), which charges
@@ -147,6 +141,57 @@ pub(crate) fn exceeded(
     .is_some()
 }
 
+// Go's generated decoder on 64-bit targets. These are allocation costs from
+// protocol/decodebudget.Proto.Estimate, not Rust struct sizes.
+struct JoinCost {
+    bytes: usize,
+    tracks: usize,
+    capacity: usize,
+}
+
+impl JoinCost {
+    fn allocation(n: usize) -> usize {
+        const CLASSES: &[usize] = &[
+            0, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256,
+            288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280,
+            1408, 1536, 1792, 2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144, 6528,
+            6784, 6912, 8192, 9472, 9728, 10240, 10880, 12288, 13568, 14336, 16384, 18432,
+            19072, 20480, 21760, 24576, 27264, 28672, 32768,
+        ];
+        if n > 32768 {
+            return n.next_multiple_of(8192);
+        }
+        CLASSES[CLASSES.partition_point(|&size| size < n)]
+    }
+
+    fn charge(&mut self, number: u32, len: usize, limit: usize) -> R<()> {
+        match number {
+            3 | 9 => self.bytes += Self::allocation(len),
+            5 => {
+                self.bytes += 240;
+                if self.tracks == self.capacity {
+                    // runtime.growslice for one more pointer, including malloc
+                    // headers on scanned small objects above 512 bytes.
+                    let cap = self.capacity;
+                    let next = if cap < 256 { (2 * cap).max(1) } else { cap + (cap + 768) / 4 };
+                    let requested = next * 8;
+                    let header = if (513..=32760).contains(&requested) { 8 } else { 0 };
+                    let allocated = Self::allocation(requested + header);
+                    self.bytes += allocated;
+                    self.capacity = (allocated - header) / 8;
+                }
+                self.tracks += 1;
+            }
+            _ => return Ok(()),
+        }
+        // decodebudget.tally adds a five percent margin.
+        if self.bytes + self.bytes / 20 > limit {
+            return Err(Bail::Over);
+        }
+        Ok(())
+    }
+}
+
 struct Walk {
     max_fields: i64,
     fields: i64,
@@ -169,6 +214,8 @@ impl Walk {
         if depth > MAX_DEPTH {
             return Err(Bail::Over);
         }
+        let mut join = (depth == 1 && desc.full_name() == "livekit.JoinRequest")
+            .then_some(JoinCost { bytes: 160, tracks: 0, capacity: 0 });
         while !data.is_empty() {
             self.count()?;
             let Some((number, wt, consumed)) = read_tag(data) else {
@@ -194,6 +241,9 @@ impl Walk {
             }
             if wt != WT_BYTES {
                 continue;
+            }
+            if let Some(cost) = &mut join {
+                cost.charge(number, payload.len(), (self.max_fields as usize).saturating_mul(128))?;
             }
             match field.kind() {
                 // A message field recurses; a map recurses into its synthetic entry message, whose key

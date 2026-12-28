@@ -3,6 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
+use std::sync::OnceLock;
+use prost_reflect::MessageDescriptor;
+use crate::twirp::decode_budget;
 
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine as _;
@@ -301,6 +304,22 @@ pub(super) fn publish_suffix_requested(single_pc: bool, query: &HashMap<String, 
     !single_pc && query.get("publish").is_some_and(|value| !value.is_empty())
 }
 
+/// `livekit.JoinRequest`'s descriptor, for the structural walk Go applies on the join path.
+fn join_request_descriptor() -> Option<&'static MessageDescriptor> {
+    static DESC: OnceLock<Option<MessageDescriptor>> = OnceLock::new();
+    DESC.get_or_init(|| {
+        lk_protocol::json::descriptor_pool().get_message_by_name("livekit.JoinRequest")
+    })
+    .as_ref()
+}
+
+fn join_inner_over_budget(inner: &[u8]) -> bool {
+    let Some(input) = join_request_descriptor() else {
+        return false;
+    };
+    decode_budget::exceeded(input, false, inner, JOIN_REQUEST_MAX as u64)
+}
+
 fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
     let bytes = base64::engine::general_purpose::URL_SAFE
         .decode(raw)
@@ -310,6 +329,12 @@ fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
                 "cannot base64 decode wrapped join request",
             )
         })?;
+    static WRAPPER: OnceLock<Option<MessageDescriptor>> = OnceLock::new();
+    if let Some(desc) = WRAPPER.get_or_init(|| {
+        lk_protocol::json::descriptor_pool().get_message_by_name("livekit.WrappedJoinRequest")
+    }) && decode_budget::exceeded(desc, false, &bytes, JOIN_REQUEST_MAX as u64) {
+        return Err(HttpFailure::new(StatusCode::BAD_REQUEST, "cannot unmarshal wrapped join request"));
+    }
     let wrapped =
         lk_protocol::wire::decode::<pb::WrappedJoinRequest>(bytes.as_slice()).map_err(|_| {
             HttpFailure::new(
@@ -319,7 +344,7 @@ fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
         })?;
     let inner = if wrapped.compression == pb::wrapped_join_request::Compression::Gzip as i32 {
         let mut out = Vec::new();
-        let mut reader = flate2::read::GzDecoder::new(wrapped.join_request.as_slice())
+        let mut reader = flate2::read::MultiGzDecoder::new(wrapped.join_request.as_slice())
             .take(JOIN_REQUEST_MAX as u64 + 1);
         reader.read_to_end(&mut out).map_err(|_| {
             HttpFailure::new(
@@ -343,6 +368,12 @@ fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
         }
         wrapped.join_request
     };
+    if join_inner_over_budget(inner.as_slice()) {
+        return Err(HttpFailure::new(
+            StatusCode::BAD_REQUEST,
+            "cannot unmarshal join request",
+        ));
+    }
     lk_protocol::wire::decode::<pb::JoinRequest>(inner.as_slice())
         .map_err(|_| HttpFailure::new(StatusCode::BAD_REQUEST, "cannot unmarshal join request"))
 }
@@ -1457,5 +1488,136 @@ fn dtls_sdk_ingress_preserves_only_bounded_future_values() {
         };
         augment_client_info(&mut client, &HeaderMap::new(), None);
         assert_eq!(client.sdk, expected);
+    }
+}
+
+#[cfg(test)]
+mod join_budget_tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    /// `utils.DecodeBudget(1 MiB).MaxFields` (`pkg/limits/decode.go:28`, `protobudget.go:37-43`).
+    const MAX_FIELDS: usize = JOIN_REQUEST_MAX / 8;
+    /// Field 200 is unknown to `livekit.JoinRequest`: a 2-byte tag (`200 << 3`) plus a 1-byte value.
+    const UNKNOWN: &[u8] = &[0xa0, 0x0c, 0x01];
+    /// One empty `add_track_requests` (field 5, length-delimited) occurrence.
+    const EMPTY_TRACK: &[u8] = &[0x2a, 0x00];
+
+    #[test]
+    fn gzip_members_share_one_join_limit() {
+        let inner = join_with(UNKNOWN, 1);
+        let data = [gzip(&inner[..1]), gzip(&inner[1..])].concat();
+        let join = decode_join_request(&wrapped(data, true)).unwrap();
+        assert_eq!(join.metadata, "m");
+
+        let data = [gzip(&inner), gzip(&vec![0; JOIN_REQUEST_MAX])].concat();
+        let err = decode_join_request(&wrapped(data, true)).unwrap_err();
+        assert_eq!(err.body, "join request too large");
+    }
+
+    fn gzip(inner: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(inner).expect("gzip write");
+        encoder.finish().expect("gzip finish")
+    }
+
+    fn wrapped(inner: Vec<u8>, gzip_arm: bool) -> String {
+        let outer = pb::WrappedJoinRequest {
+            compression: if gzip_arm {
+                pb::wrapped_join_request::Compression::Gzip as i32
+            } else {
+                pb::wrapped_join_request::Compression::None as i32
+            },
+            join_request: inner,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        base64::engine::general_purpose::URL_SAFE.encode(outer)
+    }
+
+    fn join_with(pattern: &[u8], count: usize) -> Vec<u8> {
+        let mut inner = pb::JoinRequest {
+            metadata: "m".into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        for _ in 0..count {
+            inner.extend_from_slice(pattern);
+        }
+        inner
+    }
+
+    #[test]
+    fn join_walk_accepts_max_fields_and_refuses_one_more() {
+        // `metadata` is JoinRequest field 3, so the head costs one occurrence: the last accepted rung is
+        // `MaxFields - 1` added occurrences, matching Go's measured flip at 131 066 added with a 6-count
+        // head (SPEC-0079 u1l, `out/join-cost.json`).
+        let at = wrapped(gzip(&join_with(UNKNOWN, MAX_FIELDS - 1)), true);
+        let over = wrapped(gzip(&join_with(UNKNOWN, MAX_FIELDS)), true);
+        assert_eq!(decode_join_request(&at).unwrap().metadata, "m");
+        let error = decode_join_request(&over).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.body, "cannot unmarshal join request");
+        assert!(
+            join_inner_over_budget(join_with(UNKNOWN, MAX_FIELDS).as_slice()),
+            "one occurrence past MaxFields must trip the walk"
+        );
+        assert!(
+            !join_inner_over_budget(join_with(UNKNOWN, MAX_FIELDS - 1).as_slice()),
+            "the head plus MaxFields-1 occurrences is inside the budget"
+        );
+    }
+
+    #[test]
+    fn walk_violation_travels_the_gzip_arm_at_a_wire_size_the_transport_allows() {
+        // Proves the gate is reachable rather than masked: the refused blob is a few hundred base64 bytes,
+        // while the uncompressed equivalent needs ~350 KiB (which Rust's HTTP/1 layer refuses first).
+        let over = join_with(UNKNOWN, MAX_FIELDS + 1);
+        let gzip_arm = wrapped(gzip(&over), true);
+        assert!(
+            gzip_arm.len() < 4096,
+            "gzip arm must stay far under any request-line cap, measured {}",
+            gzip_arm.len()
+        );
+        assert!(over.len() > 300_000, "the same blob is huge uncompressed");
+        let error = decode_join_request(&gzip_arm).unwrap_err();
+        assert_eq!(error.body, "cannot unmarshal join request");
+        // The in-budget neighbour on the same arm still joins.
+        let ok = wrapped(gzip(&join_with(UNKNOWN, MAX_FIELDS / 2)), true);
+        assert_eq!(decode_join_request(&ok).unwrap().metadata, "m");
+    }
+
+    #[test]
+    fn length_arm_still_prices_the_inner_bytes_before_the_walk() {
+        // Go checks `len(wrappedJoinRequest.JoinRequest) > DefaultMaxHeaderBytes` (`rtcservice.go:190-195`)
+        // before it walks, so an oversized inner keeps its own text on both arms — including the gzip arm,
+        // where the decompressed stream is the thing measured (`zip-too-large` in `out/join-wrap.json`).
+        let inner = join_with(EMPTY_TRACK, JOIN_REQUEST_MAX / 2 + 2);
+        assert!(inner.len() > JOIN_REQUEST_MAX);
+        let error = decode_join_request(&wrapped(inner.clone(), false)).unwrap_err();
+        assert_eq!(error.body, "join request too large");
+        let error = decode_join_request(&wrapped(gzip(&inner), true)).unwrap_err();
+        assert_eq!(error.body, "join request too large");
+    }
+
+    #[test]
+    fn repeated_track_allocations_match_go_on_both_join_paths() {
+        // Go Proto.Estimate for metadata "m" and empty add_track_requests.
+        let at = join_with(EMPTY_TRACK, 57_533);
+        let over = join_with(EMPTY_TRACK, 57_534);
+        assert!(!join_inner_over_budget(&at));
+        for (bytes, compressed) in [(gzip(&over), true), (over, false)] {
+            let err = decode_join_request(&wrapped(bytes, compressed)).unwrap_err();
+            assert_eq!(err.body, "cannot unmarshal join request");
+        }
+    }
+
+    #[test]
+    fn wrapper_has_its_own_structural_check() {
+        let raw = base64::engine::general_purpose::URL_SAFE.encode([0x0b, 0x0c]);
+        let err = decode_join_request(&raw).unwrap_err();
+        assert_eq!(err.body, "cannot unmarshal wrapped join request");
     }
 }
