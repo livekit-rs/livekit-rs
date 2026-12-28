@@ -87,6 +87,12 @@ impl<'a> DirectApi<'a> {
         self.rtc.session.receiver_estimate_drops()
     }
 
+    /// Latest RTP output stamped with absolute send time or TWCC across
+    /// all streams, including repair packets and sources since removed.
+    pub fn last_bwe_output(&self) -> Option<std::time::Instant> {
+        self.rtc.session.last_bwe_output
+    }
+
     /// Return per-stream actual emitted RTP observations, never capacity proof.
     pub fn remote_feedback_stats(&self) -> Vec<crate::RemoteFeedbackStats> {
         self.rtc.session.remote_feedback_stats()

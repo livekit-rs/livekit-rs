@@ -364,20 +364,18 @@ impl Feedback {
                 .any(|s| s.ssrc == *ssrc || s.rtx_ssrc == Some(*ssrc))
         });
     }
-    pub fn maybe_reset_paused(&mut self, rtc: &mut Rtc, paused: bool, now: Instant) {
-        if !paused || self.policy.state() != CongestionState::Congested {
+    pub fn maybe_reset_paused(&mut self, rtc: &mut Rtc, eligible: bool, now: Instant) {
+        if !eligible || self.policy.state() == CongestionState::None {
             return;
         }
-        let stats = rtc.direct_api().remote_feedback_stats();
-        let last = stats
-            .iter()
-            .filter(|s| self.video_mids.contains(&s.mid))
-            .filter_map(|s| s.last_output_at)
-            .max()
-            .unwrap_or(self.origin);
-        if now.duration_since(last).as_nanos() as i128
-            > i128::from(self.allocator.paused_min_wait.as_nanos_i64())
-        {
+        // Go pacer.Base holds a transport-wide clock, independent of the
+        // current video inventory. Its initial zero predates any wait window.
+        let last = rtc.direct_api().last_bwe_output();
+        if last.is_none_or(|sent| {
+            now.saturating_duration_since(sent).as_nanos() as i128
+                > i128::from(self.allocator.paused_min_wait.as_nanos_i64())
+        }) {
+            let stats = rtc.direct_api().remote_feedback_stats();
             self.finish(rtc, &stats, false, now);
             self.active = None;
             self.next_poll = None;
@@ -950,6 +948,30 @@ mod tests {
             FeedbackMode::NativeSendSide
         );
     }
+    #[test]
+    fn deficient_receiver_can_resume_probing_before_first_stamped_packet() {
+        let start = Instant::now();
+        let mut r = rtc(start);
+        let mut config = CongestionControl::default();
+        let estimate = &mut config.remote_bwe.channel_observer_non_probe.estimate;
+        estimate.required_samples = 3;
+        estimate.required_samples_min = 3;
+        estimate.collapse_threshold = rtc_core::config::PolicyDuration::ZERO;
+        let mut f = Feedback::new(&config, start);
+        f.update_tracks(vec![Mid::new()], 1_000_000);
+        for (index, value) in [800_000, 600_000, 400_000].into_iter().enumerate() {
+            let at = start + Duration::from_millis((index as u64 + 1) * 10);
+            f.estimate(value, &[], &mut r, at);
+        }
+        let now = start + Duration::from_millis(40);
+        f.maybe_reset_paused(&mut r, false, now);
+        assert!(f.is_congested());
+        f.maybe_reset_paused(&mut r, true, now);
+        assert!(!f.is_congested());
+        assert_eq!(f.capacity(), 400_000);
+        assert_eq!(f.counters.paused_resets, 1);
+    }
+
     #[test]
     fn receiver_owner_ledger_charges_each_probe_cluster_it_requests() {
         let start = Instant::now();

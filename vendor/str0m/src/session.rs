@@ -164,6 +164,7 @@ pub(crate) struct Session {
     send_transport_cc: bool,
     rtp_output_started: bool,
     remote_feedback_enabled: bool,
+    pub(crate) last_bwe_output: Option<Instant>,
     send_side_observer: Option<crate::send_side_feedback::SendSideObserver>,
     rtcp_admission: Option<fn(&[u8]) -> bool>,
     pending_receiver_estimates: VecDeque<(Bitrate, Vec<u32>)>,
@@ -293,6 +294,7 @@ impl Session {
             send_transport_cc: true,
             rtp_output_started: false,
             remote_feedback_enabled: false,
+            last_bwe_output: None,
             send_side_observer: None,
             rtcp_admission: None,
             pending_receiver_estimates: VecDeque::new(),
@@ -1977,6 +1979,9 @@ impl Session {
             );
         }
         self.rtp_output_started = true;
+        if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
+            self.last_bwe_output = Some(now);
+        }
         if let Some(observer) = &mut self.send_side_observer {
             observer.push(crate::SendSideFeedback::Sent(crate::SendSidePacket {
                 at: now,
@@ -2132,6 +2137,9 @@ impl Session {
                 raw_packets.push_back(Box::new(RawPacket::RtpTx(header.clone(), wire.clone())));
             }
             self.rtp_output_started = true;
+            if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
+                self.last_bwe_output = Some(now);
+            }
             if let Some(observer) = &mut self.send_side_observer {
                 observer.push(crate::SendSideFeedback::Sent(crate::SendSidePacket {
                     at: now,

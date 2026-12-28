@@ -2471,7 +2471,7 @@ impl MediaEngine {
             remote.update_tracks(mids, plan.video_bps);
             remote.maybe_reset_paused(
                 &mut t.rtc,
-                t.spec.allow_pause && !video.is_empty() && t.paused_video_tracks == video.len(),
+                t.spec.allow_pause && t.allocator_deficient,
                 now,
             );
             if !connected || t.bw_override_bps > 0 {
