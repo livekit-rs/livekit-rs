@@ -546,7 +546,7 @@ pub(crate) fn to_server_config(
         let ttl = match s.ttl {
             0 => DEFAULT_EXTERNAL_TURN_TTL,
             t if t < 0 => DEFAULT_TURN_TTL,
-            t => t as u64,
+            t => (t as u64).min(24 * 60 * 60),
         };
         turn_servers.push(ExternalTurnServer {
             host: s.host.clone(),

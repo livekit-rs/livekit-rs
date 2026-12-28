@@ -8,6 +8,8 @@ use rtc_core::config::{IceServerProtocol, ServerConfig};
 use rtc_core::ids::ParticipantSid;
 use rtc_core::session::ClientMeta;
 
+use std::time::Duration;
+
 use crate::state::AppState;
 
 /// Version reported on the wire. Clients gate behavior on the upstream server
@@ -52,8 +54,9 @@ pub fn ice_servers_for_preference(
     mut tls_only: bool,
 ) -> Vec<pb::IceServer> {
     let cfg = &state.config;
-    // Exact source: external TLS alone does not retain this embedded-UDP filter.
-    if tls_only && cfg.turn.tls_port.is_none() {
+    // `roommanager.go:1099-1102`: TLS-only is dropped only when the node offers no TLS TURN at all, and
+    // `IsTURNSEnabled` counts an external `tls` server, not just the embedded listener.
+    if tls_only && !cfg.turns_enabled() {
         tls_only = false;
     }
     let mut out = Vec::new();
@@ -62,7 +65,7 @@ pub fn ice_servers_for_preference(
     // Embedded TURN.
     if cfg.turn.enabled {
         let mut urls = Vec::new();
-        if let Some(port) = cfg.turn.udp_port.filter(|_| !tls_only) {
+        if let Some(port) = cfg.turn.udp_port.filter(|port| *port != 0 && !tls_only) {
             has_stun = true;
             if let Some(ip) = cfg.rtc.node_ip.v4 {
                 urls.push(format!("turn:{ip}:{port}?transport=udp"));
@@ -71,13 +74,12 @@ pub fn ice_servers_for_preference(
                 urls.push(format!("turn:[{ip}]:{port}?transport=udp"));
             }
         }
-        if let Some(port) = cfg.turn.tls_port
+        if cfg.turn.tls_port.unwrap_or_default() != 0
             && !cfg.turn.domain.is_empty()
         {
             // Fixed RoomManager always advertises embedded TURN/TLS on 443,
             // independently of its internal listener or external termination.
             let advertised = 443;
-            let _listener_port = port;
             urls.push(format!(
                 "turns:{}:{advertised}?transport=tcp",
                 cfg.turn.domain
@@ -97,8 +99,16 @@ pub fn ice_servers_for_preference(
         }
     }
 
-    // Configured external TURN servers.
+    // Configured external TURN servers. `roommanager.go:1134-1139` sets the STUN flag from the
+    // configured list *before* the TLS-only filter runs, so a TLS-only client whose external servers are
+    // all UDP or TCP gets neither an external entry nor the default STUN fallback.
+    if !cfg.rtc.turn_servers.is_empty() {
+        has_stun = true;
+    }
     for t in &cfg.rtc.turn_servers {
+        if tls_only && t.protocol != IceServerProtocol::Tls {
+            continue;
+        }
         let url = match t.protocol {
             IceServerProtocol::Udp => format!("turn:{}:{}?transport=udp", t.host, t.port),
             IceServerProtocol::Tcp => format!("turn:{}:{}?transport=tcp", t.host, t.port),
@@ -113,7 +123,6 @@ pub fn ice_servers_for_preference(
             username,
             credential,
         });
-        has_stun = true;
     }
 
     // The upstream list contains addresses and always prepends the scheme.
@@ -148,11 +157,14 @@ fn rest_credentials(
     participant: &ParticipantSid,
     ttl: std::time::Duration,
 ) -> (String, String) {
+    // `roommanager.go:1152-1158`: 0 means the external default, then the same clamp as the
+    // embedded credentials, so an oversized configured TTL cannot outlive `TURNMaxTTLSeconds`.
     let ttl = if ttl.is_zero() {
         std::time::Duration::from_secs(14_400)
     } else {
         ttl
-    };
+    }
+    .min(Duration::from_secs(crate::turn_auth::MAX_TTL_SECS));
     let expiry = rtc_core::util::unix_s() + ttl.as_secs() as i64;
     let username = format!("{expiry}:{participant}");
     let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(secret).expect("hmac accepts any key");
@@ -297,13 +309,16 @@ fn static_version_cmp(value: &str, release: &str, release_parts: [&str; 3]) -> s
 mod static_client_configuration_tests;
 
 #[cfg(test)]
+#[path = "ice_tls_only_tests.rs"]
+mod ice_tls_only_tests;
+
+#[cfg(test)]
 mod fallback_wire_tests {
     use super::*;
     use rtc_core::config::{ExternalTurnServer, IceServerProtocol};
     use std::sync::Arc;
     #[tokio::test]
-    async fn tls_preference_filters_only_embedded_udp_and_preserves_source_stun_and_external_turn()
-    {
+    async fn tls_preference_filters_embedded_udp_and_non_tls_external_turn() {
         let (_, net) = crate::test_support::state().await;
         for (tls_port, tls_only) in [(Some(5349), false), (Some(5349), true), (None, true)] {
             let mut cfg = crate::test_support::config();
@@ -349,10 +364,10 @@ mod fallback_wire_tests {
                 .into_iter()
                 .flat_map(|server| server.urls)
                 .collect::<Vec<_>>();
-            assert!(
+            assert_eq!(
                 urls.iter()
                     .any(|url| url == "turn:external.example.test:3478?transport=udp"),
-                "external TURN is not filtered by TLS-only"
+                !effective
             );
             assert!(
                 !urls.iter().any(|url| url.starts_with("stun:")),
