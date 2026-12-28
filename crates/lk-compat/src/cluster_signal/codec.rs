@@ -44,9 +44,10 @@ pub(crate) fn start_session(
         claims["kindDetails"] = json!(details);
     }
     if let Some(config) = &grants.room_config {
-        claims["roomConfig"] =
-            serde_json::to_value(crate::auth::claims::room_config_to_proto(config))
-                .map_err(failure)?;
+        // Go marshals ClaimGrants.RoomConfig with ProtoJSON, including numeric
+        // unknown enums and signed zero in advanced recording options.
+        let config = crate::auth::claims::room_config_to_proto(config);
+        claims["roomConfig"] = crate::auth::minter::room_config_json(&config).map_err(failure)?;
     }
     Ok(pb::StartSession {
         room_name: params.room.name.0.clone(),

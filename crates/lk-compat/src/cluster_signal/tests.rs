@@ -109,6 +109,27 @@ pub(super) fn join(room: &str, identity: &str) -> JoinParams {
     .params
 }
 #[test]
+fn start_session_preserves_room_configuration_protojson() {
+    use crate::auth::claims::{decode_room_config_proto, room_config_from_proto};
+
+    for input in [
+        serde_json::json!({"agents":[{"agentName":"dispatch","restartPolicy":123}]}),
+        serde_json::json!({"egress":{"participant":{"advanced":{"keyFrameInterval":"-0"}}}}),
+        serde_json::json!({"egress":{"room":{"advanced":{"keyFrameInterval":"-0"}}}}),
+    ] {
+        let config = decode_room_config_proto(&input).unwrap();
+        let mut params = join("config-room", "publisher");
+        params.grants.room_config = Some(room_config_from_proto(&config));
+        let start = codec::start_session(&params, vec![]).unwrap();
+        let claims: serde_json::Value = serde_json::from_str(&start.grants_json).unwrap();
+        let relayed = decode_room_config_proto(&claims["roomConfig"]).unwrap();
+        assert_eq!(relayed.encode_to_vec(), config.encode_to_vec());
+        let owner = codec::join_params(&start).unwrap();
+        assert_eq!(owner.grants.room_config, params.grants.room_config);
+    }
+}
+
+#[test]
 fn fixed_start_session_round_trip_keeps_permissions_metadata_reconnect_and_offer() {
     let mut params = join("start-room", "participant");
     params.grants.kind_details = vec![5, 0, 3, 5];
