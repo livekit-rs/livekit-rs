@@ -6,6 +6,10 @@ use super::participant::DataSubscription;
 use super::*;
 use crate::session::{DataTrackSubscriptionUpdate, PublishDataTrack, RequestOutcome};
 
+fn valid_data_track_handle(handle: u32) -> bool {
+    handle > 0 && handle <= u16::MAX as u32
+}
+
 impl Room {
     pub(super) fn publish_data_track(
         &mut self,
@@ -21,7 +25,7 @@ impl Room {
                 RequestOutcome::NotAllowed,
                 "does not have permission to publish data",
             ))
-        } else if request.pub_handle == 0 || request.pub_handle > u16::MAX as u32 {
+        } else if !valid_data_track_handle(request.pub_handle) {
             Some((
                 RequestOutcome::InvalidHandle,
                 "handle should be > 0 AND < 65536",
@@ -130,8 +134,18 @@ impl Room {
         pub_handle: u32,
         now: Instant,
     ) {
-        // The pinned implementation narrows to uint16 before lookup, including unpublish.
-        let handle = pub_handle as u16 as u32;
+        // Validate before lookup so 65537 cannot remove a track published as 1.
+        if !valid_data_track_handle(pub_handle) {
+            self.request_response(
+                sid,
+                token,
+                0,
+                RequestOutcome::InvalidHandle,
+                "handle should be > 0 AND < 65536",
+            );
+            return;
+        }
+        let handle = pub_handle;
         let info = self
             .participants
             .get(sid)

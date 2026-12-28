@@ -3366,6 +3366,34 @@ fn data_packet(handle: u16) -> Vec<u8> {
 }
 
 #[test]
+fn invalid_unpublish_cannot_alias_a_live_data_track() {
+    let (mut room, now) = room();
+    let sid = room.join(params("publisher", 17, true), now).unwrap().sid;
+    room.handle_request(
+        &sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(1, "one")),
+        now,
+    );
+    room.take_effects();
+    for pub_handle in [0, 65536, 65537, u32::MAX] {
+        room.handle_request(
+            &sid,
+            SessionGeneration::default(),
+            SessionRequest::UnpublishDataTrack { token: 92, pub_handle },
+            now,
+        );
+        let signals = signals_to(&room.take_effects(), &sid);
+        assert!(signals.iter().any(|event| matches!(event,
+            SignalEvent::RequestResponse {
+                outcome: RequestOutcome::InvalidHandle, token: 92, ..
+            }
+        )));
+        assert_eq!(room.participants[&sid].info.data_tracks[0].pub_handle, 1);
+    }
+}
+
+#[test]
 fn data_track_publication_validation_preserves_upstream_outcomes_and_byte_limits() {
     let (mut room, now) = room();
     let publisher = room.join(params("data-publisher", 17, true), now).unwrap();
