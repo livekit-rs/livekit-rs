@@ -129,8 +129,19 @@ impl Room {
             }
             entry.desired = true;
             entry.keep_until = None;
-            if !entry.requested {
+            if !entry.requested || (!synchronous && !entry.prepared && !entry.bound) {
                 entry.desired_since = Some(now);
+            }
+            // A repeated SubscribeToTrack renews a pending bind without
+            // allocating another downtrack or recording another attempt.
+            if !synchronous
+                && !entry.bound
+                && let Some(watch) = self
+                    .subscription_monitors
+                    .get_mut(&(sid.clone(), track_sid.clone()))
+            {
+                watch.started = now;
+                watch.notified_at = None;
             }
         }
         self.resolve_subscription(sid, track_sid, now);
@@ -226,7 +237,7 @@ impl Room {
         // egress/recorder subscriber bypasses the publisher's list because auto-egress has
         // no way to know it. Capacity and `can_subscribe` still apply.
         let allowed = self.media_permission(&publisher, track_sid, sid, &subscriber_identity);
-        self.report_permission(sid, &publisher, track_sid, allowed);
+        self.report_permission(sid, &publisher, track_sid, allowed, now);
         if !allowed {
             self.record_subscription_wait(
                 sid,
@@ -459,6 +470,7 @@ impl Room {
         publisher: &ParticipantSid,
         track_sid: &TrackSid,
         allowed: bool,
+        now: Instant,
     ) {
         let changed = match self.participants.get_mut(sid) {
             Some(p) => {
@@ -466,6 +478,11 @@ impl Room {
                     return;
                 };
                 let changed = sub.reported_allowed != Some(allowed);
+                // Go setHasPermission starts a fresh lookup window on a grant.
+                // Unchanged permission on subsequent retries must not extend it.
+                if changed && allowed {
+                    sub.desired_since = Some(now);
+                }
                 sub.reported_allowed = Some(allowed);
                 changed
             }
@@ -611,7 +628,7 @@ impl Room {
                 }
                 if requested && !allowed {
                     self.revoke_subscription(sub_sid, &track, now);
-                    self.report_permission(sub_sid, publisher, &track, false);
+                    self.report_permission(sub_sid, publisher, &track, false, now);
                 } else if !requested && allowed {
                     self.resolve_subscription(sub_sid, &track, now);
                 }

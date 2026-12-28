@@ -4426,6 +4426,95 @@ fn subscription_new_publication_waits_for_grant_except_one_shot() {
 }
 
 #[test]
+fn subscription_explicit_retry_renews_bind_without_duplicate_admission() {
+    let (mut room, now) = room();
+    let owner = room.join(params("owner", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    let viewer = room.join(params("viewer", 17, true), now).unwrap();
+    let sid = viewer.sid;
+    let transport = transport_of(&room.take_effects(), &sid, PcRole::Single);
+    room.handle_media_event(
+        MediaEvent::TransportConnected {
+            participant: sid.clone(),
+            transport,
+        },
+        now,
+    );
+    room.handle_media_event(
+        MediaEvent::SubscriptionPrepared {
+            subscriber: sid.clone(),
+            track_sid: track.clone(),
+        },
+        now,
+    );
+    room.take_effects();
+    let attempts = room.lifecycle_counters().track_subscribe_attempts;
+    let retry = now + Duration::from_secs(10);
+    room.api_update_subscriptions(
+        &Identity::from("viewer"),
+        std::slice::from_ref(&track),
+        true,
+        retry,
+    )
+    .unwrap();
+    assert_eq!(room.lifecycle_counters().track_subscribe_attempts, attempts);
+    assert!(
+        !room
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Media(MediaCommand::Subscribe(_))))
+    );
+    for seconds in [6, 15, 16] {
+        room.tick(retry + Duration::from_secs(seconds));
+        let timeout = room.take_effects().iter().any(|effect| matches!(
+            effect,
+            Effect::Signal {
+                to,
+                event: SignalEvent::SubscriptionResponse { track_sid, .. }
+            } if to == &sid && track_sid == &track
+        ));
+        assert_eq!(timeout, seconds > 15, "elapsed since retry: {seconds}s");
+    }
+}
+
+#[test]
+fn subscription_permission_grant_restarts_media_lookup_deadline_once() {
+    let (mut room, now) = room();
+    let owner = room.join(params("owner", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    room.set_subscription_permission(
+        &owner.sid,
+        SubscriptionPermission {
+            all_participants: false,
+            track_permissions: vec![],
+        },
+        now,
+    );
+    let sid = room.join(params("viewer", 17, true), now).unwrap().sid;
+    let grant = now + Duration::from_secs(70);
+    room.set_subscription_permission(
+        &owner.sid,
+        SubscriptionPermission {
+            all_participants: true,
+            track_permissions: vec![],
+        },
+        grant,
+    );
+    for seconds in [0, 60, 61] {
+        let at = grant + Duration::from_secs(seconds);
+        assert!(room.participants[&sid].subscriptions[&track].requested);
+        room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at);
+        assert_eq!(
+            room.participants[&sid].subscriptions.contains_key(&track),
+            seconds <= 60
+        );
+        room.resolve_subscription(&sid, &track, at);
+    }
+}
+
+#[test]
 fn subscription_regrant_waits_for_removal_and_discards_old_bind_deadline() {
     let (mut room, now) = room();
     let owner = room.join(params("owner", 17, true), now).unwrap();
