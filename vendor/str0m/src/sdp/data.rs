@@ -347,6 +347,11 @@ impl MediaLine {
             })
             .collect();
 
+        // Pion applies wildcard feedback to every payload in this section.
+        // Non-numeric targets survive parsing as raw media attributes.
+        let wildcard_twcc = self.attrs.iter().any(|a| {
+            matches!(a, MediaAttribute::Unused(line) if line.trim_end() == "rtcp-fb:* transport-cc")
+        });
         let fbs: Vec<_> = self
             .attrs
             .iter()
@@ -376,7 +381,7 @@ impl MediaLine {
                         .map(|(_, values)| values.as_slice()),
                 )?;
                 // Remote TWCC feedback is supported only when explicitly advertised.
-                p.set_fb_transport_cc(false);
+                p.set_fb_transport_cc(wildcard_twcc);
                 Some(p)
             })
             .collect();

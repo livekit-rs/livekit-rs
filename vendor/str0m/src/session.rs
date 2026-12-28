@@ -670,6 +670,14 @@ impl Session {
         })
     }
 
+    // CodecConfig is shared and can retain the first offer's feedback.
+    // SDP video uses the latest MID and primary PT, including for RTX.
+    // Direct API streams have no SDP feedback table.
+    fn allows_twcc(media: &Media, pt: Pt) -> bool {
+        media.video_feedback.is_empty()
+            || media.video_feedback.iter().any(|f| f.pt == pt && f.transport_cc)
+    }
+
     // A regular padding source needs feedback for its actual payload type;
     // the SSRC 0 fallback can use any eligible payload type on this media.
     fn probe_pt(media: &Media, codecs: &CodecConfig, padding_pt: Option<Pt>) -> Option<Pt> {
@@ -685,6 +693,7 @@ impl Session {
             .find(|p| {
                 padding_pt.is_none_or(|pt| p.pt() == pt)
                     && p.fb_transport_cc()
+                    && Self::allows_twcc(media, p.pt())
                     && p.spec().codec.is_audio() == media.kind().is_audio()
                     && (media.remote_pts().is_empty() || media.remote_pts().contains(&p.pt()))
             })
@@ -1133,7 +1142,10 @@ impl Session {
         }
 
         // Record authenticated wire RTP before logical media de-duplication.
-        if let Some(transport_cc) = header.ext_vals.transport_cc {
+        if let Some(transport_cc) = header.ext_vals.transport_cc
+            && (ssrc.is_probe() || self.medias.iter().find(|m| m.mid() == mid)
+                .is_some_and(|m| Self::allows_twcc(m, pt)))
+        {
             if let Some(profile) = &mut self.livekit_publisher_twcc {
                 let video_twcc = if ssrc.is_probe() {
                     // Pion binds SSRC 0 to an implicit video receiver. The
@@ -1147,7 +1159,8 @@ impl Session {
                                 .id_of(Extension::TransportSequenceNumber)
                                 .is_some()
                             && self.codec_config.iter().any(|p| {
-                                p.fb_transport_cc() && media.remote_pts().contains(&p.pt())
+                                p.fb_transport_cc() && Self::allows_twcc(media, p.pt())
+                                    && media.remote_pts().contains(&p.pt())
                             })
                     })
                 } else {

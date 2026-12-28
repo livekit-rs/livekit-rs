@@ -3319,6 +3319,7 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
         let mut builder = Rtc::builder()
             .set_crypto_provider(rtc_crypto::provider().into())
             .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+            .enable_raw_packets(true)
             .clear_codecs();
         builder.codec_config().add_config(
             96.into(), None, str0m::format::Codec::Vp8,
@@ -3341,8 +3342,12 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
         let events = offer_with_sdp(&mut e, &mut peer, tid, start, |change| {
             change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
         }, |sdp| {
+            let sdp = if enabled { sdp } else {
+                sdp.replace("a=rtcp-fb:96 transport-cc\r\n", "")
+            };
             if wildcard {
                 sdp.replace("a=rtcp-fb:96 nack", "a=rtcp-fb:* nack")
+                    .replace("a=rtcp-fb:96 transport-cc", "a=rtcp-fb:* transport-cc")
             } else {
                 sdp
             }
@@ -3361,10 +3366,23 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
         assert_eq!(has("a=rtcp-fb:98 nack pli"), wildcard);
         assert!(!has("a=rtcp-fb:96 ccm fir"));
         assert!(has("a=rtcp-fb:98 ccm fir"));
-        assert!(!has("a=rtcp-fb:98 transport-cc"));
+        assert_eq!(has("a=rtcp-fb:98 transport-cc"), enabled && wildcard);
         assert!(!has("a=rtcp-fb:96 goog-remb"));
         e.bind_track(tid, &mid.to_string(), TrackSid::from("TR_vp8_nack"), start);
         let mut dropped = None;
+        assert_eq!(has("a=rtcp-fb:96 transport-cc"), enabled);
+        // Keep the RTP extension but withdraw feedback on the same MID.
+        let withdraw = enabled && !wildcard;
+        if withdraw {
+            let events = offer_with_sdp(&mut e, &mut peer, tid, start, |change| {
+                change.add_channel("renegotiate".into());
+            }, |sdp| sdp.replace("a=rtcp-fb:96 transport-cc\r\n", ""));
+            assert!(events.iter().any(|event| matches!(event,
+                MediaEvent::LocalDescription { kind: SdpType::Answer, sdp, .. }
+                    if !sdp.contains("a=rtcp-fb:96 transport-cc")
+            )));
+        }
+        let mut twcc = false;
         let mut recovered = false;
         for tick in 0..800u64 {
             let now = start + Duration::from_millis(tick);
@@ -3393,6 +3411,11 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
                             destination: server, data, received_at: now,
                         });
                     }
+                    Output::Event(str0m::Event::RawPacket(packet)) => {
+                        twcc |= matches!(*packet, str0m::rtp::RawPacket::RtcpRx(
+                            str0m::rtp::rtcp::Rtcp::Twcc(_)
+                        ));
+                    }
                     Output::Timeout(_) => break,
                     _ => {}
                 }
@@ -3407,6 +3430,7 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
         assert!(dropped.is_some());
         assert_eq!(e.transports[&tid].rtc.media_traffic_stats().nacks_sent > 0, enabled);
         assert_eq!(recovered, enabled);
+        assert_eq!(twcc, enabled && !withdraw, "publisher feedback must follow negotiated transport-cc");
     }
 }
 
