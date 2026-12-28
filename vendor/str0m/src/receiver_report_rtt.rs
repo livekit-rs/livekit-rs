@@ -47,7 +47,7 @@ pub(crate) struct Tracker {
     first: Option<u64>,
     highest: u64,
     marker: Option<(u64, Instant)>,
-    last_rtt_ms: u32,
+    pub(crate) last_rtt_ms: u32,
     sequence: u64,
     pub pending: Option<ReceiverReportRtt>,
 }

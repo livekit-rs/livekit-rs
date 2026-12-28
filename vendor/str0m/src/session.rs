@@ -1459,26 +1459,7 @@ impl Session {
         // Original DownTrack.handleRTCP consumes ReceiverReport packets only,
         // not report blocks piggybacked on SenderReport. Native RtcpFb erases
         // that origin for transport statistics, so preserve it for this owner.
-        let rtt_reports = if self.receiver_report_rtt_enabled {
-            self.feedback_rx
-                .iter()
-                .filter_map(|packet| match packet {
-                    Rtcp::ReceiverReport(report) => {
-                        Some(report.reports.iter().copied().collect::<Vec<_>>())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-
-        // Adaptive FlexFEC protection reads the cumulative counters of every report block of a
-        // protected sender (pkg/sfu/downtrack.go:2203), on a peer connection that may not have
-        // RTT telemetry enabled at all, so this is collected on its own gate. The gate is wider
-        // than the declared pairs: Go keeps aggregating while protection is off
-        // (pkg/sfu/flexfec/encoder.go:78-81), so a stream the engine merely watches counts too.
-        let fec_reports = if self.fec_egress.has_report_consumer() {
+        let receiver_reports = if self.receiver_report_rtt_enabled || self.fec_egress.has_report_consumer() {
             self.feedback_rx
                 .iter()
                 .filter_map(|packet| match packet {
@@ -1575,11 +1556,32 @@ impl Session {
             }
         }
 
-        for reports in rtt_reports {
+        for reports in receiver_reports {
             let mut report_losses: Vec<crate::ReceiverReportLoss> = Vec::new();
             for report in reports {
                 if let Some(stream) = self.streams.stream_tx(&report.ssrc) {
                     if stream.ssrc() != report.ssrc {
+                        continue;
+                    }
+                    if self.receiver_report_rtt_enabled {
+                        stream.observe_receiver_report_rtt(now, report);
+                    }
+                    // Snapshot the primary sender's RTT after this block, before the next
+                    // report can update it. Watched flows also collect loss while disabled.
+                    if self.fec_egress.wants_reports(report.ssrc) {
+                        if self.receiver_report_counters.len() >= MAX_RECEIVER_REPORT_COUNTERS {
+                            self.receiver_report_counters.pop_front();
+                        }
+                        self.receiver_report_counters.push_back(crate::ReceiverReportCounters {
+                            mid: stream.mid(),
+                            ssrc: report.ssrc,
+                            extended_highest: report.max_seq,
+                            cumulative_lost: report.packets_lost,
+                            rtt_ms: stream.receiver_report_rtt_ms(),
+                            received_at: now,
+                        });
+                    }
+                    if !self.receiver_report_rtt_enabled {
                         continue;
                     }
                     // RTT change/LSR gates must not erase loss feedback. Bind to the
@@ -1603,37 +1605,9 @@ impl Session {
                     } else {
                         report_losses.push(sample);
                     }
-                    stream.observe_receiver_report_rtt(now, report);
                 }
             }
             self.receiver_report_loss.extend(report_losses);
-        }
-
-        for reports in fec_reports {
-            for report in reports {
-                // Go keeps only the blocks whose SSRC is the down track's own media SSRC; an RTX
-                // report carries the RTX stream's counters, not the media stream's loss.
-                let identity = self
-                    .streams
-                    .stream_tx(&report.ssrc)
-                    .filter(|stream| stream.ssrc() == report.ssrc)
-                    .map(|stream| stream.mid());
-                let Some(mid) = identity else { continue };
-                if !self.fec_egress.wants_reports(report.ssrc) {
-                    continue;
-                }
-                if self.receiver_report_counters.len() >= MAX_RECEIVER_REPORT_COUNTERS {
-                    self.receiver_report_counters.pop_front();
-                }
-                self.receiver_report_counters
-                    .push_back(crate::ReceiverReportCounters {
-                        mid,
-                        ssrc: report.ssrc,
-                        extended_highest: report.max_seq,
-                        cumulative_lost: report.packets_lost,
-                        received_at: now,
-                    });
-            }
         }
 
         // DownTrack.handleRTCP reports at most one final changed RTT per

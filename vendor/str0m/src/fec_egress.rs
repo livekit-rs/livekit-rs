@@ -212,6 +212,8 @@ pub struct ReceiverReportCounters {
     pub extended_highest: u32,
     /// pion `ReceptionReport.TotalLost`: the raw 24-bit cumulative loss counter.
     pub cumulative_lost: u32,
+    /// Latest matched RTT for this primary sender, zero until measured.
+    pub rtt_ms: u32,
     /// When the authenticated RTCP datagram carrying the block arrived.
     pub received_at: Instant,
 }

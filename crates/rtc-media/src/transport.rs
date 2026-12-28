@@ -964,7 +964,6 @@ impl Transport {
         if reports.is_empty() {
             return false;
         }
-        let rtt = self.rtt.map(|d| d.as_nanos() as i64).unwrap_or(0);
         let now = rtc_core::util::unix_ns();
         let mut dirty = false;
         for report in &reports {
@@ -976,7 +975,7 @@ impl Transport {
             if flow.on_receiver_report(
                 report.extended_highest,
                 report.cumulative_lost,
-                rtt,
+                i64::from(report.rtt_ms) * 1_000_000,
                 width,
                 height,
                 now,

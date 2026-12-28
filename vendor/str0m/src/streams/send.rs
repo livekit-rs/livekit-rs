@@ -497,6 +497,10 @@ impl StreamTx {
     pub fn receiver_report_source_id(&self) -> u64 {
         self.rr_rtt.source_id
     }
+    pub(crate) fn receiver_report_rtt_ms(&self) -> u32 {
+        self.rr_rtt.last_rtt_ms
+    }
+
     /// Retire RTT history when a logical subscription reuses this sender.
     /// Does not reset SRTP, sequence numbers, retransmission caches or BWE.
     pub fn reset_receiver_report_source(&mut self) -> u64 {
