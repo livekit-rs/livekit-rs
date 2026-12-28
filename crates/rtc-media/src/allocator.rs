@@ -231,8 +231,10 @@ pub(crate) struct AllocationPlan {
     pub temporals: Vec<i32>,
     /// Reserved audio plus modeled payload cost of granted video layers.
     pub allocated_bps: u64,
+    /// Go getExpectedBandwidthUsage sums only video grants, even on a shared PC.
+    pub video_bps: u64,
     pub video_budget_bps: Option<u64>,
-    /// Nonzero only for exempt tracks, unpausable base layers or audio itself.
+    /// Video cost above budget from exempt tracks or unpausable base layers.
     pub overshoot_bps: u64,
 }
 
@@ -305,6 +307,7 @@ pub(crate) fn plan_for_grants(
         caps: grants.iter().map(|grant| grant.spatial).collect(),
         temporals: grants.iter().map(|grant| grant.temporal).collect(),
         allocated_bps,
+        video_bps: video,
         video_budget_bps: video_budget,
         overshoot_bps: video_budget.map_or(0, |c| video.saturating_sub(c)),
     }
@@ -391,7 +394,7 @@ pub(crate) fn recovery_distance(track: &AllocTrack, grant: LayerGrant) -> f64 {
 struct ProbeCandidate {
     priority: u8,
     distance: f64,
-    wire: u64,
+    payload: u64,
     delta: i64,
 }
 
@@ -416,17 +419,16 @@ fn probe_candidate(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<Probe
         }
         let current = track.cost(grant);
         let payload = plan
-            .allocated_bps
+            .video_bps
             .saturating_sub(current)
             .saturating_add(next_cost);
-        let wire = payload.saturating_add(payload.div_ceil(9));
         // `Forwarder.GetNextHigherTransition`: the delta is the two layer
         // bitrates of this track, not the total budget it implies.
         let delta = next_cost.saturating_sub(current) as i64;
         best = Some(ProbeCandidate {
             priority: track.priority,
             distance,
-            wire,
+            payload,
             delta,
         });
     }
@@ -435,7 +437,11 @@ fn probe_candidate(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<Probe
 
 /// Wire budget for the same transition used to set the probe goal.
 pub(crate) fn next_probe_budget(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<u64> {
-    probe_candidate(tracks, plan).map(|candidate| candidate.wire)
+    next_probe_payload(tracks, plan).map(|bps| bps.saturating_add(bps.div_ceil(9)))
+}
+
+pub(crate) fn next_probe_payload(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<u64> {
+    probe_candidate(tracks, plan).map(|candidate| candidate.payload)
 }
 
 /// `Track.GetNextHigherTransition` for the track `maybeProbeWithPadding` would
@@ -1331,13 +1337,22 @@ mod tests {
     }
 
     #[test]
-    fn probes_pay_for_next_layer_including_reserved_audio_and_wire_cost() {
+    fn video_probes_exclude_audio_reservations_on_shared_transports() {
         let tracks = [track(1, 2, B)];
         let middle = plan(Some(800_000), &tracks, 1, true);
         assert_eq!(middle.caps, [1]);
-        assert_eq!(next_probe_budget(&tracks, &middle), Some(1_960_000));
+        assert_eq!(middle.allocated_bps, 564_000);
+        assert_eq!(middle.video_bps, 500_000);
+        assert_eq!(next_probe_payload(&tracks, &middle), Some(1_700_000));
+        assert_eq!(next_probe_budget(&tracks, &middle), Some(1_888_889));
         let paused = plan(Some(100_000), &tracks, 1, true);
-        assert_eq!(next_probe_budget(&tracks, &paused), Some(237_778));
+        assert_eq!(paused.video_bps, 0);
+        assert_eq!(next_probe_budget(&tracks, &paused), Some(166_667));
+        let silent = plan(Some(100_000), &tracks, 0, true);
+        assert_eq!(
+            next_probe_budget(&tracks, &paused),
+            next_probe_budget(&tracks, &silent)
+        );
         let full = plan(Some(3_000_000), &tracks, 1, true);
         assert_eq!(next_probe_budget(&tracks, &full), None);
     }
@@ -1352,6 +1367,7 @@ mod tests {
             caps: vec![0, -1],
             temporals: vec![0, -1],
             allocated_bps: 100,
+            video_bps: 100,
             video_budget_bps: Some(100),
             overshoot_bps: 0,
         };
@@ -1371,6 +1387,7 @@ mod tests {
         allocation.caps[1] = 0;
         allocation.temporals[1] = 0;
         allocation.allocated_bps = 150;
+        allocation.video_bps = 150;
         assert_eq!(next_probe_transition(&tracks, &allocation), Some(450));
         assert_eq!(next_probe_budget(&tracks, &allocation), Some(667));
 

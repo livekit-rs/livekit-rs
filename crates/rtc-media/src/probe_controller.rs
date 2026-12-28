@@ -1562,11 +1562,11 @@ mod tests {
         let before = crate::allocator::plan(Some(615_352), &tracks, 1, true);
         assert_eq!(before.caps, [1]);
         let goal = crate::allocator::next_probe_budget(&tracks, &before);
-        assert_eq!(goal, Some(2_155_916));
-        let total = 2_155_916;
+        assert_eq!(goal, Some(2_084_805));
+        let total = 2_084_805;
         c.prepare_admission(total, goal, None, true);
         let requested = now + BASE_INTERVAL;
-        let result = c.tick(requested, total, before.allocated_bps, None, true, false);
+        let result = c.tick(requested, total, before.video_bps, None, true, false);
         assert_eq!(result.start_validation_bps, goal);
         c.validation_started(Some(7), requested);
         tracks[0].bitrates[0][3] = 149_497;
@@ -1577,15 +1577,15 @@ mod tests {
         let intermediate = crate::allocator::plan(Some(615_352), &tracks, 1, true);
         assert_eq!(intermediate.caps, [0]);
         let next = crate::allocator::next_probe_budget(&tracks, &intermediate);
-        assert_eq!(next, Some(792_824));
+        assert_eq!(next, Some(721_713));
         c.prepare_admission(total, next, None, true);
         let completed = requested + Duration::from_millis(1100);
-        let mut sample = snapshot(completed, 2_155_916);
+        let mut sample = snapshot(completed, 2_084_805);
         sample.last_validation = Some(sustained_proof(
-            completed, requested, 2_155_916, 2_175_762, 7,
+            completed, requested, 2_084_805, 2_175_762, 7,
         ));
         c.observe_native(sample, completed);
-        assert_eq!(c.capacity(None), Some(2_155_916));
+        assert_eq!(c.capacity(None), Some(2_084_805));
         assert_eq!(c.counters.successes, 1);
         assert_eq!(
             crate::allocator::plan(c.capacity(None), &tracks, 1, true).caps,

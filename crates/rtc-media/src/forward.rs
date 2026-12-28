@@ -2286,8 +2286,7 @@ impl MediaEngine {
                 disable_unmanaged_estimation,
             )
         };
-        let payload_demand = allocator::desired_usage(&tracks)
-            .saturating_add(audio_count.saturating_mul(allocator::AUDIO_ALLOWANCE_BPS));
+        let payload_demand = allocator::desired_usage(&tracks);
         let desired_wire = payload_demand.saturating_add(payload_demand.div_ceil(9));
         if t.remote_feedback.is_none() {
             // The vendor-facing controller mirrors that commit so its probe
@@ -2411,11 +2410,7 @@ impl MediaEngine {
                 .iter()
                 .filter_map(|di| downs.get(*di).and_then(|d| d.mid))
                 .collect();
-            remote.update_tracks(
-                mids,
-                plan.allocated_bps
-                    .saturating_sub(audio_count.saturating_mul(allocator::AUDIO_ALLOWANCE_BPS)),
-            );
+            remote.update_tracks(mids, plan.video_bps);
             remote.maybe_reset_paused(
                 &mut t.rtc,
                 t.spec.allow_pause && !video.is_empty() && t.paused_video_tracks == video.len(),
@@ -2426,11 +2421,7 @@ impl MediaEngine {
                 remote.finish(&mut t.rtc, &stats, false, now);
             }
             if t.has_bwe {
-                // Native allocator helper returns reserved wire units; Remote source policy uses expected payload allocation.
-                let next = allocator::next_probe_budget(&tracks, &plan).map(|wire| {
-                    (wire.saturating_mul(9) / 10)
-                        .saturating_sub(audio_count.saturating_mul(allocator::AUDIO_ALLOWANCE_BPS))
-                });
+                let next = allocator::next_probe_payload(&tracks, &plan);
                 remote.maybe_start(next, connected, t.bw_override_bps > 0, &mut t.rtc, now);
                 if !dirty.contains(&tid) {
                     dirty.push(tid);
@@ -2445,7 +2436,7 @@ impl MediaEngine {
             let action = t.probes.tick(
                 now,
                 desired,
-                plan.allocated_bps,
+                plan.video_bps,
                 (t.bw_override_bps > 0).then_some(t.bw_override_bps),
                 connected,
                 !video.is_empty() && t.paused_video_tracks == video.len(),
@@ -2476,7 +2467,7 @@ impl MediaEngine {
             // both straight out of its track registry on every ping.
             if let Some(send_side) = &mut t.send_side {
                 send_side.note_allocation(
-                    i64::try_from(plan.allocated_bps).unwrap_or(i64::MAX),
+                    i64::try_from(plan.video_bps).unwrap_or(i64::MAX),
                     allocator::next_probe_transition(&tracks, &plan),
                 );
             }
