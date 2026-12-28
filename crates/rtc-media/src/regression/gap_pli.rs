@@ -50,6 +50,28 @@ fn vp8_frames(
 }
 
 #[test]
+fn keyframe_request_keeps_the_packet_rid_before_a_frame_and_across_restart() {
+    let now = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+    let ui = engine.downs.get(di).unwrap().up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.layers.clear();
+    up.stats[0].clear_last_pli();
+    let rid = Some(str0m::media::Rid::from("cam"));
+    let throttle = rtc_core::config::PliThrottle {
+        low: Duration::from_secs(1),
+        mid: Duration::from_secs(1),
+        high: Duration::from_secs(1),
+    };
+    up.observe_seed_frame(rid, false, now);
+    assert_eq!(up.pli_allowed(0, &throttle, now), Some(rid));
+    let restart = now + Duration::from_secs(2);
+    up.detected_source_restart(&engine.audio_params, restart);
+    assert_eq!(up.pli_allowed(0, &throttle, restart), Some(rid));
+    assert_eq!(up.tracker_rid(0), Some(rid));
+}
+
+#[test]
 fn receiver_seeds_keyframes_without_a_subscriber_and_stops_on_keyframe() {
     let start = Instant::now();
     let (mut engine, publisher_tid, di) = peer_stats_allocation_fixture(start);

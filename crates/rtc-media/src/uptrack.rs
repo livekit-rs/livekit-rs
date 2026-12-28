@@ -157,6 +157,9 @@ pub(crate) struct UpTrack {
 #[derive(Default)]
 struct KeyframeSeeder {
     seen: bool,
+    // Keep the receive stream address across stats resets. A missing RID
+    // in str0m's writer matches any stream on the MID.
+    rid: Option<Rid>,
     window: Option<(Instant, Instant)>,
 }
 
@@ -196,6 +199,7 @@ impl UpTrack {
             seeder.start(now);
         }
         seeder.seen = true;
+        seeder.rid = rid;
     }
 
     pub(crate) fn seed_after_dd_restart(&mut self, rid: Option<Rid>, now: Instant) {
@@ -1046,6 +1050,9 @@ impl UpTrack {
     /// declared rid. `None` from this function means no such layer stream.
     pub(crate) fn tracker_rid(&self, spatial: i32) -> Option<Option<Rid>> {
         let i = spatial.clamp(0, 2) as usize;
+        if self.seeders[i].seen {
+            return Some(self.seeders[i].rid);
+        }
         if !self.is_simulcast() && self.sdp_rids.is_empty() {
             return (i == 0).then_some(None);
         }
@@ -1399,6 +1406,9 @@ impl UpTrack {
         s.last_pli = Some(now);
         if self.svc {
             return Some(None);
+        }
+        if self.seeders[i].seen {
+            return Some(self.seeders[i].rid);
         }
         let rid = s
             .rid
