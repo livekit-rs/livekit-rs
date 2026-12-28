@@ -417,7 +417,7 @@ impl Forwarder {
         spatial: i32,
         temporal: u8,
     ) -> bool {
-        self.observe_integrity(picture, spatial, temporal, true)
+        self.observe_integrity(picture, spatial, temporal, true, false)
     }
     fn observe_integrity(
         &mut self,
@@ -425,6 +425,7 @@ impl Forwarder {
         spatial: i32,
         temporal: u8,
         integrity: bool,
+        metadata_only: bool,
     ) -> bool {
         self.selected_inputs.clear();
         self.selected_layers.clear();
@@ -468,6 +469,13 @@ impl Forwarder {
                     chain.broken = true;
                 }
                 chain.active = active[chain_index];
+            }
+            // A late packet may carry the structure or target mask for the
+            // next frame. Keep those updates without advancing dropped chains.
+            if metadata_only {
+                continue;
+            }
+            for (chain_index, chain) in self.source_chains.iter_mut().enumerate() {
                 if !chain.active {
                     continue;
                 }

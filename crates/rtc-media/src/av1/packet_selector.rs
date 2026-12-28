@@ -74,7 +74,11 @@ impl Selector {
         if !self.valid && dd.attached.is_none() {
             return None;
         }
-        if self.state.source_decisions.get(dd.frame) == Decision::Dropped {
+        if self.state.source_decisions.evicted(dd.frame) {
+            return None;
+        }
+        let dropped = self.state.source_decisions.get(dd.frame) == Decision::Dropped;
+        if dropped && !parsed.structure_updated && !parsed.active_targets_updated {
             return None;
         }
         if parsed.structure_updated {
@@ -87,7 +91,7 @@ impl Selector {
             self.valid = true;
             self.keyframe = Some(parsed.keyframe);
         }
-        if self.keyframe != Some(parsed.keyframe) {
+        if !dropped && self.keyframe != Some(parsed.keyframe) {
             self.state.record_source_decision(dd.frame, false);
             self.valid = false;
             return None;
@@ -105,9 +109,13 @@ impl Selector {
             keyframe: dd.attached.is_some(),
             resolutions: parsed.structure.resolutions.clone(),
         };
-        let admitted = self
-            .state
-            .observe_integrity(&picture, spatial, temporal, parsed.integrity);
+        let admitted = self.state.observe_integrity(
+            &picture,
+            spatial,
+            temporal,
+            parsed.integrity,
+            dropped,
+        );
         // A rejected packet can break the last usable chain. Update sync
         // before returning, even if the forwarded spatial layer did not move.
         self.decodable = 0;
@@ -154,6 +162,31 @@ impl Selector {
 #[cfg(test)]
 mod original_wrapper_oracle {
     use super::*;
+    #[test]
+    fn dropped_frame_still_installs_late_templates_for_the_next_packet() {
+        use crate::av1::{PacketReceiver, RawDescriptor};
+        let mut rx = PacketReceiver::default();
+        let mut selector = Selector::default();
+        let now = std::time::Instant::now();
+        let mut parse = |seq, bytes: &[u8]| {
+            let mut ext = str0m::rtp::ExtensionValues::default();
+            ext.user_values.set(RawDescriptor(Arc::from(bytes)));
+            rx.parse(&ext, seq, now, false).unwrap()
+        };
+        let key = parse(10, &[0xc0, 0, 10, 0x80, 0x01, 0xba, 0x20]);
+        selector.generation = Some(key.generation);
+        selector.state.record_source_decision(10, false);
+        assert!(selector.select(&key, 0, 0, true).is_none());
+        assert_eq!(selector.state.source_decisions.get(10), Decision::Dropped);
+        let next = parse(11, &[0xc0, 0, 11]);
+        assert!(selector.select(&next, 0, 0, true).is_some());
+
+        // Once the decision falls out of the 256-frame cache, even metadata
+        // from that frame must be ignored.
+        selector.state.record_source_decision(266, true);
+        assert!(selector.select(&key, 0, 0, true).is_none());
+    }
+
     #[test]
     #[ignore = "requires original Go FrameNumberWrapper actual observer output"]
     fn original_frame_number_offset_preserves_unknown_dependencies_late_packets_and_gop_wraps() {

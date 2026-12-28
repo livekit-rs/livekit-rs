@@ -43,6 +43,13 @@ impl Decisions {
         let index = self.slot(frame);
         self.entries[index] = decision;
     }
+    // Unlike a frame preceding initialization, an evicted decision must
+    // never be allowed to replace the current dependency structure.
+    pub fn evicted(&self, raw: u16) -> bool {
+        let frame = self.extended(raw);
+        self.base.is_some_and(|base| frame >= base)
+            && self.last.saturating_sub(frame) >= self.entries.len() as u64
+    }
     pub fn get(&self, raw: u16) -> Decision {
         let Some(base) = self.base else {
             return Decision::Missing;
