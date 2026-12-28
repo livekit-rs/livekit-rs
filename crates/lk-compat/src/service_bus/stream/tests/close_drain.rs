@@ -426,3 +426,46 @@ async fn a_message_frame_that_arrives_after_the_terminal_close_is_discarded() {
         "the listener task outlived the terminal close"
     );
 }
+
+#[tokio::test]
+async fn blocked_inbound_ack_precedes_one_close_even_when_cancel_races() {
+    let local = LocalTransport::new(limits()).unwrap();
+    let bus: RpcBus = local.clone().into();
+    let target = channels::stream_client("DrainInbound", "peer");
+    let mut peer = local.subscribe_sized(&target, false, 1).await;
+    let mut stream = make_stream::<lk::Room, lk::Room>(
+        bus.clone(),
+        target.clone(),
+        id(""),
+        config(),
+        Weak::new(),
+        None,
+    );
+    bus.publish(&target, &ack_frame("fill")).await.unwrap();
+    let session = stream.session.clone();
+    let message = frame(
+        stream.id(),
+        Duration::from_secs(2),
+        Body::Message(pb::StreamMessage {
+            message: None,
+            raw_message: request("accepted").encode_to_vec(),
+        }),
+    );
+    let mut handling = Box::pin(session.handle(message));
+    assert!(futures_util::poll!(&mut handling).is_pending());
+    assert_eq!(stream.recv().await.unwrap().message.name, "accepted");
+    assert_eq!(lock(&session.state).receiving, 1);
+    let mut closing = Box::pin(session.close(closed()));
+    assert!(futures_util::poll!(&mut closing).is_pending());
+    let mut cancel = Box::pin(session.cancel_peer(canceled()));
+    assert!(futures_util::poll!(&mut cancel).is_pending());
+    tokio::task::yield_now().await;
+    assert_eq!(observed(&bus, peer.recv().await.unwrap()), "ack");
+    handling.await.unwrap();
+    assert_eq!(observed(&bus, peer.recv().await.unwrap()), "ack");
+    closing.await.unwrap();
+    cancel.await;
+    assert_eq!(observed(&bus, peer.recv().await.unwrap()), "close");
+    assert!(futures_util::poll!(Box::pin(peer.recv())).is_pending());
+    peer.unsubscribe(&target).await.unwrap();
+}

@@ -64,6 +64,7 @@ type Validate = fn(&[u8]) -> Result<(), RpcError>;
 struct State {
     terminated: bool,
     owned_close: bool,
+    receiving: usize,
     error: Option<RpcError>,
     acks: HashMap<String, oneshot::Sender<()>>,
     inbox: Option<mpsc::Sender<Vec<u8>>>,
@@ -152,12 +153,25 @@ impl Session {
         true
     }
     async fn close(self: &Arc<Self>, error: RpcError) -> Result<(), RpcError> {
+        self.close_inner(error, false).await
+    }
+    async fn close_inner(
+        self: &Arc<Self>,
+        error: RpcError,
+        reader_stopped: bool,
+    ) -> Result<(), RpcError> {
         let (previous, owned_close) = {
             let mut state = lock(&self.state);
             let previous = state.error.clone();
             if previous.is_none() {
                 state.error = Some(error.clone());
                 state.owned_close = true;
+            }
+            if reader_stopped {
+                // Record the cause before waking sends. No new send can
+                // register between the last ACK and shutdown.
+                state.acks.clear();
+                self.pending_changed.notify_one();
             }
             (previous, state.owned_close)
         };
@@ -166,13 +180,15 @@ impl Session {
             // Every later close/owner shutdown waits for the same completion.
             let session = self.clone();
             tokio::spawn(async move {
-                // The peer drops messages that arrive after the close, so the
-                // terminal frame is published only once every pending Send has
-                // been acked (each carries its own deadline).
+                // Go waits for both outgoing sends and inbound message handlers.
+                // An accepted message must not lose its ACK to the terminal frame.
                 loop {
                     let changed = session.pending_changed.notified();
-                    if lock(&session.state).acks.is_empty() {
-                        break;
+                    {
+                        let state = lock(&session.state);
+                        if state.acks.is_empty() && state.receiving == 0 {
+                            break;
+                        }
                     }
                     changed.await;
                 }
@@ -210,16 +226,7 @@ impl Session {
     }
 
     async fn cancel_peer(self: &Arc<Self>, cause: RpcError) {
-        self.finish(cause.clone());
-        let value = frame(
-            &self.id,
-            self.timeout,
-            Body::Close(pb::StreamClose {
-                code: cause.code,
-                error: cause.message,
-            }),
-        );
-        let _ = tokio::time::timeout(self.timeout, self.bus.publish(&self.target, &value)).await;
+        let _ = self.close_inner(cause, true).await;
     }
     async fn handle(self: &Arc<Self>, value: pb::Stream) -> Result<(), RpcError> {
         // Expiry is checked once by the client/server adapter, just as in
@@ -243,6 +250,7 @@ impl Session {
                 ));
             }
             Some(Body::Message(message)) => {
+                let _pending = PendingReceive::begin(self)?;
                 if let Err(error) = (self.validate)(&message.raw_message) {
                     let session = self.clone();
                     let cause = error.clone();
@@ -253,9 +261,6 @@ impl Session {
                 }
                 {
                     let state = lock(&self.state);
-                    if let Some(error) = &state.error {
-                        return Err(error.clone());
-                    }
                     // Source streamBase.Recv uses a nonblocking channel write. A full
                     // application channel means no ACK, not successful delivery.
                     state
@@ -297,6 +302,28 @@ pub struct RpcStream<Send, Recv> {
     reader: Option<JoinHandle<()>>,
     _types: PhantomData<fn(Send) -> Recv>,
 }
+// Register under the same lock as close admission, and release on every
+// exit, including malformed payloads, backpressure and canceled publishes.
+struct PendingReceive<'a>(&'a Session);
+
+impl<'a> PendingReceive<'a> {
+    fn begin(session: &'a Session) -> Result<Self, RpcError> {
+        let mut state = lock(&session.state);
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        state.receiving += 1;
+        Ok(Self(session))
+    }
+}
+
+impl Drop for PendingReceive<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).receiving -= 1;
+        self.0.pending_changed.notify_one();
+    }
+}
+
 struct AckWaiter {
     session: Arc<Session>,
     request: String,
@@ -451,6 +478,7 @@ fn make_stream<S: Message, R: Message + Default + prost::Name>(
             state: Mutex::new(State {
                 terminated: false,
                 owned_close: false,
+                receiving: 0,
                 error: None,
                 acks: HashMap::new(),
                 inbox: Some(sender),
