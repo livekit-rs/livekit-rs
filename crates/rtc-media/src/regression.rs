@@ -2173,6 +2173,41 @@ fn video_bind_fixture(
 }
 
 #[test]
+fn subscriber_pli_follows_requested_layer_during_switch_and_ignores_pause() {
+    let start = Instant::now();
+    let (mut engine, tid, di) = peer_stats_allocation_fixture(start);
+    let down = engine.downs.get(di).unwrap();
+    let mid = down.mid.unwrap();
+    let ui = down.up;
+    for (current, target) in [(0, 2), (2, 0), (1, 1), (0, -1)] {
+        let down = engine.downs.get_mut(di).unwrap();
+        down.current = current;
+        down.target = target;
+        for stat in &mut engine.ups.get_mut(ui).unwrap().stats {
+            stat.clear_last_pli();
+        }
+        let now = start + Duration::from_secs(2);
+        let mut tx = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+        tx.stream_tx_by_mid(mid, None)
+            .unwrap()
+            .set_nack_throttled(false);
+        engine.on_keyframe_request(tid, mid, now);
+        let mut tx = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+        assert_eq!(
+            tx.stream_tx_by_mid(mid, None).unwrap().nack_throttled(),
+            target >= 0
+        );
+        for (layer, stat) in engine.ups.get(ui).unwrap().stats.iter().enumerate() {
+            assert_eq!(
+                stat.last_pli(),
+                (layer as i32 == target).then_some(now),
+                "switch {current} -> {target}, layer {layer}"
+            );
+        }
+    }
+}
+
+#[test]
 fn idle_layer_lock_retries_without_rtp_and_sleeps_after_lock() {
     let start = Instant::now();
     let (mut engine, _, di, _, _) = peer_stats_connected_fixture(start);

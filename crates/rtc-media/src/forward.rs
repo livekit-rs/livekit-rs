@@ -1289,7 +1289,9 @@ impl MediaEngine {
         if !d.is_video() {
             return;
         }
-        let layer = if d.current >= 0 { d.current } else { d.target };
+        // Go handleRTCP uses CheckSync's requested spatial layer even before
+        // the switch locks. Match the layer-lock requester, not the old RID.
+        let layer = d.target;
         if layer < 0 {
             return;
         }
