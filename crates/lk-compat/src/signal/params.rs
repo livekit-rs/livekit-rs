@@ -320,15 +320,27 @@ fn join_inner_over_budget(inner: &[u8]) -> bool {
     decode_budget::exceeded(input, false, inner, JOIN_REQUEST_MAX as u64)
 }
 
+// Go's base64.URLEncoding ignores CR/LF and unused tail bits, but requires padding.
+fn decode_rtc_query(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    use base64::engine::general_purpose::{GeneralPurpose, PAD};
+    const URL: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        PAD.with_decode_allow_trailing_bits(true),
+    );
+    if raw.contains(['\r', '\n']) {
+        URL.decode(raw.replace(['\r', '\n'], ""))
+    } else {
+        URL.decode(raw)
+    }
+}
+
 fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
-    let bytes = base64::engine::general_purpose::URL_SAFE
-        .decode(raw)
-        .map_err(|_| {
-            HttpFailure::new(
-                StatusCode::BAD_REQUEST,
-                "cannot base64 decode wrapped join request",
-            )
-        })?;
+    let bytes = decode_rtc_query(raw).map_err(|_| {
+        HttpFailure::new(
+            StatusCode::BAD_REQUEST,
+            "cannot base64 decode wrapped join request",
+        )
+    })?;
     static WRAPPER: OnceLock<Option<MessageDescriptor>> = OnceLock::new();
     if let Some(desc) = WRAPPER.get_or_init(|| {
         lk_protocol::json::descriptor_pool().get_message_by_name("livekit.WrappedJoinRequest")
@@ -342,7 +354,11 @@ fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
                 "cannot unmarshal wrapped join request",
             )
         })?;
-    let inner = if wrapped.compression == pb::wrapped_join_request::Compression::Gzip as i32 {
+    // RTCService leaves the initialized JoinRequest untouched for unknown codecs.
+    let Ok(compression) = pb::wrapped_join_request::Compression::try_from(wrapped.compression) else {
+        return Ok(pb::JoinRequest::default());
+    };
+    let inner = if compression == pb::wrapped_join_request::Compression::Gzip {
         let mut out = Vec::new();
         let mut reader = flate2::read::MultiGzDecoder::new(wrapped.join_request.as_slice())
             .take(JOIN_REQUEST_MAX as u64 + 1);
@@ -380,11 +396,16 @@ fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
 
 /// `attributes` query param: base64URL(JSON object of strings).
 fn decode_attributes(enc: &str) -> Option<BTreeMap<String, String>> {
-    let bytes = base64::engine::general_purpose::URL_SAFE
-        .decode(enc)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(enc))
-        .ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let bytes = decode_rtc_query(enc).ok()?;
+    // encoding/json accepts null maps and leaves null string entries at their zero value.
+    let attrs: Option<BTreeMap<String, Option<String>>> = serde_json::from_slice(&bytes).ok()?;
+    Some(
+        attrs
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key, value.unwrap_or_default()))
+            .collect(),
+    )
 }
 
 /// `AugmentClientInfo`: client address from proxy headers, browser/OS from UA.
@@ -1515,6 +1536,29 @@ mod join_budget_tests {
         let data = [gzip(&inner), gzip(&vec![0; JOIN_REQUEST_MAX])].concat();
         let err = decode_join_request(&wrapped(data, true)).unwrap_err();
         assert_eq!(err.body, "join request too large");
+    }
+
+    #[test]
+    fn rtc_query_encoding_and_null_attributes() {
+        assert!(decode_attributes("e30").is_none());
+        assert!(decode_attributes("e3\r\n1=").unwrap().is_empty());
+        let enc = base64::engine::general_purpose::URL_SAFE;
+        assert!(decode_attributes(&enc.encode("null")).unwrap().is_empty());
+        assert_eq!(decode_attributes(&enc.encode(r#"{"a":null}"#)).unwrap()["a"], "");
+        assert!(decode_attributes(&enc.encode(r#"{"a":42}"#)).is_none());
+    }
+
+    #[test]
+    fn unknown_compression_skips_the_inner_payload() {
+        for payload in [vec![0xff], join_with(UNKNOWN, 1)] {
+            let outer = pb::WrappedJoinRequest {
+                compression: 99,
+                join_request: payload,
+                ..Default::default()
+            };
+            let raw = base64::engine::general_purpose::URL_SAFE.encode(outer.encode_to_vec());
+            assert_eq!(decode_join_request(&raw).unwrap(), pb::JoinRequest::default());
+        }
     }
 
     fn gzip(inner: &[u8]) -> Vec<u8> {
