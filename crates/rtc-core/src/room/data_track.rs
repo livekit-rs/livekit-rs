@@ -297,10 +297,19 @@ impl Room {
         let mut removed = false;
         for update in updates {
             if update.subscribe {
+                if !p.data_subscriptions.contains_key(&update.track_sid)
+                    && !p.can_create_subscription(&update.track_sid)
+                {
+                    continue;
+                }
                 p.data_subscriptions
                     .entry(update.track_sid)
-                    .and_modify(|s| s.target_fps = update.target_fps)
+                    .and_modify(|s| {
+                        s.target_fps = update.target_fps;
+                        s.desired_since = now;
+                    })
                     .or_insert(DataSubscription {
+                        desired_since: now,
                         reported_allowed: None,
                         handle: None,
                         target_fps: update.target_fps,
@@ -348,6 +357,9 @@ impl Room {
                     .and_then(|p| p.data_subscriptions.get_mut(&track))
                 && sub.reported_allowed != Some(allowed)
             {
+                if allowed {
+                    sub.desired_since = now;
+                }
                 sub.reported_allowed = Some(allowed);
                 self.signal(
                     &subscriber,

@@ -3903,6 +3903,46 @@ fn data_track_count_limit_enforces_go_priority_order_and_per_participant_budget(
 }
 
 #[test]
+fn data_track_and_media_share_subscription_budget_and_release_missing_entries() {
+    let (mut room, now) = room();
+    let sid = room.join(params("subscriber", 17, true), now).unwrap().sid;
+    activate_data_participant(&mut room, &sid, now);
+    let update = |track_sid| DataTrackSubscriptionUpdate {
+        track_sid,
+        subscribe: true,
+        target_fps: None,
+    };
+    for id in ["", &"é".repeat(129)] {
+        let invalid = TrackSid::from(id);
+        room.subscribe(&sid, &invalid, now);
+        room.update_track_settings(&sid, vec![invalid.clone()], TrackSettings::default(), now);
+        room.update_data_subscriptions(&sid, vec![update(invalid)], now);
+    }
+    assert!(room.participants[&sid].subscriptions.is_empty());
+    assert!(room.participants[&sid].data_subscriptions.is_empty());
+
+    let media = TrackSid("é".repeat(128));
+    room.update_track_settings(&sid, vec![media.clone()], TrackSettings::default(), now);
+    let pending = (0..4096).map(|n| update(TrackSid(format!("DTR_{n}")))).collect();
+    room.update_data_subscriptions(&sid, pending, now);
+    room.subscribe(&sid, &TrackSid::from("overflow"), now);
+    room.subscribe(&sid, &media, now);
+    assert_eq!(room.participants[&sid].data_subscriptions.len(), 4095);
+    assert_eq!(room.participants[&sid].subscriptions.len(), 1);
+    assert!(room.participants[&sid].subscriptions[&media].desired);
+
+    let renewed = TrackSid::from("DTR_0");
+    room.update_data_subscriptions(&sid, vec![update(renewed.clone())], now + Duration::from_secs(30));
+    room.reconcile_missing_subscriptions(now + Duration::from_secs(60));
+    assert_eq!(room.participants[&sid].data_subscriptions.len(), 4095);
+    room.reconcile_missing_subscriptions(now + Duration::from_secs(63));
+    assert_eq!(room.participants[&sid].data_subscriptions.len(), 1);
+    assert!(room.participants[&sid].data_subscriptions.contains_key(&renewed));
+    room.subscribe(&sid, &TrackSid::from("available"), now + Duration::from_secs(64));
+    assert!(room.participants[&sid].subscriptions.contains_key(&TrackSid::from("available")));
+}
+
+#[test]
 fn data_track_handle_exhaustion_preserves_existing_routes_and_never_wraps() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();

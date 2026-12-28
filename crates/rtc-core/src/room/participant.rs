@@ -122,6 +122,7 @@ pub(crate) struct Subscription {
 
 #[derive(Debug)]
 pub(crate) struct DataSubscription {
+    pub desired_since: Instant,
     /// First resolved permission and later changes are signalled independently of binding.
     pub reported_allowed: Option<bool>,
     pub handle: Option<u16>,
@@ -248,6 +249,14 @@ pub(crate) struct Participant {
 }
 
 impl Participant {
+    /// Go limits.MaxSubscriptionEntries includes settings-only and unresolved entries.
+    pub(super) fn can_create_subscription(&self, track: &TrackSid) -> bool {
+        const MAX_SUBSCRIPTION_ENTRIES: usize = 4096;
+        !track.0.is_empty()
+            && track.0.len() <= super::MAX_TRACK_IDENTIFIER_BYTES
+            && self.subscriptions.len() + self.data_subscriptions.len() < MAX_SUBSCRIPTION_ENTRIES
+    }
+
     pub fn sid(&self) -> &ParticipantSid {
         &self.info.sid
     }

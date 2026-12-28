@@ -2,7 +2,6 @@
 
 use std::time::Instant;
 
-use super::participant::Subscription;
 use super::*;
 use crate::media_api::{DownTrackSpec, MediaCommand};
 use crate::session::SubscriptionError;
@@ -32,6 +31,9 @@ impl Room {
     /// missing, so it resolves when they appear.
     pub(super) fn subscribe(&mut self, sid: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
         if let Some(p) = self.participants.get_mut(sid) {
+            if !p.subscriptions.contains_key(track_sid) && !p.can_create_subscription(track_sid) {
+                return;
+            }
             // Go setDesired(true) resets the start even for repeated explicit requests.
             let entry = p.subscriptions.entry(track_sid.clone()).or_default();
             if !entry.desired {
@@ -85,7 +87,9 @@ impl Room {
         let (subscriber_identity, can_subscribe, already, desired_since) =
             match self.participants.get_mut(sid) {
                 Some(p) => {
-                    let entry = p.subscriptions.entry(track_sid.clone()).or_default();
+                    let Some(entry) = p.subscriptions.get(track_sid) else {
+                        return;
+                    };
                     if !entry.desired || entry.closing {
                         return;
                     }
@@ -236,6 +240,7 @@ impl Room {
     /// and only abandon missing tracks after strictly more than one minute.
     pub(super) fn reconcile_missing_subscriptions(&mut self, now: Instant) {
         let mut retry = Vec::new();
+        let mut expired_data = Vec::new();
         for (sid, participant) in &mut self.participants {
             if now < participant.next_subscription_reconcile {
                 continue;
@@ -245,6 +250,18 @@ impl Room {
                 Duration::from_secs((elapsed.as_secs() / 3 + 1) * 3);
             if participant.info.state == ParticipantState::Disconnected {
                 continue;
+            }
+            // Go retries permission failures indefinitely. Only a track that
+            // never resolved can expire here. Unpublish removes resolved entries.
+            if participant.info.permission.can_subscribe {
+                let before = participant.data_subscriptions.len();
+                participant.data_subscriptions.retain(|_, sub| {
+                    sub.reported_allowed.is_some()
+                        || now.saturating_duration_since(sub.desired_since) <= Duration::from_secs(60)
+                });
+                if participant.data_subscriptions.len() != before {
+                    expired_data.push(sid.clone());
+                }
             }
             let expired: Vec<_> = participant
                 .subscriptions
@@ -269,6 +286,9 @@ impl Room {
                     retry.push((sid.clone(), track.clone()));
                 }
             }
+        }
+        for sid in expired_data {
+            self.send_data_handles(&sid);
         }
         for (sid, track) in retry {
             // Resolver preserves source order: CanSubscribe before track existence,
@@ -370,10 +390,9 @@ impl Room {
     ) {
         let changed = match self.participants.get_mut(sid) {
             Some(p) => {
-                let sub = p
-                    .subscriptions
-                    .entry(track_sid.clone())
-                    .or_insert_with(Subscription::default);
+                let Some(sub) = p.subscriptions.get_mut(track_sid) else {
+                    return;
+                };
                 let changed = sub.reported_allowed != Some(allowed);
                 sub.reported_allowed = Some(allowed);
                 changed
@@ -548,6 +567,9 @@ impl Room {
         let mut to_media = Vec::new();
         if let Some(p) = self.participants.get_mut(sid) {
             for t in track_sids {
+                if !p.subscriptions.contains_key(&t) && !p.can_create_subscription(&t) {
+                    continue;
+                }
                 let sub = p.subscriptions.entry(t.clone()).or_default();
                 if !sub.desired {
                     sub.keep_until = Some(now + Duration::from_secs(60));
