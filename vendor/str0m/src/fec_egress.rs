@@ -108,8 +108,8 @@ impl FecEgress {
     /// SSRC replaces the pair, so a rebinding moves the repair stream the way Go replaces the
     /// encoder when a downtrack rebinds (`pkg/sfu/downtrack.go:2559-2603`).
     pub fn declare(&mut self, pair: FecSendPair) {
-        if let Some(old) = self.pair_for(pair.media).copied() {
-            self.seq_state.remove(&old.repair);
+        if self.pair_for(pair.media).is_some_and(|old| old.repair != pair.repair) {
+            self.clear(pair.media);
         }
         self.pairs.insert(pair.media, pair);
     }
@@ -126,7 +126,8 @@ impl FecEgress {
         let Some(pair) = self.pairs.remove(&media) else {
             return;
         };
-        self.seq_state.remove(&pair.repair);
+        // Pion tracks rollover per SSRC for the SRTP session. The encoder resumes
+        // its sequence after a pause, so the index must survive a rebind as well.
         self.routes.remove(&media);
         self.samples.retain(|s| s.ssrc != media);
         self.repairs.retain(|w| wire_ssrc(w) != Some(pair.repair));
@@ -422,28 +423,23 @@ mod tests {
         w
     }
 
-    /// Re-declaring a media stream moves its repair SSRC and drops the index state of the old
-    /// repair stream, so a rebinding cannot continue a sequence space the peer no longer knows.
     #[test]
-    fn redeclaring_a_media_stream_moves_the_repair_and_resets_its_index() {
+    fn repair_rollover_follows_the_ssrc_across_protection_changes() {
         let mut e = FecEgress::default();
+        let repair = Ssrc::from(200u32);
         e.declare(pair(100, 200, 119));
-        assert_eq!(e.ext_seq_for(Ssrc::from(200u32), 65_535), 65_535);
-        assert_eq!(
-            e.ext_seq_for(Ssrc::from(200u32), 0),
-            65_536,
-            "a wrap must roll the index forward"
-        );
+        assert_eq!(e.ext_seq_for(repair, 65_535), 65_535);
+        e.clear(100u32.into());
+        e.declare(pair(100, 200, 119));
+        assert_eq!(e.ext_seq_for(repair, 0), 65_536);
+        e.declare(pair(100, 200, 53));
+        assert_eq!(e.ext_seq_for(repair, 1), 65_537);
+        e.push_repairs(vec![repair_on(200, 2)]);
         e.declare(pair(100, 201, 53));
-        assert_eq!(
-            e.pair_for(Ssrc::from(100u32)).unwrap().repair,
-            Ssrc::from(201u32)
-        );
-        assert_eq!(
-            e.ext_seq_for(Ssrc::from(200u32), 65_535),
-            65_535,
-            "the retired stream kept its rollover"
-        );
+        assert!(!e.has_repair());
+        assert_eq!(e.ext_seq_for(201u32.into(), 2), 2);
+        e.declare(pair(100, 200, 119));
+        assert_eq!(e.ext_seq_for(repair, 3), 65_539);
     }
 
     #[test]
