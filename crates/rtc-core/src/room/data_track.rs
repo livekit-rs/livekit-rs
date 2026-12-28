@@ -551,10 +551,10 @@ impl Room {
     }
 
     pub(super) fn data_track_received(&mut self, sid: &ParticipantSid, payload: &[u8]) {
-        if !valid_packet(payload) {
+        let Some(packet) = DataTrackPacket::parse(payload) else {
             return;
-        }
-        let handle = u16::from_be_bytes([payload[2], payload[3]]) as u32;
+        };
+        let handle = u16::from_be_bytes([packet.header[2], packet.header[3]]) as u32;
         let Some(publisher) = self
             .participants
             .get(sid)
@@ -591,46 +591,63 @@ impl Room {
             })
             .collect();
         for (to, handle) in recipients {
-            let mut packet = payload.to_vec();
-            packet[2..4].copy_from_slice(&handle.to_be_bytes());
             self.media(MediaCommand::SendDataTrack {
                 to,
-                payload: packet,
+                payload: packet.forward(handle),
             });
         }
     }
 }
 
-/// Validate the upstream twelve-byte header and each declared extension boundary.
-fn valid_packet(packet: &[u8]) -> bool {
-    if packet.len() < 12 {
-        return false;
-    }
-    if packet[0] & 4 == 0 {
-        return true;
-    }
-    if packet.len() < 14 {
-        return false;
-    }
-    let end = 12 + (u16::from_be_bytes([packet[12], packet[13]]) as usize + 1) * 4;
-    if end > packet.len() {
-        return false;
-    }
-    let mut at = 14;
-    while at < end {
-        let id = packet[at];
-        if id == 0 {
-            return true;
+/// Parse once before fan-out. Go DataDownTrack rewrites the handle and marshals
+/// a fresh header, so reserved bits and publisher padding never reach subscribers.
+struct DataTrackPacket<'a> {
+    header: &'a [u8],
+    extensions: Option<&'a [u8]>,
+    body: &'a [u8],
+}
+
+impl<'a> DataTrackPacket<'a> {
+    fn parse(packet: &'a [u8]) -> Option<Self> {
+        let header = packet.get(..12)?;
+        if header[0] & 4 == 0 {
+            return Some(Self { header, extensions: None, body: &packet[12..] });
         }
-        if at + 2 > end {
-            return false;
+        let words = u16::from_be_bytes(packet.get(12..14)?.try_into().ok()?) as usize + 1;
+        let end = 12 + words * 4;
+        let block = packet.get(14..end)?;
+        let mut seen = [false; 256];
+        let mut at = 0;
+        while at < block.len() {
+            let id = block[at] as usize;
+            if id == 0 {
+                break;
+            }
+            if seen[id] {
+                return None;
+            }
+            seen[id] = true;
+            at += 2 + *block.get(at + 1)? as usize;
         }
-        let size = packet[at + 1] as usize;
-        at += 2;
-        if at + size > end {
-            return false;
-        }
-        at += size;
+        Some(Self {
+            header,
+            extensions: Some(block.get(..at)?),
+            body: &packet[end..],
+        })
     }
-    true
+
+    fn forward(&self, handle: u16) -> Vec<u8> {
+        let words = self.extensions.map_or(0, |ext| (2 + ext.len()).div_ceil(4));
+        let mut out = Vec::with_capacity(12 + words * 4 + self.body.len());
+        out.extend_from_slice(&[self.header[0] & 0xfc, 0]);
+        out.extend_from_slice(&handle.to_be_bytes());
+        out.extend_from_slice(&self.header[4..]);
+        if let Some(ext) = self.extensions {
+            out.extend_from_slice(&((words - 1) as u16).to_be_bytes());
+            out.extend_from_slice(ext);
+            out.resize(12 + words * 4, 0);
+        }
+        out.extend_from_slice(self.body);
+        out
+    }
 }

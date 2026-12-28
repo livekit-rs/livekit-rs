@@ -3967,7 +3967,20 @@ fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe
     let mut expected = extended;
     expected[2..4].copy_from_slice(&handle.to_be_bytes());
     assert!(effects.iter().any(|e|matches!(e,Effect::Media(MediaCommand::SendDataTrack{to,payload}) if to==&subscriber.sid && payload==&expected)));
-    for malformed in [vec![0; 11], vec![4; 12], {
+    // DataDownTrack marshals a fresh header, preserving the extension and opaque payload.
+    let mut padded = packet[..12].to_vec();
+    padded[0] = 0x17;
+    padded[1] = 99;
+    padded.extend_from_slice(&[0, 2, 7, 2, 0xaa, 0xbb, 0, 255, 1, 2, 3, 4]);
+    padded.extend_from_slice(&[0, 255, 128, 1]);
+    room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &padded);
+    assert!(room.take_effects().iter().any(|e| matches!(
+        e, Effect::Media(MediaCommand::SendDataTrack { to, payload })
+            if to == &subscriber.sid && payload == &expected
+    )));
+    let mut duplicate = padded[..12].to_vec();
+    duplicate.extend_from_slice(&[0, 1, 7, 1, 0xaa, 7, 1, 0xbb]);
+    for malformed in [duplicate, vec![0; 11], vec![4; 12], {
         let mut p = packet.clone();
         p[0] |= 4;
         p[12] = 255;
