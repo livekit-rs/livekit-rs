@@ -462,7 +462,7 @@ pub fn encode_signal(
         SignalEvent::ParticipantUpdate(infos) => Resp::Update(pb::ParticipantUpdate {
             participants: infos
                 .iter()
-                .map(convert::participant_info_to_proto)
+                .map(convert::client_participant_info)
                 .collect(),
         }),
         SignalEvent::TrackPublished { cid, track } => {
@@ -683,11 +683,11 @@ pub fn encode_signal(
         SignalEvent::RoomMoved(info) => Resp::RoomMoved(pb::RoomMovedResponse {
             room: Some(convert::room_info_to_proto(&info.room)),
             token: info.token,
-            participant: Some(convert::participant_info_to_proto(&info.participant)),
+            participant: Some(convert::client_participant_info(&info.participant)),
             other_participants: info
                 .other_participants
                 .iter()
-                .map(convert::participant_info_to_proto)
+                .map(convert::client_participant_info)
                 .collect(),
         }),
     };
@@ -1570,6 +1570,79 @@ mod room_moved_tests {
             }
             other => panic!("expected room moved response, got {other:?}"),
         }
+    }
+
+    fn stamped(p: &mut ParticipantInfo) -> ParticipantInfo {
+        for (key, value) in [
+            ("lk.rtc.joinRequestTime", "1700000000123"),
+            ("lk.agent_name", "agent"),
+            ("plain", "value"),
+        ] {
+            p.attributes.insert(key.into(), value.into());
+        }
+        p.clone()
+    }
+
+    fn sorted(keys: impl Iterator<Item = String>) -> Vec<String> {
+        let mut keys = keys.collect::<Vec<_>>();
+        keys.sort();
+        keys
+    }
+
+    /// Go filters the `lk.rtc.` pool at its send sites (`participant_signal.go:134-152`), never inside
+    /// the shared projection, so a RoomService read still reports the join stamp that no client may see.
+    #[test]
+    fn server_attributes_stop_at_the_client_boundary() {
+        let client = ClientMeta::default();
+        let mut cache = RequestCache::default();
+        let alice = stamped(&mut participant("PA_a", "alice"));
+        let ctx = EncodeCtx { client: &client };
+        let Some(Resp::Update(update)) = encode_signal(
+            SignalEvent::ParticipantUpdate(vec![alice.clone()]),
+            &ctx,
+            &mut cache,
+        )
+        .and_then(|r| r.message) else {
+            panic!("participant update must encode")
+        };
+        assert_eq!(
+            sorted(update.participants[0].attributes.keys().cloned()),
+            ["lk.agent_name", "plain"],
+            "older clients read any attribute as a change, so the server pool is withheld"
+        );
+
+        let info = RoomMovedInfo {
+            room: room("next", "RM_next"),
+            token: "tok-2".into(),
+            participant: alice.clone(),
+            other_participants: vec![stamped(&mut participant("PA_b", "bob"))],
+        };
+        let Some(Resp::RoomMoved(moved)) =
+            encode_signal(SignalEvent::RoomMoved(Box::new(info)), &ctx, &mut cache)
+                .and_then(|r| r.message)
+        else {
+            panic!("room moved must encode")
+        };
+        for row in moved
+            .participant
+            .iter()
+            .chain(moved.other_participants.iter())
+        {
+            assert_eq!(
+                sorted(row.attributes.keys().cloned()),
+                ["lk.agent_name", "plain"]
+            );
+        }
+
+        assert_eq!(
+            sorted(
+                convert::participant_info_to_proto(&alice)
+                    .attributes
+                    .keys()
+                    .cloned()
+            ),
+            ["lk.agent_name", "lk.rtc.joinRequestTime", "plain"],
+        );
     }
 }
 

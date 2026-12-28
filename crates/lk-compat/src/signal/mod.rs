@@ -215,19 +215,32 @@ async fn validate_admission(state: &AppState, params: &JoinParams) -> Result<(),
     Ok(())
 }
 
-/// The selected RTC owner checks profile sizes before it creates or opens
-/// the room. A successful HTTP preflight does not reserve an RTC session.
-pub(crate) fn check_owner_profile_sizes(
-    state: &AppState,
+/// `rtcservice.go:803-812` `stampJoinRequestTime`: a new participant records when the server received
+/// its join request, and a resume keeps whatever the session it replaces was stamped with.
+fn stamp_join_request_time(params: &mut JoinParams, received_ms: i64) {
+    if params.reconnect {
+        return;
+    }
+    params.attributes.insert(
+        crate::convert::ATTR_RTC_JOIN_REQUEST_TIME.to_string(),
+        received_ms.to_string(),
+    );
+}
+
+/// The profile-size section of Go's `CheckConnectLimits`, run on the pool the RTC owner holds.
+fn profile_size_violation(
+    limits: &rtc_core::config::Limits,
     params: &JoinParams,
-) -> Result<(), &'static str> {
-    let limits = &state.config.limits;
+) -> Option<&'static str> {
     // CheckConnectLimits (utils.go:488-492) checks non-`lk.` then `lk.` bytes at connect; the join
     // rejection is log-only, so the message drops Go's runtime `max size N` suffix.
     let (general_size, lk_size) = rtc_core::config::split_attributes_size(
-        params.attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        params
+            .attributes
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
     );
-    let violation = if limits
+    if limits
         .max_metadata_size
         .is_some_and(|max| params.metadata.len() > max)
     {
@@ -238,12 +251,28 @@ pub(crate) fn check_owner_profile_sizes(
         Some("attribute size exceeds limits: lk. attributes")
     } else {
         None
-    };
-    if let Some(message) = violation {
-        state.manager.record_rtc_init();
-        return Err(message);
     }
-    Ok(())
+}
+
+/// The selected RTC owner checks profile sizes before it creates or opens
+/// the room. A successful HTTP preflight does not reserve an RTC session.
+///
+/// Go runs `CheckConnectLimits` twice on a join: pre-stamp inside `validateInternal` (`utils.go:436`,
+/// which Rust prices in [`prepare`]) and again on the RTC node in `StartSession`
+/// (`roommanager.go:322-326`), where `pi.Grants` already carries `lk.rtc.joinRequestTime` because the
+/// stamp is applied before node selection (`rtcservice.go:412-413`). This is the second site, so the
+/// stamped entry is priced: a token pool that fits `max_lk_attributes_size` alone is refused once the
+/// 36-byte stamp pushes it over, and the refusal reaches the client as the closed-source 500
+/// ("connection closed by media", `rtcservice.go:821-823`) rather than as the limit text.
+pub(crate) fn check_owner_profile_sizes(
+    state: &AppState,
+    params: &JoinParams,
+) -> Result<(), &'static str> {
+    let Some(message) = profile_size_violation(&state.config.limits, params) else {
+        return Ok(());
+    };
+    state.manager.record_rtc_init();
+    Err(message)
 }
 
 async fn connect(
@@ -254,13 +283,14 @@ async fn connect(
     ws: Ws,
     v1: bool,
 ) -> Response {
+    let received_ms = rtc_core::util::unix_ms();
     // rtcservice.go serve: non-WebSocket requests get a bare 404 before any
     // token or join parameter is inspected.
     if !is_websocket_upgrade(&headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let query = crate::auth::first_query_values(query.as_deref().unwrap_or_default());
-    let params = match prepare(&state, remote, &headers, &query, v1, false).await {
+    let mut params = match prepare(&state, remote, &headers, &query, v1, false).await {
         Ok(p) => p,
         Err(r) => {
             state
@@ -269,6 +299,9 @@ async fn connect(
             return r;
         }
     };
+    // rtcservice.go:412-413 stamps before node selection and the connect attempts, so the owner that
+    // finally creates the participant records the receiving node's request time rather than its own.
+    stamp_join_request_time(&mut params, received_ms);
     // Validation passed; a plain HTTP request is answered with an empty 404.
     let ws = match ws {
         Ok(ws) => ws,
@@ -1301,3 +1334,95 @@ mod nonpositive_attempt_tests;
 #[cfg(test)]
 #[path = "negotiated_dynacast_wire_tests.rs"]
 mod negotiated_dynacast_wire_tests;
+
+#[cfg(test)]
+mod join_stamp_tests {
+    use super::*;
+    use crate::convert::ATTR_RTC_JOIN_REQUEST_TIME;
+    use rtc_core::permission::{Grants, VideoGrant};
+
+    fn join(reconnect: bool) -> JoinParams {
+        let grants = Grants {
+            identity: "p".into(),
+            attributes: std::collections::BTreeMap::from([(
+                "lk.k".to_string(),
+                "v".repeat(30),
+            )]),
+            video: VideoGrant {
+                room: "r".into(),
+                room_join: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut params = params::parse_join(
+            Some(grants),
+            &HashMap::from([("room".to_string(), "r".to_string())]),
+            &HeaderMap::new(),
+            None,
+            false,
+            false,
+        )
+        .expect("the parser consults no limit")
+        .finish()
+        .expect("no override to authorize");
+        params.reconnect = reconnect;
+        params
+    }
+
+    /// `rtcservice.go:803-812` writes a 13-digit epoch for a new participant and leaves a resume alone,
+    /// so the value survives the hop to the owner inside the claims pool.
+    #[test]
+    fn only_a_new_join_records_its_request_time() {
+        let mut fresh = join(false);
+        stamp_join_request_time(&mut fresh, rtc_core::util::unix_ms());
+        let stamped = fresh.attributes.get(ATTR_RTC_JOIN_REQUEST_TIME).unwrap();
+        assert_eq!(stamped.len(), 13, "unix milliseconds: {stamped}");
+        let skew = rtc_core::util::unix_ms() - stamped.parse::<i64>().unwrap();
+        assert!(skew.abs() < 5_000, "stamped {stamped}, now-based skew {skew}");
+
+        let mut resume = join(true);
+        resume.attributes.insert(
+            ATTR_RTC_JOIN_REQUEST_TIME.to_string(),
+            "1700000000123".to_string(),
+        );
+        stamp_join_request_time(&mut resume, rtc_core::util::unix_ms());
+        assert_eq!(
+            resume.attributes[ATTR_RTC_JOIN_REQUEST_TIME], "1700000000123",
+            "a resume keeps the time its session was admitted with"
+        );
+    }
+
+    /// Go runs `CheckConnectLimits` on both sides of the join stamp: pre-stamp in `validateInternal`
+    /// (`utils.go:436`) and again in `StartSession` (`roommanager.go:324`) on the stamped grants. The cap
+    /// that binds is therefore the stamped pool, measured against Go v1.14.1 as
+    /// `len(AttrRTCJoinRequestTime) + 13 + 10` (`test/singlenode_test.go:602-638`): a token pool with ten
+    /// bytes to spare is admitted by the first site and refused by the second.
+    #[test]
+    fn the_join_is_priced_on_both_sides_of_the_stamp() {
+        let limits = rtc_core::config::Limits {
+            max_lk_attributes_size: Some("lk.rtc.joinRequestTime".len() + 13 + 10),
+            ..Default::default()
+        };
+        let plain = join(false);
+        let mut stamped = join(false);
+        stamp_join_request_time(&mut stamped, rtc_core::util::unix_ms());
+        assert!(stamped.attributes.contains_key(ATTR_RTC_JOIN_REQUEST_TIME));
+        assert_eq!(
+            rtc_core::config::split_attributes_size(
+                plain
+                    .attributes
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            ),
+            (0, "lk.k".len() + 30),
+            "the pool the request carried fits the cap by ten bytes"
+        );
+        crate::whip::http_policy::connect_limits(&plain, &limits).expect("the pre-stamp site admits");
+        assert_eq!(
+            profile_size_violation(&limits, &stamped),
+            Some("attribute size exceeds limits: lk. attributes"),
+            "the owner site prices the stamped pool, which is what Go's `StartSession` sees"
+        );
+    }
+}

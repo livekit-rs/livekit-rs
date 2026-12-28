@@ -188,11 +188,11 @@ impl SessionCtx {
         let cfg = &self.state.config;
         pb::JoinResponse {
             room: Some(convert::room_info_to_proto(&info.room)),
-            participant: Some(convert::participant_info_to_proto(&info.participant)),
+            participant: Some(convert::client_participant_info(&info.participant)),
             other_participants: info
                 .other_participants
                 .iter()
-                .map(convert::participant_info_to_proto)
+                .map(convert::client_participant_info)
                 .collect(),
             server_version: ice::COMPAT_SERVER_VERSION.to_string(),
             ice_servers: ice::ice_servers_for_preference(

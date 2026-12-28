@@ -220,6 +220,29 @@ pub fn attributes_to_proto(a: &BTreeMap<String, String>) -> HashMap<String, Stri
     a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
+/// Upstream `livekit.AttrRTCJoinRequestTime` (protocol@74479d5d `livekit/attrs.go:6`): the Unix
+/// millisecond at which the server received a new participant's join request.
+pub const ATTR_RTC_JOIN_REQUEST_TIME: &str = "lk.rtc.joinRequestTime";
+
+/// Upstream `participant_signal.go:136` `serverAttributePrefix`. Older clients treat any attribute as
+/// an attribute change, so these keys never reach one.
+pub const SERVER_ATTRIBUTE_PREFIX: &str = "lk.rtc.";
+
+/// Upstream `withoutServerAttributes` (`participant_signal.go:140-152`): the input is shared with
+/// server-side readers, so the filter returns a new attribute map rather than editing in place.
+pub fn without_server_attributes(mut info: pb::ParticipantInfo) -> pb::ParticipantInfo {
+    if !info
+        .attributes
+        .keys()
+        .any(|k| k.starts_with(SERVER_ATTRIBUTE_PREFIX))
+    {
+        return info;
+    }
+    info.attributes
+        .retain(|k, _| !k.starts_with(SERVER_ATTRIBUTE_PREFIX));
+    info
+}
+
 pub fn attributes_from_proto(a: &HashMap<String, String>) -> BTreeMap<String, String> {
     a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
@@ -246,6 +269,13 @@ pub fn participant_info_to_proto(p: &ParticipantInfo) -> pb::ParticipantInfo {
         client_protocol: p.client_protocol,
         capabilities: p.capabilities.clone(),
     }
+}
+
+/// `participant_info_to_proto` for a websocket client. Go filters at its four send sites
+/// (`participant_signal.go:45/50/126/201`), not inside the shared projection, so RoomService reads keep
+/// the server attributes.
+pub fn client_participant_info(p: &ParticipantInfo) -> pb::ParticipantInfo {
+    without_server_attributes(participant_info_to_proto(p))
 }
 
 pub fn participant_info_from_proto(p: &pb::ParticipantInfo) -> ParticipantInfo {
