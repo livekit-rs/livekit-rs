@@ -797,51 +797,6 @@ mod local_bus_tests {
         }
     }
 
-    #[tokio::test]
-    async fn automatic_recording_checks_current_room_before_worker_dispatch() {
-        use rtc_core::auto_egress::RecordingLaunch;
-        use rtc_runtime::automatic_recording::RecordingLauncher;
-
-        let (mut state, net) = local_state().await;
-        state.enable_local_workers(policy(), None).await.unwrap();
-        let services = state.worker_services.clone().unwrap();
-        let launcher = AutomaticRecordingAdapter {
-            services: Arc::downgrade(&services),
-            events: Arc::new(NoRecordingNotifications),
-        };
-        let mut room = state
-            .manager()
-            .create_room(key("current"), Default::default())
-            .await
-            .unwrap();
-        let old = rtc_core::ids::RoomSid::from("RM_previous");
-        room.sid = old.clone();
-        for (name, error) in [
-            ("missing", "requested room does not exist"),
-            ("current", "automatic recording room generation mismatch"),
-        ] {
-            room.name = RoomName(name.into());
-            let action = RecordingLaunch::Track {
-                room_sid: old.clone(),
-                participant_sid: "PA_source".into(),
-                identity: "source".into(),
-                track_sid: "TR_video".into(),
-                policy: Default::default(),
-            };
-            let result = tokio::time::timeout(
-                Duration::from_secs(2),
-                launcher.launch(room.clone(), action),
-            )
-            .await;
-            assert_eq!(
-                result.expect("must not wait for a worker").unwrap_err(),
-                error
-            );
-            assert_eq!(services.start_client.pending_count(), 0);
-        }
-        shutdown(state, net).await;
-    }
-
     /// The decisive A10 difference against the old implementation: a start
     /// request must reach the bus and wait, never fail up front with the
     /// store-derived "not connected" error. The caller deadline (below the 10s
@@ -959,26 +914,54 @@ mod local_bus_tests {
         assert!(sent.egress_id.starts_with("EG_"));
         assert_eq!(info.message.egress_id, sent.egress_id);
         assert_eq!(info.message.status, pb::EgressStatus::EgressStarting as i32);
-        let (start, _) = automatic_recording_request(
-            &room,
-            rtc_core::auto_egress::RecordingLaunch::Participant {
-                room_sid: room.sid.clone(),
-                participant_sid: "PA_source".into(),
+        // A caller without an owner SID still resolves the live room by name.
+        let named = crate::workers::egress::wrap_participant(
+            pb::ParticipantEgressRequest {
+                room_name: room.name.0.clone(),
                 identity: "source".into(),
-                policy: Default::default(),
+                ..Default::default()
             },
-        )
-        .unwrap();
-        assert!(start.message.room_id.is_empty());
+            String::new(),
+        );
         gateway
-            .start_checked_wire(
-                start,
+            .start_owned_wire(
+                WireValue::from_message(named),
                 CallOptions::new(Duration::from_secs(10)),
-                Some(&room.sid.0),
             )
             .await
             .unwrap();
         assert_eq!(seen.lock().unwrap()[1].room_id, room.sid.0);
+        // The name now belongs to a different generation. Both kinds of
+        // auto launch must carry the SID captured at publication time.
+        let mut original = room.clone();
+        original.sid = "RM_original".into();
+        use rtc_core::auto_egress::RecordingLaunch;
+        for (index, action) in [
+            RecordingLaunch::Participant {
+                room_sid: original.sid.clone(),
+                participant_sid: "PA_source".into(),
+                identity: "source".into(),
+                policy: Default::default(),
+            },
+            RecordingLaunch::Track {
+                room_sid: original.sid.clone(),
+                participant_sid: "PA_source".into(),
+                identity: "source".into(),
+                track_sid: "TR_video".into(),
+                policy: Default::default(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (start, _) = automatic_recording_request(&original, action).unwrap();
+            assert_eq!(start.message.room_id, original.sid.0);
+            gateway
+                .start_owned_wire(start, CallOptions::new(Duration::from_secs(10)))
+                .await
+                .unwrap();
+            assert_eq!(seen.lock().unwrap()[index + 2].room_id, original.sid.0);
+        }
         shutdown(state, net).await;
         server.shutdown().await;
         client.close();
@@ -1033,7 +1016,7 @@ impl rtc_runtime::automatic_recording::RecordingLauncher for AutomaticRecordingA
             let result = if let Some(services) = services.upgrade() {
                 services
                     .egress
-                    .start_checked_wire(start, services.automatic_options(), Some(&room.sid.0))
+                    .start_owned_wire(start, services.automatic_options())
                     .await
                     .map(|_| ())
                     .map_err(|error| error.message)
@@ -1070,7 +1053,7 @@ fn automatic_recording_request(
     use crate::workers::{auto_egress_policy as policy, egress};
     use lk_protocol::livekit as pb;
     use rtc_core::auto_egress::RecordingLaunch;
-    let (start, request) = match action {
+    let (mut start, request) = match action {
         RecordingLaunch::Participant {
             room_sid,
             identity,
@@ -1139,6 +1122,9 @@ fn automatic_recording_request(
             )
         }
     };
+    // rtc.StartAutoEgress binds the publishing room before entering the
+    // launcher. Looking it up again by name can select a later generation.
+    start.message.room_id.clone_from(&room.sid.0);
     let failure = pb::EgressInfo {
         room_id: room.sid.0.clone(),
         room_name: room.name.0.clone(),

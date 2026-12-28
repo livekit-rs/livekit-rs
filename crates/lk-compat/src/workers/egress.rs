@@ -122,19 +122,8 @@ impl EgressGateway {
     /// source CreateRoom request, whose owner launcher does not require it.
     pub(crate) async fn start_owned_wire(
         &self,
-        value: WireValue<internal::StartEgressRequest>,
-        options: CallOptions,
-    ) -> Result<WireValue<pb::EgressInfo>, RpcError> {
-        self.start_checked_wire(value, options, None).await
-    }
-
-    /// Publisher-triggered jobs resolve the room at launch. Never let a delayed
-    /// publication target a new room that reused the same name.
-    pub(crate) async fn start_checked_wire(
-        &self,
         mut value: WireValue<internal::StartEgressRequest>,
         mut options: CallOptions,
-        expected_room: Option<&str>,
     ) -> Result<WireValue<pb::EgressInfo>, RpcError> {
         let request = &mut value.message;
         let client = self
@@ -149,12 +138,6 @@ impl EgressGateway {
             if !name.is_empty() {
                 request.room_id = self.rooms.room_sid(name).await?;
             }
-        }
-        if expected_room.is_some_and(|sid| sid != request.room_id) {
-            return Err(RpcError::new(
-                "failed_precondition",
-                "automatic recording room generation mismatch",
-            ));
         }
         options.selection = SelectionOptions {
             maximum_affinity: 1.0,
