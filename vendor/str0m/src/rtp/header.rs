@@ -315,7 +315,9 @@ mk_extend!(extend_u16, u16, 16);
 mk_extend!(extend_u32, u32, 32);
 
 // we 'host' 7 bits in u8 but we ignore the most significant one
+#[cfg(test)]
 mk_extend!(extend_u7, u8, 7);
+#[cfg(test)]
 mk_extend!(extend_u15, u16, 15);
 
 impl Default for RtpHeader {

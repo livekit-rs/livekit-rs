@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::rtp_::{extend_u7, extend_u8, extend_u15};
+use crate::rtp_::extend_u8;
 
 use super::{BitRead, CodecExtra, Depacketizer, PacketError, Packetizer};
 
@@ -646,6 +646,11 @@ pub struct Vp8Depacketizer {
     pub picture_id: u16,
     /// extended picture id
     pub extended_pid: Option<u64>,
+    // The latest packet may be late. Keep the forward anchor separate.
+    picture_anchor: Option<u64>,
+    picture_wide: bool,
+    picture_epoch: u64,
+    previous_wrap: u64,
 
     /// 8 bits temporal level zero index
     pub tl0_pic_idx: u8,
@@ -662,6 +667,34 @@ pub struct Vp8Depacketizer {
     ///
     /// 0 if the current frame is a key frame.
     pub p: u8,
+}
+
+impl Vp8Depacketizer {
+    // The sender may change M on any picture. Like Go VP8PictureIdWrapHandler,
+    // use the previous width for forward wraps and the most recent wrap size
+    // to recognize late packets from the preceding cycle.
+    fn extend_picture(&mut self, wide: bool) -> u64 {
+        let raw = u64::from(self.picture_id);
+        let mut candidate = self.picture_epoch + raw;
+        if let Some(anchor) = self.picture_anchor {
+            if self.previous_wrap != 0 && candidate > anchor + self.previous_wrap / 2 {
+                return candidate - self.previous_wrap;
+            }
+            let modulus = if self.picture_wide { 32768 } else { 128 };
+            let prior = anchor % modulus;
+            if prior > raw + modulus / 2 {
+                self.previous_wrap = modulus;
+                self.picture_epoch += modulus;
+                candidate += modulus;
+            }
+            if candidate < anchor {
+                return candidate;
+            }
+        }
+        self.picture_anchor = Some(candidate);
+        self.picture_wide = wide;
+        candidate
+    }
 }
 
 impl Depacketizer for Vp8Depacketizer {
@@ -728,6 +761,7 @@ impl Depacketizer for Vp8Depacketizer {
         self.t = t;
         self.k = k;
 
+        let mut wide = false;
         if self.i == 1 {
             b = reader.get_u8().ok_or(PacketError::ErrShortPacket)?;
             payload_index += 1;
@@ -736,11 +770,10 @@ impl Depacketizer for Vp8Depacketizer {
                 // M == 1, PID is 16bit
                 let x = reader.get_u8().ok_or(PacketError::ErrShortPacket)?;
                 self.picture_id = (((b & PICTURE_ID_SHORT_MASK) as u16) << 8) | (x as u16);
-                self.extended_pid = Some(extend_u15(self.extended_pid, self.picture_id));
+                wide = true;
                 payload_index += 1;
             } else {
                 self.picture_id = b as u16;
-                self.extended_pid = Some(extend_u7(self.extended_pid, b));
             }
         }
 
@@ -810,6 +843,9 @@ impl Depacketizer for Vp8Depacketizer {
             1
         };
 
+        if self.i == 1 {
+            self.extended_pid = Some(self.extend_picture(wide));
+        }
         let is_keyframe = if let CodecExtra::Vp8(e) = extra {
             e.is_keyframe | (self.p == 0)
         } else {
@@ -857,6 +893,33 @@ impl Depacketizer for Vp8Depacketizer {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn vp8_mixed_picture_widths_use_the_previous_wrap_size() -> Result<(), PacketError> {
+        let mut dep = Vp8Depacketizer::default();
+        // Go TestVP8PictureIdWrapHandler, exercised through RTP descriptors.
+        for (id, wide, expected) in [
+            (32766u16, true, 32766),
+            (5, false, 32773),
+            (125, false, 32893),
+            (5, true, 32901),
+            (73, false, 32841), // late picture from the preceding 7-bit cycle
+            (6, true, 32902),
+        ] {
+            let mut packet = vec![0x90, 0x80];
+            if wide {
+                packet.push(0x80 | (id >> 8) as u8);
+            }
+            packet.extend_from_slice(&[id as u8, 1]);
+            let mut extra = CodecExtra::None;
+            dep.depacketize(&packet, &mut Vec::new(), &mut extra)?;
+            let CodecExtra::Vp8(frame) = extra else {
+                panic!("missing VP8 descriptor");
+            };
+            assert_eq!(frame.picture_id, Some(expected), "id={id}, wide={wide}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn vp8_temporal_metadata_belongs_to_the_frame_head() -> Result<(), PacketError> {
