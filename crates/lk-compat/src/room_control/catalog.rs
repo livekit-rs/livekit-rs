@@ -965,6 +965,15 @@ impl RoomAllocator {
         request: pb::CreateRoomRequest,
         node: &str,
     ) -> Result<(SharedRoom, pb::CreateRoomRequest, bool), crate::service_bus::rpc::RpcError> {
+        self.create_for_owner_wire(request, node, None).await
+    }
+
+    pub(super) async fn create_for_owner_wire(
+        &self,
+        request: pb::CreateRoomRequest,
+        node: &str,
+        raw: Option<&[u8]>,
+    ) -> Result<(SharedRoom, pb::CreateRoomRequest, bool), crate::service_bus::rpc::RpcError> {
         use crate::service_bus::rpc::RpcError;
         let lock = self
             .registry
@@ -987,7 +996,7 @@ impl RoomAllocator {
                     .map_err(|e| RpcError::new("unknown", e.to_string()))?,
                 Err(e) => return Err(RpcError::new("unknown", e.to_string())),
             }
-            self.create_locked(request).await.map_err(RpcError::from)
+            self.create_locked(request, raw).await.map_err(RpcError::from)
         }
         .await;
         if self.registry.unlock_room(&lock).await.is_err() {
@@ -1000,7 +1009,7 @@ impl RoomAllocator {
         req: pb::CreateRoomRequest,
     ) -> Result<(SharedRoom, pb::CreateRoomRequest), CatalogError> {
         let lock = self.registry.lock_room(&req.name).await?;
-        let result = self.create_locked(req).await;
+        let result = self.create_locked(req, None).await;
         if self.registry.unlock_room(&lock).await.is_err() {
             tracing::warn!("room creation unlock failed");
         }
@@ -1009,6 +1018,7 @@ impl RoomAllocator {
     async fn create_locked(
         &self,
         mut req: pb::CreateRoomRequest,
+        raw: Option<&[u8]>,
     ) -> Result<(SharedRoom, pb::CreateRoomRequest, bool), CatalogError> {
         let (mut shared, created) = match self.catalog.load(&req.name).await {
             Ok(v) => (v, false),
@@ -1091,23 +1101,7 @@ impl RoomAllocator {
             WireValue::from_message(filled)
         });
         if let Some(egress) = &req.egress {
-            // roomallocator.go:115-127: the egress builders prefer v2 config, so a stored
-            // config of the other shape must not outlive a new one. A request that names
-            // neither shape leaves the stored pair alone.
-            if egress.participant.is_some() {
-                internal.message.participant_egress = egress.participant.clone();
-                internal.message.participant_egress_config = None;
-            } else if egress.participant_egress.is_some() {
-                internal.message.participant_egress = None;
-                internal.message.participant_egress_config = egress.participant_egress.clone();
-            }
-            if egress.tracks.is_some() {
-                internal.message.track_egress = egress.tracks.clone();
-                internal.message.track_egress_config = None;
-            } else if egress.track_egress.is_some() {
-                internal.message.track_egress = None;
-                internal.message.track_egress_config = egress.track_egress.clone();
-            }
+            replace_recording_legs(internal, egress, raw);
         }
         if replace_agents {
             internal.message.agent_dispatches = req.agents.clone();
@@ -1171,6 +1165,79 @@ impl RoomAllocator {
         Ok(id)
     }
 }
+/// Go replaces each supplied recording config wholesale. Overlaying only
+/// its known fields would inherit unknown options from the previous job.
+fn replace_recording_legs(
+    internal: &mut WireValue<pb::RoomInternal>,
+    egress: &pb::RoomEgress,
+    raw: Option<&[u8]>,
+) {
+    if egress.participant.is_none() && egress.participant_egress.is_none()
+        && egress.tracks.is_none() && egress.track_egress.is_none()
+    {
+        return;
+    }
+    let source = raw
+        .and_then(|bytes| WireValue::<pb::CreateRoomRequest>::decode(bytes).ok())
+        .and_then(|request| request.wire.nested("egress"));
+    let mut replace = |field: &str, target: &str, sibling: &str| {
+        let child = source.as_ref().and_then(|config| config.nested(field));
+        internal.wire.replace_nested(target, child.as_ref());
+        internal.wire.replace_nested(sibling, None);
+    };
+    if egress.participant.is_some() || egress.participant_egress.is_some() {
+        if egress.participant.is_some() {
+            replace("participant", "participant_egress", "participant_egress_config");
+        } else {
+            replace("participant_egress", "participant_egress_config", "participant_egress");
+        }
+        internal.message.participant_egress = egress.participant.clone();
+        internal.message.participant_egress_config = egress.participant_egress.clone();
+    }
+    if egress.tracks.is_some() || egress.track_egress.is_some() {
+        if egress.tracks.is_some() {
+            replace("tracks", "track_egress", "track_egress_config");
+        } else {
+            replace("track_egress", "track_egress_config", "track_egress");
+        }
+        internal.message.track_egress = egress.tracks.clone();
+        internal.message.track_egress_config = egress.track_egress.clone();
+    }
+}
+
+#[test]
+fn auto_egress_replacement_drops_old_extensions_only_on_the_replaced_leg() {
+    let mut stored = WireValue::from_message(pb::RoomInternal {
+        track_egress: Some(pb::AutoTrackEgress::default()),
+        participant_egress: Some(pb::AutoParticipantEgress::default()),
+        ..Default::default()
+    });
+    let old = [0xa0, 0x1f, 1]; // field 500
+    let new = [0xa0, 0x1f, 2];
+    let track = WireValue::<pb::AutoTrackEgress>::decode(&old).unwrap();
+    let participant = WireValue::<pb::AutoParticipantEgress>::decode(&old).unwrap();
+    stored.wire.replace_nested("track_egress", Some(&track.wire));
+    stored.wire.replace_nested("participant_egress", Some(&participant.wire));
+    let next = WireValue::<pb::AutoTrackEgress>::decode(&new).unwrap();
+    let mut config = WireValue::from_message(pb::RoomEgress {
+        tracks: Some(next.message),
+        ..Default::default()
+    });
+    config.wire.replace_nested("tracks", Some(&next.wire));
+    let mut request = WireValue::from_message(pb::CreateRoomRequest::default());
+    request.wire.replace_nested("egress", Some(&config.wire));
+    replace_recording_legs(&mut stored, &config.message, Some(&request.wire.encode_to_vec()));
+    let fields = |value: &WireValue<pb::RoomInternal>, name| {
+        WireValue::<pb::RoomInternal>::decode(&value.encode()).unwrap()
+            .wire.nested(name).unwrap().encode_to_vec()
+    };
+    assert_eq!(fields(&stored, "track_egress"), new);
+    assert_eq!(fields(&stored, "participant_egress"), old);
+    replace_recording_legs(&mut stored, &config.message, None);
+    assert!(fields(&stored, "track_egress").is_empty());
+    assert_eq!(fields(&stored, "participant_egress"), old);
+}
+
 // Match applyNamedRoomConfiguration: an explicit egress (even empty)
 // replaces the entire preset. Keep the original protobuf through validation
 // and storage, without round-tripping credentials or v2 sources through core.

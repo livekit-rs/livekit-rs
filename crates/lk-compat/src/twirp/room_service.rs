@@ -61,9 +61,7 @@ pub async fn call(
     match method {
         "CreateRoom" => {
             let req: pb::CreateRoomRequest = decode(codec, body)?;
-            let raw = (codec == Codec::Protobuf
-                && req.egress.as_ref().is_some_and(|e| e.room.is_some() || e.room_egress.is_some()))
-                .then_some(body);
+            let raw = (codec == Codec::Protobuf && req.egress.is_some()).then_some(body);
             let room = create_room_wire(s, auth, req, raw).await?;
             Ok(encode::<pb::Room, tj::Room>(codec, &room))
         }

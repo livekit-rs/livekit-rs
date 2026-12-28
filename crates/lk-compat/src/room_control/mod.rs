@@ -677,7 +677,7 @@ impl RoomControl {
             return Ok(convert::room_info_to_proto(&lease.current_snapshot().await));
         }
         let (shared, effective, catalog_created) =
-            self.allocator.create_for_owner(request, &node_id).await?;
+            self.allocator.create_for_owner_wire(request, &node_id, raw.as_deref()).await?;
         let mut policy = catalog::runtime_config(&shared);
         policy.tags = effective
             .tags
