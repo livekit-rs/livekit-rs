@@ -617,6 +617,12 @@ impl HttpsClient {
                     body = Bytes::new();
                     headers.remove(header::CONTENT_LENGTH);
                     headers.remove(header::TRANSFER_ENCODING);
+                    // net/http drops representation headers when a redirect
+                    // rewrites POST to GET. A 307/308 keeps the original body.
+                    headers.remove(header::CONTENT_ENCODING);
+                    headers.remove(header::CONTENT_LANGUAGE);
+                    headers.remove(header::CONTENT_LOCATION);
+                    headers.remove(header::CONTENT_TYPE);
                 }
                 url = next;
             }
@@ -664,6 +670,53 @@ mod tests {
             }
         );
     }
+    #[tokio::test]
+    async fn webhook_redirect_retains_body_headers_only_while_replaying_post() {
+        let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (method, status) in [("POST", 307), ("POST", 303), ("GET", 200)] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    buf.push(stream.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(buf).unwrap().to_ascii_lowercase();
+                assert!(head.starts_with(&method.to_ascii_lowercase()));
+                for field in [
+                    "content-type",
+                    "content-language",
+                    "content-location",
+                    "content-encoding",
+                ] {
+                    assert_eq!(head.contains(field), method == "POST", "{head}");
+                }
+                if method == "POST" {
+                    assert_eq!(stream.read_u8().await.unwrap(), b'x');
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/webhook+json".parse().unwrap(),
+        );
+        headers.insert(header::CONTENT_LANGUAGE, "en".parse().unwrap());
+        headers.insert(header::CONTENT_LOCATION, "/event".parse().unwrap());
+        headers.insert(header::CONTENT_ENCODING, "identity".parse().unwrap());
+        let result = client
+            .post(&url, headers, Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        assert_eq!(result.0, 200);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn empty_trust_store_does_not_disable_plain_http_or_fail_until_https_hop() {
         let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(2)).unwrap();

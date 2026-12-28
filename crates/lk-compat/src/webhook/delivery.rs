@@ -184,7 +184,8 @@ async fn deliver_impl(
                         .map(|response| (response.status().as_u16(), response.headers().clone()))
                         .map_err(|e| {
                             let terminal = e.is_builder() || e.is_redirect();
-                            (e.to_string(), terminal)
+                            // reqwest includes the raw request or redirect URL in Display.
+                            (e.without_url().to_string(), terminal)
                         })
                 }
             }
@@ -1020,6 +1021,24 @@ mod tests {
 
     /// The masked URL is what the give-up line repeats, so the failure a node logs and the
     /// `WebhookInfo.SendError` an operator reads cannot carry the secret.
+    #[tokio::test]
+    async fn fallback_error_does_not_repeat_raw_query_credentials() {
+        tokio::time::pause();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let outcome = deliver(
+            &client,
+            "http://127.0.0.1:1/hook?token=private-value",
+            "test",
+            Bytes::new(),
+        )
+        .await;
+        let DeliveryOutcome::Failed(reason) = outcome else {
+            panic!("expected a failed local connection")
+        };
+        assert!(reason.contains("token={...}"), "{reason}");
+        assert!(!reason.contains("private-value"), "{reason}");
+    }
+
     #[tokio::test]
     async fn a_give_up_reports_the_destination_only_masked() {
         tokio::time::pause();
