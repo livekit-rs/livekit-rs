@@ -301,6 +301,7 @@ impl Room {
                     .entry(update.track_sid)
                     .and_modify(|s| s.target_fps = update.target_fps)
                     .or_insert(DataSubscription {
+                        reported_allowed: None,
                         handle: None,
                         target_fps: update.target_fps,
                     });
@@ -330,18 +331,34 @@ impl Room {
             // Resolve the track before considering the recorder exemption. A
             // pending subscription has no downtrack and must not consume a handle.
             let publisher = self.data_publisher(&track);
-            let allowed = self.participants.get(&subscriber).is_some_and(|sp| {
-                sp.info.permission.can_subscribe
-                    && !sp.is_disconnected()
-                    && publisher.as_ref().is_some_and(|sid| {
-                        sid != &subscriber
-                            && self.participants.get(sid).is_some_and(|pp| {
-                                !pp.is_disconnected()
-                                    && (sp.is_recorder()
-                                        || pp.allows_subscriber(&track, &subscriber, &sp.info.identity))
-                            })
-                    })
+            // Go reports the first resolved permission (including an initial denial)
+            // and changes only. A missing track or a disabled subscriber has no result.
+            let permission = publisher.as_ref().and_then(|sid| {
+                let sp = self.participants.get(&subscriber)?;
+                let pp = self.participants.get(sid)?;
+                if sid == &subscriber || !sp.info.permission.can_subscribe
+                    || sp.is_disconnected() || pp.is_disconnected()
+                {
+                    return None;
+                }
+                Some(sp.is_recorder() || pp.allows_subscriber(&track, &subscriber, &sp.info.identity))
             });
+            if let (Some(allowed), Some(publisher_sid)) = (permission, publisher.as_ref())
+                && let Some(sub) = self.participants.get_mut(&subscriber)
+                    .and_then(|p| p.data_subscriptions.get_mut(&track))
+                && sub.reported_allowed != Some(allowed)
+            {
+                sub.reported_allowed = Some(allowed);
+                self.signal(
+                    &subscriber,
+                    SignalEvent::SubscriptionPermissionUpdate {
+                        participant_sid: publisher_sid.clone(),
+                        track_sid: track.clone(),
+                        allowed,
+                    },
+                );
+            }
+            let allowed = permission == Some(true);
             // `subscribeDataTrack` ends with the same `markSubscribedTo` the media path does
             // (`subscriptionmanager.go:1290`), so a data handle that is a subscriber's first route
             // to this publisher fires the room's subscribe-time quality probe too. Read the state

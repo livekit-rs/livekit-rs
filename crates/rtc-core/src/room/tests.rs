@@ -4080,6 +4080,18 @@ fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops
             .is_empty()
     );
     activate_data_participant(&mut room, &subscriber.sid, now);
+    let permissions = |effects: &[Effect]| {
+        signals_to(effects, &subscriber.sid)
+            .into_iter()
+            .filter_map(|event| match event {
+                SignalEvent::SubscriptionPermissionUpdate {
+                    participant_sid, track_sid, allowed,
+                } if participant_sid == publisher.sid && track_sid == track => Some(allowed),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(permissions(&room.take_effects()), [true]);
     let first = room.participants[&subscriber.sid].data_subscriptions[&track]
         .handle
         .unwrap();
@@ -4097,7 +4109,8 @@ fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops
             .handle
             .is_none()
     );
-    room.take_effects();
+    room.reconcile_data_subscriptions(now);
+    assert_eq!(permissions(&room.take_effects()), [false]);
     room.data_received(
         &publisher.sid,
         DataKind::Lossy,
@@ -4120,6 +4133,8 @@ fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops
             .unwrap()
             > first
     );
+    room.reconcile_data_subscriptions(now);
+    assert_eq!(permissions(&room.take_effects()), [true]);
     room.remove_participant(&publisher.sid, DisconnectReason::ClientInitiated, true, now);
     assert!(
         !room.participants[&subscriber.sid]

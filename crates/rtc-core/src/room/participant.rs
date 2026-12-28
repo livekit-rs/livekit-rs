@@ -122,6 +122,8 @@ pub(crate) struct Subscription {
 
 #[derive(Debug)]
 pub(crate) struct DataSubscription {
+    /// First resolved permission and later changes are signalled independently of binding.
+    pub reported_allowed: Option<bool>,
     pub handle: Option<u16>,
     pub target_fps: Option<u32>,
 }
