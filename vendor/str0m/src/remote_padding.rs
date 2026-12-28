@@ -84,6 +84,7 @@ pub(crate) const MAX_PROBE_RTX: usize = crate::io::DATAGRAM_MAX_PACKET_SIZE + 16
 #[derive(Debug)]
 pub(crate) struct Replay {
     pub source: u32,
+    pub exhausted: Vec<u32>,
     pub sequences: std::collections::VecDeque<u64>,
     pub remaining: u64,
 }
@@ -226,8 +227,11 @@ impl PaddingExecutor {
             o.mid = Some(mid);
         }
     }
+    pub(crate) fn replaying(&self) -> bool {
+        self.replay.is_some() && self.packet_limit.is_none()
+    }
     pub(crate) fn packet_bound(&self) -> usize {
-        if self.replay.is_some() { MAX_PROBE_RTX } else { MAX_PADDING_PACKET }
+        if self.replaying() { MAX_PROBE_RTX } else { MAX_PADDING_PACKET }
     }
     pub(crate) fn sent(&mut self, now: Instant, bytes: usize) {
         let bound = self.packet_bound();
@@ -253,9 +257,9 @@ impl PaddingExecutor {
         } else {
             None
         };
-        if self.replay.as_ref().is_some_and(|r| r.remaining == 0 || r.sequences.is_empty())
+        if self.replay.as_ref().is_some_and(|r| r.remaining == 0)
             || self.packet_limit == Some(o.sent_packets)
-            || o.max_protected_bytes - o.sent_protected_bytes < MAX_PADDING_PACKET as u64
+            || o.max_protected_bytes - o.sent_protected_bytes < bound as u64
         {
             self.stop(PaddingStatus::Completed);
         } else if let Some(count) = burst_count {

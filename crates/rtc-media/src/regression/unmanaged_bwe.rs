@@ -12,6 +12,7 @@ fn fixture(
     start: Instant,
     native: bool,
     disable: bool,
+    probe: bool,
 ) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
@@ -32,6 +33,12 @@ fn fixture(
         mime: "video/vp8".into(),
         fmtp_line: String::new(),
     });
+    if probe {
+        engine.cfg.enabled_codecs.push(CodecSpec {
+            mime: "video/rtx".into(),
+            fmtp_line: String::new(),
+        });
+    }
     let tid = transport(&mut engine, PcRole::Single, start);
     // Whether an unmanaged track is charged against the channel decides which
     // track is starved, and a starved track is only withheld when the allocator
@@ -153,10 +160,10 @@ fn add_managed_camera(
     index
 }
 
-fn controlled_consumer(native: bool) {
-    for disable in [false, true] {
+fn controlled_consumer(native: bool, probe: bool) {
+    for &disable in if probe { &[false][..] } else { &[false, true][..] } {
         let start = Instant::now();
-        let (mut engine, tid, share, mut peer, packets) = fixture(start, native, disable);
+        let (mut engine, tid, share, mut peer, packets) = fixture(start, native, disable, probe);
         let camera = add_managed_camera(&mut engine, &mut peer, tid, start);
         engine.transports.get_mut(&tid).unwrap().bw_override_bps = 500_000;
         engine.allocate_transport(tid, start);
@@ -201,7 +208,12 @@ fn controlled_consumer(native: bool) {
         let peer_addr = "127.0.0.1:9402".parse().unwrap();
         let mut sent = false;
         let mut received = Vec::new();
-        for tick in 0..1500u64 {
+        let mut probing = false;
+        if probe {
+            engine.transports.get_mut(&tid).unwrap().bw_override_bps = 1_000_000;
+            engine.allocate_transport(tid, start);
+        }
+        for tick in 0..3000u64 {
             let now = start + Duration::from_millis(tick);
             peer.handle_input(Input::Timeout(now)).unwrap();
             loop {
@@ -221,7 +233,7 @@ fn controlled_consumer(native: bool) {
             }
             if peer.is_connected() && !sent {
                 let t = engine.transports.get_mut(&tid).unwrap();
-                for mid in std::iter::once(share_mid).chain(disable.then_some(camera_mid)) {
+                for mid in std::iter::once(share_mid).chain((disable || probe).then_some(camera_mid)) {
                     let pt = t
                         .rtc
                         .writer(mid)
@@ -242,7 +254,8 @@ fn controlled_consumer(native: bool) {
                                 now,
                                 vec![0x10, 0, 0, 0x9d, 1, 0x2a],
                             )
-                            .marker(false),
+                            .nackable(probe)
+                            .marker(probe),
                         );
                 }
                 engine.dirty.push(tid);
@@ -275,6 +288,22 @@ fn controlled_consumer(native: bool) {
                     }
                 }
             }
+            if probe {
+                let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
+                if !probing && tick >= 1500 {
+                    rtc.direct_api()
+                        .request_receiver_probe(1100, Duration::from_millis(100), now, Some(share_mid))
+                        .expect("two negotiated video senders with receiver reports");
+                    engine.dirty.push(tid);
+                    probing = true;
+                } else if probing {
+                    let status = rtc.direct_api().padding_status().unwrap();
+                    if status.status == str0m::PaddingStatus::Completed {
+                        break;
+                    }
+                }
+                continue;
+            }
             if received.iter().any(|p| p.header.ssrc == share_ssrc)
                 && (!disable || received.iter().any(|p| p.header.ssrc == camera_ssrc))
             {
@@ -285,6 +314,18 @@ fn controlled_consumer(native: bool) {
             peer.is_connected() && sent,
             "actual ICE/DTLS handshake and RTP write required"
         );
+        if probe {
+            let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
+            let status = rtc.direct_api().padding_status().unwrap();
+            assert_eq!(status.status, str0m::PaddingStatus::Completed);
+            assert_eq!(status.sent_packets, 2);
+            let stats = rtc.direct_api().remote_feedback_stats();
+            for mid in [share_mid, camera_mid] {
+                let track = stats.iter().find(|s| s.mid == mid).unwrap();
+                assert_eq!(track.packets_probe_rtx, 1);
+                assert_eq!(track.packets_padding, 0);
+            }
+        }
         let share = received
             .iter()
             .find(|p| p.header.ssrc == share_ssrc)
@@ -322,18 +363,23 @@ fn controlled_consumer(native: bool) {
 }
 #[test]
 fn configured_unmanaged_exemption_drives_native_bwe_real_downtrack_and_srtp_packets() {
-    controlled_consumer(true);
+    controlled_consumer(true, false);
 }
 #[test]
 fn configured_unmanaged_exemption_drives_feedback_owner_real_downtrack_and_srtp_packets() {
-    controlled_consumer(false);
+    controlled_consumer(false, false);
+}
+
+#[test]
+fn receiver_probe_uses_remaining_bytes_on_second_video_track() {
+    controlled_consumer(false, true);
 }
 
 #[test]
 fn single_layer_svc_share_uses_negotiated_codec_layers_for_exemption() {
     use rtc_core::model::TrackCodec;
     let now = Instant::now();
-    let (mut engine, tid, share, _, _) = fixture(now, true, true);
+    let (mut engine, tid, share, _, _) = fixture(now, true, true, false);
     let d = engine.downs.get(share).unwrap();
     let (ui, mid) = (d.up, d.mid.unwrap());
     let up = engine.ups.get_mut(ui).unwrap();

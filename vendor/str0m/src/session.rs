@@ -354,9 +354,21 @@ impl Session {
     /// When the bound m-line is not yet eligible, another eligible video stream
     /// is used, matching Go's per-track gate over the video track list.
     fn select_padding_source(&mut self, bound: Option<Mid>, burst: bool) -> Option<MidRid> {
+        self.select_padding_source_where(bound, burst, |_| true)
+    }
+
+    fn select_padding_source_where(
+        &mut self,
+        bound: Option<Mid>,
+        burst: bool,
+        accept: impl Fn(u32) -> bool,
+    ) -> Option<MidRid> {
         let medias = &self.medias;
         let mut fallback = None;
         for stream in self.streams.streams_tx() {
+            if !accept(*stream.ssrc()) {
+                continue;
+            }
             let Some(media) = medias.iter().find(|m| m.mid() == stream.mid()) else {
                 continue;
             };
@@ -403,7 +415,46 @@ impl Session {
     fn independent_padding_source(&mut self) -> Option<MidRid> {
         let bound = self.remote_padding.bound_mid();
         let burst = self.remote_padding.is_burst();
+        if let Some(batch) = &self.remote_padding.replay {
+            let source = batch.source;
+            return self.select_padding_source_where(None, burst, |ssrc| ssrc == source);
+        }
         self.select_padding_source(bound, burst)
+    }
+
+    // Go handleSignalSendProbe passes only the unsent RTP bytes to each
+    // subsequent downtrack. Recheck eligibility when crossing tracks.
+    fn advance_receiver_probe(&mut self) -> bool {
+        if !self.remote_padding.replaying()
+            || self.remote_padding.replay.as_ref().is_none_or(|r| !r.sequences.is_empty())
+        {
+            return true;
+        }
+        let mut batch = self.remote_padding.replay.take().unwrap();
+        batch.exhausted.push(batch.source);
+        let Some(owner) = self.select_padding_source_where(None, true, |ssrc| {
+            !batch.exhausted.contains(&ssrc)
+        }) else {
+            self.remote_padding.stop(crate::PaddingStatus::Completed);
+            return false;
+        };
+        let Some(stream) = self.streams.stream_tx_by_midrid(owner) else {
+            self.remote_padding.stop(crate::PaddingStatus::SourceUnavailable);
+            return false;
+        };
+        batch.source = *stream.ssrc();
+        if stream.rtx().is_some()
+            && let Some(pt) = stream.padding_pt()
+            && self.medias.iter().any(|m| m.mid() == owner.mid() && m.remote_rtx.contains(&pt))
+        {
+            batch.sequences = stream.recent_probe_sequences();
+        }
+        if batch.sequences.is_empty() {
+            let sent = self.remote_padding.observation().unwrap().sent_packets;
+            self.remote_padding.packet_limit = Some(sent + batch.remaining.div_ceil(275));
+        }
+        self.remote_padding.replay = Some(batch);
+        true
     }
 
     pub(crate) fn request_padding(
@@ -465,9 +516,18 @@ impl Session {
             let sequences = stream.recent_probe_sequences();
             if !sequences.is_empty() {
                 let source = *stream.ssrc();
-                let ceiling = (sequences.len() * MAX_PROBE_RTX) as u64;
+                // Even a minimal RTP packet exceeds half an SRTP tag. Reserve
+                // room for protection and one final whole datagram across tracks.
+                let ceiling = bytes.saturating_mul(3)
+                    .saturating_add(MAX_PROBE_RTX as u64)
+                    .min(16 * 1024 * 1024);
                 let id = self.request_padding_burst(ceiling, duration, now, Some(owner.mid()))?;
-                self.remote_padding.replay = Some(Replay { source, sequences, remaining: bytes });
+                self.remote_padding.replay = Some(Replay {
+                    source,
+                    exhausted: Vec::new(),
+                    sequences,
+                    remaining: bytes,
+                });
                 return Ok(id);
             }
         }
@@ -497,7 +557,7 @@ impl Session {
     }
 
     fn poll_remote_padding(&mut self, now: Instant) -> Option<DatagramSend> {
-        if !self.remote_padding.due(now) {
+        if !self.remote_padding.due(now) || !self.advance_receiver_probe() {
             return None;
         }
         let Some(source) = self.independent_padding_source() else {
@@ -2019,7 +2079,7 @@ impl Session {
             && exts.id_of(Extension::TransportSequenceNumber).is_some();
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
-        let replay = independent_padding && self.remote_padding.replay.is_some();
+        let replay = independent_padding && self.remote_padding.replaying();
         let receipt = if replay {
             let batch = self.remote_padding.replay.as_mut()?;
             if *stream.ssrc() != batch.source {
