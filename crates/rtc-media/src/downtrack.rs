@@ -95,6 +95,32 @@ struct OutClock {
     wallclock: Instant,
 }
 
+/// Per-subscriber VP8 identifier translation. Only intentional filtering
+/// closes a picture-number gap. Source packet loss remains visible.
+#[derive(Clone, Copy, Default)]
+struct Vp8Counter {
+    last: Option<u16>,
+    offset: u16,
+}
+
+impl Vp8Counter {
+    fn translate(&mut self, raw: u16, mask: u16, restart: bool) -> u16 {
+        if restart {
+            self.offset = self.last.map_or(0, |last| raw.wrapping_sub(last + 1));
+        }
+        let id = raw.wrapping_sub(self.offset) & mask;
+        self.last = Some(id);
+        id
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Vp8Counters {
+    picture: Vp8Counter,
+    base: Vp8Counter,
+    key: Vp8Counter,
+}
+
 pub(crate) struct DownTrack {
     pub spec: DownTrackSpec,
     pub kind: TrackKind,
@@ -139,6 +165,7 @@ pub(crate) struct DownTrack {
     reference_spatial: Option<usize>,
     reference_reports: [bool; 3],
     vp8_temporal: u8,
+    vp8_ids: Vp8Counters,
     svc_temporal: u8,
     svc_temporal_target: u8,
     pub(crate) subscriber_temporal_limit: u8,
@@ -237,6 +264,7 @@ impl DownTrack {
             reference_spatial: None,
             reference_reports: [false; 3],
             vp8_temporal: 0,
+            vp8_ids: Vp8Counters::default(),
             svc_temporal: 3,
             svc_temporal_target: 3,
             subscriber_temporal_limit: 3,
@@ -273,6 +301,7 @@ impl DownTrack {
         // Go keeps the DownTrack across a rebind, so the subscriber's protection
         // choice (`pkg/sfu/downtrack_fec.go:226-232`) survives it too.
         replacement.fec_protection = self.fec_protection;
+        replacement.vp8_ids = self.vp8_ids;
         replacement.pub_muted = up.muted;
         replacement.apply_settings_layers(&up.layers);
         replacement.subscriber_temporal_limit(up, replacement.max_spatial);
@@ -563,8 +592,29 @@ impl DownTrack {
         {
             verdict
         } else {
+            if frame.picture_id.is_some() {
+                self.vp8_ids.picture.offset = self.vp8_ids.picture.offset.wrapping_add(1);
+            }
             Forward::Drop
         }
+    }
+
+    pub(crate) fn vp8_forwarding(
+        &mut self,
+        mut hint: str0m::media::Vp8Forwarding,
+    ) -> str0m::media::Vp8Forwarding {
+        let restart = self.resync;
+        let ids = &mut self.vp8_ids;
+        hint.picture_id = hint
+            .picture_id
+            .map(|v| ids.picture.translate(v, 0x7fff, restart));
+        hint.tl0 = hint
+            .tl0
+            .map(|v| ids.base.translate(v.into(), 0xff, restart) as u8);
+        hint.key_index = hint
+            .key_index
+            .map(|v| ids.key.translate(v.into(), 0x1f, restart) as u8);
+        hint
     }
 
     /// Decide for one incoming frame of `layer`.
@@ -824,6 +874,45 @@ mod tests {
         assert!(!down.select_vp8_temporal(1, true, false, 0));
         assert!(down.select_vp8_temporal(0, false, true, 2));
         assert!(down.select_vp8_temporal(2, false, false, 2));
+    }
+
+    #[test]
+    fn vp8_filtered_ids_and_source_switches_keep_subscriber_numbering() {
+        let now = Instant::now();
+        let mut down = video(now);
+        down.current = 0;
+        down.target = 0;
+        let mut hint = str0m::media::Vp8Forwarding {
+            picture_id: Some(32766),
+            tl0: Some(255),
+            key_index: Some(31),
+            ..Default::default()
+        };
+        assert_eq!(down.vp8_forwarding(hint), hint);
+        down.resync = false;
+        let frame = str0m::format::Vp8CodecExtra {
+            picture_id: Some(32767),
+            tl0_picture_id: Some(255),
+            layer_index: 1,
+            sync: false,
+            discardable: true,
+            is_keyframe: false,
+        };
+        assert_eq!(down.on_vp8_frame(0, frame, false, 0, now), Forward::Drop);
+        hint.picture_id = Some(0);
+        assert_eq!(down.vp8_forwarding(hint).picture_id, Some(32767));
+        down.resync = true;
+        hint.picture_id = Some(90);
+        hint.tl0 = Some(88);
+        hint.key_index = Some(6);
+        let switched = down.vp8_forwarding(hint);
+        assert_eq!(
+            (switched.picture_id, switched.tl0, switched.key_index),
+            (Some(0), Some(0), Some(0))
+        );
+        down.resync = false;
+        hint.picture_id = Some(93);
+        assert_eq!(down.vp8_forwarding(hint).picture_id, Some(3));
     }
 
     #[test]

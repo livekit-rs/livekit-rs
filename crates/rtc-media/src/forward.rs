@@ -928,8 +928,17 @@ impl MediaEngine {
                 } else {
                     writer
                 };
+                // Translate before out_time consumes the source-switch flag.
+                let vp8 = data
+                    .ext_vals
+                    .user_values
+                    .get::<str0m::media::Vp8Forwarding>()
+                    .map(|hint| d.vp8_forwarding(*hint));
                 let rtp_time = d.out_time(data.time, data.network_time);
                 let mut w = writer;
+                if let Some(hint) = vp8 {
+                    w = w.user_extension_value(hint);
+                }
                 if is_video
                     && let Some((min, max)) = t.spec.effective_playout_delay(cfg.playout_delay)
                 {

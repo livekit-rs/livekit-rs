@@ -229,6 +229,23 @@ pub struct ForwardingPacket {
     pub buffered: bool,
 }
 
+/// VP8 payload descriptor fields carried from the first input packet to
+/// the outgoing frame. Absent extensions stay absent, including TID zero
+/// versus no temporal field. This metadata is local to the frame writer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Vp8Forwarding {
+    /// Non-reference frame bit.
+    pub discardable: bool,
+    /// Picture ID in the subscriber's 15-bit space.
+    pub picture_id: Option<u16>,
+    /// Base-layer picture index.
+    pub tl0: Option<u8>,
+    /// Temporal layer and layer-sync flag.
+    pub temporal: Option<(u8, bool)>,
+    /// Five-bit key index.
+    pub key_index: Option<u8>,
+}
+
 /// Actual required lower-layer presence for each original VP9 component.
 /// Retained out of line for dependency-aware forwarding and packetization.
 #[derive(Clone, Copy, Debug)]

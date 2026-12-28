@@ -460,6 +460,65 @@ pub struct Vp8Packetizer {
     picture_id: u16,
 }
 
+impl Vp8Packetizer {
+    pub(crate) fn packetize_forwarding(
+        &mut self,
+        mtu: usize,
+        payload: &[u8],
+        hint: crate::media::Vp8Forwarding,
+    ) -> Result<Vec<Vec<u8>>, PacketError> {
+        let mut header = [0u8; 6];
+        let mut len = 2;
+        header[0] = u8::from(hint.discardable) << 5;
+        if let Some(id) = hint.picture_id {
+            header[1] |= 0x80;
+            if id > 127 {
+                header[len] = 0x80 | (id >> 8) as u8;
+                len += 1;
+            }
+            header[len] = id as u8;
+            len += 1;
+        }
+        if let Some(tl0) = hint.tl0 {
+            header[1] |= 0x40;
+            header[len] = tl0;
+            len += 1;
+        }
+        if let Some((tid, sync)) = hint.temporal {
+            header[1] |= 0x20;
+            header[len] = (tid << 6) | (u8::from(sync) << 5);
+        }
+        if let Some(key) = hint.key_index {
+            header[1] |= 0x10;
+            header[len] |= key & KEY_IDX_MASK;
+        }
+        if header[1] & 0x30 != 0 {
+            len += 1;
+        }
+        if header[1] != 0 {
+            header[0] |= 0x80;
+        } else {
+            len = 1;
+        }
+        if mtu <= len {
+            return Ok(Vec::new());
+        }
+        Ok(payload
+            .chunks(mtu - len)
+            .enumerate()
+            .map(|(index, chunk)| {
+                let mut packet = Vec::with_capacity(len + chunk.len());
+                packet.extend_from_slice(&header[..len]);
+                if index == 0 {
+                    packet[0] |= 0x10;
+                }
+                packet.extend_from_slice(chunk);
+                packet
+            })
+            .collect())
+    }
+}
+
 impl Packetizer for Vp8Packetizer {
     /// Payload fragments a VP8 packet across one or more byte arrays
     fn packetize(&mut self, mtu: usize, payload: &[u8]) -> Result<Vec<Vec<u8>>, PacketError> {

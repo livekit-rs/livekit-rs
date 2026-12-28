@@ -83,6 +83,11 @@ impl Payloader {
             ext_vals.user_values.get::<crate::media::Vp9Forwarding>(),
         ) {
             packetizer.packetize_forwarding(mtu, data.as_ref(), *hint)?
+        } else if let (crate::packet::CodecPacketizer::Vp8(packetizer), Some(hint)) = (
+            &mut self.pack,
+            ext_vals.user_values.get::<crate::media::Vp8Forwarding>(),
+        ) {
+            packetizer.packetize_forwarding(mtu, data.as_ref(), *hint)?
         } else {
             self.pack.packetize(mtu, data.as_ref())?
         };
@@ -232,6 +237,49 @@ mod frame_custom_tests {
             self.0.push(packet);
         }
     }
+    #[test]
+    fn vp8_forwarding_fragments_keep_ids_sync_and_mtu() {
+        let spec = CodecSpec {
+            codec: Codec::Vp8,
+            clock_rate: Frequency::NINETY_KHZ,
+            channels: None,
+            format: FormatParams::default(),
+        };
+        let mut payloader = Payloader::new(spec, Vp9PacketizerMode::default());
+        let mut values = ExtensionValues::default();
+        values.user_values.set(crate::media::Vp8Forwarding {
+            discardable: true,
+            picture_id: Some(0x123),
+            tl0: Some(42),
+            temporal: Some((2, true)),
+            key_index: Some(3),
+        });
+        let mut sink = Sink::default();
+        payloader
+            .push_sample(
+                ToPayload {
+                    pt: Pt::new_with_value(96),
+                    rid: None,
+                    wallclock: Instant::now(),
+                    rtp_time: MediaTime::from_millis(1),
+                    not_before: None,
+                    start_of_talk_spurt: false,
+                    data: vec![1, 2, 3, 4, 5].into(),
+                    ext_vals: values,
+                },
+                9,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(sink.0.len(), 2);
+        assert_eq!(
+            sink.0[0].payload,
+            [0xb0, 0xf0, 0x81, 0x23, 42, 0xa3, 1, 2, 3]
+        );
+        assert_eq!(sink.0[1].payload, [0xa0, 0xf0, 0x81, 0x23, 42, 0xa3, 4, 5]);
+        assert!(!sink.0[0].marker && sink.0[1].marker);
+    }
+
     #[test]
     fn frame_custom_packetization_context_matches_real_fragment_boundaries() {
         let spec = CodecSpec {

@@ -1,0 +1,227 @@
+diff --git a/src/media/event.rs b/src/media/event.rs
+index 0912902..4aabbd1 100644
+--- a/src/media/event.rs
++++ b/src/media/event.rs
+@@ -229,6 +229,23 @@ pub struct ForwardingPacket {
+     pub buffered: bool,
+ }
+ 
++/// VP8 payload descriptor fields carried from the first input packet to
++/// the outgoing frame. Absent extensions stay absent, including TID zero
++/// versus no temporal field. This metadata is local to the frame writer.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Vp8Forwarding {
++    /// Non-reference frame bit.
++    pub discardable: bool,
++    /// Picture ID in the subscriber's 15-bit space.
++    pub picture_id: Option<u16>,
++    /// Base-layer picture index.
++    pub tl0: Option<u8>,
++    /// Temporal layer and layer-sync flag.
++    pub temporal: Option<(u8, bool)>,
++    /// Five-bit key index.
++    pub key_index: Option<u8>,
++}
++
+ /// Actual required lower-layer presence for each original VP9 component.
+ /// Retained out of line for dependency-aware forwarding and packetization.
+ #[derive(Clone, Copy, Debug)]
+diff --git a/src/packet/buffer_rx.rs b/src/packet/buffer_rx.rs
+index 2ede9d7..5704179 100644
+--- a/src/packet/buffer_rx.rs
++++ b/src/packet/buffer_rx.rs
+@@ -102,6 +102,9 @@ impl Depacketized {
+         // We use the extensions from the last packet because certain extensions, such as video
+         // orientation, are only added on the last packet to save bytes.
+         let mut merged = last.clone();
++        if let Some(vp8) = first.user_values.get::<crate::media::Vp8Forwarding>() {
++            merged.user_values.set(*vp8);
++        }
+ 
+         // str0m strictly attaches some fields to the first packet of a frame.
+         if let Some(first_val) = &first.abs_capture_time {
+@@ -725,6 +728,22 @@ impl DepacketizingBuffer {
+             let mut packet_meta = entry.meta.clone();
+             // Read the descriptor state just parsed for this packet, before
+             // the next packet can replace it or the frame merges layers.
++            if meta.is_empty() {
++                if let CodecDepacketizer::Vp8(vp8) = &self.depack {
++                    packet_meta
++                        .header
++                        .ext_vals
++                        .user_values
++                        .set(crate::media::Vp8Forwarding {
++                            discardable: vp8.n != 0,
++                            picture_id: (vp8.i != 0)
++                                .then_some(vp8.extended_pid.unwrap_or_default() as u16 & 0x7fff),
++                            tl0: (vp8.l != 0).then_some(vp8.tl0_pic_idx),
++                            temporal: (vp8.t != 0).then_some((vp8.tid, vp8.y != 0)),
++                            key_index: (vp8.k != 0).then_some(vp8.key_idx),
++                        });
++                }
++            }
+             if let CodecDepacketizer::Vp9(vp9) = &self.depack {
+                 if vp9.l {
+                     packet_meta.vp9_dependency = Some((vp9.sid, vp9.d));
+@@ -2520,6 +2539,25 @@ mod keyframe_skip_boundaries {
+         codec_extra_is_keyframe(&dep.codec_extra)
+     }
+ 
++    #[test]
++    fn vp8_forwarding_preserves_optional_fields_from_first_fragment() {
++        let now = Instant::now();
++        let mut buf = vp8();
++        buf.push(meta(now, 1, 100, false), [0xb0, 0xf0, 7, 9, 0x21, 0, 1]);
++        buf.push(meta(now, 2, 100, true), VP8_CONT);
++        let frame = buf.pop(now, TIMEOUT).unwrap().unwrap();
++        let ext = frame.ext_vals();
++        let hint = ext
++            .user_values
++            .get::<crate::media::Vp8Forwarding>()
++            .unwrap();
++        assert!(hint.discardable);
++        assert_eq!(hint.picture_id, Some(7));
++        assert_eq!(hint.tl0, Some(9));
++        assert_eq!(hint.temporal, Some((0, true)));
++        assert_eq!(hint.key_index, Some(1));
++    }
++
+     /// A gap followed by an inter frame waiting for retransmission.
+     fn blocked_vp8(now: Instant) -> DepacketizingBuffer {
+         let mut buf = vp8();
+diff --git a/src/packet/payload.rs b/src/packet/payload.rs
+index e258f71..07bf4ed 100644
+--- a/src/packet/payload.rs
++++ b/src/packet/payload.rs
+@@ -83,6 +83,11 @@ impl Payloader {
+             ext_vals.user_values.get::<crate::media::Vp9Forwarding>(),
+         ) {
+             packetizer.packetize_forwarding(mtu, data.as_ref(), *hint)?
++        } else if let (crate::packet::CodecPacketizer::Vp8(packetizer), Some(hint)) = (
++            &mut self.pack,
++            ext_vals.user_values.get::<crate::media::Vp8Forwarding>(),
++        ) {
++            packetizer.packetize_forwarding(mtu, data.as_ref(), *hint)?
+         } else {
+             self.pack.packetize(mtu, data.as_ref())?
+         };
+@@ -232,6 +237,49 @@ mod frame_custom_tests {
+             self.0.push(packet);
+         }
+     }
++    #[test]
++    fn vp8_forwarding_fragments_keep_ids_sync_and_mtu() {
++        let spec = CodecSpec {
++            codec: Codec::Vp8,
++            clock_rate: Frequency::NINETY_KHZ,
++            channels: None,
++            format: FormatParams::default(),
++        };
++        let mut payloader = Payloader::new(spec, Vp9PacketizerMode::default());
++        let mut values = ExtensionValues::default();
++        values.user_values.set(crate::media::Vp8Forwarding {
++            discardable: true,
++            picture_id: Some(0x123),
++            tl0: Some(42),
++            temporal: Some((2, true)),
++            key_index: Some(3),
++        });
++        let mut sink = Sink::default();
++        payloader
++            .push_sample(
++                ToPayload {
++                    pt: Pt::new_with_value(96),
++                    rid: None,
++                    wallclock: Instant::now(),
++                    rtp_time: MediaTime::from_millis(1),
++                    not_before: None,
++                    start_of_talk_spurt: false,
++                    data: vec![1, 2, 3, 4, 5].into(),
++                    ext_vals: values,
++                },
++                9,
++                &mut sink,
++            )
++            .unwrap();
++        assert_eq!(sink.0.len(), 2);
++        assert_eq!(
++            sink.0[0].payload,
++            [0xb0, 0xf0, 0x81, 0x23, 42, 0xa3, 1, 2, 3]
++        );
++        assert_eq!(sink.0[1].payload, [0xa0, 0xf0, 0x81, 0x23, 42, 0xa3, 4, 5]);
++        assert!(!sink.0[0].marker && sink.0[1].marker);
++    }
++
+     #[test]
+     fn frame_custom_packetization_context_matches_real_fragment_boundaries() {
+         let spec = CodecSpec {
+diff --git a/src/packet/vp8.rs b/src/packet/vp8.rs
+index d7ddb35..627e47c 100644
+--- a/src/packet/vp8.rs
++++ b/src/packet/vp8.rs
+@@ -460,6 +460,65 @@ pub struct Vp8Packetizer {
+     picture_id: u16,
+ }
+ 
++impl Vp8Packetizer {
++    pub(crate) fn packetize_forwarding(
++        &mut self,
++        mtu: usize,
++        payload: &[u8],
++        hint: crate::media::Vp8Forwarding,
++    ) -> Result<Vec<Vec<u8>>, PacketError> {
++        let mut header = [0u8; 6];
++        let mut len = 2;
++        header[0] = u8::from(hint.discardable) << 5;
++        if let Some(id) = hint.picture_id {
++            header[1] |= 0x80;
++            if id > 127 {
++                header[len] = 0x80 | (id >> 8) as u8;
++                len += 1;
++            }
++            header[len] = id as u8;
++            len += 1;
++        }
++        if let Some(tl0) = hint.tl0 {
++            header[1] |= 0x40;
++            header[len] = tl0;
++            len += 1;
++        }
++        if let Some((tid, sync)) = hint.temporal {
++            header[1] |= 0x20;
++            header[len] = (tid << 6) | (u8::from(sync) << 5);
++        }
++        if let Some(key) = hint.key_index {
++            header[1] |= 0x10;
++            header[len] |= key & KEY_IDX_MASK;
++        }
++        if header[1] & 0x30 != 0 {
++            len += 1;
++        }
++        if header[1] != 0 {
++            header[0] |= 0x80;
++        } else {
++            len = 1;
++        }
++        if mtu <= len {
++            return Ok(Vec::new());
++        }
++        Ok(payload
++            .chunks(mtu - len)
++            .enumerate()
++            .map(|(index, chunk)| {
++                let mut packet = Vec::with_capacity(len + chunk.len());
++                packet.extend_from_slice(&header[..len]);
++                if index == 0 {
++                    packet[0] |= 0x10;
++                }
++                packet.extend_from_slice(chunk);
++                packet
++            })
++            .collect())
++    }
++}
++
+ impl Packetizer for Vp8Packetizer {
+     /// Payload fragments a VP8 packet across one or more byte arrays
+     fn packetize(&mut self, mtu: usize, payload: &[u8]) -> Result<Vec<Vec<u8>>, PacketError> {

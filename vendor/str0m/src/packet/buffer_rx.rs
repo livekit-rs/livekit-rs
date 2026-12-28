@@ -102,6 +102,9 @@ impl Depacketized {
         // We use the extensions from the last packet because certain extensions, such as video
         // orientation, are only added on the last packet to save bytes.
         let mut merged = last.clone();
+        if let Some(vp8) = first.user_values.get::<crate::media::Vp8Forwarding>() {
+            merged.user_values.set(*vp8);
+        }
 
         // str0m strictly attaches some fields to the first packet of a frame.
         if let Some(first_val) = &first.abs_capture_time {
@@ -725,6 +728,22 @@ impl DepacketizingBuffer {
             let mut packet_meta = entry.meta.clone();
             // Read the descriptor state just parsed for this packet, before
             // the next packet can replace it or the frame merges layers.
+            if meta.is_empty() {
+                if let CodecDepacketizer::Vp8(vp8) = &self.depack {
+                    packet_meta
+                        .header
+                        .ext_vals
+                        .user_values
+                        .set(crate::media::Vp8Forwarding {
+                            discardable: vp8.n != 0,
+                            picture_id: (vp8.i != 0)
+                                .then_some(vp8.extended_pid.unwrap_or_default() as u16 & 0x7fff),
+                            tl0: (vp8.l != 0).then_some(vp8.tl0_pic_idx),
+                            temporal: (vp8.t != 0).then_some((vp8.tid, vp8.y != 0)),
+                            key_index: (vp8.k != 0).then_some(vp8.key_idx),
+                        });
+                }
+            }
             if let CodecDepacketizer::Vp9(vp9) = &self.depack {
                 if vp9.l {
                     packet_meta.vp9_dependency = Some((vp9.sid, vp9.d));
@@ -2518,6 +2537,25 @@ mod keyframe_skip_boundaries {
 
     fn is_key(dep: &Depacketized) -> bool {
         codec_extra_is_keyframe(&dep.codec_extra)
+    }
+
+    #[test]
+    fn vp8_forwarding_preserves_optional_fields_from_first_fragment() {
+        let now = Instant::now();
+        let mut buf = vp8();
+        buf.push(meta(now, 1, 100, false), [0xb0, 0xf0, 7, 9, 0x21, 0, 1]);
+        buf.push(meta(now, 2, 100, true), VP8_CONT);
+        let frame = buf.pop(now, TIMEOUT).unwrap().unwrap();
+        let ext = frame.ext_vals();
+        let hint = ext
+            .user_values
+            .get::<crate::media::Vp8Forwarding>()
+            .unwrap();
+        assert!(hint.discardable);
+        assert_eq!(hint.picture_id, Some(7));
+        assert_eq!(hint.tl0, Some(9));
+        assert_eq!(hint.temporal, Some((0, true)));
+        assert_eq!(hint.key_index, Some(1));
     }
 
     /// A gap followed by an inter frame waiting for retransmission.
