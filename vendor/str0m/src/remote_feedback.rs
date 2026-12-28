@@ -30,6 +30,8 @@ pub struct RemoteFeedbackStats {
     pub packets_padding: u64,
     /// Last actual local RTP output; None until output exists.
     pub last_output_at: Option<Instant>,
+    /// Last padding emission, independent of unrelated primary or RTX traffic.
+    pub last_padding_at: Option<Instant>,
 }
 #[derive(Debug)]
 struct Entry {
@@ -57,6 +59,7 @@ impl RemoteFeedbackMeter {
                 bytes_padding: 0,
                 packets_padding: 0,
                 last_output_at: None,
+                last_padding_at: None,
             },
             sent: EvictingBuffer::new(10, Duration::MAX, capacity.max(1)),
         }
@@ -72,6 +75,7 @@ impl RemoteFeedbackMeter {
     pub fn sent(&mut self, seq: u64, bytes: usize, primary: bool, padding: bool, now: Instant) {
         self.stats.last_output_at = Some(now);
         if padding {
+            self.stats.last_padding_at = Some(now);
             self.stats.bytes_padding += bytes as u64;
             self.stats.packets_padding += 1;
         } else if primary {

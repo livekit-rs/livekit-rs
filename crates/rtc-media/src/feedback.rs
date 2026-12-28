@@ -17,6 +17,7 @@ use uniform::Uniform;
 mod interceptor;
 #[derive(Default, Clone, Copy)]
 struct Counts {
+    last_send: Option<Instant>,
     primary_packets: u64,
     primary_bytes: u64,
     rtx_packets: u64,
@@ -25,6 +26,15 @@ struct Counts {
     padding_bytes: u64,
 }
 impl Counts {
+    // Go ProbeObserver.RecordPacket checks both goals at packet emission.
+    // A poll after a silent interval must not complete an early burst.
+    fn reached(self, start: Instant, duration: Duration, bytes: i64, goal: i64) -> bool {
+        bytes >= goal
+            && self.last_send.is_some_and(|sent| {
+                sent.checked_duration_since(start).is_some_and(|elapsed| elapsed >= duration)
+            })
+    }
+
     fn plus(&mut self, s: RemoteFeedbackStats) {
         self.primary_packets += u64::from(s.packets_primary);
         self.primary_bytes += s.bytes_primary;
@@ -256,6 +266,7 @@ impl Feedback {
             })
         });
         for s in stats.iter().filter(|s| self.video_mids.contains(&s.mid)) {
+            self.output_totals.last_send = self.output_totals.last_send.max(s.last_output_at);
             let old = self
                 .output_previous
                 .insert((s.mid, s.ssrc, s.generation), *s);
@@ -290,6 +301,7 @@ impl Feedback {
                 .padding_previous
                 .insert(key, (s.packets_padding, s.bytes_padding));
             let (packets, bytes) = old.unwrap_or((0, 0));
+            self.output_totals.last_send = self.output_totals.last_send.max(s.last_padding_at);
             self.output_totals.padding_packets += s.packets_padding.saturating_sub(packets);
             self.output_totals.padding_bytes += s.bytes_padding.saturating_sub(bytes);
         }
@@ -512,7 +524,8 @@ impl Feedback {
             rtc.direct_api().cancel_padding(id);
         }
         active.done = true;
-        active.result = Self::result(active, counts, self.origin, now, completed);
+        let end = if completed { counts.last_send.unwrap_or(now) } else { now };
+        active.result = Self::result(active, counts, self.origin, end, completed);
         tracing::debug!(id=active.id,goal=?active.goal,actual=?active.result,"remote probe local execution ended");
         self.policy.finish_probe(active.id, active.result, now); // exactly once, including abort.
         self.next_poll = Some(now + POLL);
@@ -642,8 +655,7 @@ impl Feedback {
                 .duration
                 .nonnegative_to_std()
                 .unwrap_or(Duration::ZERO);
-            if now.duration_since(active.started) >= duration && bytes >= active.goal.desired_bytes
-            {
+            if counts.reached(active.started, duration, bytes, active.goal.desired_bytes) {
                 self.finish(rtc, &stats, true, now);
             }
         }
@@ -1171,6 +1183,7 @@ mod counter_tests {
             bytes_padding: 0,
             packets_padding: 0,
             last_output_at: None,
+            last_padding_at: None,
         }
     }
     #[test]
@@ -1191,6 +1204,27 @@ mod counter_tests {
         assert_eq!(reset.primary_bytes, 1220);
         assert_eq!(reset.primary_packets, wrapped.primary_packets + 1);
     }
+    #[test]
+    fn early_burst_needs_a_qualifying_send_at_or_after_the_deadline() {
+        let start = Instant::now();
+        let duration = Duration::from_millis(100);
+        let video = Mid::new();
+        let mut f = Feedback::new(&CongestionControl::default(), start);
+        f.update_tracks(vec![video], 0);
+        let mut media = sample(video, 0, 1, 100);
+        media.last_output_at = Some(start + Duration::from_millis(99));
+        let mut other = sample(Mid::new(), 0, 1, 100);
+        other.last_output_at = Some(start + duration);
+        let silent = f.counts(&[media, other]);
+        assert!(!silent.reached(start, duration, 100, 100));
+        other.last_padding_at = Some(start + duration);
+        other.packets_padding = 1;
+        other.bytes_padding = 200;
+        let sent = f.counts(&[media, other]);
+        assert!(!sent.reached(start, duration, 300, 301));
+        assert!(sent.reached(start, duration, 300, 300));
+    }
+
     #[test]
     fn probe_padding_on_an_untracked_stream_counts_toward_the_probe() {
         let now = Instant::now();
