@@ -97,35 +97,72 @@ fn structure(w: &mut Writer, s: &Structure) -> Option<()> {
     }
     Some(())
 }
-/// Rewrite only public output frame numbering and active-target mask. Original
-/// source first/last boundaries, SID/TID, DTI, frame/chain diffs are preserved.
-pub(super) fn encode(
-    dd: &Descriptor,
-    s: &Structure,
-    template_id: u8,
-    frame: u16,
-    active: u32,
-) -> Option<Vec<u8>> {
-    let template = s
-        .templates
-        .get(usize::from(template_id.wrapping_sub(s.id) & 63))?;
+/// Use the first minimum-cost template on the same spatial and temporal layer.
+/// Costs count only the override bits that vary between candidates.
+pub(super) fn encode(dd: &Descriptor, s: &Structure, frame: u16, active: u32) -> Option<Vec<u8>> {
+    if !(1..=32).contains(&s.targets) {
+        return None;
+    }
+    let dep = &dd.dependency;
+    let mut best = None;
+    let mut cost = usize::MAX;
+    let mut diff_cost = None;
+    for (index, candidate) in s.templates.iter().enumerate() {
+        if candidate.spatial != dep.spatial || candidate.temporal != dep.temporal {
+            continue;
+        }
+        let mut bits = 0;
+        if candidate.diffs != dep.diffs {
+            // Each difference has a 2-bit length and a 4/8/12-bit value.
+            // The list ends with a zero length.
+            bits += *diff_cost.get_or_insert_with(|| {
+                dep.diffs.iter().fold(2usize, |total, diff| {
+                    total
+                        + match diff {
+                            0..=16 => 6,
+                            17..=256 => 10,
+                            _ => 14,
+                        }
+                })
+            });
+        }
+        if candidate.indications != dep.indications {
+            bits += 2 * s.targets;
+        }
+        if candidate.chains != dep.chains {
+            bits += 8 * s.chains;
+        }
+        if bits < cost {
+            best = Some((index, candidate));
+            cost = bits;
+            if cost == 0 {
+                break;
+            }
+        }
+    }
+    let (index, template) = best?;
+    let template_id = (usize::from(s.id) + index) & 63;
     let custom_dti = dd.dependency.indications != template.indications;
     let custom_diffs = dd.dependency.diffs != template.diffs;
     let custom_chains = dd.dependency.chains != template.chains;
     let mut w = Writer::default();
     w.bits(u32::from(dd.first), 1);
     w.bits(u32::from(dd.last), 1);
-    w.bits(u32::from(template_id), 6);
+    w.bits(template_id as u32, 6);
     w.bits(u32::from(frame), 16);
     w.bits(u32::from(dd.attached.is_some()), 1);
-    w.bits(1, 1);
+    // An attached structure implicitly enables every target.
+    let write_active = dd.attached.is_none() || active != u32::MAX >> (32 - s.targets);
+    w.bits(u32::from(write_active), 1);
     w.bits(u32::from(custom_dti), 1);
     w.bits(u32::from(custom_diffs), 1);
     w.bits(u32::from(custom_chains), 1);
     if let Some(attached) = &dd.attached {
         structure(&mut w, attached)?;
     }
-    w.bits(active, s.targets);
+    if write_active {
+        w.bits(active, s.targets);
+    }
     if custom_dti {
         if dd.dependency.indications.len() != s.targets {
             return None;
@@ -171,6 +208,48 @@ mod tests {
     use super::*;
     use crate::av1::descriptor::Template;
     #[test]
+    fn cheapest_same_layer_template_and_active_mask_match_go_wire_bytes() {
+        let first = Template {
+            indications: vec![2, 2],
+            ..Default::default()
+        };
+        let second = Template {
+            indications: vec![3, 3],
+            diffs: vec![1],
+            ..Default::default()
+        };
+        let structure = Structure {
+            id: 63,
+            targets: 2,
+            chains: 0,
+            protected_by_chain: vec![],
+            templates: vec![first, second.clone()],
+            resolutions: vec![],
+        };
+        // Go DependencyDescriptorExtension.Marshal, with template 63 + 1 wrapping to 0.
+        for (attached, mask, expected) in [
+            (true, 3, &[0xc0, 0, 13, 0x87, 0xe1, 0x3a, 0xf4, 0][..]),
+            (true, 1, &[0xc0, 0, 13, 0xc7, 0xe1, 0x3a, 0xf4, 2]),
+            (false, 3, &[0xc0, 0, 13, 0x46]),
+            (false, 1, &[0xc0, 0, 13, 0x42]),
+        ] {
+            let dd = Descriptor {
+                first: true,
+                last: true,
+                frame: 13,
+                dependency: second.clone(),
+                attached: attached.then(|| structure.clone()),
+                active: Some(mask),
+            };
+            let bytes = encode(&dd, &structure, 13, mask).unwrap();
+            assert_eq!(bytes, expected);
+            let parsed = crate::av1::descriptor::parse(&bytes, Some(&structure)).unwrap();
+            assert_eq!(parsed.dependency, second);
+            assert_eq!(parsed.active, Some(mask));
+        }
+    }
+
+    #[test]
     fn original_fragment_flags_and_unknown_reference_survive_actual_wire_serialization() {
         let template = Template {
             spatial: 0,
@@ -204,7 +283,7 @@ mod tests {
                 attached: None,
                 active: Some(1),
             };
-            let bytes = encode(&dd, &structure, 3, frame, 1).unwrap();
+            let bytes = encode(&dd, &structure, frame, 1).unwrap();
             let actual = crate::av1::descriptor::parse(&bytes, Some(&structure)).unwrap();
             assert_eq!(
                 (actual.frame, actual.first, actual.last),

@@ -161,8 +161,7 @@ impl Selector {
         } else {
             active
         };
-        let descriptor =
-            packet_descriptor::encode(dd, &parsed.structure, parsed.raw_template, frame, active)?;
+        let descriptor = packet_descriptor::encode(dd, &parsed.structure, frame, active)?;
         let marker = marker || (dd.last && dd.dependency.spatial == selected_spatial);
         if marker {
             self.marker_timestamp = self.marker_timestamp.max(timestamp);

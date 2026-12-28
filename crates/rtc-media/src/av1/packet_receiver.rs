@@ -11,7 +11,6 @@ pub(crate) struct Parsed {
     // the fields must not be reachable at the struct's own `pub(crate)` visibility.
     pub(super) descriptor: Descriptor,
     pub(super) structure: Structure,
-    pub(crate) raw_template: u8,
     pub(crate) active: u32,
     pub(crate) frame: u64,
     pub(crate) keyframe: u64,
@@ -134,7 +133,6 @@ impl Receiver {
         Some(Parsed {
             descriptor: dd,
             structure,
-            raw_template: raw[0] & 63,
             active: self.active,
             frame,
             keyframe: self.structure_frame,

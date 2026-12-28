@@ -134,13 +134,8 @@ impl OneSelector {
             .filter(|(_, maximum)| *maximum <= temporal)
             .fold(0, |mask, (target, _)| mask | (1 << target))
             & packet.active;
-        let raw = packet_descriptor::encode(
-            &packet.descriptor,
-            &packet.structure,
-            packet.raw_template,
-            frame as u16,
-            mask,
-        )?;
+        let raw =
+            packet_descriptor::encode(&packet.descriptor, &packet.structure, frame as u16, mask)?;
         self.last_frame = Some(self.last_frame.map_or(frame, |last| last.max(frame)));
         Some(OutPacketDescriptor(raw.into()))
     }
