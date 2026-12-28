@@ -386,9 +386,17 @@ pub struct JoinInfo {
 
 #[derive(Clone, Debug)]
 pub struct ReconnectInfo {
-    pub ice_servers_preference: crate::transport_fallback::IcePreference,
+    /// Go keeps one `ICEConfig` whose subscriber and publisher preference are always equal
+    /// (`transportmanager.go:962-967`), and `resumeICE` serves that single value to both the ICE
+    /// server list and the client configuration.
     pub ice_preference: crate::transport_fallback::IcePreference,
     pub last_message_seq: u32,
+    /// `resumeICE` is called with `room.Name()` and the live participant (`roommanager.go:402`), not with
+    /// the resume token's grant values, so the adapter can mint the same embedded-TURN quota principal as
+    /// the join response did. A principal computed from the JWT instead changes when the grant room is
+    /// auto-assigned or the identity is server-side, which re-keys the relay-allocation budget.
+    pub room: RoomName,
+    pub identity: Identity,
 }
 
 /// Owner-authoritative grant shape captured with the corresponding participant.

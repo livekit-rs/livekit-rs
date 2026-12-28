@@ -140,7 +140,7 @@ fn client_short_failure_is_reflected_in_the_same_resume_response() {
         );
         let effects = room.take_effects();
         assert!(signals_to(&effects, &joined.sid).iter().any(|event| matches!(
-            event, SignalEvent::Reconnect(info) if info.ice_preference == IcePreference::Tcp && info.ice_servers_preference == IcePreference::Tcp
+            event, SignalEvent::Reconnect(info) if info.ice_preference == IcePreference::Tcp
         )));
         let preferences = effects
             .iter()

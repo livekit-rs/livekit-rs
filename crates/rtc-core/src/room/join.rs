@@ -413,7 +413,8 @@ impl Room {
             SignalEvent::Reconnect(ReconnectInfo {
                 last_message_seq,
                 ice_preference: cached_preference,
-                ice_servers_preference: cached_preference,
+                room: self.info.name.clone(),
+                identity: self.participants[sid].info.identity.clone(),
             }),
         );
         if let Some(p) = self.participants.get_mut(sid) {

@@ -721,11 +721,12 @@ mod tests {
         assert_eq!(grants.identity, "client");
         assert_eq!(grants.api_key, "devkey");
         let sid = ParticipantSid("PA_recipient".into());
+        let principal = TurnAuth::quota_principal("devkey", "room", "client");
         let (username, password) = services
             .turn_auth
-            .create_credentials_at("devkey", &sid, Duration::from_secs(300), 100)
+            .create_credentials_at("devkey", &principal, Duration::from_secs(300), 100)
             .unwrap();
-        let (_, key) = services
+        let (user_id, key) = services
             .turn_auth
             .authenticate_at(
                 &rtc_turn::AuthRequest {
@@ -741,10 +742,12 @@ mod tests {
             key,
             rtc_turn::long_term_key(&username, "livekit", &password)
         );
+        assert_eq!(user_id, principal);
+        assert_ne!(user_id, sid.to_string(), "the quota field is not a SID");
         assert!(
             services
                 .turn_auth
-                .create_credentials_at("unknown", &sid, Duration::from_secs(300), 100)
+                .create_credentials_at("unknown", &principal, Duration::from_secs(300), 100)
                 .is_none()
         );
     }

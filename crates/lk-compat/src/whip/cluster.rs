@@ -253,15 +253,20 @@ impl WhipRpc {
         if request.from_ingress {
             self.state
                 .whip
-                .notify(&self.state, room, identity, answer.sid.clone())
+                .notify(
+                    &self.state,
+                    room.clone(),
+                    identity.clone(),
+                    answer.sid.clone(),
+                )
                 .await;
         }
-        let ice_servers = self
-            .state
-            .keys
-            .first()
-            .map(|(key, _)| crate::signal::ice::ice_servers(&self.state, key, &answer.sid))
-            .unwrap_or_default();
+        let ice_servers = crate::signal::ice::whip_ice_servers(
+            &self.state,
+            &answer.sid,
+            room.name.as_str(),
+            identity.as_str(),
+        );
         Ok(rpc::WhipCreateResponse {
             answer_sdp: answer.sdp,
             participant_id: answer.sid.0,

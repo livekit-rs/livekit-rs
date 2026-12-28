@@ -197,8 +197,9 @@ impl SessionCtx {
             server_version: ice::COMPAT_SERVER_VERSION.to_string(),
             ice_servers: ice::ice_servers_for_preference(
                 &self.state,
-                &self.grants.api_key,
                 sid,
+                info.room.name.as_str(),
+                info.participant.identity.as_str(),
                 info.ice_preference == rtc_core::transport_fallback::IcePreference::Tls,
             ),
             subscriber_primary: info.subscriber_primary,
@@ -229,9 +230,10 @@ impl SessionCtx {
         pb::ReconnectResponse {
             ice_servers: ice::ice_servers_for_preference(
                 &self.state,
-                &self.grants.api_key,
                 sid,
-                info.ice_servers_preference == rtc_core::transport_fallback::IcePreference::Tls,
+                info.room.as_str(),
+                info.identity.as_str(),
+                info.ice_preference == rtc_core::transport_fallback::IcePreference::Tls,
             ),
             client_configuration: ice::client_configuration(
                 &self.client,
@@ -604,6 +606,10 @@ mod open_source_tests;
 #[cfg(test)]
 #[path = "session/signaling_telemetry_tests.rs"]
 mod signaling_telemetry_tests;
+
+#[cfg(test)]
+#[path = "session/turn_principal_tests.rs"]
+mod turn_principal_tests;
 
 /// Fixed rtcservice.go650-695: attempt local response, then still attempt the
 /// original bounded owner sink. A failed response never fakes owner success.

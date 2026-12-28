@@ -27,8 +27,9 @@ fn server(host: &str, protocol: IceServerProtocol) -> ExternalTurnServer {
 fn urls(state: &AppState, tls_only: bool) -> Vec<String> {
     ice_servers_for_preference(
         state,
-        "devkey",
         &ParticipantSid::from("PA_tlsonly"),
+        "tls-room",
+        "alice",
         tls_only,
     )
     .into_iter()

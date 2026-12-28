@@ -7,10 +7,10 @@ use lk_protocol::livekit as pb;
 use rtc_core::config::{IceServerProtocol, ServerConfig};
 use rtc_core::ids::ParticipantSid;
 use rtc_core::session::ClientMeta;
-
 use std::time::Duration;
 
 use crate::state::AppState;
+use crate::turn_auth::TurnAuth;
 
 /// Version reported on the wire. Clients gate behavior on the upstream server
 /// version, so the compatibility target is advertised.
@@ -41,16 +41,33 @@ pub fn server_info(cfg: &ServerConfig) -> pb::ServerInfo {
 
 pub fn ice_servers(
     state: &AppState,
-    api_key: &str,
     participant: &ParticipantSid,
+    room: &str,
+    identity: &str,
 ) -> Vec<pb::IceServer> {
-    ice_servers_for_preference(state, api_key, participant, false)
+    ice_servers_for_preference(state, participant, room, identity, false)
+}
+
+/// WHIP mints its ICE list only when a key pair exists (`roommanager_service.go:171-179`): Go's
+/// `if err == nil` around `getFirstKeyPair` leaves the response with **no** ICE servers, not even the
+/// default STUN list that the signaling path falls back to.
+pub fn whip_ice_servers(
+    state: &AppState,
+    participant: &ParticipantSid,
+    room: &str,
+    identity: &str,
+) -> Vec<pb::IceServer> {
+    if state.keys.first().is_none() {
+        return Vec::new();
+    }
+    ice_servers(state, participant, room, identity)
 }
 
 pub fn ice_servers_for_preference(
     state: &AppState,
-    api_key: &str,
     participant: &ParticipantSid,
+    room: &str,
+    identity: &str,
     mut tls_only: bool,
 ) -> Vec<pb::IceServer> {
     let cfg = &state.config;
@@ -86,15 +103,26 @@ pub fn ice_servers_for_preference(
             ));
         }
         if !urls.is_empty() {
-            let (username, credential) =
+            // `roommanager.go:346-348` mints from a configured key pair, never from the key the
+            // participant's token used, and the username carries a (key, room, identity) digest
+            // (`turn.go:335-339`) instead of the SID, because the embedded server counts relay
+            // allocations against that field (`turnquota.go:34-42`).
+            let credentials = state.keys.first().and_then(|(api_key, _)| {
+                let principal = TurnAuth::quota_principal(api_key, room, identity);
                 state
                     .turn_auth
-                    .create_credentials(api_key, participant, cfg.turn.ttl);
-            out.push(pb::IceServer {
-                urls,
-                username,
-                credential,
+                    .create_credentials(api_key, &principal, cfg.turn.ttl)
             });
+            match credentials {
+                Some((username, credential)) => out.push(pb::IceServer {
+                    urls,
+                    username,
+                    credential,
+                }),
+                // `roommanager.go:1121-1123`: no entry is sent and `hasSTUN` is *cleared*, so the
+                // default STUN list still goes out even when the UDP branch above had set it.
+                None => has_stun = false,
+            }
             // Fixed source marks embedded STUN only for its UDP listener.
         }
     }
@@ -151,7 +179,8 @@ pub fn ice_servers_for_preference(
 }
 
 /// TURN REST API credentials (draft-uberti-behave-turn-rest): username
-/// `<expiry>:<id>`, credential base64(HMAC-SHA1(secret, username)).
+/// `<expiry>:<participant SID>` — the real SID here, not the embedded server's quota principal —
+/// credential base64(HMAC-SHA1(secret, username)).
 fn rest_credentials(
     secret: &[u8],
     participant: &ParticipantSid,
@@ -309,6 +338,10 @@ fn static_version_cmp(value: &str, release: &str, release_parts: [&str; 3]) -> s
 mod static_client_configuration_tests;
 
 #[cfg(test)]
+#[path = "ice_quota_principal_tests.rs"]
+mod ice_quota_principal_tests;
+
+#[cfg(test)]
 #[path = "ice_tls_only_tests.rs"]
 mod ice_tls_only_tests;
 
@@ -330,10 +363,16 @@ mod fallback_wire_tests {
             let state = crate::state::CompatServices::new(Arc::new(cfg.clone()))
                 .assemble(net.clone(), Arc::new(rtc_core::events::NullSink));
             let participant = ParticipantSid::from("PA_fallback_wire");
-            let urls = ice_servers_for_preference(&state, "devkey", &participant, tls_only)
-                .into_iter()
-                .flat_map(|server| server.urls)
-                .collect::<Vec<_>>();
+            let urls = ice_servers_for_preference(
+                &state,
+                &participant,
+                "fallback-room",
+                "alice",
+                tls_only,
+            )
+            .into_iter()
+            .flat_map(|server| server.urls)
+            .collect::<Vec<_>>();
             let effective = tls_only && tls_port.is_some();
             assert_eq!(
                 urls.iter().any(|url| url.contains("?transport=udp")),
@@ -360,14 +399,23 @@ mod fallback_wire_tests {
             });
             let state = crate::state::CompatServices::new(Arc::new(cfg))
                 .assemble(net.clone(), Arc::new(rtc_core::events::NullSink));
-            let urls = ice_servers_for_preference(&state, "devkey", &participant, tls_only)
-                .into_iter()
-                .flat_map(|server| server.urls)
-                .collect::<Vec<_>>();
+            let urls = ice_servers_for_preference(
+                &state,
+                &participant,
+                "fallback-room",
+                "alice",
+                tls_only,
+            )
+            .into_iter()
+            .flat_map(|server| server.urls)
+            .collect::<Vec<_>>();
+            // v1.13.10 served every configured external server to a TLS-only client; v1.14.1 skips
+            // each non-`tls` one (`roommanager.go:1137-1139`), so this expectation moved with the pin.
             assert_eq!(
                 urls.iter()
                     .any(|url| url == "turn:external.example.test:3478?transport=udp"),
-                !effective
+                !effective,
+                "a TLS-only client is served no UDP/TCP external server"
             );
             assert!(
                 !urls.iter().any(|url| url.starts_with("stun:")),

@@ -496,14 +496,15 @@ async fn create(state: AppState, request: Request) -> Response {
         if from_ingress {
             state
                 .whip
-                .notify(&state, room, identity, answer.sid.clone())
+                .notify(&state, room.clone(), identity.clone(), answer.sid.clone())
                 .await;
         }
-        let servers = state
-            .keys
-            .first()
-            .map(|(key, _)| crate::signal::ice::ice_servers(&state, key, &answer.sid))
-            .unwrap_or_default();
+        let servers = crate::signal::ice::whip_ice_servers(
+            &state,
+            &answer.sid,
+            room.name.as_str(),
+            identity.as_str(),
+        );
         (answer, servers)
     };
     let mut r = response(StatusCode::CREATED, Some(CONTENT), answer.sdp);

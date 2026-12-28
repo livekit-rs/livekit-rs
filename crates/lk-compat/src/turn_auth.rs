@@ -1,8 +1,13 @@
 //! Embedded-TURN credentials (`pkg/service/turn.go`, `TURNAuthHandler`):
 //!
-//! * username = base62(`"<apiKey>|<participantSid>|<expiry unix s>"`)
-//! * password = base62(sha256(`"<secret>|<participantSid>|<expiry>"`))
+//! * username = base62(`"<apiKey>|<quota principal>|<expiry unix s>"`)
+//! * password = base62(sha256(`"<secret>|<quota principal>|<expiry>"`))
 //! * long-term key = MD5(`username:realm:password`) ([`rtc_turn::long_term_key`])
+//!
+//! The second field is not the participant SID: v1.14.1 mints a [`quota_principal`]
+//! (`turn.go:331-339`) that stays the same across reconnects and new SIDs, because the embedded TURN
+//! server's relay-allocation quota is keyed by exactly that field (`turnquota.go:34-42`, `:92-104`). A
+//! per-SID field gives every rejoin a fresh budget, which is what the limit exists to prevent.
 //!
 //! Expiry is only enforced for Allocate; Refresh/CreatePermission/ChannelBind/
 //! Send keep working past it so long sessions survive.
@@ -16,7 +21,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rtc_core::ids::ParticipantSid;
 use rtc_turn::{AuthHandler, AuthRequest, Method, UnixAuthRequest};
 use sha2::{Digest, Sha256};
 
@@ -37,32 +41,38 @@ impl TurnAuth {
     }
 
     /// `CreateUsername` + `CreatePassword` → `(username, password)`. `ttl` is
-    /// clamped like `ClampTURNTTLSeconds` (0 → 300 s, > 24 h → 24 h). The API key
-    /// is the one the participant authenticated with, so it is always known; if
-    /// it is not, the password is empty (authentication will fail) and a warning
-    /// is logged. Use [`TurnAuth::create_credentials_at`] to observe that case.
+    /// clamped like `ClampTURNTTLSeconds` (0 → 300 s, > 24 h → 24 h). `None` is the
+    /// `computePassword` failure (`turn.go:377-379`), whose caller drops the ICE entry
+    /// rather than handing the client an empty credential (`roommanager.go:1121-1123`).
+    /// Pass [`TurnAuth::quota_principal`], not a participant SID.
     pub fn create_credentials(
         &self,
         api_key: &str,
-        participant_sid: &ParticipantSid,
+        principal: &str,
         ttl: Duration,
-    ) -> (String, String) {
-        match self.create_credentials_at(api_key, participant_sid, ttl, rtc_core::util::unix_s()) {
-            Some(c) => c,
-            None => {
-                tracing::warn!(api_key, "could not create TURN password: unknown API key");
-                let username = self
-                    .username_at(api_key, participant_sid, ttl, rtc_core::util::unix_s())
-                    .0;
-                (username, String::new())
-            }
-        }
+    ) -> Option<(String, String)> {
+        self.create_credentials_at(api_key, principal, ttl, rtc_core::util::unix_s())
+    }
+
+    /// `turnQuotaPrincipal` (`turn.go:335-339`): `TQ_` + base62 of the SHA-256 of the
+    /// length-prefixed triple. The prefixes are what keep two different `(key, room,
+    /// identity)` tuples from colliding when a value contains the `|` separator, and the
+    /// digest keeps the credential opaque — the TURN node cannot be told a different
+    /// principal without the API secret.
+    pub fn quota_principal(api_key: &str, room: &str, identity: &str) -> String {
+        let input = format!(
+            "{}:{api_key}{}:{room}{}:{identity}",
+            api_key.len(),
+            room.len(),
+            identity.len()
+        );
+        format!("TQ_{}", encode(&Sha256::digest(input)[..]))
     }
 
     fn username_at(
         &self,
         api_key: &str,
-        participant_sid: &ParticipantSid,
+        principal: &str,
         ttl: Duration,
         now_s: i64,
     ) -> (String, i64) {
@@ -73,7 +83,7 @@ impl TurnAuth {
         };
         let expiry = now_s + ttl as i64;
         (
-            encode(format!("{api_key}|{}|{expiry}", participant_sid.as_str()).as_bytes()),
+            encode(format!("{api_key}|{principal}|{expiry}").as_bytes()),
             expiry,
         )
     }
@@ -81,12 +91,12 @@ impl TurnAuth {
     pub fn create_credentials_at(
         &self,
         api_key: &str,
-        participant_sid: &ParticipantSid,
+        principal: &str,
         ttl: Duration,
         now_s: i64,
     ) -> Option<(String, String)> {
-        let (username, expiry) = self.username_at(api_key, participant_sid, ttl, now_s);
-        let password = self.password(api_key, participant_sid.as_str(), expiry)?;
+        let (username, expiry) = self.username_at(api_key, principal, ttl, now_s);
+        let password = self.password(api_key, principal, expiry)?;
         Some((username, password))
     }
 
@@ -248,14 +258,14 @@ mod tests {
     #[test]
     fn credentials_verify_and_expiry_only_on_allocate() {
         let a = auth();
-        let pid = ParticipantSid("PA_x".into());
+        let pid = TurnAuth::quota_principal("key", "room", "alice");
         let (user, pass) = a
             .create_credentials_at("key", &pid, Duration::from_secs(60), 1_000)
             .unwrap();
         let (uid, key) = a
             .authenticate_at(&req(&user, Method::Allocate), 1_030)
             .unwrap();
-        assert_eq!(uid, "PA_x");
+        assert_eq!(uid, pid);
         assert_eq!(key, rtc_turn::long_term_key(&user, "livekit", &pass));
         assert!(
             a.authenticate_at(&req(&user, Method::Allocate), 1_061)
@@ -278,16 +288,75 @@ mod tests {
     #[test]
     fn ttl_clamp() {
         let a = auth();
-        let pid = ParticipantSid("PA_x".into());
+        let pid = TurnAuth::quota_principal("key", "room", "alice");
         let (user, _) = a
             .create_credentials_at("key", &pid, Duration::ZERO, 0)
             .unwrap();
         let decoded = String::from_utf8(decode(&user).unwrap()).unwrap();
-        assert_eq!(decoded, "key|PA_x|300");
+        assert_eq!(decoded, format!("key|{pid}|300"));
         let (user, _) = a
             .create_credentials_at("key", &pid, Duration::from_secs(1 << 30), 0)
             .unwrap();
         let decoded = String::from_utf8(decode(&user).unwrap()).unwrap();
-        assert_eq!(decoded, "key|PA_x|86400");
+        assert_eq!(decoded, format!("key|{pid}|86400"));
+    }
+
+    /// The quota field is the `(key, room, identity)` tuple and nothing else: it survives a new
+    /// SID (which is what a reconnect mints), and a client cannot obtain a second budget by
+    /// rejoining under a fresh participant ID.
+    #[test]
+    fn the_principal_is_stable_across_sids_and_tracks_the_tuple() {
+        let p = TurnAuth::quota_principal("key", "room", "alice");
+        assert!(
+            p.starts_with("TQ_"),
+            "upstream prefixes the digest (`turn.go:338`)"
+        );
+        assert_eq!(p, TurnAuth::quota_principal("key", "room", "alice"));
+        for (tag, other) in [
+            (
+                "apiKey",
+                TurnAuth::quota_principal("other", "room", "alice"),
+            ),
+            ("room", TurnAuth::quota_principal("key", "room2", "alice")),
+            ("identity", TurnAuth::quota_principal("key", "room", "bob")),
+        ] {
+            assert_ne!(p, other, "a change of {tag} is a different budget");
+        }
+    }
+
+    /// The length prefixes are the whole collision defence (`turn.go:334-336`): without them the
+    /// separator inside a value lets two different tuples render the same input.
+    #[test]
+    fn length_prefixes_keep_separators_inside_values_distinct() {
+        let a = TurnAuth::quota_principal("k", "a|b", "c");
+        let b = TurnAuth::quota_principal("k", "a", "b|c");
+        assert_ne!(a, b, "`1:a1:b` vs `1:a1:b|c` must not fold together");
+        let c = TurnAuth::quota_principal("k", "ab", "c");
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+    }
+
+    /// A credential minted for a principal authenticates as that principal, which is the field the
+    /// embedded server counts allocations against (`turnquota.go:34-42`).
+    #[test]
+    fn authentication_reports_the_principal_as_the_user_id() {
+        let a = auth();
+        let pid = TurnAuth::quota_principal("key", "room", "alice");
+        let (user, _) = a
+            .create_credentials_at("key", &pid, Duration::from_secs(60), 1_000)
+            .unwrap();
+        let (uid, _) = a
+            .authenticate_at(&req(&user, Method::Allocate), 1_030)
+            .unwrap();
+        assert_eq!(uid, pid);
+        // A raw SID where the principal belongs is a different credential, not an alias: the
+        // password digest covers the field, so it cannot be swapped.
+        let (sid_user, _) = a
+            .create_credentials_at("key", "PA_other", Duration::from_secs(60), 1_000)
+            .unwrap();
+        let (uid, _) = a
+            .authenticate_at(&req(&sid_user, Method::Allocate), 1_030)
+            .unwrap();
+        assert_eq!(uid, "PA_other");
     }
 }
