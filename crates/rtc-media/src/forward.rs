@@ -2285,7 +2285,7 @@ impl MediaEngine {
                     }
                     fixed_grants.push(grant);
                 }
-                Some(AllocTrack {
+                let mut track = AllocTrack {
                     priority: if u.is_screenshare() {
                         PRIORITY_SCREENSHARE
                     } else {
@@ -2344,7 +2344,9 @@ impl MediaEngine {
                         resolved
                     },
                     exempt,
-                })
+                };
+                track.price_allocation(use_current.then_some((d.last_grant, d.last_requested_bps)));
+                Some(track)
             })
             .collect();
         // Snapshot acceptance must use this cycle's subscription demand and
@@ -2534,6 +2536,7 @@ impl MediaEngine {
             for (k, &di) in video.iter().enumerate() {
                 let Some(d) = downs.get_mut(di) else { continue };
                 d.last_grant = plan.grant(k);
+                d.last_requested_bps = tracks[k].cost(d.last_grant);
                 if tracks[k].max_spatial < 0 {
                     continue;
                 }

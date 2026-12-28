@@ -87,7 +87,7 @@ pub(crate) struct AllocTrack {
 }
 
 impl AllocTrack {
-    /// Initial allocation can reserve a declared or historical rate. Go's
+    /// Before the first sample, a declared rate can bootstrap the stream. Go's
     /// recovery transitions only see live cells, including their FEC charge.
     pub(crate) fn recovery_rates(&self) -> CostMatrix {
         let mut rates = self.bitrates;
@@ -101,6 +101,21 @@ impl AllocTrack {
             }
         }
         rates
+    }
+
+    /// ProvisionalAllocate skips unmeasured cells. BandwidthRequested can
+    /// fall back to the last committed price only for a retained target.
+    pub(crate) fn price_allocation(&mut self, retained: Option<(LayerGrant, u64)>) {
+        if self.recovery.is_none() {
+            return;
+        }
+        self.bitrates = self.recovery_rates();
+        if let Some((grant, requested)) = retained
+            && grant.valid()
+            && self.cost(grant) == 0
+        {
+            self.bitrates[grant.spatial as usize][grant.temporal as usize] = requested;
+        }
     }
 
     fn for_recovery(&self) -> Self {
@@ -1604,6 +1619,24 @@ mod tests {
             warning_hold(LayerGrant::PAUSED, 2, 2, active, None),
             LayerGrant::PAUSED
         );
+    }
+
+    #[test]
+    fn silent_reservation_only_counts_while_its_grant_is_retained() {
+        let base = LayerGrant { spatial: 0, temporal: 0 };
+        let mut camera = ladder(1, 0, [[500, 0, 0, 0], [0; 4], [0; 4]]);
+        let mut silent = camera.clone();
+        silent.recovery = recovery_target(silent.cap(), Some(0), &[[0; 4]; 3], [false; 3]);
+        silent.price_allocation(Some((base, 320)));
+        assert_eq!(silent.cost(base), 320);
+        assert_eq!(silent.recovery_rates()[0][0], 0);
+
+        silent.price_allocation(None);
+        camera.recovery = recovery_target(camera.cap(), Some(0), &camera.bitrates, [true; 3]);
+        camera.price_allocation(Some((base, 320)));
+        let allocation = plan(Some(500), &[silent, camera], 0, true);
+        assert_eq!(allocation.grant(1), base);
+        assert_eq!(allocation.video_bps, 500);
     }
 
     #[test]
