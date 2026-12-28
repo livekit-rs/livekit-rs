@@ -318,6 +318,8 @@ impl MediaEngine {
                     target_spatial,
                     max_temporal,
                     packet.header.marker,
+                    d.current,
+                    packet.time.numer(),
                 );
                 if selection_availability != available {
                     d.refresh_target(available, configured_layers);

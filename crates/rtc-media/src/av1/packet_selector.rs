@@ -35,6 +35,7 @@ pub(crate) struct Selector {
     valid: bool,
     target_layers: Vec<(u8, u8)>,
     decodable: u8,
+    marker_timestamp: u64,
     wrapper: FrameNumberWrapper,
 }
 pub(crate) struct Selected {
@@ -54,6 +55,7 @@ impl Selector {
     pub fn restart(&mut self) {
         self.decodable = 0;
         self.target_layers.clear();
+        self.marker_timestamp = 0;
         self.state = Default::default();
         self.valid = false;
         self.keyframe = None;
@@ -65,6 +67,8 @@ impl Selector {
         spatial: i32,
         temporal: u8,
         marker: bool,
+        current: i32,
+        timestamp: u64,
     ) -> Option<Selected> {
         let dd = &parsed.descriptor;
         if self.generation != Some(parsed.generation) {
@@ -109,13 +113,21 @@ impl Selector {
             keyframe: dd.attached.is_some(),
             resolutions: parsed.structure.resolutions.clone(),
         };
+        // The subscriber may already have closed this temporal unit at a
+        // lower layer. Observe the chains but never mark that upgrade sent.
+        let closed_upgrade = current >= 0
+            && i32::from(dd.dependency.spatial) > current
+            && timestamp <= self.marker_timestamp;
         let admitted = self.state.observe_integrity(
             &picture,
             spatial,
             temporal,
-            parsed.integrity,
+            parsed.integrity && !closed_upgrade,
             dropped,
         );
+        if admitted && closed_upgrade {
+            self.state.record_source_decision(dd.frame, false);
+        }
         // A rejected packet can break the last usable chain. Update sync
         // before returning, even if the forwarded spatial layer did not move.
         self.decodable = 0;
@@ -132,7 +144,7 @@ impl Selector {
                 self.decodable |= 1 << s;
             }
         }
-        if !admitted {
+        if !admitted || closed_upgrade {
             return None;
         }
         let (selected_spatial, selected_temporal) = *self.state.selected_layers.get(&dd.frame)?;
@@ -150,11 +162,15 @@ impl Selector {
         };
         let descriptor =
             packet_descriptor::encode(dd, &parsed.structure, parsed.raw_template, frame, active)?;
+        let marker = marker || (dd.last && dd.dependency.spatial == selected_spatial);
+        if marker {
+            self.marker_timestamp = self.marker_timestamp.max(timestamp);
+        }
         Some(Selected {
             descriptor: descriptor.into(),
             spatial: selected_spatial,
             temporal: selected_temporal,
-            marker: marker || (dd.last && dd.dependency.spatial == selected_spatial),
+            marker,
         })
     }
 }
@@ -162,6 +178,38 @@ impl Selector {
 #[cfg(test)]
 mod original_wrapper_oracle {
     use super::*;
+    #[test]
+    fn spatial_upgrade_respects_the_last_emitted_marker() {
+        use crate::av1::{PacketReceiver, RawDescriptor};
+        let now = std::time::Instant::now();
+        let ts = u64::from(u32::MAX);
+        for (last, upper_ts, allowed) in [
+            (true, ts, false),
+            (true, ts - 1, false),
+            (true, ts + 1, true),
+            (false, ts, true),
+        ] {
+            let mut selector = Selector::default();
+            let mut rx = PacketReceiver::default();
+            let mut parse = |seq, bytes: &[u8]| {
+                let mut ext = str0m::rtp::ExtensionValues::default();
+                ext.user_values.set(RawDescriptor(Arc::from(bytes)));
+                rx.parse(&ext, seq, now, false).unwrap()
+            };
+            let flags = if last { 0xc0 } else { 0x80 };
+            let lower = parse(1, &[flags, 0, 1, 0x80, 0x01, 0xba, 0x20]);
+            let sent = selector.select(&lower, 0, 0, false, -1, ts).unwrap();
+            assert_eq!(sent.marker, last);
+            let upper = parse(2, &[0xc1, 0, 2]);
+            assert_eq!(upper.spatial(), 1);
+            let selected = selector.select(&upper, 1, 0, true, 0, upper_ts);
+            assert_eq!(selected.is_some(), allowed, "last={last} ts={upper_ts}");
+            if !allowed {
+                assert_eq!(selector.state.source_decisions.get(2), Decision::Dropped);
+            }
+        }
+    }
+
     #[test]
     fn dropped_frame_still_installs_late_templates_for_the_next_packet() {
         use crate::av1::{PacketReceiver, RawDescriptor};
@@ -176,15 +224,15 @@ mod original_wrapper_oracle {
         let key = parse(10, &[0xc0, 0, 10, 0x80, 0x01, 0xba, 0x20]);
         selector.generation = Some(key.generation);
         selector.state.record_source_decision(10, false);
-        assert!(selector.select(&key, 0, 0, true).is_none());
+        assert!(selector.select(&key, 0, 0, true, -1, 3000).is_none());
         assert_eq!(selector.state.source_decisions.get(10), Decision::Dropped);
         let next = parse(11, &[0xc0, 0, 11]);
-        assert!(selector.select(&next, 0, 0, true).is_some());
+        assert!(selector.select(&next, 0, 0, true, -1, 6000).is_some());
 
         // Once the decision falls out of the 256-frame cache, even metadata
         // from that frame must be ignored.
         selector.state.record_source_decision(266, true);
-        assert!(selector.select(&key, 0, 0, true).is_none());
+        assert!(selector.select(&key, 0, 0, true, 0, 3000).is_none());
     }
 
     #[test]
