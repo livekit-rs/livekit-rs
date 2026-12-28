@@ -558,7 +558,7 @@ async fn run_owner(
                 let inbound=if matches!(&request.message,Some(pb::signal_request::Message::StoreDataBlobRequest(_)|pb::signal_request::Message::GetDataBlobRequest(_))){crate::signal::blob::decode_request(&raw).map_err(failure)?}else{match request.message.as_ref(){
                     Some(pb::signal_request::Message::Ping(_))=>crate::signal::encode::Inbound::Forward(rtc_core::session::SessionRequest::SignalActivity),
                     Some(pb::signal_request::Message::PingReq(ping))=>if ping.rtt>0{crate::signal::encode::Inbound::Forward(rtc_core::session::SessionRequest::SignalRtt(ping.rtt as u32))}else{crate::signal::encode::Inbound::Forward(rtc_core::session::SessionRequest::SignalActivity)},
-                    _=>crate::signal::encode::decode_request(request,&mut context.cache),
+                    _=>crate::signal::encode::decode_request(request,&context.client,&mut context.cache),
                 }};
                 use crate::signal::encode::Inbound;
                 let mut inbound = inbound;

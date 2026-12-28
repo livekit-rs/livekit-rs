@@ -391,7 +391,7 @@ pub async fn run(
                 manager.record_signaling(received_bytes.unwrap(), false);
                 let inbound = if let Some(raw) = raw_request.as_deref() {
                     match super::blob::decode_request(raw) { Ok(value) => value, Err(_) => break }
-                } else { decode_request(request, &mut ctx.cache) };
+                } else { decode_request(request, &ctx.client, &mut ctx.cache) };
                 let mut inbound = inbound;
                 if let Some(raw) = publish_wire
                     && super::publish_size::account(&mut inbound, &raw).is_err()

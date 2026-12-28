@@ -12,6 +12,7 @@ pub(super) async fn run(
     socket: WebSocket,
     mut session: RemoteSession,
     first: Vec<u8>,
+    client: rtc_core::session::ClientMeta,
     manager: rtc_runtime::RoomManager,
 ) {
     let (mut tx, mut rx) = socket.split();
@@ -56,7 +57,7 @@ pub(super) async fn run(
                 manager.record_signaling(received_bytes.unwrap(),false);
                 let response_frame=if matches!(&request.message,Some(pb::signal_request::Message::Ping(_)|pb::signal_request::Message::PingReq(_))){
                     let mut cache=super::encode::RequestCache::default();
-                    let response=match super::encode::decode_request(request,&mut cache){super::encode::Inbound::Reply(response)|super::encode::Inbound::ForwardAndReply(_,response)=>Some(response),_=>None};
+                    let response=match super::encode::decode_request(request,&client,&mut cache){super::encode::Inbound::Reply(response)|super::encode::Inbound::ForwardAndReply(_,response)=>Some(response),_=>None};
                     if let Some(response)=response{
                         Some(if json{match serde_json::to_string(&response){Ok(text)=>Message::Text(text.into()),Err(_)=>break}}else{Message::Binary(response.encode_to_vec().into())})
                     }else{None}

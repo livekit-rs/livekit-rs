@@ -117,7 +117,7 @@ async fn echo_survives_an_accepted_trickle_flood() -> pb::RequestResponse {
     };
     let wire = pb::SignalRequest::decode(wire.encode_to_vec().as_slice()).unwrap();
     let Inbound::Forward(request @ SessionRequest::AddTrack(_)) =
-        decode_request(wire, &mut ctx.cache)
+        decode_request(wire, &ctx.client, &mut ctx.cache)
     else {
         panic!("actual adapter must forward AddTrack")
     };
@@ -138,7 +138,7 @@ async fn echo_survives_an_accepted_trickle_flood() -> pb::RequestResponse {
         };
         let trickle = pb::SignalRequest::decode(trickle.encode_to_vec().as_slice()).unwrap();
         let Inbound::Forward(SessionRequest::Trickle { .. }) =
-            decode_request(trickle, &mut ctx.cache)
+            decode_request(trickle, &ctx.client, &mut ctx.cache)
         else {
             panic!("a parsable trickle must reach the owner, not be answered while decoding")
         };
@@ -205,7 +205,7 @@ async fn rejected_response(
     };
     let incoming = pb::SignalRequest::decode(incoming.encode_to_vec().as_slice()).unwrap();
     let Inbound::Forward(request @ SessionRequest::AddTrack(_)) =
-        decode_request(incoming, &mut ctx.cache)
+        decode_request(incoming, &ctx.client, &mut ctx.cache)
     else {
         panic!("actual adapter must forward AddTrack")
     };
@@ -349,7 +349,7 @@ fn old_public_add_track_kind_binary_projection_retains_signed_i32() {
         let decoded = pb::SignalRequest::decode(input.encode_to_vec().as_slice()).unwrap();
         let mut cache = RequestCache::default();
         let Inbound::Forward(SessionRequest::AddTrack(request)) =
-            decode_request(decoded, &mut cache)
+            decode_request(decoded, &ClientMeta::default(), &mut cache)
         else {
             panic!("existing decoder must forward AddTrack")
         };
@@ -458,7 +458,7 @@ async fn metadata_positive_response(input: pb::AddTrackRequest) -> pb::TrackInfo
     };
     let wire = pb::SignalRequest::decode(wire.encode_to_vec().as_slice()).unwrap();
     let Inbound::Forward(request @ SessionRequest::AddTrack(_)) =
-        decode_request(wire, &mut ctx.cache)
+        decode_request(wire, &ctx.client, &mut ctx.cache)
     else {
         panic!("real decoder forwards AddTrack")
     };

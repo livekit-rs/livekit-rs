@@ -154,7 +154,19 @@ fn client_leave_reason(v: i32) -> DisconnectReason {
     }
 }
 
-pub fn decode_request(req: pb::SignalRequest, cache: &mut RequestCache) -> Inbound {
+/// Whether this client can decode a `RequestResponse` at all: `ClientInfo.SupportsRequestResponse()`
+/// (`clientinfo.go:119-121`, delegating to `:115-117`), which is
+/// `GetSdk() != RUST || GetProtocol() >= 10`. Derived from the same projection the join uses rather than
+/// re-written here, so the room engine's gate and this one cannot drift.
+fn request_response(client: &ClientMeta) -> bool {
+    crate::profile::capabilities(client).request_response
+}
+
+pub fn decode_request(
+    req: pb::SignalRequest,
+    client: &ClientMeta,
+    cache: &mut RequestCache,
+) -> Inbound {
     use pb::request_response::Request as Echo;
     let Some(msg) = req.message else {
         return Inbound::Forward(SessionRequest::SignalActivity);
@@ -171,7 +183,7 @@ pub fn decode_request(req: pb::SignalRequest, cache: &mut RequestCache) -> Inbou
         Req::Trickle(t) => {
             // The candidate is parsed before the target is consulted, because that is the order
             // `HandleICETrickle` runs in: an unparsable `candidate_init` with an unknown target still
-            // gets its refusal (participant.go:1202-1213).
+            // gets its refusal (`participant.go:1281-1293` at v1.14.1, `:1202-1215` at v1.13.10).
             let target = target_from_proto(t.target);
             match serde_json::from_str::<CandidateJson>(&t.candidate_init) {
                 // Only the refusal echoes a trickle. Caching the original of an accepted one would put
@@ -188,11 +200,17 @@ pub fn decode_request(req: pb::SignalRequest, cache: &mut RequestCache) -> Inbou
                         target,
                         last: t.r#final,
                     }),
-                    // `signalhandler.go:53` counted the request as signal activity before the switch,
-                    // and the transport manager's `default:` branch does nothing beyond logging, so the
-                    // candidate reaches no peer connection and no answer goes back.
+                    // `signalling/signalhandler.go:54` counted the request as signal activity before the
+                    // switch (v1.13.10 `:53`), and the transport manager's `default:` branch does nothing
+                    // beyond logging, so the candidate reaches no peer connection and no answer goes back.
                     None => Inbound::Forward(SessionRequest::SignalActivity),
                 },
+                Err(_) if !request_response(client) => {
+                    // `participant_signal.go:188-190` suppresses every RequestResponse for a client that
+                    // cannot decode one, and this refusal is the only one minted outside the room engine.
+                    // The request still counts as signalling activity, which is all Go does instead.
+                    Inbound::Forward(SessionRequest::SignalActivity)
+                }
                 Err(e) => Inbound::ForwardAndReply(
                     Box::new(SessionRequest::SignalActivity),
                     response(Resp::RequestResponse(pb::RequestResponse {
@@ -722,7 +740,7 @@ mod tests {
         let req = pb::SignalRequest {
             message: Some(Req::Ping(1)),
         };
-        match decode_request(req, &mut cache) {
+        match decode_request(req, &ClientMeta::default(), &mut cache) {
             Inbound::ForwardAndReply(
                 request,
                 pb::SignalResponse {
@@ -746,7 +764,7 @@ mod tests {
                 r#final: false,
             })),
         };
-        match decode_request(req, &mut cache) {
+        match decode_request(req, &ClientMeta::default(), &mut cache) {
             Inbound::ForwardAndReply(
                 request,
                 pb::SignalResponse {
@@ -787,7 +805,7 @@ mod tests {
             (i32::MAX, None),
         ] {
             let mut cache = RequestCache::default();
-            let inbound = decode_request(trickle("{bad", wire), &mut cache);
+            let inbound = decode_request(trickle("{bad", wire), &ClientMeta::default(), &mut cache);
             match inbound {
                 Inbound::ForwardAndReply(
                     _,
@@ -807,6 +825,7 @@ mod tests {
                     r#"{"candidate":"candidate:1 1 udp 2130706431 1.2.3.4 7882 typ host"}"#,
                     wire,
                 ),
+                &ClientMeta::default(),
                 &mut cache,
             ) {
                 Inbound::Forward(SessionRequest::Trickle { target, .. }) => {
@@ -831,6 +850,230 @@ mod tests {
                 r#final: false,
             })),
         }
+    }
+
+    /// `clientinfo.go:119-121` as a `ClientMeta`, so a cell states the SDK label and protocol only.
+    fn rr_client(sdk: SdkKind, protocol: i32) -> ClientMeta {
+        ClientMeta {
+            sdk,
+            protocol,
+            ..Default::default()
+        }
+    }
+
+    /// The refusal `HandleICETrickle` builds for an unparsable `candidate_init`
+    /// (`participant.go:1284-1290` at v1.14.1, `:1205-1211` at v1.13.10).
+    const BAD: &str = "{bad";
+    const GOOD: &str = r#"{"candidate":"candidate:1 1 udp 2130706431 1.2.3.4 7882 typ host"}"#;
+    const PUB: i32 = pb::SignalTarget::Publisher as i32;
+
+    /// Clause 1 of `sendRequestResponse` (`participant_signal.go:188-190`) is a *silence*, and this is the one
+    /// RequestResponse the adapter mints without the room engine, so the silence has to be reproduced here.
+    #[test]
+    fn rr_gate_a_rust_client_below_protocol_10_hears_nothing_about_an_unparsable_trickle() {
+        let mut cache = RequestCache::default();
+        let inbound = decode_request(trickle(BAD, PUB), &rr_client(SdkKind::Rust, 9), &mut cache);
+        let Inbound::Forward(SessionRequest::SignalActivity) = inbound else {
+            panic!("clause 1 must remove the reply, got {inbound:?}");
+        };
+    }
+
+    /// The bound is `>= 10`, not `> 10` and not "any Rust client": v1.14.1's oracle run (leg A/G) delivers at
+    /// protocol 10 and 11 and withholds at 9. Every row is collected rather than aborted, because a loop that
+    /// stops at the first mismatch is one observable no matter how many protocols it walks.
+    #[test]
+    fn rr_gate_protocol_10_is_the_exact_clause_one_boundary() {
+        let mut wrong = vec![];
+        for (protocol, suppressed) in [(8, true), (9, true), (10, false), (11, false), (17, false)]
+        {
+            let mut cache = RequestCache::default();
+            let inbound = decode_request(
+                trickle(BAD, PUB),
+                &rr_client(SdkKind::Rust, protocol),
+                &mut cache,
+            );
+            if matches!(inbound, Inbound::Forward(_)) != suppressed {
+                wrong.push(format!("Rust protocol {protocol}: {inbound:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "clause 1 boundary: {}", wrong.join(", "));
+    }
+
+    /// Clause 1 is an equality against the Rust label, so every other SDK keeps its refusals at protocol 0 --
+    /// including an unnamed future SDK, which must not be folded into the suppressed set.
+    #[test]
+    fn rr_gate_other_sdk_labels_are_never_suppressed_at_protocol_zero() {
+        let mut wrong = vec![];
+        for sdk in [
+            SdkKind::Js,
+            SdkKind::Go,
+            SdkKind::Unknown,
+            SdkKind::Swift,
+            SdkKind::Other(99),
+        ] {
+            let mut cache = RequestCache::default();
+            let inbound = decode_request(trickle(BAD, PUB), &rr_client(sdk, 0), &mut cache);
+            if !matches!(inbound, Inbound::ForwardAndReply(_, _)) {
+                wrong.push(format!("{sdk:?}: {inbound:?}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "only the Rust label may be suppressed: {}",
+            wrong.join(", ")
+        );
+    }
+
+    /// The gate reads `ClientInfo.Protocol`, not the separate `client_protocol` metadata: the oracle's own
+    /// predicate is `c.ClientInfo.GetProtocol()`, and the two fields diverge for a proxy-stamped join.
+    #[test]
+    fn rr_gate_the_bound_is_the_signal_protocol_not_the_client_protocol() {
+        let mut low = rr_client(SdkKind::Rust, 10);
+        low.client_protocol = 9;
+        let mut cache = RequestCache::default();
+        assert!(
+            matches!(
+                decode_request(trickle(BAD, PUB), &low, &mut cache),
+                Inbound::ForwardAndReply(_, _)
+            ),
+            "a declared client_protocol below the bound must not suppress"
+        );
+        let mut high = rr_client(SdkKind::Rust, 9);
+        high.client_protocol = 20;
+        assert!(
+            matches!(
+                decode_request(trickle(BAD, PUB), &high, &mut cache),
+                Inbound::Forward(_)
+            ),
+            "a declared client_protocol above the bound must not un-suppress"
+        );
+    }
+
+    /// Clause 2 (`Reason == OK && !SupportsNonErrorSignalResponse()`, `participant_signal.go:193`) is OK-only.
+    /// A protocol-14 client has that flag false and still receives this UNCLASSIFIED_ERROR refusal, which is
+    /// what keeps the two clauses from being collapsed into one capability bit.
+    #[test]
+    fn rr_gate_the_adapter_gates_on_clause_one_only() {
+        let client = rr_client(SdkKind::Js, 14);
+        assert!(
+            !crate::profile::capabilities(&client).non_error_signal_response,
+            "protocol 14 must be below the OK ladder for this cell to mean anything"
+        );
+        let mut cache = RequestCache::default();
+        assert!(
+            matches!(
+                decode_request(trickle(BAD, PUB), &client, &mut cache),
+                Inbound::ForwardAndReply(_, _)
+            ),
+            "clause 2 must not touch a non-OK reason"
+        );
+    }
+
+    /// Suppression replaces the answer, it never drops the request: Go counts the frame as signal activity
+    /// before the dispatch (`signalling/signalhandler.go:54`, v1.13.10 `:53`) and returns from
+    /// `HandleICETrickle` without touching the transport manager. Both arms therefore forward the same
+    /// engine request.
+    #[test]
+    fn rr_gate_a_suppressed_refusal_still_counts_as_signalling_activity() {
+        let mut forwarded = vec![];
+        for client in [
+            rr_client(SdkKind::Rust, 9),
+            rr_client(SdkKind::Rust, 10),
+            rr_client(SdkKind::Js, 14),
+        ] {
+            let mut cache = RequestCache::default();
+            match decode_request(trickle(BAD, PUB), &client, &mut cache) {
+                Inbound::Forward(request) => forwarded.push(request),
+                Inbound::ForwardAndReply(request, _) => forwarded.push(*request),
+                other => panic!("a parse failure always forwards, got {other:?}"),
+            }
+        }
+        assert!(
+            forwarded
+                .iter()
+                .all(|r| matches!(r, SessionRequest::SignalActivity)),
+            "an unparsable candidate may reach no transport: {forwarded:?}"
+        );
+    }
+
+    /// Only the refusal is gated. A candidate the reference can parse must still reach its peer connection for
+    /// a suppressed client, otherwise clause 1 would be implemented as "ignore Rust trickle entirely".
+    #[test]
+    fn rr_gate_a_valid_trickle_never_consults_clause_one() {
+        let mut wrong = vec![];
+        for client in [
+            rr_client(SdkKind::Rust, 9),
+            rr_client(SdkKind::Rust, 10),
+            rr_client(SdkKind::Js, 0),
+        ] {
+            let mut cache = RequestCache::default();
+            let inbound = decode_request(trickle(GOOD, PUB), &client, &mut cache);
+            if !matches!(inbound, Inbound::Forward(SessionRequest::Trickle { .. })) {
+                wrong.push(format!("{:?}: {inbound:?}", client.sdk));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "an accepted trickle must forward regardless of the profile: {}",
+            wrong.join(", ")
+        );
+    }
+
+    /// Three separate claims about the refusal that *is* delivered, because a cell that stops at its first
+    /// assertion would let one mutant stand in for three unverified properties. The reference leaves
+    /// `RequestId` unset (`participant.go:1284-1290`: reason, message, request -- no id).
+    #[test]
+    fn rr_gate_the_delivered_refusal_carries_no_request_id() {
+        let response = rr_refusal(SdkKind::Js, 12);
+        assert_eq!(
+            rr_request_response(&response).request_id,
+            0,
+            "a decode failure has no request id to answer"
+        );
+    }
+
+    /// The reason is UNCLASSIFIED_ERROR, i.e. the parse failure's own identity, not a permission or a
+    /// not-found: leg G of the oracle probe reads `1[UNCLASSIFIED_ERROR]` on both pins.
+    #[test]
+    fn rr_gate_the_delivered_refusal_is_an_unclassified_error() {
+        let response = rr_refusal(SdkKind::Js, 12);
+        assert_eq!(
+            rr_request_response(&response).reason,
+            pb::request_response::Reason::UnclassifiedError as i32
+        );
+    }
+
+    /// The refusal names the request it refuses: `proto.CloneOf(trickleRequest)`, so the SDK can correlate it.
+    #[test]
+    fn rr_gate_the_delivered_refusal_echoes_the_original_trickle() {
+        let response = rr_refusal(SdkKind::Js, 12);
+        match rr_request_response(&response).request {
+            Some(pb::request_response::Request::Trickle(t)) => {
+                assert_eq!(
+                    t.candidate_init, BAD,
+                    "the echo carries the original candidate"
+                )
+            }
+            other => panic!("the refusal must echo the trickle itself, got {other:?}"),
+        }
+    }
+
+    /// A JS client at protocol 12 is inside clause 1 and outside clause 2, so this is the delivered path.
+    fn rr_refusal(sdk: SdkKind, protocol: i32) -> pb::SignalResponse {
+        let mut cache = RequestCache::default();
+        let Inbound::ForwardAndReply(_, response) =
+            decode_request(trickle(BAD, PUB), &rr_client(sdk, protocol), &mut cache)
+        else {
+            panic!("{sdk:?} protocol {protocol} must receive the refusal")
+        };
+        response
+    }
+
+    fn rr_request_response(response: &pb::SignalResponse) -> pb::RequestResponse {
+        let Some(Resp::RequestResponse(r)) = response.message.clone() else {
+            panic!("expected a RequestResponse")
+        };
+        r
     }
 
     #[test]
@@ -940,6 +1183,7 @@ mod profile_leave_tests {
         let mut cache = RequestCache::default();
         let Inbound::Forward(SessionRequest::PublishDataTrack(request)) = decode_request(
             pb::SignalRequest::decode(wire.as_slice()).unwrap(),
+            &ClientMeta::default(),
             &mut cache,
         ) else {
             panic!("publish must reach room")
@@ -985,6 +1229,7 @@ mod profile_leave_tests {
                         pb::UnpublishDataTrackRequest { pub_handle: 131071 },
                     )),
                 },
+                &ClientMeta::default(),
                 &mut cache,
             )
         else {
@@ -1013,6 +1258,7 @@ mod profile_leave_tests {
                     ],
                 })),
             },
+            &ClientMeta::default(),
             &mut cache,
         ) else {
             panic!("subscription must reach room")
@@ -1091,7 +1337,7 @@ mod profile_leave_tests {
             })),
         };
         let Inbound::Forward(SessionRequest::SyncState(state)) =
-            decode_request(request, &mut cache)
+            decode_request(request, &ClientMeta::default(), &mut cache)
         else {
             panic!("sync must reach room")
         };
@@ -1161,6 +1407,7 @@ mod participant_blob_tests {
                     blob: Some(original.clone()),
                 })),
             },
+            &ClientMeta::default(),
             &mut cache,
         )
         else {
@@ -1191,6 +1438,7 @@ mod participant_blob_tests {
                     key: Some(key.clone()),
                 })),
             },
+            &ClientMeta::default(),
             &mut cache,
         )
         else {
@@ -1275,6 +1523,7 @@ mod ping_req_functional_regression {
                         rtt,
                     })),
                 },
+                &ClientMeta::default(),
                 &mut cache,
             );
             let response = match (expected, inbound) {
@@ -1329,7 +1578,7 @@ mod rtt_original_conversion_observer {
             let mut cache = RequestCache::default();
             let response = match (
                 row["forward"].as_bool().unwrap(),
-                decode_request(req, &mut cache),
+                decode_request(req, &ClientMeta::default(), &mut cache),
             ) {
                 (false, Inbound::ForwardAndReply(request, response)) => {
                     assert!(matches!(*request, SessionRequest::SignalActivity));

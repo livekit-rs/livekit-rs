@@ -2,7 +2,7 @@
 use super::*;
 use crate::signal::encode::{Inbound, RequestCache, decode_request};
 use rtc_core::room::DebugParticipantSnapshot;
-use rtc_core::session::SessionRequest;
+use rtc_core::session::{ClientMeta, SessionRequest};
 
 pub(super) async fn owner(
     state: &crate::state::AppState,
@@ -97,7 +97,7 @@ async fn decoded_local_signals_refresh_actual_owner_without_fabricating_rtt_and_
     for (request, measurement) in requests() {
         let before = owner(&state, room, identity).await;
         tokio::time::sleep(Duration::from_millis(2)).await;
-        let inbound = decode_request(request, &mut cache);
+        let inbound = decode_request(request, &ClientMeta::default(), &mut cache);
         let actual = match inbound {
             Inbound::Forward(value) => value,
             Inbound::ForwardAndReply(value, response) => {
