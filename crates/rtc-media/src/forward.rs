@@ -540,6 +540,14 @@ impl MediaEngine {
         let Some(d) = downs.get_mut(di) else { return };
         let Some(up) = ups.get_mut(d.up) else { return };
         let changed = d.refresh_target(up.available(now), up.configured_layers());
+        if changed
+            && d.rtx_deficient
+            && let (Some(tid), Some(mid)) = (d.transport, d.mid)
+            && let Some(t) = transports.get_mut(&tid)
+            && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
+        {
+            stream.set_rtx_max_spatial(d.rtx_max_spatial());
+        }
         if d.negotiated
             && !d.codec_failed
             && d.transport
@@ -895,7 +903,7 @@ impl MediaEngine {
                 let (Some(out_tid), Some(mid)) = (d.transport, d.mid) else {
                     continue;
                 };
-                d.refresh_target(available, configured_layers);
+                let target_changed = d.refresh_target(available, configured_layers);
                 let before = d.current;
                 let mut vp9_output = None;
                 let verdict = if let Some(picture) = &av1 {
@@ -945,6 +953,13 @@ impl MediaEngine {
                     let rtt = transports.get(&out_tid).and_then(|t| t.rtt);
                     d.next_pli_at = Some(now + pli_interval(rtt));
                     want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
+                }
+                if d.rtx_deficient
+                    && (target_changed || before != d.current)
+                    && let Some(t) = transports.get_mut(&out_tid)
+                    && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
+                {
+                    stream.set_rtx_max_spatial(d.rtx_max_spatial());
                 }
                 let seq = (**data.seq_range.start(), **data.seq_range.end());
                 let Forward::Send { resumed } = verdict else {
@@ -1087,6 +1102,9 @@ impl MediaEngine {
                     .map(|hint| d.vp8_forwarding(*hint));
                 let rtp_time = d.out_time(data.time, data.network_time);
                 let mut w = writer;
+                if is_video && !up.svc {
+                    w = w.rtx_source_spatial(spatial.max(0) as u8);
+                }
                 if let Some(hint) = vp8 {
                     w = w.user_extension_value(hint);
                 }
@@ -2539,13 +2557,15 @@ impl MediaEngine {
                         plan.commit_dry_target(k, &tracks[k], d.current_layer(up))
                     });
                 d.last_grant = plan.grant(k);
+                let deficient = allocator::is_deficient(&tracks[k], d.last_grant);
+                d.rtx_deficient = !hold && deficient;
                 d.last_requested_bps = if dry { 0 } else { tracks[k].cost(d.last_grant) };
                 if tracks[k].max_spatial < 0 {
                     continue;
                 }
                 let cap = d.last_grant.spatial;
                 if cap < 0 {
-                    d.pause_video(allocator::is_deficient(&tracks[k], d.last_grant), events);
+                    d.pause_video(deficient, events);
                     continue;
                 }
                 let resumed = d.bw_paused;
@@ -2580,6 +2600,15 @@ impl MediaEngine {
                 let awaiting_first_frame = t.connected && d.current < 0 && d.next_pli_at.is_none();
                 if resumed || old_cap != d.alloc_cap || awaiting_first_frame {
                     reacquire.push(di);
+                }
+            }
+            // A pure temporal allocation or recovery need not change the target.
+            for &di in &video {
+                if let Some(d) = downs.get(di)
+                    && let Some(mid) = d.mid
+                    && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
+                {
+                    stream.set_rtx_max_spatial(d.rtx_max_spatial());
                 }
             }
         }

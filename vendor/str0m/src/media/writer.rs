@@ -30,6 +30,12 @@ pub struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
+    /// Label all packets of this frame for local retransmission filtering.
+    pub fn rtx_source_spatial(mut self, spatial: u8) -> Self {
+        self.ext_vals.rtx_source_spatial = spatial;
+        self
+    }
+
     /// Create a new writer object.
     ///
     /// The `mid` parameter is required to have a corresponding media in `self.session`.

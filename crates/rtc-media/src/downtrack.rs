@@ -149,6 +149,7 @@ pub(crate) struct DownTrack {
     // Unlike alloc_cap, this retains the exact granted cell even when unconstrained.
     pub(crate) last_grant: crate::allocator::LayerGrant,
     pub(crate) last_requested_bps: u64,
+    pub(crate) rtx_deficient: bool,
     /// Temporal layer the allocator granted, `MAX_TEMPORAL` when unconstrained.
     /// This is the ladder step that turns a granted `(spatial, temporal)` cost into
     /// packets that are actually forwarded.
@@ -260,6 +261,7 @@ impl DownTrack {
             alloc_cap: MAX_SPATIAL,
             last_grant: crate::allocator::LayerGrant::PAUSED,
             last_requested_bps: 0,
+            rtx_deficient: false,
             alloc_temporal_cap: crate::layers::MAX_TEMPORAL as u8,
             pub_muted: false,
             bw_paused: false,
@@ -678,6 +680,16 @@ impl DownTrack {
             return true;
         };
         i32::from(current).min(highest) == grant.temporal.min(highest)
+    }
+
+    /// Go Forwarder.FilterRTX suppresses all repairs during a deficient
+    /// downgrade, then excludes old higher encodings until bandwidth recovers.
+    pub(crate) fn rtx_max_spatial(&self) -> Option<i32> {
+        self.rtx_deficient.then_some(if self.target < self.current {
+            INVALID_SPATIAL
+        } else {
+            self.current
+        })
     }
 
     /// Needs a keyframe from the publisher to lock onto the target.
@@ -1926,6 +1938,29 @@ mod tests {
         d.set_pub_muted(false, now);
         d.pause_video(true, &mut events);
         assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn deficient_rtx_follows_the_locked_layer_and_blocks_during_downgrade() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 2;
+        d.refresh_target([true; 3], [true; 3]);
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: true });
+        d.alloc_cap = 0;
+        d.refresh_target([true; 3], [true; 3]);
+        assert_eq!(d.rtx_max_spatial(), None);
+        d.rtx_deficient = true;
+        assert_eq!(d.rtx_max_spatial(), Some(-1));
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
+        assert_eq!(d.rtx_max_spatial(), Some(0));
+        d.alloc_cap = 1;
+        d.refresh_target([true; 3], [true; 3]);
+        assert_eq!(d.rtx_max_spatial(), Some(0));
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
+        assert_eq!(d.rtx_max_spatial(), Some(1));
+        d.rtx_deficient = false;
+        assert_eq!(d.rtx_max_spatial(), None);
     }
 
     #[test]

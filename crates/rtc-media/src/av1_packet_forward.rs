@@ -404,6 +404,7 @@ impl MediaEngine {
                             selection.temporal,
                             max_temporal,
                         );
+                        stream.set_rtx_max_spatial(d.rtx_max_spatial());
                         changed |= before != (d.current, d.forwarded_temporal_cap());
                         admissions.accepted(
                             i32::from(parsed.spatial()),

@@ -515,6 +515,7 @@ impl MediaEngine {
                 let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
                     continue;
                 };
+                stream.set_rtx_max_spatial(d.rtx_max_spatial());
                 if !d.av1_packet_sequences.is_initialized() || (selected && !was_active) {
                     d.av1_packet_sequences
                         .reset(*packet.seq_no, *stream.next_seq_no());
@@ -531,6 +532,7 @@ impl MediaEngine {
                 match slot {
                     crate::av1::PacketSlot::Media(sequence) if selected => {
                         let mut extensions = packet.header.ext_vals.clone();
+                        extensions.rtx_source_spatial = max_layer.max(0) as u8;
                         extensions.mid = None;
                         extensions.rid = None;
                         extensions.rid_repair = None;

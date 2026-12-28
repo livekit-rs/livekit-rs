@@ -350,6 +350,7 @@ impl MediaEngine {
                         continue;
                     };
                     let mut extensions = packet.header.ext_vals.clone();
+                    extensions.rtx_source_spatial = layer as u8;
                     extensions.mid = None;
                     extensions.rid = None;
                     extensions.rid_repair = None;
@@ -406,6 +407,7 @@ impl MediaEngine {
                     let previous = (down.current, down.forwarded_temporal_cap());
                     down.observe_reference_layer(spatial);
                     down.commit_one_dd_selection(spatial, output_temporal, cap);
+                    stream.set_rtx_max_spatial(down.rtx_max_spatial());
                     changed |= previous != (down.current, down.forwarded_temporal_cap());
                     admissions.accepted(spatial, temporal, spatial);
                     fec_frame = Some(time.numer() as u32);

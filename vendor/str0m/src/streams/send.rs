@@ -231,6 +231,7 @@ pub struct StreamTx {
     /// Ignore incoming NACKs (fixed LiveKit `FlagStopRTXOnPLI`): set when the
     /// application forwards a subscriber PLI, cleared when it sends a keyframe.
     nack_throttled: bool,
+    rtx_max_spatial: Option<i32>,
 
     /// Last time we produced a SR.
     last_sender_report: Instant,
@@ -435,6 +436,7 @@ impl StreamTx {
             rtx_budget: None,
             rtx_capped: [0, 0],
             nack_throttled: false,
+            rtx_max_spatial: None,
             last_sender_report: already_happened(),
             pending_request_keyframe: None,
             pending_request_remb: None,
@@ -1411,6 +1413,12 @@ impl StreamTx {
         self.nack_throttled = throttled;
     }
 
+    /// Restrict repairs to source encodings at or below the given layer.
+    /// A negative ceiling blocks all layers. None restores unrestricted repairs.
+    pub fn set_rtx_max_spatial(&mut self, max: Option<i32>) {
+        self.rtx_max_spatial = max;
+    }
+
     /// Whether incoming NACKs are currently ignored.
     pub fn nack_throttled(&self) -> bool {
         self.nack_throttled
@@ -1436,6 +1444,14 @@ impl StreamTx {
                 continue;
             };
 
+            // Filter before feedback accounting and budget consumption. Keep
+            // the packet cached for requests after bandwidth recovery.
+            if self
+                .rtx_max_spatial
+                .is_some_and(|max| i32::from(packet.header.ext_vals.rtx_source_spatial) > max)
+            {
+                continue;
+            }
             if let Some(meter) = &mut self.remote_feedback {
                 // Only explicit Remote/interceptor owners select source-style
                 // packet eligibility. Native RTX behavior stays unchanged.
@@ -1913,6 +1929,35 @@ mod test {
                 "unmanaged packet never consumes another stream's transport sequence"
             );
             assert_eq!(stream.bwe_participating(), enabled);
+        }
+    }
+
+    #[test]
+    fn nack_layer_filter_preserves_cache_and_lower_encodings() {
+        let now = Instant::now();
+        let mut stream = nacked_stream(now, Some(MediaKind::Video));
+        stream.resends.clear();
+        for spatial in 0..3u8 {
+            let mut ext = crate::rtp::ExtensionValues::default();
+            ext.rtx_source_spatial = spatial;
+            let seq = u64::from(spatial) + 10;
+            stream.write_rtp(
+                RtpWrite::new(96.into(), seq.into(), 90_000, now, vec![0x10u8; 100])
+                    .ext_vals(ext)
+                    .nackable(true),
+            );
+        }
+        stream.send_queue.handle_timeout(now);
+        while let Some(pkt) = stream.send_queue.pop(now) {
+            stream.rtx_cache.cache_sent_packet(pkt, now);
+        }
+        for (limit, count) in [(Some(-1), 0), (Some(0), 1), (Some(1), 2), (None, 3)] {
+            stream.set_rtx_max_spatial(limit);
+            stream.handle_nack([NackEntry { pid: 10, blp: 3 }].into_iter(), now);
+            assert_eq!(stream.resends.len(), count);
+            for (i, resend) in stream.resends.drain(..).enumerate() {
+                assert_eq!(*resend.seq_no, 10 + i as u64);
+            }
         }
     }
 
