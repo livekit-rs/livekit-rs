@@ -408,8 +408,8 @@ async fn create_room_writes_the_exact_go_key_layout_and_expires_the_creation_loc
         .await
         .unwrap();
     assert_eq!(
-        fence.as_deref(),
-        Some("4242:7"),
+        fence,
+        Some(format!("4242:7:{}", created.0.room.message.sid)),
         "the fence is stored beside the record, keyed by room name"
     );
     assert_eq!(

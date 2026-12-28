@@ -215,4 +215,42 @@ async fn reconcile_orders_on_the_fence_hash_and_room_version_stays_unset() {
         fence.is_none(),
         "a retired room leaves no reconcile fence behind"
     );
+
+    // Simulate Go replacing only the public room while a Rust clock survives.
+    let mut replacement = created.clone();
+    replacement.sid = rtc_core::ids::new_sid("RM_");
+    let _: () = redis::pipe()
+        .hset("rooms", &name, prost::Message::encode_to_vec(&replacement))
+        .ignore()
+        .hset(
+            ROOM_VERSIONS_KEY,
+            &name,
+            format!("{}:1:{}", i64::MAX, created.sid),
+        )
+        .ignore()
+        .query_async(&mut probe)
+        .await
+        .unwrap();
+    assert_eq!(catalog.load(&name).await.unwrap().version, None);
+    let _: usize = redis::cmd("HSET")
+        .arg("room_node_map")
+        .arg(&name)
+        .arg(&node)
+        .query_async(&mut probe)
+        .await
+        .unwrap();
+    replacement.metadata = "new generation".into();
+    catalog
+        .publish_owner_change(&replacement, &node, clock)
+        .await
+        .unwrap();
+    let fresh = catalog.load(&name).await.unwrap();
+    assert_eq!(fresh.version, Some(clock));
+    assert_eq!(fresh.room.message.metadata, replacement.metadata);
+    assert!(
+        catalog
+            .finish_generation(&name, &replacement.sid, &node)
+            .await
+            .unwrap()
+    );
 }

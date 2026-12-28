@@ -53,13 +53,19 @@ pub(super) fn stored_job_value(job: &pb::Job) -> Vec<u8> {
 /// is hash-tagged to the `rooms` slot so the room CAS below can still be one
 /// atomic script, and it must never gain a field that is not a room name.
 pub(super) const ROOM_VERSIONS_KEY: &str = "{rooms}:versions";
-/// The durable value of one reconcile fence: `"<unix_micro>:<ticks>"`.
-fn fence_value(version: rtc_core::model::TimedVersion) -> String {
-    format!("{}:{}", version.unix_micro, version.ticks)
+/// Go deletes only its own keys. Bind each clock to the SID so a Go recreation
+/// under the same name cannot inherit a previous owner's clock. Untagged
+/// clocks cannot establish ownership and are replaced on the next publication.
+fn fence_value(sid: &str, version: rtc_core::model::TimedVersion) -> String {
+    format!("{}:{}:{sid}", version.unix_micro, version.ticks)
 }
-fn parse_fence_value(raw: &[u8]) -> Option<rtc_core::model::TimedVersion> {
+fn parse_fence_value(sid: &str, raw: &[u8]) -> Option<rtc_core::model::TimedVersion> {
     let text = std::str::from_utf8(raw).ok()?;
-    let (micro, ticks) = text.split_once(':')?;
+    let (micro, rest) = text.split_once(':')?;
+    let (ticks, stored_sid) = rest.split_once(':')?;
+    if stored_sid != sid {
+        return None;
+    }
     Some(rtc_core::model::TimedVersion {
         unix_micro: micro.parse().ok()?,
         ticks: ticks.parse().ok()?,
@@ -202,10 +208,14 @@ impl RoomCatalog {
             .arg(name)
             .query_async(&mut c)
             .await?;
+        let room: WireValue<pb::Room> = self.decode(&room.ok_or(CatalogError::NotFound)?)?;
+        let version = version
+            .as_deref()
+            .and_then(|raw| parse_fence_value(&room.message.sid, raw));
         Ok(SharedRoom {
-            room: self.decode(&room.ok_or(CatalogError::NotFound)?)?,
+            room,
             internal: internal.map(|v| self.decode(&v)).transpose()?,
-            version: version.as_deref().and_then(parse_fence_value),
+            version,
         })
     }
     pub async fn public_room_exists(&self, name: &str) -> Result<bool, CatalogError> {
@@ -258,7 +268,7 @@ impl RoomCatalog {
                     .cmd("HSET")
                     .arg(ROOM_VERSIONS_KEY)
                     .arg(&room.room.message.name)
-                    .arg(fence_value(version));
+                    .arg(fence_value(&room.room.message.sid, version));
             }
             None => {
                 pipeline
@@ -487,7 +497,7 @@ impl RoomCatalog {
             .await?;
         let stored_version = expected
             .as_deref()
-            .and_then(parse_fence_value)
+            .and_then(|raw| parse_fence_value(&current.message.sid, raw))
             .unwrap_or_default();
         if stored_version > projection.room.version {
             return Err(CatalogError::ReconcileConflict);
@@ -506,7 +516,7 @@ impl RoomCatalog {
         let version = if first_snapshot {
             None
         } else {
-            Some(fence_value(projection.room.version))
+            Some(fence_value(&current.message.sid, projection.room.version))
         };
         let updated = if first_snapshot {
             raw.clone()
@@ -752,7 +762,7 @@ impl RoomCatalog {
                 .map_err(|e| RpcError::new("unknown", e.to_string()))?;
             let stored_version = expected
                 .as_deref()
-                .and_then(parse_fence_value)
+                .and_then(|raw| parse_fence_value(&current.message.sid, raw))
                 .unwrap_or_default();
             let (next, version) = match fence {
                 Some(fence) if fence >= stored_version => {
@@ -760,7 +770,7 @@ impl RoomCatalog {
                     // Field 13 is not this record's to write: the fence travels in
                     // `{rooms}:versions`, so a Go `ListRooms` never sees it.
                     next.version = None;
-                    (next, Some(fence_value(fence)))
+                    (next, Some(fence_value(&room.sid, fence)))
                 }
                 _ => (current.message.clone(), None),
             };
@@ -857,11 +867,12 @@ impl RoomCatalog {
                 .map_err(|_| CatalogError::Invalid("finish barrier closed".into()))?;
             permit.forget();
         }
-        const REMOVE_ROOM: &str = "if redis.call('HGET',KEYS[1],ARGV[1])~=ARGV[2] then return 0 end; redis.call('HDEL',KEYS[1],ARGV[1]); return 1";
+        const REMOVE_ROOM: &str = "if redis.call('HGET',KEYS[1],ARGV[1])~=ARGV[2] then return 0 end; redis.call('HDEL',KEYS[1],ARGV[1]); redis.call('HDEL',KEYS[2],ARGV[1]); return 1";
         let removed: i64 = redis::cmd("EVAL")
             .arg(REMOVE_ROOM)
-            .arg(1)
+            .arg(2)
             .arg("rooms")
+            .arg(ROOM_VERSIONS_KEY)
             .arg(name)
             .arg(raw)
             .query_async(c)
@@ -874,7 +885,6 @@ impl RoomCatalog {
         // do not invent a multi-key transaction RedisCluster cannot execute.
         for key in [
             "room_internal".to_owned(),
-            ROOM_VERSIONS_KEY.to_owned(),
             format!("room_participants:{name}"),
             format!("{AGENT_DISPATCH_PREFIX}{name}"),
             format!("{AGENT_JOB_PREFIX}{name}"),
@@ -892,9 +902,9 @@ impl RoomCatalog {
             if replacement || assigned.as_deref() != Some(owner) {
                 return Ok(false);
             }
-            // `room_internal` and the fence hash are shared by every room, so only
+            // `room_internal` is shared by every room, so only
             // this room's field retires; the rest are one key per room.
-            let _: usize = if key == "room_internal" || key == ROOM_VERSIONS_KEY {
+            let _: usize = if key == "room_internal" {
                 redis::cmd("HDEL")
                     .arg(&key)
                     .arg(name)
