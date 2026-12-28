@@ -240,17 +240,19 @@ impl ClusterSignal {
             )
             .await
             {
-                Ok(mut relay) => {
+                Ok(relay) => {
                     let first = rpc::RelaySignalRequest {
                         start_session: Some(start.clone()),
                         ..Default::default()
                     };
-                    if let Err(failure) = relay.send(&first).await {
-                        let _ = relay.close(Some(failure.clone())).await;
-                        error = Some(failure);
-                        continue;
-                    }
-                    let remote = remote_session(relay, self.config, self.stop.clone());
+                    let remote =
+                        match start_remote(relay, first, self.config, self.stop.clone()).await {
+                            Ok(remote) => remote,
+                            Err(failure) => {
+                                error = Some(failure);
+                                continue;
+                            }
+                        };
                     let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
                     clients.retain(|client| !*client.borrow());
                     clients.push(remote.complete.clone());
@@ -347,7 +349,13 @@ async fn write_batches<S: Message + Default + prost::Name>(
                 Err(error) => {
                     if Instant::now() > deadline {
                         if !response {
-                            return Err(error);
+                            // The controller closes a draining sink normally before
+                            // CloseOnFailure can set ErrSignalWriteFailed.
+                            if input.is_closed() {
+                                return Ok(());
+                            }
+                            tracing::warn!(error=%error,"could not send signal message");
+                            return Err(RpcError::new("unknown", "signal write failed"));
                         }
                         seq = seq.saturating_add(batch.len() as u64);
                         while input.try_recv().is_ok() {
@@ -387,6 +395,69 @@ async fn write_batches<S: Message + Default + prost::Name>(
         }
     }
 }
+async fn start_remote(
+    mut relay: RpcStream<rpc::RelaySignalRequest, rpc::RelaySignalResponse>,
+    first: rpc::RelaySignalRequest,
+    config: RelayConfig,
+    parent: Cancellation,
+) -> Result<RemoteSession, RpcError> {
+    let failure = match relay.send(&first).await {
+        Ok(()) if !parent.is_cancelled() => return Ok(remote_session(relay, config, parent)),
+        Ok(()) => RpcError::canceled(),
+        Err(error) => error,
+    };
+    // A room owner can send a final response and close before the StartSession
+    // ACK. Go readStartFailureResponses accepts only this exact terminal cause.
+    if failure.code == "canceled"
+        && failure.message == "stream closed"
+        && !parent.is_cancelled()
+        && relay.closed_signal().is_cancelled()
+        && let Some(session) = buffered_start_responses(&mut relay).await
+        && !parent.is_cancelled()
+    {
+        return Ok(session);
+    }
+    let _ = relay.close(Some(failure.clone())).await;
+    Err(failure)
+}
+
+async fn buffered_start_responses(
+    relay: &mut RpcStream<rpc::RelaySignalRequest, rpc::RelaySignalResponse>,
+) -> Option<RemoteSession> {
+    // Session::finish drops the inbox sender before signaling closure. Only
+    // buffered frames remain. Match routing.DefaultMessageChannelSize and
+    // discard the whole result if any response is invalid or exceeds it.
+    let (tx, incoming) = mpsc::channel(200);
+    let mut expected = 0;
+    while let Some(frame) = relay.recv().await {
+        let responses = codec::read_batch(
+            "rpc.RelaySignalResponse",
+            "responses",
+            &frame.raw,
+            frame.message.seq,
+            &mut expected,
+        )
+        .ok()?;
+        for raw in responses {
+            pb::SignalResponse::decode(raw.as_slice()).ok()?.message?;
+            tx.try_send(raw).ok()?;
+        }
+        if frame.message.close {
+            break;
+        }
+    }
+    if incoming.is_empty() {
+        return None;
+    }
+    Some(RemoteSession {
+        outgoing: None,
+        incoming,
+        stop: Cancellation::default(),
+        task: None,
+        complete: watch::channel(true).1,
+    })
+}
+
 fn remote_session(
     mut relay: RpcStream<rpc::RelaySignalRequest, rpc::RelaySignalResponse>,
     config: RelayConfig,

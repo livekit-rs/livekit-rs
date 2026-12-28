@@ -68,6 +68,101 @@ async fn pair() -> (
     (server, client, listener)
 }
 #[tokio::test(flavor = "current_thread")]
+async fn start_preserves_buffered_leave_when_peer_closes_before_ack() {
+    let (mut owner, client, mut listener) = pair().await;
+    let leave = pb::SignalResponse {
+        message: Some(pb::signal_response::Message::Leave(Default::default())),
+    };
+    owner
+        .send(&rpc::RelaySignalResponse {
+            responses: vec![leave.clone()],
+            close: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    owner.close(None).await.unwrap();
+    client.closed_signal().cancelled().await;
+    let mut session = start_remote(
+        client,
+        rpc::RelaySignalRequest::default(),
+        relay_config(),
+        Cancellation::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.incoming.recv().await, Some(leave.encode_to_vec()));
+    assert!(session.incoming.recv().await.is_none());
+    assert!(!session.send(Vec::new()).await);
+    session.close().await;
+    listener.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn start_rejects_invalid_or_overflowing_terminal_responses() {
+    let valid = pb::SignalResponse {
+        message: Some(pb::signal_response::Message::Leave(Default::default())),
+    };
+    for (seq, responses) in [
+        (1, vec![valid.clone()]),
+        (0, vec![valid.clone(), pb::SignalResponse::default()]),
+        (0, vec![valid; 201]),
+    ] {
+        let (mut owner, client, mut listener) = pair().await;
+        owner
+            .send(&rpc::RelaySignalResponse {
+                seq,
+                responses,
+                close: true,
+            })
+            .await
+            .unwrap();
+        owner.close(None).await.unwrap();
+        client.closed_signal().cancelled().await;
+        assert!(
+            start_remote(
+                client,
+                Default::default(),
+                relay_config(),
+                Cancellation::default()
+            )
+            .await
+            .is_err()
+        );
+        listener.close().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exhausted_request_writer_closes_normally_only_while_draining() {
+    for draining in [false, true] {
+        let (mut owner, client, mut listener) = pair().await;
+        client
+            .send(&rpc::RelaySignalRequest::default())
+            .await
+            .unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Vec::new()).await.unwrap();
+        if draining {
+            drop(tx);
+        }
+        let mut config = relay_config();
+        config.retry_timeout = Duration::from_millis(1);
+        let result =
+            write_batches(client.sender(), rx, config, Cancellation::default(), false).await;
+        if draining {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, "unknown");
+            assert_eq!(error.message, "signal write failed");
+        }
+        owner.close(None).await.unwrap();
+        listener.close().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn closed_stream_writer_exits_without_spinning_through_retry_budget() {
     let (mut server, mut client, mut listener) = pair().await;
     client.close(None).await.unwrap();
