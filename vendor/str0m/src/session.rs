@@ -1475,8 +1475,10 @@ impl Session {
 
         // Adaptive FlexFEC protection reads the cumulative counters of every report block of a
         // protected sender (pkg/sfu/downtrack.go:2203), on a peer connection that may not have
-        // RTT telemetry enabled at all, so this is collected on its own gate.
-        let fec_reports = if self.fec_egress.has_pair() {
+        // RTT telemetry enabled at all, so this is collected on its own gate. The gate is wider
+        // than the declared pairs: Go keeps aggregating while protection is off
+        // (pkg/sfu/flexfec/encoder.go:78-81), so a stream the engine merely watches counts too.
+        let fec_reports = if self.fec_egress.has_report_consumer() {
             self.feedback_rx
                 .iter()
                 .filter_map(|packet| match packet {
@@ -1617,6 +1619,9 @@ impl Session {
                     .filter(|stream| stream.ssrc() == report.ssrc)
                     .map(|stream| stream.mid());
                 let Some(mid) = identity else { continue };
+                if !self.fec_egress.wants_reports(report.ssrc) {
+                    continue;
+                }
                 if self.receiver_report_counters.len() >= MAX_RECEIVER_REPORT_COUNTERS {
                     self.receiver_report_counters.pop_front();
                 }

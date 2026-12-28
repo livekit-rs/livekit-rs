@@ -96,10 +96,13 @@ pub(crate) struct FecSendFlow {
 
 impl FecSendFlow {
     /// Go: `bindFEC` — a new encoder for the pair, seeded with the state the previous binding of
-    /// this track saved, with the track's current protection and forwarded layer applied.
+    /// this track saved, with the track's current protection and forwarded layer applied. `loss` is
+    /// the track's own aggregator, which Go keeps on the `DownTrack` across `bindFEC`
+    /// (`pkg/sfu/downtrack.go:297`, `downtrack_fec.go:31-51`) rather than restarting it.
     pub(crate) fn new(
         cfg: FecSendCfg,
         seed: Option<EncoderState>,
+        loss: LossAggregator,
         protection: Protection,
         measurement_layer: i32,
         now_ns: i64,
@@ -124,7 +127,7 @@ impl FecSendFlow {
         Self {
             cfg,
             encoder,
-            loss: LossAggregator::default(),
+            loss,
             protection,
             key_frames: HashMap::new(),
             key_order: VecDeque::new(),
@@ -297,6 +300,14 @@ impl FecSendFlow {
         self.encoder.overhead().percent_for_layer(layer)
     }
 
+    /// Go: `(*Encoder).SelEncoderAdaptiveFactors` — the Q8 ratios the reception-report estimate settled
+    /// on, which in `Adaptive` mode decide whether a group gets a repair at all
+    /// (`protection.go:148-150`: zero loss means zero protection).
+    #[cfg(test)]
+    pub(crate) fn adaptive_factors(&self) -> (u8, u8) {
+        self.encoder.adaptive_factors()
+    }
+
     /// Go: `setFECMeasurementLayer` — attribute the overhead of the layer now forwarded.
     pub(crate) fn set_measurement_layer(&mut self, layer: i32) -> bool {
         self.encoder.set_measurement_layer(layer);
@@ -314,6 +325,13 @@ impl FecSendFlow {
     pub(crate) fn close(&mut self) -> EncoderState {
         self.encoder.close();
         self.encoder.get_state()
+    }
+
+    /// The track's loss aggregation window, which outlives this binding: Go's `d.fecLoss` stays on
+    /// the `DownTrack` while `bindFEC` replaces the encoder and its filters
+    /// (`pkg/sfu/downtrack_fec.go:31-51`).
+    pub(crate) fn loss(&self) -> LossAggregator {
+        self.loss
     }
 }
 
@@ -453,7 +471,7 @@ mod tests {
     /// "no protection" track from taking the encoder lock (`downtrack_fec.go:59-66`).
     #[test]
     fn a_disabled_flow_protects_nothing() {
-        let mut flow = FecSendFlow::new(cfg(), None, Protection::default(), 0, 0);
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         assert!(!flow.enabled());
         let drive = [media(1, 1000, true, b"abc"), media(2, 1000, true, b"def")];
         assert!(
@@ -475,7 +493,7 @@ mod tests {
 
     #[test]
     fn set_protection_reports_only_a_real_change() {
-        let mut flow = FecSendFlow::new(cfg(), None, Protection::default(), 0, 0);
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         let want = Protection {
             mode: ProtectionMode::Adaptive,
             factor: 0,
@@ -489,7 +507,7 @@ mod tests {
     /// reserved entries in pion's order, so the sender can patch the values without moving bytes.
     #[test]
     fn a_repair_carries_the_reserved_sender_extensions() {
-        let mut flow = FecSendFlow::new(cfg(), None, Protection::default(), 0, 0);
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         fixed(&mut flow);
         let seed = flow.state();
         flow.note_frame(1000, true);
@@ -559,6 +577,60 @@ mod tests {
         );
     }
 
+    /// Go's HIGH preset is the Q8 factor 89 (35 % truncated, `protection.go:63-67`), and a group
+    /// closes at the RTP marker with `max(1, (count * 89 + 128) >> 8)` repairs
+    /// (`encoder.go:206-214`). A frame whose marker never arrives is discarded rather than flushed
+    /// (`encoder.go:176-184`), so a truncated frame costs no repair overhead.
+    #[test]
+    fn the_high_preset_rounds_repairs_per_group_like_go() {
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), protection_from_proto(2, 3), 0, 0);
+        assert_eq!(
+            flow.protection().factor,
+            89,
+            "FIXED + HIGH is the 35 % preset"
+        );
+        let mut seq = 1u16;
+        let mut ts = 1000u32;
+        for (count, want) in [(1usize, 1usize), (2, 1), (3, 1), (4, 1), (7, 2), (8, 3)] {
+            let mut drive = Vec::new();
+            for idx in 0..count {
+                drive.push(media(seq, ts, idx + 1 == count, &[seq as u8; 400]));
+                seq += 1;
+            }
+            flow.note_frame(ts, true);
+            let repairs = flow.protect(&drive, 0, &mut FecSendStats::default());
+            assert_eq!(repairs.len(), want, "a {count} packet group at factor 89");
+            ts += 3000;
+        }
+        flow.note_frame(ts, true);
+        assert!(
+            flow.protect(
+                &[media(seq, ts, false, &[1u8; 400])],
+                0,
+                &mut FecSendStats::default()
+            )
+            .is_empty(),
+            "no marker yet, so nothing is protected"
+        );
+        seq += 1;
+        let closed = ts + 3000;
+        flow.note_frame(closed, true);
+        let next: Vec<FecSendSample> = (0..4u16)
+            .map(|idx| media(seq + idx, closed, idx == 3, &[2u8; 400]))
+            .collect();
+        let repairs = flow.protect(&next, 0, &mut FecSendStats::default());
+        assert_eq!(
+            repairs.len(),
+            1,
+            "the abandoned block neither joins the new group nor adds its own repair"
+        );
+        assert_eq!(
+            RtpHeader::unmarshal(&repairs[0]).unwrap().timestamp,
+            closed,
+            "a repair belongs to the frame that closed its group"
+        );
+    }
+
     /// A media packet's own abs-send-time and transport-wide values must not reach the XOR: a
     /// receiver zeroes both before comparing, so protecting them would corrupt the payload when the
     /// header lengths of a block differ.
@@ -586,7 +658,7 @@ mod tests {
 
     #[test]
     fn a_foreign_ssrcs_sample_is_not_protected_by_this_flow() {
-        let mut flow = FecSendFlow::new(cfg(), None, Protection::default(), 0, 0);
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         fixed(&mut flow);
         let seed = flow.state();
         flow.note_frame(1000, true);
@@ -606,7 +678,7 @@ mod tests {
     /// The overhead listener fires on the thresholds Go uses, not on every measurement.
     #[test]
     fn overhead_renotifies_past_the_threshold_only() {
-        let mut flow = FecSendFlow::new(cfg(), None, Protection::default(), 0, 0);
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         assert!(!flow.overhead_changed());
         fixed(&mut flow);
         let overhead = flow.overhead();
@@ -641,7 +713,7 @@ mod tests {
 
     #[test]
     fn closing_saves_the_sequence_space_the_next_bind_seeds_from() {
-        let mut flow = FecSendFlow::new(cfg(), None, Protection::default(), 0, 0);
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         fixed(&mut flow);
         let seed = flow.state();
         assert_eq!(seed.ssrc, 5000);
@@ -658,13 +730,108 @@ mod tests {
             seed.next_sequence_number.wrapping_add(repairs.len() as u16),
             "the saved state is where the repairs left off"
         );
-        let resumed = FecSendFlow::new(cfg(), Some(state), Protection::default(), 0, 0);
+        let resumed = FecSendFlow::new(cfg(), Some(state), LossAggregator::default(), Protection::default(), 0, 0);
         assert_eq!(resumed.state(), state);
         // A foreign repair SSRC never inherits the sequence space (`SeedState`, encoder.go:122-130).
         let mut other = cfg();
         other.repair = 5001;
-        let foreign = FecSendFlow::new(other, Some(state), Protection::default(), 0, 0);
+        let foreign = FecSendFlow::new(other, Some(state), LossAggregator::default(), Protection::default(), 0, 0);
         assert_ne!(foreign.state(), state);
+    }
+
+    /// Go keeps the aggregation window on the down track while a bind replaces the encoder
+    /// (`pkg/sfu/downtrack.go:297`, `pkg/sfu/downtrack_fec.go:31-51`, `:71-79`), and feeds that window
+    /// from every reception report whether or not protection is on (`downtrack.go:2203`,
+    /// `flexfec/encoder.go:75-81`). So the window a binding hands over is what lets the next binding
+    /// protect on its very first report, instead of spending that report re-establishing a baseline.
+    #[test]
+    fn a_binding_hands_its_partial_loss_window_to_the_next_one() {
+        let rtt_ns = 40_000_000;
+        let mut idle = FecSendFlow::new(
+            cfg(),
+            None,
+            LossAggregator::default(),
+            Protection::default(),
+            0,
+            0,
+        );
+        // Two reports of a stream that is losing a quarter of its packets. `LossAggregator` needs
+        // `MIN_LOSS_SAMPLE_PACKETS` of expected sequence spread before it emits, so the window is
+        // still open when this binding ends.
+        assert!(
+            !idle.on_receiver_report(0, 0, rtt_ns, 640, 480, 0),
+            "the first report only names the baseline"
+        );
+        assert!(
+            !idle.on_receiver_report(15, 4, rtt_ns, 640, 480, 0),
+            "15 expected packets is below the sample bound"
+        );
+        let window = idle.loss();
+
+        // Both successors see the same three seconds of media and the same reports, so only the
+        // window they start with differs. Eight 1200-byte frames a second clears both the 20-packet
+        // sampling bound and `bitRateTooLowForFec`'s 700 bytes per frame.
+        fn trajectory(loss: LossAggregator) -> Vec<(u8, u8)> {
+            let mut flow = FecSendFlow::new(
+                cfg(),
+                None,
+                loss,
+                Protection {
+                    mode: ProtectionMode::Adaptive,
+                    factor: 0,
+                },
+                0,
+                0,
+            );
+            let mut out = Vec::new();
+            let mut seq = 1u16;
+            for second in 0..3i64 {
+                let now_ns = (second + 1) * 1_000_000_000;
+                for frame in 0..8u32 {
+                    let ts = (second as u32 * 8 + frame + 1) * 3750;
+                    flow.note_frame(ts, true);
+                    for packet in 0..3 {
+                        flow.protect(
+                            &[media(seq, ts, packet == 2, &[seq as u8; 400])],
+                            now_ns,
+                            &mut FecSendStats::default(),
+                        );
+                        seq += 1;
+                    }
+                }
+                flow.on_receiver_report(
+                    15 + (second as u32 + 1) * 24,
+                    4 + (second as u32 + 1) * 6,
+                    40_000_000,
+                    640,
+                    480,
+                    now_ns,
+                );
+                out.push(flow.adaptive_factors());
+            }
+            out
+        }
+        let carried = trajectory(window);
+        let restarted = trajectory(LossAggregator::default());
+        let first = |traj: &[(u8, u8)]| traj.iter().position(|&(_, key)| key > 0);
+        assert_eq!(
+            first(&carried),
+            Some(0),
+            "a carried window is already full, so the first report of the new binding samples: {carried:?}"
+        );
+        assert_eq!(
+            first(&restarted),
+            Some(1),
+            "a restarted window spends its first report naming a baseline: {restarted:?}"
+        );
+        assert_eq!(
+            carried.last(),
+            restarted.last(),
+            "the carry is one report of lead, not a different estimate"
+        );
+        if std::env::var_os("FEC_SEND_FLOW_DEBUG").is_some() {
+            eprintln!("carried={carried:?} restarted={restarted:?}");
+        }
     }
 
     #[test]

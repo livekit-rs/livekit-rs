@@ -26,7 +26,7 @@
 //! stamps the transport-wide value into the extension entry the engine reserved, which is what the
 //! send-side interceptor does for media in Go.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use crate::rtp_::{Mid, MidRid, Pt, Ssrc};
@@ -83,6 +83,9 @@ pub struct FecEgress {
     seq_state: HashMap<Ssrc, (u16, u64)>,
     /// Media SSRC -> the send queue its last protected packet was written from.
     routes: HashMap<Ssrc, MidRid>,
+    /// Media SSRCs whose reception-report counters the engine wants even while no repair pair is
+    /// declared, i.e. the streams that have a FlexFEC send flow that is merely not protecting yet.
+    report_interest: HashSet<Ssrc>,
 }
 
 impl FecEgress {
@@ -153,9 +156,28 @@ impl FecEgress {
         !self.repairs.is_empty()
     }
 
-    /// Whether any media stream is protected, i.e. whether reception reports have a consumer.
-    pub(crate) fn has_pair(&self) -> bool {
-        !self.pairs.is_empty()
+    /// Ask for the reception-report counters of `media` (or stop asking). Go's `DownTrack` owns
+    /// `fecLoss` for as long as the track lives and feeds it from every report of the media SSRC
+    /// whether or not protection is currently on (`pkg/sfu/downtrack.go:2203`,
+    /// `pkg/sfu/flexfec/encoder.go:78-81`), so a flow that exists but is not protecting still
+    /// has a loss history to resume from.
+    pub fn watch_reports(&mut self, media: Ssrc, on: bool) {
+        if on {
+            self.report_interest.insert(media);
+        } else {
+            self.report_interest.remove(&media);
+        }
+    }
+
+    /// Whether any report counter has a consumer.
+    pub(crate) fn has_report_consumer(&self) -> bool {
+        !self.pairs.is_empty() || !self.report_interest.is_empty()
+    }
+
+    /// Whether the counters of a report block on `ssrc` should be collected: the block either
+    /// belongs to a protected stream or to one the engine watches.
+    pub(crate) fn wants_reports(&self, ssrc: Ssrc) -> bool {
+        self.pairs.contains_key(&ssrc) || self.report_interest.contains(&ssrc)
     }
 
     /// Pop the next repair packet wire.

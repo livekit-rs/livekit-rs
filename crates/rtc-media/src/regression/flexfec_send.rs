@@ -961,7 +961,14 @@ fn flow_rows() -> Vec<(
             twcc_ext_id: 3,
             fec_twcc_ext_id: 3,
         };
-        let mut flow = FecSendFlow::new(cfg, None, protection_from_proto(2, level), 0, 0);
+        let mut flow = FecSendFlow::new(
+            cfg,
+            None,
+            crate::flexfec_tx::LossAggregator::default(),
+            protection_from_proto(2, level),
+            0,
+            0,
+        );
         flow.note_frame(MEDIA_TS, true);
         let mut media = Vec::new();
         let mut repairs = Vec::new();

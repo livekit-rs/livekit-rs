@@ -1,0 +1,109 @@
+diff --git a/src/fec_egress.rs b/src/fec_egress.rs
+index fb728c0..b4c0e63 100644
+--- a/src/fec_egress.rs
++++ b/src/fec_egress.rs
+@@ -26,7 +26,7 @@
+ //! stamps the transport-wide value into the extension entry the engine reserved, which is what the
+ //! send-side interceptor does for media in Go.
+ 
+-use std::collections::{HashMap, VecDeque};
++use std::collections::{HashMap, HashSet, VecDeque};
+ use std::time::Instant;
+ 
+ use crate::rtp_::{Mid, MidRid, Pt, Ssrc};
+@@ -83,6 +83,9 @@ pub struct FecEgress {
+     seq_state: HashMap<Ssrc, (u16, u64)>,
+     /// Media SSRC -> the send queue its last protected packet was written from.
+     routes: HashMap<Ssrc, MidRid>,
++    /// Media SSRCs whose reception-report counters the engine wants even while no repair pair is
++    /// declared, i.e. the streams that have a FlexFEC send flow that is merely not protecting yet.
++    report_interest: HashSet<Ssrc>,
+ }
+ 
+ impl FecEgress {
+@@ -153,9 +156,28 @@ impl FecEgress {
+         !self.repairs.is_empty()
+     }
+ 
+-    /// Whether any media stream is protected, i.e. whether reception reports have a consumer.
+-    pub(crate) fn has_pair(&self) -> bool {
+-        !self.pairs.is_empty()
++    /// Ask for the reception-report counters of `media` (or stop asking). Go's `DownTrack` owns
++    /// `fecLoss` for as long as the track lives and feeds it from every report of the media SSRC
++    /// whether or not protection is currently on (`pkg/sfu/downtrack.go:2203`,
++    /// `pkg/sfu/flexfec/encoder.go:78-81`), so a flow that exists but is not protecting still
++    /// has a loss history to resume from.
++    pub fn watch_reports(&mut self, media: Ssrc, on: bool) {
++        if on {
++            self.report_interest.insert(media);
++        } else {
++            self.report_interest.remove(&media);
++        }
++    }
++
++    /// Whether any report counter has a consumer.
++    pub(crate) fn has_report_consumer(&self) -> bool {
++        !self.pairs.is_empty() || !self.report_interest.is_empty()
++    }
++
++    /// Whether the counters of a report block on `ssrc` should be collected: the block either
++    /// belongs to a protected stream or to one the engine watches.
++    pub(crate) fn wants_reports(&self, ssrc: Ssrc) -> bool {
++        self.pairs.contains_key(&ssrc) || self.report_interest.contains(&ssrc)
+     }
+ 
+     /// Pop the next repair packet wire.
+diff --git a/src/lib.rs b/src/lib.rs
+index 7ae9cc2..66423e3 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1562,9 +1562,19 @@ impl Rtc {
+         self.session.fec_egress.push_repairs(repairs);
+     }
+ 
+-    /// Drain the reception report blocks of senders that have a declared downstream FlexFEC flow,
+-    /// with the cumulative counters an adaptive protection algorithm needs. Every block of a
+-    /// report is offered, in arrival order, like the loop in `pkg/sfu/downtrack.go:2193-2205`.
++    /// Keep the reception-report counters of a media stream reaching the engine while it has a
++    /// downstream FlexFEC flow that is not currently protecting anything. Go feeds its per-track
++    /// loss aggregator from every report of the media SSRC regardless of the protection mode
++    /// (`pkg/sfu/downtrack.go:2203`), so an adaptive request later resumes from a real history
++    /// instead of a cold one; declaring a pair covers the same stream without this call.
++    pub fn watch_fec_reports(&mut self, media: Ssrc, on: bool) {
++        self.session.fec_egress.watch_reports(media, on);
++    }
++
++    /// Drain the reception report blocks of the senders with a downstream FlexFEC flow, declared
++    /// or watched, with the cumulative counters an adaptive protection algorithm needs. Every
++    /// block of a report is offered, in arrival order, like the loop in
++    /// `pkg/sfu/downtrack.go:2193-2205`.
+     pub fn take_receiver_report_counters(&mut self) -> Vec<ReceiverReportCounters> {
+         self.session.receiver_report_counters.drain(..).collect()
+     }
+diff --git a/src/session.rs b/src/session.rs
+index e205d0b..f8dcb4b 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -1475,8 +1475,10 @@ impl Session {
+ 
+         // Adaptive FlexFEC protection reads the cumulative counters of every report block of a
+         // protected sender (pkg/sfu/downtrack.go:2203), on a peer connection that may not have
+-        // RTT telemetry enabled at all, so this is collected on its own gate.
+-        let fec_reports = if self.fec_egress.has_pair() {
++        // RTT telemetry enabled at all, so this is collected on its own gate. The gate is wider
++        // than the declared pairs: Go keeps aggregating while protection is off
++        // (pkg/sfu/flexfec/encoder.go:78-81), so a stream the engine merely watches counts too.
++        let fec_reports = if self.fec_egress.has_report_consumer() {
+             self.feedback_rx
+                 .iter()
+                 .filter_map(|packet| match packet {
+@@ -1617,6 +1619,9 @@ impl Session {
+                     .filter(|stream| stream.ssrc() == report.ssrc)
+                     .map(|stream| stream.mid());
+                 let Some(mid) = identity else { continue };
++                if !self.fec_egress.wants_reports(report.ssrc) {
++                    continue;
++                }
+                 if self.receiver_report_counters.len() >= MAX_RECEIVER_REPORT_COUNTERS {
+                     self.receiver_report_counters.pop_front();
+                 }

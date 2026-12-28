@@ -181,7 +181,8 @@ pub(crate) struct Transport {
     /// Repair sequence state saved when a flow closed, i.e. Go's `d.fecState`
     /// (`pkg/sfu/downtrack_fec.go:71-79`). Keyed by media SSRC, so a rebind of the same stream
     /// continues its sequence space and a new stream does not inherit one.
-    pub fec_send_states: HashMap<u32, crate::flexfec_tx::EncoderState>,
+    /// Move the loss window together with the encoder seed on every rebind.
+    fec_send_states: HashMap<u32, (crate::flexfec_tx::EncoderState, crate::flexfec_tx::LossAggregator)>,
     /// A protected flow's reserved overhead moved, i.e. Go's pending `OnSubscriptionChanged`
     /// (`pkg/sfu/downtrack_fec.go:135-137`). Consumed by the drive that produced it.
     pub fec_alloc_due: bool,
@@ -830,14 +831,23 @@ impl Transport {
         // Go: `bindFEC` closes whatever the previous binding left first, so its sequence state is
         // saved before the new encoder seeds from it (`pkg/sfu/downtrack_fec.go:31`).
         self.close_fec_send(media);
-        let seed = self.fec_send_states.get(&media).copied();
+        // Go's `bindFEC` replaces the encoder but not `d.fecLoss`, so the aggregation window
+        // continues where the previous binding left it (`pkg/sfu/downtrack.go:297`).
+        let (seed, loss) = self.fec_send_states.remove(&media)
+            .map(|(state, loss)| (Some(state), loss))
+            .unwrap_or_default();
         let flow = crate::fec_send_flow::FecSendFlow::new(
             cfg,
             seed,
+            loss,
             protection,
             measurement_layer,
             rtc_core::util::unix_ns(),
         );
+        // Go feeds the aggregator from every reception report of the media SSRC whether or not
+        // protection is currently on (`pkg/sfu/downtrack.go:2203`, `flexfec/encoder.go:78-81`), so
+        // an idle flow still has to receive counters, not just a declared one.
+        self.rtc.watch_fec_reports(media.into(), true);
         self.fec_send.insert(media, flow);
         self.sync_fec_send_pair(media);
         Some(media)
@@ -877,16 +887,18 @@ impl Transport {
         );
     }
 
-    /// Stop protecting a stream for good, saving the repair sequence state the next bind of the
-    /// same media SSRC seeds from. Go closes the encoder and stores `d.fecState`
-    /// (`pkg/sfu/downtrack_fec.go:71-79`).
+    /// Stop protecting a stream, saving the repair sequence state the next bind of the same media
+    /// SSRC seeds from and carrying its loss window over. Go closes the encoder and stores
+    /// `d.fecState` (`pkg/sfu/downtrack_fec.go:71-79`).
     pub(crate) fn close_fec_send(&mut self, media: u32) {
         let Some(mut flow) = self.fec_send.remove(&media) else {
             return;
         };
         let state = flow.close();
-        self.fec_send_states.insert(media, state);
+        self.fec_send_states.insert(media, (state, flow.loss()));
         self.rtc.clear_fec_send_pair(media.into());
+        // Nothing consumes this stream's reports any more: Go's aggregator goes with its down track.
+        self.rtc.watch_fec_reports(media.into(), false);
     }
 
     /// The media SSRC currently protected for `mid`, following the offered declaration. A stream

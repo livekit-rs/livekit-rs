@@ -1562,9 +1562,19 @@ impl Rtc {
         self.session.fec_egress.push_repairs(repairs);
     }
 
-    /// Drain the reception report blocks of senders that have a declared downstream FlexFEC flow,
-    /// with the cumulative counters an adaptive protection algorithm needs. Every block of a
-    /// report is offered, in arrival order, like the loop in `pkg/sfu/downtrack.go:2193-2205`.
+    /// Keep the reception-report counters of a media stream reaching the engine while it has a
+    /// downstream FlexFEC flow that is not currently protecting anything. Go feeds its per-track
+    /// loss aggregator from every report of the media SSRC regardless of the protection mode
+    /// (`pkg/sfu/downtrack.go:2203`), so an adaptive request later resumes from a real history
+    /// instead of a cold one; declaring a pair covers the same stream without this call.
+    pub fn watch_fec_reports(&mut self, media: Ssrc, on: bool) {
+        self.session.fec_egress.watch_reports(media, on);
+    }
+
+    /// Drain the reception report blocks of the senders with a downstream FlexFEC flow, declared
+    /// or watched, with the cumulative counters an adaptive protection algorithm needs. Every
+    /// block of a report is offered, in arrival order, like the loop in
+    /// `pkg/sfu/downtrack.go:2193-2205`.
     pub fn take_receiver_report_counters(&mut self) -> Vec<ReceiverReportCounters> {
         self.session.receiver_report_counters.drain(..).collect()
     }
