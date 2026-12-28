@@ -3964,6 +3964,35 @@ fn data_track_publication_validation_preserves_upstream_outcomes_and_byte_limits
 }
 
 #[test]
+fn data_track_unpublish_marks_version_after_room_notification() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("pub", 17, true), now).unwrap();
+    let sid = &publisher.sid;
+    room.handle_request(
+        sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(1, "position")),
+        now,
+    );
+    let before = room.participants.get_mut(sid).unwrap().snapshot();
+    assert_eq!(before.data_tracks.len(), 1);
+    room.handle_request(
+        sid,
+        SessionGeneration::default(),
+        SessionRequest::UnpublishDataTrack {
+            token: 92,
+            pub_handle: 1,
+        },
+        now,
+    );
+    let stored = &room.stored_participants[&before.identity];
+    assert!(stored.data_tracks.is_empty());
+    assert_eq!(stored.version, before.version);
+    let after = room.participants.get_mut(sid).unwrap().snapshot();
+    assert_eq!(after.version, before.version + 1);
+}
+
+#[test]
 fn data_track_count_limit_enforces_go_priority_order_and_per_participant_budget() {
     let (mut room, now) = room();
     let publisher = room

@@ -207,12 +207,6 @@ impl Room {
             // Only the request handler marks (`participant_data_track.go:205`). `SetPermission`
             // marks once for the whole grant (`participant.go:954`) and the manager route marks
             // nothing, so a revoke costs one version however many handles it drops.
-            if request {
-                p.mark_dirty();
-            }
-        }
-        if request {
-            self.signal(sid, SignalEvent::DataTrackUnpublished(info.clone()));
         }
         let affected: Vec<_> = self
             .participants
@@ -241,6 +235,14 @@ impl Room {
             TrackClose::Evicted => {}
         }
         self.mark_room_dirty(false, now);
+        // Go notifies the room synchronously before acknowledging the request
+        // and marking the next participant snapshot dirty.
+        if request {
+            self.signal(sid, SignalEvent::DataTrackUnpublished(info));
+            if let Some(p) = self.participants.get_mut(sid) {
+                p.mark_dirty();
+            }
+        }
     }
 
     pub(super) fn remove_published_data_tracks(
