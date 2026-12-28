@@ -671,22 +671,6 @@ mod local_bus_tests {
         .unwrap()
     }
 
-    struct NoRooms;
-    impl EgressRooms for NoRooms {
-        fn room_sid(&self, room: &str) -> BoxFuture<'_, Result<String, RpcError>> {
-            let room = room.to_string();
-            Box::pin(async move { Err(RpcError::new("not_found", room)) })
-        }
-        fn layout_metadata(
-            &self,
-            _: &str,
-            _: &str,
-            _: String,
-        ) -> BoxFuture<'_, Result<(), RpcError>> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
     #[tokio::test]
     async fn single_node_graph_keeps_nil_store_handles_and_their_not_connected_errors() {
         let (mut state, net) = local_state().await;
@@ -813,6 +797,51 @@ mod local_bus_tests {
         }
     }
 
+    #[tokio::test]
+    async fn automatic_recording_checks_current_room_before_worker_dispatch() {
+        use rtc_core::auto_egress::RecordingLaunch;
+        use rtc_runtime::automatic_recording::RecordingLauncher;
+
+        let (mut state, net) = local_state().await;
+        state.enable_local_workers(policy(), None).await.unwrap();
+        let services = state.worker_services.clone().unwrap();
+        let launcher = AutomaticRecordingAdapter {
+            services: Arc::downgrade(&services),
+            events: Arc::new(NoRecordingNotifications),
+        };
+        let mut room = state
+            .manager()
+            .create_room(key("current"), Default::default())
+            .await
+            .unwrap();
+        let old = rtc_core::ids::RoomSid::from("RM_previous");
+        room.sid = old.clone();
+        for (name, error) in [
+            ("missing", "requested room does not exist"),
+            ("current", "automatic recording room generation mismatch"),
+        ] {
+            room.name = RoomName(name.into());
+            let action = RecordingLaunch::Track {
+                room_sid: old.clone(),
+                participant_sid: "PA_source".into(),
+                identity: "source".into(),
+                track_sid: "TR_video".into(),
+                policy: Default::default(),
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                launcher.launch(room.clone(), action),
+            )
+            .await;
+            assert_eq!(
+                result.expect("must not wait for a worker").unwrap_err(),
+                error
+            );
+            assert_eq!(services.start_client.pending_count(), 0);
+        }
+        shutdown(state, net).await;
+    }
+
     /// The decisive A10 difference against the old implementation: a start
     /// request must reach the bus and wait, never fail up front with the
     /// store-derived "not connected" error. The caller deadline (below the 10s
@@ -857,6 +886,13 @@ mod local_bus_tests {
     /// reply is the registered handler's, not an invented one.
     #[tokio::test]
     async fn local_bus_start_round_trips_a_registered_egress_handler() {
+        let (mut state, net) = local_state().await;
+        state.enable_local_workers(policy(), None).await.unwrap();
+        let room = state
+            .manager()
+            .create_room(key("live"), Default::default())
+            .await
+            .unwrap();
         let local = local_bus();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = seen.clone();
@@ -900,7 +936,7 @@ mod local_bus_tests {
         let gateway = EgressGateway::new(
             Some(client.clone()),
             io,
-            Arc::new(NoRooms),
+            state.worker_services.as_ref().unwrap().rooms.clone(),
             Duration::from_secs(3),
         )
         .with_start_client(Some(client.clone()))
@@ -923,6 +959,27 @@ mod local_bus_tests {
         assert!(sent.egress_id.starts_with("EG_"));
         assert_eq!(info.message.egress_id, sent.egress_id);
         assert_eq!(info.message.status, pb::EgressStatus::EgressStarting as i32);
+        let (start, _) = automatic_recording_request(
+            &room,
+            rtc_core::auto_egress::RecordingLaunch::Participant {
+                room_sid: room.sid.clone(),
+                participant_sid: "PA_source".into(),
+                identity: "source".into(),
+                policy: Default::default(),
+            },
+        )
+        .unwrap();
+        assert!(start.message.room_id.is_empty());
+        gateway
+            .start_checked_wire(
+                start,
+                CallOptions::new(Duration::from_secs(10)),
+                Some(&room.sid.0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap()[1].room_id, room.sid.0);
+        shutdown(state, net).await;
         server.shutdown().await;
         client.close();
     }
@@ -972,12 +1029,11 @@ impl rtc_runtime::automatic_recording::RecordingLauncher for AutomaticRecordingA
         let services = self.services.clone();
         let events = self.events.clone();
         Box::pin(async move {
-            let (mut start, mut failure) = automatic_recording_request(&room, action)?;
-            start.message.room_id = room.sid.0.clone();
+            let (start, mut failure) = automatic_recording_request(&room, action)?;
             let result = if let Some(services) = services.upgrade() {
                 services
                     .egress
-                    .start_owned_wire(start, services.automatic_options())
+                    .start_checked_wire(start, services.automatic_options(), Some(&room.sid.0))
                     .await
                     .map(|_| ())
                     .map_err(|error| error.message)
