@@ -66,7 +66,7 @@ fn active_vp9_dd_mask_controls_layer_availability_and_reported_cost() {
             priority: crate::allocator::PRIORITY_DEFAULT,
             max_spatial: 2,
             max_temporal: crate::layers::MAX_TEMPORAL,
-            max_seen_temporal: None,
+            recovery: None,
             bitrates,
             exempt: false,
         }];

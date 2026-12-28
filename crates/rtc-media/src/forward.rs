@@ -2147,26 +2147,36 @@ impl MediaEngine {
                 let d = downs.get(di)?;
                 let u = ups.get(d.up)?;
                 let temporal_cap = i32::from(d.subscriber_temporal_limit);
+                let obs = u.bitrate_observation();
+                let max_spatial = if d.sub_muted || d.pub_muted {
+                    INVALID_SPATIAL
+                } else {
+                    // A single encoding has only spatial zero, even when
+                    // the client requests HIGH (=2 without layer metadata).
+                    // Do not probe for fallback costs of nonexistent layers.
+                    if u.svc || u.is_simulcast() {
+                        d.max_spatial
+                    } else {
+                        d.max_spatial.min(0)
+                    }
+                };
                 Some(AllocTrack {
                     priority: if u.is_screenshare() {
                         PRIORITY_SCREENSHARE
                     } else {
                         PRIORITY_DEFAULT
                     },
-                    max_spatial: if d.sub_muted || d.pub_muted {
-                        INVALID_SPATIAL
-                    } else {
-                        // A single encoding has only spatial zero, even when
-                        // the client requests HIGH (=2 without layer metadata).
-                        // Do not probe for fallback costs of nonexistent layers.
-                        if u.svc || u.is_simulcast() {
-                            d.max_spatial
-                        } else {
-                            d.max_spatial.min(0)
-                        }
-                    },
+                    max_spatial,
                     max_temporal: temporal_cap,
-                    max_seen_temporal: u.max_seen_temporal,
+                    recovery: allocator::recovery_target(
+                        allocator::LayerGrant {
+                            spatial: max_spatial,
+                            temporal: temporal_cap,
+                        },
+                        u.max_seen_temporal,
+                        &obs.bitrates,
+                        u.available(now),
+                    ),
                     bitrates: {
                         let mut declared = [0u64; 3];
                         for layer in &u.layers {
@@ -2174,7 +2184,6 @@ impl MediaEngine {
                                 declared[spatial] = declared[spatial].max(u64::from(layer.bitrate));
                             }
                         }
-                        let obs = u.bitrate_observation();
                         let mut resolved =
                             t.layer_bitrates
                                 .resolve(&u.sid, obs, declared, temporal_cap, now);
@@ -2303,7 +2312,7 @@ impl MediaEngine {
                             priority: track.priority,
                             exempt: track.exempt,
                             rates: track.bitrates,
-                            max_seen_temporal: track.max_seen_temporal,
+                            recovery: track.recovery,
                         })
                 })
                 .collect();

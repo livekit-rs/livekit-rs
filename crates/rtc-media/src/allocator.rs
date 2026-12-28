@@ -65,7 +65,7 @@ pub(crate) struct AllocTrack {
     /// `Forwarder.vls.GetMax().Temporal`: the subscriber's fps-derived temporal
     /// ceiling (`subscribedtrack.go:399-427`), 3 when the settings do not cap it.
     pub max_temporal: i32,
-    pub max_seen_temporal: Option<i32>,
+    pub recovery: Option<crate::allocator::RecoveryTarget>,
     /// Measured bitrate per `(spatial, temporal)` cell (bps); 0 = not seen / unknown.
     /// The column shape follows the source: cumulative temporal prefixes for a
     /// non-dependency-descriptor stream, raw per-cell rates for a DD one.
@@ -371,23 +371,64 @@ pub(crate) fn next_boost_layer(
     next_layer_in_ladder(bitrates, from, cap, 0, false)
 }
 
-/// Go getDistanceToDesired normalizes a spatial step by the temporal
-/// ladder width. Use the highest observed temporal cell across all rows,
-/// including cells above the subscriber's cap. Pausing costs one spatial step.
+/// The publisher's observed ladder is distinct from the allocator's
+/// estimated costs, which can include declared rates for silent layers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecoveryTarget {
+    desired: LayerGrant,
+    width: i32,
+}
+
+/// Forwarder.getDistanceToDesired uses tracker activity before the first
+/// bitrate sample and the measured temporal ceiling of the selected row.
+pub(crate) fn recovery_target(
+    cap: LayerGrant,
+    highest: Option<i32>,
+    rates: &CostMatrix,
+    available: [bool; 3],
+) -> Option<RecoveryTarget> {
+    let highest = highest?;
+    if !cap.valid() {
+        return None;
+    }
+    let measured = rates
+        .iter()
+        .rposition(|row| row.iter().any(|&rate| rate > 0));
+    let active = available.iter().rposition(|&seen| seen);
+    let desired = measured
+        .max(active)
+        .and_then(|top| {
+            let spatial = top.min(cap.spatial as usize);
+            let temporal = rates[spatial]
+                .iter()
+                .rposition(|&rate| rate > 0)
+                .map(|t| t as i32)
+                .or_else(|| (active > measured).then_some(highest))?;
+            Some(LayerGrant {
+                spatial: spatial as i32,
+                temporal: temporal.min(highest).min(cap.temporal),
+            })
+        })
+        .unwrap_or(LayerGrant {
+            spatial: 0,
+            temporal: 0,
+        });
+    Some(RecoveryTarget {
+        desired,
+        width: highest + 1,
+    })
+}
+
 pub(crate) fn recovery_distance(track: &AllocTrack, grant: LayerGrant) -> f64 {
-    // Before the first report, declared rates and price floors are not
-    // evidence that the publisher sent any particular temporal layer.
-    let Some(highest) = track.max_seen_temporal else {
+    let Some(RecoveryTarget { desired, width }) = track.recovery else {
         return 0.0;
     };
-    let width = highest + 1;
-    let desired = optimal(track).0;
     let target = if grant.valid() {
         grant.spatial * width + grant.temporal
     } else {
         -width
     };
-    let distance = desired.spatial * width + desired.temporal.min(highest) - target;
+    let distance = desired.spatial * width + desired.temporal - target;
     f64::from(distance) / f64::from(width)
 }
 
@@ -649,7 +690,7 @@ mod tests {
             priority,
             max_spatial: max,
             max_temporal: MAX_TEMPORAL,
-            max_seen_temporal: None,
+            recovery: None,
             bitrates: rows(b),
             exempt: false,
         }
@@ -890,7 +931,7 @@ mod tests {
             priority,
             max_spatial: max,
             max_temporal: MAX_TEMPORAL,
-            max_seen_temporal: None,
+            recovery: None,
             bitrates,
             exempt: false,
         }
@@ -1374,6 +1415,24 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rank_uses_live_layers_before_declared_costs() {
+        let mut camera = track(1, 2, B);
+        let mut measured = [[0; 4]; 3];
+        measured[0] = [50, 100, 0, 0];
+        camera.recovery = recovery_target(camera.cap(), Some(2), &measured, [false; 3]);
+        assert_eq!(recovery_distance(&camera, LayerGrant::PAUSED), 4.0 / 3.0);
+        // A newly active high RID has no completed bitrate window yet.
+        camera.recovery = recovery_target(camera.cap(), Some(2), &measured, [true, false, true]);
+        assert_eq!(recovery_distance(&camera, LayerGrant::PAUSED), 11.0 / 3.0);
+        camera.max_temporal = 1;
+        measured[2] = [0, 0, 500, 0];
+        camera.recovery = recovery_target(camera.cap(), Some(2), &measured, [false; 3]);
+        assert_eq!(recovery_distance(&camera, LayerGrant::PAUSED), 10.0 / 3.0);
+        camera.recovery = recovery_target(camera.cap(), Some(2), &[[0; 4]; 3], [false; 3]);
+        assert_eq!(recovery_distance(&camera, LayerGrant::PAUSED), 1.0);
+    }
+
+    #[test]
     fn recovery_probe_prioritizes_track_priority_then_normalized_layer_distance() {
         let mut tracks = [
             ladder(PRIORITY_SCREENSHARE, 0, [[100, 400, 0, 0], [0; 4], [0; 4]]),
@@ -1388,8 +1447,10 @@ mod tests {
             overshoot_bps: 0,
         };
         assert_eq!(recovery_distance(&tracks[0], allocation.grant(0)), 0.0);
-        tracks[0].max_seen_temporal = Some(1);
-        tracks[1].max_seen_temporal = Some(0);
+        tracks[0].recovery =
+            recovery_target(tracks[0].cap(), Some(1), &tracks[0].bitrates, [false; 3]);
+        tracks[1].recovery =
+            recovery_target(tracks[1].cap(), Some(0), &tracks[1].bitrates, [false; 3]);
         // While the screen share is still switching, the paused camera
         // remains eligible for a base-layer probe.
         let pending = probe_candidate(&tracks, &allocation, |_, _| false).unwrap();
@@ -1403,7 +1464,8 @@ mod tests {
         // At equal priority the second track lacks two of three temporal
         // steps, versus one of two on the first. Its upgrade costs more.
         tracks[1].bitrates[0] = [50, 500, 650, 0];
-        tracks[1].max_seen_temporal = Some(2);
+        tracks[1].recovery =
+            recovery_target(tracks[1].cap(), Some(2), &tracks[1].bitrates, [false; 3]);
         allocation.caps[1] = 0;
         allocation.temporals[1] = 0;
         allocation.allocated_bps = 150;
@@ -1414,7 +1476,8 @@ mod tests {
 
         // A previously observed T3 keeps the second track's distance at
         // 2/4 even when T3 is silent. The first track is now equally far.
-        tracks[1].max_seen_temporal = Some(3);
+        tracks[1].recovery =
+            recovery_target(tracks[1].cap(), Some(3), &tracks[1].bitrates, [false; 3]);
         assert_eq!(next_probe_transition(&tracks, &allocation), Some(300));
     }
 }
