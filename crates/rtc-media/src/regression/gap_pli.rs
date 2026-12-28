@@ -8,6 +8,83 @@ use rtc_core::model::TrackSettings;
 use str0m::format::{Codec, CodecExtra, Vp8CodecExtra};
 use str0m::media::{Frequency, MediaData, MediaTime};
 
+fn vp8_frames(
+    engine: &MediaEngine,
+    publisher_tid: TransportId,
+    mid: Mid,
+) -> impl Fn(u64, bool, bool, Instant) -> MediaData + use<> {
+    let params = engine.transports[&publisher_tid]
+        .rtc
+        .codec_config()
+        .params()
+        .iter()
+        .find(|p| p.spec().codec == Codec::Vp8)
+        .copied()
+        .unwrap();
+    move |seq: u64, keyframe: bool, contiguous: bool, now: Instant| MediaData {
+        mid,
+        pt: params.pt(),
+        rid: None,
+        params,
+        time: MediaTime::new(seq * 3000, Frequency::NINETY_KHZ),
+        network_time: now,
+        seq_range: seq.into()..=seq.into(),
+        contiguous,
+        data: if keyframe {
+            vec![0x10, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1].into()
+        } else {
+            vec![0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0].into()
+        },
+        ext_vals: Default::default(),
+        codec_extra: CodecExtra::Vp8(Vp8CodecExtra {
+            discardable: false,
+            sync: false,
+            layer_index: 0,
+            picture_id: None,
+            tl0_picture_id: None,
+            is_keyframe: keyframe,
+        }),
+        last_sender_info: None,
+        audio_start_of_talk_spurt: false,
+    }
+}
+
+#[test]
+fn receiver_seeds_keyframes_without_a_subscriber_and_stops_on_keyframe() {
+    let start = Instant::now();
+    let (mut engine, publisher_tid, di) = peer_stats_allocation_fixture(start);
+    let ui = engine.downs.get(di).unwrap().up;
+    let mid = engine.ups.get(ui).unwrap().mid;
+    engine.remove_down(di, start);
+    engine.ups.get_mut(ui).unwrap().stats[0].clear_last_pli();
+    let frame = vp8_frames(&engine, publisher_tid, mid);
+    engine.on_media_data(publisher_tid, frame(1, false, true, start), start);
+    let initial = engine.io.plis;
+    engine.down_timers(start + Duration::from_millis(999));
+    assert_eq!(engine.io.plis, initial);
+    engine.down_timers(start + Duration::from_secs(1));
+    assert_eq!(engine.io.plis, initial + 1);
+    let key = start + Duration::from_millis(1100);
+    engine.on_media_data(publisher_tid, frame(2, true, true, key), key);
+    engine.down_timers(start + Duration::from_secs(2));
+    assert_eq!(engine.io.plis, initial + 1);
+    let restart = start + Duration::from_secs(3);
+    engine.ups.get_mut(ui).unwrap().detected_source_restart(&engine.audio_params, restart);
+    engine.down_timers(restart + Duration::from_secs(1));
+    assert_eq!(engine.io.plis, initial + 2);
+
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.set_expected_at(-1, restart + Duration::from_secs(2));
+    assert!(up.seed_deadline().is_none());
+    let enabled = restart + Duration::from_secs(3);
+    up.set_expected_at(0, enabled);
+    engine.down_timers(enabled + Duration::from_secs(29));
+    assert_eq!(engine.io.plis, initial + 3);
+    engine.down_timers(enabled + Duration::from_secs(30));
+    assert!(engine.ups.get(ui).unwrap().seed_deadline().is_none());
+    assert_eq!(engine.io.plis, initial + 3);
+}
+
 #[test]
 fn non_contiguous_upstream_frame_does_not_request_a_publisher_keyframe() {
     let start = Instant::now();
@@ -46,40 +123,7 @@ fn non_contiguous_upstream_frame_does_not_request_a_publisher_keyframe() {
     engine.handle_timeout(negotiated);
     let mut subscriber = client(start);
     answer_server_offer(&mut engine, &mut subscriber, subscriber_tid, negotiated);
-    let params = engine.transports[&publisher_tid]
-        .rtc
-        .codec_config()
-        .params()
-        .iter()
-        .find(|p| p.spec().codec == Codec::Vp8)
-        .copied()
-        .unwrap();
-    let frame = |seq: u64, keyframe: bool, contiguous: bool, now: Instant| MediaData {
-        mid,
-        pt: params.pt(),
-        rid: None,
-        params,
-        time: MediaTime::new(seq * 3000, Frequency::NINETY_KHZ),
-        network_time: now,
-        seq_range: seq.into()..=seq.into(),
-        contiguous,
-        data: if keyframe {
-            vec![0x10, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1].into()
-        } else {
-            vec![0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0].into()
-        },
-        ext_vals: Default::default(),
-        codec_extra: CodecExtra::Vp8(Vp8CodecExtra {
-            discardable: false,
-            sync: false,
-            layer_index: 0,
-            picture_id: None,
-            tl0_picture_id: None,
-            is_keyframe: keyframe,
-        }),
-        last_sender_info: None,
-        audio_start_of_talk_spurt: false,
-    };
+    let frame = vp8_frames(&engine, publisher_tid, mid);
     let ui = engine.up_by_sid[&sid];
     // Lock the down track on a keyframe first; layer acquisition may ask for one.
     let t0 = negotiated + Duration::from_millis(1100);

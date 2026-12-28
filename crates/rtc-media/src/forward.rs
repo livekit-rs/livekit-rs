@@ -850,15 +850,18 @@ impl MediaEngine {
             if !is_video {
                 up.on_audio_level(data.ext_vals.audio_level, data.time, now);
             }
+            let keyframe = is_video
+                && av1
+                    .as_ref()
+                    .map_or_else(|| data.is_keyframe(), |picture| picture.keyframe);
+            if is_video {
+                up.observe_seed_frame(data.rid, keyframe, now);
+            }
             if up.muted || up.subscribers.is_empty() {
                 return;
             }
             let available = up.available(now);
             let configured_layers = up.configured_layers();
-            let keyframe = is_video
-                && av1
-                    .as_ref()
-                    .map_or_else(|| data.is_keyframe(), |picture| picture.keyframe);
             // Go v1.13.10 does not request an upstream keyframe for a sequence gap:
             // loss is repaired by NACK and subscriber PLI/FIR forwarding, plus the
             // down track layer-lock requester (downtrack.go:978, :2079).
@@ -1335,6 +1338,26 @@ impl MediaEngine {
     // ------------------------------------------------------------------
 
     pub(crate) fn down_timers(&mut self, now: Instant) {
+        // Go BufferBase.seedKeyFrame runs even without a writable downtrack.
+        // All requests share the same receiver-side PLI throttle.
+        for (_, up) in self.ups.iter_mut() {
+            if up.seed_deadline().is_none_or(|at| at > now) {
+                continue;
+            }
+            for layer in 0..=MAX_SPATIAL {
+                if up.seed_due(layer as usize, now) {
+                    request_pli(
+                        &mut self.transports,
+                        up,
+                        layer,
+                        &self.cfg.rtc.pli_throttle,
+                        &mut self.io,
+                        &mut self.dirty,
+                        now,
+                    );
+                }
+            }
+        }
         let mut applied = Vec::new();
         let mut retries = Vec::new();
         let mut silence = Vec::new();
@@ -1462,7 +1485,7 @@ impl MediaEngine {
                     &up.layers,
                     rtc_core::model::VideoQuality::High,
                 );
-                up.set_max_expected_spatial(high);
+                up.set_expected_at(high, now);
                 if let Some(dynacast) = up.dynacast.as_mut() {
                     dynacast.restart(now);
                 }
@@ -1486,7 +1509,12 @@ impl MediaEngine {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn resend_publisher_dynacast(&mut self, participant: &ParticipantSid) {
+        self.resend_publisher_dynacast_at(participant, Instant::now());
+    }
+
+    pub(crate) fn resend_publisher_dynacast_at(&mut self, participant: &ParticipantSid, now: Instant) {
         for sid in self.publisher_dynacast_tracks(participant) {
             let Some(group) = self.codec_receivers.get(&sid) else {
                 continue;
@@ -1495,7 +1523,7 @@ impl MediaEngine {
                 continue;
             }
             let codecs = group.dynacast_commit.snapshot.clone();
-            self.emit_dynacast_snapshot(sid, participant.clone(), codecs);
+            self.emit_dynacast_snapshot(sid, participant.clone(), codecs, now);
         }
     }
 
@@ -1600,7 +1628,7 @@ impl MediaEngine {
             .unwrap()
             .dynacast_commit
             .snapshot = codecs.clone();
-        self.emit_dynacast_snapshot(sid, publisher, codecs);
+        self.emit_dynacast_snapshot(sid, publisher, codecs, now);
     }
 
     fn emit_dynacast_snapshot(
@@ -1608,6 +1636,7 @@ impl MediaEngine {
         sid: TrackSid,
         publisher: ParticipantSid,
         codecs: Vec<rtc_core::model::SubscribedCodec>,
+        now: Instant,
     ) {
         let Some(up) = self.up_by_sid.get(&sid).and_then(|ui| self.ups.get(*ui)) else {
             return;
@@ -1624,7 +1653,7 @@ impl MediaEngine {
                 && up.sid == sid
                 && up.publisher == publisher
             {
-                up.on_subscribed_codecs(&codecs);
+                up.on_subscribed_codecs(&codecs, now);
             }
         }
         if !muted {

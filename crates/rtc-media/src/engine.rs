@@ -699,7 +699,7 @@ impl MediaEngine {
                 self.restart_publisher_dynacast(&participant, now);
             }
             MediaCommand::ResendSubscribedQualities { participant } => {
-                self.resend_publisher_dynacast(&participant);
+                self.resend_publisher_dynacast_at(&participant, now);
             }
             MediaCommand::IceRestart { transport } => {
                 // Go ParticipantImpl.ICERestart returns before track restart for
@@ -990,6 +990,7 @@ impl MediaEngine {
         for (_, u) in self.ups.iter() {
             take(u.dynacast.as_ref().and_then(|d| d.next_deadline()));
             take(u.next_bitrate_report());
+            take(u.seed_deadline());
         }
         if !self.transports.is_empty() {
             take(Some(self.next_tick_at));
@@ -1310,6 +1311,20 @@ impl MediaEngine {
                 }
             }
             Event::MediaPacket(data) => {
+                // A missing dependency structure can prevent a complete frame
+                // from ever reaching the frame path. Seed from the packet first.
+                if !data.packet.payload.is_empty()
+                    && let Some(&ui) = self.up_by_mid.get(&(tid, data.mid))
+                    && let Some(up) = self.ups.get_mut(ui)
+                    && up.kind == rtc_core::model::TrackKind::Video
+                {
+                    let key = match data.params.spec().codec {
+                        str0m::format::Codec::Vp9 => crate::dd_fallback::vp9_key(&data.packet.payload),
+                        str0m::format::Codec::Av1 => crate::dd_fallback::av1_key(&data.packet.payload),
+                        _ => false,
+                    };
+                    up.observe_seed_frame(data.rid, key, now);
+                }
                 let frame = self.up_by_mid.get(&(tid, data.mid)).and_then(|&ui| {
                     self.ups
                         .get(ui)?

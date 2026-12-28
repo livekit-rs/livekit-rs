@@ -121,6 +121,8 @@ pub(crate) struct UpTrack {
     pub started: bool,
     pub muted: bool,
     pub stats: [LayerStat; 3],
+    // Per upstream encoding, independent of subscriber layer-lock requests.
+    seeders: [KeyframeSeeder; 3],
     window_start: Instant,
     cost_completed_at: [Option<Instant>; 3],
     bitrate_intervals: Option<[Option<Duration>; 3]>,
@@ -152,7 +154,58 @@ pub(crate) struct UpTrack {
     red_chain: crate::red_chain::RedChains,
 }
 
+#[derive(Default)]
+struct KeyframeSeeder {
+    seen: bool,
+    window: Option<(Instant, Instant)>,
+}
+
+impl KeyframeSeeder {
+    fn start(&mut self, now: Instant) {
+        self.window = Some((now + Duration::from_secs(1), now + Duration::from_secs(30)));
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        let Some((next, end)) = self.window else {
+            return false;
+        };
+        if now >= end {
+            self.window = None;
+            return false;
+        }
+        if now < next {
+            return false;
+        }
+        // Skip missed ticks instead of sending a burst after a delayed poll.
+        let ticks = now.duration_since(next).as_secs() + 1;
+        self.window = Some((next + Duration::from_secs(ticks), end));
+        true
+    }
+}
+
 impl UpTrack {
+    pub(crate) fn observe_seed_frame(&mut self, rid: Option<Rid>, key: bool, now: Instant) {
+        if self.kind != TrackKind::Video {
+            return;
+        }
+        let layer = self.tracker_spatial(rid);
+        let seeder = &mut self.seeders[layer as usize];
+        if key {
+            seeder.window = None;
+        } else if !seeder.seen && layer <= self.max_expected {
+            seeder.start(now);
+        }
+        seeder.seen = true;
+    }
+
+    pub(crate) fn seed_deadline(&self) -> Option<Instant> {
+        self.seeders.iter().filter_map(|s| s.window.map(|w| w.0)).min()
+    }
+
+    pub(crate) fn seed_due(&mut self, layer: usize, now: Instant) -> bool {
+        self.seeders[layer].due(now)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         spec: PublishedTrackSpec,
@@ -187,6 +240,7 @@ impl UpTrack {
             started: false,
             muted: spec.muted,
             stats: Default::default(),
+            seeders: Default::default(),
             window_start: now,
             cost_completed_at: [None; 3],
             bitrate_intervals: None,
@@ -344,6 +398,11 @@ impl UpTrack {
 
     pub(crate) fn detected_source_restart(&mut self, audio: &AudioLevelParams, now: Instant) {
         self.stats = Default::default();
+        for (layer, seeder) in self.seeders.iter_mut().enumerate() {
+            if seeder.seen && layer as i32 <= self.max_expected {
+                seeder.start(now);
+            }
+        }
         self.ingress_packets.clear();
         self.reset_cost_measurements(now);
         self.av1 = Default::default();
@@ -398,6 +457,7 @@ impl UpTrack {
         now: Instant,
     ) {
         if self.transport != transport || self.mid != mid || self.sdp_rids != rids {
+            self.seeders = Default::default();
             self.one_dd = Default::default();
             self.media_sizes = Default::default();
             self.source_rates = Default::default();
@@ -426,6 +486,7 @@ impl UpTrack {
 
     pub(crate) fn set_mime(&mut self, mime: &str, now: Instant) {
         if self.mime != mime {
+            self.seeders = Default::default();
             self.reset_cost_measurements(now);
             self.mime = mime.to_string();
             self.media_sizes = Default::default();
@@ -1020,8 +1081,21 @@ impl UpTrack {
 
     /// `StreamTrackerManager.SetMaxExpectedSpatialLayer` from the committed
     /// dynacast (subscribed quality) message.
+    #[cfg(test)]
     pub(crate) fn set_max_expected_spatial(&mut self, layer: i32) {
-        let layer = layer.min(layers::MAX_SPATIAL);
+        self.set_expected_at(layer, Instant::now());
+    }
+
+    pub(crate) fn set_expected_at(&mut self, layer: i32, now: Instant) {
+        let layer = layer.clamp(-1, layers::MAX_SPATIAL);
+        for (index, seeder) in self.seeders.iter_mut().enumerate() {
+            let spatial = index as i32;
+            if spatial > layer {
+                seeder.window = None;
+            } else if spatial > self.max_expected && seeder.seen {
+                seeder.start(now);
+            }
+        }
         if layer > self.max_expected {
             for l in (self.max_expected + 1).max(0)..=layer {
                 self.trackers[l as usize].reset();
@@ -1033,7 +1107,11 @@ impl UpTrack {
         self.max_expected = layer;
     }
 
-    pub(crate) fn on_subscribed_codecs(&mut self, codecs: &[rtc_core::model::SubscribedCodec]) {
+    pub(crate) fn on_subscribed_codecs(
+        &mut self,
+        codecs: &[rtc_core::model::SubscribedCodec],
+        now: Instant,
+    ) {
         let mime = crate::codecs::dynacast_codec_name(&self.mime);
         let Some(codec) = codecs.iter().find(|c| c.codec.eq_ignore_ascii_case(&mime)) else {
             return;
@@ -1053,7 +1131,7 @@ impl UpTrack {
         } else {
             layers::spatial_for_quality(&self.layers, max)
         };
-        self.set_max_expected_spatial(layer);
+        self.set_expected_at(layer, now);
     }
 
     pub(crate) fn available(&self, now: Instant) -> [bool; 3] {
