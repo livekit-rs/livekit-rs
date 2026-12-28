@@ -280,6 +280,9 @@ impl MediaEngine {
         } else {
             0
         };
+        let index = if per_encoding { slot } else { 0 };
+        let encoding = &up.source_rates.encodings[index];
+        let completed = encoding.source == Some(data.source_id) && encoding.calculated;
         up.source_rates.observe(
             data.source_id,
             slot,
@@ -292,6 +295,11 @@ impl MediaEngine {
                 values: &data.packet.header.ext_vals,
             },
         );
+        // MediaTrack's OnFpsChanged revisits subscriptions made before the
+        // receiver had enough pictures to measure the temporal layers.
+        if !completed && up.source_rates.encodings[index].calculated {
+            Self::refresh_subscriber_limits(up, &mut self.downs);
+        }
     }
 }
 #[cfg(test)]

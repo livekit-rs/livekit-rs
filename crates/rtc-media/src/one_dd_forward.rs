@@ -179,6 +179,7 @@ impl MediaEngine {
         }
         let spatial = layer as i32;
         let temporal = parsed.as_ref().map_or(0, PacketParsed::temporal);
+        let mut changed = false;
         if !blank {
             let ssrc_spatial = up.spatial_for_rid(data.rid);
             let ssrc_changed = up.observe_layer_ssrc(ssrc_spatial, *data.packet.header.ssrc, 0);
@@ -193,15 +194,16 @@ impl MediaEngine {
                     layers: up.layers.clone(),
                 });
             }
-            if one_shot
-                && let Some(sizes) = parsed.as_ref().and_then(PacketParsed::resolutions)
-                && let Some(sizes) = up.media_sizes.observe(&up.mime, spatial, false, sizes)
-            {
-                self.events.push(MediaEvent::TrackVideoSizeChanged {
-                    track_sid: up.sid.clone(),
-                    mime_type: up.mime.clone(),
+            if let Some(sizes) = parsed.as_ref().and_then(PacketParsed::resolutions) {
+                changed |= Self::observe_video_sizes(
+                    up,
+                    &mut self.downs,
+                    &mut self.events,
+                    spatial,
+                    false,
                     sizes,
-                });
+                    one_shot,
+                );
             }
             // The independent Go tracker charges the complete logical RTP packet.
             up.on_frame(
@@ -224,7 +226,6 @@ impl MediaEngine {
             sample
         });
         let mut admissions = ForwardingAdmissions::new(observation.as_slice());
-        let mut changed = false;
         let mut want_pli = [false; 3];
         for &di in &up.subscribers {
             let Some(down) = self.downs.get_mut(di) else {

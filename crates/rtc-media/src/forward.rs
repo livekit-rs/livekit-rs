@@ -468,15 +468,52 @@ impl MediaEngine {
         }
     }
 
+    /// Go's OnVideoSizeChanged reapplies subscriptions even when the
+    /// publisher keeps its original TrackInfo. Do this before admitting the
+    /// keyframe carrying the new dimensions.
+    pub(crate) fn observe_video_sizes(
+        up: &mut UpTrack,
+        downs: &mut crate::slab::Slab<DownTrack>,
+        events: &mut Vec<MediaEvent>,
+        spatial: i32,
+        multiple: bool,
+        sizes: &[(u32, u32)],
+        one_shot: bool,
+    ) -> bool {
+        let Some(sizes) = up.media_sizes.observe(&up.mime, spatial, multiple, sizes) else {
+            return false;
+        };
+        if one_shot {
+            events.push(MediaEvent::TrackVideoSizeChanged {
+                track_sid: up.sid.clone(),
+                mime_type: up.mime.clone(),
+                sizes,
+            });
+        }
+        Self::refresh_subscriber_limits(up, downs)
+    }
+
+    pub(crate) fn refresh_subscriber_limits(
+        up: &UpTrack,
+        downs: &mut crate::slab::Slab<DownTrack>,
+    ) -> bool {
+        let mut changed = false;
+        for &di in &up.subscribers {
+            if let Some(d) = downs.get_mut(di) {
+                let previous = (d.max_spatial, d.subscriber_temporal_limit);
+                d.apply_settings_layers(up);
+                d.subscriber_temporal_limit(up, d.max_spatial);
+                changed |= previous != (d.max_spatial, d.subscriber_temporal_limit);
+            }
+        }
+        changed
+    }
+
     /// Publisher layers changed (bind / spec update): re-derive subscriber max layers.
     pub(crate) fn refresh_down_layers(&mut self, ui: usize, now: Instant) {
         let Self { ups, downs, .. } = self;
         let Some(up) = ups.get(ui) else { return };
-        for &di in &up.subscribers {
-            if let Some(d) = downs.get_mut(di) {
-                d.apply_settings_layers(up);
-            }
-        }
+        Self::refresh_subscriber_limits(up, downs);
         self.update_dynacast(ui, now);
     }
 
@@ -655,6 +692,7 @@ impl MediaEngine {
                 request_pli(transports, up, 0, &cfg.rtc.pli_throttle, io, dirty, now);
                 return;
             }
+            let mut layer_changed = false;
             // The source updates one-shot TrackInfo from real codec/DD sizes.
             // Ordinary SDK tracks keep their client-provided metadata semantics.
             let one_shot = is_video && transports.get(&tid).is_some_and(|t| t.spec.one_shot);
@@ -676,15 +714,9 @@ impl MediaEngine {
                 if let Some(sizes) = observation {
                     let multiple =
                         crate::video_dimensions::multiple_spatial_layers(&up.spec.codecs, &up.mime);
-                    if let Some(sizes) = up.media_sizes.observe(&up.mime, spatial, multiple, &sizes)
-                        && one_shot
-                    {
-                        events.push(MediaEvent::TrackVideoSizeChanged {
-                            track_sid: up.sid.clone(),
-                            mime_type: up.mime.clone(),
-                            sizes,
-                        });
-                    }
+                    layer_changed |= Self::observe_video_sizes(
+                        up, downs, events, spatial, multiple, &sizes, one_shot,
+                    );
                 }
             }
             if let Some(picture) = &av1 {
@@ -744,7 +776,6 @@ impl MediaEngine {
                     }
                 }
             }
-            let mut layer_changed = false;
             let mut svc_payloads: [Option<std::sync::Arc<[u8]>>; 3] = Default::default();
 
             for &di in &up.subscribers {

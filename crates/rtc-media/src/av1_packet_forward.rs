@@ -219,21 +219,18 @@ impl MediaEngine {
                     layers: up.layers.clone(),
                 });
             }
-            if transports.get(&tid).is_some_and(|t| t.spec.one_shot)
-                && let Some(sizes) = parsed.resolutions()
-            {
+            if let Some(sizes) = parsed.resolutions() {
                 let multiple =
                     crate::video_dimensions::multiple_spatial_layers(&up.spec.codecs, &up.mime);
-                if let Some(sizes) =
-                    up.media_sizes
-                        .observe(&up.mime, i32::from(parsed.spatial()), multiple, sizes)
-                {
-                    events.push(MediaEvent::TrackVideoSizeChanged {
-                        track_sid: up.sid.clone(),
-                        mime_type: up.mime.clone(),
-                        sizes,
-                    });
-                }
+                changed |= Self::observe_video_sizes(
+                    up,
+                    downs,
+                    events,
+                    i32::from(parsed.spatial()),
+                    multiple,
+                    sizes,
+                    transports.get(&tid).is_some_and(|t| t.spec.one_shot),
+                );
             }
             let before_active_dd = up.active_vp9_dd_layers();
             let before_vp9_packet = before_active_dd

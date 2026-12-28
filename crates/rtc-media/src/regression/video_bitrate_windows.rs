@@ -217,6 +217,22 @@ fn frame_tracker_uses_authenticated_vp8_markers_before_depacketization() {
     let sid = TrackSid::from("TR_frame_tracker");
     engine.bind_track(tid, &mid.to_string(), sid.clone(), start);
     let ui = engine.up_by_sid[&sid];
+    engine.subscribe(
+        rtc_core::media_api::DownTrackSpec {
+            subscriber: rtc_core::ids::ParticipantSid::from("PA_early"),
+            publisher: engine.ups.get(ui).unwrap().publisher.clone(),
+            track_sid: sid.clone(),
+            stream_id: "early".into(),
+            settings: rtc_core::model::TrackSettings {
+                fps: 20,
+                ..Default::default()
+            },
+            adaptive_stream: false,
+        },
+        start,
+    );
+    let di = engine.ups.get(ui).unwrap().subscribers[0];
+    assert_eq!(engine.downs.get(di).unwrap().subscriber_temporal_limit, 3);
     let mut first = None;
     let mut seq = 0u64;
     for tick in 0..2000u32 {
@@ -286,6 +302,7 @@ fn frame_tracker_uses_authenticated_vp8_markers_before_depacketization() {
     // Even without an assembled frame, alternating T0/T1 at 25 ms per
     // picture yields 20 and 40 fps on the authenticated packet path.
     let up = engine.ups.get(ui).unwrap();
+    assert_eq!(engine.downs.get(di).unwrap().subscriber_temporal_limit, 0);
     assert_eq!(up.svc_temporal_cap_for_spatial(0, 20), 0);
     assert_eq!(up.svc_temporal_cap_for_spatial(0, 40), 1);
     assert!(
