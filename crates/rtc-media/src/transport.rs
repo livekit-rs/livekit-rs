@@ -684,7 +684,9 @@ impl Transport {
             };
             let recovered = flow.ingest(input, &mut self.fec_stats);
             for wire in recovered {
-                if !self.rtc.inject_fec_recovered(now, &wire) {
+                if self.rtc.inject_fec_recovered(now, &wire) {
+                    flow.retain_recovered(wire);
+                } else {
                     tracing::debug!(
                         transport = %self.spec.id,
                         media,

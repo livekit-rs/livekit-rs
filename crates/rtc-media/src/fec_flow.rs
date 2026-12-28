@@ -105,6 +105,14 @@ impl FecFlow {
         &self.cfg
     }
 
+    /// Accepted FEC reconstructions are exact media, unlike RTX. Keep them available
+    /// for later repair groups without feeding the decoder or counting a new arrival
+    /// (Go BufferBase.feedFECLocked and getFECMediaPacketLocked).
+    pub(crate) fn retain_recovered(&mut self, wire: Vec<u8>) {
+        let seq = u16::from_be_bytes([wire[2], wire[3]]);
+        self.media.insert(seq, wire);
+    }
+
     /// Feed one authenticated arrival to the decoder and return the wire bytes of every media
     /// packet it reconstructed, in the order Go would marshal them.
     ///

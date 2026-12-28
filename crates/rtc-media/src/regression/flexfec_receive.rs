@@ -123,6 +123,7 @@ enum Fill {
     /// The publisher's FlexFEC repair rebuilds it inside the SFU, which is the arrival the
     /// reference marks `isRTX=true` on its way into the media buffer (`buffer_base.go:1220`).
     Repair,
+    OverlappingRepairs,
     /// The packet reaches the SFU late on the media stream itself. Same wire loss, same fill, and
     /// in the reference the only case that clears the loss in the publisher's reception report.
     LateMedia,
@@ -291,7 +292,9 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
                         && wire[0] >> 6 == 2
                         && u32::from_be_bytes(wire[8..12].try_into().unwrap()) == media_ssrc;
                     let seq = is_media.then(|| u16::from_be_bytes(wire[2..4].try_into().unwrap()));
-                    if seq == Some(DROPPED_SEQ) {
+                    if seq == Some(DROPPED_SEQ)
+                        || (fill == Fill::OverlappingRepairs && seq == Some(DROPPED_SEQ + 1))
+                    {
                         dropped += 1;
                         if matches!(fill, Fill::LateMedia) {
                             // Withheld on this pass, re-offered once the tail is in.
@@ -333,7 +336,7 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
             }
         }
 
-        if matches!(fill, Fill::Repair) && sent && !repair_sent && media_wire.len() == MEDIA_COUNT {
+        if fill != Fill::LateMedia && sent && !repair_sent && media_wire.len() == MEDIA_COUNT {
             // An unrelated renegotiation repeats the pair after the media arrived
             // but before its repair. Recovery still needs those earlier packets.
             engine.note_fec_pairs(tid, &text, gate);
@@ -347,18 +350,26 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
                 .collect();
             members.sort_by_key(|raw| u16::from_be_bytes([raw[2], raw[3]]));
             let refs: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
-            let fec = build_fec_payload(&refs, FIRST_SEQ, mask0_for(MEDIA_COUNT), 0, 0, media_ssrc);
-            client
-                .direct_api()
-                .stream_tx_by_mid(mid_repair, None)
-                .expect("the negotiated repair stream")
-                .write_rtp(RtpWrite::new(
-                    str0m::media::Pt::from(FEC_PT),
-                    SeqNo::from(u64::from(REPAIR_SEQ)),
-                    MEDIA_TS,
-                    now,
-                    fec,
-                ));
+            // The second repair can only fill packet 12 if the first restored 11.
+            let groups: &[usize] = if fill == Fill::OverlappingRepairs {
+                &[2, MEDIA_COUNT]
+            } else {
+                &[MEDIA_COUNT]
+            };
+            for (index, &count) in groups.iter().enumerate() {
+                let fec = build_fec_payload(&refs[..count], FIRST_SEQ, mask0_for(count), 0, 0, media_ssrc);
+                client
+                    .direct_api()
+                    .stream_tx_by_mid(mid_repair, None)
+                    .expect("the negotiated repair stream")
+                    .write_rtp(RtpWrite::new(
+                        str0m::media::Pt::from(FEC_PT),
+                        SeqNo::from(u64::from(REPAIR_SEQ) + index as u64),
+                        MEDIA_TS,
+                        now,
+                        fec,
+                    ));
+            }
             repair_sent = true;
         }
 
@@ -409,7 +420,7 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
     let t = &engine.transports[&tid];
     assert!(registered, "the publication must register its RTP");
     match fill {
-        Fill::Repair => assert!(repair_sent, "the publisher must have queued its repair"),
+        Fill::Repair | Fill::OverlappingRepairs => assert!(repair_sent, "the publisher must have queued its repair"),
         Fill::LateMedia => {
             assert!(
                 late_delivered,
@@ -418,8 +429,9 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
         }
     }
     assert_eq!(
-        dropped, 1,
-        "the plan must withhold exactly one media packet"
+        dropped,
+        if fill == Fill::OverlappingRepairs { 2 } else { 1 },
+        "unexpected number of withheld packets"
     );
     assert_eq!(
         media_wire.len(),
@@ -556,4 +568,14 @@ fn the_publishers_reception_report_keeps_the_recovered_packet_lost() {
         "an SFU-side recovery stays lost to the publisher, which is the caliber that keeps its \
          own loss view ahead of the repair"
     );
+}
+
+#[test]
+fn a_later_repair_can_use_an_earlier_recovered_media_packet() {
+    let hit = recovery_case(true, Fill::OverlappingRepairs);
+    assert_eq!(hit.repairs_fed, 2);
+    assert_eq!(hit.recovered, 2);
+    assert_eq!(hit.frames, 1);
+    assert_eq!(hit.nacks, 0);
+    assert_eq!(hit.media_packets_in, MEDIA_COUNT as u64 - 2);
 }
