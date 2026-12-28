@@ -878,11 +878,21 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
                     ssrcs.extend(pending.ssrcs_for_mid(m.mid()))
                 }
 
+                let answering = params.pending.is_none();
                 let mut params: Vec<_> = session
                     .codec_config
                     .all_for_kind(m.kind(), false)
                     .cloned()
                     .collect();
+                // Share the receiver's per-MID feedback decision with the answer.
+                // A later local offer must still advertise the full codec capability.
+                if answering && m.kind().is_video() {
+                    if let Some(media) = session.media_by_mid(m.mid()) {
+                        for p in &mut params {
+                            p.set_fb_nack(media.video_nack_pts.contains(&p.pt()));
+                        }
+                    }
+                }
                 if let Some(order) = m
                     .answer_pt_order()
                     .filter(|_| session.answer_in_offer_order)

@@ -3325,7 +3325,7 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
         }
         let mut peer = builder.build(start);
         peer.add_local_candidate(Candidate::host(client, "udp").unwrap());
-        let mid = published_mid(&offer_with_sdp(&mut e, &mut peer, tid, start, |change| {
+        let events = offer_with_sdp(&mut e, &mut peer, tid, start, |change| {
             change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
         }, |sdp| {
             if wildcard {
@@ -3333,7 +3333,15 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
             } else {
                 sdp
             }
-        }));
+        });
+        let mid = published_mid(&events);
+        let answer = events.iter().find_map(|event| match event {
+            MediaEvent::LocalDescription { kind: SdpType::Answer, sdp, .. } => Some(sdp),
+            _ => None,
+        }).unwrap();
+        assert_eq!(answer.lines().any(|line| line == "a=rtcp-fb:96 nack"), enabled,
+            "answer should match negotiated NACK, wildcard={wildcard}");
+        assert!(answer.lines().any(|line| line == "a=rtcp-fb:96 nack pli"));
         e.bind_track(tid, &mid.to_string(), TrackSid::from("TR_vp8_nack"), start);
         let mut dropped = None;
         let mut recovered = false;
