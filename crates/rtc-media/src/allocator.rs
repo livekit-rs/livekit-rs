@@ -87,6 +87,26 @@ pub(crate) struct AllocTrack {
 }
 
 impl AllocTrack {
+    /// Initial allocation can reserve a declared or historical rate. Go's
+    /// recovery transitions only see live cells, including their FEC charge.
+    pub(crate) fn recovery_rates(&self) -> CostMatrix {
+        let mut rates = self.bitrates;
+        if let Some(target) = self.recovery {
+            for (row, measured) in rates.iter_mut().zip(target.measured) {
+                for (rate, seen) in row.iter_mut().zip(measured) {
+                    if !seen {
+                        *rate = 0;
+                    }
+                }
+            }
+        }
+        rates
+    }
+
+    fn for_recovery(&self) -> Self {
+        Self { bitrates: self.recovery_rates(), ..self.clone() }
+    }
+
     pub(crate) fn cost(&self, grant: LayerGrant) -> u64 {
         if grant.spatial < 0 || grant.temporal < 0 {
             return 0;
@@ -419,6 +439,7 @@ pub(crate) fn next_boost_layer(
 pub(crate) struct RecoveryTarget {
     desired: LayerGrant,
     width: i32,
+    measured: [[bool; 4]; 3],
 }
 
 /// Forwarder.getDistanceToDesired uses tracker activity before the first
@@ -458,11 +479,12 @@ pub(crate) fn recovery_target(
     Some(RecoveryTarget {
         desired,
         width: highest + 1,
+        measured: rates.map(|row| row.map(|bps| bps != 0)),
     })
 }
 
 pub(crate) fn recovery_distance(track: &AllocTrack, grant: LayerGrant) -> f64 {
-    let Some(RecoveryTarget { desired, width }) = track.recovery else {
+    let Some(RecoveryTarget { desired, width, .. }) = track.recovery else {
         return 0.0;
     };
     let target = if grant.valid() {
@@ -492,6 +514,7 @@ pub(crate) fn catch_up(tracks: &[AllocTrack], grants: &mut [LayerGrant], capacit
             .zip(grants.iter())
             .enumerate()
             .filter_map(|(index, (track, &grant))| {
+                let track = &track.for_recovery();
                 if !is_deficient(track, grant) {
                     return None;
                 }
@@ -529,6 +552,7 @@ pub(crate) fn probe_candidate(
     let mut best: Option<ProbeCandidate> = None;
     for (index, track) in tracks.iter().enumerate() {
         let grant = plan.grant(index);
+        let track = &track.for_recovery();
         // GetNextHigherTransition waits for a valid target to lock. A
         // paused track has no target and can still probe for its base layer.
         if !is_deficient(track, grant) || (grant.valid() && !locked(index, grant)) {
@@ -1574,6 +1598,26 @@ mod tests {
             warning_hold(LayerGrant::PAUSED, 2, 2, active, None),
             LayerGrant::PAUSED
         );
+    }
+
+    #[test]
+    fn recovery_skips_estimates_but_keeps_measured_fec_costs() {
+        let mut camera = ladder(1, 2, [[110, 0, 0, 0], [0, 0, 0, 500], [880, 0, 0, 0]]);
+        let mut measured = [[0; 4]; 3];
+        measured[0][0] = 100;
+        let base = LayerGrant { spatial: 0, temporal: 0 };
+        let mut grants = [base];
+        camera.recovery = recovery_target(camera.cap(), Some(0), &measured, [true; 3]);
+        let plan = plan_for_grants(Some(1000), std::slice::from_ref(&camera), 0, &grants);
+        assert_eq!(next_probe_transition(std::slice::from_ref(&camera), &plan), None);
+        catch_up(std::slice::from_ref(&camera), &mut grants, 1000);
+        assert_eq!(grants, [base]);
+        measured[2][0] = 800;
+        camera.recovery = recovery_target(camera.cap(), Some(0), &measured, [true; 3]);
+        let high = LayerGrant { spatial: 2, temporal: 0 };
+        assert_eq!(next_probe_transition(std::slice::from_ref(&camera), &plan), Some(770));
+        catch_up(&[camera], &mut grants, 880);
+        assert_eq!(grants, [high]);
     }
 
     #[test]

@@ -2298,7 +2298,11 @@ impl MediaEngine {
                             spatial: max_spatial,
                             temporal: temporal_cap,
                         },
-                        u.max_seen_temporal,
+                        // Until the first complete window even a paused
+                        // stream needs a bootstrap price to resume sending.
+                        u.max_seen_temporal.filter(|_| {
+                            obs.completed_at.iter().flatten().any(|at| *at <= now)
+                        }),
                         &obs.bitrates,
                         available,
                     ),
@@ -2433,7 +2437,7 @@ impl MediaEngine {
                             desired: track.cap(),
                             priority: track.priority,
                             exempt: track.exempt,
-                            rates: track.bitrates,
+                            rates: track.recovery_rates(),
                             recovery: track.recovery,
                         })
                 })
