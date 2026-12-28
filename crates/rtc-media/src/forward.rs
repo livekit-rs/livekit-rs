@@ -1800,6 +1800,15 @@ impl MediaEngine {
             if let Some(remote) = &mut t.remote_feedback {
                 if t.allocator_deficient {
                     remote.maybe_reset_paused(&mut t.rtc, t.spec.allow_pause, now);
+                }
+                if remote.allocator_ping(&mut t.rtc, now)
+                    && t.allocator_deficient && t.bw_override_bps == 0
+                {
+                    // Reprice the next transition after spending the new headroom.
+                    reallocate.push((tid, AllocationPass::CatchUp));
+                    continue;
+                }
+                if t.allocator_deficient {
                     if connected && t.bw_override_bps == 0 {
                         if remote.media_probe_due(now) {
                             reallocate.push((tid, AllocationPass::ReceiverMediaProbe));
@@ -2204,10 +2213,6 @@ impl MediaEngine {
     /// Allocate measured subscriber capacity, then drive native TWCC probes.
     pub(crate) fn allocate_transport(&mut self, tid: TransportId, now: Instant) {
         self.update_transport_allocation(tid, now, AllocationPass::Rebuild);
-    }
-
-    pub(crate) fn catch_up_transport(&mut self, tid: TransportId, now: Instant) {
-        self.update_transport_allocation(tid, now, AllocationPass::CatchUp);
     }
 
     fn update_transport_allocation(

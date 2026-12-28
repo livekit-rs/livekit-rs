@@ -129,7 +129,6 @@ pub(crate) struct Transport {
     pub rtc_clock: Instant,
     pub has_bwe: bool,
     pub remote_feedback: Option<crate::feedback::Feedback>,
-    pub remote_catch_up_due: bool,
 
     // ---- signaling ----
     pub local_description_sent: bool,
@@ -397,7 +396,6 @@ impl Transport {
             rtc_clock: now,
             has_bwe,
             remote_feedback: None,
-            remote_catch_up_due: false,
             local_description_sent: false,
             local_host_gathering_complete: false,
             last_local_offer_sdp: None,
@@ -1017,7 +1015,7 @@ impl Transport {
         }
         let connected = self.probe_path_connected();
         if let Some(remote) = &mut self.remote_feedback {
-            self.remote_catch_up_due |= remote.service(&mut self.rtc, connected, now);
+            remote.service(&mut self.rtc, connected, now);
         }
         let mut soft_errors = 0usize;
         for _ in 0..MAX_DRIVE_ROUNDS {

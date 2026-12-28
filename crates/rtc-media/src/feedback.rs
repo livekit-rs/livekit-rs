@@ -473,9 +473,6 @@ impl Feedback {
                 self.committed = change.capacity;
             }
         }
-        if self.policy.goal_reached() {
-            self.finish(rtc, stats, false, now);
-        }
         // During a probe Go defers capacity and allocation decisions until
         // finalization. An observer transition alone must not rebuild grants.
         change.is_some() && self.active.is_none()
@@ -533,7 +530,7 @@ impl Feedback {
         active.result = Self::result(active, counts, self.origin, end, completed);
         tracing::debug!(id=active.id,goal=?active.goal,actual=?active.result,"remote probe local execution ended");
         self.policy.finish_probe(active.id, active.result, now); // exactly once, including abort.
-        self.next_poll = Some(now + POLL);
+        self.next_poll = None;
     }
     /// Source `maybeProbeWithMedia`: one real next-layer transition, policy
     /// reset, no fake probe result and no write to committed channel capacity.
@@ -635,16 +632,40 @@ impl Feedback {
         self.next_poll = Some(now);
         true
     }
-    /// Return true only when a settled probe allows a layer catch-up pass.
-    pub fn service(&mut self, rtc: &mut Rtc, connected: bool, now: Instant) -> bool {
-        if self.active.is_none() {
-            self.next_poll = None;
+    /// Go handleSignalPeriodicPing samples the goal and the settled
+    /// observer on the allocator clock, independently of the packet pacer.
+    pub(crate) fn allocator_ping(&mut self, rtc: &mut Rtc, now: Instant) -> bool {
+        let Some(active) = &self.active else {
             return false;
+        };
+        if !active.done && self.policy.goal_reached() {
+            let stats = rtc.direct_api().remote_feedback_stats();
+            self.finish(rtc, &stats, false, now);
+        }
+        if let Some(outcome) = self.policy.finalize(now) {
+            tracing::debug!(outcome=?outcome,"remote probe receiver policy settled");
+            if outcome.signal == ProbeSignal::Congesting {
+                self.counters.failures += 1;
+            } else {
+                self.counters.successes += 1;
+                self.committed = self.committed.max(outcome.capacity);
+            }
+            self.active = None;
+            self.next_poll = None;
+            return outcome.signal != ProbeSignal::Congesting;
+        }
+        false
+    }
+
+    /// Drive local output only. Congestion and disconnect still abort immediately.
+    pub fn service(&mut self, rtc: &mut Rtc, connected: bool, now: Instant) {
+        if self.active.as_ref().is_none_or(|p| p.done) {
+            self.next_poll = None;
+            return;
         }
         if connected && self.next_poll.is_some_and(|at| at > now) {
-            return false;
+            return;
         }
-        // Hangover still gets a future deadline; no stale now-deadline busy loop.
         self.next_poll = Some(now + POLL);
         let stats = rtc.direct_api().remote_feedback_stats();
         let counts = self.counts(&stats);
@@ -664,18 +685,6 @@ impl Feedback {
                 self.finish(rtc, &stats, true, now);
             }
         }
-        if let Some(outcome) = self.policy.finalize(now) {
-            tracing::debug!(outcome=?outcome,"remote probe receiver policy settled");
-            if outcome.signal == ProbeSignal::Congesting {
-                self.counters.failures += 1;
-            } else {
-                self.counters.successes += 1;
-                self.committed = self.committed.max(outcome.capacity);
-            }
-            self.active = None;
-            self.next_poll = None;
-            return outcome.signal != ProbeSignal::Congesting;
-        }
         // Fixed Go sends probe clusters on the video downtracks whose receiver
         // feedback drives the estimate; the REMB-reporting m-line is the owner's
         // binding for that choice. Read before the active probe borrow.
@@ -686,7 +695,7 @@ impl Feedback {
             .filter(|p| !p.done)
             .map(|_| self.inventory(&stats));
         let Some(active) = self.active.as_mut().filter(|p| !p.done) else {
-            return false;
+            return;
         };
         if let Some(id) = active.padding_id {
             let status = rtc.direct_api().padding_status();
@@ -703,7 +712,7 @@ impl Feedback {
                             inventory=?inventory.clone().unwrap_or_default(),
                             "remote probe padding execution");
                     }
-                    return false;
+                    return;
                 }
                 Some(s) if s.id == id && s.status == PaddingStatus::Completed => {
                     active.padding_id = None;
@@ -714,7 +723,7 @@ impl Feedback {
                     // the bytes actually sent. Leave any other owner alone.
                     active.padding_id = None;
                     self.finish(rtc, &stats, false, now);
-                    return false;
+                    return;
                 }
             }
         }
@@ -749,7 +758,6 @@ impl Feedback {
                 }
             }
         }
-        false
     }
 }
 
@@ -805,14 +813,14 @@ mod tests {
         f.service(&mut r, true, now); // Real API rejects missing DTLS/source; no fake output.
         assert!(f.active.as_ref().unwrap().done);
         assert_eq!(f.capacity(), committed);
-        assert!(f.deadline().unwrap() > now);
+        assert!(f.deadline().is_none());
         for ms in [10, 20, 100] {
             let at = now + Duration::from_millis(ms);
             f.service(&mut r, true, at);
-            assert!(f.deadline().unwrap() > at);
+            assert!(f.deadline().is_none());
             assert_eq!(f.capacity(), committed);
         }
-        assert!(f.service(&mut r, true, now + Duration::from_secs(1)));
+        assert!(f.allocator_ping(&mut r, now + Duration::from_secs(1)));
         assert!(f.active.is_none());
         assert_eq!(f.capacity(), committed);
         assert!(f.deadline().is_none());
@@ -851,12 +859,15 @@ mod tests {
         let active = f.active.as_mut().unwrap();
         assert!(active.schedule.poll(now, 0) > 0);
         active.padding_id = Some(1);
-        assert!(!f.service(&mut r, true, now));
+        f.service(&mut r, true, now);
         let active = f.active.as_ref().unwrap();
         assert!(active.done);
         assert!(!active.result.is_completed);
         assert!(active.padding_id.is_none());
-        f.service(&mut r, true, now + Duration::from_secs(1));
+        let settled = now + Duration::from_secs(1);
+        f.service(&mut r, true, settled);
+        assert!(f.active.is_some(), "pacer cannot settle the observer");
+        f.allocator_ping(&mut r, settled);
         assert!(f.active.is_none());
         assert!(f.deadline().is_none());
     }
@@ -873,7 +884,7 @@ mod tests {
         f.reset_allocator(&mut r, now);
         assert!(f.deadline().is_none());
         assert!(f.active.is_none());
-        assert!(!f.service(&mut r, true, now + Duration::from_secs(1)));
+        assert!(!f.allocator_ping(&mut r, now + Duration::from_secs(1)));
         assert_eq!(f.capacity(), committed);
         assert_eq!((f.counters.successes, f.counters.failures), (0, 0));
     }
@@ -1107,7 +1118,7 @@ mod tests {
             (0, 0),
             "aborting local execution is not a settlement"
         );
-        assert!(f.service(&mut r, true, now + Duration::from_secs(1)));
+        assert!(f.allocator_ping(&mut r, now + Duration::from_secs(1)));
         assert_eq!(
             (
                 f.counters.attempts,
@@ -1119,6 +1130,34 @@ mod tests {
         );
         assert_eq!(f.counters.paused_resets, 0);
     }
+    #[test]
+    fn receiver_goal_waits_for_allocator_ping_and_keeps_later_samples() {
+        let start = Instant::now();
+        let mut r = rtc(start);
+        let mut config = CongestionControl::default();
+        let estimate = &mut config.remote_bwe.channel_observer_probe.estimate;
+        estimate.required_samples = 2;
+        estimate.required_samples_min = 2;
+        estimate.collapse_threshold = rtc_core::config::PolicyDuration::ZERO;
+        let mut f = Feedback::new(&config, start);
+        f.update_tracks(vec![Mid::new()], 100_000);
+        let now = start + Duration::from_secs(4);
+        assert!(f.maybe_start(Some(200_000), true, false, &mut r, now));
+        for (ms, bps) in [(10, 500_000), (20, 700_000), (90, 900_000)] {
+            f.estimate(bps, &[], &mut r, now + Duration::from_millis(ms));
+        }
+        assert!(f.policy.goal_reached());
+        assert!(!f.active.as_ref().unwrap().done);
+        let ping = now + Duration::from_millis(100);
+        assert!(!f.allocator_ping(&mut r, ping));
+        let active = f.active.as_ref().unwrap();
+        assert!(active.done);
+        assert_eq!(active.result.end_time_ns, 4_100_000_000);
+        assert!(f.deadline().is_none());
+        assert!(f.allocator_ping(&mut r, ping + Duration::from_secs(1)));
+        assert_eq!(f.counters.successes, 1);
+    }
+
     #[test]
     fn receiver_owner_ledger_counts_a_congesting_settlement_as_a_failure() {
         let start = Instant::now();
@@ -1158,7 +1197,7 @@ mod tests {
              and the frozen observer cannot add another"
         );
         assert_eq!((f.counters.attempts, f.counters.successes), (1, 0));
-        assert!(!f.service(&mut r, true, now + Duration::from_secs(1)));
+        assert!(!f.allocator_ping(&mut r, now + Duration::from_secs(1)));
         assert_eq!(
             (
                 f.counters.attempts,
