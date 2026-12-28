@@ -54,6 +54,8 @@ impl RtcJoinLabels {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LifecycleCounters {
+    /// Prometheus children keyed by track kind and publication outcome.
+    pub publish_outcomes: BTreeMap<(String, &'static str), u64>,
     pub track_publish_attempts: u64,
     pub track_publish_success: u64,
     pub track_publish_cancels: u64,
@@ -73,6 +75,25 @@ pub struct LifecycleCounters {
     pub quality: QualityStats,
 }
 impl LifecycleCounters {
+    pub(super) fn publish_outcome(
+        &mut self,
+        kind: crate::model::TrackKind,
+        state: &'static str,
+        n: u64,
+    ) {
+        *self
+            .publish_outcomes
+            .entry((kind.prom_label(), state))
+            .or_default() += n;
+        match state {
+            "attempt" => self.track_publish_attempts += n,
+            "success" => self.track_publish_success += n,
+            "cancel" => self.track_publish_cancels += n,
+            "failure" => {}
+            _ => unreachable!(),
+        }
+    }
+
     /// Each actor is sampled independently. Retiring it cannot subtract its
     /// earlier outcomes or reset another same-name generation's counters.
     pub fn accumulate_delta(&mut self, current: Self, previous: &mut Self) {
@@ -91,6 +112,11 @@ impl LifecycleCounters {
             participant_rtc_connected,
             participant_rtc_canceled,
             participant_rtc_active
+        );
+        RtcJoinLabels::fold(
+            &mut self.publish_outcomes,
+            &current.publish_outcomes,
+            &previous.publish_outcomes,
         );
         self.rtc_labels
             .accumulate_from(&current.rtc_labels, &previous.rtc_labels);

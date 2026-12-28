@@ -690,9 +690,34 @@ impl Room {
                         += 1;
                 }
             }
-            if publish_canceled {
-                self.lifecycle.track_publish_cancels +=
-                    p.pending.len() as u64 + p.queued.values().map(|q| q.len() as u64).sum::<u64>();
+            let outcome = if publish_canceled {
+                "cancel"
+            } else {
+                "failure"
+            };
+            let pending = p.pending.iter().chain(
+                p.deferred_publications
+                    .iter()
+                    .filter(|d| d.needs_rtp)
+                    .map(|d| &d.pending),
+            );
+            for pending in pending.clone() {
+                self.lifecycle
+                    .publish_outcome(pending.info.kind, outcome, 1);
+            }
+            for (cid, queue) in &p.queued {
+                // Go attributes the whole CID group to its first declaration.
+                let kind = pending
+                    .clone()
+                    .find(|t| t.request.cid == *cid)
+                    .map(|t| t.info.kind)
+                    .or_else(|| queue.front().map(|request| request.kind));
+                if let Some(kind) = kind
+                    && !queue.is_empty()
+                {
+                    self.lifecycle
+                        .publish_outcome(kind, outcome, queue.len() as u64);
+                }
             }
             self.lifecycle.track_subscribe_cancels += p
                 .subscriptions

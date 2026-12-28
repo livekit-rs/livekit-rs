@@ -153,7 +153,10 @@ impl Room {
 
         let (pending_for_cid, cid_busy, queued_for_cid) = {
             let p = self.participants.get(sid).expect("checked");
-            let owned = p.pending.iter().any(|t| t.request.cid == req.cid);
+            let owned = p.pending.iter().any(|t| t.request.cid == req.cid)
+                || p.deferred_publications
+                    .iter()
+                    .any(|d| d.needs_rtp && d.pending.request.cid == req.cid);
             (
                 owned,
                 owned || p.info.tracks.iter().any(|t| track_has_cid(t, &req.cid)),
@@ -176,7 +179,7 @@ impl Room {
                 );
             }
             if count_attempt {
-                self.lifecycle.track_publish_attempts += 1;
+                self.lifecycle.publish_outcome(req.kind, "attempt", 1);
             }
             if let Some(p) = self.participants.get_mut(sid) {
                 p.queued
@@ -199,7 +202,7 @@ impl Room {
             });
         }
         if count_attempt {
-            self.lifecycle.track_publish_attempts += 1;
+            self.lifecycle.publish_outcome(req.kind, "attempt", 1);
         }
         let incomplete_sr = self
             .participants
@@ -737,7 +740,14 @@ impl Room {
     /// first, so an abandoned publish costs the participant its slot for 30s rather than forever.
     /// Returns the pending count afterwards, which is what the refusal's message reports.
     fn reclaim_at_pending_cap(&mut self, sid: &ParticipantSid, now: Instant) -> usize {
-        let pending_count = self.participants.get(sid).map_or(0, |p| p.pending.len());
+        let count = |p: &super::participant::Participant| {
+            p.pending.len()
+                + p.deferred_publications
+                    .iter()
+                    .filter(|d| d.needs_rtp)
+                    .count()
+        };
+        let pending_count = self.participants.get(sid).map_or(0, count);
         if pending_count < MAX_PENDING_TRACKS {
             return pending_count;
         }
@@ -760,6 +770,16 @@ impl Room {
                     }
                 }
                 p.pending = held;
+                let (expired, waiting) =
+                    std::mem::take(&mut p.deferred_publications)
+                        .into_iter()
+                        .partition::<Vec<_>, _>(|d| d.needs_rtp && timed_out.contains(&d.info.sid));
+                p.deferred_publications = waiting;
+                for mut d in expired {
+                    p.queued.remove(&d.pending.request.cid);
+                    d.pending.info.codecs = d.info.codecs;
+                    released.push(d.pending);
+                }
                 released
             }
             None => return 0,
@@ -767,7 +787,48 @@ impl Room {
         for pending in released {
             self.release_pending_track(sid, pending, now);
         }
-        self.participants.get(sid).map_or(0, |p| p.pending.len())
+        self.participants.get(sid).map_or(0, count)
+    }
+
+    /// Only the first authenticated receiver identifies the actual codec.
+    /// SDP ordering can differ from what the sender eventually uses.
+    pub(super) fn release_unknown_codec(
+        &mut self,
+        sid: &ParticipantSid,
+        track_sid: &TrackSid,
+        mime: &str,
+        now: Instant,
+    ) -> bool {
+        let Some(p) = self.participants.get_mut(sid) else {
+            return false;
+        };
+        let Some(index) = p
+            .deferred_publications
+            .iter()
+            .position(|d| d.needs_rtp && d.info.sid == *track_sid)
+        else {
+            return false;
+        };
+        let d = &p.deferred_publications[index];
+        let codecs = &d.pending.info.codecs;
+        if codecs.is_empty()
+            || (codecs.len() == 1 && codecs[0].mime_type.is_empty())
+            || codecs
+                .iter()
+                .any(|c| normalized_mime(&c.mime_type) == normalized_mime(mime))
+            || p.queued
+                .get(&d.pending.request.cid)
+                .is_some_and(|q| !q.is_empty())
+        {
+            return false;
+        }
+        let mut d = p.deferred_publications.remove(index);
+        // Include the negotiated WebRTC CID in the release group. Later RIDs
+        // must not consume another pending declaration via kind fallback.
+        d.pending.info.codecs = d.info.codecs;
+        self.lifecycle.publish_outcome(d.info.kind, "failure", 1);
+        self.release_pending_track(sid, d.pending, now);
+        true
     }
 
     /// Cancel an acknowledged publication whose media has not arrived yet.
@@ -874,7 +935,7 @@ impl Room {
     /// subscriptions this track makes possible.
     fn announce_publication(&mut self, sid: &ParticipantSid, track: TrackInfo, now: Instant) {
         let track_sid = track.sid.clone();
-        self.lifecycle.track_publish_success += 1;
+        self.lifecycle.publish_outcome(track.kind, "success", 1);
         // Skip the separate self update, preserving the shared publisher window.
         self.broadcast_participant(sid, false, true, now);
         self.mark_room_dirty(false, now);

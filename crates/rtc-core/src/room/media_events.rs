@@ -229,19 +229,24 @@ impl Room {
                 if !eligible {
                     return;
                 }
+                let kind = track.kind;
+                let declared = track.codecs.is_empty()
+                    || (track.codecs.len() == 1 && track.codecs[0].mime_type.is_empty())
+                    || track
+                        .codecs
+                        .iter()
+                        .any(|codec| codec.mime_type.eq_ignore_ascii_case(&mime_type));
+                if receiver_layers
+                    .as_ref()
+                    .is_some_and(|layers| kind != TrackKind::Video || layers.is_empty())
+                {
+                    return;
+                }
+                if kind == TrackKind::Video && !declared {
+                    self.release_unknown_codec(&participant, &track_sid, &mime_type, now);
+                    return;
+                }
                 if let Some(layers) = receiver_layers {
-                    // A RID snapshot must not use update_receiver_metadata's
-                    // unknown-MIME fallback to replace a declared codec identity.
-                    if track.kind != TrackKind::Video
-                        || layers.is_empty()
-                        || (!track.codecs.is_empty()
-                            && !track
-                                .codecs
-                                .iter()
-                                .any(|codec| codec.mime_type.eq_ignore_ascii_case(&mime_type)))
-                    {
-                        return;
-                    }
                     let deferred = self.participants.get_mut(&participant).and_then(|p| {
                         p.deferred_publications
                             .iter_mut()
@@ -256,7 +261,7 @@ impl Room {
                     } else {
                         self.track_media_started(&track_sid, mime_type, layers, now);
                     }
-                } else if track.kind == TrackKind::Audio {
+                } else if kind == TrackKind::Audio {
                     // An audio publication has no observed-RID snapshot, so the authenticated first
                     // packet is the only event that can carry its identity. The mime that event names is
                     // the publication's receiver codec, not the packet's payload type: Go wraps the

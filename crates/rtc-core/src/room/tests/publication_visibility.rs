@@ -1011,7 +1011,7 @@ fn raw_rid_registration_rejects_stale_invalid_and_canceled_publications() {
                 },
                 mime_type: match invalid {
                     4 => "audio/opus",
-                    5 => "video/VP9",
+                    5 => "",
                     _ => "video/VP8",
                 }
                 .into(),
@@ -1222,4 +1222,57 @@ fn no_rid_duplicate_qualities_are_refused_before_publication() {
 fn no_rid_unknown_quality_is_refused_before_publication() {
     use VideoQuality::{High, Low};
     check_no_rid_layers_refused(&[Low, High, VideoQuality::from_i32(99)]);
+}
+
+#[test]
+fn unknown_codec_releases_pending_rid_unless_replacement_is_queued() {
+    use crate::media_api::PublicationRegistration::Pending;
+    for queued in [false, true] {
+        let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+        connected(&mut room, &alice.sid, transport, now);
+        let mut media = video_media(&alice, transport, Pending);
+        media.rids = vec!["f".into()];
+        media.msid_track_id = "webrtc-camera".into();
+        room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+        let p = room.participants.get_mut(&alice.sid).unwrap();
+        let pending = &p.deferred_publications[0];
+        let layers = pending.info.layers.clone();
+        if queued {
+            let request = pending.pending.request.clone();
+            room.handle_request(
+                &alice.sid,
+                alice.generation,
+                SessionRequest::AddTrack(request),
+                now,
+            );
+            assert_eq!(room.participants[&alice.sid].queued["cid"].len(), 1);
+        }
+        room.take_effects();
+        room.handle_media_event(
+            MediaEvent::PublicationRtpRegistered {
+                participant: alice.sid.clone(),
+                transport,
+                track_sid: ack.sid.clone(),
+                mime_type: "video/H265".into(),
+                payload_type: 96,
+                receiver_layers: Some(layers),
+            },
+            now,
+        );
+        let p = &room.participants[&alice.sid];
+        assert_eq!(p.deferred_publications.is_empty(), !queued);
+        assert_eq!(p.is_released_cid("webrtc-camera"), !queued);
+        assert_eq!(
+            room.lifecycle_counters()
+                .publish_outcomes
+                .get(&("VIDEO".into(), "failure"))
+                .copied()
+                .unwrap_or(0),
+            u64::from(!queued)
+        );
+        let effects = room.take_effects();
+        assert_eq!(signals_to(&effects, &alice.sid).iter().any(|event| {
+            matches!(event, SignalEvent::TrackUnpublished { track_sid } if track_sid == &ack.sid)
+        }), !queued);
+    }
 }

@@ -196,6 +196,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_rtcp_nack(&mut out, &st.node_id, &s);
     append_rtx_capped(&mut out, &st.node_id, &s);
     append_track_kinds(&mut out, &st.node_id, &s);
+    append_publish_outcomes(&mut out, &st.node_id, &s.lifecycle);
     append_packet_trailer(&mut out, &st.node_id, &s);
     append_participant_join(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
@@ -770,6 +771,44 @@ fn append_rtx_capped(out: &mut String, node_id: &str, s: &rtc_runtime::api::Node
         ));
     }
     out.push_str("# EOF\n");
+}
+
+fn append_publish_outcomes(
+    out: &mut String,
+    node_id: &str,
+    lifecycle: &rtc_core::room::LifecycleCounters,
+) {
+    if lifecycle.publish_outcomes.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node_id = escape(node_id);
+    let name = "livekit_track_publish_counter";
+    out.push_str(&format!("# HELP {name} \n# TYPE {name} counter\n"));
+    for ((kind, state), count) in &lifecycle.publish_outcomes {
+        out.push_str(&format!(
+            "{name}{{kind=\"{kind}\",node_id=\"{node_id}\",node_type=\"SERVER\",state=\"{state}\"}} {count}\n"
+        ));
+    }
+    out.push_str("# EOF\n");
+}
+
+#[test]
+fn publish_outcomes_keep_go_labels_and_counter_name() {
+    let mut lifecycle = rtc_core::room::LifecycleCounters::default();
+    let mut out = String::from("# EOF\n");
+    append_publish_outcomes(&mut out, "ND", &lifecycle);
+    assert_eq!(out, "# EOF\n");
+    lifecycle
+        .publish_outcomes
+        .insert(("VIDEO".into(), "failure"), 1);
+    append_publish_outcomes(&mut out, "ND", &lifecycle);
+    assert_eq!(out.matches("# EOF").count(), 1);
+    assert!(out.contains(
+        "livekit_track_publish_counter{kind=\"VIDEO\",node_id=\"ND\",node_type=\"SERVER\",state=\"failure\"} 1\n"
+    ));
 }
 
 /// `livekit_track_published_total` and `livekit_track_subscribed_total`, the two `kind`-labelled
