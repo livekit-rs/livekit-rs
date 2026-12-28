@@ -489,6 +489,7 @@ impl MediaEngine {
         down.av1_packet_sequences = Default::default();
         down.one_dd = Default::default();
         down.restart_receiver();
+        crate::receiver_traffic::flush_receiver_history(&mut self.transports, down);
         down.pub_muted = muted;
         down.scorer.set_mime(&mime);
         // Keep SDP, SSRC, RTP clock continuity and bound lifecycle intact; the

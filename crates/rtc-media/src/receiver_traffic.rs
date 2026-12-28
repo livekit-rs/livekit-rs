@@ -8,6 +8,22 @@ use std::{
 };
 use str0m::{MediaTraffic, ReceiveTraffic};
 const INTERVAL: Duration = Duration::from_secs(5);
+
+/// A continuing subscriber SSRC must not answer NACKs from a retired source
+/// after a source restart, receiver rebind or in-place codec switch.
+pub(crate) fn flush_receiver_history(
+    transports: &mut HashMap<TransportId, crate::transport::Transport>,
+    down: &crate::downtrack::DownTrack,
+) {
+    if let (Some(target), Some(mid)) = (down.transport, down.mid)
+        && let Some(t) = transports.get_mut(&target)
+        && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
+    {
+        stream.flush_receiver_restart_history();
+    }
+}
+
+
 #[derive(Default)]
 pub(crate) struct ReceiverTraffic {
     sources: HashMap<(TransportId, u64), Source>,
@@ -102,14 +118,7 @@ impl MediaEngine {
                             d.restart_receiver();
                             d.av1 = Default::default();
                             d.av1_packet_selector.restart();
-                            if let (Some(target), Some(mid)) = (d.transport, d.mid)
-                                && let Some(t) = self.transports.get_mut(&target)
-                            {
-                                let mut direct = t.rtc.direct_api();
-                                if let Some(stream) = direct.stream_tx_by_mid(mid, None) {
-                                    stream.flush_receiver_restart_history();
-                                }
-                            }
+                            flush_receiver_history(&mut self.transports, d);
                         }
                     }
                 }

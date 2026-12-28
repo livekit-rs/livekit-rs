@@ -22,6 +22,14 @@ impl SendQueue {
         }
     }
 
+    /// Keep the pacer's byte and time accounting while retiring the old
+    /// receiver's repair eligibility before any pending packet is polled.
+    pub fn retire_retransmissions(&mut self) {
+        for packet in &mut self.queue {
+            packet.nackable = false;
+        }
+    }
+
     pub fn push(&mut self, mut packet: RtpPacket) {
         // Every incoming packet must be timestamped withe a handle_timeout.
         // This sentinel value indicates it is needed.

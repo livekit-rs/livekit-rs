@@ -1805,7 +1805,11 @@ impl StreamTx {
     /// Flush old receiver retransmission history without resetting this
     /// subscriber's outgoing RTP sequence, clock, crypto or logical binding.
     pub fn flush_receiver_restart_history(&mut self) {
+        // Even without a padding burst, old sequence holes no longer belong
+        // to this receiver. Already paced writes can finish but cannot repopulate RTX.
+        self.primary_barrier = self.last_rtp_write_seq;
         self.primary_gaps.clear();
+        self.send_queue.retire_retransmissions();
         self.clear_retransmissions();
     }
 
@@ -2004,6 +2008,45 @@ mod test {
             );
             assert_eq!(stream.bwe_participating(), enabled);
         }
+    }
+
+    #[test]
+    fn receiver_restart_does_not_recache_paced_packets_or_reopen_old_holes() {
+        let start = Instant::now();
+        let exts = ExtensionMap::standard();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut buf = vec![];
+        let mut stream = nacked_stream(start, Some(MediaKind::Video));
+        let write = |s: &mut StreamTx, seq: u64| {
+            s.write_rtp(
+                RtpWrite::new(96.into(), seq.into(), 90_000, start, vec![0x10u8; 100])
+                    .nackable(true),
+            );
+        };
+        write(&mut stream, 12);
+        stream.send_queue.handle_timeout(start);
+        stream.flush_receiver_restart_history();
+        assert!(stream.resends.is_empty());
+        // The old paced packet can finish, without entering the new repair history.
+        let old = stream
+            .poll_packet(start, &exts, None, codecs.params(), &mut buf)
+            .unwrap();
+        assert_eq!(*old.seq_no, 12);
+        assert!(stream.rtx_cache.last_cached_seq_no().is_none());
+        write(&mut stream, 10);
+        write(&mut stream, 12);
+        assert!(stream.send_queue.is_empty());
+        write(&mut stream, 13);
+        stream.send_queue.handle_timeout(start);
+        buf.clear();
+        let fresh = stream
+            .poll_packet(start, &exts, None, codecs.params(), &mut buf)
+            .unwrap();
+        assert_eq!(*fresh.seq_no, 13);
+        let nack = NackEntry { pid: 9, blp: 15 };
+        stream.handle_nack([nack].into_iter(), start + Duration::from_millis(101));
+        let repairs: Vec<_> = stream.resends.iter().map(|r| *r.seq_no).collect();
+        assert_eq!(repairs, [13]);
     }
 
     #[test]

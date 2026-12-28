@@ -1867,6 +1867,7 @@ impl MediaEngine {
                     for di in &u.subscribers {
                         if let Some(down) = self.downs.get_mut(*di) {
                             down.restart_receiver();
+                            crate::receiver_traffic::flush_receiver_history(&mut self.transports, down);
                         }
                     }
                 }
