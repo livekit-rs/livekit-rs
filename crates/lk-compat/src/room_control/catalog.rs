@@ -43,6 +43,28 @@ pub(super) fn stored_job_value(job: &pb::Job) -> Vec<u8> {
     }
     WireValue::from_message(stored).encode()
 }
+/// The reconcile-ordering clock of each room, in its own hash.
+///
+/// `livekit.Room.version` (field 13) has no producer in the pinned Go server —
+/// neither `roomallocator.go:74-92` nor `proto.CloneOf` in `room.go:1693-1713`
+/// ever sets it — and `redisstore.go:210-253` `ListRooms` unmarshals every
+/// `HVALS rooms` value verbatim into the API response, so a Rust writer of field
+/// 13 leaks an upstream-never-seen field through a Go `ListRooms`. The hash name
+/// is hash-tagged to the `rooms` slot so the room CAS below can still be one
+/// atomic script, and it must never gain a field that is not a room name.
+pub(super) const ROOM_VERSIONS_KEY: &str = "{rooms}:versions";
+/// The durable value of one reconcile fence: `"<unix_micro>:<ticks>"`.
+fn fence_value(version: rtc_core::model::TimedVersion) -> String {
+    format!("{}:{}", version.unix_micro, version.ticks)
+}
+fn parse_fence_value(raw: &[u8]) -> Option<rtc_core::model::TimedVersion> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let (micro, ticks) = text.split_once(':')?;
+    Some(rtc_core::model::TimedVersion {
+        unix_micro: micro.parse().ok()?,
+        ticks: ticks.parse().ok()?,
+    })
+}
 /// The room-identity inputs of one projection commit: which room, its owning
 /// node, and the encoded room hash. Bundling them fixes clippy's
 /// `too_many_arguments` on `commit_projection`.
@@ -50,6 +72,7 @@ struct ProjectionTarget<'a> {
     name: &'a str,
     owner: &'a str,
     raw: &'a [u8],
+    expected: Option<&'a [u8]>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +109,9 @@ pub enum CatalogError {
 pub struct SharedRoom {
     pub room: WireValue<pb::Room>,
     pub internal: Option<WireValue<pb::RoomInternal>>,
+    /// This record's reconcile fence, read from `{rooms}:versions` rather than from
+    /// the room value: Go never writes `Room.version` (see ROOM_VERSIONS_KEY).
+    pub version: Option<rtc_core::model::TimedVersion>,
 }
 pub struct RoomCatalog {
     connection: SharedConnection,
@@ -171,9 +197,15 @@ impl RoomCatalog {
             .arg(name)
             .query_async(&mut c)
             .await?;
+        let version: Option<Vec<u8>> = redis::cmd("HGET")
+            .arg(ROOM_VERSIONS_KEY)
+            .arg(name)
+            .query_async(&mut c)
+            .await?;
         Ok(SharedRoom {
             room: self.decode(&room.ok_or(CatalogError::NotFound)?)?,
             internal: internal.map(|v| self.decode(&v)).transpose()?,
+            version: version.as_deref().and_then(parse_fence_value),
         })
     }
     pub async fn public_room_exists(&self, name: &str) -> Result<bool, CatalogError> {
@@ -214,6 +246,24 @@ impl RoomCatalog {
                 pipeline
                     .cmd("HDEL")
                     .arg("room_internal")
+                    .arg(&room.room.message.name);
+            }
+        }
+        // Go's StoreRoom replaces the whole room value, so whatever the incoming object
+        // does not carry disappears. The fence moves the same way, which is why it needs
+        // its own slot-co-located write here instead of a field of `rooms`.
+        match room.version {
+            Some(version) => {
+                pipeline
+                    .cmd("HSET")
+                    .arg(ROOM_VERSIONS_KEY)
+                    .arg(&room.room.message.name)
+                    .arg(fence_value(version));
+            }
+            None => {
+                pipeline
+                    .cmd("HDEL")
+                    .arg(ROOM_VERSIONS_KEY)
                     .arg(&room.room.message.name);
             }
         }
@@ -427,18 +477,19 @@ impl RoomCatalog {
         if current.message.sid != projection.room.sid.0 {
             return Ok(false);
         }
-        let stored_version = current
-            .message
-            .version
-            .as_ref()
-            .map(|v| (v.unix_micro, v.ticks))
+        // Independent read of the co-located fence hash: the CAS below re-checks the
+        // room bytes and clock, and a lost race only costs a retry of this reconciliation. A
+        // room with no fence field yet is at the origin, like a freshly created one.
+        let expected: Option<Vec<u8>> = redis::cmd("HGET")
+            .arg(ROOM_VERSIONS_KEY)
+            .arg(name)
+            .query_async(&mut c)
+            .await?;
+        let stored_version = expected
+            .as_deref()
+            .and_then(parse_fence_value)
             .unwrap_or_default();
-        if stored_version
-            > (
-                projection.room.version.unix_micro,
-                projection.room.version.ticks,
-            )
-        {
+        if stored_version > projection.room.version {
             return Err(CatalogError::ReconcileConflict);
         }
         // Upstream persists a room only when the object changes: `NewProtoProxy` seeds its
@@ -450,14 +501,18 @@ impl RoomCatalog {
         // object as constructed and only bumps it when the projection differs, so this is
         // exactly that seeding snapshot: fence the generation and commit participant rows, but
         // keep the stored room bytes so a `ListRooms` reader (`roomservice.go:110-129`) of the
-        // untouched record sees what the record holds.
+        // untouched record sees what the record holds. The fence keeps its stored value for the
+        // same reason: this generation has changed nothing yet.
+        let version = if first_snapshot {
+            None
+        } else {
+            Some(fence_value(projection.room.version))
+        };
         let updated = if first_snapshot {
             raw.clone()
         } else {
             let mut updated = convert::room_info_to_proto(&projection.room);
             updated.turn_password = current.message.turn_password.clone();
-            // The catalog's own reconcile ordering; API/wire rooms omit it.
-            updated.version = Some(convert::timed_version_to_proto(&projection.room.version));
             current.with_message(updated).encode()
         };
         if updated.len() > self.max_bytes {
@@ -490,8 +545,10 @@ impl RoomCatalog {
                 name,
                 owner,
                 raw: &raw,
+                expected: expected.as_deref(),
             },
             &updated,
+            version.as_deref(),
             &observed,
             &retired,
             &rows,
@@ -500,15 +557,24 @@ impl RoomCatalog {
     }
     /// The full observed hash is a CAS token too. A newer inline participant
     /// insert/update/delete after local revision validation cannot be erased.
+    ///
+    /// `version` is the fence to store beside the room value; `None` keeps the one
+    /// already stored.
     async fn commit_projection(
         c: &mut ManagedLease<'_>,
         target: ProjectionTarget<'_>,
         updated: &[u8],
+        version: Option<&str>,
         observed: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
         retired: &[String],
         rows: &[ParticipantRow],
     ) -> Result<bool, CatalogError> {
-        let ProjectionTarget { name, owner, raw } = target;
+        let ProjectionTarget {
+            name,
+            owner,
+            raw,
+            expected,
+        } = target;
         // Ownership is a router hash read, not a cross-slot transaction. The
         // upstream cache writes are ordinary per-key operations. Keep the CAS
         // only at each native key's boundary and let reconciliation retry after
@@ -521,7 +587,10 @@ impl RoomCatalog {
         if assigned.as_deref() != Some(owner) {
             return Ok(false);
         }
-        if !Self::replace_room(c, name, raw, updated).await? {
+        // `None` is the `first_snapshot` case: the room value is rewritten with the
+        // bytes that were stored (still a real CAS, so a concurrent writer is
+        // detected) and the fence stays exactly as stored too.
+        if !Self::replace_room(c, name, raw, updated, version, expected).await? {
             return Err(CatalogError::ReconcileConflict);
         }
         // A rehydrated actor does not own participant rows from the former
@@ -575,20 +644,38 @@ impl RoomCatalog {
             .await?;
         Ok(())
     }
+    /// Byte-level CAS of the room value, optionally carrying its reconcile fence in
+    /// the same script. `{rooms}:versions` shares the `rooms` slot, so both writes
+    /// stay one cluster-legal command; an empty fence leaves that field untouched.
     async fn replace_room(
         c: &mut ManagedLease<'_>,
         name: &str,
         raw: &[u8],
         updated: &[u8],
+        version: Option<&str>,
+        expected: Option<&[u8]>,
     ) -> Result<bool, CatalogError> {
-        const SCRIPT: &str = "if redis.call('HGET',KEYS[1],ARGV[1])~=ARGV[2] then return 0 end; redis.call('HSET',KEYS[1],ARGV[1],ARGV[3]); return 1";
+        // A newer projection can advance the clock without changing any public room bytes.
+        const SCRIPT: &str = r"
+            if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+            local prior = redis.call('HGET', KEYS[2], ARGV[1])
+            if ARGV[5] == '0' then
+                if prior then return 0 end
+            elseif prior ~= ARGV[6] then return 0 end
+            redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+            if ARGV[4] ~= '' then redis.call('HSET', KEYS[2], ARGV[1], ARGV[4]) end
+            return 1";
         let changed: i64 = redis::cmd("EVAL")
             .arg(SCRIPT)
-            .arg(1)
+            .arg(2)
             .arg("rooms")
+            .arg(ROOM_VERSIONS_KEY)
             .arg(name)
             .arg(raw)
             .arg(updated)
+            .arg(version.unwrap_or(""))
+            .arg(u8::from(expected.is_some()))
+            .arg(expected.unwrap_or_default())
             .query_async(c)
             .await?;
         Ok(changed == 1)
@@ -600,21 +687,24 @@ impl RoomCatalog {
         room: &pb::Room,
         owner: &str,
     ) -> Result<(), crate::service_bus::rpc::RpcError> {
-        self.publish_owner_fields(room, owner, false).await
+        self.publish_owner_fields(room, owner, None).await
     }
     /// A real room change is what carries the owner's whole object into the record.
+    /// `fence` is the owner's ordering clock for that change: it moves
+    /// `{rooms}:versions`, never the room value.
     pub async fn publish_owner_change(
         &self,
         room: &pb::Room,
         owner: &str,
+        fence: rtc_core::model::TimedVersion,
     ) -> Result<(), crate::service_bus::rpc::RpcError> {
-        self.publish_owner_fields(room, owner, true).await
+        self.publish_owner_fields(room, owner, Some(fence)).await
     }
     async fn publish_owner_fields(
         &self,
         room: &pb::Room,
         owner: &str,
-        advance: bool,
+        fence: Option<rtc_core::model::TimedVersion>,
     ) -> Result<(), crate::service_bus::rpc::RpcError> {
         use crate::service_bus::rpc::RpcError;
         let mut c = self.lease();
@@ -652,25 +742,42 @@ impl RoomCatalog {
             // never pairs fields from two objects. The owner's own newer object moves the field;
             // an older publication keeps the stored bytes, and a retried CreateRoom snapshot only
             // fences the generation whose policy the allocator already stored. Unknown wire fields
-            // survive either way through the overlay.
-            let version = |room: &pb::Room| {
-                room.version
-                    .as_ref()
-                    .map(|v| (v.unix_micro, v.ticks))
-                    .unwrap_or_default()
-            };
-            let next = if advance && version(room) >= version(&current.message) {
-                room.clone()
-            } else {
-                current.message.clone()
+            // survive either way through the overlay. A publication that does move the record is
+            // the one that also moves the fence in `{rooms}:versions`, in the same script.
+            let expected: Option<Vec<u8>> = redis::cmd("HGET")
+                .arg(ROOM_VERSIONS_KEY)
+                .arg(&room.name)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| RpcError::new("unknown", e.to_string()))?;
+            let stored_version = expected
+                .as_deref()
+                .and_then(parse_fence_value)
+                .unwrap_or_default();
+            let (next, version) = match fence {
+                Some(fence) if fence >= stored_version => {
+                    let mut next = room.clone();
+                    // Field 13 is not this record's to write: the fence travels in
+                    // `{rooms}:versions`, so a Go `ListRooms` never sees it.
+                    next.version = None;
+                    (next, Some(fence_value(fence)))
+                }
+                _ => (current.message.clone(), None),
             };
             let updated = current.with_message(next).encode();
             if updated.len() > self.max_bytes {
                 return Err(RpcError::from(CatalogError::Size(self.max_bytes)));
             }
-            if Self::replace_room(&mut c, &room.name, &raw, &updated)
-                .await
-                .map_err(RpcError::from)?
+            if Self::replace_room(
+                &mut c,
+                &room.name,
+                &raw,
+                &updated,
+                version.as_deref(),
+                expected.as_deref(),
+            )
+            .await
+            .map_err(RpcError::from)?
             {
                 return Ok(());
             }
@@ -767,6 +874,7 @@ impl RoomCatalog {
         // do not invent a multi-key transaction RedisCluster cannot execute.
         for key in [
             "room_internal".to_owned(),
+            ROOM_VERSIONS_KEY.to_owned(),
             format!("room_participants:{name}"),
             format!("{AGENT_DISPATCH_PREFIX}{name}"),
             format!("{AGENT_JOB_PREFIX}{name}"),
@@ -784,7 +892,9 @@ impl RoomCatalog {
             if replacement || assigned.as_deref() != Some(owner) {
                 return Ok(false);
             }
-            let _: usize = if key == "room_internal" {
+            // `room_internal` and the fence hash are shared by every room, so only
+            // this room's field retires; the rest are one key per room.
+            let _: usize = if key == "room_internal" || key == ROOM_VERSIONS_KEY {
                 redis::cmd("HDEL")
                     .arg(&key)
                     .arg(name)
@@ -916,6 +1026,10 @@ impl RoomAllocator {
                             ..Default::default()
                         }),
                         internal: Some(WireValue::from_message(internal)),
+                        // A reserved room has no ordering yet: `roomallocator.go:74-92`
+                        // builds its `livekit.Room` without a Version, and `store` keeps
+                        // the fence hash free of this name to match.
+                        version: None,
                     },
                     true,
                 )
@@ -1182,7 +1296,6 @@ fn redis_message(value: &redis::RedisError) -> String {
         _ => value.to_string(),
     }
 }
-
 #[cfg(test)]
 mod default_internal_fill_tests {
     use super::*;
@@ -1270,6 +1383,7 @@ mod default_internal_fill_tests {
                 ..Default::default()
             }),
             internal: Some(WireValue::from_message(internal)),
+            version: None,
         };
         let policy = runtime_config(&shared);
         assert_eq!(

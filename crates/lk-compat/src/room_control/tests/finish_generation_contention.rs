@@ -129,7 +129,10 @@ async fn a_store_that_lands_during_the_retirement_is_retried_and_the_room_still_
         .unwrap();
     let mut moved = catalog.load(&room).await.unwrap().room.message;
     moved.metadata = "bp-terminal-store".into();
-    catalog.publish_owner_change(&moved, &node).await.unwrap();
+    catalog
+        .publish_owner_change(&moved, &node, rtc_core::model::TimedVersion::now())
+        .await
+        .unwrap();
     assert_eq!(
         catalog.load(&room).await.unwrap().room.message.metadata,
         "bp-terminal-store",

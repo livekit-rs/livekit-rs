@@ -672,13 +672,17 @@ impl RoomControl {
                 policy.automatic_recording = Some(resolved);
             }
         }
+        let mut adopted = convert::room_info_from_proto(&shared.room.message);
+        // A rehydrated owner continues from the fence the record actually holds, which
+        // lives beside the room value rather than in `Room.version`.
+        adopted.version = shared.version.unwrap_or_default();
         let lease = self
             .state
             .manager
             .create_room_lease_from_catalog(
                 self.state.room_key(&shared.room.message.name),
                 rtc_runtime::CreateRoomOptions { config: policy },
-                convert::room_info_from_proto(&shared.room.message),
+                adopted,
             )
             .await
             .map_err(api)?;
@@ -855,22 +859,21 @@ impl RoomControl {
                                         .await
                                         .map_err(RpcError::from)?;
                                     let mut result = convert::room_info_to_proto(&updated);
-                                    result.version =
-                                        Some(convert::timed_version_to_proto(&updated.version));
                                     result.turn_password = stored.room.message.turn_password;
                                     // The reply is the live object and so is the durable value:
                                     // upstream stores `room.ToProto()` whole
-                                    // (`roommanager.go:715`, `redisstore.go:134-140`), so the
-                                    // version above is what the guard compares against.
+                                    // (`roommanager.go:715`, `redisstore.go:134-140`). The owner's
+                                    // clock moves the fence beside the record, never field 13
+                                    // inside it, so nothing is stripped back off the reply.
                                     control
                                         .allocator
                                         .catalog
                                         .publish_owner_change(
                                             &result,
                                             &control.node.lock().await.message.id,
+                                            updated.version,
                                         )
                                         .await?;
-                                    result.version = None;
                                     Ok(result)
                                 })
                                 .await
@@ -1047,13 +1050,10 @@ impl RoomControl {
                 .await
                 .map_err(RpcError::from)?
                 .into_iter()
-                .map(|r| {
-                    // The catalog stores a reconcile-ordering TimedVersion that the Go server
-                    // never writes into livekit.Room, so it stays off the wire (catalog.rs:352).
-                    let mut room = r.message;
-                    room.version = None;
-                    room
-                })
+                // Go returns what the record holds: `redisstore.go:210-253` unmarshals every
+                // `HVALS rooms` value and `roomservice.go:134-158` puts it on the response
+                // untouched, so no field is filtered here. Rust writes none of them itself.
+                .map(|r| r.message)
                 .collect(),
         })
     }

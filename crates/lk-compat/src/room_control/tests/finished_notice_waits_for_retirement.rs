@@ -290,7 +290,10 @@ async fn a_retirement_that_retries_its_compare_and_delete_publishes_one_notice()
     // deletes the value that moved, so this generation retires on its second attempt.
     let mut moved = catalog.load(&room).await.unwrap().room.message;
     moved.metadata = "bu-terminal-store".into();
-    catalog.publish_owner_change(&moved, &node).await.unwrap();
+    catalog
+        .publish_owner_change(&moved, &node, rtc_core::model::TimedVersion::now())
+        .await
+        .unwrap();
     gate.release.add_permits(1);
 
     assert!(

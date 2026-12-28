@@ -8,7 +8,7 @@
 //! db-indexed URL on loopback plus the opt-in flag, then proves the selected
 //! database is empty before writing anything.
 
-use super::catalog::{RoomAllocator, SharedRoom};
+use super::catalog::{ROOM_VERSIONS_KEY, RoomAllocator, SharedRoom};
 use super::registry::{ROOM_LOCK_PREFIX, ROOM_NODE_KEY, RedisRegistry};
 use super::selector;
 use crate::room_control::registry::NODES_KEY;
@@ -353,6 +353,7 @@ async fn create_room_writes_the_exact_go_key_layout_and_expires_the_creation_loc
     let bare = SharedRoom {
         room: created.0.room.clone(),
         internal: None,
+        version: created.0.version,
     };
     allocator.catalog.store(&bare).await.unwrap();
     let still: Option<Vec<u8>> = redis::cmd("HGET")
@@ -371,6 +372,63 @@ async fn create_room_writes_the_exact_go_key_layout_and_expires_the_creation_loc
     assert!(
         gone.is_none(),
         "StoreRoom(nil internal) must HDEL room_internal"
+    );
+
+    // `livekit.Room.version` (field 13) has no producer in the pinned Go server:
+    // `roomallocator.go:74-92` builds the reserved object without it and
+    // `room.go:1693-1713` clones it unchanged. Because `redisstore.go:210-253`
+    // unmarshals each stored value verbatim and `roomservice.go:134-158` returns it,
+    // a Rust writer of field 13 would surface through a Go `ListRooms`. So the record
+    // stays free of it, and the reconcile fence lives in its own hash instead.
+    let fenced = SharedRoom {
+        version: Some(rtc_core::model::TimedVersion {
+            unix_micro: 4242,
+            ticks: 7,
+        }),
+        ..created.0.clone()
+    };
+    allocator.catalog.store(&fenced).await.unwrap();
+    let raw: Option<Vec<u8>> = redis::cmd("HGET")
+        .arg("rooms")
+        .arg("layout-room")
+        .query_async(&mut probe)
+        .await
+        .unwrap();
+    assert!(
+        pb::Room::decode(raw.expect("room value").as_slice())
+            .unwrap()
+            .version
+            .is_none(),
+        "the ordering clock must not be written into the room value"
+    );
+    let fence: Option<String> = redis::cmd("HGET")
+        .arg(ROOM_VERSIONS_KEY)
+        .arg("layout-room")
+        .query_async(&mut probe)
+        .await
+        .unwrap();
+    assert_eq!(
+        fence.as_deref(),
+        Some("4242:7"),
+        "the fence is stored beside the record, keyed by room name"
+    );
+    assert_eq!(
+        allocator.catalog.load("layout-room").await.unwrap().version,
+        fenced.version,
+        "a rehydrated owner reads the fence back"
+    );
+    // A whole-record store that carries no fence replaces the durable value, the way
+    // Go's single `HSET` of the marshalled object would replace an in-band one.
+    allocator.catalog.store(&bare).await.unwrap();
+    let cleared: Option<String> = redis::cmd("HGET")
+        .arg(ROOM_VERSIONS_KEY)
+        .arg("layout-room")
+        .query_async(&mut probe)
+        .await
+        .unwrap();
+    assert!(
+        cleared.is_none(),
+        "StoreRoom of a fence-less record must retire the fence field"
     );
 
     // ListRooms names branch uses HMGet and skips missing fields

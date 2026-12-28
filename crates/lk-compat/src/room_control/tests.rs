@@ -1381,6 +1381,7 @@ mod finish_generation_contention;
 mod idle_cohort_retirement;
 
 mod finished_notice_waits_for_retirement;
+mod room_version_fence;
 
 #[tokio::test]
 #[ignore = "requires coordinator-owned CLUSTER_CONTROL_REDIS_URL; real initial store conflict and request-pump admission"]

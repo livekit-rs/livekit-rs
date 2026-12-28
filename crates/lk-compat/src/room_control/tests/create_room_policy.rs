@@ -547,6 +547,7 @@ async fn public_create_room_carries_both_egress_shapes_and_clears_their_siblings
                         ..Default::default()
                     }),
                     internal: Some(WireValue::from_message(seed)),
+                    version: None,
                 })
                 .await
                 .unwrap();
@@ -953,6 +954,7 @@ async fn public_create_room_rehydration_falls_back_to_the_configured_timeouts() 
                 }),
                 ..Default::default()
             })),
+            version: None,
         })
         .await
         .unwrap();
@@ -1097,6 +1099,7 @@ async fn public_create_room_does_not_invent_a_millisecond_creation_time() {
                 ..Default::default()
             }),
             internal: None,
+            version: None,
         };
     let ago = rtc_core::util::unix_ms() / 1000 - 60;
     let name = rtc_core::ids::new_sid("seconds-only-");
@@ -1249,6 +1252,7 @@ async fn public_create_room_defers_the_repaired_record_to_a_room_change() {
                 }),
                 ..Default::default()
             })),
+            version: None,
         })
         .await
         .unwrap();
@@ -1419,6 +1423,7 @@ async fn public_create_room_cross_node_reads_are_whole_snapshots() {
                     ..Default::default()
                 }),
                 internal: None,
+                version: None,
             })
             .await
             .unwrap();
