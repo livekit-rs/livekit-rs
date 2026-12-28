@@ -3991,6 +3991,46 @@ fn data_track_handle_exhaustion_preserves_existing_routes_and_never_wraps() {
 }
 
 #[test]
+fn data_track_self_subscription_requires_explicit_request_and_forwards() {
+    let (mut room, now) = room();
+    let mut join = params("publisher", 17, true);
+    join.auto_subscribe_data_track = true;
+    let publisher = room.join(join, now).unwrap();
+    let sid = &publisher.sid;
+    activate_data_participant(&mut room, sid, now);
+    room.handle_request(
+        sid,
+        publisher.generation,
+        SessionRequest::PublishDataTrack(data_publish(500, "position")),
+        now,
+    );
+    let track = room.participants[sid].info.data_tracks[0].sid.clone();
+    assert!(!room.participants[sid].data_subscriptions.contains_key(&track));
+    room.handle_request(
+        sid,
+        publisher.generation,
+        SessionRequest::DataSubscription(vec![DataTrackSubscriptionUpdate {
+            track_sid: track.clone(),
+            subscribe: true,
+            target_fps: None,
+        }]),
+        now,
+    );
+    let handle = room.participants[sid].data_subscriptions[&track]
+        .handle
+        .unwrap();
+    assert!(room.data_track_wants(&track));
+    room.take_effects();
+    let mut expected = data_packet(500);
+    room.data_received(sid, DataKind::Lossy, "_data_track", &expected);
+    expected[2..4].copy_from_slice(&handle.to_be_bytes());
+    assert!(room.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::Media(MediaCommand::SendDataTrack { to, payload }) if to == sid && payload == &expected
+    )));
+}
+
+#[test]
 fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();

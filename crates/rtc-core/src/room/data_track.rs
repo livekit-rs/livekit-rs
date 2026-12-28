@@ -351,7 +351,9 @@ impl Room {
             let permission = publisher.as_ref().and_then(|sid| {
                 let sp = self.participants.get(&subscriber)?;
                 let pp = self.participants.get(sid)?;
-                if sid == &subscriber || !sp.info.permission.can_subscribe
+                // Only automatic subscriptions exclude the publisher. Explicit
+                // requests use the same permission checks as any other subscriber.
+                if !sp.info.permission.can_subscribe
                     || sp.is_disconnected() || pp.is_disconnected()
                 {
                     return None;
@@ -433,10 +435,9 @@ impl Room {
     /// `mediatrack.go:216` for media and from tests for data, so no data track ever moves it there.
     /// No activity gate belongs here either -- the reference reports demand for a subscriber that never
     /// reached ACTIVE, because `subscribedTracks` records the binding, not the state.
-    pub(super) fn data_track_wants(&self, publisher: &ParticipantSid, track: &TrackSid) -> bool {
-        self.participants.iter().any(|(subscriber, p)| {
-            subscriber != publisher
-                && !p.is_disconnected()
+    pub(super) fn data_track_wants(&self, track: &TrackSid) -> bool {
+        self.participants.values().any(|p| {
+            !p.is_disconnected()
                 && p.data_subscriptions
                     .get(track)
                     .is_some_and(|s| s.handle.is_some())
@@ -475,7 +476,7 @@ impl Room {
     /// Go `DataTrack.StartDemandUpdates` (`:205-211`): arm reporting for a handle and make the first
     /// report whatever demand currently is.
     fn start_data_demand(&mut self, publisher: &ParticipantSid, track: &TrackSid, pub_handle: u32) {
-        let wants = self.data_track_wants(publisher, track);
+        let wants = self.data_track_wants(track);
         if let Some(p) = self.participants.get_mut(publisher) {
             p.data_track_demand.insert(
                 track.clone(),
@@ -501,7 +502,7 @@ impl Room {
         else {
             return;
         };
-        if self.data_track_wants(publisher, track) {
+        if self.data_track_wants(track) {
             // `:249` stops the countdown whether or not a report follows.
             if let Some(p) = self.participants.get_mut(publisher)
                 && let Some(demand) = p.data_track_demand.get_mut(track)
@@ -612,8 +613,7 @@ impl Room {
             .participants
             .iter()
             .filter(|(subscriber, p)| {
-                *subscriber != sid
-                    && p.is_active()
+                p.is_active()
                     && p.info.permission.can_subscribe
                     // Membership of a Go DataTrack's subscribedTracks is what gates
                     // forwarding, and an exempt subscriber is never revoked from it.

@@ -606,7 +606,7 @@ impl Room {
             }
         }
         for (publisher, track) in demand_off {
-            if !self.data_track_wants(&publisher, &track) {
+            if !self.data_track_wants(&track) {
                 self.report_data_demand(&publisher, &track, false);
             }
         }
