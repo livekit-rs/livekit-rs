@@ -959,7 +959,7 @@ impl Transport {
     /// adaptive protection with the current RTT and the forwarded layer's dimensions
     /// (`pkg/sfu/downtrack.go:2192-2205`); the overhead is what triggers the allocation pass
     /// (`downtrack_fec.go:112-118`).
-    pub(crate) fn drain_fec_reports(&mut self, mut dims: impl FnMut(u32) -> (u32, u32)) -> bool {
+    pub(crate) fn drain_fec_reports(&mut self, mut dims: impl FnMut(Mid) -> (u32, u32)) -> bool {
         let reports = self.rtc.take_receiver_report_counters();
         if reports.is_empty() {
             return false;
@@ -972,7 +972,7 @@ impl Transport {
             let Some(flow) = self.fec_send.get_mut(&media) else {
                 continue;
             };
-            let (width, height) = dims(*media);
+            let (width, height) = dims(report.mid);
             if flow.on_receiver_report(
                 report.extended_highest,
                 report.cumulative_lost,

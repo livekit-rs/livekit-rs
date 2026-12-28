@@ -818,6 +818,7 @@ impl MediaEngine {
             transports,
             ups,
             downs,
+            down_by_mid,
             ..
         } = self;
         let Some(t) = transports.get_mut(&tid) else {
@@ -826,25 +827,10 @@ impl MediaEngine {
         if t.fec_send.is_empty() {
             return;
         }
-        // The flow is keyed by the media SSRC str0m sends with, so the down track is found through
-        // the bound sender rather than by `mid` alone.
-        let mut bound: Vec<(u32, usize)> = Vec::new();
-        {
-            let mut direct = t.rtc.direct_api();
-            for (di, d) in downs.iter() {
-                if d.transport != Some(tid) || !d.is_video() {
-                    continue;
-                }
-                let Some(mid) = d.mid else {
-                    continue;
-                };
-                if let Some(stream) = direct.stream_tx_by_mid(mid, None) {
-                    bound.push((*stream.ssrc(), di));
-                }
-            }
-        }
-        let dims = |media: u32| -> (u32, u32) {
-            let Some(&(_, di)) = bound.iter().find(|(ssrc, _)| *ssrc == media) else {
+        // str0m resolves each media SSRC to its sender MID before queuing the report.
+        // Look up dimensions only for a report with a matching repair flow.
+        let dims = |mid| -> (u32, u32) {
+            let Some(&di) = down_by_mid.get(&(tid, mid)) else {
                 return (0, 0);
             };
             let Some(d) = downs.get(di) else {
