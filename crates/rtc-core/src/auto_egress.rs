@@ -326,7 +326,8 @@ pub enum RecordingLaunch {
 }
 struct Publisher {
     sid: ParticipantSid,
-    // Only live publications need duplicate-event suppression.
+    // room.go:1189-1195,1495 retains every attempted SID until participant
+    // removal. Neither worker failure nor unpublish permits another attempt.
     tracks: HashSet<TrackSid>,
 }
 /// Exactly one room generation owns this object; never a name-only global map.
@@ -439,23 +440,6 @@ impl RecordingLifecycle {
         }
         actions
     }
-    /// Go starts a track job for each publication, while the participant job
-    /// survives unpublish. A delayed event must not affect a replacement SID.
-    pub fn unpublished(
-        &mut self,
-        room_sid: &RoomSid,
-        identity: &Identity,
-        sid: &ParticipantSid,
-        track_sid: &TrackSid,
-    ) {
-        if room_sid == &self.room_sid
-            && let Some(p) = self.publishers.get_mut(identity)
-            && &p.sid == sid
-        {
-            p.tracks.remove(track_sid);
-        }
-    }
-
     /// `duplicate_identity` is Go's `reason == ParticipantCloseReasonDuplicateIdentity`: the
     /// identity stays in the room under a new session, so its running participant job keeps the
     /// memo. Every other delete clears it, and a stale leave deletes nothing at all
@@ -585,24 +569,6 @@ mod tests {
             .is_empty()
         );
     }
-    #[test]
-    fn unpublish_releases_only_the_current_track_attempt() {
-        let (room, id, sid) = ids();
-        let mut life = RecordingLifecycle::new(room.clone(), policy());
-        life.registered(&room, id.clone(), sid.clone());
-        let track = TrackSid::from("TR_audio");
-        let publish = |life: &mut RecordingLifecycle| {
-            life.published(&room, &id, &sid, ParticipantKind::Standard, track.clone(), true)
-        };
-        assert_eq!(publish(&mut life).len(), 2);
-        life.unpublished(&"RM_other".into(), &id, &sid, &track);
-        life.unpublished(&room, &id, &"PA_other".into(), &track);
-        assert!(publish(&mut life).is_empty());
-        life.unpublished(&room, &id, &sid, &track);
-        assert!(life.publishers[&id].tracks.is_empty());
-        assert!(matches!(publish(&mut life).as_slice(), [RecordingLaunch::Track { .. }]));
-    }
-
     #[test]
     fn replacement_and_stale_leave_are_sid_fenced_not_name_only() {
         let (room, id, old) = ids();

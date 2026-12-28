@@ -1444,20 +1444,6 @@ impl RoomTask {
                             self.launch_agent_targets(None, Some(participant.clone()), 1);
                         }
                     }
-                    EngineEvent::TrackUnpublished {
-                        room,
-                        participant,
-                        track,
-                    } => {
-                        if let Some(recording) = self.recording.as_mut() {
-                            recording.unpublished(
-                                &room.sid,
-                                &participant.identity,
-                                &participant.sid,
-                                &track.sid,
-                            );
-                        }
-                    }
                     EngineEvent::ParticipantLeft {
                         participant,
                         reason,
@@ -4210,6 +4196,23 @@ mod automatic_recording_owner_tests {
         assert_eq!(actions.iter().filter(|a|matches!(a,RecordingLaunch::Track{participant_sid,..}if participant_sid==&joined.participant_sid)).count(),1);
         task.room.handle_media_event(media, now);
         task.settle(now);
+        // Go retains launchedTrackEgresses until RemoveParticipant, even
+        // after unpublish or a worker failure. Replay the same track SID.
+        let participant = task.room.get_participant(&joined.identity).unwrap();
+        let track = participant.tracks[0].clone();
+        let room = task.room.info();
+        task.execute(
+            Effect::Event(EngineEvent::TrackUnpublished {
+                room: room.clone(),
+                participant: participant.clone(),
+                track: track.clone(),
+            }),
+            now,
+        );
+        task.execute(
+            Effect::Event(EngineEvent::TrackPublished { room, participant, track }),
+            now,
+        );
         executor.drain().await;
         assert!(
             received.try_recv().is_err(),
