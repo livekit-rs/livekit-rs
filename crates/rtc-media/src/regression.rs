@@ -169,10 +169,21 @@ fn offer(
     now: Instant,
     edit: impl FnOnce(&mut str0m::change::SdpApi<'_>),
 ) -> Vec<MediaEvent> {
+    offer_with_sdp(engine, client, tid, now, edit, |sdp| sdp)
+}
+
+fn offer_with_sdp(
+    engine: &mut MediaEngine,
+    client: &mut Rtc,
+    tid: TransportId,
+    now: Instant,
+    edit: impl FnOnce(&mut str0m::change::SdpApi<'_>),
+    rewrite: impl FnOnce(String) -> String,
+) -> Vec<MediaEvent> {
     let mut change = client.sdp_api();
     edit(&mut change);
     let (offer, pending) = change.apply().unwrap();
-    engine.on_remote_description(tid, SdpType::Offer, offer.to_sdp_string(), 1, now);
+    engine.on_remote_description(tid, SdpType::Offer, rewrite(offer.to_sdp_string()), 1, now);
     let mut events = vec![];
     engine.drain_events(&mut events);
     let answer = events
@@ -3285,7 +3296,7 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
     use str0m::net::{Protocol, Receive};
     use str0m::{Candidate, Input, Output};
 
-    for enabled in [false, true] {
+    for (enabled, wildcard) in [(false, false), (true, false), (false, true), (true, true)] {
         let start = Instant::now();
         let mut e = engine(start);
         e.cfg.enabled_codecs.push(CodecSpec {
@@ -3314,8 +3325,14 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
         }
         let mut peer = builder.build(start);
         peer.add_local_candidate(Candidate::host(client, "udp").unwrap());
-        let mid = published_mid(&offer(&mut e, &mut peer, tid, start, |change| {
+        let mid = published_mid(&offer_with_sdp(&mut e, &mut peer, tid, start, |change| {
             change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        }, |sdp| {
+            if wildcard {
+                sdp.replace("a=rtcp-fb:96 nack", "a=rtcp-fb:* nack")
+            } else {
+                sdp
+            }
         }));
         e.bind_track(tid, &mid.to_string(), TrackSid::from("TR_vp8_nack"), start);
         let mut dropped = None;

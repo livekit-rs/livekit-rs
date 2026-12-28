@@ -1372,13 +1372,24 @@ fn update_media(
         .collect();
     // Generic NACK and RTX are independent. A PLI-only feedback line
     // does not authorize packet retransmission.
-    media.video_nack_pts = pts.iter().copied().filter(|pt| {
-        config.params().iter().any(|p| {
-            p.pt() == *pt && p.spec().codec.is_video() && p.fb_nack()
-        }) && m.attrs.iter().any(|a| matches!(a,
-            MediaAttribute::RtcpFb { pt: target, value } if target == pt && value == "nack"
-        ))
-    }).collect();
+    // The SDP parser retains non-numeric feedback targets as raw attributes.
+    // A wildcard applies only to the payload types on this media section.
+    let wildcard_nack = m.attrs.iter().any(|a| {
+        matches!(a, MediaAttribute::Unused(line) if line.trim_end() == "rtcp-fb:* nack")
+    });
+    media.video_nack_pts = pts
+        .iter()
+        .copied()
+        .filter(|pt| {
+            let local_nack = config.params().iter().any(|p| {
+                p.pt() == *pt && p.spec().codec.is_video() && p.fb_nack()
+            });
+            local_nack && (wildcard_nack || m.attrs.iter().any(|a| {
+                matches!(a, MediaAttribute::RtcpFb { pt: target, value }
+                    if target == pt && value.trim_end() == "nack")
+            }))
+        })
+        .collect();
     media.set_remote_pts(pts);
 
     let mut remote_extmap = ExtensionMap::empty();
