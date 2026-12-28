@@ -667,24 +667,16 @@ async fn private_routes_require_exact_endpoint_grant_and_never_video_agent() {
     );
 }
 #[tokio::test]
-async fn query_credentials_authenticate_the_private_route_and_never_reach_worker_http() {
+async fn authenticated_worker_receives_the_original_query_without_reencoding() {
     let state = fixture();
     let mut streams = install(&state, "AW_query_token", &request(false, "/who"));
     let reg = state.registry.endpoints.scope("key", "worker", "")[0].clone();
     let app = routes(state);
     let token = token("worker", "", true);
-    for (query, expected) in [
-        (
-            format!("access_token={token}&x=1&&b=%2F&access_token=duplicate&&x=%2f"),
-            "/who?x=1&&b=%2F&&x=%2f",
-        ),
-        (
-            format!(
-                "acc%65ss_token={token}&bad%ZZ=raw+value&access_token=%ZZ&Access_token=app&access_token"
-            ),
-            "/who?bad%ZZ=raw+value&Access_token=app",
-        ),
-        (format!("access_token={token}"), "/who"),
+    for query in [
+        format!("access_token={token}&x=1&&b=%2F&access_token=duplicate&&x=%2f"),
+        format!("acc%65ss_token={token}&bad%ZZ=raw+value&access_token=%ZZ&Access_token=app&access_token"),
+        format!("access_token={token}"),
     ] {
         let request = Request::builder()
             .uri(format!("/agents/worker/_/who?{query}"))
@@ -699,12 +691,7 @@ async fn query_credentials_authenticate_the_private_route_and_never_reach_worker
             let mut read = BufReader::new(&mut stream);
             let mut first = String::new();
             read.read_line(&mut first).await.unwrap();
-            // Do not print any credential into a before-fix failure receipt.
-            assert!(
-                !first.contains(&token),
-                "worker received a signed node credential"
-            );
-            assert_eq!(first, format!("GET {expected} HTTP/1.1\r\n"));
+            assert!(first == format!("GET /who?{query} HTTP/1.1\r\n"));
             loop {
                 let mut line = String::new();
                 assert_ne!(read.read_line(&mut line).await.unwrap(), 0);
@@ -746,6 +733,8 @@ async fn actual_http_exchange_preserves_encoded_target_and_streams_both_directio
         rx.recv().await.map(|v| (v, rx))
     }));
     let app = routes(s.clone());
+    let auth = token("worker", "", true);
+    let expected_auth = format!("Bearer {auth}");
     let client = tokio::spawn(async move {
         app.oneshot(
             Request::builder()
@@ -753,10 +742,7 @@ async fn actual_http_exchange_preserves_encoded_target_and_streams_both_directio
                 .uri("/agents/worker/_/echo/a%2Fb?q=%3F")
                 .header("host", "example.test")
                 .header("x-lk-completion", "forged")
-                .header(
-                    "authorization",
-                    format!("Bearer {}", token("worker", "", true)),
-                )
+                .header("authorization", format!("Bearer {auth}"))
                 .body(body)
                 .unwrap(),
         )
@@ -775,16 +761,31 @@ async fn actual_http_exchange_preserves_encoded_target_and_streams_both_directio
         read.read_line(&mut first).await.unwrap();
         assert_eq!(first, "POST /echo/a%2Fb?q=%3F HTTP/1.1\r\n");
         let mut headers = String::new();
+        let mut raw = String::new();
         loop {
             let mut line = String::new();
             read.read_line(&mut line).await.unwrap();
             if line == "\r\n" {
                 break;
             }
+            raw.push_str(&line);
             headers.push_str(&line.to_ascii_lowercase());
         }
-        assert!(!headers.contains("authorization:"));
+        // `attempt.requestHeader` (attempt.go:106-110) sends the caller's credential to the worker as
+        // given -- the node's verdict travels in the preamble -- while `x-lk-*` stays reserved.
+        let forwarded = raw
+            .lines()
+            .find(|l| {
+                l.split_once(':')
+                    .map(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .unwrap_or(false)
+            })
+            .map(|l| l.split_once(':').unwrap().1.trim().to_string());
+        assert_eq!(forwarded.as_deref(), Some(expected_auth.as_str()), "{raw}");
         assert!(!headers.contains("x-lk-completion:"));
+        // `BuildRequestHead` writes exactly one framing line, and a streamed body is chunked.
+        assert!(headers.contains("transfer-encoding: chunked\r\n"), "{raw}");
+        assert!(!headers.contains("content-length:"), "{raw}");
         let mut chunk = String::new();
         read.read_line(&mut chunk).await.unwrap();
         assert_eq!(usize::from_str_radix(chunk.trim(), 16).unwrap(), 5);
@@ -1023,6 +1024,191 @@ async fn informational_head_limit_and_bad_final_status_are_gateway_errors() {
         assert_eq!(response.status(), expected);
         drop(response);
         settled(&reg).await;
+    }
+}
+
+#[tokio::test]
+async fn proxied_head_matches_what_go_serializes_for_the_worker() {
+    // `attempt.requestHeader` (attempt.go:106-129) is the worker-visible contract: hop-by-hop fields
+    // named in attempt.go:338-341 (which excludes `Proxy-Connection`) and the reserved `x-lk-*`
+    // namespace drop out, everything else -- including the caller's bearer token -- travels as sent,
+    // and `BuildRequestHead` writes the single framing line (`exchange.go:186-192`).
+    let s = fixture();
+    let mut incoming = install(&s, "AW_headshape", &request(true, "/h"));
+    let reg = s.registry.endpoints.scope("key", "worker", "")[0].clone();
+    let bearer = token("worker", "", true);
+    let client = tokio::spawn(
+        routes(s).oneshot(
+            Request::builder()
+                .uri("/agents/worker/_/h")
+                .method("GET")
+                .header("authorization", format!("Bearer {bearer}"))
+                .extension(axum::extract::ConnectInfo("127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap()))
+                .header("x-forwarded-for", "192.0.2.1")
+                .header("x-forwarded-for", "192.0.2.2")
+                .header("accept", "application/json")
+                .header("proxy-connection", "keep-alive")
+                .header("connection", "close, x-drop-me")
+                .header("keep-alive", "timeout=5")
+                .header("te", "trailers")
+                .header("upgrade", "websocket")
+                .header("x-lk-completion", "truncated")
+                .header("x-request-id", "RID_client_chosen")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    );
+    let mut worker = incoming.recv().await.unwrap();
+    assert!(preamble(&mut worker).await.authorized);
+    let mut read = BufReader::new(&mut worker);
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(read.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    let names: Vec<_> = lines[1..]
+        .iter()
+        .map(|l| l.split_once(':').unwrap().0.to_lowercase())
+        .collect();
+    assert_eq!(lines[0], "GET /h HTTP/1.1");
+    for expected in [
+        "accept",
+        "content-length",
+        "authorization",
+        "proxy-connection",
+        "x-request-id",
+    ] {
+        assert!(names.iter().any(|n| n == expected), "{names:?}");
+    }
+    for refused in [
+        "connection",
+        "keep-alive",
+        "te",
+        "upgrade",
+        "x-drop-me",
+        "x-lk-completion",
+    ] {
+        assert!(
+            !names.iter().any(|n| n == refused),
+            "{refused} must not reach the worker: {names:?}"
+        );
+    }
+    let value = |name: &str| {
+        lines[1..]
+            .iter()
+            .find(|l| l.split_once(':').unwrap().0.eq_ignore_ascii_case(name))
+            .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+    };
+    // Go's `bodyLength` resolves a bodyless request to 0, and it never rewrites the caller's token or id.
+    assert_eq!(value("x-forwarded-for").as_deref(), Some("192.0.2.1, 192.0.2.2, 127.0.0.1"));
+    assert_eq!(value("content-length").as_deref(), Some("0"));
+    assert_eq!(
+        value("authorization").as_deref(),
+        Some(&*format!("Bearer {bearer}"))
+    );
+    assert_eq!(value("x-request-id").as_deref(), Some("RID_client_chosen"));
+    worker
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .unwrap();
+    assert_eq!(client.await.unwrap().unwrap().status(), StatusCode::OK);
+    settled(&reg).await;
+}
+
+#[tokio::test]
+async fn absent_request_id_stays_in_the_preamble_and_the_gate_bounds_the_serialized_head() {
+    // `requestID` (attempt.go:258-270) generates an id for the preamble only; injecting it as a header
+    // both leaked a node-chosen value the caller never sent and inflated the head the 1 MiB gate counts.
+    let s = fixture();
+    let mut incoming = install(&s, "AW_noid", &request(true, "/h"));
+    let reg = s.registry.endpoints.scope("key", "worker", "")[0].clone();
+    let client = tokio::spawn(
+        routes(s).oneshot(
+            Request::builder()
+                .uri("/agents/worker/_/h")
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    );
+    let mut worker = incoming.recv().await.unwrap();
+    assert!(!preamble(&mut worker).await.request_id.is_empty());
+    let mut read = BufReader::new(&mut worker);
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(read.read_u8().await.unwrap());
+    }
+    assert!(
+        !String::from_utf8_lossy(&head)
+            .to_lowercase()
+            .contains("x-request-id"),
+        "a synthesized id must not join the head: {}",
+        String::from_utf8_lossy(&head)
+    );
+    worker
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .unwrap();
+    assert_eq!(client.await.unwrap().unwrap().status(), StatusCode::OK);
+    settled(&reg).await;
+
+    let fixed = b"GET /h HTTP/1.1\r\nHost: \r\nContent-Length: 0\r\nx-pad: \r\n\r\n".len();
+    let limit = (1usize << 20) - fixed;
+    for (pad, expected) in [
+        (limit, StatusCode::OK),
+        (limit + 1, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE),
+    ] {
+        let s = fixture();
+        let mut incoming = install(&s, "AW_gate", &request(true, "/h"));
+        let request = Request::builder()
+            .uri("/agents/worker/_/h")
+            .method("GET")
+            .header("x-pad", "p".repeat(pad))
+            .body(Body::empty())
+            .unwrap();
+        let client = tokio::spawn(routes(s).oneshot(request));
+        if expected == StatusCode::OK {
+            let mut worker = incoming.recv().await.unwrap();
+            let _ = preamble(&mut worker).await;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(worker.read_u8().await.unwrap());
+            }
+            assert!(
+                head.starts_with(b"GET /h HTTP/1.1\r\n"),
+                "{}",
+                String::from_utf8_lossy(&head[..24.min(head.len())])
+            );
+            worker
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        }
+        let response = client.await.unwrap().unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE {
+            assert!(incoming.try_recv().is_err(), "an attempt was spent");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .map(|v| v.to_str().unwrap()),
+                Some("text/plain; charset=utf-8")
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-content-type-options")
+                    .map(|v| v.to_str().unwrap()),
+                Some("nosniff")
+            );
+            let body = to_bytes(response.into_body(), 128).await.unwrap();
+            assert_eq!(body, "request header fields too large\n");
+        }
     }
 }
 

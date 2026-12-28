@@ -43,7 +43,10 @@ pub(super) fn routes(state: WorkerHttpState) -> Router {
 fn plain(code: StatusCode, message: &str) -> Response {
     (
         code,
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
         format!("{message}\n"),
     )
         .into_response()
@@ -93,17 +96,6 @@ fn split(uri: &Uri) -> Result<(String, String, String, String), StatusCode> {
     }
     Ok((agent, deployment, decoded, escaped))
 }
-// The worker learns identity through the authenticated preamble. Keep
-// unrelated query bytes unchanged, including escapes, duplicates and empties.
-fn worker_query(raw: &str) -> String {
-    raw.split('&')
-        .filter(|pair| {
-            let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
-            crate::auth::query_unescape(key).as_deref() != Some("access_token")
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
 fn hop_headers(headers: &mut HeaderMap) {
     let connection: Vec<_> = headers
         .get_all(header::CONNECTION)
@@ -115,9 +107,10 @@ fn hop_headers(headers: &mut HeaderMap) {
     for name in connection {
         headers.remove(name);
     }
+    // LiveKit's own list (attempt.go:338-341), which deliberately omits `Proxy-Connection`: a worker
+    // sees whatever the caller sent under that legacy name.
     for name in [
         "connection",
-        "proxy-connection",
         "keep-alive",
         "proxy-authenticate",
         "proxy-authorization",
@@ -384,38 +377,27 @@ async fn serve(State(state): State<WorkerHttpState>, mut req: Request) -> Respon
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     req.headers_mut().remove(header::EXPECT);
     if !client.is_empty() {
-        let forwarded = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| client.clone(), |v| format!("{v}, {client}"));
-        if let Ok(value) = forwarded.parse() {
+        let mut forwarded = Vec::new();
+        for (i, value) in req.headers().get_all("x-forwarded-for").iter().enumerate() {
+            if i != 0 {
+                forwarded.extend_from_slice(b", ");
+            }
+            forwarded.extend_from_slice(value.as_bytes());
+        }
+        if !forwarded.is_empty() {
+            forwarded.extend_from_slice(b", ");
+        }
+        forwarded.extend_from_slice(client.as_bytes());
+        if let Ok(value) = header::HeaderValue::from_bytes(&forwarded) {
             req.headers_mut().insert("x-forwarded-for", value);
         }
     }
-    if req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split_once(' ')
-                .is_some_and(|(s, _)| s.eq_ignore_ascii_case("Bearer"))
-        })
-    {
-        req.headers_mut().remove(header::AUTHORIZATION);
-    }
-    req.headers_mut().insert(
-        "x-request-id",
-        match request_id.parse() {
-            Ok(v) => v,
-            Err(_) => return plain(StatusCode::BAD_REQUEST, "invalid X-Request-Id"),
-        },
-    );
+    // The scoped worker uses caller credentials for its own authorization.
+    // A generated request ID belongs only in the preamble.
     if let Some(host) = host {
         req.headers_mut().insert(header::HOST, host);
     }
-    let query = worker_query(req.uri().query().unwrap_or_default());
+    let query = req.uri().query().unwrap_or_default();
     let target = if query.is_empty() {
         escaped
     } else {
@@ -435,18 +417,45 @@ async fn serve(State(state): State<WorkerHttpState>, mut req: Request) -> Respon
             header::HeaderValue::from_static("x-lk-completion, x-lk-error"),
         );
     }
+    if !chunked_upload && !req.headers().contains_key(header::CONTENT_LENGTH) {
+        let declared = req.body().size_hint().exact().unwrap_or(0).to_string();
+        if let Ok(value) = declared.parse() {
+            req.headers_mut().insert(header::CONTENT_LENGTH, value);
+        }
+    }
+    // Count the Go wire head with one host line and one framing line.
+    let framing_len = match req.headers().get(header::CONTENT_LENGTH) {
+        Some(value) => "Content-Length: ".len() + value.len() + 2,
+        None => "Transfer-Encoding: chunked\r\n".len(),
+    };
     let size = req.method().as_str().len()
         + target.len()
-        + 32
+        + 1
+        + " HTTP/1.1\r\n".len()
+        + "Host: ".len()
+        + req
+            .headers()
+            .get(header::HOST)
+            .map(|value| value.len())
+            .unwrap_or(0)
+        + 2
+        + framing_len
+        + 2
         + req
             .headers()
             .iter()
+            .filter(|(name, _)| {
+                name != &header::HOST
+                    && name != &header::CONTENT_LENGTH
+                    && name != &header::TRANSFER_ENCODING
+                    && name != &header::TRAILER
+            })
             .map(|(k, v)| k.as_str().len() + v.as_bytes().len() + 4)
             .sum::<usize>();
     if size > 1 << 20 {
         return plain(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            "request head too large",
+            "request header fields too large",
         );
     }
     *req.uri_mut() = match target.parse() {
