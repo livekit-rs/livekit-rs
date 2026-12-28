@@ -1329,6 +1329,28 @@ impl UpTrack {
         matches!(self.spec.source, TrackSource::ScreenShare)
     }
 
+    /// PCTransport.AddTrackToStreamAllocator uses the negotiated codec's
+    /// published layer count. SVC capability alone does not imply multiple
+    /// layers, and synthesized RID mappings are not TrackInfo declarations.
+    pub(crate) fn unmanaged_screenshare(&self) -> bool {
+        if !self.is_screenshare() {
+            return false;
+        }
+        fn codec_name(mime: &str) -> &str {
+            mime.split_once('/')
+                .filter(|(kind, _)| kind.eq_ignore_ascii_case("video"))
+                .map_or(mime, |(_, name)| name)
+        }
+        let mime = codec_name(&self.mime);
+        self.spec
+            .codecs
+            .iter()
+            .find(|c| codec_name(&c.mime_type).eq_ignore_ascii_case(mime))
+            .filter(|c| !c.layers.is_empty())
+            .map_or(self.spec.layers.len(), |c| c.layers.len())
+            <= 1
+    }
+
     pub(crate) fn is_simulcast(&self) -> bool {
         !self.svc && self.layers.len() > 1
     }

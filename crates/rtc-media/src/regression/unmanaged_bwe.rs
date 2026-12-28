@@ -328,3 +328,44 @@ fn configured_unmanaged_exemption_drives_native_bwe_real_downtrack_and_srtp_pack
 fn configured_unmanaged_exemption_drives_feedback_owner_real_downtrack_and_srtp_packets() {
     controlled_consumer(false);
 }
+
+#[test]
+fn single_layer_svc_share_uses_negotiated_codec_layers_for_exemption() {
+    use rtc_core::model::TrackCodec;
+    let now = Instant::now();
+    let (mut engine, tid, share, _, _) = fixture(now, true, true);
+    let d = engine.downs.get(share).unwrap();
+    let (ui, mid) = (d.up, d.mid.unwrap());
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.svc = true;
+    up.mime = "video/vp9".into();
+    up.spec.layers = vec![up.layers[0].clone(); 2];
+    up.spec.codecs = vec![TrackCodec {
+        mime_type: "video/VP9".into(),
+        cid: "share".into(),
+        mid: "0".into(),
+        sdp_cid: String::new(),
+        layers: up.layers.clone(),
+        layer_mode: Default::default(),
+    }];
+    engine.transports.get_mut(&tid).unwrap().bw_override_bps = 1;
+    for managed in [false, true] {
+        if managed {
+            // An empty matching codec falls back to the two track-level layers.
+            engine.ups.get_mut(ui).unwrap().spec.codecs[0]
+                .layers
+                .clear();
+        }
+        engine.allocate_transport(tid, now);
+        assert_eq!(engine.downs.get(share).unwrap().bw_paused, managed);
+        if !managed {
+            assert_eq!(engine.transports[&tid].allocated_bps, 500_000);
+        }
+        let t = engine.transports.get_mut(&tid).unwrap();
+        let mut api = t.rtc.direct_api();
+        assert_eq!(
+            api.stream_tx_by_mid(mid, None).unwrap().bwe_participating(),
+            managed
+        );
+    }
+}

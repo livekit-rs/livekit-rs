@@ -2110,7 +2110,7 @@ impl MediaEngine {
             let unmanaged = down.is_video()
                 && ups
                     .get(down.up)
-                    .is_some_and(|up| up.is_screenshare() && !up.svc && !up.is_simulcast());
+                    .is_some_and(|up| up.unmanaged_screenshare());
             if let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None) {
                 stream.set_bwe_participating(!(disable_unmanaged_estimation && unmanaged));
             }
@@ -2153,13 +2153,14 @@ impl MediaEngine {
                 let u = ups.get(d.up)?;
                 let temporal_cap = i32::from(d.subscriber_temporal_limit);
                 let obs = u.bitrate_observation();
+                let exempt = u.unmanaged_screenshare();
                 let max_spatial = if d.sub_muted || d.pub_muted {
                     INVALID_SPATIAL
                 } else {
                     // A single encoding has only spatial zero, even when
                     // the client requests HIGH (=2 without layer metadata).
                     // Do not probe for fallback costs of nonexistent layers.
-                    if u.svc || u.is_simulcast() {
+                    if !exempt && (u.svc || u.is_simulcast()) {
                         d.max_spatial
                     } else {
                         d.max_spatial.min(0)
@@ -2243,7 +2244,7 @@ impl MediaEngine {
                         ));
                         resolved
                     },
-                    exempt: u.is_screenshare() && !u.svc && !u.is_simulcast(),
+                    exempt,
                 })
             })
             .collect();
