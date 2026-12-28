@@ -3,7 +3,10 @@ use super::registry::{RedisRegistry, RegistryError, node_available};
 use crate::redis_endpoint::{ManagedLease, RedisEndpoint, SharedConnection};
 use crate::{convert, workers::preserved::WireValue};
 use lk_protocol::livekit as pb;
-use rtc_core::{config::ServerConfig, permission::RoomConfig};
+use rtc_core::{
+    config::{RoomDefaults, ServerConfig},
+    permission::RoomConfig,
+};
 use std::{sync::Arc, time::Duration};
 
 type CachedParticipantRows = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
@@ -810,6 +813,26 @@ pub trait NodeSelector: Send + Sync {
     fn select(&self, candidates: &[pb::Node]) -> Result<String, CatalogError>;
     fn at_capacity(&self, node: &pb::Node) -> bool;
 }
+/// `roomallocator.go:214-221` `applyDefaultRoomInternalConfig`: the two internal
+/// fields that carry the server's room defaults, and nothing else. Go mutates the
+/// record in place because both of its callers reach it with a fresh message — the
+/// create branch through `applyDefaultRoomConfig` (`:201-212`) and the repair
+/// branch directly (`:89-93`).
+///
+/// The pair is written even when the config disables it, matching Go's
+/// unconditional `internal.PlayoutDelay = &livekit.PlayoutDelay{..}` against the
+/// value-typed `PlayoutDelayConfig` (`config.go:278-282`); `is_some()` is the Rust
+/// spelling of `Enabled` because `normalize.rs:703-708` collapses a disabled
+/// configured pair to `None`.
+fn apply_default_room_internal_config(internal: &mut pb::RoomInternal, policy: &RoomDefaults) {
+    internal.playout_delay = Some(pb::PlayoutDelay {
+        enabled: policy.playout_delay.is_some(),
+        min: policy.playout_delay.map(|p| p.0).unwrap_or(0),
+        max: policy.playout_delay.map(|p| p.1).unwrap_or(0),
+    });
+    internal.sync_streams = policy.sync_streams;
+}
+
 pub struct RoomAllocator {
     pub catalog: Arc<RoomCatalog>,
     pub registry: Arc<RedisRegistry>,
@@ -872,6 +895,8 @@ impl RoomAllocator {
             Err(CatalogError::NotFound) => {
                 let now = rtc_core::util::unix_ms();
                 let policy = &self.config.room;
+                let mut internal = pb::RoomInternal::default();
+                apply_default_room_internal_config(&mut internal, policy);
                 (
                     SharedRoom {
                         room: WireValue::from_message(pb::Room {
@@ -890,15 +915,7 @@ impl RoomAllocator {
                                 .collect(),
                             ..Default::default()
                         }),
-                        internal: Some(WireValue::from_message(pb::RoomInternal {
-                            sync_streams: policy.sync_streams,
-                            playout_delay: Some(pb::PlayoutDelay {
-                                enabled: policy.playout_delay.is_some(),
-                                min: policy.playout_delay.map(|p| p.0).unwrap_or(0),
-                                max: policy.playout_delay.map(|p| p.1).unwrap_or(0),
-                            }),
-                            ..Default::default()
-                        })),
+                        internal: Some(WireValue::from_message(internal)),
                     },
                     true,
                 )
@@ -945,9 +962,18 @@ impl RoomAllocator {
         if !req.metadata.is_empty() {
             room.metadata = req.metadata.clone();
         }
-        let internal = shared
-            .internal
-            .get_or_insert_with(|| WireValue::from_message(pb::RoomInternal::default()));
+        let internal = shared.internal.get_or_insert_with(|| {
+            // roomallocator.go:89-93: a stored room can lack its internal record,
+            // for example after a delete races a store, and the defaults are then
+            // synthesised rather than left empty — so a room whose Redis
+            // `room_internal` field was dropped still gets the configured playout
+            // delay and sync-streams on the next create. A field that exists but
+            // decodes to an empty message is *not* this case: `redisstore.go:186-191`
+            // only leaves the pointer nil on a hash miss.
+            let mut filled = pb::RoomInternal::default();
+            apply_default_room_internal_config(&mut filled, &self.config.room);
+            WireValue::from_message(filled)
+        });
         if let Some(egress) = &req.egress {
             // roomallocator.go:115-127: the egress builders prefer v2 config, so a stored
             // config of the other shape must not outlive a new one. A request that names
@@ -1154,5 +1180,120 @@ fn redis_message(value: &redis::RedisError) -> String {
         (Some(code), Some(detail)) if !detail.is_empty() => format!("{code} {detail}"),
         (Some(code), _) => code.to_owned(),
         _ => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod default_internal_fill_tests {
+    use super::*;
+
+    /// A record that carries legs the fill must never touch, so a helper that
+    /// replaces the whole message instead of the two default fields is caught here.
+    fn seeded() -> pb::RoomInternal {
+        pb::RoomInternal {
+            track_egress: Some(pb::AutoTrackEgress {
+                filepath: "kept-track".into(),
+                ..Default::default()
+            }),
+            participant_egress_config: Some(pb::ParticipantEgressConfig {
+                ..Default::default()
+            }),
+            agent_dispatches: vec![pb::RoomAgentDispatch {
+                agent_name: "kept-agent".into(),
+                ..Default::default()
+            }],
+            replay_enabled: true,
+            export_room: true,
+            tags: [("tenant".into(), "kept".into())].into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_fill_writes_only_the_two_defaulted_fields() {
+        let mut cfg = crate::test_support::config();
+        cfg.room.playout_delay = Some((30, 90));
+        cfg.room.sync_streams = true;
+        let mut internal = seeded();
+        apply_default_room_internal_config(&mut internal, &cfg.room);
+        assert_eq!(
+            internal.playout_delay,
+            Some(pb::PlayoutDelay {
+                enabled: true,
+                min: 30,
+                max: 90,
+            })
+        );
+        assert!(internal.sync_streams);
+        assert_eq!(
+            internal.track_egress.as_ref().unwrap().filepath,
+            "kept-track",
+            "`applyDefaultRoomInternalConfig` (`roomallocator.go:214-221`) assigns two fields"
+        );
+        assert!(internal.participant_egress_config.is_some());
+        assert_eq!(internal.agent_dispatches.len(), 1);
+        assert!(internal.replay_enabled);
+        assert!(internal.export_room);
+        assert_eq!(
+            internal.tags.get("tenant").map(String::as_str),
+            Some("kept")
+        );
+    }
+
+    #[test]
+    fn a_disabled_config_still_writes_a_playout_delay_record() {
+        // Go assigns the pointer unconditionally from the value-typed
+        // `PlayoutDelayConfig`, so the marshalled record carries field 3 with a
+        // zero length (`1a 00`) rather than omitting it.
+        let mut cfg = crate::test_support::config();
+        cfg.room.playout_delay = None;
+        cfg.room.sync_streams = false;
+        let mut internal = pb::RoomInternal::default();
+        apply_default_room_internal_config(&mut internal, &cfg.room);
+        assert_eq!(
+            internal.playout_delay,
+            Some(pb::PlayoutDelay {
+                enabled: false,
+                min: 0,
+                max: 0,
+            })
+        );
+        assert_eq!(
+            WireValue::from_message(internal.clone()).encode(),
+            vec![0x1a, 0x00]
+        );
+        // The record exists, so the store HSETs it; and the readers gate on
+        // `enabled`, so the room behaviour stays undelayed and unsynced.
+        let shared = SharedRoom {
+            room: WireValue::from_message(pb::Room {
+                name: "fill".into(),
+                ..Default::default()
+            }),
+            internal: Some(WireValue::from_message(internal)),
+        };
+        let policy = runtime_config(&shared);
+        assert_eq!(
+            (policy.min_playout_delay, policy.max_playout_delay),
+            (None, None)
+        );
+        assert_eq!(policy.sync_streams, Some(false));
+    }
+
+    #[test]
+    fn an_enabled_zero_pair_is_enabled_where_a_bounds_test_would_not_be() {
+        // `normalize.rs:703-708` keeps `enabled: true` with a zero pair, so
+        // `enabled` is the presence of the pair and never `min > 0 || max > 0`.
+        let mut cfg = crate::test_support::config();
+        cfg.room.playout_delay = Some((0, 0));
+        let mut internal = pb::RoomInternal::default();
+        apply_default_room_internal_config(&mut internal, &cfg.room);
+        assert_eq!(
+            internal.playout_delay,
+            Some(pb::PlayoutDelay {
+                enabled: true,
+                min: 0,
+                max: 0,
+            })
+        );
     }
 }
