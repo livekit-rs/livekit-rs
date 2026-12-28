@@ -1,7 +1,7 @@
 //! One webhook POST with go-retryablehttp v0.7.8 default semantics
 //! (impl-notes/api-auth-webhook.md §4.3-4.4): `RetryMax = 4` (5 attempts),
 //! exponential backoff `1s·2^n` capped at 30 s, explicit `Retry-After` delays
-//! honored on 429/503, retry on transport errors, 429 and 5xx except 501, never
+//! capped at the same limit on 429/503. Retry on transport errors, 429 and 5xx except 501, never
 //! on other statuses and never on a certificate the verifier rejected. The same
 //! body and JWT are reused for every attempt.
 
@@ -39,7 +39,9 @@ pub fn backoff(attempt: u32, status: Option<u16>, headers: Option<&HeaderMap>) -
     if matches!(status, Some(429) | Some(503))
         && let Some(d) = headers.and_then(retry_after)
     {
-        return d;
+        // ResourceURLNotifier.cappedBackoff also bounds receiver-supplied
+        // delays, so one endpoint cannot stall a resource queue indefinitely.
+        return d.min(BACKOFF_MAX);
     }
     let mult = 1u64.checked_shl(attempt).unwrap_or(u64::MAX);
     let secs = BACKOFF_MIN.as_secs().saturating_mul(mult);
@@ -127,7 +129,6 @@ async fn deliver_impl(
     body: Bytes,
     guard: DialGuard,
 ) -> DeliveryOutcome {
-    let mut last_error = String::new();
     for attempt in 0..=RETRY_MAX {
         let result: Result<(u16, HeaderMap), (String, bool)> = match guard.refuse_literal(url) {
             // A destination the policy refuses is a failed dial, which is the class of error the
@@ -195,7 +196,14 @@ async fn deliver_impl(
                 if !should_retry_status(status) {
                     return DeliveryOutcome::Delivered(status);
                 }
-                last_error = format!("unexpected status {status}");
+                if attempt == RETRY_MAX {
+                    // DefaultRetryPolicy suppresses the status error. Go's
+                    // redactedErrorHandler receives nil even after a prior dial failure.
+                    return DeliveryOutcome::Failed(format!(
+                        "giving up after {} attempt(s)",
+                        attempt + 1
+                    ));
+                }
                 backoff(attempt, Some(status), Some(&headers))
                 // the response body is dropped unread
             }
@@ -203,20 +211,19 @@ async fn deliver_impl(
                 if terminal {
                     return DeliveryOutcome::Failed(error);
                 }
-                last_error = error;
+                if attempt == RETRY_MAX {
+                    return DeliveryOutcome::Failed(format!(
+                        "giving up after {} attempt(s): Post \"{}\": {error}",
+                        attempt + 1,
+                        redact_url(url)
+                    ));
+                }
                 backoff(attempt, None, None)
             }
         };
-        if attempt == RETRY_MAX {
-            break;
-        }
         tokio::time::sleep(wait).await;
     }
-    DeliveryOutcome::Failed(format!(
-        "POST {} giving up after {} attempt(s): {last_error}",
-        redact_url(url),
-        RETRY_MAX + 1
-    ))
+    unreachable!("the final attempt always returns a delivery outcome")
 }
 
 #[cfg(test)]
@@ -261,15 +268,15 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_honors_long_explicit_delays_and_keeps_exponential_cap() {
-        for value in [300, 301, 99_999] {
+    fn retry_after_caps_receiver_delays_and_exponential_backoff() {
+        for value in [29, 30, 31, 300, 99_999] {
             let mut headers = HeaderMap::new();
             headers.insert(
                 RETRY_AFTER,
                 HeaderValue::from_str(&value.to_string()).unwrap(),
             );
             headers.append(RETRY_AFTER, HeaderValue::from_static("0"));
-            let delay = Duration::from_secs(value);
+            let delay = Duration::from_secs(value).min(BACKOFF_MAX);
             assert_eq!(backoff(20, Some(429), Some(&headers)), delay);
             assert_eq!(backoff(20, Some(503), Some(&headers)), delay);
             assert_eq!(backoff(20, Some(500), Some(&headers)), BACKOFF_MAX);
@@ -280,7 +287,7 @@ mod tests {
             RETRY_AFTER,
             HeaderValue::from_static("Tue, 01 Jan 9999 00:00:00 GMT"),
         );
-        assert!(backoff(0, Some(503), Some(&headers)) > Duration::from_secs(300));
+        assert_eq!(backoff(0, Some(503), Some(&headers)), BACKOFF_MAX);
     }
 
     #[tokio::test]

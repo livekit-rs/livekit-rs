@@ -572,19 +572,12 @@ mod analytics_tests {
         let notifier = notifier(&receiver.url, &cap);
         notifier.notify_webhook(event("room_started"));
         notifier.stop(true).await;
-        assert!(
-            receiver.hits.load(Ordering::SeqCst) > 1,
-            "the retry policy must still run inside one outcome"
-        );
+        assert_eq!(receiver.hits.load(Ordering::SeqCst), 5);
         let events = cap.all();
         assert_eq!(events.len(), 1, "one event for the whole attempt sequence");
         let whi = info(&events[0]);
         assert!(!whi.is_dropped);
-        assert!(
-            whi.send_error.contains("giving up after"),
-            "got {:?}",
-            whi.send_error
-        );
+        assert_eq!(whi.send_error, "giving up after 5 attempt(s)");
         assert!(whi.sent_at.expect("sent_at").seconds > 0);
         assert!(whi.send_duration_ns > 0);
         assert_eq!(notifier.dropped_count(), 1);
