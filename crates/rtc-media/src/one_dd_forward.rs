@@ -317,7 +317,7 @@ impl MediaEngine {
                     .reset(sequence, *stream.next_seq_no());
                 down.one_dd.start_source(data.source_id, spatial);
             }
-            let cap = down.forwarded_temporal_limit(up, spatial);
+            let cap = down.forwarded_temporal_limit(up);
             let selected = if !down.one_dd.disabled {
                 match &parsed {
                     Some(parsed) => down.one_dd.select(

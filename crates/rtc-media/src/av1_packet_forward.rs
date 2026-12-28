@@ -276,7 +276,7 @@ impl MediaEngine {
                 if d.target < 0 {
                     continue;
                 }
-                let max_temporal = d.forwarded_temporal_limit(up, d.max_spatial);
+                let max_temporal = d.forwarded_temporal_limit(up);
                 // Before a target has received its first frame, do not turn a
                 // high subscription into S0/S1 merely because those independent
                 // packets arrived earlier in this same SVC picture. Original DD

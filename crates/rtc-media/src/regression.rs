@@ -2801,7 +2801,7 @@ fn h264_target_is_base_only_without_rewriting_subscriber_fps_limits() {
         let d = engine.downs.get_mut(di).unwrap();
         assert_eq!(d.last_grant.temporal, temporal);
         assert_eq!(d.subscriber_temporal_limit, 2);
-        assert_eq!(d.forwarded_temporal_limit(engine.ups.get(ui).unwrap(), 0), temporal as u8);
+        assert_eq!(d.forwarded_temporal_limit(engine.ups.get(ui).unwrap()), temporal as u8);
         assert_eq!(engine.transports[&tid].allocated_bps, 500_000);
     }
 }

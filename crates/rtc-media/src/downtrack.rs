@@ -311,7 +311,7 @@ impl DownTrack {
         replacement.vp8_ids = self.vp8_ids;
         replacement.pub_muted = up.muted;
         replacement.apply_settings_layers(up);
-        replacement.subscriber_temporal_limit(up, replacement.max_spatial);
+        replacement.subscriber_temporal_limit(up);
         replacement
             .scorer
             .set_muted(replacement.pub_muted || replacement.sub_muted);
@@ -351,10 +351,12 @@ impl DownTrack {
 
     /// Go only applies a new maximum for enabled settings with a positive FPS.
     /// A zero value leaves the current DownTrack maximum in place.
-    pub(crate) fn subscriber_temporal_limit(&mut self, up: &UpTrack, spatial: i32) -> u8 {
+    /// SubscribedTrack.applySettings uses the requested spatial layer even
+    /// when a lower RID is still forwarding while waiting for a keyframe.
+    pub(crate) fn subscriber_temporal_limit(&mut self, up: &UpTrack) -> u8 {
         if !self.sub_muted && self.settings.fps > 0 {
             self.subscriber_temporal_limit =
-                up.svc_temporal_cap_for_spatial(spatial, self.settings.fps);
+                up.svc_temporal_cap_for_spatial(self.max_spatial, self.settings.fps);
         }
         self.subscriber_temporal_limit
     }
@@ -373,8 +375,8 @@ impl DownTrack {
     /// fps-derived limit ∧ the allocator's granted layer. Go intersects the same three
     /// maxima (`forwarder.go:2603-2605`: subscribed, seen, available), and `alloc_cap`
     /// is the spatial half of that intersection.
-    pub(crate) fn forwarded_temporal_limit(&mut self, up: &UpTrack, spatial: i32) -> u8 {
-        self.subscriber_temporal_limit(up, spatial);
+    pub(crate) fn forwarded_temporal_limit(&mut self, up: &UpTrack) -> u8 {
+        self.subscriber_temporal_limit(up);
         self.allocation_temporal_limit(up).min(self.alloc_temporal_cap)
     }
 

@@ -479,7 +479,7 @@ impl MediaEngine {
                 }
                 let before = (d.current, d.forwarded_temporal_cap());
                 let was_active = d.current >= 0;
-                let max_temporal = d.forwarded_temporal_limit(up, d.max_spatial);
+                let max_temporal = d.forwarded_temporal_limit(up);
                 let mut marker = packet.header.marker;
                 let selected = if trigger {
                     false

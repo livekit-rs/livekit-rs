@@ -141,7 +141,7 @@ impl MediaEngine {
         let mut d = DownTrack::new(spec, up.kind, ui, up.spec.encrypted, &up.mime, now);
         d.pub_muted = up.muted;
         d.apply_settings_layers(up);
-        d.subscriber_temporal_limit(up, d.max_spatial);
+        d.subscriber_temporal_limit(up);
         d.scorer.set_muted(d.pub_muted || d.sub_muted);
         let di = self.downs.insert(d);
         self.down_by_key.insert(key, di);
@@ -478,7 +478,7 @@ impl MediaEngine {
                 }
             }
             d.apply_settings_layers(up);
-            d.subscriber_temporal_limit(up, d.max_spatial);
+            d.subscriber_temporal_limit(up);
             // Go's OnSubscribedLayerChanged and mute callbacks invalidate
             // the previous grant even if no new bandwidth sample arrives.
             if d.negotiated
@@ -600,7 +600,7 @@ impl MediaEngine {
             if let Some(d) = downs.get_mut(di) {
                 let previous = (d.max_spatial, d.subscriber_temporal_limit);
                 d.apply_settings_layers(up);
-                d.subscriber_temporal_limit(up, d.max_spatial);
+                d.subscriber_temporal_limit(up);
                 if previous != (d.max_spatial, d.subscriber_temporal_limit) {
                     changes.changed = true;
                     if d.negotiated
@@ -899,7 +899,7 @@ impl MediaEngine {
                 let before = d.current;
                 let mut vp9_output = None;
                 let verdict = if let Some(picture) = &av1 {
-                    let temporal_limit = d.forwarded_temporal_limit(up, d.max_spatial);
+                    let temporal_limit = d.forwarded_temporal_limit(up);
                     d.on_svc_frame(
                         if up.svc { picture.highest } else { spatial },
                         picture.temporal,
@@ -907,7 +907,7 @@ impl MediaEngine {
                         temporal_limit,
                     )
                 } else if let Some(svc) = svc {
-                    let temporal_limit = d.forwarded_temporal_limit(up, d.max_spatial);
+                    let temporal_limit = d.forwarded_temporal_limit(up);
                     let (verdict, mask, complete) = d.select_vp9_picture(
                         svc,
                         keyframe,
@@ -919,7 +919,7 @@ impl MediaEngine {
                     verdict
                 } else if !is_video || configured_layers[spatial.clamp(0, 2) as usize] {
                     if let str0m::format::CodecExtra::Vp8(frame) = data.codec_extra {
-                        let limit = d.forwarded_temporal_limit(up, d.max_spatial);
+                        let limit = d.forwarded_temporal_limit(up);
                         let source_gap = d.seq_source.is_some_and(|(source, last)| {
                             let delta = (**data.seq_range.start()).saturating_sub(last);
                             source == (data.rid, data.pt) && (2..=32768).contains(&delta)

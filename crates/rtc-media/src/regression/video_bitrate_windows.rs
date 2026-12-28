@@ -306,6 +306,14 @@ fn frame_tracker_uses_authenticated_vp8_markers_before_depacketization() {
     assert_eq!(engine.downs.get(di).unwrap().subscriber_temporal_limit, 0);
     assert_eq!(up.svc_temporal_cap_for_spatial(0, 20), 0);
     assert_eq!(up.svc_temporal_cap_for_spatial(0, 40), 1);
+    // While waiting for an upgrade, a packet from S0 must not replace
+    // the requested S2 FPS ceiling with the rate measured on S0.
+    let down = engine.downs.get_mut(di).unwrap();
+    down.max_spatial = 2;
+    down.subscriber_temporal_limit(up);
+    assert_eq!(down.subscriber_temporal_limit, 3);
+    down.forwarded_temporal_limit(up);
+    assert_eq!(down.subscriber_temporal_limit, 3);
     // OFF has no spatial FPS samples. Re-enabling with fps=0 leaves the
     // preceding temporal maximum in place, so it must not inherit T0.
     use rtc_core::model::{TrackSettings, VideoQuality};
