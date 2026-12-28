@@ -422,7 +422,7 @@ async fn start_remote(
 }
 
 // routing.NewDefaultMessageChannel is independent of the PSRPC stream buffer.
-const SIGNAL_RESPONSE_CAPACITY: usize = 200;
+const SIGNAL_MESSAGE_CAPACITY: usize = 200;
 
 async fn buffered_start_responses(
     relay: &mut RpcStream<rpc::RelaySignalRequest, rpc::RelaySignalResponse>,
@@ -430,7 +430,7 @@ async fn buffered_start_responses(
     // Session::finish drops the inbox sender before signaling closure. Only
     // buffered frames remain. Match routing.DefaultMessageChannelSize and
     // discard the whole result if any response is invalid or exceeds it.
-    let (tx, incoming) = mpsc::channel(SIGNAL_RESPONSE_CAPACITY);
+    let (tx, incoming) = mpsc::channel(SIGNAL_MESSAGE_CAPACITY);
     let mut expected = 0;
     while let Some(frame) = relay.recv().await {
         let responses = codec::read_batch(
@@ -467,7 +467,7 @@ fn remote_session(
     parent: Cancellation,
 ) -> RemoteSession {
     let (outgoing, requests) = mpsc::channel(config.stream_buffer_size);
-    let (responses, incoming) = mpsc::channel(SIGNAL_RESPONSE_CAPACITY);
+    let (responses, incoming) = mpsc::channel(SIGNAL_MESSAGE_CAPACITY);
     let stop = Cancellation::default();
     let stopping = stop.clone();
     let (complete, completion) = watch::channel(false);
@@ -557,7 +557,7 @@ impl Drop for Completion {
 // application sink first. Use its normal retry and ACK path even for an
 // empty final batch so the controller observes EOF before transport close.
 async fn finish_rejected_session(
-    relay: &mut RpcStream<rpc::RelaySignalResponse, rpc::RelaySignalRequest>,
+    sender: StreamSender<rpc::RelaySignalResponse>,
     config: RelayConfig,
     stop: Cancellation,
     response: Option<Vec<u8>>,
@@ -567,8 +567,7 @@ async fn finish_rejected_session(
         let _ = tx.try_send(raw);
     }
     drop(tx);
-    let _ = write_batches(relay.sender(), pending, config, stop, true).await;
-    let _ = relay.close(None).await;
+    let _ = write_batches(sender, pending, config, stop, true).await;
 }
 
 async fn run_owner(
@@ -608,12 +607,90 @@ async fn run_owner(
             return Err(error);
         }
     };
+    // Go begins copying requests before HandleSession can block on room
+    // creation. Keep the reader scoped to this session, including shutdown.
+    let (tx, requests) = mpsc::channel(SIGNAL_MESSAGE_CAPACITY);
+    let session = owner_session(
+        state,
+        start,
+        params,
+        OwnerRelay {
+            sender: relay.sender(),
+            relay_closed: relay.closed_signal(),
+            requests,
+            config,
+            stop,
+        },
+    );
+    tokio::pin!(session);
+    let result = tokio::select! {
+        biased;
+        copied = copy_owner_requests(&mut relay, tx) => {
+            if let Err(error) = copied {
+                tracing::warn!(error=%error, "remote signal request reader ended");
+            }
+            session.await
+        }
+        result = &mut session => result,
+    };
+    let _ = relay.close(None).await;
+    result
+}
+
+async fn copy_owner_requests(
+    relay: &mut RpcStream<rpc::RelaySignalResponse, rpc::RelaySignalRequest>,
+    requests: mpsc::Sender<Vec<u8>>,
+) -> Result<(), RpcError> {
+    let mut expected = 0;
+    while let Some(frame) = relay.recv().await {
+        let batch = codec::read_batch(
+            "rpc.RelaySignalRequest",
+            "requests",
+            &frame.raw,
+            frame.message.seq,
+            &mut expected,
+        )?;
+        for raw in batch {
+            match requests.try_send(raw) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => return Err(failure("channel is full")),
+            }
+        }
+        if frame.message.close {
+            return relay.close(None).await;
+        }
+    }
+    Ok(())
+}
+
+struct OwnerRelay {
+    sender: StreamSender<rpc::RelaySignalResponse>,
+    relay_closed: Cancellation,
+    requests: mpsc::Receiver<Vec<u8>>,
+    config: RelayConfig,
+    stop: Cancellation,
+}
+
+async fn owner_session(
+    state: AppState,
+    start: pb::StartSession,
+    params: JoinParams,
+    relay: OwnerRelay,
+) -> Result<(), RpcError> {
+    let OwnerRelay {
+        sender,
+        relay_closed,
+        mut requests,
+        config,
+        stop,
+    } = relay;
     if let Err(message) = crate::signal::check_owner_profile_sizes(&state, &params) {
-        finish_rejected_session(&mut relay, config, stop, None).await;
+        finish_rejected_session(sender, config, stop, None).await;
         return Err(RpcError::new("invalid_argument", message));
     }
     let Some(control) = state.room_control.as_ref() else {
-        finish_rejected_session(&mut relay, config, stop, None).await;
+        finish_rejected_session(sender, config, stop, None).await;
         return Err(RpcError::new(
             "failed_precondition",
             "room authority missing",
@@ -636,7 +713,7 @@ async fn run_owner(
             params.client.sdk,
             state.config.rtc.enable_warp && !params.capabilities.one_shot,
         );
-        finish_rejected_session(&mut relay, config, stop, None).await;
+        finish_rejected_session(sender, config, stop, None).await;
         return Err(error);
     }
     let mut cache = crate::signal::encode::RequestCache::default();
@@ -660,11 +737,11 @@ async fn run_owner(
                 action: rtc_core::session::LeaveAction::Reconnect,
             };
             let response = context.compose_wire(event, &rtc_core::ids::ParticipantSid::default());
-            finish_rejected_session(&mut relay, config, stop, response).await;
+            finish_rejected_session(sender, config, stop, response).await;
             return Ok(());
         }
         Err(error) => {
-            finish_rejected_session(&mut relay, config, stop, None).await;
+            finish_rejected_session(sender, config, stop, None).await;
             return Err(failure(error));
         }
     };
@@ -677,27 +754,28 @@ async fn run_owner(
             .wait_participant_admitted(&start.room_name, &identity.0, &sid.0);
     tokio::pin!(admission);
     let mut input_admitted = false;
-    let mut pending_input = None;
     // Hold only the initial Join until its own real topic/store attempt.
-    // Stream closure remains observable even with a queued early request.
+    // A closed peer can leave a final batch queued for the admitted participant.
     let mut pending_initial_join = None::<SignalEvent>;
-    let relay_closed = relay.closed_signal();
     let (responses, input) = mpsc::channel(config.stream_buffer_size);
     let writer_stop = Cancellation::default();
     let mut writer = tokio::spawn(write_batches(
-        relay.sender(),
+        sender,
         input,
         config,
         writer_stop.clone(),
         true,
     ));
-    let mut expected = 0u64;
     let mut last_claims: Option<SignalClaimsSnapshot> = None;
     let mut refresh = tokio::time::interval(Duration::from_secs(5 * 60));
     refresh.tick().await;
     let mut writer_joined = false;
     let mut result:Result<(),RpcError> = async { 'reactor: loop {
-        tokio::select! {biased;_=stop.cancelled()=>break Ok(()),result=&mut writer=>{writer_joined=true;break result.map_err(failure).and_then(|r|r)},_=relay_closed.cancelled(),if pending_initial_join.is_some()=>break Ok(()),output=handle.output.recv(),if pending_initial_join.is_none()=>{
+        tokio::select! {biased;_=stop.cancelled()=>break Ok(()),result=&mut writer,if !writer_joined=>{
+            writer_joined=true;
+            let result = result.map_err(failure).and_then(|r|r);
+            if !relay_closed.is_cancelled() || requests.is_empty() { break result; }
+        },_=relay_closed.cancelled(),if pending_initial_join.is_some() && requests.is_empty()=>break Ok(()),output=handle.output.recv(),if pending_initial_join.is_none() && !writer_joined=>{
             match output{Some(SessionOutput::Signal(event))=>{
                 if !input_admitted && matches!(&event, SignalEvent::Join(_)) {
                     pending_initial_join = Some(event);
@@ -710,6 +788,7 @@ async fn run_owner(
             admitted?;
             input_admitted=true;
             if let Some(event) = pending_initial_join.take()
+                && !writer_joined
                 && let Some(raw) = context.compose_wire(event, &sid)
             {
                 tokio::select! {biased;
@@ -717,11 +796,8 @@ async fn run_owner(
                     result=responses.send(raw)=>if result.is_err(){break Ok(())}
                 }
             }
-        },value=async { if input_admitted && pending_input.is_some() { pending_input.take() } else { relay.recv().await } },if input_admitted || pending_input.is_none()=>{
-            let Some(value)=value else{break Ok(())};
-            if !input_admitted { pending_input=Some(value);continue; }
-            let requests=match codec::read_batch("rpc.RelaySignalRequest","requests",&value.raw,value.message.seq,&mut expected){Ok(requests)=>requests,Err(error)=>break Err(error)};
-            for raw in requests{
+        },value=requests.recv(),if input_admitted=>{
+            let Some(raw)=value else{break Ok(())};
                 let request:pb::SignalRequest=lk_protocol::wire::decode(&raw).map_err(failure)?;
                 let inbound=if matches!(&request.message,Some(pb::signal_request::Message::StoreDataBlobRequest(_)|pb::signal_request::Message::GetDataBlobRequest(_))){crate::signal::blob::decode_request(&raw).map_err(failure)?}else{match request.message.as_ref(){
                     Some(pb::signal_request::Message::Ping(_))=>crate::signal::encode::Inbound::Forward(rtc_core::session::SessionRequest::SignalActivity),
@@ -736,8 +812,6 @@ async fn run_owner(
                     Inbound::Reply(response)=>{tokio::select!{biased;_=stop.cancelled()=>break 'reactor Ok(()),_=responses.send(response.encode_to_vec())=>{}}},
                     Inbound::ForwardAndReply(request,response)=>{tokio::select!{biased;_=stop.cancelled()=>break 'reactor Ok(()),_=responses.send(response.encode_to_vec())=>{}};if !tokio::select!{biased;_=stop.cancelled()=>false,result=handle.send(*request)=>result}{break 'reactor Ok(());}},Inbound::Ignore=>{}
                 }
-            }
-            if value.message.close{break Ok(());}
         },_=refresh.tick()=>{
             if let Some(info)=last_claims.clone()&&let Some(token)=context.refresh_token(&info){let response=pb::SignalResponse{message:Some(pb::signal_response::Message::RefreshToken(token))};tokio::select!{biased;_=stop.cancelled()=>break Ok(()),_=responses.send(response.encode_to_vec())=>{}};}
         }}
@@ -756,7 +830,6 @@ async fn run_owner(
             result = completed;
         }
     }
-    let _ = relay.close(result.clone().err()).await;
     result
 }
 

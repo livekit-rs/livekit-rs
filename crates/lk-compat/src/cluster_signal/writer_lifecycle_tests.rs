@@ -281,6 +281,54 @@ async fn owner_reports_start_errors_before_hijack_and_drains_after_admission_fai
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn owner_buffers_individual_requests_and_drains_leave_after_a_retried_prefix() {
+    for overflow in [false, true] {
+        let (mut owner, client, mut listener) = pair().await;
+        let (tx, mut rx) = mpsc::channel(SIGNAL_MESSAGE_CAPACITY);
+        let copying = tokio::spawn(async move { copy_owner_requests(&mut owner, tx).await });
+        let ping = |n| pb::SignalRequest {
+            message: Some(pb::signal_request::Message::Ping(n)),
+        };
+        let leave = pb::SignalRequest {
+            message: Some(pb::signal_request::Message::Leave(Default::default())),
+        };
+        client
+            .send(&rpc::RelaySignalRequest {
+                requests: (0..199).map(ping).collect(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut tail = vec![ping(198), leave.clone()];
+        if overflow {
+            tail.push(ping(200));
+        }
+        let _ = client
+            .send(&rpc::RelaySignalRequest {
+                seq: 198,
+                requests: tail,
+                close: !overflow,
+                ..Default::default()
+            })
+            .await;
+        let result = copying.await.unwrap();
+        if overflow {
+            assert_eq!(result.unwrap_err().message, "channel is full");
+        } else {
+            result.unwrap();
+        }
+        // Admission has not consumed any signals until this point.
+        assert_eq!(rx.len(), 200);
+        for i in 0..199 {
+            assert_eq!(rx.recv().await, Some(ping(i).encode_to_vec()));
+        }
+        assert_eq!(rx.recv().await, Some(leave.encode_to_vec()));
+        assert!(rx.recv().await.is_none());
+        listener.close().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn closed_stream_writer_exits_without_spinning_through_retry_budget() {
     let (mut server, mut client, mut listener) = pair().await;
     client.close(None).await.unwrap();
