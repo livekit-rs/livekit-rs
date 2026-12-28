@@ -68,6 +68,9 @@ impl lk_compat::routing::NodeStatsProvider for Sampler {
         let (sys_packets_out, sys_packets_dropped) = crate::node_tc::sample().unwrap_or_default();
         let mut stats = pb::NodeStats {
             forward_latency: counts.forward_stats.latency_ns,
+            // `node.go:176-177` reads both gauges off the same report tick, so the
+            // protobuf carries whatever the last report published, including 0.
+            forward_processing_per_write: counts.forward_stats.processing_per_write_ns,
             started_at: started,
             updated_at: now,
             num_rooms: counts.rooms as i32,

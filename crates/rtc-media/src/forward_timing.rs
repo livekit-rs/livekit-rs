@@ -160,27 +160,29 @@ impl MediaEngine {
         let eligible = |sample: &&PacketAdmission| {
             sample.writes > 0 && !sample.packet.buffered && !sample.packet.out_of_order
         };
-        let mut measured_writes = 0usize;
-        let mut sampled = false;
-        for sample in &admissions.packets {
-            if !eligible(&sample) {
-                continue;
-            }
-            stats.record_forward_samples(left, [sample.packet.received]);
-            sampled = true;
-            let remaining = lb_threshold.saturating_sub(measured_writes);
-            if remaining == 0 {
-                continue;
-            }
-            let counted = sample.writes as usize;
-            measured_writes += counted.min(remaining);
-            if counted > remaining {
-                break;
-            }
-        }
-        if !sampled {
+        // `UpdateForwarded` divides the fan-out span of *this packet's* writes by their
+        // count (`receiver_base.go:1006`). One received frame is written to every target
+        // here, so the cohort's whole span is divided by the cohort's whole write count,
+        // and each admitted packet takes that share as its own per-write sample.
+        let packets = admissions.packets.iter().filter(eligible);
+        let cohort_writes: i64 = packets.clone().map(|p| i64::from(p.writes)).sum();
+        if cohort_writes == 0 {
             return;
         }
+        let processing = signed_ns(left, dequeued_at) / cohort_writes;
+        // Preserve the receiver's sampling boundary while acquiring the shared
+        // collector lock only once per frame.
+        let mut remaining = lb_threshold;
+        let arrivals = packets.scan(false, |done, sample| {
+            if *done {
+                return None;
+            }
+            let writes = sample.writes as usize;
+            *done = remaining != 0 && writes > remaining;
+            remaining = remaining.saturating_sub(writes);
+            Some(sample.packet.received)
+        });
+        stats.record_forward_samples_with_processing(left, Some(processing), arrivals);
         for sample in &admissions.packets {
             if !eligible(&sample) {
                 continue;

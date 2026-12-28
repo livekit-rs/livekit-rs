@@ -234,8 +234,11 @@ async fn forward_stats_shared_collector_reaches_actual_metrics_handler_and_node_
         ))),
     });
     let now = std::time::Instant::now();
-    collector.record_forward_samples(
+    // The same two admitted packets, now with the fan-out cost a real cohort of 50
+    // subscriber writes took: `UpdateForwarded` records both halves in one sample.
+    collector.record_forward_samples_with_processing(
         now + std::time::Duration::from_millis(5),
+        Some(400_000 / 50),
         [now, now + std::time::Duration::from_millis(4)],
     );
     collector.tick(now + std::time::Duration::from_secs(10));
@@ -271,6 +274,11 @@ async fn forward_stats_shared_collector_reaches_actual_metrics_handler_and_node_
         proto.forward_latency, 5_000_000,
         "actual runtime→node sampler→official protobuf consumer"
     );
+    // `node.go:176-177` publishes both report gauges into the same NodeStats message.
+    assert_eq!(
+        proto.forward_processing_per_write, 8_000,
+        "the mean of the per-write samples rides the node report"
+    );
     let webhook = Arc::new(WebhookStats::new());
     webhook.inc_send_outcome(true);
     webhook.record_queue_length(1);
@@ -303,6 +311,16 @@ async fn forward_stats_shared_collector_reaches_actual_metrics_handler_and_node_
         "livekit_forward_latency_ns_count{node_id=\"ND_forward_owned\",node_type=\"SERVER\"} 2\n"
     ));
     assert!(body.contains("livekit_forward_latency_ns_sum{node_id=\"ND_forward_owned\",node_type=\"SERVER\"} 6000000\n"));
+    // The unauthenticated handler is the only reader of the per-write family, and it
+    // renders the collector's cumulative buckets rather than replaying them.
+    assert!(body.contains(
+        "livekit_forward_processing_per_write{node_id=\"ND_forward_owned\",node_type=\"SERVER\"} 8000\n"
+    ));
+    assert!(body.contains("livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_forward_owned\",node_type=\"SERVER\",le=\"8000\"} 2\n"));
+    assert!(body.contains("livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_forward_owned\",node_type=\"SERVER\",le=\"6000\"} 0\n"));
+    assert!(body.contains(
+        "livekit_forward_processing_per_write_ns_count{node_id=\"ND_forward_owned\",node_type=\"SERVER\"} 2\n"
+    ));
     assert_eq!(
         manager.node_stats().rooms,
         0,

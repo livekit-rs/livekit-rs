@@ -332,6 +332,22 @@ fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api
     out.push_str("# EOF\n");
 }
 
+/// `expfmt` renders a bucket bound with Go's `%v` for float64, which leaves plain decimal
+/// at seven digits: `1e+06`, not `1000000` (`dur_go_loaded.txt:113` of the v1.14.1 scrape).
+/// The forward histograms only cross that line on single-digit mantissas.
+fn go_bound_label(bound: i64) -> String {
+    let plain = bound.to_string();
+    if plain.len() < 7 {
+        return plain;
+    }
+    let exponent = plain.len() - 1;
+    let mantissa = plain.trim_end_matches('0');
+    match mantissa.split_at(1) {
+        (head, "") => format!("{head}e+{exponent:02}"),
+        (head, rest) => format!("{head}.{rest}e+{exponent:02}"),
+    }
+}
+
 fn append_forward_histogram(
     out: &mut String,
     node_id: &str,
@@ -346,17 +362,77 @@ fn append_forward_histogram(
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n");
-    out.push_str(&format!("# HELP livekit_forward_latency Forwarding transit rolling p90 in nanoseconds\n# TYPE livekit_forward_latency gauge\nlivekit_forward_latency{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\n",snapshot.latency_ns));
-    out.push_str("# HELP livekit_forward_latency_ns Original-packet forwarding admission latency in nanoseconds\n# TYPE livekit_forward_latency_ns histogram\n");
-    for (bound, count) in rtc_core::forward_stats::HISTOGRAM_BOUNDS_NS
-        .iter()
-        .zip(snapshot.histogram_buckets)
-    {
+    let labels = format!("node_id=\"{node_id}\",node_type=\"SERVER\"");
+    // `packets.go:206-211` and `:222-231` declare the transit gauge and histogram without
+    // a Help string, and the encoder still writes the empty directive.
+    out.push_str(&format!(
+        "# HELP livekit_forward_latency \n# TYPE livekit_forward_latency gauge\nlivekit_forward_latency{{{labels}}} {}\n",
+        snapshot.latency_ns
+    ));
+    append_forward_summary(
+        out,
+        &labels,
+        &ForwardSummary {
+            name: "livekit_forward_latency_ns",
+            // `packets.go:222-231` declares the transit histogram without a Help string.
+            help: "",
+            bounds: &rtc_core::forward_stats::HISTOGRAM_BOUNDS_NS,
+            buckets: &snapshot.histogram_buckets,
+            count: snapshot.histogram_count,
+            sum: snapshot.histogram_sum_ns,
+        },
+    );
+    out.push_str(&format!(
+        "# HELP livekit_forward_processing_per_write Mean forwarding work per write to a subscriber, in ns: (end of fan-out - dequeue) / writes.\n# TYPE livekit_forward_processing_per_write gauge\nlivekit_forward_processing_per_write{{{labels}}} {}\n",
+        snapshot.processing_per_write_ns
+    ));
+    append_forward_summary(
+        out,
+        &labels,
+        &ForwardSummary {
+            name: "livekit_forward_processing_per_write_ns",
+            help: "Forwarding work per write to a subscriber of each forwarded packet, in ns: (end of fan-out - dequeue) / writes.",
+            bounds: &rtc_core::forward_stats::PROCESSING_BOUNDS_NS,
+            buckets: &snapshot.processing_buckets,
+            count: snapshot.processing_count,
+            sum: snapshot.processing_sum_ns,
+        },
+    );
+    out.push_str("# EOF\n");
+}
+
+/// One cumulative histogram family as the collector holds it: its declared bounds, the
+/// bucket counts, and the totals the Go encoder emits after the buckets.
+struct ForwardSummary<'a> {
+    name: &'a str,
+    help: &'a str,
+    bounds: &'a [i64],
+    buckets: &'a [u64],
+    count: u64,
+    sum: f64,
+}
+
+/// A histogram family in the order the Go encoder emits it: buckets in bound order,
+/// `+Inf`, then `_sum` before `_count`. `labels` is the label list without braces.
+fn append_forward_summary(out: &mut String, labels: &str, family: &ForwardSummary) {
+    let ForwardSummary {
+        name,
+        help,
+        bounds,
+        buckets,
+        count,
+        sum,
+    } = *family;
+    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
+    for (bound, bucket) in bounds.iter().zip(buckets) {
         out.push_str(&format!(
-            "livekit_forward_latency_ns_bucket{{node_id=\"{node_id}\",node_type=\"SERVER\",le=\"{bound}\"}} {count}\n"
+            "{name}_bucket{{{labels},le=\"{}\"}} {bucket}\n",
+            go_bound_label(*bound)
         ));
     }
-    out.push_str(&format!("livekit_forward_latency_ns_bucket{{node_id=\"{node_id}\",node_type=\"SERVER\",le=\"+Inf\"}} {}\nlivekit_forward_latency_ns_count{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\nlivekit_forward_latency_ns_sum{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {}\n# EOF\n",snapshot.histogram_count,snapshot.histogram_count,snapshot.histogram_sum_ns));
+    out.push_str(&format!(
+        "{name}_bucket{{{labels},le=\"+Inf\"}} {count}\n{name}_sum{{{labels}}} {sum}\n{name}_count{{{labels}}} {count}\n",
+    ));
 }
 
 /// `livekit_packet_bytes` as the fixed Go server exposes it: a process-lifetime
@@ -1711,8 +1787,8 @@ mod forward_histogram_tests {
         let snapshot = collector.snapshot();
         let mut out = "# EOF\n".to_string();
         append_forward_histogram(&mut out, "ND_\"x", &snapshot);
-        assert!(out.contains("le=\"1000000\"} 1\n"));
-        assert!(out.contains("le=\"5000000\"} 2\n"));
+        assert!(out.contains("le=\"1e+06\"} 1\n"));
+        assert!(out.contains("le=\"5e+06\"} 2\n"));
         assert!(out.contains("le=\"+Inf\"} 2\n"));
         assert!(out.contains("} 6000000\n"));
         assert!(out.contains("node_id=\"ND_\\\"x\""));
@@ -1723,6 +1799,63 @@ mod forward_histogram_tests {
             next.contains("le=\"+Inf\"} 2\n"),
             "scraping never observes cumulative samples a second time"
         );
+    }
+
+    /// The four `livekit_forward*` families as the pinned v1.14.1 binary exposes them at idle
+    /// (`dur_go_loaded.txt:104-146` of `f8-room-quality-trailer-20261223`, node id
+    /// substituted): registration order, the empty `# HELP` of the transit pair versus the
+    /// sentence help of the processing pair, `%v` bucket bounds and `_sum` before `_count`.
+    #[test]
+    fn idle_forward_block_matches_the_recorded_go_scrape_line_for_line() {
+        let snapshot = rtc_core::forward_stats::ForwardStatsSnapshot::default();
+        let mut out = String::new();
+        append_forward_histogram(&mut out, "ND_x", &snapshot);
+        let expected = concat!(
+            "# HELP livekit_forward_latency \n",
+            "# TYPE livekit_forward_latency gauge\n",
+            "livekit_forward_latency{node_id=\"ND_x\",node_type=\"SERVER\"} 0\n",
+            "# HELP livekit_forward_latency_ns \n",
+            "# TYPE livekit_forward_latency_ns histogram\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"50000\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"100000\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"250000\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"500000\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"1e+06\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"2e+06\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"3e+06\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"5e+06\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"1e+07\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"2e+07\"} 0\n",
+            "livekit_forward_latency_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"+Inf\"} 0\n",
+            "livekit_forward_latency_ns_sum{node_id=\"ND_x\",node_type=\"SERVER\"} 0\n",
+            "livekit_forward_latency_ns_count{node_id=\"ND_x\",node_type=\"SERVER\"} 0\n",
+            "# HELP livekit_forward_processing_per_write Mean forwarding work per write to a subscriber, in ns: (end of fan-out - dequeue) / writes.\n",
+            "# TYPE livekit_forward_processing_per_write gauge\n",
+            "livekit_forward_processing_per_write{node_id=\"ND_x\",node_type=\"SERVER\"} 0\n",
+            "# HELP livekit_forward_processing_per_write_ns Forwarding work per write to a subscriber of each forwarded packet, in ns: (end of fan-out - dequeue) / writes.\n",
+            "# TYPE livekit_forward_processing_per_write_ns histogram\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"500\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"1000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"2000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"3000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"4000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"5000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"6000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"8000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"10000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"12000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"15000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"20000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"30000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"50000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"100000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"250000\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"1e+06\"} 0\n",
+            "livekit_forward_processing_per_write_ns_bucket{node_id=\"ND_x\",node_type=\"SERVER\",le=\"+Inf\"} 0\n",
+            "livekit_forward_processing_per_write_ns_sum{node_id=\"ND_x\",node_type=\"SERVER\"} 0\n",
+            "livekit_forward_processing_per_write_ns_count{node_id=\"ND_x\",node_type=\"SERVER\"} 0\n",
+        );
+        assert_eq!(out, format!("{expected}# EOF\n"));
     }
 }
 

@@ -14,6 +14,42 @@ pub const HISTOGRAM_BOUNDS_NS: [i64; 10] = [
     50_000, 100_000, 250_000, 500_000, 1_000_000, 2_000_000, 3_000_000, 5_000_000, 10_000_000,
     20_000_000,
 ];
+/// `livekit_forward_processing_per_write_ns` boundaries (`packets.go:226-229`), fine below
+/// 20 us where the per-write cost sits so the quantiles resolve to about a microsecond.
+pub const PROCESSING_BOUNDS_NS: [i64; 17] = [
+    500, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 8_000, 10_000, 12_000, 15_000, 20_000, 30_000,
+    50_000, 100_000, 250_000, 1_000_000,
+];
+/// `forwardstats.go:107-112`: one slot packs transit in the high 40 bits and the
+/// per-write processing cost in the low 24 bits at 16 ns resolution, so the second
+/// value costs no extra atomic. All 24 bits set means "no processing sample", which
+/// is why a genuine 0 ns sample is representable and a saturated one is not.
+const PROCESSING_BITS: u32 = 24;
+const PROCESSING_SHIFT: u32 = 4;
+const NO_PROCESSING: u64 = (1 << PROCESSING_BITS) - 1;
+const MAX_TRANSIT_NS: u64 = (1 << (64 - PROCESSING_BITS)) - 1;
+
+/// `packForwardSample`: a negative processing value means the packet carried none.
+fn pack_sample(transit_ns: i64, processing_ns: Option<i64>) -> i64 {
+    let processing = match processing_ns {
+        Some(ns) if ns >= 0 => (ns as u64 >> PROCESSING_SHIFT).min(NO_PROCESSING - 1),
+        _ => NO_PROCESSING,
+    };
+    let transit = (transit_ns.max(0) as u64).min(MAX_TRANSIT_NS);
+    ((transit << PROCESSING_BITS) | processing) as i64
+}
+
+/// `unpackForwardSample`: the transit is clamped the way the pack clamped it, and the
+/// processing component comes back `None` when the sample carried none.
+fn unpack_sample(sample: i64) -> (i64, Option<i64>) {
+    let bits = sample as u64;
+    let transit = (bits >> PROCESSING_BITS) as i64;
+    match bits & NO_PROCESSING {
+        NO_PROCESSING => (transit, None),
+        quantized => (transit, Some((quantized << PROCESSING_SHIFT) as i64)),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Bucket {
     count: i64,
@@ -47,6 +83,7 @@ impl Bucket {
 #[derive(Clone, Debug)]
 struct Summary {
     count: i64,
+    sum: i64,
     min: i64,
     max: i64,
     buckets: [Bucket; BUCKETS],
@@ -55,6 +92,7 @@ impl Default for Summary {
     fn default() -> Self {
         Self {
             count: 0,
+            sum: 0,
             min: 0,
             max: 0,
             buckets: [Bucket::default(); BUCKETS],
@@ -83,6 +121,7 @@ impl Summary {
             self.max = self.max.max(ns)
         }
         self.count += 1;
+        self.sum += ns;
         self.buckets[bucket(ns)].add(ns);
     }
     fn merge(&mut self, other: &Self) {
@@ -96,8 +135,18 @@ impl Summary {
         self.count += other.count;
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
+        self.sum += other.sum;
         for (a, b) in self.buckets.iter_mut().zip(other.buckets) {
             a.merge(b);
+        }
+    }
+    /// `forwardSummary.mean` (`forwardstats.go:256-261`): the integer-division mean of
+    /// every sample, which is what the per-write gauge publishes.
+    fn mean(&self) -> i64 {
+        if self.count == 0 {
+            0
+        } else {
+            self.sum / self.count
         }
     }
     fn percentile(&self, p: f64) -> i64 {
@@ -119,20 +168,31 @@ impl Summary {
         self.max
     }
 }
+/// One summary interval, transit and per-write processing kept apart.
+/// `forwardIntervalSummary` (`forwardstats.go:263-266`).
+#[derive(Clone, Debug, Default)]
+struct Interval {
+    transit: Summary,
+    processing: Summary,
+}
 /// Actual cumulative histogram output plus the last reported rolling p90.
 #[derive(Clone, Debug, Default)]
 pub struct ForwardStatsSnapshot {
     pub latency_ns: u32,
+    pub processing_per_write_ns: u32,
     pub histogram_buckets: [u64; 10],
     pub histogram_count: u64,
     pub histogram_sum_ns: f64,
+    pub processing_buckets: [u64; PROCESSING_BOUNDS_NS.len()],
+    pub processing_count: u64,
+    pub processing_sum_ns: f64,
     pub dropped_samples: u64,
 }
 #[derive(Debug)]
 struct State {
     samples: [VecDeque<i64>; SHARDS],
     dropped: u64,
-    ring: Vec<Summary>,
+    ring: Vec<Interval>,
     head: usize,
     len: usize,
     next_summary: Instant,
@@ -160,6 +220,12 @@ fn next_tick(deadline: Instant, period: Duration, now: Instant) -> Instant {
         .unwrap_or(now)
 }
 
+/// `saturatingNs` (`forwardstats.go:440-443`): the gauges clamp at ~4.29 s rather than
+/// wrapping, so a long-stalled node reports the ceiling instead of a small latency.
+fn saturating_ns(ns: i64) -> u32 {
+    ns.clamp(0, u32::MAX as i64) as u32
+}
+
 impl ForwardStats {
     /// Match original activation and signed window arithmetic. Either ticker must
     /// be positive; a nonpositive report window still creates the original one slot.
@@ -176,7 +242,7 @@ impl ForwardStats {
         let mut ring = Vec::new();
         ring.try_reserve_exact(cap)
             .map_err(|_| "forward stats window capacity overflow")?;
-        ring.resize_with(cap, Summary::default);
+        ring.resize_with(cap, Interval::default);
         let summary = Duration::from_nanos(summary_ns as u64);
         let report = Duration::from_nanos(report_ns as u64);
         let next_summary = now
@@ -203,9 +269,22 @@ impl ForwardStats {
     }
     /// One sample for each admitted original packet, retaining its own arrival.
     /// Filtering source buffered/out-of-order/recovered packets is the caller's duty.
+    /// Upstream `ForwardStats.Update` (`forwardstats.go:313-317`): the packet carried
+    /// no measurable per-write work, so only the transit half is packed.
     pub fn record_forward_samples(
         &self,
         left: Instant,
+        arrivals: impl IntoIterator<Item = Instant>,
+    ) {
+        self.record_forward_samples_with_processing(left, None, arrivals);
+    }
+    /// `ForwardStats.UpdateForwarded` (`forwardstats.go:321-329`) for a whole cohort:
+    /// `processing_ns` is the fan-out work per subscriber write, and one sample is
+    /// pushed per admitted packet, all sharing it.
+    pub fn record_forward_samples_with_processing(
+        &self,
+        left: Instant,
+        processing_ns: Option<i64>,
         arrivals: impl IntoIterator<Item = Instant>,
     ) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -228,14 +307,15 @@ impl ForwardStats {
                 state.samples[shard].pop_front();
                 state.dropped += 1;
             }
-            state.samples[shard].push_back(ns);
+            state.samples[shard].push_back(pack_sample(ns, processing_ns));
         }
     }
     fn flush(state: &mut State) {
-        let mut summary = Summary::default();
+        let mut interval = Interval::default();
         for shard in &mut state.samples {
-            for ns in shard.drain(..) {
-                summary.add(ns);
+            for sample in shard.drain(..) {
+                let (ns, processing_ns) = unpack_sample(sample);
+                interval.transit.add(ns);
                 state.output.histogram_count += 1;
                 state.output.histogram_sum_ns += ns as f64;
                 for (i, bound) in HISTOGRAM_BOUNDS_NS.iter().enumerate() {
@@ -243,14 +323,26 @@ impl ForwardStats {
                         state.output.histogram_buckets[i] += 1;
                     }
                 }
+                // `flush` observes the processing histogram only for a sample that
+                // carries it (`forwardstats.go:366-369`).
+                if let Some(processing_ns) = processing_ns {
+                    interval.processing.add(processing_ns);
+                    state.output.processing_count += 1;
+                    state.output.processing_sum_ns += processing_ns as f64;
+                    for (i, bound) in PROCESSING_BOUNDS_NS.iter().enumerate() {
+                        if processing_ns <= *bound {
+                            state.output.processing_buckets[i] += 1;
+                        }
+                    }
+                }
             }
         }
         let head = state.head;
-        state.ring[head] = summary;
+        state.ring[head] = interval;
         state.head = (head + 1) % state.ring.len();
         state.len = (state.len + 1).min(state.ring.len());
     }
-    fn summarize(&self, state: &State, window_ns: i64) -> Summary {
+    fn summarize(&self, state: &State, window_ns: i64) -> Interval {
         let mut n = state.len;
         if window_ns > 0 {
             let summary_ns = self.summary.as_nanos() as i64;
@@ -258,9 +350,11 @@ impl ForwardStats {
                 (window_ns.wrapping_add(summary_ns).wrapping_sub(1) / summary_ns).max(1) as usize;
             n = n.min(want);
         }
-        let mut total = Summary::default();
+        let mut total = Interval::default();
         for i in 0..n {
-            total.merge(&state.ring[(state.head + state.ring.len() - 1 - i) % state.ring.len()]);
+            let entry = &state.ring[(state.head + state.ring.len() - 1 - i) % state.ring.len()];
+            total.transit.merge(&entry.transit);
+            total.processing.merge(&entry.processing);
         }
         total
     }
@@ -273,8 +367,12 @@ impl ForwardStats {
         }
         if now >= state.next_report {
             let window = self.summarize(&state, 0);
-            let p90 = window.percentile(0.9);
-            state.output.latency_ns = p90 as u32;
+            let transit = &window.transit;
+            let p90 = transit.percentile(0.9);
+            state.output.latency_ns = saturating_ns(p90);
+            // `report` publishes the mean of the window's per-write samples, not a
+            // quantile, and it is 0 when the window held none (`forwardstats.go:440`).
+            state.output.processing_per_write_ns = saturating_ns(window.processing.mean());
             if state.dropped > 0 {
                 tracing::warn!(
                     dropped = state.dropped,
@@ -284,11 +382,11 @@ impl ForwardStats {
                     state.output.dropped_samples.saturating_add(state.dropped);
                 state.dropped = 0;
             }
-            if window.count > 0 && window.max > p90.wrapping_mul(10) {
+            if transit.count > 0 && transit.max > p90.wrapping_mul(10) {
                 tracing::info!(
-                    lowest_ns = window.min,
-                    highest_ns = window.max,
-                    count = window.count,
+                    lowest_ns = transit.min,
+                    highest_ns = transit.max,
+                    count = transit.count,
                     p90_ns = p90,
                     "high spread in forwarding path"
                 );
@@ -299,7 +397,14 @@ impl ForwardStats {
     /// Duration is rounded up to complete summary spans; <=0 selects the full ring.
     pub fn get_stats_ns(&self, window_ns: i64) -> i64 {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        self.summarize(&state, window_ns).percentile(0.9)
+        self.summarize(&state, window_ns).transit.percentile(0.9)
+    }
+    /// The window mean of per-write processing, i.e. what the report publishes as
+    /// `livekit_forward_processing_per_write`. A window with no processing-carrying
+    /// sample is 0, matching Go's empty `mean()`.
+    pub fn get_processing_per_write_ns(&self, window_ns: i64) -> i64 {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.summarize(&state, window_ns).processing.mean()
     }
     pub fn snapshot(&self) -> ForwardStatsSnapshot {
         self.state
@@ -380,8 +485,110 @@ mod tests {
         large.tick(left);
         assert_eq!(
             large.snapshot().latency_ns,
-            1_410_065_408,
-            "original RecordForwardLatency narrows nanoseconds to uint32"
+            u32::MAX,
+            "saturatingNs clamps the node gauge instead of wrapping it"
+        );
+    }
+    /// `TestForwardSample_Pack` (`forwardstats_test.go:308-333`).
+    #[test]
+    fn sample_packing_keeps_16ns_resolution_and_the_no_sample_sentinel() {
+        let second = 1_000_000_000;
+        assert_eq!(
+            unpack_sample(pack_sample(250_000, Some(4_096))),
+            (250_000, Some(4_096))
+        );
+        assert_eq!(
+            unpack_sample(pack_sample(250_000, Some(4_100))),
+            (250_000, Some(4_096)),
+            "per-write processing keeps 16 ns resolution"
+        );
+        assert_eq!(unpack_sample(pack_sample(1_000, None)), (1_000, None));
+        assert_eq!(
+            unpack_sample(pack_sample(1_000, Some(0))),
+            (1_000, Some(0)),
+            "a zero-cost write is a sample, not the sentinel"
+        );
+        assert_eq!(
+            unpack_sample(pack_sample(10 * second, Some(10 * second))),
+            (
+                10 * second,
+                Some(((NO_PROCESSING - 1) << PROCESSING_SHIFT) as i64)
+            ),
+            "a long stall keeps its transit while processing saturates below the sentinel"
+        );
+        assert_eq!(
+            unpack_sample(pack_sample(i64::MAX, None)).0,
+            MAX_TRANSIT_NS as i64
+        );
+        assert_eq!(unpack_sample(pack_sample(-5, None)).0, 0);
+        assert_eq!(unpack_sample(pack_sample(20, Some(-1))), (20, None));
+    }
+    /// `TestForwardSummary_Mean` + `TestSaturatingNs` (`forwardstats_test.go:335-350`).
+    #[test]
+    fn per_write_mean_and_the_node_gauge_use_the_original_arithmetic() {
+        let mut a = Summary::default();
+        a.add(1_000);
+        a.add(3_000);
+        let mut b = Summary::default();
+        b.add(8_000);
+        assert_eq!(a.mean(), 2_000);
+        a.merge(&b);
+        assert_eq!(a.mean(), 4_000);
+        assert_eq!(Summary::default().mean(), 0);
+        assert_eq!(saturating_ns(1_000_000), 1_000_000);
+        assert_eq!(
+            saturating_ns(5_000_000_000),
+            u32::MAX,
+            "a 5s value saturates instead of wrapping to ~705ms"
+        );
+        assert_eq!(saturating_ns(-1_000_000_000), 0);
+    }
+    /// `TestForwardStats_ProcessingPerSubscriber` (`forwardstats_test.go:352-372`): the
+    /// transit histogram takes every admitted packet, the processing one only the packet
+    /// that actually had subscriber writes.
+    #[test]
+    fn processing_histogram_excludes_a_packet_written_to_no_one() {
+        let now = Instant::now();
+        let arrival = now;
+        let left = now + Duration::from_micros(300);
+        let stats = ForwardStats::new(100_000_000, 100_000_000, 0, now).unwrap();
+        // dequeued 100us after arrival, fan-out to 50 subscribers done at 300us.
+        stats.record_forward_samples_with_processing(left, Some(200_000 / 50), [arrival]);
+        stats.record_forward_samples(left, [arrival]);
+        stats.record_forward_samples_with_processing(left, None, [arrival]);
+        stats.tick(now + Duration::from_millis(100));
+        let output = stats.snapshot();
+        assert_eq!(output.histogram_count, 3);
+        assert_eq!(output.processing_count, 1);
+        assert_eq!(output.processing_sum_ns, 4_000.0);
+        assert_eq!(
+            output.processing_per_write_ns, 4_000,
+            "the gauge is the window mean of the per-write samples"
+        );
+        // 4 us lands in the `le="4000"` bucket and, being cumulative, in every wider one.
+        let idx = PROCESSING_BOUNDS_NS
+            .iter()
+            .position(|b| *b == 4_000)
+            .unwrap();
+        assert_eq!(output.processing_buckets[idx], 1);
+        assert!(output.processing_buckets[idx..].iter().all(|c| *c == 1));
+        assert!(output.processing_buckets[..idx].iter().all(|c| *c == 0));
+        assert_eq!(stats.get_stats_ns(0), 300_000);
+        assert_eq!(stats.get_processing_per_write_ns(0), 4_000);
+    }
+    #[test]
+    fn a_cohort_without_processing_samples_leaves_the_processing_family_empty() {
+        let now = Instant::now();
+        let stats = ForwardStats::new(100_000_000, 100_000_000, 0, now).unwrap();
+        stats.record_forward_samples(now + Duration::from_micros(300), [now]);
+        stats.tick(now + Duration::from_millis(100));
+        let output = stats.snapshot();
+        assert_eq!(output.histogram_count, 1);
+        assert_eq!(output.processing_count, 0);
+        assert!(output.processing_buckets.iter().all(|c| *c == 0));
+        assert_eq!(
+            output.processing_per_write_ns, 0,
+            "report publishes the mean of an empty processing window as 0 (`forwardstats.go:437`)"
         );
     }
     #[test]

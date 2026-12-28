@@ -10258,6 +10258,13 @@ fn forwarding_packet_cohort_filters_buffered_and_out_of_order_without_replacing_
     stats.tick(now + Duration::from_millis(100));
     assert_eq!(stats.snapshot().histogram_count, 2);
     assert_eq!(stats.snapshot().histogram_sum_ns, 6_000_000.0);
+    // Both eligible packets were written to two subscribers, so the cohort performed four
+    // writes inside the 4 ms fan-out span. Each admitted packet reports that cohort's per-write
+    // share, and the two filtered packets contribute neither a transit nor a processing sample.
+    let output = stats.snapshot();
+    assert_eq!(output.processing_count, 2);
+    assert_eq!(output.processing_sum_ns, 2_000_000.0);
+    assert_eq!(output.processing_per_write_ns, 1_000_000);
 }
 
 #[path = "regression/svc_forward_timing.rs"]
