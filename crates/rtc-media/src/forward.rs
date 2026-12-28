@@ -78,6 +78,24 @@ pub(crate) fn request_pli(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LayerChanges {
+    changed: bool,
+    // No hash seeding or allocation on the unchanged packet path.
+    transports: std::collections::BTreeSet<TransportId>,
+}
+
+impl LayerChanges {
+    pub(crate) fn apply(self, engine: &mut MediaEngine, ui: usize, now: Instant, refresh: bool) {
+        if self.changed || refresh {
+            engine.update_dynacast(ui, now);
+        }
+        for tid in self.transports {
+            engine.allocate_transport(tid, now);
+        }
+    }
+}
+
 impl MediaEngine {
     // ------------------------------------------------------------------
     // subscriptions
@@ -390,7 +408,7 @@ impl MediaEngine {
 
     /// Settings were applied (immediately or after the debounce).
     pub(crate) fn on_settings_applied(&mut self, di: usize, now: Instant) {
-        let (ui, fec_alloc) = {
+        let (ui, allocation_tid) = {
             let Self {
                 ups,
                 downs,
@@ -403,11 +421,12 @@ impl MediaEngine {
             let Some(d) = downs.get_mut(di) else { return };
             let Some(up) = ups.get_mut(d.up) else { return };
             let was_stopped = d.current < 0;
+            let previous = (d.sub_muted, d.max_spatial, d.subscriber_temporal_limit);
             // Go applies the subscriber's protection before the mute/layer changes, and only when
             // the settings actually carry an FEC message (`pkg/rtc/subscribedtrack.go:411-414`).
             // A live encoder additionally asks for a re-allocation
             // (`pkg/sfu/downtrack_fec.go:225-240`).
-            let mut fec_alloc: Option<TransportId> = None;
+            let mut allocation_tid: Option<TransportId> = None;
             if let Some(fec) = d.settings.fec {
                 let protection = crate::fec_send_flow::protection_from_proto(fec.mode, fec.level);
                 if protection != d.fec_protection {
@@ -415,7 +434,7 @@ impl MediaEngine {
                     if let (Some(tid), Some(mid)) = (d.transport, d.mid) {
                         if let Some(t) = transports.get_mut(&tid) {
                             if t.set_fec_protection(mid, protection) {
-                                fec_alloc = Some(tid);
+                                allocation_tid = Some(tid);
                             }
                         }
                     }
@@ -423,6 +442,14 @@ impl MediaEngine {
             }
             d.apply_settings_layers(up);
             d.subscriber_temporal_limit(up, d.max_spatial);
+            // Go's OnSubscribedLayerChanged and mute callbacks invalidate
+            // the previous grant even if no new bandwidth sample arrives.
+            if d.negotiated
+                && d.is_video()
+                && previous != (d.sub_muted, d.max_spatial, d.subscriber_temporal_limit)
+            {
+                allocation_tid = d.transport;
+            }
             tracing::debug!(
                 track = %up.sid,
                 mid = ?d.mid,
@@ -458,12 +485,10 @@ impl MediaEngine {
                     now,
                 );
             }
-            (d.up, fec_alloc)
+            (d.up, allocation_tid)
         };
         self.update_dynacast(ui, now);
-        // Go's `OnSubscriptionChanged` from a protection change re-runs the allocation for the
-        // transport whose reserved repair overhead moved.
-        if let Some(tid) = fec_alloc {
+        if let Some(tid) = allocation_tid {
             self.allocate_transport(tid, now);
         }
     }
@@ -479,9 +504,9 @@ impl MediaEngine {
         multiple: bool,
         sizes: &[(u32, u32)],
         one_shot: bool,
-    ) -> bool {
+    ) -> LayerChanges {
         let Some(sizes) = up.media_sizes.observe(&up.mime, spatial, multiple, sizes) else {
-            return false;
+            return LayerChanges::default();
         };
         if one_shot {
             events.push(MediaEvent::TrackVideoSizeChanged {
@@ -496,25 +521,31 @@ impl MediaEngine {
     pub(crate) fn refresh_subscriber_limits(
         up: &UpTrack,
         downs: &mut crate::slab::Slab<DownTrack>,
-    ) -> bool {
-        let mut changed = false;
+    ) -> LayerChanges {
+        let mut changes = LayerChanges::default();
         for &di in &up.subscribers {
             if let Some(d) = downs.get_mut(di) {
                 let previous = (d.max_spatial, d.subscriber_temporal_limit);
                 d.apply_settings_layers(up);
                 d.subscriber_temporal_limit(up, d.max_spatial);
-                changed |= previous != (d.max_spatial, d.subscriber_temporal_limit);
+                if previous != (d.max_spatial, d.subscriber_temporal_limit) {
+                    changes.changed = true;
+                    if d.negotiated
+                        && let Some(tid) = d.transport
+                    {
+                        changes.transports.insert(tid);
+                    }
+                }
             }
         }
-        changed
+        changes
     }
 
     /// Publisher layers changed (bind / spec update): re-derive subscriber max layers.
     pub(crate) fn refresh_down_layers(&mut self, ui: usize, now: Instant) {
         let Self { ups, downs, .. } = self;
         let Some(up) = ups.get(ui) else { return };
-        Self::refresh_subscriber_limits(up, downs);
-        self.update_dynacast(ui, now);
+        Self::refresh_subscriber_limits(up, downs).apply(self, ui, now, true);
     }
 
     // ------------------------------------------------------------------
@@ -561,6 +592,7 @@ impl MediaEngine {
         self.select_codec_receivers(ui, now);
         let mut forwarding_admissions =
             crate::forward_timing::ForwardingAdmissions::new(data.forwarding_packets());
+        let mut limits = LayerChanges::default();
         let layer_changed = {
             let Self {
                 ups,
@@ -714,7 +746,7 @@ impl MediaEngine {
                 if let Some(sizes) = observation {
                     let multiple =
                         crate::video_dimensions::multiple_spatial_layers(&up.spec.codecs, &up.mime);
-                    layer_changed |= Self::observe_video_sizes(
+                    limits = Self::observe_video_sizes(
                         up, downs, events, spatial, multiple, &sizes, one_shot,
                     );
                 }
@@ -1174,9 +1206,7 @@ impl MediaEngine {
             Instant::now(),
             forwarding_dequeued_at,
         );
-        if layer_changed {
-            self.update_dynacast(ui, now);
-        }
+        limits.apply(self, ui, now, layer_changed);
     }
 
     /// Subscriber PLI/FIR → one throttled PLI upstream on the current (or target) layer.

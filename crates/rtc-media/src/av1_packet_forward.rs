@@ -190,6 +190,7 @@ impl MediaEngine {
             p
         });
         let mut admissions = ForwardingAdmissions::new(observation.as_slice());
+        let mut limits = crate::forward::LayerChanges::default();
         let mut changed = false;
         let vp9_dd_layers_changed;
         {
@@ -222,7 +223,7 @@ impl MediaEngine {
             if let Some(sizes) = parsed.resolutions() {
                 let multiple =
                     crate::video_dimensions::multiple_spatial_layers(&up.spec.codecs, &up.mime);
-                changed |= Self::observe_video_sizes(
+                limits = Self::observe_video_sizes(
                     up,
                     downs,
                     events,
@@ -448,9 +449,7 @@ impl MediaEngine {
             }
         }
         self.record_forwarding_cohort(&admissions, Instant::now(), dequeued);
-        if changed {
-            self.update_dynacast(ui, now);
-        }
+        limits.apply(self, ui, now, changed);
         // AV1's Buffer may resume parsing valid descriptors while an existing
         // downtrack intentionally remains on its unfiltered payload selector.
         self.on_dd_payload_packet(

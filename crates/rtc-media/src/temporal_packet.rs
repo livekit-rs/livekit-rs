@@ -298,7 +298,12 @@ impl MediaEngine {
         // MediaTrack's OnFpsChanged revisits subscriptions made before the
         // receiver had enough pictures to measure the temporal layers.
         if !completed && up.source_rates.encodings[index].calculated {
-            Self::refresh_subscriber_limits(up, &mut self.downs);
+            Self::refresh_subscriber_limits(up, &mut self.downs).apply(
+                self,
+                ui,
+                data.packet.timestamp,
+                false,
+            );
         }
     }
 }

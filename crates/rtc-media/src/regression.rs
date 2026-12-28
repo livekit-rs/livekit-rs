@@ -2137,6 +2137,17 @@ fn peer_stats_connected_fixture(
     (engine, tid, di, peer, packets)
 }
 
+#[test]
+fn subscription_limits_reallocate_without_waiting_for_another_bandwidth_sample() {
+    let now = Instant::now();
+    let (mut engine, tid, di) = peer_stats_allocation_fixture(now);
+    for (disabled, expected) in [(true, 0), (false, 500_000)] {
+        engine.downs.get_mut(di).unwrap().settings.disabled = disabled;
+        engine.on_settings_applied(di, now);
+        assert_eq!(engine.transports[&tid].allocated_bps, expected);
+    }
+}
+
 fn peer_stats_observation(at: Instant, raw: u64) -> str0m::bwe::BweSnapshot {
     use str0m::bwe::{Bitrate, BweEstimateCause, BweFeedbackObservation, BweSnapshot};
     BweSnapshot {

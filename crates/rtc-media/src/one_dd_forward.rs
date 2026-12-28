@@ -179,6 +179,7 @@ impl MediaEngine {
         }
         let spatial = layer as i32;
         let temporal = parsed.as_ref().map_or(0, PacketParsed::temporal);
+        let mut limits = crate::forward::LayerChanges::default();
         let mut changed = false;
         if !blank {
             let ssrc_spatial = up.spatial_for_rid(data.rid);
@@ -195,7 +196,7 @@ impl MediaEngine {
                 });
             }
             if let Some(sizes) = parsed.as_ref().and_then(PacketParsed::resolutions) {
-                changed |= Self::observe_video_sizes(
+                limits = Self::observe_video_sizes(
                     up,
                     &mut self.downs,
                     &mut self.events,
@@ -447,8 +448,6 @@ impl MediaEngine {
             }
         }
         self.record_forwarding_cohort(&admissions, Instant::now(), dequeued);
-        if changed {
-            self.update_dynacast(ui, now);
-        }
+        limits.apply(self, ui, now, changed);
     }
 }
