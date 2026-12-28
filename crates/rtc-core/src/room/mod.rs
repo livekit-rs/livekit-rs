@@ -18,6 +18,7 @@ mod participant_updates;
 mod publish;
 mod requests;
 mod subscribe;
+pub mod subscribe_pace;
 #[cfg(test)]
 mod tests;
 mod transport_fallback;
@@ -170,6 +171,7 @@ pub(crate) fn compare_participant(a: &ParticipantInfo, b: &ParticipantInfo) -> i
 }
 
 pub struct Room {
+    subscribe_pacer: Option<Arc<subscribe_pace::SubscribePacer>>,
     lifecycle: LifecycleCounters,
     key: RoomKey,
     info: RoomInfo,
@@ -243,6 +245,10 @@ pub struct Room {
 }
 
 impl Room {
+    pub fn set_subscribe_pacer(&mut self, pacer: Option<Arc<subscribe_pace::SubscribePacer>>) {
+        self.subscribe_pacer = pacer;
+    }
+
     /// Create a room. `overrides` are CreateRoom / token room config values (> 0
     /// or non-empty overrides the configured default).
     pub fn new(
@@ -342,6 +348,7 @@ impl Room {
             d.playout_delay
         };
         let mut room = Room {
+            subscribe_pacer: None,
             lifecycle: Default::default(),
             key,
             info,

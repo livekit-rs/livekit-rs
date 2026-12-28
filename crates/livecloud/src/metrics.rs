@@ -191,6 +191,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_packet_bytes(&mut out, &st.node_id, &s);
     append_fec(&mut out, &st.node_id, &s);
     append_room_duration(&mut out, &st.node_id, &s);
+    append_subscribe_pace(&mut out, &st.node_id, &st.manager.subscribe_pace_shadow());
     append_quality(&mut out, &st.node_id, &s);
     append_rtcp_nack(&mut out, &st.node_id, &s);
     append_rtx_capped(&mut out, &st.node_id, &s);
@@ -401,6 +402,56 @@ fn append_forward_histogram(
     out.push_str("# EOF\n");
 }
 
+fn append_subscribe_pace(
+    out: &mut String,
+    node_id: &str,
+    rows: &[rtc_core::room::subscribe_pace::Histogram],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let name = "livekit_subscribe_pace_shadow_delay_ms";
+    let node_id = escape(node_id);
+    out.push_str(&format!(
+        "# HELP {name} Wait that pacing video subscribes at each rate would add, per video subscribe.\n# TYPE {name} histogram\n"
+    ));
+    for row in rows {
+        let labels = format!("node_id=\"{node_id}\",node_type=\"SERVER\",rate=\"{}\"", row.rate);
+        append_histogram_samples(
+            out,
+            name,
+            &labels,
+            &rtc_core::room::subscribe_pace::BOUNDS_MS.map(|ms| ms as i64),
+            &row.buckets,
+            row.count,
+            row.sum_ms,
+        );
+    }
+    out.push_str("# EOF\n");
+}
+
+#[test]
+fn subscribe_pace_exports_only_observed_rates_with_one_family_header() {
+    use rtc_core::room::subscribe_pace::Histogram;
+    let mut out = String::from("# EOF\n");
+    append_subscribe_pace(&mut out, "n", &[]);
+    assert_eq!(out, "# EOF\n");
+    let rows = ["0.5", "10"].map(|rate| Histogram {
+        rate: rate.into(),
+        count: 1,
+        buckets: [1; 14],
+        ..Default::default()
+    });
+    append_subscribe_pace(&mut out, "n", &rows);
+    assert_eq!(out.matches("# TYPE").count(), 1);
+    assert_eq!(out.matches("# EOF").count(), 1);
+    assert_eq!(out.matches("_bucket{").count(), 30);
+    assert!(out.contains("livekit_subscribe_pace_shadow_delay_ms_count{node_id=\"n\",node_type=\"SERVER\",rate=\"0.5\"} 1\n"));
+}
+
 /// One cumulative histogram family as the collector holds it: its declared bounds, the
 /// bucket counts, and the totals the Go encoder emits after the buckets.
 struct ForwardSummary<'a> {
@@ -424,6 +475,18 @@ fn append_forward_summary(out: &mut String, labels: &str, family: &ForwardSummar
         sum,
     } = *family;
     out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
+    append_histogram_samples(out, name, labels, bounds, buckets, count, sum);
+}
+
+fn append_histogram_samples(
+    out: &mut String,
+    name: &str,
+    labels: &str,
+    bounds: &[i64],
+    buckets: &[u64],
+    count: u64,
+    sum: f64,
+) {
     for (bound, bucket) in bounds.iter().zip(buckets) {
         out.push_str(&format!(
             "{name}_bucket{{{labels},le=\"{}\"}} {bucket}\n",

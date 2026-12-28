@@ -574,6 +574,51 @@ fn publish(
 }
 
 #[test]
+fn subscribe_pace_shadow_only_samples_prepared_async_video() {
+    let (mut room, now) = room();
+    let pacer = crate::room::subscribe_pace::SubscribePacer::new(&[1.0]).unwrap();
+    room.set_subscribe_pacer(Some(pacer.clone()));
+    let owner = room.join(params("publisher", 16, true), now).unwrap();
+    let pc = transport_of(&room.take_effects(), &owner.sid, PcRole::Single);
+    publish(&mut room, &owner, pc, "a", TrackKind::Audio, "0", now);
+    publish(&mut room, &owner, pc, "v", TrackKind::Video, "1", now);
+    let tracks = room
+        .participants
+        .get_mut(&owner.sid)
+        .unwrap()
+        .snapshot()
+        .tracks;
+    let track = |kind| tracks.iter().find(|t| t.kind == kind).unwrap().sid.clone();
+    let video = track(TrackKind::Video);
+    for name in ["sync", "failed", "ok"] {
+        let mut join = params(name, 16, true);
+        join.auto_subscribe = false;
+        let sid = room.join(join, now).unwrap().sid;
+        room.participants.get_mut(&sid).unwrap().capabilities.one_shot = name == "sync";
+        for id in [track(TrackKind::Audio), video.clone()] {
+            room.subscribe(&sid, &id, now);
+            room.subscribe(&sid, &id, now);
+            if name == "failed" && id == video {
+                room.subscription_failed(&sid, &id, SubscriptionError::CodecUnsupported);
+                continue;
+            }
+            for _ in 0..2 {
+                room.handle_media_event(
+                    MediaEvent::SubscriptionPrepared {
+                        subscriber: sid.clone(),
+                        track_sid: id.clone(),
+                    },
+                    now,
+                );
+            }
+        }
+    }
+    let rows = pacer.snapshot();
+    assert_eq!(rows[0].count, 1);
+    assert_eq!(rows[0].sum_ms, 1000.0);
+}
+
+#[test]
 fn published_kind_children_partition_the_total_and_outlive_their_tracks() {
     let (mut room, now) = room();
     let alice = room.join(params("alice", 16, true), now).unwrap();

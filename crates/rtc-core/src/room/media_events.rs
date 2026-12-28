@@ -123,6 +123,11 @@ impl Room {
                     && sub.requested
                 {
                     sub.prepared = true;
+                    if let (Some(pacer), Some(delays)) =
+                        (&self.subscribe_pacer, sub.pace_delays.take())
+                    {
+                        pacer.record(delays);
+                    }
                 }
             }
             MediaEvent::LocalDescription {

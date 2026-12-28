@@ -1152,6 +1152,7 @@ yaml_struct! {
 yaml_struct! { LimitConfig => "config.LimitConfig" {
     num_tracks: i32 = 0,
     bytes_per_sec: f32 = 0.0,
+    subscribe_pace_shadow_rates: Vec<f64> = Vec::new(),
     subscription_limit_video: i32 = 0,
     subscription_limit_audio: i32 = 0,
     max_metadata_size: u32 = 512 * 1024,

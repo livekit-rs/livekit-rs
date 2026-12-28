@@ -240,6 +240,13 @@ impl Room {
         if let Some(p) = self.participants.get_mut(sid)
             && let Some(sub) = p.subscriptions.get_mut(track_sid)
         {
+            // Reserve before media setup, even when it fails. Only a new
+            // downtrack emits SubscriptionPrepared and records the sample.
+            sub.pace_delays = if track.kind == TrackKind::Video && !p.capabilities.one_shot {
+                self.subscribe_pacer.as_ref().map(|pacer| pacer.take(now))
+            } else {
+                None
+            };
             sub.requested = true;
             sub.desired_since = None;
         }
@@ -251,7 +258,6 @@ impl Room {
                 notified_at: None,
             });
         self.media(MediaCommand::Subscribe(spec));
-        let _ = now;
     }
 
     /// Fixed subscriptionmanager.reconcileWorker: retry the current resolver cause,
@@ -732,6 +738,7 @@ impl Room {
             s.requested = false;
             s.bound = false;
             s.prepared = false;
+            s.pace_delays = None;
         }
         self.signal(
             subscriber,

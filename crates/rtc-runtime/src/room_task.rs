@@ -1915,6 +1915,7 @@ mod tests {
             },
             webhook: WebhookConfig::default(),
             limits: Limits {
+                subscribe_pace_shadow_rates: Vec::new(),
                 subscription_limit_video: None,
                 subscription_limit_audio: None,
                 max_metadata_size: Some(512 << 10),

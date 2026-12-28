@@ -12,6 +12,7 @@ use rtc_core::events::{EventSink, RoomEndReason};
 use rtc_core::ids::*;
 use rtc_core::media_api::DataKind;
 use rtc_core::model::*;
+use rtc_core::room::subscribe_pace::{Histogram as PaceHistogram, SubscribePacer};
 use rtc_core::room::{OpError, Room};
 use rtc_core::session::{JoinError, JoinParams};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -354,6 +355,7 @@ struct Inner {
     egress_shape_gate: Mutex<Option<EgressShapeGate>>,
     agent_events: crate::api::AgentEventSender,
     room_policy: Arc<RoomPolicy>,
+    subscribe_pacer: Option<Arc<SubscribePacer>>,
     participant_update_sizer: Mutex<Option<Arc<dyn rtc_core::room::ParticipantUpdateSizer>>>,
     rooms: Mutex<HashMap<RoomKey, RoomEntry>>,
     /// Compiled `prometheus.room_exclude_regex`, once at construction; `None` when
@@ -400,6 +402,7 @@ impl RoomManager {
                 forward_stats_worker: crate::forward_stats::ForwardStatsWorker::new(
                     deps.config.rtc.forward_stats.as_ref(),
                 ),
+                subscribe_pacer: SubscribePacer::new(&deps.config.limits.subscribe_pace_shadow_rates),
                 owner_lifecycle: Mutex::new(None),
                 deps,
                 recording: Arc::new(crate::automatic_recording::RecordingExecutor::default()),
@@ -797,6 +800,7 @@ impl RoomManager {
                 std::time::Instant::now(),
             )
         };
+        room.set_subscribe_pacer(self.inner.subscribe_pacer.clone());
         if let Some(sizer) = self.inner.participant_update_sizer.lock().unwrap().clone() {
             room.set_participant_update_sizer(sizer);
         }
@@ -1606,6 +1610,10 @@ impl RoomManager {
     }
     pub fn record_signaling(&self, bytes: usize, outgoing: bool) {
         self.inner.process_stats.record_signaling(bytes, outgoing);
+    }
+
+    pub fn subscribe_pace_shadow(&self) -> Vec<PaceHistogram> {
+        self.inner.subscribe_pacer.as_ref().map_or_else(Vec::new, |p| p.snapshot())
     }
 
     pub fn node_stats(&self) -> NodeStats {

@@ -1,7 +1,7 @@
 //! Per-participant room state.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::ids::*;
 use crate::media_api::PcRole;
@@ -115,6 +115,7 @@ pub(crate) struct Subscription {
     /// Unresolved explicit intent clock, preserved across resolver retries.
     pub desired_since: Option<Instant>,
     pub prepared: bool,
+    pub pace_delays: Option<Vec<Duration>>,
     /// Media layer created the down track.
     pub requested: bool,
     pub bound: bool,

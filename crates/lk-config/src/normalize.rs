@@ -834,6 +834,7 @@ pub(crate) fn to_server_config(
     // --- limits
     let l = &cfg.limit;
     let limits = Limits {
+        subscribe_pace_shadow_rates: l.subscribe_pace_shadow_rates.clone(),
         subscription_limit_video: if l.subscription_limit_video > 0 {
             Some(l.subscription_limit_video as u32)
         } else {
@@ -1004,6 +1005,32 @@ mod tests {
         assert!(is_valid_domain("turn.example.com."));
         assert!(!is_valid_domain("localhost"));
         assert!(!is_valid_domain("bad_domain.com"));
+    }
+
+    #[test]
+    fn subscribe_pace_shadow_rates_project_from_yaml() {
+        let mut c = Config::default();
+        c.rtc.node_ip.v4 = "10.0.0.1".into();
+        crate::official::decode_yaml(
+            "limit: {subscribe_pace_shadow_rates: [0.5, 10, 10, -1]}",
+            true,
+            &mut c,
+        )
+        .unwrap();
+        let (server, _) = to_server_config(
+            &c,
+            Extras {
+                node_ip_auto_generated: true,
+                node_id: "ND_pace".into(),
+                extension: None,
+                cpus: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            server.limits.subscribe_pace_shadow_rates,
+            [0.5, 10.0, 10.0, -1.0]
+        );
     }
 
     #[test]

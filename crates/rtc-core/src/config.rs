@@ -978,6 +978,7 @@ pub struct WebhookConfig {
 /// rejects every value including the empty one, exactly like upstream `LimitConfig`.
 #[derive(Clone, Debug, Default)]
 pub struct Limits {
+    pub subscribe_pace_shadow_rates: Vec<f64>,
     /// Preserve the signed upstream limit, including negative rejection semantics.
     pub max_data_track_custom_encoding_length: i64,
     pub max_data_blob_key_length: i64,
@@ -1236,6 +1237,7 @@ mod room_policy_tests {
             },
             webhook: WebhookConfig::default(),
             limits: Limits {
+                subscribe_pace_shadow_rates: Vec::new(),
                 max_data_track_custom_encoding_length: 32,
                 max_data_tracks_per_participant: 20,
                 max_data_blob_key_length: 256,
