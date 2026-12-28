@@ -8,6 +8,34 @@ use crate::events::EngineEvent;
 use crate::media_api::{MediaCommand, PcRole, TransportSpec};
 use crate::session::{JoinError, JoinInfo, JoinParams, ReconnectInfo, SessionRequest};
 
+/// `participant_signal.go:317-322`: the replay row is a stub — `Sid`, `Identity`, the `Version` this
+/// recipient was sent, and `State` forced to DISCONNECTED. Go leaves every other field at its zero value,
+/// which is why a row the client saw with tracks comes back without them.
+fn disconnected_stub(sid: &ParticipantSid, seen: &UpdateInfo) -> ParticipantInfo {
+    ParticipantInfo {
+        sid: sid.clone(),
+        identity: seen.identity.clone(),
+        name: String::new(),
+        state: ParticipantState::Disconnected,
+        tracks: Vec::new(),
+        data_tracks: Vec::new(),
+        metadata: String::new(),
+        attributes: Default::default(),
+        joined_at_ms: 0,
+        version: seen.version,
+        // Go's stub has `Permission == nil`. The engine model cannot represent an absent permission, so
+        // this row carries an all-default one; the field *values* are parity, the presence is not.
+        permission: Default::default(),
+        region: String::new(),
+        is_publisher: false,
+        kind: Default::default(),
+        kind_details: Vec::new(),
+        disconnect_reason: Default::default(),
+        client_protocol: 0,
+        capabilities: Vec::new(),
+    }
+}
+
 /// Result of a successful join.
 #[derive(Clone, Debug)]
 pub struct Joined {
@@ -146,7 +174,7 @@ impl Room {
             next_subscription_reconcile: now + Duration::from_secs(3),
             dynacast_resend: None,
             track_settings: HashMap::new(),
-            sent_versions: HashMap::new(),
+            update_cache: Default::default(),
             ready: false,
             queued_updates: BTreeMap::new(),
             generation: SessionGeneration::default(),
@@ -235,7 +263,7 @@ impl Room {
         self.apply_ice_preference(&sid, false, now);
 
         // JoinResponse is the first message; it shows our own state as JOINING.
-        let others = self.visible_others(&sid);
+        let others = self.visible_others(&sid, now);
         let enabled_publish_codecs = self.enabled_publish_codecs(codec_restrictions);
         // Go's `Room: r.ToProto()` (`room.go:1051`) is the proxy's published message, so the
         // joiner is counted only once the room has actually been published with it in. The
@@ -269,7 +297,7 @@ impl Room {
             p.ready = true;
             crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone())
         };
-        self.flush_queued_updates(&sid);
+        self.flush_queued_updates(&sid, now);
         self.broadcast_participant(&sid, false, now);
         self.mark_room_dirty(recorder_flipped, now);
 
@@ -442,7 +470,7 @@ impl Room {
         if let Some(p) = self.participants.get_mut(sid) {
             p.ready = true;
         }
-        self.flush_queued_updates(sid);
+        self.flush_queued_updates(sid, now);
         if self
             .participants
             .get(sid)
@@ -464,11 +492,12 @@ impl Room {
                         .map(|age| age.saturating_add(Duration::from_secs(1)))
                         .unwrap_or_default(),
                 );
-            let gone: Vec<ParticipantInfo> = self
-                .recently_disconnected
-                .iter()
-                .filter(|(t, _)| now.saturating_duration_since(*t) <= look_back)
-                .map(|(_, info)| info.clone())
+            let gone: Vec<ParticipantInfo> = self.participants.get(sid)
+                .into_iter()
+                .flat_map(|p| p.update_cache.iter_mru())
+                .filter(|(_, seen)| seen.state == ParticipantState::Disconnected
+                    && now.saturating_duration_since(seen.updated_at) <= look_back)
+                .map(|(key, seen)| disconnected_stub(key, seen))
                 .collect();
             if !gone.is_empty() {
                 self.signal(sid, SignalEvent::ParticipantUpdate(gone));
@@ -501,7 +530,7 @@ impl Room {
                 all.push(p.snapshot());
             }
         }
-        self.send_participant_updates(sid, all);
+        self.send_participant_updates(sid, all, now);
         // `Room.ResumeParticipant` sends `p.SendRoomUpdate(r.ToProto())` (`room.go:599`), which is
         // the proxy's published message (`room.go:324-326`, `protoproxy.go:86-90`), not a fresh
         // derive: nothing in the resume path marks the proxy dirty, so a change that only queued
@@ -564,7 +593,6 @@ impl Room {
                 return; // stale socket of a replaced session
             }
             p.signal_connected = false;
-            p.ready = false;
             p.signal_closed_at = Some(now);
             !p.ice_connected_once
         };
@@ -574,7 +602,7 @@ impl Room {
     }
 
     /// Others visible to `sid` (excludes hidden participants and self).
-    pub(super) fn visible_others(&mut self, sid: &ParticipantSid) -> Vec<ParticipantInfo> {
+    pub(super) fn visible_others(&mut self, sid: &ParticipantSid, now: Instant) -> Vec<ParticipantInfo> {
         let mut out = Vec::new();
         for (other, p) in self.participants.iter_mut() {
             if other == sid || p.is_hidden() || p.is_disconnected() {
@@ -584,7 +612,15 @@ impl Room {
         }
         if let Some(me) = self.participants.get_mut(sid) {
             for info in &out {
-                me.sent_versions.insert(info.sid.clone(), info.version);
+                me.update_cache.insert(
+                    info.sid.clone(),
+                    UpdateInfo {
+                        identity: info.identity.clone(),
+                        version: info.version,
+                        state: info.state,
+                        updated_at: now,
+                    },
+                );
             }
         }
         out
@@ -728,11 +764,6 @@ impl Room {
         p.info.disconnect_reason = reason;
         p.mark_dirty();
         let gone = p.snapshot();
-        if self.recently_disconnected.len() >= RECENT_DISCONNECT_MEMORY {
-            self.recently_disconnected.pop_front();
-        }
-        self.recently_disconnected.push_back((now, gone.clone()));
-
         if !p.is_hidden() {
             let recipients: Vec<ParticipantSid> = self.participants.keys().cloned().collect();
             for r in recipients {
@@ -741,7 +772,7 @@ impl Room {
                         && reason == DisconnectReason::DuplicateIdentity
                 });
                 if !skip {
-                    self.send_participant_updates(&r, vec![gone.clone()]);
+                    self.send_participant_updates(&r, vec![gone.clone()], now);
                 }
             }
         }

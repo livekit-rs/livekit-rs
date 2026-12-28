@@ -12,10 +12,17 @@ const LEVEL_QUANTIZATION: f32 = 8.0;
 
 impl Room {
     /// Deliver participant infos to one recipient with upstream filtering rules.
+    ///
+    /// Go `SendParticipantUpdate` (`participant_signal.go:82-131`) fixes the order per row: the
+    /// recency-touching `Get` guard (`:101`) runs **before** the hidden skip (`:115`), and the cache `Add`
+    /// (`:120`) runs before the write (`:131`). Both details are load-bearing: the guard's touch decides
+    /// which rows survive the 128-entry bound, and caching before the write is what lets a resumed client be
+    /// replayed a row whose socket was already gone.
     pub(super) fn send_participant_updates(
         &mut self,
         recipient: &ParticipantSid,
         infos: Vec<ParticipantInfo>,
+        now: Instant,
     ) {
         let Some(r) = self.participants.get_mut(recipient) else {
             return;
@@ -25,12 +32,13 @@ impl Room {
         }
         let mut out = Vec::with_capacity(infos.len());
         for info in infos {
-            if &info.sid != recipient && info.permission.hidden {
+            // `:101-114`: an outdated row is dropped, and the read still moves its entry to the front.
+            if let Some(seen) = r.update_cache.get(&info.sid)
+                && info.version < seen.version
+            {
                 continue;
             }
-            if let Some(seen) = r.sent_versions.get(&info.sid)
-                && info.version < *seen
-            {
+            if &info.sid != recipient && info.permission.hidden {
                 continue;
             }
             if !r.ready {
@@ -43,7 +51,15 @@ impl Room {
                 }
                 continue;
             }
-            r.sent_versions.insert(info.sid.clone(), info.version);
+            r.update_cache.insert(
+                info.sid.clone(),
+                UpdateInfo {
+                    identity: info.identity.clone(),
+                    version: info.version,
+                    state: info.state,
+                    updated_at: now,
+                },
+            );
             out.push(info);
         }
         if !out.is_empty() {
@@ -51,7 +67,7 @@ impl Room {
         }
     }
 
-    pub(super) fn flush_queued_updates(&mut self, sid: &ParticipantSid) {
+    pub(super) fn flush_queued_updates(&mut self, sid: &ParticipantSid, now: Instant) {
         let queued: Vec<ParticipantInfo> = match self.participants.get_mut(sid) {
             Some(p) => std::mem::take(&mut p.queued_updates)
                 .into_values()
@@ -59,7 +75,7 @@ impl Room {
             None => return,
         };
         if !queued.is_empty() {
-            self.send_participant_updates(sid, queued);
+            self.send_participant_updates(sid, queued, now);
         }
     }
 
@@ -71,7 +87,7 @@ impl Room {
         &mut self,
         sid: &ParticipantSid,
         immediate: bool,
-        _now: Instant,
+        now: Instant,
     ) {
         // These entrypoints represent participant changes, unlike read/batch flush paths.
         self.remember_participant_change(sid);
@@ -81,19 +97,19 @@ impl Room {
         let info = p.snapshot();
         let hidden = p.is_hidden();
         let publisher = p.info.is_publisher;
-        self.send_participant_updates(sid, vec![info.clone()]);
+        self.send_participant_updates(sid, vec![info.clone()], now);
         if hidden {
             return;
         }
         if immediate || publisher {
-            self.send_to_others(sid, info);
+            self.send_to_others(sid, info, now);
         } else if !self.batch_pending.contains(sid) {
             self.batch_pending.push(sid.clone());
         }
     }
 
     /// Broadcast to everyone except `sid` without touching `sid`'s own copy.
-    pub(super) fn broadcast_to_others(&mut self, sid: &ParticipantSid) {
+    pub(super) fn broadcast_to_others(&mut self, sid: &ParticipantSid, now: Instant) {
         // These entrypoints represent participant changes, unlike read/batch flush paths.
         self.remember_participant_change(sid);
         let Some(p) = self.participants.get_mut(sid) else {
@@ -103,10 +119,10 @@ impl Room {
             return;
         }
         let info = p.snapshot();
-        self.send_to_others(sid, info);
+        self.send_to_others(sid, info, now);
     }
 
-    fn send_to_others(&mut self, sid: &ParticipantSid, info: ParticipantInfo) {
+    fn send_to_others(&mut self, sid: &ParticipantSid, info: ParticipantInfo, now: Instant) {
         // An immediate/publisher send dequeues that participant's pending
         // snapshot (fixed PushAndDequeueUpdates), so the next batch does not
         // repeat a callback already delivered through the immediate path.
@@ -118,11 +134,11 @@ impl Room {
             .cloned()
             .collect();
         for other in others {
-            self.send_participant_updates(&other, vec![info.clone()]);
+            self.send_participant_updates(&other, vec![info.clone()], now);
         }
     }
 
-    pub(super) fn flush_batched_updates(&mut self) {
+    pub(super) fn flush_batched_updates(&mut self, now: Instant) {
         let pending = std::mem::take(&mut self.batch_pending);
         let mut infos = Vec::with_capacity(pending.len());
         for sid in pending {
@@ -140,7 +156,7 @@ impl Room {
         let recipients: Vec<_> = self.participants.keys().cloned().collect();
         for recipient in recipients {
             for chunk in &chunks {
-                self.send_participant_updates(&recipient, chunk.clone());
+                self.send_participant_updates(&recipient, chunk.clone(), now);
             }
         }
     }

@@ -180,10 +180,10 @@ impl Room {
         };
         let seen = self
             .participants
-            .get(sid)
-            .and_then(|p| p.sent_versions.get(&publisher).copied());
+            .get_mut(sid)
+            .and_then(|p| p.update_cache.get(&publisher).map(|seen| seen.version));
         if seen.is_none_or(|v| v < publisher_info.version) {
-            self.send_participant_updates(sid, vec![publisher_info.clone()]);
+            self.send_participant_updates(sid, vec![publisher_info.clone()], now);
         }
 
         let Some(track) = publisher_info

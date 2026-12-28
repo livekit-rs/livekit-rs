@@ -876,7 +876,7 @@ impl Room {
         let track_sid = track.sid.clone();
         self.lifecycle.track_publish_success += 1;
         // Publisher gets no update for its own publication; others do, now.
-        self.broadcast_to_others(sid);
+        self.broadcast_to_others(sid, now);
         self.mark_room_dirty(false, now);
 
         let participant = match self.participants.get_mut(sid) {
@@ -983,7 +983,7 @@ impl Room {
                 );
             }
         }
-        self.broadcast_to_others(sid);
+        self.broadcast_to_others(sid, now);
         self.mark_room_dirty(false, now);
 
         let participant = match self.participants.get_mut(sid) {

@@ -2704,24 +2704,45 @@ fn resume_replaces_capabilities_before_disconnected_updates_and_keeps_reconnect_
             },
             now,
         );
-        room.take_effects();
-        // Ordinary updates queue while signaling is down regardless of the
-        // disconnected replay capability. The leave overwrites its joining
-        // version, so exactly one queued disconnected entry must survive.
-        let queued = &room.participants[&old.sid].queued_updates;
+        // A non-publisher's departure row is released by the batch worker, not by the close
+        // (`room.go:1291`, `:2526`, `:1745`). The fan-out reaches the member whose signal is down as an
+        // ordinary send: Go writes the row into that recipient's `updateCache`
+        // (`participant_signal.go:120`) *before* it tries the sink (`:131`), so the dead socket drops the
+        // frame but not the memory of it.
+        room.tick(now + Duration::from_secs(3));
+        let told: Vec<ParticipantInfo> = signals_to(&room.take_effects(), &old.sid)
+            .iter()
+            .filter_map(|signal| match signal {
+                SignalEvent::ParticipantUpdate(infos) => Some(infos.clone()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|info| info.sid == gone.sid && info.state == ParticipantState::Disconnected)
+            .collect();
+        // Ordinary updates are no longer held while signaling is down regardless of the disconnected
+        // replay capability. The leave overwrites its joining version, so exactly one row per sid exists.
         assert_eq!(
-            queued.get(&gone.sid).unwrap().state,
-            ParticipantState::Disconnected
+            told.len(),
+            1,
+            "the batch tick hands the departure row to the member whose socket is gone"
         );
+        assert_eq!(told[0].state, ParticipantState::Disconnected);
+        assert!(room.participants[&old.sid].queued_updates.is_empty());
+        let told_version = told[0].version;
         assert_eq!(
-            queued.values().filter(|info| info.sid == gone.sid).count(),
-            1
+            room.participants[&old.sid]
+                .update_cache
+                .iter_mru()
+                .filter(|(sid, _)| *sid == &gone.sid)
+                .count(),
+            1,
+            "the cache is keyed by sid, so a join row and its departure leave one entry"
         );
         let mut incoming = params("returning", 0, false);
         incoming.reconnect = true;
         incoming.capabilities.disconnected_update = supports_after;
         let expected = incoming.capabilities;
-        let resumed = room.join(incoming, now).unwrap();
+        let resumed = room.join(incoming, now + Duration::from_secs(3)).unwrap();
         assert_eq!(resumed.sid, old.sid);
         assert_ne!(resumed.generation, old.generation);
         assert_eq!(room.participants[&old.sid].capabilities, expected);
@@ -2729,30 +2750,33 @@ fn resume_replaces_capabilities_before_disconnected_updates_and_keeps_reconnect_
         let effects = room.take_effects();
         let signals = signals_to(&effects, &old.sid);
         assert!(matches!(signals[0], SignalEvent::Reconnect(_)));
-        let gone_reports = signals
+        assert!(
+            matches!(&signals[1], SignalEvent::ParticipantUpdate(_)),
+            "a peer re-announce follows Reconnect for both capability values"
+        );
+        let replayed: Vec<ParticipantInfo> = signals
             .iter()
             .filter_map(|signal| match signal {
-                SignalEvent::ParticipantUpdate(infos) => Some(
-                    infos
-                        .iter()
-                        .filter(|info| {
-                            info.sid == gone.sid && info.state == ParticipantState::Disconnected
-                        })
-                        .count(),
-                ),
+                SignalEvent::ParticipantUpdate(infos) => Some(infos.clone()),
                 _ => None,
             })
-            .sum::<usize>();
-        assert!(
-            matches!(&signals[1], SignalEvent::ParticipantUpdate(infos)
-            if infos.iter().any(|info| info.sid == gone.sid)),
-            "ordinary queued update flush follows Reconnect for both capability values"
-        );
+            .flatten()
+            .filter(|info| info.sid == gone.sid && info.state == ParticipantState::Disconnected)
+            .collect();
         assert_eq!(
-            gone_reports,
-            1 + usize::from(supports_after),
-            "one ordinary queued update plus exactly one capability-gated recent-disconnect replay"
+            replayed.len(),
+            usize::from(supports_after),
+            "one capability-gated replay and no leftover from a queue that the reference never fills"
         );
+        if supports_after {
+            // `participant_signal.go:317-322`: the replay is a stub of the four cached fields at the
+            // version this client was told, not the row the room last had.
+            assert_eq!(replayed[0].version, told_version);
+            assert_eq!(replayed[0].identity.as_str(), "gone");
+            assert_eq!(replayed[0].tracks.len(), 0);
+            assert_eq!(replayed[0].joined_at_ms, 0);
+            assert_eq!(replayed[0].client_protocol, 0);
+        }
         assert!(room.participants[&old.sid].queued_updates.is_empty());
     }
 }
@@ -4514,7 +4538,7 @@ fn stored_api_view_keeps_private_native_dimensions_until_real_participant_change
     // A no-op update and a normal batch flush cannot turn private receiver changes into store writes.
     room.api_update_participant(&identity, "", "", &BTreeMap::new(), None, now)
         .unwrap();
-    room.flush_batched_updates();
+    room.flush_batched_updates(now);
     assert_eq!(
         room.get_participant_stored(&identity).unwrap().tracks[0].width,
         0
@@ -7403,7 +7427,7 @@ fn filtered_empty_participant_update_does_not_create_an_empty_signal_frame() {
     )
     .unwrap();
     room.take_effects();
-    room.send_participant_updates(&observer.sid, vec![old]);
+    room.send_participant_updates(&observer.sid, vec![old], now);
     assert!(
         signals_to(&room.take_effects(), &observer.sid).is_empty(),
         "an outdated chunk becoming empty is suppressed by the actual signaling consumer"
@@ -7412,7 +7436,7 @@ fn filtered_empty_participant_update_does_not_create_an_empty_signal_frame() {
         .get_participant(&Identity("filter-source".into()))
         .unwrap();
     hidden.permission.hidden = true;
-    room.send_participant_updates(&observer.sid, vec![hidden]);
+    room.send_participant_updates(&observer.sid, vec![hidden], now);
     assert!(signals_to(&room.take_effects(), &observer.sid).is_empty());
     assert_ne!(source.sid, observer.sid);
 }
@@ -8346,3 +8370,5 @@ mod addtrack_gates {
 }
 
 mod answer_codec_order;
+
+mod update_cache_replay;

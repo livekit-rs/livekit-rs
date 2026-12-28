@@ -42,7 +42,7 @@ pub use lifecycle::LifecycleCounters;
 pub use api::OpError;
 pub use debug::{DebugParticipantSnapshot, DebugPendingTracks, DebugRoomSnapshot};
 pub use join::Joined;
-pub(crate) use participant::Participant;
+pub(crate) use participant::{Participant, UpdateInfo};
 pub use participant_updates::ParticipantUpdateSizer;
 
 /// Upstream `PingIntervalSeconds` / `PingTimeoutSeconds`.
@@ -57,8 +57,6 @@ const ROOM_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 const JOIN_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a transport failure the participant is closed unless it resumes.
 const DISCONNECT_CLEANUP: Duration = Duration::from_secs(5);
-/// Recently disconnected participants reported after a resume (v>8).
-const RECENT_DISCONNECT_MEMORY: usize = 64;
 const MAX_PENDING_TRACKS: usize = 20;
 const MAX_QUEUED_PER_CID: usize = 3;
 const MAX_DATA_TRACK_DESCRIPTION_BYTES: usize = 4096;
@@ -147,7 +145,6 @@ pub struct Room {
     next_error_supervision: Instant,
     /// user_packet_deduper.go:28-33 - the room's nonce chain.
     dedup: dedup::UserPacketDeduper,
-    recently_disconnected: VecDeque<(Instant, ParticipantInfo)>,
     sync_streams: bool,
     playout_delay: Option<(u32, u32)>,
 }
@@ -285,7 +282,6 @@ impl Room {
             publisher_connected: Default::default(),
             next_error_supervision: now + Duration::from_secs(1),
             dedup: dedup::UserPacketDeduper::new(),
-            recently_disconnected: VecDeque::new(),
             sync_streams,
             playout_delay,
         };
@@ -430,7 +426,7 @@ impl Room {
     /// Periodic housekeeping. Returns the next time `tick` must run.
     pub fn tick(&mut self, now: Instant) -> Instant {
         if now >= self.next_batch_flush {
-            self.flush_batched_updates();
+            self.flush_batched_updates(now);
             self.next_batch_flush = now + UPDATE_BATCH_INTERVAL;
         }
         // Go's ticker branch (`protoproxy.go:143-157`): the rebuild is attempted only when the

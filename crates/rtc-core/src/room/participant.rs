@@ -12,6 +12,67 @@ use crate::session::{AddTrack, ClientCapabilities, ClientMeta};
 /// Remembered cids of released pending tracks (late media for them is dropped).
 pub(crate) const RELEASED_CID_MEMORY: usize = 32;
 
+/// `lru.New[…](128)` (`participant.go:503`): rows one recipient was actually sent, most recent first.
+pub(crate) const UPDATE_CACHE_SIZE: usize = 128;
+
+/// `participantUpdateInfo` (`participant.go:154-159`) — what this recipient last saw of another
+/// participant. `updated_at` is the *send* instant, not when the row changed, which is what makes the
+/// resume look-back (`participant_signal.go:298-312`) mean "rows this client may not have".
+#[derive(Clone, Debug)]
+pub(crate) struct UpdateInfo {
+    pub identity: Identity,
+    pub version: u32,
+    pub state: ParticipantState,
+    pub updated_at: Instant,
+}
+
+/// `ParticipantImpl.updateCache` (`participant.go:340`). Go reaches it from three places and two of them
+/// recency-touch: the out-of-order guard is `Get` (`participant_signal.go:101`) as is
+/// `VerifySubscribeParticipantInfo` (`participant.go:2125`), while the resume walk is `Keys`+`Peek`
+/// precisely because `Get` would "move each entry to the front and reverse the eviction order"
+/// (`participant_signal.go:310`). A plain map therefore cannot stand in for it: which rows survive the
+/// 128-entry bound depends on the reads.
+#[derive(Default, Debug)]
+pub(crate) struct UpdateCache {
+    /// Front = most recently used, matching `simplelru` `PushFront`/`MoveToFront` on `Add` and `Get`.
+    order: VecDeque<ParticipantSid>,
+    entries: HashMap<ParticipantSid, UpdateInfo>,
+}
+
+impl UpdateCache {
+    /// `Cache.Get`: read and move to the front.
+    pub(crate) fn get(&mut self, sid: &ParticipantSid) -> Option<UpdateInfo> {
+        let index = self.order.iter().position(|key| key == sid)?;
+        let key = self.order.remove(index)?;
+        let info = self.entries.get(&key).cloned();
+        self.order.push_front(key);
+        info
+    }
+
+    /// `Cache.Add` (`simplelru/lru.go:50-68`): move an existing key to the front, otherwise push it and
+    /// drop the oldest entry once the cache is over capacity.
+    pub(crate) fn insert(&mut self, sid: ParticipantSid, info: UpdateInfo) {
+        if let Some(index) = self.order.iter().position(|key| key == &sid) {
+            self.order.remove(index);
+        }
+        self.order.push_front(sid.clone());
+        self.entries.insert(sid, info);
+        while self.order.len() > UPDATE_CACHE_SIZE {
+            if let Some(oldest) = self.order.pop_back() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    /// MRU → LRU: Go's `for i := len(keys) - 1; i >= 0; i--` over `Keys()`, which `simplelru` builds from
+    /// the list's back (`simplelru/lru.go:123-132`), i.e. oldest first.
+    pub(crate) fn iter_mru(&self) -> impl Iterator<Item = (&ParticipantSid, &UpdateInfo)> {
+        self.order
+            .iter()
+            .filter_map(|key| self.entries.get(key).map(|info| (key, info)))
+    }
+}
+
 /// A publication whose SDP section is bound but which is not yet visible to the room.
 ///
 /// Fixed Go v1.13.10 publishes a track from pion `OnTrack` (`onMediaTrack` → `handleTrackPublished`).
@@ -123,7 +184,7 @@ pub(crate) struct Participant {
     pub dynacast_resend: Option<(Instant, Instant)>,
     pub track_settings: HashMap<TrackSid, TrackSettings>,
     /// Highest ParticipantInfo version this recipient received per participant.
-    pub sent_versions: HashMap<ParticipantSid, u32>,
+    pub update_cache: UpdateCache,
     /// Join/Reconnect response delivered; other signals may flow.
     pub ready: bool,
     /// ParticipantUpdates generated before `ready`.
