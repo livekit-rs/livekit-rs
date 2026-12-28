@@ -1,5 +1,5 @@
-//! Fixed v1.13.10 agent HTTP data plane. A registration owns one live WT
-//! session. HTTP streams are opened on demand; max_streams is not a semaphore.
+//! Worker HTTP exchanges share a per-session WebTransport stream budget.
+//! Reserve capacity before the QUIC open and hold it until exchange completion.
 mod front;
 mod manifest;
 mod tunnel;
@@ -16,13 +16,20 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::watch,
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
 };
 
 /// Inserted by the actual TLS listener, never derived from caller headers or
 /// an absolute-form request URI.
 #[derive(Clone, Copy)]
 pub struct TlsTransport;
+
+/// `endpoint.DefaultMaxStreams` (`registry.go:36`): exchanges one worker session may hold when the
+/// deployment leaves `agents.endpoints.max_streams` unset.
+pub const DEFAULT_MAX_STREAMS: u32 = 256;
+
+/// `limits.MaxWorkerSessionStreams` (`agentstreams.go:20`): the ceiling a configured value is lowered to.
+pub const MAX_WORKER_SESSION_STREAMS: u32 = 1024;
 
 /// Application code from an authenticated peer's response-side WT reset.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
@@ -42,10 +49,11 @@ pub struct Registration {
     pub deployment: String,
     pub manifest: Vec<Endpoint>,
     pub opener: StreamOpener,
-    open: AtomicUsize,
     draining: AtomicBool,
     closed: watch::Sender<bool>,
     max_streams: usize,
+    slots: Arc<Semaphore>,
+    open: AtomicUsize,
     tunnels: AtomicUsize,
     tunnel_limit: usize,
 }
@@ -65,10 +73,15 @@ impl Registration {
     }
     pub fn close(&self) {
         self.closed.send_replace(true);
+        self.slots.close();
     }
     pub fn closed(&self) -> watch::Receiver<bool> {
         self.closed.subscribe()
     }
+    /// `wtSession.OpenStream` plus `reserve` (webtransport.go:54-77): the exchange is
+    /// admitted before the stream exists, so a session at its ceiling waits for capacity
+    /// instead of oversubscribing the receive-window budget, and a session that dies while
+    /// waiting is refused rather than blocked on forever.
     pub async fn open(self: &Arc<Self>) -> std::io::Result<(StreamIo, StreamLease)> {
         let mut closed = self.closed();
         if *closed.borrow() {
@@ -76,23 +89,47 @@ impl Registration {
                 "registration has no data-plane session",
             ));
         }
+        let permit = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| std::io::Error::other("registration closed"))?;
+        if *closed.borrow() {
+            return Err(std::io::Error::other("registration closed"));
+        }
+        // The same lease covers both the pending open and the live exchange.
+        // Dropping either future on cancellation returns capacity exactly once.
+        // A permit assigned to a parked waiter is not an active exchange
+        // until the waiter resumes. Count only completed reservations.
+        self.open.fetch_add(1, Ordering::AcqRel);
+        let lease = StreamLease {
+            registration: self.clone(),
+            _permit: permit,
+        };
         let io = tokio::select! {
-            result=(self.opener)()=>result?,
-            _=closed.changed()=>return Err(std::io::Error::other("registration closed")),
+            biased;
+            _ = closed.changed() => return Err(std::io::Error::other("registration closed")),
+            result = (self.opener)() => result?,
         };
         if *closed.borrow() {
             return Err(std::io::Error::other("registration closed"));
         }
-        self.open.fetch_add(1, Ordering::AcqRel);
-        Ok((io, StreamLease(self.clone())))
+        Ok((io, lease))
     }
 }
-pub struct StreamLease(Arc<Registration>);
+
+pub struct StreamLease {
+    registration: Arc<Registration>,
+    _permit: OwnedSemaphorePermit,
+}
+
 impl Drop for StreamLease {
     fn drop(&mut self) {
-        self.0.open.fetch_sub(1, Ordering::AcqRel);
+        self.registration.open.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
 #[derive(Clone)]
 pub struct Registry {
     inner: Arc<Mutex<HashMap<String, Arc<Registration>>>>,
@@ -110,7 +147,7 @@ impl Default for Registry {
         Self {
             inner: Default::default(),
             disabled: Default::default(),
-            max_streams: Arc::new(AtomicU32::new(256)),
+            max_streams: Arc::new(AtomicU32::new(DEFAULT_MAX_STREAMS)),
             max_tunnels: Default::default(),
             drain_timeout_ns: Default::default(),
             tunnel_count: Default::default(),
@@ -123,10 +160,19 @@ impl Default for Registry {
 impl Registry {
     pub fn configure(&self, disabled: bool, max_streams: u32) {
         self.disabled.store(disabled, Ordering::Release);
-        self.max_streams.store(
-            if max_streams == 0 { 256 } else { max_streams },
-            Ordering::Release,
-        );
+        // Go resolves the same two steps in `NewWebTransportSession` (webtransport.go:44-51): an
+        // unset value becomes `endpoint.DefaultMaxStreams`, then any larger value is lowered to
+        // `limits.MaxWorkerSessionStreams`, so capacity weighting and the tunnel budget
+        // (`tunnel.go:53`) never exceed what one session is allowed to hold open.
+        let mut streams = if max_streams == 0 {
+            DEFAULT_MAX_STREAMS
+        } else {
+            max_streams
+        };
+        if streams > MAX_WORKER_SESSION_STREAMS {
+            streams = MAX_WORKER_SESSION_STREAMS;
+        }
+        self.max_streams.store(streams, Ordering::Release);
     }
     pub fn configure_tunnels(&self, max_tunnels: u32, drain_timeout_ns: i64) {
         self.max_tunnels.store(max_tunnels, Ordering::Release);
@@ -224,6 +270,9 @@ impl Registry {
         opener: StreamOpener,
     ) {
         let (closed, _) = watch::channel(false);
+        // One session, one admission pool: `NewWebTransportSession` builds
+        // `slots: make(chan struct{}, maxStreams)` from the already-clamped value.
+        let max_streams = self.max_streams.load(Ordering::Acquire) as usize;
         let reg = Arc::new(Registration {
             worker_id: worker.worker_id.clone(),
             api_key: worker.api_key.clone(),
@@ -231,13 +280,14 @@ impl Registry {
             deployment: worker.key.deployment.clone(),
             manifest,
             opener,
-            open: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
             closed,
-            max_streams: self.max_streams.load(Ordering::Acquire) as usize,
+            max_streams,
+            slots: Arc::new(Semaphore::new(max_streams)),
+            open: AtomicUsize::new(0),
             tunnels: AtomicUsize::new(0),
             tunnel_limit: match self.max_tunnels.load(Ordering::Acquire) {
-                0 => (self.max_streams.load(Ordering::Acquire) as usize / 2).max(1),
+                0 => (max_streams / 2).max(1),
                 n => n as usize,
             },
         });

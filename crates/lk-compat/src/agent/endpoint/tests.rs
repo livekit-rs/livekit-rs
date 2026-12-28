@@ -77,6 +77,52 @@ fn install(
         .register(&registration, manifest, opener);
     rx
 }
+/// Registers a worker whose opener parks until the returned gate is set, so a reservation can
+/// be observed while its stream does not exist yet. `fail_first` makes that parked open fail
+/// once, which is how Go's `OpenStreamSync` error path returns the slot (`releaseSlot`).
+fn install_gated(
+    state: &WorkerHttpState,
+    id: &str,
+    req: &pb::RegisterWorkerRequest,
+    fail_first: bool,
+) -> (mpsc::UnboundedReceiver<DuplexStream>, watch::Sender<bool>) {
+    let registration = WorkerRegistration::from_request(id.into(), 1, req).unwrap();
+    let registration = WorkerRegistration {
+        api_key: "key".into(),
+        ..registration
+    };
+    let (out, _) = mpsc::channel(8);
+    state.registry.register(registration.clone(), out).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (gate, _) = watch::channel(false);
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(fail_first));
+    let opener: StreamOpener = {
+        let gate = gate.clone();
+        Arc::new(move || {
+            let mut waiter = gate.subscribe();
+            let tx = tx.clone();
+            let failed = failed.clone();
+            Box::pin(async move {
+                while !*waiter.borrow_and_update() {
+                    waiter.changed().await.map_err(std::io::Error::other)?;
+                }
+                if failed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    return Err(std::io::Error::other("gated open failed"));
+                }
+                let (node, worker) = tokio::io::duplex(8192);
+                tx.send(worker)
+                    .map_err(|_| std::io::Error::other("worker gone"))?;
+                Ok(Box::new(node) as StreamIo)
+            })
+        })
+    };
+    let manifest = state.registry.endpoints.negotiate(req).unwrap();
+    state
+        .registry
+        .endpoints
+        .register(&registration, manifest, opener);
+    (rx, gate)
+}
 fn token(agent: &str, deployment: &str, call: bool) -> String {
     let claims = serde_json::json!({"iss":"key","sub":"caller","exp":4102444800u64,
         "agentEndpoint":{"call":call,"agentName":agent,"deployment":deployment}});
@@ -158,7 +204,11 @@ fn manifest_negotiation_keeps_fixed_converter_and_method_contract() {
     assert!(manifest::negotiate(&r).is_err());
 }
 #[tokio::test]
-async fn max_streams_is_soft_and_disconnect_closes_epoch_releasing_exactly_once() {
+async fn max_streams_admits_one_exchange_at_a_time_and_releases_exactly_once() {
+    // Port of `TestWebTransportAdmissionReservesAndReleasesExactlyOnce`
+    // (registry_test.go:97-111). v1.13.10 left the hard bound to QUIC (`webtransport.go:39-42`
+    // had no `slots` channel); v1.14.1 counts the exchange itself, so a session at its ceiling
+    // holds the next caller and returns one slot per released exchange.
     let s = fixture();
     s.registry.endpoints.configure(false, 1);
     let mut rx = install(&s, "AW_a", &request(true, "/"));
@@ -168,19 +218,63 @@ async fn max_streams_is_soft_and_disconnect_closes_epoch_releasing_exactly_once(
     let _peer_a = rx.recv().await.unwrap();
     assert_eq!(reg.inflight(), 1);
     assert_eq!(reg.spare_streams(), 0);
-    let (b, lease_b) = reg.open().await.unwrap();
-    let _peer_b = rx.recv().await.unwrap();
+    let waiters = {
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let reg = reg.clone();
+            handles.push(tokio::spawn(async move { reg.open().await }));
+        }
+        handles
+    };
+    for _ in 0..20 {
+        if waiters.iter().all(|h| h.is_finished()) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        waiters.iter().all(|h| !h.is_finished()),
+        "a session at its ceiling must hold the next exchange, not oversubscribe the \
+         streams the peer allows (reserve, webtransport.go:66-77)"
+    );
+    for waiter in waiters {
+        waiter.abort();
+    }
     assert_eq!(
         reg.inflight(),
-        2,
-        "soft cap must not reject a live QUIC stream"
+        1,
+        "a caller that gives up while parked never took capacity"
     );
+    drop(a);
+    drop(lease_a);
+    assert_eq!(reg.inflight(), 0, "the lease returns its capacity once");
+    let retaken = {
+        let reg = reg.clone();
+        tokio::spawn(async move { reg.open().await })
+    };
+    let mut came_back = false;
+    for _ in 0..20 {
+        if retaken.is_finished() {
+            came_back = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        came_back,
+        "the released exchange hands its slot to the next caller (releaseSlot, \
+         webtransport.go:79)"
+    );
+    let Ok((_b, lease_b)) = retaken.await.unwrap() else {
+        panic!("capacity released by a lease must admit the next exchange");
+    };
+    let _peer_b = rx.recv().await.unwrap();
+    assert_eq!(reg.inflight(), 1);
+    assert_eq!(reg.spare_streams(), 0);
     s.registry.disconnect("AW_a");
     assert!(!reg.has_session());
     assert!(reg.open().await.is_err());
-    drop((a, lease_a));
-    assert_eq!(reg.inflight(), 1);
-    drop((b, lease_b));
+    drop(lease_b);
     assert_eq!(reg.inflight(), 0);
     let _new = install(&s, "AW_a", &request(true, "/"));
     let fresh = s.registry.endpoints.scope("key", "worker", "")[0].clone();
@@ -188,6 +282,260 @@ async fn max_streams_is_soft_and_disconnect_closes_epoch_releasing_exactly_once(
     assert_eq!(fresh.inflight(), 0);
     assert_eq!(fresh.spare_streams(), 1);
 }
+
+/// Port of `TestWebTransportAdmissionStopsWhenSessionCloses`
+/// (registry_test.go:112-119): `done` is a second arm of Go's reservation select, so a
+/// registration that dies while a caller waits for capacity fails it instead of leaving the
+/// attempt parked on slots that can never return.
+#[tokio::test]
+async fn a_parked_admission_waiter_fails_when_the_session_closes() {
+    let s = fixture();
+    s.registry.endpoints.configure(false, 1);
+    let mut rx = install(&s, "AW_a", &request(true, "/"));
+    let reg = s.registry.endpoints.scope("key", "worker", "")[0].clone();
+    let (_a, lease_a) = reg.open().await.unwrap();
+    let _peer_a = rx.recv().await.unwrap();
+    let waiter = {
+        let reg = reg.clone();
+        tokio::spawn(async move { reg.open().await })
+    };
+    for _ in 0..20 {
+        if waiter.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiter.is_finished(), "the ceiling holds the caller first");
+    s.registry.disconnect("AW_a");
+    let mut woke = false;
+    for _ in 0..20 {
+        if waiter.is_finished() {
+            woke = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        woke,
+        "a dead session must release its parked caller (reserve's `done` arm, \
+         webtransport.go:74-75)"
+    );
+    let Err(error) = waiter.await.unwrap() else {
+        panic!("a waiter parked on a closed session must not be admitted");
+    };
+    assert_eq!(error.to_string(), "registration closed");
+    assert_eq!(reg.inflight(), 1, "the live lease still holds its own slot");
+    drop(lease_a);
+    assert_eq!(reg.inflight(), 0);
+}
+
+/// `reserve` takes `open.Add(1)` before `OpenStreamSync` runs (webtransport.go:59-62), so
+/// capacity covers an exchange that is still being established, and a failed open hands the
+/// slot straight back (`releaseSlot`, :57-61).
+#[tokio::test]
+async fn capacity_is_reserved_before_the_stream_exists_and_returned_when_the_open_fails() {
+    let s = fixture();
+    s.registry.endpoints.configure(false, 1);
+    let (mut rx, gate) = install_gated(&s, "AW_g", &request(true, "/"), true);
+    let reg = s.registry.endpoints.scope("key", "worker", "")[0].clone();
+    let opening = {
+        let reg = reg.clone();
+        tokio::spawn(async move { reg.open().await })
+    };
+    for _ in 0..20 {
+        if reg.inflight() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        reg.inflight(),
+        1,
+        "an exchange is counted while its stream is still being opened"
+    );
+    assert_eq!(reg.spare_streams(), 0);
+    gate.send(true).unwrap();
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(1), opening)
+        .await
+        .expect("the gated opener resolves")
+        .unwrap();
+    let Err(error) = opened else {
+        panic!("the first gated open is scripted to fail");
+    };
+    assert_eq!(error.to_string(), "gated open failed");
+    assert_eq!(
+        reg.inflight(),
+        0,
+        "a reservation whose open failed is returned, not kept"
+    );
+    let (_io, lease) = reg.open().await.unwrap();
+    let _peer = rx.recv().await.unwrap();
+    assert_eq!(reg.inflight(), 1);
+    drop(lease);
+    assert_eq!(reg.inflight(), 0);
+}
+
+/// `workerStreamTimeout` (front.go:52) is one budget over the whole open — it reaches both
+/// `reserve`'s ctx arm (webtransport.go:73) and `OpenStreamSync` (:58) — and any failure there
+/// is `bridgeRetry` (front.go:492): an attempt parked on a full worker ends on the deadline and
+/// the request falls through the retry loop, rather than occupying the bridge indefinitely.
+#[tokio::test(start_paused = true)]
+async fn a_worker_parked_at_its_stream_ceiling_is_left_after_the_open_deadline() {
+    // The cells below advance time by the constant, so they cannot grade its value; Go's
+    // `workerStreamTimeout` is literally ten seconds.
+    assert_eq!(
+        super::front::WORKER_STREAM_TIMEOUT,
+        std::time::Duration::from_secs(10),
+        "workerStreamTimeout (front.go:52) is the pinned budget, not an arbitrary wait"
+    );
+    let s = fixture();
+    s.registry.endpoints.configure(false, 1);
+    let mut rx = install(&s, "AW_full", &request(true, "/"));
+    let reg = s.registry.endpoints.scope("key", "worker", "")[0].clone();
+    let (_io, _held) = reg.open().await.unwrap();
+    let _peer = rx.recv().await.unwrap();
+    let app = routes(s.clone());
+    let client = tokio::spawn(async move {
+        app.oneshot(
+            Request::builder()
+                .uri("/agents/worker/_/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+    for _ in 0..20 {
+        if client.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !client.is_finished(),
+        "a full worker holds the attempt until the deadline, not past it"
+    );
+    tokio::time::advance(super::front::WORKER_STREAM_TIMEOUT + std::time::Duration::from_millis(1))
+        .await;
+    let mut woke = false;
+    for _ in 0..20 {
+        if client.is_finished() {
+            woke = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        woke,
+        "workerStreamTimeout (front.go:52) must end an attempt parked on admission"
+    );
+    let response = client.await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        String::from_utf8_lossy(&to_bytes(response.into_body(), 128).await.unwrap()),
+        "no worker could serve the request\n"
+    );
+    // Go returns the slot from `releaseSlot` on every path that never yields a stream, and an
+    // abandoned `reserve` never incremented `open` at all (:69-77). The deadline reaches Rust's
+    // `open` by dropping the future, so the parked attempt must leave no phantom count behind.
+    assert_eq!(
+        reg.inflight(),
+        1,
+        "an attempt cancelled while parked at admission took no capacity"
+    );
+    assert_eq!(
+        reg.spare_streams(),
+        0,
+        "the held lease still fills the session"
+    );
+}
+
+/// The other half of the same budget: `openCtx` also bounds `OpenStreamSync`
+/// (webtransport.go:58), so a worker that accepts the exchange but whose stream never
+/// establishment succeeds is abandoned at the deadline too — and the capacity reserved for it
+/// comes back, because Go's `releaseSlot` runs on that return path (:59-61).
+#[tokio::test(start_paused = true)]
+async fn a_stream_open_that_never_completes_is_abandoned_at_the_same_deadline() {
+    let s = fixture();
+    s.registry.endpoints.configure(false, 1);
+    let (_rx, _gate) = install_gated(&s, "AW_stall", &request(true, "/"), false);
+    let reg = s.registry.endpoints.scope("key", "worker", "")[0].clone();
+    let app = routes(s.clone());
+    let client = tokio::spawn(async move {
+        app.oneshot(
+            Request::builder()
+                .uri("/agents/worker/_/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+    for _ in 0..20 {
+        if reg.inflight() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        reg.inflight(),
+        1,
+        "the attempt is admitted and its stream is still being opened"
+    );
+    for _ in 0..20 {
+        if client.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !client.is_finished(),
+        "a stalled stream open is not abandoned before the deadline"
+    );
+    tokio::time::advance(super::front::WORKER_STREAM_TIMEOUT + std::time::Duration::from_millis(1))
+        .await;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), client)
+        .await
+        .expect("the deadline ends the attempt (front.go:488-492)")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        String::from_utf8_lossy(&to_bytes(response.into_body(), 128).await.unwrap()),
+        "no worker could serve the request\n"
+    );
+    assert_eq!(
+        reg.inflight(),
+        0,
+        "an open cancelled mid-flight returns the capacity it reserved (webtransport.go:59-61)"
+    );
+    assert_eq!(
+        reg.spare_streams(),
+        1,
+        "a worker abandoned for a stalled open stays pickable, not permanently full"
+    );
+}
+
+#[tokio::test]
+async fn configured_max_streams_is_lowered_to_the_worker_session_ceiling() {
+    // Go resolves `agents.endpoints.max_streams` inside `NewWebTransportSession`
+    // (webtransport.go:44-51): an unset value takes `endpoint.DefaultMaxStreams` (registry.go:36), and a
+    // larger one is lowered to `limits.MaxWorkerSessionStreams` (agentstreams.go:20) so that neither the
+    // capacity weighting nor the tunnel budget (`tunnel.go:53`) can exceed one session's allowance.
+    for (configured, want) in [
+        (0u32, 256usize),
+        (5, 5),
+        (1024, 1024),
+        (1025, 1024),
+        (u32::MAX, 1024),
+    ] {
+        let s = fixture();
+        s.registry.endpoints.configure(false, configured);
+        let _rx = install(&s, "AW_streams", &request(true, "/"));
+        let reg = s.registry.endpoints.scope("key", "worker", "")[0].clone();
+        assert_eq!(reg.spare_streams(), want, "configured {configured}");
+    }
+}
+
 #[tokio::test]
 async fn pick_routes_to_least_inflight_and_filters_draining_closed_and_attempted() {
     use super::front::{Candidate, pick};

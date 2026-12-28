@@ -28,6 +28,10 @@ use std::{
 };
 use tokio::io::AsyncWrite as _;
 
+/// `workerStreamTimeout` (front.go:52): how long one attempt may wait for admission on a
+/// worker whose session is at its stream ceiling before the front tries another.
+pub(super) const WORKER_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(super) fn routes(state: WorkerHttpState) -> Router {
     if state.registry.endpoints.disabled() {
         return Router::new();
@@ -478,8 +482,15 @@ async fn serve(State(state): State<WorkerHttpState>, mut req: Request) -> Respon
         } else {
             None
         };
+        // Go arms one `workerStreamTimeout` budget over the whole open: `openCtx` is derived
+        // from the request (`front.go:487-490`), so it bounds `reserve` and the QUIC stream
+        // alike, and any failure there is `bridgeRetry` (:492). A worker that is full or slow
+        // to establish a stream therefore sends the request to another one instead of holding
+        // this attempt for the length of the bridge.
         let opened = tokio::select! {
-            result = worker.reg.open() => result,
+            result = tokio::time::timeout(WORKER_STREAM_TIMEOUT, worker.reg.open()) => {
+                result.unwrap_or_else(|_| Err(io::Error::other("worker stream open timed out")))
+            },
             _ = force_tunnels.changed(), if is_websocket => return unavailable(),
         };
         let Ok((io, lease)) = opened else {
