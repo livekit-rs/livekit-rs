@@ -310,7 +310,7 @@ impl DownTrack {
         replacement.fec_protection = self.fec_protection;
         replacement.vp8_ids = self.vp8_ids;
         replacement.pub_muted = up.muted;
-        replacement.apply_settings_layers(&up.layers);
+        replacement.apply_settings_layers(up);
         replacement.subscriber_temporal_limit(up, replacement.max_spatial);
         replacement
             .scorer
@@ -323,18 +323,26 @@ impl DownTrack {
     }
 
     /// Recompute `max_spatial` from the applied settings and the publisher layers.
-    pub(crate) fn apply_settings_layers(&mut self, up_layers: &[rtc_core::model::VideoLayer]) {
+    pub(crate) fn apply_settings_layers(&mut self, up: &UpTrack) {
         self.sub_muted = self.settings.disabled;
         if !self.is_video() {
             self.max_spatial = 0;
             return;
         }
-        let mut quality = self.settings.quality;
-        if self.settings.width > 0 || self.settings.height > 0 {
-            quality =
-                layers::quality_for_dimension(up_layers, self.settings.width, self.settings.height);
+        // SubscribedTrack applies mute without replacing either layer limit.
+        if self.sub_muted {
+            return;
         }
-        self.max_spatial = layers::spatial_for_quality(up_layers, quality);
+        let quality = if self.settings.width > 0 {
+            layers::quality_for_dimension(
+                &up.layers,
+                up.media_sizes.available(),
+                self.settings.height,
+            )
+        } else {
+            self.settings.quality
+        };
+        self.max_spatial = layers::spatial_for_quality(&up.layers, quality);
     }
 
     /// Go only applies a new maximum for enabled settings with a positive FPS.

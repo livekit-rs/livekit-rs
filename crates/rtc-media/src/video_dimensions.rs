@@ -17,6 +17,15 @@ pub(crate) struct VideoDimensions {
     sizes: [(u32, u32); 3],
 }
 impl VideoDimensions {
+    pub(crate) fn available(&self) -> &[(u32, u32)] {
+        let count = self
+            .sizes
+            .iter()
+            .take_while(|(w, h)| *w != 0 && *h != 0)
+            .count();
+        &self.sizes[..count]
+    }
+
     /// Update from one actual media buffer. SVC replaces all spatial values;
     /// simulcast updates only its actual RID slot. Receiver.VideoSizes stops at
     /// the first incomplete layer, so a high RID arriving first cannot invent base.
@@ -46,13 +55,7 @@ impl VideoDimensions {
             return None;
         }
         self.sizes = next;
-        let prefix: Vec<_> = self
-            .sizes
-            .iter()
-            .copied()
-            .take_while(|(w, h)| *w != 0 && *h != 0)
-            .collect();
-        Some(prefix)
+        Some(self.available().to_vec())
     }
 }
 /// VP8 frame bytes after the native RTP depacketizer removed the descriptor.

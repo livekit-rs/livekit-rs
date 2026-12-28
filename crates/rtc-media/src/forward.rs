@@ -105,7 +105,7 @@ impl MediaEngine {
         let Some(up) = self.ups.get(ui) else { return };
         let mut d = DownTrack::new(spec, up.kind, ui, up.spec.encrypted, &up.mime, now);
         d.pub_muted = up.muted;
-        d.apply_settings_layers(&up.layers);
+        d.apply_settings_layers(up);
         d.subscriber_temporal_limit(up, d.max_spatial);
         d.scorer.set_muted(d.pub_muted || d.sub_muted);
         let di = self.downs.insert(d);
@@ -421,7 +421,7 @@ impl MediaEngine {
                     }
                 }
             }
-            d.apply_settings_layers(&up.layers);
+            d.apply_settings_layers(up);
             d.subscriber_temporal_limit(up, d.max_spatial);
             tracing::debug!(
                 track = %up.sid,
@@ -474,7 +474,7 @@ impl MediaEngine {
         let Some(up) = ups.get(ui) else { return };
         for &di in &up.subscribers {
             if let Some(d) = downs.get_mut(di) {
-                d.apply_settings_layers(&up.layers);
+                d.apply_settings_layers(up);
             }
         }
         self.update_dynacast(ui, now);
@@ -657,9 +657,10 @@ impl MediaEngine {
             }
             // The source updates one-shot TrackInfo from real codec/DD sizes.
             // Ordinary SDK tracks keep their client-provided metadata semantics.
+            let one_shot = is_video && transports.get(&tid).is_some_and(|t| t.spec.one_shot);
             if is_video
                 && !up.spec.encrypted
-                && transports.get(&tid).is_some_and(|t| t.spec.one_shot)
+                && (one_shot || up.layers.first().is_none_or(|l| l.height == 0))
             {
                 let codec = data.params.spec().codec;
                 let observation = if let Some(picture) = &av1 {
@@ -676,6 +677,7 @@ impl MediaEngine {
                     let multiple =
                         crate::video_dimensions::multiple_spatial_layers(&up.spec.codecs, &up.mime);
                     if let Some(sizes) = up.media_sizes.observe(&up.mime, spatial, multiple, &sizes)
+                        && one_shot
                     {
                         events.push(MediaEvent::TrackVideoSizeChanged {
                             track_sid: up.sid.clone(),

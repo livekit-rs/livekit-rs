@@ -251,39 +251,31 @@ pub(crate) fn synthesize_layers(sdp_rids: &[String]) -> Vec<VideoLayer> {
         .collect()
 }
 
-/// Tolerance applied to the requested height (mediatrackreceiver.go:42).
-const DIMENSION_TOLERANCE: f64 = 0.9;
-
-/// `GetQualityForDimension` (§2.3): the smallest layer whose height is ≥ 90 % of the
-/// requested height, or the top layer.
+/// MediaTrackReceiver.GetQualityForDimension uses the ordered heights of
+/// declared layers, falling back to the receiver's contiguous size prefix.
 pub(crate) fn quality_for_dimension(
     layers: &[VideoLayer],
-    width: u32,
+    media_sizes: &[(u32, u32)],
     height: u32,
 ) -> VideoQuality {
-    let mut sizes: Vec<u32> = layers.iter().map(|l| l.height).filter(|h| *h > 0).collect();
-    sizes.sort_unstable();
-    let requested = if sizes.is_empty() {
-        // No sizes at all: compare the smaller requested dimension (portrait-safe)
-        // against the default ladder.
-        let m = if width > 0 && height > 0 {
-            width.min(height)
+    let mut sizes: Vec<u32> =
+        if layers.first().is_none_or(|l| l.height == 0) && !media_sizes.is_empty() {
+            media_sizes.iter().map(|&(_, h)| h).collect()
         } else {
-            width.max(height)
+            layers.iter().map(|l| l.height).collect()
         };
-        sizes = vec![180, 360, m.max(720)];
-        m as f64 * DIMENSION_TOLERANCE
-    } else {
-        let h = if height > 0 { height } else { width };
-        h as f64 * DIMENSION_TOLERANCE
-    };
+    if !sizes.iter().any(|&h| h > 0) {
+        return VideoQuality::High;
+    }
+    sizes.sort_unstable();
+    let requested = (height as f32 * 0.9_f32) as u32;
     let mut quality = 0usize;
     for (i, s) in sizes.iter().enumerate() {
         quality = i;
         if i + 1 == sizes.len() {
             break;
         }
-        if *s as f64 >= requested && *s != sizes[i + 1] {
+        if *s >= requested && *s != sizes[i + 1] {
             break;
         }
     }
@@ -470,14 +462,23 @@ mod tests {
     #[test]
     fn dimension_to_quality_with_tolerance() {
         let layers = vec![layer(Low, 180), layer(Medium, 360), layer(High, 720)];
-        assert_eq!(quality_for_dimension(&layers, 320, 180), Low);
+        assert_eq!(quality_for_dimension(&layers, &[], 180), Low);
+        assert_eq!(quality_for_dimension(&layers, &[], 201), Low);
+        assert_eq!(quality_for_dimension(&layers, &[], 202), Medium);
+        assert_eq!(quality_for_dimension(&layers, &[], 0), Low);
+        let unknown = vec![layer(Low, 0), layer(High, 0)];
+        assert_eq!(quality_for_dimension(&unknown, &[], 180), High);
+        assert_eq!(
+            quality_for_dimension(&unknown, &[(320, 180), (640, 360)], 180),
+            Low
+        );
         // 200 * 0.9 = 180 fits the 180p layer
-        assert_eq!(quality_for_dimension(&layers, 355, 200), Low);
-        assert_eq!(quality_for_dimension(&layers, 400, 210), Medium);
-        assert_eq!(quality_for_dimension(&layers, 1280, 720), High);
-        assert_eq!(quality_for_dimension(&layers, 1920, 1080), High);
+        assert_eq!(quality_for_dimension(&layers, &[], 200), Low);
+        assert_eq!(quality_for_dimension(&layers, &[], 210), Medium);
+        assert_eq!(quality_for_dimension(&layers, &[], 720), High);
+        assert_eq!(quality_for_dimension(&layers, &[], 1080), High);
         let two = vec![layer(Low, 180), layer(Medium, 360)];
-        assert_eq!(quality_for_dimension(&two, 1920, 1080), Medium);
+        assert_eq!(quality_for_dimension(&two, &[], 1080), Medium);
     }
 
     #[test]

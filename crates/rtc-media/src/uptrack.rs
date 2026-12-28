@@ -394,6 +394,7 @@ impl UpTrack {
         if self.transport != transport || self.mid != mid || self.sdp_rids != rids {
             self.one_dd = Default::default();
             self.media_sizes = Default::default();
+            self.source_rates = Default::default();
             self.red_chain = Default::default();
             self.reset_cost_measurements(now);
         }
@@ -421,6 +422,7 @@ impl UpTrack {
         if self.mime != mime {
             self.reset_cost_measurements(now);
             self.mime = mime.to_string();
+            self.media_sizes = Default::default();
             self.svc = false;
             self.av1 = Default::default();
             self.svc_base_rate = Default::default();
