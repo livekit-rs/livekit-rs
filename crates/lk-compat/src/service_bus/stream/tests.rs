@@ -704,7 +704,13 @@ async fn claim_affinity_selects_one_server_and_releases_losing_open() {
     )
     .await
     .unwrap();
+    let identity = Arc::new(
+        ClientStreams::new(bus.clone(), &method.service, "chooser")
+            .await
+            .unwrap(),
+    );
     let mut opts = options();
+    opts.client = Some(identity.clone());
     opts.selection.accept_first = false;
     opts.selection.maximum_affinity = 2.0;
     let mut client = open_stream::<lk::Room, lk::Room>(bus, &method, config(), opts)
@@ -721,6 +727,8 @@ async fn claim_affinity_selects_one_server_and_releases_losing_open() {
     );
     client.close(None).await.unwrap();
     low.close().await;
+    assert!(lock(&identity.inner.state).bids.is_empty());
+    identity.close().await;
     high.close().await;
 }
 
@@ -1273,3 +1281,34 @@ async fn shared_client_identity_recovers_with_fresh_identity_after_loss() {
     identity.close().await;
 }
 mod close_drain;
+
+#[tokio::test]
+async fn shared_claim_waiters_use_one_subscription_and_retire_before_deadline() {
+    let bus: RpcBus = LocalTransport::new(limits()).unwrap().into();
+    let method = spec(true);
+    let identity = Arc::new(
+        ClientStreams::new(bus.clone(), &method.service, "owner")
+            .await
+            .unwrap(),
+    );
+    let mut opts = options();
+    opts.timeout = Duration::from_secs(30);
+    opts.client = Some(identity.clone());
+    let open = || open_stream::<lk::Room, lk::Room>(bus.clone(), &method, config(), opts.clone());
+    let mut first = Box::pin(open());
+    let mut second = Box::pin(open());
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert_eq!(lock(&identity.inner.state).bids.len(), 2);
+    let target = channels::claim_request(&method.service, "owner");
+    let recipients = bus.publish(&target, &pb::ClaimRequest::default()).await.unwrap();
+    assert_eq!(recipients, 1);
+    drop(first);
+    assert_eq!(lock(&identity.inner.state).bids.len(), 1);
+    identity.close().await;
+    let result = tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("closing the identity must interrupt selection");
+    assert!(matches!(result, Err(error) if error.origin == RpcErrorOrigin::Closed));
+    assert!(lock(&identity.inner.state).bids.is_empty());
+}

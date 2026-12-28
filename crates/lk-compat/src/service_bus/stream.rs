@@ -498,6 +498,7 @@ pub struct ClientStreams {
 /// dropped with the real cause) or is rejected after it with that same cause.
 struct ClientState {
     sessions: HashMap<String, mpsc::Sender<pb::Stream>>,
+    bids: HashMap<String, mpsc::Sender<pb::ClaimRequest>>,
     terminal: Option<RpcError>,
 }
 struct ClientStreamsInner {
@@ -560,6 +561,7 @@ impl ClientStreams {
             client_id: client_id.to_owned(),
             state: Mutex::new(ClientState {
                 sessions: HashMap::new(),
+                bids: HashMap::new(),
                 terminal: None,
             }),
             stop: Cancellation::default(),
@@ -570,46 +572,49 @@ impl ClientStreams {
         let dispatch = Arc::downgrade(&inner);
         let stopping = inner.stop.clone();
         let task = tokio::spawn(async move {
-            let mut claims = Some(claims);
-            let mut responses = Some(responses);
-            loop {
+            let mut claims = claims;
+            let mut responses = responses;
+            let reason = loop {
                 tokio::select! {
-                    biased;
-                    _=stopping.cancelled()=>break,
-                    value=streams.recv()=>{
-                        let bytes=match value{Ok(bytes)=>bytes,Err(error)=>{if let Some(d)=dispatch.upgrade(){d.retire(error.into());}break;}};
-                        // Upgrade only inside the arm; no strong handle is held
-                        // across the select await, so Drop can still cancel us.
-                        let Some(d)=dispatch.upgrade() else{break};
-                        if let Ok(value)=d.bus.decode::<pb::Stream>(&bytes)
-                            && value.message.expiry>now()
-                        {
-                            let sender=lock(&d.state).sessions.get(&value.message.stream_id).cloned();
-                            if let Some(sender)=sender{
-                                // Source streamBase.Recv uses a nonblocking write;
-                                // a full session channel means no ACK, not delivery.
-                                let _=sender.try_send(value.message);
+                    _ = stopping.cancelled() => break closed(),
+                    value = streams.recv() => {
+                        let bytes = match value { Ok(bytes) => bytes, Err(e) => break e.into() };
+                        let Some(d) = dispatch.upgrade() else { break closed() };
+                        let Ok(value) = d.bus.decode::<pb::Stream>(&bytes) else { continue };
+                        let sender = lock(&d.state).sessions.get(&value.message.stream_id).cloned();
+                        drop(d);
+                        if let Some(sender) = sender {
+                            tokio::select! {
+                                _ = stopping.cancelled() => break closed(),
+                                _ = sender.send(value.message) => {}
                             }
                         }
                     }
-                    value=async{match claims.as_mut(){Some(sub)=>sub.recv().await,None=>std::future::pending().await}}=>{
-                        if value.is_err(){claims=None;}
+                    value = claims.recv() => {
+                        let bytes = match value { Ok(bytes) => bytes, Err(e) => break e.into() };
+                        let Some(d) = dispatch.upgrade() else { break closed() };
+                        let Ok(bid) = d.bus.decode::<pb::ClaimRequest>(&bytes) else { continue };
+                        let sender = lock(&d.state).bids.get(&bid.message.request_id).cloned();
+                        drop(d);
+                        if let Some(sender) = sender {
+                            tokio::select! {
+                                _ = stopping.cancelled() => break closed(),
+                                _ = sender.send(bid.message) => {}
+                            }
+                        }
                     }
-                    value=async{match responses.as_mut(){Some(sub)=>sub.recv().await,None=>std::future::pending().await}}=>{
-                        if value.is_err(){responses=None;}
+                    value = responses.recv() => {
+                        if let Err(e) = value { break e.into() }
                     }
                 }
+            };
+            // Wake waiters before potentially slow transport teardown.
+            if let Some(d) = dispatch.upgrade() {
+                d.retire(reason);
             }
             let _ = streams.unsubscribe(&stream_target).await;
-            if let Some(sub) = claims {
-                let _ = sub.unsubscribe(&claim_target).await;
-            }
-            if let Some(sub) = responses {
-                let _ = sub.unsubscribe(&response_target).await;
-            }
-            if let Some(d) = dispatch.upgrade() {
-                lock(&d.state).sessions.clear();
-            }
+            let _ = claims.unsubscribe(&claim_target).await;
+            let _ = responses.unsubscribe(&response_target).await;
         });
         *lock(&inner.task) = Some(task);
         Ok(Self { inner })
@@ -652,11 +657,41 @@ impl ClientStreamsInner {
             state.terminal = Some(error);
         }
         state.sessions.clear();
+        state.bids.clear();
+    }
+}
+
+/// The registration lives only through selection, including when Open is dropped.
+struct PendingBids {
+    identity: Arc<ClientStreams>,
+    request_id: String,
+    receiver: mpsc::Receiver<pb::ClaimRequest>,
+}
+
+impl PendingBids {
+    fn register(identity: &Arc<ClientStreams>, request_id: &str) -> Result<Self, RpcError> {
+        let mut state = lock(&identity.inner.state);
+        if let Some(error) = &state.terminal {
+            return Err(error.clone());
+        }
+        let (sender, receiver) = mpsc::channel(identity.inner.bus.limits().inbox_messages.max(1));
+        state.bids.insert(request_id.to_owned(), sender);
+        Ok(Self {
+            identity: identity.clone(),
+            request_id: request_id.to_owned(),
+            receiver,
+        })
+    }
+}
+
+impl Drop for PendingBids {
+    fn drop(&mut self) {
+        lock(&self.identity.inner.state).bids.remove(&self.request_id);
     }
 }
 
 /// Incoming frame source for one client stream. Shared reads the nodeID-keyed
-/// identity demux (already decoded and expiry-checked by its dispatcher);
+/// identity demux and checks expiry when the stream consumes each frame;
 /// Dedicated owns a random per-call subscription and decodes here. Both preserve
 /// runClientStream's single-reader lifetime and terminal-cause semantics.
 /// One call's own STR subscription state: 304 bytes against `Shared`'s 40, so
@@ -677,9 +712,12 @@ enum ClientSource {
 impl ClientSource {
     async fn next(&mut self) -> Result<Option<pb::Stream>, RpcError> {
         match self {
-            Self::Shared { rx, identity, .. } => match rx.recv().await {
-                Some(frame) => Ok(Some(frame)),
-                None => Err(identity.terminal_error().unwrap_or_else(closed)),
+            Self::Shared { rx, identity, .. } => loop {
+                match rx.recv().await {
+                    Some(frame) if frame.expiry > now() => return Ok(Some(frame)),
+                    Some(_) => continue,
+                    None => return Err(identity.terminal_error().unwrap_or_else(closed)),
+                }
             },
             Self::Dedicated(dedicated) => {
                 let Dedicated {
@@ -742,7 +780,7 @@ pub async fn open_stream<
         None
     };
     let claim_target = channels::claim_request(&spec.service, &client);
-    let mut claims = if spec.require_claim {
+    let mut claims = if spec.require_claim && identity.is_none() {
         Some(
             bus.subscribe::<pb::ClaimRequest>(&claim_target, false)
                 .await?,
@@ -794,6 +832,10 @@ pub async fn open_stream<
     let session = stream.session.clone();
     let lifetime_cancel = options.cancel.clone();
     let lifetime_deadline = options.deadline;
+    let mut pending = match identity.as_ref() {
+        Some(client) if spec.require_claim => Some(PendingBids::register(client, &request.request_id)?),
+        _ => None,
+    };
     let mut source = match identity {
         Some(identity) => {
             let (sender, rx) = mpsc::channel(config.channel_size);
@@ -834,7 +876,7 @@ pub async fn open_stream<
     }));
     let operation = async {
         bus.publish(&stream.session.target, &request).await?;
-        if let Some(claims) = claims.as_mut() {
+        if spec.require_claim {
             let mut state = SelectionState::default();
             let until = options.selection.deadline(deadline);
             let selected = loop {
@@ -842,13 +884,23 @@ pub async fn open_stream<
                     biased;
                     _=options.cancel.cancelled()=>return Err(canceled()),
                     _=tokio::time::sleep_until(state.until(until).into())=>break state.finish()?,
-                    bytes=claims.recv()=>{
-                        let claim=bus.decode::<pb::ClaimRequest>(&bytes?).map_err(|_|RpcError::new("malformed_response","invalid stream claim"))?.message;
+                    _=stream.session.stop.cancelled()=>return Err(stream.error().unwrap_or_else(closed)),
+                    bid=async {
+                        if let Some(shared) = pending.as_mut() {
+                            shared.receiver.recv().await.ok_or_else(|| shared.identity.terminal_error().unwrap_or_else(closed))
+                        } else {
+                            let bytes = claims.as_mut().expect("dedicated claim subscription").recv().await?;
+                            bus.decode::<pb::ClaimRequest>(&bytes).map(|v| v.message)
+                                .map_err(|_| RpcError::new("malformed_response", "invalid stream claim"))
+                        }
+                    }=>{
+                        let claim = bid?;
                         if claim.request_id!=request.request_id {continue;}
                         if let Some(selected)=state.claim(claim,options.selection){break selected;}
                     }
                 }
             };
+            drop(pending.take());
             bus.publish(
                 &claim_channel(spec),
                 &pb::ClaimResponse {
@@ -869,6 +921,7 @@ pub async fn open_stream<
         .await
         .map_err(|_| timeout())
         .and_then(|r| r);
+    drop(pending);
     drop(opening_waiter);
     if let Some(claims) = claims.take() {
         let _ = claims.unsubscribe(&claim_target).await;
