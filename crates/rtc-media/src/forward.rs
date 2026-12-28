@@ -491,6 +491,21 @@ impl MediaEngine {
         self.update_dynacast(ui, now);
     }
 
+    // Go DownTrack.onBindAndConnectedChange starts layer acquisition when
+    // both conditions hold. Allocate once per SDP batch, in either order.
+    pub(crate) fn allocate_writable_video(&mut self, tid: TransportId, now: Instant) {
+        if self
+            .transports
+            .get(&tid)
+            .is_some_and(|t| t.connected && t.usable())
+            && self.downs.iter().any(|(_, d)| {
+                d.transport == Some(tid) && d.negotiated && !d.codec_failed && d.is_video()
+            })
+        {
+            self.allocate_transport(tid, now);
+        }
+    }
+
     // Like Go's DownTrack allocation callbacks, request the granted layer
     // immediately. Waiting for RTP can stall a paused subscription.
     fn refresh_subscription_target(&mut self, di: usize, now: Instant) {
@@ -506,7 +521,13 @@ impl MediaEngine {
         let Some(d) = downs.get_mut(di) else { return };
         let Some(up) = ups.get_mut(d.up) else { return };
         let changed = d.refresh_target(up.available(now), up.configured_layers());
-        if d.negotiated && d.wants_keyframe() && (changed || d.next_pli_at.is_none_or(|t| t <= now))
+        if d.negotiated
+            && !d.codec_failed
+            && d.transport
+                .and_then(|tid| transports.get(&tid))
+                .is_some_and(|t| t.connected && t.usable())
+            && d.wants_keyframe()
+            && (changed || d.next_pli_at.is_none_or(|t| t <= now))
         {
             let rtt = d
                 .transport
@@ -2374,7 +2395,8 @@ impl MediaEngine {
                 } else {
                     temporal.max(0) as u8
                 };
-                if resumed || old_cap != d.alloc_cap {
+                let awaiting_first_frame = t.connected && d.current < 0 && d.next_pli_at.is_none();
+                if resumed || old_cap != d.alloc_cap || awaiting_first_frame {
                     reacquire.push(di);
                 }
             }

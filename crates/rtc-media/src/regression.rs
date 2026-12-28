@@ -2065,6 +2065,23 @@ fn peer_stats_allocation_fixture(start: Instant) -> (MediaEngine, TransportId, u
 fn peer_stats_connected_fixture(
     start: Instant,
 ) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
+    video_bind_fixture(start, false)
+}
+
+#[test]
+fn first_writable_video_requests_a_keyframe_in_either_bind_order() {
+    for connected_first in [false, true] {
+        let start = Instant::now();
+        let (engine, _, di, _, _) = video_bind_fixture(start, connected_first);
+        assert_eq!(engine.io.plis, 1);
+        assert!(engine.downs.get(di).unwrap().layer_lock_deadline().is_some());
+    }
+}
+
+fn video_bind_fixture(
+    start: Instant,
+    connected_first: bool,
+) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
     let mut engine = engine(start);
@@ -2122,6 +2139,10 @@ fn peer_stats_connected_fixture(
         },
         start,
     );
+    if connected_first {
+        engine.handle_event(tid, str0m::Event::Connected, start);
+        assert_eq!(engine.io.plis, 0);
+    }
     offer(&mut engine, &mut peer, tid, start, |change| {
         change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
     });
@@ -2130,8 +2151,10 @@ fn peer_stats_connected_fixture(
         engine.downs.get(di).unwrap().negotiated,
         "real SDP negotiated downtrack"
     );
-    engine.transports.get_mut(&tid).unwrap().connected = true;
-    engine.allocate_transport(tid, start);
+    if !connected_first {
+        assert_eq!(engine.io.plis, 0);
+        engine.handle_event(tid, str0m::Event::Connected, start);
+    }
     assert_eq!(engine.transports[&tid].allocated_bps, 500_000);
     assert!(!engine.downs.get(di).unwrap().bw_paused);
     (engine, tid, di, peer, packets)

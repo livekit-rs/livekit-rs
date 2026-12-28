@@ -1256,6 +1256,7 @@ impl MediaEngine {
                         transport: tid,
                     });
                 }
+                self.allocate_writable_video(tid, now);
                 if initial_connection {
                     self.maybe_report_fully_established(tid);
                 }

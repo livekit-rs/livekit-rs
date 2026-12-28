@@ -999,8 +999,11 @@ impl MediaEngine {
             t.local_description_sent = true;
             flush_candidates(t, events);
         }
-        for di in bound_now {
+        for &di in &bound_now {
             self.emit_bound(di, now);
+        }
+        if !bound_now.is_empty() {
+            self.allocate_writable_video(tid, now);
         }
         self.mark_dirty(tid);
     }
@@ -1112,6 +1115,9 @@ impl MediaEngine {
             self.configure_red(di, now);
             self.notify_audio_codec_negotiated(di);
             self.emit_bound(di, now);
+        }
+        if !bound.is_empty() {
+            self.allocate_writable_video(tid, now);
         }
         for di in failed {
             if let Some(d) = self.downs.get_mut(di)
