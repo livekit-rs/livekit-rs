@@ -875,8 +875,8 @@ impl Room {
     fn announce_publication(&mut self, sid: &ParticipantSid, track: TrackInfo, now: Instant) {
         let track_sid = track.sid.clone();
         self.lifecycle.track_publish_success += 1;
-        // Publisher gets no update for its own publication; others do, now.
-        self.broadcast_to_others(sid, now);
+        // Skip the separate self update, preserving the shared publisher window.
+        self.broadcast_participant(sid, false, true, now);
         self.mark_room_dirty(false, now);
 
         let participant = match self.participants.get_mut(sid) {
@@ -920,12 +920,16 @@ impl Room {
     }
 
     /// Remove a published track. `server_initiated` tells the publisher with
-    /// TrackUnpublished (v>6) or a server mute (older clients).
+    /// TrackUnpublished (v>6) or a server mute (older clients). `route` says which of upstream's
+    /// unpublish routes this is: on both closing routes the publisher's own track list shrinks
+    /// unannounced and the departure row carries it, and on `Evicted` the room-store read is skipped
+    /// too, because Go's hook never reached the room (`TrackClose`).
     pub(super) fn unpublish_track(
         &mut self,
         sid: &ParticipantSid,
         track_sid: &TrackSid,
         server_initiated: bool,
+        route: TrackClose,
         now: Instant,
     ) {
         let (track, supports_unpublish, cid) = {
@@ -983,10 +987,24 @@ impl Room {
                 );
             }
         }
-        self.broadcast_to_others(sid, now);
+        // Go's `onTrackUnpublished` announces the removed track only while the participant is still
+        // open (`room.go:1213-1221`); a closing publisher's track list shrinks silently and the
+        // departure row is the only announcement the room sees. Its `onParticipantChanged` on the
+        // next line is *not* guarded by `IsClosed`, so the room-store view still loses the track --
+        // but it is guarded by the listener, which a room-driven removal has already cleared, so on
+        // the `Evicted` route no read happens at all and this mark is spent by the departure row.
+        match route {
+            TrackClose::Announce => self.broadcast_participant(sid, false, true, now),
+            TrackClose::Closing => self.remember_participant_change(sid),
+            TrackClose::Evicted => {}
+        }
         self.mark_room_dirty(false, now);
 
+        // Go's telemetry hook carries `p.ID()`, `p.Identity()` and `mt.ToProto()` only
+        // (`participant.go:4111-4117`): it never reads the participant proto, so it must not consume
+        // the version flag. On the two announcing routes the read above already cleared it.
         let participant = match self.participants.get_mut(sid) {
+            Some(p) if route == TrackClose::Evicted => p.info.clone(),
             Some(p) => p.snapshot(),
             None => return,
         };
@@ -1046,7 +1064,7 @@ impl Room {
                 track_sid: track_sid.clone(),
                 muted,
             });
-            self.broadcast_participant(sid, true, now);
+            self.broadcast_participant(sid, true, false, now);
         }
         Some(info)
     }
@@ -1097,7 +1115,7 @@ impl Room {
         }
         // This callback is unconditional for an existing published track, even
         // when its receiver made no mutation (same fields or non-AUDIO kind).
-        self.broadcast_participant(sid, false, now);
+        self.broadcast_participant(sid, false, false, now);
         true
     }
 
@@ -1134,7 +1152,7 @@ impl Room {
             }
         };
         if published {
-            self.broadcast_participant(sid, false, now);
+            self.broadcast_participant(sid, false, false, now);
         }
         true
     }

@@ -1,8 +1,25 @@
-//! Recipient-specific reconnect replay and cache eviction.
+//! Where the resume replay gets its rows: the recipient's own `updateCache`.
+//!
+//! Go keeps one LRU per participant (`participant.go:340`, bound at `:503`), and
+//! `GetRecentlyDisconnectedParticipants` (`participant_signal.go:294-329`) walks *that* — not a
+//! room-level memory of departures. Three consequences the engine used to miss:
+//!
+//! * membership is "was this client handed this row", so a row still held by the batch worker, or one
+//!   released before this session joined, is not replayable however recent the departure is;
+//! * `updated_at` is the *send* instant (`participant_signal.go:120`), which for a non-publisher
+//!   departure is the 3 s release (`room.go:1745`) rather than the leave — this is what makes the
+//!   look-back in `resume_pong_window` observable at all;
+//! * the replayed row is the four fields the cache holds (`:317-322`), so it carries the version *this
+//!   client was told* and nothing else from the row the room last had.
+//!
+//! The third reader is `VerifySubscribeParticipantInfo` (`participant.go:2125`), which also uses `Get`,
+//! and the last two cells pin that difference in whether they recency-touch: the outdated-row guard
+//! and `VerifySubscribeParticipantInfo` use `Get` (`:101`, `participant.go:2125`), while the replay walk
+//! uses `Keys()`+`Peek` because `Get` "would move each entry to the front and reverse the eviction
+//! order" (`:310`). The last two cells pin that difference, because it decides which departures survive
+//! the 128-entry bound.
 
 use super::*;
-use crate::room::participant::UpdateCache;
-
 use crate::room::participant::UPDATE_CACHE_SIZE;
 
 /// Bring the session's ICE up so a signal close retires the socket instead of the participant.
@@ -122,6 +139,36 @@ fn a_departure_is_replayed_only_by_the_members_it_was_sent_to() {
         replayed(&mut room, &late.sid, &victim.sid).len(),
         0,
         "the one that was not does not, so the room cannot replay a departure for a client that never had it"
+    );
+}
+
+/// A row the batch worker still holds is not replayable, and is not lost either: the next release sends
+/// it normally. Go writes the cache at the send, so a departure inside the last window is exactly the row
+/// a resuming client has not been given yet.
+#[test]
+fn a_row_still_queued_for_release_is_neither_replayed_nor_dropped() {
+    let (mut room, at) = room();
+    let witness = room.join(params("witness", 17, false), at).unwrap();
+    let victim = room.join(params("victim", 17, false), at).unwrap();
+    connect(&mut room, &witness.sid, at);
+    leave(&mut room, &victim, at + Duration::from_secs(1));
+    room.signal_closed(
+        &witness.sid,
+        witness.generation,
+        at + Duration::from_secs(2),
+    );
+    room.take_effects();
+    resume(&mut room, "witness", at + Duration::from_secs(3));
+    assert_eq!(
+        replayed(&mut room, &witness.sid, &victim.sid).len(),
+        0,
+        "the walk has no entry for a row this client was never handed"
+    );
+    room.tick(at + Duration::from_secs(6));
+    assert_eq!(
+        replayed(&mut room, &witness.sid, &victim.sid).len(),
+        1,
+        "the ordinary batch release still reaches the resumed session"
     );
 }
 

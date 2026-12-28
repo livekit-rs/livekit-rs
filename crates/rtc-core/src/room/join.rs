@@ -298,7 +298,7 @@ impl Room {
             crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone())
         };
         self.flush_queued_updates(&sid, now);
-        self.broadcast_participant(&sid, false, now);
+        self.broadcast_participant(&sid, false, true, now);
         self.mark_room_dirty(recorder_flipped, now);
 
         // Subscribe to existing tracks before the first subscriber offer (fast
@@ -730,10 +730,17 @@ impl Room {
         // sticky (`publish.rs:882-883`), so `refresh_room_update` finds the rebuild equal to the cache and
         // publishes nothing (`mod.rs:581-583`). What the departure does decide is the order of the two
         // statements at the end of this function.
+        let route = match reason {
+            DisconnectReason::ClientInitiated
+            | DisconnectReason::ParticipantRemoved
+            | DisconnectReason::DuplicateIdentity
+            | DisconnectReason::JoinFailure => TrackClose::Evicted,
+            _ => TrackClose::Closing,
+        };
         for track in &published {
-            self.unpublish_track(sid, track, false, now);
+            self.unpublish_track(sid, track, false, route, now);
         }
-        self.remove_published_data_tracks(sid, now);
+        self.remove_published_data_tracks(sid, route, now);
         // Drop its own subscriptions from the forwarding graph.
         self.media(MediaCommand::RemoveParticipant(sid.clone()));
 
@@ -744,7 +751,6 @@ impl Room {
             self.by_identity.remove(&p.info.identity);
         }
         self.stored_participants.remove(&p.info.identity);
-        self.batch_pending.retain(|s| s != sid);
         self.speakers.remove(sid);
         self.left_at_s = crate::util::unix_s();
 
@@ -764,17 +770,14 @@ impl Room {
         p.info.disconnect_reason = reason;
         p.mark_dirty();
         let gone = p.snapshot();
+
+        // Go's departure row is an ordinary `broadcastParticipantState` (`room.go:1564`, and the
+        // DISCONNECTED push at `:1291` that gets there first), so it goes through the same
+        // push-and-dequeue decision as any other row: only a publisher's departs immediately, and the
+        // stamp for the identity is deleted either way (`:1642`).
+        self.publisher_updates_sent_at.remove(&p.info.identity);
         if !p.is_hidden() {
-            let recipients: Vec<ParticipantSid> = self.participants.keys().cloned().collect();
-            for r in recipients {
-                let skip = self.participants.get(&r).is_some_and(|rp| {
-                    rp.capabilities.identity_based_reconnection
-                        && reason == DisconnectReason::DuplicateIdentity
-                });
-                if !skip {
-                    self.send_participant_updates(&r, vec![gone.clone()], now);
-                }
-            }
+            self.broadcast_departure(&gone, now);
         }
 
         // Go builds both departure notices from one read: the participant's close callback takes

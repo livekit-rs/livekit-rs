@@ -80,13 +80,14 @@ impl Room {
     }
 
     /// Broadcast a participant's current info (upstream `broadcastParticipantState`).
-    /// The participant itself always gets it now; hidden participants only
-    /// themselves; others now if `immediate` or the participant publishes,
-    /// otherwise at the next batch flush.
+    /// `skip_source` mirrors `broadcastOptions{skipSource}`: the row is about `sid`, and Go withholds
+    /// the immediate copy from the participant it describes (`room.go:1606`). Hidden participants only
+    /// themselves; others now if the row is sent immediately, otherwise at the next batch flush.
     pub(super) fn broadcast_participant(
         &mut self,
         sid: &ParticipantSid,
         immediate: bool,
+        skip_source: bool,
         now: Instant,
     ) {
         // These entrypoints represent participant changes, unlike read/batch flush paths.
@@ -97,72 +98,257 @@ impl Room {
         let info = p.snapshot();
         let hidden = p.is_hidden();
         let publisher = p.info.is_publisher;
-        self.send_participant_updates(sid, vec![info.clone()], now);
+        let identity = info.identity.clone();
+        // Go computes the throttle before the cache write (`room.go:1629-1631`): the departure row is
+        // exempt, and an identity with no stamp yet is never throttled.
+        let disconnected = info.state == ParticipantState::Disconnected;
+        let last_sent = self.publisher_updates_sent_at.get(&identity).copied();
+        let throttled = publisher
+            && !disconnected
+            && last_sent.is_some_and(|at| now.duration_since(at) < PUBLISHER_UPDATE_INTERVAL);
+        // `pushAndDequeueUpdates` sends now for `isImmediate || (pi.IsPublisher && !throttled)`
+        // (`room.go:2526`), and that fan-out goes to `r.GetParticipants()` -- the source included --
+        // which also cancels the deferred self-send (`selfSent`, `room.go:1608`).
         if hidden {
+            // A hidden row never reaches anyone else (`room.go:1621-1626`), so only the deferred
+            // self-send can carry it.
+            if !skip_source {
+                self.send_participant_updates(sid, vec![info], now);
+            }
             return;
         }
-        if immediate || publisher {
-            self.send_to_others(sid, info, now);
-        } else if !self.batch_pending.contains(sid) {
-            self.batch_pending.push(sid.clone());
+        // One call holds every rule about the cache slot: whether the row goes out now, whether it
+        // displaces or is displaced by the row already held for the identity, and -- on a sid change --
+        // that the older row is rewritten as a synthesised DISCONNECT and sent beside the new one.
+        let rows = self.push_and_dequeue(&info, immediate, throttled);
+        let sent_now = !rows.is_empty();
+        if sent_now {
+            // `selfSent = true` then `SendParticipantUpdates(updates, r.GetParticipants())`
+            // (`room.go:1652-1656`): the fan-out covers the source, so no deferred self-send follows.
+            let recipients: Vec<ParticipantSid> = self.participants.keys().cloned().collect();
+            self.send_participant_update_rows(&recipients, rows, now);
+        } else if !skip_source {
+            // Nothing was returned, so the deferred self-send (`room.go:1606-1619`) still fires for a
+            // caller that did not ask to skip the source, and the row waits in its identity's slot.
+            self.send_participant_updates(sid, vec![info], now);
+        }
+        // Go's bookkeeping switch runs after the cache write and on the same row (`:1641-1648`).
+        if disconnected {
+            self.publisher_updates_sent_at.remove(&identity);
+        } else if publisher && sent_now {
+            self.publisher_updates_sent_at.insert(identity, now);
+        } else if throttled && self.next_publisher_flush.is_none() {
+            // One timer in flight for the whole room; `flush_publisher_updates` re-arms it for the
+            // earliest window that has not run out yet.
+            self.next_publisher_flush = Some(last_sent.unwrap_or(now) + PUBLISHER_UPDATE_INTERVAL);
         }
     }
 
-    /// Broadcast to everyone except `sid` without touching `sid`'s own copy.
-    pub(super) fn broadcast_to_others(&mut self, sid: &ParticipantSid, now: Instant) {
-        // These entrypoints represent participant changes, unlike read/batch flush paths.
-        self.remember_participant_change(sid);
-        let Some(p) = self.participants.get_mut(sid) else {
-            return;
-        };
-        if p.is_hidden() {
-            return;
-        }
-        let info = p.snapshot();
-        self.send_to_others(sid, info, now);
+    /// Go's `time.AfterFunc` (`room.go:1647`, `:1676`) belongs to the broadcast, not to the periodic
+    /// sweep, so a window can be armed at any moment: the runtime shortens its sleep to this instant
+    /// and runs `tick` there. `None` once the held rows are gone.
+    pub fn publisher_flush_deadline(&self) -> Option<Instant> {
+        self.next_publisher_flush
     }
 
-    fn send_to_others(&mut self, sid: &ParticipantSid, info: ParticipantInfo, now: Instant) {
-        // An immediate/publisher send dequeues that participant's pending
-        // snapshot (fixed PushAndDequeueUpdates), so the next batch does not
-        // repeat a callback already delivered through the immediate path.
-        self.batch_pending.retain(|pending| pending != sid);
-        let others: Vec<ParticipantSid> = self
-            .participants
-            .keys()
-            .filter(|s| *s != sid)
-            .cloned()
+    /// The departure row, from a member that is already out of `self.participants` and so cannot go
+    /// through `broadcast_participant`.
+    ///
+    /// Go reaches this row the same way as any other: `onStateChange` broadcasts DISCONNECTED with
+    /// `broadcastOptions{skipSource: true}` -- **not** immediate (`room.go:1291`) -- and
+    /// `pushAndDequeueUpdates` then sends it now only for a publisher, because `room.go:1631` exempts a
+    /// disconnected row from the throttle and `:2526` tests `isImmediate || (pi.IsPublisher &&
+    /// !throttled)`. A plain subscriber's row is cached (`:2565`) and released by the batch worker to
+    /// `r.GetParticipants()` (`:1745`), i.e. to the members that are still there, so the row
+    /// survives the removal it describes. Measured on the reference: a non-publisher's DISCONNECTED row
+    /// arrived +382 … +2974 ms after the close (legs f1s/f3l/f7m) while a publisher's arrived +4 ms
+    /// (f2p); Rust sent every one of them in +1.4 … +6.8 ms.
+    pub(super) fn broadcast_departure(&mut self, info: &ParticipantInfo, now: Instant) {
+        // The throttle never applies to a disconnected row (`:1631`), and the caller already dropped the
+        // stamp for the identity (`:1642`), so only the publisher test is left standing.
+        let rows = self.push_and_dequeue(info, false, false);
+        if !rows.is_empty() {
+            let recipients: Vec<ParticipantSid> = self.participants.keys().cloned().collect();
+            self.send_participant_update_rows(&recipients, rows, now);
+        }
+    }
+
+    /// Go `pushAndDequeueUpdates` (`room.go:2515-2569`): the single decision about one identity's cache
+    /// slot. Returns the rows to broadcast now; an empty result means this row stayed queued.
+    ///
+    /// * `shouldSend = isImmediate || (pi.IsPublisher && !throttled)` (`:2526`);
+    /// * a same-sid row older than the held one is dropped outright (`:2529-2534`), so a stale read
+    ///   cannot displace a newer queued row;
+    /// * a *different* sid under one identity is the session switch: the held row is rewritten to
+    ///   DISCONNECTED + `IsSynthesizedDisconnect` (`:2537-2543`) and both rows go out in one frame, which
+    ///   is why the reference's protocol-11 watcher saw 2 rows while the protocol-17 watcher saw 1 (legs
+    ///   f5q/f6d);
+    /// * with nothing queued but a live member under this identity, a row about the *older* session is
+    ///   dropped (`:2549-2557`), because the room has already announced the newer one.
+    pub(super) fn push_and_dequeue(
+        &mut self,
+        info: &ParticipantInfo,
+        immediate: bool,
+        throttled: bool,
+    ) -> Vec<BatchedUpdate> {
+        let identity = info.identity.clone();
+        let mut should_send = immediate || (info.is_publisher && !throttled);
+        let mut out: Vec<BatchedUpdate> = Vec::new();
+        // Go keeps ONE map (`:2525`). The engine splits it because each worker releases only its own
+        // half (`:1663` vs `:1738`), but a push clears the other half in the same lock step
+        // (`:2561`/`:2565`), so at most one slot exists for an identity and this is the whole read.
+        let cached = self
+            .batch_pending
+            .iter()
+            .position(|(pending, _)| *pending == identity)
+            .map(|idx| self.batch_pending[idx].1.clone())
+            .or_else(|| self.publisher_pending.get(&identity).cloned());
+        match cached {
+            Some(row) if row.info.sid == info.sid => {
+                if info.version < row.info.version {
+                    return Vec::new();
+                }
+            }
+            Some(mut row) => {
+                if compare_participant(&row.info, info) >= 0 {
+                    return Vec::new();
+                }
+                should_send = true;
+                row.info.state = ParticipantState::Disconnected;
+                row.synthesized = true;
+                out.push(row);
+            }
+            None => {
+                // `existingParticipant` is `r.GetParticipant(identity)` (`:1636`), and Go's room map is
+                // keyed by identity (`:371`), so `by_identity` is the faithful lookup: one member per
+                // identity, the newest session winning the entry. Read only -- `ToProto` is the published
+                // message and never consumes this participant's pending change.
+                let newer_session_live = self
+                    .sid_by_identity(&identity)
+                    .and_then(|sid| self.participants.get(&sid))
+                    .is_some_and(|p| compare_participant(&p.info, info) > 0);
+                if newer_session_live {
+                    return Vec::new();
+                }
+            }
+        }
+        if should_send {
+            // `delete(cache, identity)` beside the send (`:2561`), plus this row. A row displaced by the
+            // sid-change branch was already pulled out of `out`, so this is where both halves clear.
+            self.batch_pending
+                .retain(|(pending, _)| *pending != identity);
+            self.publisher_pending.remove(&identity);
+            out.push(BatchedUpdate::queued(info));
+        } else if info.is_publisher {
+            self.batch_pending
+                .retain(|(pending, _)| *pending != identity);
+            self.publisher_pending
+                .insert(identity, BatchedUpdate::queued(info));
+        } else {
+            self.publisher_pending.remove(&identity);
+            // `cache[identity] = &ParticipantUpdate{...}` (`:2565`): a second deferred push overwrites
+            // the held row instead of queueing beside it, so a member that joined and left inside one
+            // window is announced only as DISCONNECTED.
+            match self
+                .batch_pending
+                .iter_mut()
+                .find(|(pending, _)| *pending == identity)
+            {
+                Some(slot) => slot.1 = BatchedUpdate::queued(info),
+                None => self
+                    .batch_pending
+                    .push((identity, BatchedUpdate::queued(info))),
+            }
+        }
+        out
+    }
+
+    /// Fan rows out the way Go `SendParticipantUpdates` does (`room.go:2571-2609`): chunk the full list
+    /// and the filtered list once, then give each recipient whichever of the two its protocol supports.
+    /// `SupportsIdentityBasedReconnection()` is `protocol > 11` (`protocol_version.go:102-104`), and the
+    /// filter drops a synthesised DISCONNECT plus a skippable close reason (`:2582-2588`;
+    /// `IsCloseNotifySkippable` is DuplicateIdentity only, `:2428-2430`) -- both describe a session the
+    /// client never had, which is exactly the reference's f4r row set: zero DISCONNECTED rows for an
+    /// aborted session whose watcher speaks protocol 17.
+    fn send_participant_update_rows(
+        &mut self,
+        recipients: &[ParticipantSid],
+        rows: Vec<BatchedUpdate>,
+        now: Instant,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let filtered: Vec<ParticipantInfo> = rows
+            .iter()
+            .filter(|row| {
+                !row.synthesized
+                    && row.info.disconnect_reason != DisconnectReason::DuplicateIdentity
+            })
+            .map(|row| row.info.clone())
             .collect();
-        for other in others {
-            self.send_participant_updates(&other, vec![info.clone()], now);
+        let full = self.chunk_participant_updates(rows.into_iter().map(|row| row.info).collect());
+        let chunks = self.chunk_participant_updates(filtered);
+        for recipient in recipients {
+            let identity_based = self
+                .participants
+                .get(recipient)
+                .is_some_and(|p| p.capabilities.identity_based_reconnection);
+            for chunk in if identity_based { &chunks } else { &full } {
+                self.send_participant_updates(recipient, chunk.clone(), now);
+            }
         }
+    }
+
+    /// Go `Room.flushPublisherUpdates` (`room.go:1656-1681`): release the publisher rows whose window
+    /// has run out, fan them out through the same chunked path as the 3 s batch worker, and re-arm for
+    /// the earliest window that is still open.
+    pub(super) fn flush_publisher_updates(&mut self, now: Instant) {
+        self.next_publisher_flush = None;
+        let held = std::mem::take(&mut self.publisher_pending);
+        let mut released: Vec<BatchedUpdate> = Vec::new();
+        let mut next: Option<Instant> = None;
+        for (identity, row) in held {
+            let due = self
+                .publisher_updates_sent_at
+                .get(&identity)
+                .map_or(now, |at| *at + PUBLISHER_UPDATE_INTERVAL);
+            if now < due {
+                next = Some(next.map_or(due, |earlier| earlier.min(due)));
+                self.publisher_pending.insert(identity, row);
+                continue;
+            }
+            // The release itself starts a new window (`:1672`).
+            self.publisher_updates_sent_at.insert(identity, now);
+            released.push(row);
+        }
+        self.next_publisher_flush = next;
+        if released.is_empty() {
+            return;
+        }
+        // `SendParticipantUpdates(updates, r.GetParticipants(), ...)` (`:1681`): the same per-recipient
+        // chunk selection as the 3 s tick, not an unfiltered broadcast.
+        let recipients: Vec<_> = self.participants.keys().cloned().collect();
+        self.send_participant_update_rows(&recipients, released, now);
     }
 
     pub(super) fn flush_batched_updates(&mut self, now: Instant) {
         let pending = std::mem::take(&mut self.batch_pending);
-        let mut infos = Vec::with_capacity(pending.len());
-        for sid in pending {
-            if let Some(p) = self.participants.get_mut(&sid)
-                && !p.is_hidden()
-            {
-                infos.push(p.snapshot());
-            }
-        }
+        // The tick releases the row the push cached (`room.go:1736-1741`), never a re-read: a
+        // participant marked a publisher after that push still gets its pre-marking row out, and
+        // releasing does not consume the `dirty` the marking left behind. A row whose participant
+        // has since gone is released too -- `RemoveParticipant` deletes the member (`:1428`) but
+        // nothing reads that map here, so a non-publisher's departure notice is exactly this late
+        // send (`:1745`).
+        let rows: Vec<BatchedUpdate> = pending.into_iter().map(|(_, row)| row).collect();
         // Fixed changeUpdateWorker sends one batch to every room participant,
         // including sources that already received their immediate self update.
         // Chunk before per-recipient ready/hidden/version filtering, matching
         // SendParticipantUpdates -> ChunkProtoBatch -> SendParticipantUpdate.
-        let chunks = self.chunk_participant_updates(infos);
         let recipients: Vec<_> = self.participants.keys().cloned().collect();
-        for recipient in recipients {
-            for chunk in &chunks {
-                self.send_participant_updates(&recipient, chunk.clone(), now);
-            }
-        }
+        self.send_participant_update_rows(&recipients, rows, now);
     }
 
-    /// Go `Room.sendRoomUpdate` (`room.go:854-867`): the one object the proxy just rebuilt, to
-    /// every participant that is ready and not disconnected.
     pub(super) fn send_room_update(&mut self, room: RoomInfo) {
         let ready: Vec<ParticipantSid> = self
             .participants

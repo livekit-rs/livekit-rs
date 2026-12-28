@@ -65,6 +65,9 @@ fn node_failure_and_migration_close_the_participant_without_a_leave() {
         let bob = room.join(params("bob", 16, true), now).unwrap();
         room.take_effects();
         simulate(&mut room, &alice, sim, now);
+        // Alice is not a publisher, so her DISCONNECTED row waits for the batch worker
+        // (`room.go:1291`, `:2526`); the close itself is what happens now.
+        room.tick(now + Duration::from_secs(3));
         let effects = room.take_effects();
         assert!(
             !signals_to(&effects, &alice.sid)

@@ -49,6 +49,7 @@ pub use participant_updates::ParticipantUpdateSizer;
 pub const PING_INTERVAL_S: i32 = 5;
 pub const PING_TIMEOUT_S: i32 = 15;
 /// Non-publisher participant updates are batched and flushed at this interval.
+const PUBLISHER_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const UPDATE_BATCH_INTERVAL: Duration = Duration::from_secs(3);
 /// Go `roomUpdateInterval` (`pkg/rtc/room.go:68`): the shortest spacing between two room
 /// publishes, measured from the publish that last changed the object.
@@ -68,6 +69,42 @@ const MAX_TRACK_SOURCE: i32 = 36;
 const DYNACAST_RESEND_DELAY: Duration = Duration::from_secs(2);
 const DYNACAST_RESEND_MAX_DELAY: Duration = Duration::from_secs(8);
 
+/// Which of upstream's per-track unpublish routes a removal belongs to. Go's track close hook always
+/// marks the participant dirty (`participant.go:4133`); what differs by route is whether the room
+/// *reads* the participant afterwards, and a read is what spends a version.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TrackClose {
+    /// The participant is still open, so `room.onTrackUnpublished` announces the shrink and takes the
+    /// room-store read (`room.go:1213-1221`).
+    Announce,
+    /// `p.Close()` drove the teardown while the room still held the participant's listener --
+    /// transport death (`participant.go:3068`), a signal drop (`:1134`), the room's own teardown
+    /// (`room.go:841`). `!p.IsClosed()` suppresses the broadcast (`room.go:1215`, data `:1261`) but
+    /// the unguarded `onParticipantChanged` still reads (`:1218-1220`, data `:1264-1266`).
+    Closing,
+    /// `Room.RemoveParticipant` cleared the participant listener (`room.go:1555`) *before* it drove
+    /// `p.Close()` (`:1558`), so `p.listener()` is the null implementation
+    /// (`participant.go:528-537`, cleared at `:539`) and the hook never reaches the room at all: no
+    /// read happens, so the marks survive and the departure read collapses them into one version.
+    Evicted,
+}
+
+/// Which caller reached a published data-track removal. Go keeps the two sites as separate functions
+/// and they differ in what they emit: `HandleUnpublishDataTrackRequest`
+/// (`participant_data_track.go:176-206`) is the only sender of `UnpublishDataTrackResponse`
+/// (SignalResponse field 28, `:203`) and the only place a data handle sets `dirty` (`:205`), while
+/// `UpDataTrackManager.RemovePublishedDataTrack`/`Close` (`updatatrackmanager.go:119-134`, `:60-78`)
+/// -- a `SetPermission` revoke (`participant.go:985-989`) or any teardown -- drop the handle and
+/// announce without either. Media is deliberately asymmetric: `removePublishedTrack`
+/// (`participant.go:2553-2561`) does answer with `TrackUnpublishedResponse`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DataUnpub {
+    /// A `SignalRequest{unpublishDataTrackRequest}` from this participant, with its `request_id`.
+    Request { token: u32 },
+    /// The manager route: a permission revoke or a teardown.
+    Manager,
+}
+
 /// Something the runtime must do on behalf of the room.
 #[derive(Debug)]
 #[allow(
@@ -85,6 +122,51 @@ pub enum Effect {
     },
     Media(MediaCommand),
     Event(EngineEvent),
+}
+
+/// One slot of Go's `room.batchedUpdates`, which is a `*ParticipantUpdate` rather than a
+/// `*ParticipantInfo` (`room.go:2494-2499`) because the fan-out needs two facts the message itself
+/// cannot carry: whether the row was written by the sid-change branch instead of by a real close, and the
+/// close reason it announces.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BatchedUpdate {
+    pub info: ParticipantInfo,
+    /// `IsSynthesizedDisconnect` (`:2542`): an older session of the same identity, forced to DISCONNECTED
+    /// so a modern client learns about the switch without being shown a row for a session it never had.
+    pub synthesized: bool,
+}
+
+impl BatchedUpdate {
+    /// A slot written straight from a row, i.e. one a real participant change produced (`:2562`/`:2565`).
+    fn queued(info: &ParticipantInfo) -> Self {
+        Self {
+            info: info.clone(),
+            synthesized: false,
+        }
+    }
+}
+
+/// `room.go:2464-2492`: join time in seconds, then milliseconds when both rows carry one, then the sid,
+/// because two sessions that started inside the same second still need a stable ordering.
+pub(crate) fn compare_participant(a: &ParticipantInfo, b: &ParticipantInfo) -> i32 {
+    let (ja, jb) = (
+        a.joined_at_ms.div_euclid(1000),
+        b.joined_at_ms.div_euclid(1000),
+    );
+    if ja != jb {
+        return if ja < jb { -1 } else { 1 };
+    }
+    if a.joined_at_ms != 0 && b.joined_at_ms != 0 && a.joined_at_ms != b.joined_at_ms {
+        return if a.joined_at_ms < b.joined_at_ms {
+            -1
+        } else {
+            1
+        };
+    }
+    if a.sid != b.sid {
+        return if a.sid < b.sid { -1 } else { 1 };
+    }
+    0
 }
 
 pub struct Room {
@@ -118,9 +200,19 @@ pub struct Room {
     left_at_s: i64,
     closed: bool,
     effects: Vec<Effect>,
-    batch_pending: Vec<ParticipantSid>,
+    batch_pending: Vec<(Identity, BatchedUpdate)>,
     participant_update_sizer: Option<Arc<dyn ParticipantUpdateSizer>>,
     next_batch_flush: Instant,
+    /// Go `room.publisherUpdatesSentAt` (`room.go:144`): when the last publisher row for an identity
+    /// went out. A key is removed by that identity's departure row (`:1642`), never by a timer.
+    publisher_updates_sent_at: HashMap<Identity, Instant>,
+    /// Go `room.batchedUpdates` as seen by `flushPublisherUpdates` (`:1662-1673`): the held row
+    /// itself, so the release carries the state the row was taken at, not a fresh snapshot. Same slot
+    /// semantics as `batch_pending`; the two exist because each worker releases only its own half of
+    /// Go's one map (`:1738` skips publisher rows, `:1663` skips the others).
+    publisher_pending: BTreeMap<Identity, BatchedUpdate>,
+    /// Go `publisherUpdatesFlushQueued` plus the single `AfterFunc` deadline it guards (`:1645-1647`).
+    next_publisher_flush: Option<Instant>,
     /// Go `protoProxy.dirty` (`protoproxy.go:37`): a change is waiting for the window to run out.
     room_update_dirty: bool,
     /// Go `protoProxy.refreshedAt` (`:38`): when the room object last changed under a push.
@@ -267,6 +359,9 @@ impl Room {
             closed: false,
             effects: Vec::new(),
             batch_pending: Vec::new(),
+            publisher_updates_sent_at: HashMap::new(),
+            publisher_pending: BTreeMap::new(),
+            next_publisher_flush: None,
             data_bytes_in: 0,
             data_packets_in: 0,
             participant_update_sizer: None,
@@ -425,6 +520,9 @@ impl Room {
 
     /// Periodic housekeeping. Returns the next time `tick` must run.
     pub fn tick(&mut self, now: Instant) -> Instant {
+        if self.next_publisher_flush.is_some_and(|due| now >= due) {
+            self.flush_publisher_updates(now);
+        }
         if now >= self.next_batch_flush {
             self.flush_batched_updates(now);
             self.next_batch_flush = now + UPDATE_BATCH_INTERVAL;
@@ -496,6 +594,9 @@ impl Room {
         }
 
         let mut next = self.next_batch_flush;
+        if let Some(due) = self.next_publisher_flush {
+            next = next.min(due);
+        }
         if !self.publication_monitors.is_empty() || !self.subscription_monitors.is_empty() {
             next = next.min(self.next_error_supervision);
         }

@@ -1687,6 +1687,20 @@ fn client_leave_is_echoed_and_others_see_disconnected() {
             ..
         }
     )));
+    assert!(
+        !signals_to(&effects, &bob.sid).iter().any(|s| {
+            match s {
+                SignalEvent::ParticipantUpdate(infos) => infos
+                    .iter()
+                    .any(|i| i.sid == alice.sid && i.state == ParticipantState::Disconnected),
+                _ => false,
+            }
+        }),
+        "`onStateChange` broadcasts DISCONNECTED without `immediate` (`room.go:1291`), so \
+         `pushAndDequeueUpdates` caches it for a non-publisher (`:2526`, `:2565`)"
+    );
+    room.tick(now + Duration::from_secs(3));
+    let effects = room.take_effects();
     assert!(signals_to(&effects, &bob.sid).iter().any(|s| {
         match s {
             SignalEvent::ParticipantUpdate(infos) => infos
@@ -1695,10 +1709,12 @@ fn client_leave_is_echoed_and_others_see_disconnected() {
             _ => false,
         }
     }));
-    assert!(effects.iter().any(|e| matches!(
-        e,
-        Effect::Event(crate::events::EngineEvent::ParticipantConnectionAborted { .. })
-    )));
+    assert!(
+        signals_to(&effects, &alice.sid)
+            .iter()
+            .all(|s| !matches!(s, SignalEvent::ParticipantUpdate(_))),
+        "the leaver is out of the room, so the batch fan-out to `r.GetParticipants()` cannot reach it"
+    );
 }
 
 #[test]
@@ -8371,4 +8387,8 @@ mod addtrack_gates {
 
 mod answer_codec_order;
 
+use super::participant::UpdateCache;
 mod update_cache_replay;
+
+mod departure_batching;
+mod publisher_update_throttle;

@@ -1,15 +1,15 @@
 //! Dual-PC `SwitchCandidateProtocol(TLS)` without TURN/TLS: the rejoined session never
-//! connects. Fixed Go has two outcomes depending on timing, and Rust must produce the
-//! same observable state for each order of events:
+//! connects, so every failure reports `ICEConnectionTypeUnknown`.
 //!
-//! - Both PCs reach ICE failed (pion: >15 s checking) while the signal is still valid:
-//!   `handleConnectionFailed` counts two non-short failures within a minute
-//!   (`failureCountThreshold = 2`), `getNext` for a non-UDP-preferred lowest type
-//!   returns `ICT_NONE`, the config is cached per (room, identity), and the next join
-//!   uses any transport (Go recovered over UDP).
-//! - The first failure's `onAnyTransportFailed` (leave + `CloseSignalConnection`)
-//!   is processed first: `HandleSignalSourceClose` closes the never-connected
-//!   participant and the second failure has no participant; TLS stays cached.
+//! Under the superseded v1.13.10 pin `handleConnectionFailed` took only `isShortLived`, so the
+//! fallback needed two failures inside a minute and the *order* of the signal close decided the
+//! outcome. v1.14.1 adds `failed` (`transportmanager.go:846`) and the preference override at
+//! `:874-877`: a transport that never established a connection type cannot date itself, so with a
+//! preference in force the failure is short-lived by definition. The first failure therefore already
+//! reaches `getNext`'s fall-through (`lowest` is Unknown too) and returns `ICT_NONE`, and
+//! `isTransportReconfigured` blocks a second move — both event orders now end on the same cached
+//! value, which is what the two cells below assert. The `signalSourceValid` leg of the second cell is
+//! still what keeps a *participant-less* failure from touching anything at all.
 use super::*;
 use crate::transport_fallback::IcePreference;
 
@@ -74,8 +74,8 @@ fn both_pcs_fail_before_signal_close_falls_back_to_any_like_go_ict_none() {
         room.policy
             .transport_fallback
             .cached(&room.key, &"tls".into(), at),
-        IcePreference::Tls,
-        "one non-short failure is below failureCountThreshold"
+        IcePreference::Any,
+        "the never-connected failure is short by definition, so one is enough"
     );
     // The second PC fails 24 ms later, before the signal close is processed.
     let second = at + Duration::from_millis(24);
@@ -85,7 +85,7 @@ fn both_pcs_fail_before_signal_close_falls_back_to_any_like_go_ict_none() {
             .transport_fallback
             .cached(&room.key, &"tls".into(), second),
         IcePreference::Any,
-        "two failures with a valid signal: Go caches ICT_NONE"
+        "isTransportReconfigured blocks a second move on the same restart"
     );
     // HandleSignalSourceClose then closes the never-connected participant.
     room.signal_closed(
@@ -104,7 +104,11 @@ fn both_pcs_fail_before_signal_close_falls_back_to_any_like_go_ict_none() {
 }
 
 #[test]
-fn signal_close_before_second_failure_keeps_tls_like_go_stuck_reconnecting() {
+fn signal_close_before_second_failure_still_falls_back_once_and_ignores_the_orphan() {
+    // Superseded name: `signal_close_before_second_failure_keeps_tls_like_go_stuck_reconnecting`,
+    // which recorded the v1.13.10 pair of outcomes (TLS stayed cached because the participant was
+    // gone before the second failure). v1.14.1's `failed == Unknown` override
+    // (`transportmanager.go:874-877`) moves on the first failure, so the order no longer decides.
     let (mut room, now) = room();
     let (joined, publisher, subscriber) = tls_session(&mut room, now);
     // The SDK pings every few seconds, keeping the signal recent (hasRecentSignalLocked).
@@ -118,6 +122,13 @@ fn signal_close_before_second_failure_keeps_tls_like_go_stuck_reconnecting() {
     let at = now + Duration::from_millis(15_100);
     failed(&mut room, &joined.sid, subscriber, at);
     room.take_effects();
+    assert_eq!(
+        room.policy
+            .transport_fallback
+            .cached(&room.key, &"tls".into(), at),
+        IcePreference::Any,
+        "the failure that sent the leave already fell back to ICT_NONE"
+    );
     // The close of the signal (leave sent, socket closed) is processed first.
     room.signal_closed(
         &joined.sid,
@@ -140,13 +151,13 @@ fn signal_close_before_second_failure_keeps_tls_like_go_stuck_reconnecting() {
             &"tls".into(),
             at + Duration::from_millis(24)
         ),
-        IcePreference::Tls,
-        "a failure without a participant is not counted; the next join stays TLS-only"
+        IcePreference::Any,
+        "a failure without a participant changes nothing; the fallback landed with the first one"
     );
     room.join(params("tls", 16, false), at + Duration::from_secs(5))
         .unwrap();
     let effects = room.take_effects();
-    assert!(effects.iter().any(|e| matches!(e, Effect::Media(MediaCommand::CreateTransport(spec)) if spec.ice_preference == IcePreference::Tls)));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Media(MediaCommand::CreateTransport(spec)) if spec.ice_preference == IcePreference::Any)));
 }
 
 #[test]

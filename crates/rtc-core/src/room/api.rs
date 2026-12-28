@@ -198,7 +198,7 @@ impl Room {
             if !self.apply_identity_field(&sid, field, &patch) {
                 continue;
             }
-            self.broadcast_participant(&sid, true, now);
+            self.broadcast_participant(&sid, true, false, now);
             if let Some(p) = self.participants.get_mut(&sid) {
                 let claims =
                     crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone());
@@ -206,6 +206,7 @@ impl Room {
             }
         }
         let mut permission_applied = false;
+        let mut publisher_next = None;
 
         if let Some(new_perm) = permission {
             let old_perm = self
@@ -237,17 +238,23 @@ impl Room {
                     // projection. A newly materialized raw numeric source name
                     // is not an enum NAME and projects back to UNKNOWN here.
                     p.info.permission = p.grants.video.to_permission();
-                    // Fixed SetPermission recomputes IsPublisher independently
-                    // of current publications. PC.IsEstablished means !=New,
-                    // including checking/failed/disconnected states.
-                    p.info.is_publisher = new_perm.can_publish
-                        && p.transports.iter().any(|(id, role)| {
-                            matches!(
-                                role,
-                                crate::media_api::PcRole::Publisher
-                                    | crate::media_api::PcRole::Single
-                            ) && p.established_transports.contains(id)
-                        });
+                    // `SetPermission` computes the publisher identity independently of current
+                    // publications (`participant.go:961`) but stores it only at `:992`, after the media
+                    // (`:965-970`), subscription (`:971-983`) and data-handle (`:985-989`) loops. Every
+                    // broadcast those loops raise therefore still carries the flag the publish set
+                    // (`participant_data.go:137`), which is what picks their throttle class at
+                    // `room.go:1631`. PC.IsEstablished means !=New, including
+                    // checking/failed/disconnected states.
+                    publisher_next = Some(
+                        new_perm.can_publish
+                            && p.transports.iter().any(|(id, role)| {
+                                matches!(
+                                    role,
+                                    crate::media_api::PcRole::Publisher
+                                        | crate::media_api::PcRole::Single
+                                ) && p.established_transports.contains(id)
+                            }),
+                    );
                     p.mark_dirty();
                 }
                 // Cancel pending requests before removing active publications:
@@ -282,7 +289,7 @@ impl Room {
                     })
                     .unwrap_or_default();
                 for t in revoked {
-                    self.unpublish_track(&sid, &t, true, now);
+                    self.unpublish_track(&sid, &t, true, TrackClose::Announce, now);
                 }
                 if !new_perm.can_subscribe {
                     self.revoke_all_subscriptions(&sid);
@@ -309,10 +316,17 @@ impl Room {
                 .get(&sid)
                 .is_some_and(|p| !p.info.permission.can_publish_data)
             {
-                self.remove_published_data_tracks(&sid, now);
+                self.remove_published_data_tracks(&sid, TrackClose::Announce, now);
             }
             self.reconcile_data_subscriptions();
-            self.broadcast_participant(&sid, true, now);
+            if let Some(publisher) = publisher_next {
+                // `participant.go:991-992`: the recomputed flag lands here, after every loop that
+                // broadcasts, and before the `OnParticipantUpdate` fan-out below.
+                if let Some(p) = self.participants.get_mut(&sid) {
+                    p.info.is_publisher = publisher;
+                }
+            }
+            self.broadcast_participant(&sid, true, false, now);
             if let Some(p) = self.participants.get_mut(&sid) {
                 let claims =
                     crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone());

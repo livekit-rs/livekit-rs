@@ -131,7 +131,7 @@ impl Room {
                 key,
             } => self.get_data_blob(sid, request_id, participant_identity, key),
             SessionRequest::UnpublishDataTrack { token, pub_handle } => {
-                self.unpublish_data_track(sid, token, pub_handle, now)
+                self.unpublish_data_track(sid, DataUnpub::Request { token }, pub_handle, TrackClose::Announce, now)
             }
             SessionRequest::DataSubscription(updates) => {
                 self.update_data_subscriptions(sid, updates)
@@ -368,7 +368,7 @@ impl Room {
             }
             // `OnParticipantUpdate` → room.onParticipantUpdate broadcasts with immediate=true, and
             // `onClaimsChanged` mints the refreshed token for exactly the state applied so far.
-            self.broadcast_participant(sid, true, now);
+            self.broadcast_participant(sid, true, false, now);
             if let Some(p) = self.participants.get_mut(sid) {
                 let claims =
                     crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone());

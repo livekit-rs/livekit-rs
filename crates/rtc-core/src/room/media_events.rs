@@ -321,7 +321,7 @@ impl Room {
                 track_sid,
             } => {
                 if !self.cancel_deferred_publication(&participant, &track_sid, now) {
-                    self.unpublish_track(&participant, &track_sid, false, now);
+                    self.unpublish_track(&participant, &track_sid, false, TrackClose::Announce, now);
                 }
             }
             MediaEvent::TransportEstablished {
@@ -488,7 +488,7 @@ impl Room {
             changed
         };
         if changed {
-            self.broadcast_participant(&owner, false, now);
+            self.broadcast_participant(&owner, false, false, now);
         }
     }
 
@@ -560,7 +560,7 @@ impl Room {
         // those sections even when no RTP has gone out, while their `track_published` notices stay
         // below the join. Promote here, announce where the release used to publish.
         let promoted = self.promote_ready_deferred_publications(sid);
-        self.broadcast_participant(sid, false, now);
+        self.broadcast_participant(sid, false, true, now);
         let info = match self.participants.get_mut(sid) {
             Some(p) => p.snapshot(),
             None => return,

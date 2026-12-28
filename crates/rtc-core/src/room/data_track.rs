@@ -94,11 +94,18 @@ impl Room {
         };
         if let Some(p) = self.participants.get_mut(sid) {
             p.info.data_tracks.push(info.clone());
+        }
+        self.signal(sid, SignalEvent::DataTrackPublished(info.clone()));
+        self.broadcast_participant(sid, false, true, now);
+        // Upstream `participant_data_track.go:157-171` marks only after `AddPublishedDataTrack` has
+        // run the room broadcast, so that broadcast snapshots a participant that is not yet flagged:
+        // the row is deferred (`shouldSend` needs `pi.IsPublisher`, `room.go:2526`) and the bump the
+        // marking arms is spent by the *next* read, which is why a lone publish reaches the batch
+        // cache holding the previous version and `is_publisher=false`.
+        if let Some(p) = self.participants.get_mut(sid) {
             p.info.is_publisher = true;
             p.mark_dirty();
         }
-        self.signal(sid, SignalEvent::DataTrackPublished(info.clone()));
-        self.broadcast_participant(sid, false, now);
         self.mark_room_dirty(false, now);
         let subscribers: Vec<_> = self
             .participants
@@ -140,12 +147,20 @@ impl Room {
     pub(super) fn unpublish_data_track(
         &mut self,
         sid: &ParticipantSid,
-        token: u32,
+        unpub: DataUnpub,
         pub_handle: u32,
+        route: TrackClose,
         now: Instant,
     ) {
-        // Validate before lookup so 65537 cannot remove a track published as 1.
-        if !valid_data_track_handle(pub_handle) {
+        let request = matches!(unpub, DataUnpub::Request { .. });
+        // `HandleUnpublishDataTrackRequest` validates *before* it narrows: `:177` refuses a handle
+        // outside `isValidDataTrackHandle`'s domain and only `:189` looks it up. Narrowing first
+        // makes an out-of-domain value alias a live track, so `65537` would destroy the track
+        // legitimately published under `1`. The manager route holds the track object already
+        // (`participant.go:985-989`), so it never consults the predicate.
+        if let DataUnpub::Request { token } = unpub
+            && !valid_data_track_handle(pub_handle)
+        {
             self.request_response(
                 sid,
                 token,
@@ -162,14 +177,26 @@ impl Room {
             .and_then(|p| p.info.data_tracks.iter().find(|t| t.pub_handle == handle))
             .cloned();
         let Some(info) = info else {
-            self.request_response(sid, token, 0, RequestOutcome::NotFound, "");
+            if let DataUnpub::Request { token } = unpub {
+                self.request_response(sid, token, 0, RequestOutcome::NotFound, "");
+            }
             return;
         };
         if let Some(p) = self.participants.get_mut(sid) {
             p.info.data_tracks.retain(|t| t.sid != info.sid);
-            p.mark_dirty();
+            // `DataTrack.Close()` (`datatrack.go:91-104`) only stops the off-timer and breaks the fuse:
+            // a handle that disappears mid-demand never reports `false`, because the publisher has no
+            // track left to stop sending for.
+            // Only the request handler marks (`participant_data_track.go:205`). `SetPermission`
+            // marks once for the whole grant (`participant.go:954`) and the manager route marks
+            // nothing, so a revoke costs one version however many handles it drops.
+            if request {
+                p.mark_dirty();
+            }
         }
-        self.signal(sid, SignalEvent::DataTrackUnpublished(info.clone()));
+        if request {
+            self.signal(sid, SignalEvent::DataTrackUnpublished(info.clone()));
+        }
         let affected: Vec<_> = self
             .participants
             .iter_mut()
@@ -182,18 +209,33 @@ impl Room {
         for subscriber in affected {
             self.send_data_handles(&subscriber);
         }
-        self.broadcast_participant(sid, false, now);
+        // `onDataTrackUnpublished` broadcasts with `skipSource` (`room.go:1263`), and upstream guards
+        // that call with `!p.IsClosed()` (`room.go:1262`): a publisher being removed never
+        // announces the handle-by-handle shrink, its departure row is the room's only row. The
+        // participant-change callback two lines later is *not* guarded by `IsClosed`, so the room-store
+        // view still drops the handle -- but it *is* reached through the participant listener, which a
+        // room-driven removal has already cleared (`room.go:1555`), so on `Evicted` no read happens.
+        match route {
+            TrackClose::Announce => self.broadcast_participant(sid, false, true, now),
+            TrackClose::Closing => self.remember_participant_change(sid),
+            TrackClose::Evicted => {}
+        }
         self.mark_room_dirty(false, now);
     }
 
-    pub(super) fn remove_published_data_tracks(&mut self, sid: &ParticipantSid, now: Instant) {
+    pub(super) fn remove_published_data_tracks(
+        &mut self,
+        sid: &ParticipantSid,
+        route: TrackClose,
+        now: Instant,
+    ) {
         let handles: Vec<_> = self
             .participants
             .get(sid)
             .map(|p| p.info.data_tracks.iter().map(|t| t.pub_handle).collect())
             .unwrap_or_default();
         for handle in handles {
-            self.unpublish_data_track(sid, 0, handle, now);
+            self.unpublish_data_track(sid, DataUnpub::Manager, handle, route, now);
         }
     }
 
