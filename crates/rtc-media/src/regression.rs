@@ -2822,10 +2822,20 @@ fn media_probe_resumes_a_paused_sender_without_a_capacity_commit() {
     t.send_side = Some(crate::send_side_bwe::SendSideBwe::new(&cfg, now));
     t.spec.allow_pause = true;
     t.committed_channel_capacity_bps = 71_111;
+    // Replace the old estimator's stable timer along with the estimator.
+    t.allocator_ping_at = None;
     t.allocator_deficient = true;
     engine.allocate_transport(tid, now);
     assert!(engine.downs.get(di).unwrap().bw_paused);
-    engine.probe_ping(now + Duration::from_millis(1));
+    let due = now + Duration::from_millis(100);
+    assert_eq!(engine.transports[&tid].allocator_ping_at, Some(due));
+    engine.probe_ping(due - Duration::from_millis(1));
+    assert!(engine.downs.get(di).unwrap().bw_paused);
+    engine.probe_ping(due);
+    assert_eq!(
+        engine.transports[&tid].allocator_ping_at,
+        Some(due + Duration::from_secs(15))
+    );
     assert!(!engine.downs.get(di).unwrap().bw_paused);
     let t = &engine.transports[&tid];
     assert_eq!(t.allocated_bps, 500_000);

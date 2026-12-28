@@ -26,6 +26,15 @@ use crate::quality;
 use crate::transport::{IoCounters, Transport};
 use crate::uptrack::UpTrack;
 
+// StreamAllocator.setState restarts the ping timer only on state changes.
+fn allocator_interval(deficient: bool) -> std::time::Duration {
+    if deficient {
+        std::time::Duration::from_millis(100)
+    } else {
+        std::time::Duration::from_secs(15)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AllocationPass {
     Rebuild,
@@ -1690,16 +1699,24 @@ impl MediaEngine {
         for (_, u) in self.ups.iter_mut() {
             u.roll_bitrate_window(now);
         }
-        let tids: Vec<TransportId> = self
+        let passes: Vec<_> = self
             .transports
             .values()
             .filter(|t| t.sends_media() && t.usable())
-            .map(|t| t.id())
+            .map(|t| {
+                // Statistics alone are not a congestion or layer change.
+                // Keep probe gains until a real allocation event arrives.
+                let pass = if t.send_side.is_some() && t.allocator_deficient && t.bw_override_bps == 0 {
+                    AllocationPass::Retain
+                } else {
+                    AllocationPass::Rebuild
+                };
+                (t.id(), pass)
+            })
             .collect();
-        for tid in tids {
-            self.allocate_transport(tid, now);
+        for (tid, pass) in passes {
+            self.update_transport_allocation(tid, now, pass);
         }
-        self.probe_ping(now);
     }
 
     /// Go `StreamAllocator.handleSignalPeriodicPing` for the native transports,
@@ -1713,7 +1730,10 @@ impl MediaEngine {
         let tids: Vec<TransportId> = self
             .transports
             .values()
-            .filter(|t| t.has_bwe && t.send_side.is_some() && t.sends_media() && t.usable())
+            .filter(|t| {
+                t.has_bwe && t.send_side.is_some() && t.sends_media() && t.usable()
+                    && t.allocator_ping_at.is_some_and(|due| due <= now)
+            })
             .map(|t| t.id())
             .collect();
         let mut reallocate = Vec::new();
@@ -1721,6 +1741,7 @@ impl MediaEngine {
             let Some(t) = self.transports.get_mut(&tid) else {
                 continue;
             };
+            t.allocator_ping_at = Some(now + allocator_interval(t.allocator_deficient));
             let inputs = crate::send_side_bwe::ProbeInputs {
                 last_bwe_output: t.rtc.direct_api().last_bwe_output(),
                 allow_pause: t.spec.allow_pause,
@@ -2414,8 +2435,19 @@ impl MediaEngine {
         // fully served set is Stable. An exempt (unmanaged) track always has its
         // optimal layer, so it can never make the channel deficient.
         // A temporary optimal-allocation hold is not channel deficiency.
+        let was_deficient = t.allocator_deficient;
         t.allocator_deficient =
             !hold && (0..tracks.len()).any(|k| allocator::is_deficient(&tracks[k], plan.grant(k)));
+        if let Some(send_side) = &mut t.send_side {
+            if was_deficient != t.allocator_deficient || t.allocator_ping_at.is_none() {
+                t.allocator_ping_at = Some(now + allocator_interval(t.allocator_deficient));
+            }
+            if was_deficient && !t.allocator_deficient {
+                send_side.reset_allocator(now);
+                t.prober_deadline = None;
+                t.rtc.bwe().cancel_validation(now);
+            }
+        }
         tracing::debug!(transport=%tid, capacity_bps=?t.capacity(), constrained_bps=?capacity,
             allocated_bps=plan.allocated_bps, video_budget_bps=?plan.video_budget_bps,
             caps=?plan.caps, temporals=?plan.temporals, slots=?slot_dbg,

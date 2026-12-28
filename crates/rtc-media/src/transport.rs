@@ -308,6 +308,7 @@ pub(crate) struct Transport {
     pub min_channel_capacity_bps: i64,
     /// `Prober.run`'s ticker re-arm: when the bucket clock next wants to run.
     pub prober_deadline: Option<Instant>,
+    pub allocator_ping_at: Option<Instant>,
     /// Native-mode probe outcome telemetry: what this transport's own probe
     /// lifecycle started and how each cluster ended. In native mode this, not
     /// [`Self::probes`], is the source of the engine's probe counters.
@@ -477,6 +478,7 @@ impl Transport {
             allocator_deficient: false,
             min_channel_capacity_bps,
             prober_deadline: None,
+            allocator_ping_at: None,
             native_probes: NativeProbeCounters::default(),
             last_rtt_pull: now,
             layer_bitrates: Default::default(),

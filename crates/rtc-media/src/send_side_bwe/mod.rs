@@ -756,6 +756,15 @@ impl SendSideBwe {
         self.detector.reset(at);
     }
 
+    /// Stable and stalled allocators both discard any unfinished probe.
+    /// No subsequent finalization can clear its ID after the detector reset.
+    pub(crate) fn reset_allocator(&mut self, at: Instant) {
+        self.stop_probe_cluster(at);
+        self.reset(at);
+        self.active_cluster_id = PROBE_CLUSTER_ID_INVALID;
+        self.media_requested = false;
+    }
+
     pub(crate) fn probe_cluster_id(&self) -> ProbeClusterId {
         self.active_cluster_id
     }
@@ -892,12 +901,7 @@ impl SendSideBwe {
                 self.allocator.paused_min_wait,
             )
         {
-            self.stop_probe_cluster(at);
-            self.reset(at);
-            // The reset drops the in-flight probe group, so its finalization
-            // can never clear the id; upstream clears it here for exactly that
-            // reason.
-            self.active_cluster_id = PROBE_CLUSTER_ID_INVALID;
+            self.reset_allocator(at);
             ping.bwe_reset = true;
             ping.cancel_probe = true;
         }

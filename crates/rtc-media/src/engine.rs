@@ -927,6 +927,7 @@ impl MediaEngine {
             self.next_tick_at = now + TICK_INTERVAL;
             self.periodic_tick(now);
         }
+        self.probe_ping(now);
         if !self.audio_params.update_interval.is_zero() && self.next_level_at <= now {
             self.next_level_at = now + self.audio_params.update_interval;
             self.emit_audio_levels(now);
@@ -953,6 +954,9 @@ impl MediaEngine {
             }
             take(t.debounce_at);
             take(t.prober_deadline);
+            if t.usable() && t.sends_media() && t.send_side.is_some() && t.has_bwe {
+                take(t.allocator_ping_at);
+            }
             take(t.recovery_pending.map(|pending| pending.deadline));
             if !t.negotiation_failed {
                 take(t.answer_deadline);
