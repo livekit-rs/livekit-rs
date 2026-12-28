@@ -8,7 +8,6 @@ use axum::serve::ListenerExt;
 use lk_compat::CompatServices;
 use lk_compat::auth::{KeyStore, TokenClaims, TokenMinter};
 use lk_compat::webhook::WebhookNotifier;
-use lk_compat::webhook::stats::WebhookStats;
 use lk_config::LoadedConfig;
 use rtc_core::config::ServerConfig;
 use rtc_core::events::{EventSink, NullSink};
@@ -510,27 +509,24 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     // stream, so its node discards every WEBHOOK analytics event at
     // telemetry/analyticsservice.go:88-90. An embedder that owns a collector attaches it
     // with `WebhookNotifier::attach_analytics`.
-    let notifier = if cfg.webhook.urls.is_empty() && !redis_enabled {
-        None
+    // Egress requests can supply their own signed webhook destinations even
+    // on a single node with no global URLs (pkg/service/wire.go createWebhookNotifier).
+    let notifier = Arc::new(
+        WebhookNotifier::new(
+            &cfg.webhook,
+            services.keys().clone(),
+            cfg.room.enable_full_room_in_webhooks,
+        )
+        .map_err(|e| ServerError::Webhook(e.to_string()))?,
+    );
+    // Room events have no per-request destinations. Skip their conversion
+    // when only worker-supplied callbacks can receive notifications.
+    let events: Arc<dyn EventSink> = if notifier.is_enabled() {
+        notifier.clone()
     } else {
-        Some(Arc::new(
-            WebhookNotifier::new(
-                &cfg.webhook,
-                services.keys().clone(),
-                cfg.room.enable_full_room_in_webhooks,
-            )
-            .map_err(|e| ServerError::Webhook(e.to_string()))?,
-        ))
+        Arc::new(NullSink)
     };
-    let events: Arc<dyn EventSink> = match &notifier {
-        Some(n) => n.clone(),
-        None => Arc::new(NullSink),
-    };
-    // Go registers both webhook families during Prometheus init whether or not a
-    // webhook URL is configured, so a node without one still exports them.
-    let webhook_stats = notifier
-        .as_ref()
-        .map_or_else(|| Arc::new(WebhookStats::new()), |n| n.stats());
+    let webhook_stats = notifier.stats();
 
     // Validate certificates and reserve every HTTP/HTTPS/metrics address before
     // spawning any tasks. A failed bind drops all prior sockets transactionally.
@@ -656,15 +652,12 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
                 redis_base
                     .clone()
                     .expect("redis base identity is built whenever redis is enabled"),
-                notifier
-                    .as_deref()
-                    .expect("Redis worker events have an owned notifier")
-                    .clone(),
+                notifier.as_ref().clone(),
             )
             .await?;
     } else {
         state
-            .enable_local_workers(worker_policy, notifier.as_deref().cloned())
+            .enable_local_workers(worker_policy, Some(notifier.as_ref().clone()))
             .await?;
     }
     state
@@ -925,9 +918,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
             }
             state.shutdown_workers().await;
             manager.drain_recording_work().await;
-            if let Some(n) = notifier {
-                n.stop(false).await;
-            }
+            notifier.stop(false).await;
             return Err(error);
         }
     };
@@ -1104,10 +1095,8 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     }
     state.shutdown_workers().await;
     manager.drain_recording_work().await;
-    if let Some(n) = notifier {
-        // Go stops the server without waiting for webhook retries or backlog.
-        n.stop(false).await;
-    }
+    // Go stops the server without waiting for webhook retries or backlog.
+    notifier.stop(false).await;
     // `defer UnregisterNode()` of `LivekitServer.Start()` (`server.go:226-229`)
     // runs when `Start()` returns, i.e. after `Stop()` already made
     // `RedisRouter.Stop()` HDEL the same id. A clean shutdown therefore deletes
