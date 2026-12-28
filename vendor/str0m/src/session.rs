@@ -183,7 +183,7 @@ pub(crate) struct Session {
     pending_packet: Option<RtpPacket>,
     pub(crate) video_packet_events: bool,
     pub(crate) all_video_packet_events: bool,
-    pending_media_packet: Option<crate::media::MediaPacket>,
+    pending_media_packets: VecDeque<crate::media::MediaPacket>,
 
     // Total RTP payload bytes for media, including retransmissions.
     media_bytes_rx: u64,
@@ -308,7 +308,7 @@ impl Session {
             pending_packet: None,
             video_packet_events: false,
             all_video_packet_events: false,
-            pending_media_packet: None,
+            pending_media_packets: VecDeque::new(),
             media_bytes_rx: 0,
             node_traffic: Default::default(),
             media_bytes_tx: 0,
@@ -871,15 +871,42 @@ impl Session {
         self.media_bytes_rx += rx_bytes as u64;
 
         let payload: Arc<[u8]> = Arc::from(&wire[header.header_len..]);
-        let packet = stream.handle_rtp(now, header, payload, seq_no, receipt.time, rx_bytes);
+        let mut packet = stream.handle_rtp(now, header, payload, seq_no, receipt.time, rx_bytes);
         let rid = stream.rid();
+        let codec = params.spec().codec;
+        // One datagram can release multiple repairs before the next output poll.
+        // Forward each accepted packet like RTX, without charging another wire arrival.
+        if self.forwarding_timing_enabled {
+            packet.header.ext_vals.user_values.set(crate::media::ForwardingPacketMeta(
+                Some(crate::media::ForwardingPacket {
+                    sequence: *seq_no,
+                    spatial: None,
+                    temporal: None,
+                    extension_index: 0,
+                    received: now,
+                    out_of_order: receipt.hole_fill,
+                    buffered: false,
+                }),
+            ));
+        }
+        if observes_packet(self.video_packet_events, self.all_video_packet_events, codec) {
+            self.pending_media_packets.push_back(crate::media::MediaPacket {
+                source_id: stream.receive_traffic.source_id(),
+                received_out_of_order: receipt.hole_fill,
+                logical_rtp_bytes: wire.len(),
+                mid,
+                rid,
+                params: *params,
+                packet: Box::new(packet.clone()),
+            });
+        }
         let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid) else {
             return true;
         };
         media.depayload(
             rid,
             packet,
-            0,
+            if codec == crate::format::Codec::Vp9 { wire.len() } else { 0 },
             self.reordering_size_audio,
             self.reordering_size_video,
             false,
@@ -1383,14 +1410,10 @@ impl Session {
                 )));
         }
 
-        if self.video_packet_events
-            && (matches!(
-                packet_params.spec().codec,
-                crate::format::Codec::Av1 | crate::format::Codec::Vp9
-            ) || (self.all_video_packet_events && packet_params.spec().codec.is_video()))
-            && receipt.is_new_packet
+        if receipt.is_new_packet
+            && observes_packet(self.video_packet_events, self.all_video_packet_events, packet_params.spec().codec)
         {
-            self.pending_media_packet = Some(crate::media::MediaPacket {
+            self.pending_media_packets.push_back(crate::media::MediaPacket {
                 source_id: stream.receive_traffic.source_id(),
                 received_out_of_order: admitted_flow.is_some_and(|flow| !flow.in_order),
                 logical_rtp_bytes,
@@ -1715,7 +1738,7 @@ impl Session {
             return Some(Event::StreamPaused(paused));
         }
 
-        if let Some(packet) = self.pending_media_packet.take() {
+        if let Some(packet) = self.pending_media_packets.pop_front() {
             return Some(Event::MediaPacket(packet));
         }
         if self.rtp_mode {
@@ -2483,14 +2506,7 @@ impl Session {
     }
 
     pub fn remove_media(&mut self, mid: Mid) {
-        if self
-            .pending_media_packet
-            .as_ref()
-            .is_some_and(|packet| packet.mid == mid)
-        {
-            self.pending_media_packet = None;
-        }
-
+        self.pending_media_packets.retain(|packet| packet.mid != mid);
         self.medias.retain(|media| media.mid() != mid);
         self.streams.remove_streams_by_mid(mid);
     }
@@ -2651,6 +2667,11 @@ pub struct PacketReceipt {
     pub is_padding: bool,
     pub is_retransmission: bool,
     pub payload_size: usize,
+}
+
+fn observes_packet(enabled: bool, all_video: bool, codec: crate::format::Codec) -> bool {
+    use crate::format::Codec;
+    enabled && (matches!(codec, Codec::Av1 | Codec::Vp9) || (all_video && codec.is_video()))
 }
 
 /// Find the PayloadParams for the given Pt, either when the Pt is the main Pt for the Codec or
@@ -3202,12 +3223,12 @@ mod tests {
             *corrupt.last_mut().unwrap() ^= 1;
             session.handle_rtp_receive(now, &corrupt);
             assert!(
-                session.pending_media_packet.is_none(),
+                session.pending_media_packets.is_empty(),
                 "unauthenticated source cannot measure rates"
             );
             session.handle_rtp_receive(now, &encrypted);
             assert!(
-                session.pending_media_packet.is_some(),
+                !session.pending_media_packets.is_empty(),
                 "actual authenticated native producer queued this original packet before polling"
             );
             if sequence == 100 {
@@ -3220,7 +3241,7 @@ mod tests {
                     "production events correctly wait for both SRTP directions"
                 );
                 assert!(
-                    session.pending_media_packet.is_some(),
+                    !session.pending_media_packets.is_empty(),
                     "readiness gating retains, rather than loses, the accepted source packet"
                 );
                 session.srtp_tx = Some(SrtpContext::new(crypto, profile, &key, false));
@@ -3256,12 +3277,44 @@ mod tests {
             assert!(!packet.packet.header.marker);
             session.handle_rtp_receive(now, &encrypted);
             assert!(
-                session.pending_media_packet.is_none(),
+                session.pending_media_packets.is_empty(),
                 "duplicate source cannot inflate rates"
             );
         }
+        // A single receive turn has an original and two FEC hole fills. None may
+        // overwrite the others before the packet-level forwarding engine polls.
+        session.fec.declare(crate::FecPair {
+            media: 101u32.into(),
+            repair: 201u32.into(),
+            payload_type: 119u8.into(),
+        });
+        session.forwarding_timing_enabled = true;
+        let mut wire = vec![0x80, *params.pt(), 0, 105, 0, 0, 0x0b, 0xb8, 0, 0, 0, 101];
+        wire.extend_from_slice(&[0xa8, 0x81, 0x23, 0x60, 0x82, 105, 0x80]);
+        let header = RtpHeader::parse(&wire, &ExtensionMap::empty()).unwrap();
+        let encrypted = tx.protect_rtp(&wire, &header, 105);
+        session.handle_rtp_receive(now, &encrypted);
+        let traffic = session.node_traffic;
+        for seq in [103, 104] {
+            wire[3] = seq;
+            wire[17] = seq;
+            assert!(session.inject_fec_recovered(now, &wire));
+            assert!(!session.inject_fec_recovered(now, &wire));
+        }
+        assert_eq!(session.node_traffic, traffic);
+        let mut sequences = Vec::new();
+        while let Some(event) = session.poll_event() {
+            if let Event::MediaPacket(p) = event {
+                let seq = *p.packet.seq_no;
+                assert_eq!(Some(p.source_id), actual_source);
+                assert_eq!(p.received_out_of_order, seq != 105);
+                assert_eq!(p.logical_rtp_bytes, wire.len());
+                sequences.push(seq);
+            }
+        }
+        assert_eq!(sequences, [105, 103, 104]);
         session.remove_media(mid);
-        assert!(session.pending_media_packet.is_none());
+        assert!(session.pending_media_packets.is_empty());
         assert!(session.streams.stream_rx(&101.into()).is_none());
         let previous_source = actual_source.unwrap();
         let mut media = Media::from_direct_api(
@@ -3281,8 +3334,8 @@ mod tests {
         let encrypted = tx.protect_rtp(&bytes, &header, 200);
         session.handle_rtp_receive(now + Duration::from_millis(1), &encrypted);
         let fresh = session
-            .pending_media_packet
-            .as_ref()
+            .pending_media_packets
+            .front()
             .expect("same SSRC/MID reuse receives real authenticated media in its new lifetime");
         assert_ne!(
             fresh.source_id, previous_source,
@@ -3293,7 +3346,7 @@ mod tests {
             "source receiver retirement retained the real transport crypto"
         );
         session.remove_media(mid);
-        assert!(session.pending_media_packet.is_none());
+        assert!(session.pending_media_packets.is_empty());
     }
 
     #[test]
@@ -3382,12 +3435,12 @@ mod tests {
                 while session.poll_event_fallible(at).unwrap().is_some() {}
                 session.handle_rtp_receive(at, &encrypted);
                 assert!(
-                    session.pending_media_packet.is_none(),
+                    session.pending_media_packets.is_empty(),
                     "authenticated replay cannot produce a second padding/control transition"
                 );
             }
             session.remove_media(mid);
-            assert!(session.pending_media_packet.is_none());
+            assert!(session.pending_media_packets.is_empty());
         }
     }
 
