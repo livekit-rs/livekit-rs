@@ -25,6 +25,13 @@
 //! `inject_fec_recovered` 里经 `update_register`/`handle_rtp` 更新——这才是丢包率与帧完整性读的那
 //! 一层。所以下面断言 `packets_in == MEDIA_COUNT - 1`：它证明 repair 没有被误当媒体计入线路，同时
 //! 帧完整与 NACK 抑制证明寄存器确实前进了。
+//!
+//! 还有一个只有发布端能看见的口径：同一个丢失的序号，若由 SFU 侧 repair 恢复，Go 在
+//! `buffer_base.go:919-925` 记一次 `UpdateRepaired`，回给发布者的 Receiver Report 仍然把它算作丢失；
+//! 若是媒体流上晚到的真实包，`:441-456` 直接把 `packetsLost--` 补上。第三个测试用同一份协商、同一份
+//! 丢包、两种到达把这条差固定住。这条充电只允许影响线路上的 RR，不能渗进
+//! `MediaIngressStats::loss`（质量分读那一层），该不变式由 str0m 侧的
+//! `the_charged_reception_report_does_not_reach_the_ingress_telemetry` 守住。
 
 use super::*;
 use crate::flexfec::tests::{build_fec_payload, mask0_for};
@@ -34,6 +41,7 @@ use crate::sdp_munge::{map_sections, section_mid, split_sections};
 use str0m::format::{Codec, FormatParams};
 use str0m::media::Frequency;
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::rtcp::Rtcp;
 use str0m::rtp::{RawPacket, RtpWrite, SeqNo};
 use str0m::{Candidate, Event, Input, Output};
 
@@ -109,6 +117,17 @@ fn munge_fec_offer(offer: &str, media_mid: &str, repair_mid: &str) -> (String, u
     (text, media_ssrc, repair_ssrc)
 }
 
+/// How the withheld packet is filled back in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// The publisher's FlexFEC repair rebuilds it inside the SFU, which is the arrival the
+    /// reference marks `isRTX=true` on its way into the media buffer (`buffer_base.go:1220`).
+    Repair,
+    /// The packet reaches the SFU late on the media stream itself. Same wire loss, same fill, and
+    /// in the reference the only case that clears the loss in the publisher's reception report.
+    LateMedia,
+}
+
 /// What the same loss produces with and without the negotiation gate.
 #[derive(Debug)]
 struct Outcome {
@@ -126,9 +145,13 @@ struct Outcome {
     /// The pair the offer declared, and the repair SSRC the flow resolved it to.
     repair_ssrc: u32,
     flow_repair: Option<u32>,
+    /// Reception reports the publisher received for its own media SSRC, and the last one's
+    /// `(fraction_lost, packets_lost)`.
+    rr_seen: u64,
+    rr_final: Option<(u8, u32)>,
 }
 
-fn recovery_case(gate: bool) -> Outcome {
+fn recovery_case(gate: bool, fill: Fill) -> Outcome {
     let start = Instant::now();
     let mut engine = engine(start);
     engine.cfg.enabled_codecs.push(CodecSpec {
@@ -235,6 +258,10 @@ fn recovery_case(gate: bool) -> Outcome {
     let mut sent = false;
     let mut repair_sent = false;
     let mut dropped = 0usize;
+    let mut late: Option<Vec<u8>> = None;
+    let mut late_delivered = false;
+    let mut rr_seen = 0u64;
+    let mut rr_final: Option<(u8, u32)> = None;
 
     for tick in 0..800u64 {
         let now = start + Duration::from_millis(tick * 10);
@@ -266,6 +293,10 @@ fn recovery_case(gate: bool) -> Outcome {
                     let seq = is_media.then(|| u16::from_be_bytes(wire[2..4].try_into().unwrap()));
                     if seq == Some(DROPPED_SEQ) {
                         dropped += 1;
+                        if matches!(fill, Fill::LateMedia) {
+                            // Withheld on this pass, re-offered once the tail is in.
+                            late = Some(wire.to_vec());
+                        }
                         continue; // The single loss under test.
                     }
                     engine.handle_datagram(Datagram {
@@ -285,6 +316,16 @@ fn recovery_case(gate: bool) -> Outcome {
                             media_wire.push(raw.clone());
                         }
                     }
+                    // The reception report the SFU puts on the wire back to this publisher, read
+                    // exactly as the publisher's own stack reads it.
+                    RawPacket::RtcpRx(Rtcp::ReceiverReport(report)) => {
+                        for block in report.reports.iter() {
+                            if *block.ssrc == media_ssrc {
+                                rr_seen += 1;
+                                rr_final = Some((block.fraction_lost, block.packets_lost));
+                            }
+                        }
+                    }
                     _ => {}
                 },
                 Output::Timeout(_) => break,
@@ -292,7 +333,7 @@ fn recovery_case(gate: bool) -> Outcome {
             }
         }
 
-        if sent && !repair_sent && media_wire.len() == MEDIA_COUNT {
+        if matches!(fill, Fill::Repair) && sent && !repair_sent && media_wire.len() == MEDIA_COUNT {
             let mut members: Vec<Vec<u8>> = media_wire
                 .iter()
                 .map(|raw| {
@@ -316,6 +357,24 @@ fn recovery_case(gate: bool) -> Outcome {
                     fec,
                 ));
             repair_sent = true;
+        }
+
+        // The late media arrival is offered once the frame is known-incomplete, so the reception
+        // reports bracket it the way the repair leg's bracket the recovery.
+        if matches!(fill, Fill::LateMedia)
+            && sent
+            && media_wire.len() == MEDIA_COUNT
+            && let Some(data) = late.take()
+        {
+            engine.handle_datagram(Datagram {
+                transport: tid,
+                proto: Proto::Udp,
+                source: client_addr,
+                destination: server_addr,
+                data: &data,
+                received_at: now,
+            });
+            late_delivered = true;
         }
 
         engine.handle_timeout(now);
@@ -346,7 +405,15 @@ fn recovery_case(gate: bool) -> Outcome {
 
     let t = &engine.transports[&tid];
     assert!(registered, "the publication must register its RTP");
-    assert!(repair_sent, "the publisher must have queued its repair");
+    match fill {
+        Fill::Repair => assert!(repair_sent, "the publisher must have queued its repair"),
+        Fill::LateMedia => {
+            assert!(
+                late_delivered,
+                "the withheld packet must reach the SFU late"
+            )
+        }
+    }
     assert_eq!(
         dropped, 1,
         "the plan must withhold exactly one media packet"
@@ -367,12 +434,14 @@ fn recovery_case(gate: bool) -> Outcome {
         repair_pt,
         repair_ssrc,
         flow_repair,
+        rr_seen,
+        rr_final,
     }
 }
 
 #[test]
 fn a_declared_pair_recovers_the_lost_packet_on_the_real_transport() {
-    let hit = recovery_case(true);
+    let hit = recovery_case(true, Fill::Repair);
     // Negotiation: the pair became a live flow whose mutable-id list came out of the offer.
     assert_eq!(
         hit.flows_declared, 1,
@@ -419,7 +488,7 @@ fn a_declared_pair_recovers_the_lost_packet_on_the_real_transport() {
 
 #[test]
 fn without_the_gate_the_same_loss_is_nacked_and_the_repair_is_not_admitted() {
-    let miss = recovery_case(false);
+    let miss = recovery_case(false, Fill::Repair);
     assert_eq!(
         miss.flows_declared, 0,
         "a closed gate must not create a decoder"
@@ -445,5 +514,43 @@ fn without_the_gate_the_same_loss_is_nacked_and_the_repair_is_not_admitted() {
     assert!(
         miss.nacks >= 1,
         "the hole must drive an upstream NACK, which the recovery removes"
+    );
+}
+
+#[test]
+fn the_publishers_reception_report_keeps_the_recovered_packet_lost() {
+    // The reference charges a repair-filled hole to `packetsRepaired` and keeps it lost in the
+    // reception report it sends back to the publisher (`buffer_base.go:919-925`), while the same
+    // sequence number arriving late on the media stream clears the loss (`:441-456`). Both legs
+    // below negotiate flexfec-03, lose packet 11 and get it back, so the arrival kind is the only
+    // difference and the publisher-side report is the observable.
+    let repaired = recovery_case(true, Fill::Repair);
+    let late = recovery_case(true, Fill::LateMedia);
+
+    assert!(
+        repaired.rr_seen >= 1 && late.rr_seen >= 1,
+        "the SFU must answer the publisher with a reception report: {:?} vs {:?}",
+        repaired.rr_seen,
+        late.rr_seen
+    );
+    assert_eq!(
+        repaired.recovered, 1,
+        "the graded leg is only meaningful if the recovery happened"
+    );
+    assert_eq!(
+        late.recovered, 0,
+        "the late leg sends no repair, so there is nothing to recover"
+    );
+    assert_eq!(late.frames, 1, "the late arrival still completes the frame");
+    assert_eq!(
+        late.rr_final.map(|r| r.1),
+        Some(0),
+        "a media arrival fills the loss the report had counted"
+    );
+    assert_eq!(
+        repaired.rr_final.map(|r| r.1),
+        Some(1),
+        "an SFU-side recovery stays lost to the publisher, which is the caliber that keeps its \
+         own loss view ahead of the repair"
     );
 }

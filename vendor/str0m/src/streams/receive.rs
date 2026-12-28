@@ -573,6 +573,15 @@ impl StreamRx {
         self.remember_recent(seq_no, time);
     }
 
+    /// Keep the media packet just registered lost in the reception report because it arrived as a
+    /// repair of a reported loss. Only the media register is charged: the reference SFU reports the
+    /// publisher's media sequence space, not the repair one.
+    pub(crate) fn charge_repair_as_loss(&mut self) {
+        if let Some(register) = &mut self.register {
+            register.charge_repair_as_loss();
+        }
+    }
+
     pub(crate) fn update_register(
         &mut self,
         now: Instant,
@@ -600,6 +609,7 @@ impl StreamRx {
         let register = register_ref.as_mut().unwrap();
 
         let is_new_packet = register.update(seq_no, now, header.timestamp, clock_rate.get());
+        let hole_fill = register.filled_hole();
 
         // Get the previous time for comparison
         let previous_time = self.last_time.map(|t| t.numer());
@@ -639,6 +649,7 @@ impl StreamRx {
         RegisterUpdateReceipt {
             time,
             is_new_packet,
+            hole_fill,
         }
     }
 
@@ -789,12 +800,12 @@ impl StreamRx {
         sender_ssrc: Ssrc,
         feedback: &mut VecDeque<Rtcp>,
     ) {
-        let mut rr = self.create_receiver_report(now);
+        let (mut rr, telemetry_fraction_lost) = self.create_receiver_report(now);
         rr.sender_ssrc = sender_ssrc;
 
         if !rr.reports.is_empty() {
             let report = &rr.reports[rr.reports.len() - 1];
-            self.stats.update_loss(report.fraction_lost);
+            self.stats.update_loss(telemetry_fraction_lost);
             self.stats.jitter = report.jitter;
         }
 
@@ -810,12 +821,23 @@ impl StreamRx {
         self.last_receiver_report = now;
     }
 
-    fn create_receiver_report(&mut self, now: Instant) -> ReceiverReport {
-        let Some(mut report) = self.register.as_mut().and_then(|r| r.reception_report()) else {
-            return ReceiverReport {
-                sender_ssrc: 0.into(), // set one level up
-                reports: ReportList::new(),
-            };
+    /// The media reception report for this stream plus the loss fraction its telemetry uses.
+    ///
+    /// The report counts a repair-filled hole as still lost (see
+    /// [`ReceiverRegister::charge_repair_as_loss`]) while the telemetry value keeps the
+    /// loss-after-repair caliber, which is what the reference derives track quality from.
+    fn create_receiver_report(&mut self, now: Instant) -> (ReceiverReport, u8) {
+        let Some((mut report, telemetry_fraction_lost)) = self.register.as_mut().and_then(|r| {
+            r.reception_report()
+                .map(|rr| (rr, r.telemetry_fraction_lost()))
+        }) else {
+            return (
+                ReceiverReport {
+                    sender_ssrc: 0.into(), // set one level up
+                    reports: ReportList::new(),
+                },
+                0,
+            );
         };
         report.ssrc = self.ssrc;
 
@@ -844,10 +866,13 @@ impl StreamRx {
             0
         };
 
-        ReceiverReport {
-            sender_ssrc: 0.into(), // set one level up
-            reports: report.into(),
-        }
+        (
+            ReceiverReport {
+                sender_ssrc: 0.into(), // set one level up
+                reports: report.into(),
+            },
+            telemetry_fraction_lost,
+        )
     }
 
     fn create_extended_receiver_report(&self, now: Instant, sender_ssrc: Ssrc) -> ExtendedReport {
@@ -1098,6 +1123,9 @@ impl StreamRxStats {
 pub(crate) struct RegisterUpdateReceipt {
     pub time: MediaTime,
     pub is_new_packet: bool,
+    /// The packet filled a sequence number already inside the reported range instead of extending
+    /// it, i.e. it was a repair of a loss the reception report had already counted.
+    pub hole_fill: bool,
 }
 
 #[cfg(test)]

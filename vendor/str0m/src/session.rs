@@ -836,6 +836,12 @@ impl Session {
             return false;
         }
         let receipt = stream.update_register(now, &header, clock_rate, false, seq_no);
+        // The FlexFEC decoder re-enters the media buffer as a repair (buffer_base.go:1220), so the
+        // recovered sequence number stays lost in this publisher's reception report. `protects` was
+        // checked above, which is the same gate as the reference's FlexFEC payload type.
+        if receipt.hole_fill {
+            stream.charge_repair_as_loss();
+        }
         let rx_bytes = wire.len() - header.header_len;
         self.media_bytes_rx += rx_bytes as u64;
 
@@ -1243,6 +1249,14 @@ impl Session {
 
             // Now update the "main" register with the repaired packet info.
             let receipt = stream.update_register(now, &header, clock_rate, false, seq_no);
+            // A publisher that negotiated FlexFEC is reported the loss before the repair, so a
+            // retransmission of an already reported sequence number stays lost in its reception
+            // report (`buffer_base.go:919-925`). Publishers without FlexFEC keep the
+            // loss-after-repair caliber. The charge happens before the empty payload is dropped,
+            // as it does in the reference.
+            if receipt.hole_fill && self.fec.protects(header.ssrc) {
+                stream.charge_repair_as_loss();
+            }
             // Original Buffer counts an initialized OSN-only repair but drops
             // its empty payload before delivery, in frame and RTP modes alike.
             if data.is_empty() {

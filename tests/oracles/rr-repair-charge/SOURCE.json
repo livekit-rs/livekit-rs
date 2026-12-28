@@ -1,0 +1,56 @@
+{
+  "fixed_go_commit": "8a74bad9688b94282ffb8f511a1f6645738886d1",
+  "fixed_go_release": "v1.14.1",
+  "corpus_provenance": "NEWLY AUTHORED producer over sealed code. The arrival script (sequence numbers, timestamps, arrival spacing, which packets are withheld, which return as repairs and which as late media) is authored in main.go; every number in vectors.jsonl is read back from the pinned livekit-server v1.14.1 receiver by feeding BufferBase.HandleIncomingPacket and sampling BufferBase.GetRtcpReceptionReportLocked plus GetStats. No expected value is hand-computed, nothing in livekit-server is patched, stubbed or reimplemented.",
+  "sealed_inputs": {
+    "pkg/sfu/buffer/buffer_base.go": "047ae741fb75546f8e3aaf39a895467a18812db0d76094ca2adcbdcfc7961edd",
+    "pkg/sfu/buffer/buffer.go": "63702ff8b9b6e720cf51c1f5392b5a520b6c4282be4cb7d667bea40ae3c5b7ab",
+    "pkg/sfu/rtpstats/rtpstats_receiver.go": "6bb9b1a98df8fd7b8c8b69793075b0d801925eb7f997542e609a70bfecbcd0d9",
+    "pkg/sfu/rtpstats/rtpstats_base.go": "f537a35a26b58adeaa53cbfcb3975125057d9ea92ad83f12342db5e710471cbb"
+  },
+  "upstream_provenance": "Each sealed input was re-fetched from https://raw.githubusercontent.com/livekit/livekit-server/<fixed_go_commit>/<path> and compared byte-for-byte with the sealed checkout (cmp: identical) on 2026-12-23, because the behaviour under observation lives in comment-bearing code that could otherwise be mistaken for a local edit. The checkout itself reports a clean working tree at fixed_go_commit.",
+  "helpers": {
+    "main.go": "cbe804841114115ec63022063a938fe24a827ff092b8b9b90ddfd7e59137d9f7",
+    "go.mod": "2d3db5361ca08c3b17e1ec25641aa3ea2845467cf0255d56ce91a01d34f17654",
+    "go.sum": "51caea7dd34c02489e6755e33b2727704d5b0ab0b22992fe0b46795130e0c174"
+  },
+  "corpus": {
+    "vectors.jsonl": "bf6089cc070487a54a220e7b291f1cd1c23032cd77845dd95c455a232fd76d49",
+    "rows": 22,
+    "scenarios": 11,
+    "sampled_rows_per_mode": 312,
+    "rows_with_report_per_mode": 290,
+    "paired_row_comparisons": 312,
+    "divergent_rows": 24,
+    "divergent_fields": ["total_lost"],
+    "divergent_deltas": {"+1": 20, "+2": 4},
+    "vendor_replay": {
+      "lines": 20,
+      "graded_rows": 252,
+      "empty_interval_rows_asserted_zero_fraction": 40,
+      "excluded_lines": 2,
+      "excluded_scenario": "rtx-very-late"
+    }
+  },
+  "producer_modules": {
+    "github.com/livekit/livekit-server": "v1.14.1 pinned by directory replace to ./livekit-server (the sealed checkout, copied verbatim)",
+    "github.com/livekit/protocol": "v1.56.1-0.20261215180639-74479d5d92ba",
+    "github.com/pion/rtp": "v1.10.6",
+    "github.com/pion/webrtc/v4": "v4.2.26 (livekit fork warp.5 by replace)",
+    "github.com/pion/sdp/v3": "v3.0.20"
+  },
+  "go_toolchain": "go1.27.4 (/opt/homebrew/bin/go), GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOSUMDB=off GOENV=off GOMAXPROCS=2, resolved from the operator module cache. CGO_ENABLED=1 is required: the sealed dependency graph reaches github.com/mackerelio/go-osstat/cpu through github.com/livekit/protocol/utils/hwstats, and with cgo off that package fails to build (undefined: cpu.Stats).",
+  "replay": "run.py prepared a fresh stage and produced vectors.jsonl byte-for-byte (bf6089cc070487a54a220e7b291f1cd1c23032cd77845dd95c455a232fd76d49) on 2026-12-23 from the pinned checkout; receipts in the task batch directory under ~/Library/Caches/livekit-artifacts.",
+  "behavior_findings": [
+    "buffer_base.go:919-925 charges a repair-filled hole to rtpStats.UpdateRepaired only under the conjunction isRTX && flowState.IsLossFilled && b.fecPayloadType != 0; fecPayloadType is set at :359-365 solely when upstream FlexFEC is enabled and the negotiated parameters advertise flexfec-03. With the codec absent the same arrival nets the cumulative loss back down, so the gate is negotiation, not arrival shape.",
+    "The divergence is confined to the 24-bit cumulative field. Pairing every sampled row of the un-negotiated leg against the same row of the negotiated leg (312 pairs over 11 scenarios) gives exactly 24 differing rows, and only total_lost changes: +1 per charged repair (20 rows) and +2 for two charged repairs (the four divergent rows of two-holes-two-repairs). fraction_lost, jitter, last_sequence_number and both GetStats fields are identical in every pair.",
+    "rtpstats_receiver.go:763 derives the per-interval numerator as (now.packetsLost + now.packetsRepaired) - (then.packetsLost + then.packetsRepaired), and :441-456 decrements packetsLost for any hole fill regardless of the RTX flag. The decrement and the charge therefore cancel inside one interval, which is why a charged repair never lifts the per-interval fraction on its own; only the cumulative field at :770 (min(packetsLost + packetsRepaired, 0xffffff)) carries it.",
+    "GetStats().PacketsLost is 0 after a repair under both negotiation modes while the report under FlexFEC keeps 1: the reference runs two calibers, post-repair for the read/quality side and pre-repair for the reception report going back to the publisher.",
+    "A repair that is not a hole fill is not charged: rtx-not-a-loss (hole at 15, repair for 16) and rtx-before-first-media (r30 before any media) show zero divergence, and two-holes-one-repair moves the cumulative count by exactly one for the one filled hole.",
+    "A late arrival on the media stream itself (plain-out-of-order, m15 after m20) clears the loss in both modes with identical values: the charge is reserved for the un-RTX'd / FEC-recovered path, which is the only way Buffer.writeRTX (buffer.go:349-393) and the FlexFEC decoder injection (buffer_base.go:1220) reach HandleIncomingPacket with isRTX set.",
+    "rtx-very-late still charges in the reference: a hole at 101 repaired after 160 further packets moves total_lost 0 -> 1. str0m's MAX_MISORDER = 100 refuses that arrival outright, so this scenario is a recorded window difference in the vendored buffer, not a parity claim; it is kept in the corpus so a future window change is graded against it.",
+    "GetRtcpReceptionReportLocked returns nil (has_rr=false) whenever the sampled arrival does not extend the counted span (rtpstats_receiver.go:755-757; the same function also returns nil above cNumSequenceNumbers at :747), so the fill rows themselves carry no report; LastSequenceNumber is now.extStartSN (rtpstats_receiver.go:786), i.e. highest + 1 (22 where the highest media sequence number is 21) — a field caliber the Rust replay records but does not grade."
+  ],
+  "held_out_of_observation": "The producer samples BufferBase.GetRtcpReceptionReportLocked(0) directly (main.go:145), so two caller-side behaviors are excluded by construction rather than shown equal: the proxy-loss floor at buffer.go:599-601 (proxyLoss = lastFractionLostToReport, forced to 0 for audio unless enableAudioLossProxying) which the reference applies as max(proxyFracLost, computed) at rtpstats_receiver.go:768, and the report cadence gate in the real caller Buffer.getRTCPReceiverReport at buffer.go:594 (rtcpReceiverReportDelta = 1e9 at buffer.go:34). The vendor replay grades fraction_lost and the cumulative field only; jitter and last_sequence_number are recorded in vectors.jsonl but are a caliber difference outside this patch, and a has_rr=false row is asserted as fraction 0 because str0m emits the empty interval where the reference suppresses it.",
+  "scope": "Proves what the pinned v1.14.1 receiver reports back to a publisher when a counted loss is filled: the UpdateRepaired conjunction, the two-caliber split between the wire reception report and GetStats, the interval-fraction cancellation, the non-charge of non-filling repairs and of late media arrivals, and the cumulative-vs-interval field placement. Does NOT prove: how those numbers are encoded onto the wire by the RTCP writer, the SFU's own downstream (subscriber-side) reports, NACK/RTX scheduling that decides whether a hole is filled at all, the FlexFEC decoder that produces the recovered packet (see the flexfec-03 oracle), the flow-state history window at very late repairs (recorded as a str0m window difference), or any client-visible quality score."
+}

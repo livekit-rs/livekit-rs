@@ -20,8 +20,21 @@ pub struct ReceiverRegister {
     /// Expected at last reception report generation.
     expected_prior: i64,
 
-    /// Received at last reception report generation.
+    /// Received (repairs charged as lost) at last reception report generation.
     received_prior: i64,
+
+    /// Received as counted on the wire at last reception report generation.
+    received_prior_wire: i64,
+
+    /// Packets counted in `count` that filled a sequence number already reported lost and were
+    /// charged as a repair. They keep counting as lost in the reception report.
+    repaired: u64,
+
+    /// Whether the packet of the last [`ReceiverRegister::update`] filled such a hole.
+    hole_fill: bool,
+
+    /// Loss fraction of the last report calculated without the repair charge.
+    telemetry_fraction_lost: u8,
 
     /// Interarrival jitter in **microseconds**.
     ///
@@ -73,6 +86,10 @@ impl ReceiverRegister {
             time_point_prior: None,
             expected_prior: 0,
             received_prior: 0,
+            received_prior_wire: 0,
+            repaired: 0,
+            hole_fill: false,
+            telemetry_fraction_lost: 0,
             jitter: 0.0,
         }
     }
@@ -95,6 +112,10 @@ impl ReceiverRegister {
 
         let new = self.nack.update(seq);
 
+        // Only a sequence number below the highest one was ever reported lost. A packet that
+        // extends the top fills nothing, however late it was asked for.
+        self.hole_fill = new && self.max_seq() != Some(seq);
+
         if new {
             self.count += 1;
         }
@@ -102,6 +123,26 @@ impl ReceiverRegister {
         self.update_time(arrival, rtp_time, clock_rate);
 
         new
+    }
+
+    /// Whether the packet of the last [`ReceiverRegister::update`] filled a sequence number that
+    /// was already inside the reported range, as opposed to extending it.
+    pub fn filled_hole(&self) -> bool {
+        self.hole_fill
+    }
+
+    /// Charge the packet of the last [`ReceiverRegister::update`] as a repair that filled a
+    /// reported loss: it still counts as received for jitter and NACK purposes, but the reception
+    /// report keeps it lost. Like the reference's `UpdateRepaired`, the register does not decide
+    /// which arrivals are charged; the caller checks [`ReceiverRegister::filled_hole`] and whether
+    /// the stream negotiated FlexFEC.
+    pub fn charge_repair_as_loss(&mut self) {
+        self.repaired += 1;
+    }
+
+    /// Loss fraction of the last report as the wire counted it, i.e. with repairs credited.
+    pub fn telemetry_fraction_lost(&self) -> u8 {
+        self.telemetry_fraction_lost
     }
 
     /// Generates a NACK report
@@ -113,16 +154,31 @@ impl ReceiverRegister {
     ///
     /// This modifies the state since fraction_lost is calculated
     /// since the last call to this function.
+    ///
+    /// Packets charged by [`ReceiverRegister::charge_repair_as_loss`] count as lost here. The
+    /// uncharged fraction is available through [`ReceiverRegister::telemetry_fraction_lost`].
     pub fn reception_report(&mut self) -> Option<ReceptionReport> {
         let first = self.first?;
         let last = self.max_seq()?;
 
         let expected = expected(first, last);
+        let received = self.count.saturating_sub(self.repaired) as i64;
+
+        let expected_interval = expected - self.expected_prior;
+        self.expected_prior = expected;
+
+        let received_interval = received - self.received_prior;
+        self.received_prior = received;
+
+        let received_wire = self.count as i64;
+        self.telemetry_fraction_lost =
+            Self::fraction_lost(expected_interval, received_wire - self.received_prior_wire);
+        self.received_prior_wire = received_wire;
 
         Some(ReceptionReport {
             ssrc: 0.into(),
-            fraction_lost: self.fraction_lost(expected, self.count as i64),
-            packets_lost: packets_lost(expected, self.count as i64),
+            fraction_lost: Self::fraction_lost(expected_interval, received_interval),
+            packets_lost: packets_lost(expected, received),
             max_seq: (*last % ((u32::MAX as u64) + 1_u64)) as u32,
             jitter: self.jitter_in_rtp_ts(),
             last_sr_time: 0,
@@ -141,6 +197,10 @@ impl ReceiverRegister {
         self.time_point_prior = None;
         self.expected_prior = 0;
         self.received_prior = 0;
+        self.received_prior_wire = 0;
+        self.repaired = 0;
+        self.hole_fill = false;
+        self.telemetry_fraction_lost = 0;
         self.jitter = 0.0;
     }
 
@@ -220,20 +280,19 @@ impl ReceiverRegister {
     // Calculations from here
     // https://www.rfc-editor.org/rfc/rfc3550#appendix-A.3
 
-    /// Fraction lost since last call.
-    fn fraction_lost(&mut self, expected: i64, received: i64) -> u8 {
-        let expected_interval = expected - self.expected_prior;
-        self.expected_prior = expected;
-
-        let received_interval = received - self.received_prior;
-        self.received_prior = received;
-
-        let lost_interval = expected_interval - received_interval;
+    /// Fraction lost over one report interval, given the expected and received deltas of that
+    /// interval. Both reception report calibers use it: the report itself and the telemetry value.
+    ///
+    /// A receive-side fill can make the interval gain more packets than it gains expectations. The
+    /// reference SFU reports that as no loss and caps the fraction at the top of the field
+    /// (`rtpstats_receiver.go:759-766`), so neither a negative nor an over-full fraction wraps.
+    fn fraction_lost(expected_interval: i64, received_interval: i64) -> u8 {
+        let lost_interval = (expected_interval - received_interval).max(0);
 
         let lost = if expected_interval == 0 || lost_interval == 0 {
             0
         } else {
-            (lost_interval << 8) / expected_interval
+            ((lost_interval << 8) / expected_interval).min(255)
         } as u8;
 
         trace!("Reception fraction lost: {}", lost);
@@ -274,6 +333,7 @@ fn expected(first: SeqNo, last: SeqNo) -> i64 {
 mod test {
     use std::time::{Duration, Instant};
 
+    use crate::rtp::SeqNo;
     use crate::streams::register::{ReceiverRegister, expected, packets_lost};
 
     #[test]
@@ -367,6 +427,190 @@ mod test {
         assert_eq!(0, report.jitter);
     }
 
+    fn arrive(r: &mut ReceiverRegister, seq: u64, now: Instant) -> bool {
+        r.update(seq.into(), now, (seq as u32) * 3000, 90_000)
+    }
+
+    #[test]
+    fn charged_repair_stays_lost_in_the_report() {
+        // One hole, filled by a repair. Identical arrivals, charged vs not: the report keeps the
+        // loss when the charge applies and clears it otherwise.
+        let now = Instant::now();
+
+        let run = |charge: bool| {
+            let mut r = ReceiverRegister::new(None);
+            for seq in 10..15 {
+                arrive(&mut r, seq, now);
+            }
+            for seq in 16..21 {
+                arrive(&mut r, seq, now);
+            }
+            let open = r.reception_report().expect("report").packets_lost;
+            let new = arrive(&mut r, 15, now);
+            assert!(new && r.filled_hole());
+            if charge {
+                r.charge_repair_as_loss();
+            }
+            for seq in 21..25 {
+                arrive(&mut r, seq, now);
+            }
+            (open, r.reception_report().expect("report").packets_lost)
+        };
+
+        assert_eq!((1, 1), run(true), "a charged fill stays lost");
+        assert_eq!((1, 0), run(false), "an uncharged fill clears the loss");
+    }
+
+    #[test]
+    fn two_charged_repairs_charge_once_each() {
+        let now = Instant::now();
+        let mut r = ReceiverRegister::new(None);
+        for seq in 10..15 {
+            arrive(&mut r, seq, now);
+        }
+        for seq in 17..21 {
+            arrive(&mut r, seq, now);
+        }
+        assert_eq!(2, r.reception_report().expect("report").packets_lost);
+
+        assert!(arrive(&mut r, 15, now));
+        r.charge_repair_as_loss();
+        assert!(arrive(&mut r, 16, now));
+        r.charge_repair_as_loss();
+
+        // Re-delivering either sequence number is a duplicate: not new, so a caller following the
+        // reference has nothing to charge (buffer_base.go:919 requires a filled loss).
+        assert!(!arrive(&mut r, 15, now));
+        assert!(!r.filled_hole());
+
+        for seq in 21..25 {
+            arrive(&mut r, seq, now);
+        }
+        assert_eq!(2, r.reception_report().expect("report").packets_lost);
+    }
+
+    #[test]
+    fn repair_at_the_head_is_not_a_hole_fill() {
+        // Sequence numbers past the highest one were never reported lost, so a repair of them
+        // cannot be charged. This is the shape of an RTX that arrives before the loss is known.
+        let now = Instant::now();
+        let mut r = ReceiverRegister::new(None);
+        for seq in 10..15 {
+            arrive(&mut r, seq, now);
+        }
+        assert!(arrive(&mut r, 15, now));
+        assert!(
+            !r.filled_hole(),
+            "15 extends the top, so no reported loss was filled"
+        );
+
+        let report = r.reception_report().expect("report");
+        assert_eq!(0, report.packets_lost);
+        assert_eq!(15, report.max_seq);
+    }
+
+    #[test]
+    fn telemetry_fraction_keeps_the_loss_after_repair() {
+        // The report charges the repair, the telemetry value does not: a hole (15) plus a jump
+        // (21..24 missing) after a charged fill of 10 wire packets out of 11 expectations.
+        let now = Instant::now();
+        let mut r = ReceiverRegister::new(None);
+        for seq in 10..15 {
+            arrive(&mut r, seq, now);
+        }
+        for seq in 16..21 {
+            arrive(&mut r, seq, now);
+        }
+        let first = r.reception_report().expect("report");
+        assert_eq!(1, first.packets_lost);
+        assert_eq!(23, first.fraction_lost);
+        assert_eq!(
+            23,
+            r.telemetry_fraction_lost(),
+            "no repair yet, both calibers agree"
+        );
+
+        assert!(arrive(&mut r, 15, now));
+        r.charge_repair_as_loss();
+        assert!(arrive(&mut r, 25, now));
+
+        let second = r.reception_report().expect("report");
+        // Interval: 5 expected, 1 charged / 2 uncharged received.
+        assert_eq!(204, second.fraction_lost);
+        assert_eq!(153, r.telemetry_fraction_lost());
+        assert_eq!(5, second.packets_lost);
+    }
+
+    #[test]
+    fn late_fills_do_not_wrap_the_fraction() {
+        // Two recoveries that arrive without moving the top make the interval receive more packets
+        // than it expects. The reference reports no loss there rather than overflowing the field.
+        let now = Instant::now();
+        let mut r = ReceiverRegister::new(None);
+        for seq in 10..15 {
+            arrive(&mut r, seq, now);
+        }
+        arrive(&mut r, 17, now);
+        let first = r.reception_report().expect("report");
+        assert_eq!(2, first.packets_lost);
+        assert_eq!(64, first.fraction_lost);
+
+        arrive(&mut r, 15, now);
+        arrive(&mut r, 16, now);
+        for seq in 18..21 {
+            arrive(&mut r, seq, now);
+        }
+        let second = r.reception_report().expect("report");
+        assert_eq!(0, second.packets_lost);
+        assert_eq!(0, second.fraction_lost);
+        assert_eq!(0, r.telemetry_fraction_lost());
+    }
+
+    #[test]
+    fn the_fraction_helper_clamps_both_ends_of_the_field() {
+        // Both arms of the clamp are load-bearing: an interval that received more than it expected
+        // (late fills) would otherwise wrap into a large fraction, and a wholly lost interval
+        // computes 256 for an 8-bit field. The reference floors the loss rate at zero and caps it
+        // at 1.0 (`rtpstats_receiver.go:781-784`).
+        assert_eq!(42, ReceiverRegister::fraction_lost(6, 5));
+        assert_eq!(
+            0,
+            ReceiverRegister::fraction_lost(3, 4),
+            "over-filled interval"
+        );
+        assert_eq!(0, ReceiverRegister::fraction_lost(0, 0), "idle interval");
+        assert_eq!(
+            255,
+            ReceiverRegister::fraction_lost(5, 0),
+            "wholly lost interval"
+        );
+        assert_eq!(
+            255,
+            ReceiverRegister::fraction_lost(3, -1),
+            "charged past the top"
+        );
+    }
+
+    #[test]
+    fn clear_drops_the_repair_charge() {
+        let now = Instant::now();
+        let mut r = ReceiverRegister::new(None);
+        for seq in 10..15 {
+            arrive(&mut r, seq, now);
+        }
+        arrive(&mut r, 17, now);
+        r.reception_report().expect("report");
+        arrive(&mut r, 16, now);
+        r.charge_repair_as_loss();
+        r.clear(None);
+
+        arrive(&mut r, 40, now);
+        arrive(&mut r, 42, now);
+        let report = r.reception_report().expect("report");
+        assert_eq!(1, report.packets_lost, "counting restarts after the reset");
+        assert_eq!(42, report.max_seq);
+    }
+
     #[test]
     fn simple_jitter_computation() {
         // SimpleJitterComputation from receive_statistics_unittest.cc
@@ -429,5 +673,146 @@ mod test {
 
         // Same result as jitter_same_frequency_three_packets.
         assert_eq!(r.jitter_in_rtp_ts(), 29);
+    }
+
+    /// Field extractors for the sealed Go corpus. The producer is `go encoding/json` over one flat
+    /// row struct, so a key is always followed by one scalar and row objects never nest.
+    fn json_string(hay: &str, key: &str) -> Option<String> {
+        let pat = format!("\"{key}\":\"");
+        let at = hay.find(&pat)? + pat.len();
+        let end = hay[at..].find('"')?;
+        Some(hay[at..at + end].to_string())
+    }
+
+    fn json_number(hay: &str, key: &str) -> Option<i64> {
+        let pat = format!("\"{key}\":");
+        let at = hay.find(&pat)? + pat.len();
+        let rest = &hay[at..];
+        let end = rest
+            .find(|c: char| !(c == '-' || c.is_ascii_digit()))
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    }
+
+    fn json_bool(hay: &str, key: &str) -> Option<bool> {
+        let pat = format!("\"{key}\":");
+        let at = hay.find(&pat)? + pat.len();
+        if hay[at..].starts_with("true") {
+            Some(true)
+        } else if hay[at..].starts_with("false") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Replays the sealed v1.14.1 reception-report corpus (`tests/oracles/rr-repair-charge`)
+    /// through this register and grades every row that the reference actually put on the wire.
+    ///
+    /// Each corpus line is one arrival plan under one FlexFEC negotiation state. The plan is fed
+    /// with the reference's own arrival spacing and timestamps, a repair token charges the register
+    /// exactly where `session.rs` charges it, and the report is taken after every arrival (plus the
+    /// closing sample) so the interval ladder advances on the same cadence the reference resets its
+    /// snapshot. `jitter` and the `has_rr: false` rows are not graded: the reference runs a
+    /// different jitter estimator and suppresses a report whose interval is empty, whereas str0m
+    /// emits the empty interval. `rtx-very-late` is skipped by name because str0m's
+    /// `MAX_MISORDER = 100` refuses that repair outright, which is a buffer window difference this
+    /// patch does not claim to close.
+    #[test]
+    fn the_sealed_go_reception_report_corpus_replays_on_the_wire_ladder() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/oracles/rr-repair-charge/vectors.jsonl"
+        );
+        let text = std::fs::read_to_string(path).expect("committed Go oracle corpus");
+        let clock_rate = 90_000u32;
+        let start = Instant::now();
+        let mut graded = 0usize;
+        let mut suppressed = 0usize;
+        let mut lines = 0usize;
+        let mut window_skipped = 0usize;
+
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let scenario = json_string(line, "scenario").expect("scenario");
+            if scenario == "rtx-very-late" {
+                window_skipped += 1;
+                continue;
+            }
+            let fec = json_bool(line, "flexfec_negotiated").expect("flexfec_negotiated");
+            let plan = json_string(line, "plan").expect("plan");
+            let head = line
+                .find("\"rows\":[")
+                .expect("the producer emits its rows array")
+                + 8;
+            let rows: Vec<&str> = line[head..].split("},{").collect();
+            let tokens: Vec<&str> = plan.split(',').collect();
+            assert_eq!(
+                rows.len(),
+                tokens.len() + 1,
+                "{scenario}: one sample per arrival plus the closing sample"
+            );
+
+            let mut r = ReceiverRegister::new(None);
+            let mut arrivals = 0u64;
+            for (i, row) in rows.iter().enumerate() {
+                let label = json_string(row, "label").expect("label");
+                if i < tokens.len() {
+                    let seq: u16 = tokens[i][1..]
+                        .parse()
+                        .unwrap_or_else(|_| panic!("{} is a sequence token", tokens[i]));
+                    let is_rtx = tokens[i].starts_with('r');
+                    r.update(
+                        SeqNo::from(u64::from(seq)),
+                        start + Duration::from_millis(33 * arrivals),
+                        u32::from(seq) * 3000,
+                        clock_rate,
+                    );
+                    arrivals += 1;
+                    if is_rtx && r.filled_hole() && fec {
+                        r.charge_repair_as_loss();
+                    }
+                }
+                let report = r
+                    .reception_report()
+                    .expect("a report once the first packet is in");
+                if !json_bool(row, "has_rr").expect("has_rr") {
+                    assert_eq!(
+                        report.fraction_lost, 0,
+                        "{scenario}/{label}: the reference reported nothing for this interval"
+                    );
+                    suppressed += 1;
+                    continue;
+                }
+                assert_eq!(
+                    report.fraction_lost,
+                    json_number(row, "fraction_lost").expect("fraction_lost") as u8,
+                    "{scenario}/{label} (flexfec={fec}): interval fraction"
+                );
+                assert_eq!(
+                    report.packets_lost,
+                    json_number(row, "total_lost").expect("total_lost") as u32,
+                    "{scenario}/{label} (flexfec={fec}): cumulative loss"
+                );
+                graded += 1;
+            }
+            lines += 1;
+        }
+
+        assert_eq!(
+            lines, 20,
+            "two negotiation states over ten replayable plans"
+        );
+        assert_eq!(
+            window_skipped, 2,
+            "rtx-very-late is excluded in both negotiation states, nothing else"
+        );
+        assert_eq!(
+            graded, 252,
+            "every row the reference put on the wire is graded against the ladder"
+        );
+        assert_eq!(
+            suppressed, 40,
+            "the empty-interval rows are asserted as fraction 0 rather than skipped silently"
+        );
     }
 }

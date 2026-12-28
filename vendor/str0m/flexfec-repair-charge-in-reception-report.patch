@@ -1,0 +1,992 @@
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -836,6 +836,12 @@ impl Session {
+             return false;
+         }
+         let receipt = stream.update_register(now, &header, clock_rate, false, seq_no);
++        // The FlexFEC decoder re-enters the media buffer as a repair (buffer_base.go:1220), so the
++        // recovered sequence number stays lost in this publisher's reception report. `protects` was
++        // checked above, which is the same gate as the reference's FlexFEC payload type.
++        if receipt.hole_fill {
++            stream.charge_repair_as_loss();
++        }
+         let rx_bytes = wire.len() - header.header_len;
+         self.media_bytes_rx += rx_bytes as u64;
+ 
+@@ -1243,6 +1249,14 @@ impl Session {
+ 
+             // Now update the "main" register with the repaired packet info.
+             let receipt = stream.update_register(now, &header, clock_rate, false, seq_no);
++            // A publisher that negotiated FlexFEC is reported the loss before the repair, so a
++            // retransmission of an already reported sequence number stays lost in its reception
++            // report (`buffer_base.go:919-925`). Publishers without FlexFEC keep the
++            // loss-after-repair caliber. The charge happens before the empty payload is dropped,
++            // as it does in the reference.
++            if receipt.hole_fill && self.fec.protects(header.ssrc) {
++                stream.charge_repair_as_loss();
++            }
+             // Original Buffer counts an initialized OSN-only repair but drops
+             // its empty payload before delivery, in frame and RTP modes alike.
+             if data.is_empty() {
+--- a/src/streams/receive.rs
++++ b/src/streams/receive.rs
+@@ -573,6 +573,15 @@ impl StreamRx {
+         self.remember_recent(seq_no, time);
+     }
+ 
++    /// Keep the media packet just registered lost in the reception report because it arrived as a
++    /// repair of a reported loss. Only the media register is charged: the reference SFU reports the
++    /// publisher's media sequence space, not the repair one.
++    pub(crate) fn charge_repair_as_loss(&mut self) {
++        if let Some(register) = &mut self.register {
++            register.charge_repair_as_loss();
++        }
++    }
++
+     pub(crate) fn update_register(
+         &mut self,
+         now: Instant,
+@@ -600,6 +609,7 @@ impl StreamRx {
+         let register = register_ref.as_mut().unwrap();
+ 
+         let is_new_packet = register.update(seq_no, now, header.timestamp, clock_rate.get());
++        let hole_fill = register.filled_hole();
+ 
+         // Get the previous time for comparison
+         let previous_time = self.last_time.map(|t| t.numer());
+@@ -639,6 +649,7 @@ impl StreamRx {
+         RegisterUpdateReceipt {
+             time,
+             is_new_packet,
++            hole_fill,
+         }
+     }
+ 
+@@ -789,12 +800,12 @@ impl StreamRx {
+         sender_ssrc: Ssrc,
+         feedback: &mut VecDeque<Rtcp>,
+     ) {
+-        let mut rr = self.create_receiver_report(now);
++        let (mut rr, telemetry_fraction_lost) = self.create_receiver_report(now);
+         rr.sender_ssrc = sender_ssrc;
+ 
+         if !rr.reports.is_empty() {
+             let report = &rr.reports[rr.reports.len() - 1];
+-            self.stats.update_loss(report.fraction_lost);
++            self.stats.update_loss(telemetry_fraction_lost);
+             self.stats.jitter = report.jitter;
+         }
+ 
+@@ -810,12 +821,23 @@ impl StreamRx {
+         self.last_receiver_report = now;
+     }
+ 
+-    fn create_receiver_report(&mut self, now: Instant) -> ReceiverReport {
+-        let Some(mut report) = self.register.as_mut().and_then(|r| r.reception_report()) else {
+-            return ReceiverReport {
+-                sender_ssrc: 0.into(), // set one level up
+-                reports: ReportList::new(),
+-            };
++    /// The media reception report for this stream plus the loss fraction its telemetry uses.
++    ///
++    /// The report counts a repair-filled hole as still lost (see
++    /// [`ReceiverRegister::charge_repair_as_loss`]) while the telemetry value keeps the
++    /// loss-after-repair caliber, which is what the reference derives track quality from.
++    fn create_receiver_report(&mut self, now: Instant) -> (ReceiverReport, u8) {
++        let Some((mut report, telemetry_fraction_lost)) = self.register.as_mut().and_then(|r| {
++            r.reception_report()
++                .map(|rr| (rr, r.telemetry_fraction_lost()))
++        }) else {
++            return (
++                ReceiverReport {
++                    sender_ssrc: 0.into(), // set one level up
++                    reports: ReportList::new(),
++                },
++                0,
++            );
+         };
+         report.ssrc = self.ssrc;
+ 
+@@ -844,10 +866,13 @@ impl StreamRx {
+             0
+         };
+ 
+-        ReceiverReport {
+-            sender_ssrc: 0.into(), // set one level up
+-            reports: report.into(),
+-        }
++        (
++            ReceiverReport {
++                sender_ssrc: 0.into(), // set one level up
++                reports: report.into(),
++            },
++            telemetry_fraction_lost,
++        )
+     }
+ 
+     fn create_extended_receiver_report(&self, now: Instant, sender_ssrc: Ssrc) -> ExtendedReport {
+@@ -1098,6 +1123,9 @@ impl StreamRxStats {
+ pub(crate) struct RegisterUpdateReceipt {
+     pub time: MediaTime,
+     pub is_new_packet: bool,
++    /// The packet filled a sequence number already inside the reported range instead of extending
++    /// it, i.e. it was a repair of a loss the reception report had already counted.
++    pub hole_fill: bool,
+ }
+ 
+ #[cfg(test)]
+--- a/src/streams/register.rs
++++ b/src/streams/register.rs
+@@ -20,9 +20,22 @@ pub struct ReceiverRegister {
+     /// Expected at last reception report generation.
+     expected_prior: i64,
+ 
+-    /// Received at last reception report generation.
++    /// Received (repairs charged as lost) at last reception report generation.
+     received_prior: i64,
+ 
++    /// Received as counted on the wire at last reception report generation.
++    received_prior_wire: i64,
++
++    /// Packets counted in `count` that filled a sequence number already reported lost and were
++    /// charged as a repair. They keep counting as lost in the reception report.
++    repaired: u64,
++
++    /// Whether the packet of the last [`ReceiverRegister::update`] filled such a hole.
++    hole_fill: bool,
++
++    /// Loss fraction of the last report calculated without the repair charge.
++    telemetry_fraction_lost: u8,
++
+     /// Interarrival jitter in **microseconds**.
+     ///
+     /// RTCP carries jitter in **RTP timestamp units** so use
+@@ -73,6 +86,10 @@ impl ReceiverRegister {
+             time_point_prior: None,
+             expected_prior: 0,
+             received_prior: 0,
++            received_prior_wire: 0,
++            repaired: 0,
++            hole_fill: false,
++            telemetry_fraction_lost: 0,
+             jitter: 0.0,
+         }
+     }
+@@ -95,6 +112,10 @@ impl ReceiverRegister {
+ 
+         let new = self.nack.update(seq);
+ 
++        // Only a sequence number below the highest one was ever reported lost. A packet that
++        // extends the top fills nothing, however late it was asked for.
++        self.hole_fill = new && self.max_seq() != Some(seq);
++
+         if new {
+             self.count += 1;
+         }
+@@ -104,6 +125,26 @@ impl ReceiverRegister {
+         new
+     }
+ 
++    /// Whether the packet of the last [`ReceiverRegister::update`] filled a sequence number that
++    /// was already inside the reported range, as opposed to extending it.
++    pub fn filled_hole(&self) -> bool {
++        self.hole_fill
++    }
++
++    /// Charge the packet of the last [`ReceiverRegister::update`] as a repair that filled a
++    /// reported loss: it still counts as received for jitter and NACK purposes, but the reception
++    /// report keeps it lost. Like the reference's `UpdateRepaired`, the register does not decide
++    /// which arrivals are charged; the caller checks [`ReceiverRegister::filled_hole`] and whether
++    /// the stream negotiated FlexFEC.
++    pub fn charge_repair_as_loss(&mut self) {
++        self.repaired += 1;
++    }
++
++    /// Loss fraction of the last report as the wire counted it, i.e. with repairs credited.
++    pub fn telemetry_fraction_lost(&self) -> u8 {
++        self.telemetry_fraction_lost
++    }
++
+     /// Generates a NACK report
+     pub fn nack_report(&mut self) -> Option<impl Iterator<Item = Nack>> {
+         self.nack.nack_reports()
+@@ -113,16 +154,31 @@ impl ReceiverRegister {
+     ///
+     /// This modifies the state since fraction_lost is calculated
+     /// since the last call to this function.
++    ///
++    /// Packets charged by [`ReceiverRegister::charge_repair_as_loss`] count as lost here. The
++    /// uncharged fraction is available through [`ReceiverRegister::telemetry_fraction_lost`].
+     pub fn reception_report(&mut self) -> Option<ReceptionReport> {
+         let first = self.first?;
+         let last = self.max_seq()?;
+ 
+         let expected = expected(first, last);
++        let received = self.count.saturating_sub(self.repaired) as i64;
++
++        let expected_interval = expected - self.expected_prior;
++        self.expected_prior = expected;
++
++        let received_interval = received - self.received_prior;
++        self.received_prior = received;
++
++        let received_wire = self.count as i64;
++        self.telemetry_fraction_lost =
++            Self::fraction_lost(expected_interval, received_wire - self.received_prior_wire);
++        self.received_prior_wire = received_wire;
+ 
+         Some(ReceptionReport {
+             ssrc: 0.into(),
+-            fraction_lost: self.fraction_lost(expected, self.count as i64),
+-            packets_lost: packets_lost(expected, self.count as i64),
++            fraction_lost: Self::fraction_lost(expected_interval, received_interval),
++            packets_lost: packets_lost(expected, received),
+             max_seq: (*last % ((u32::MAX as u64) + 1_u64)) as u32,
+             jitter: self.jitter_in_rtp_ts(),
+             last_sr_time: 0,
+@@ -141,6 +197,10 @@ impl ReceiverRegister {
+         self.time_point_prior = None;
+         self.expected_prior = 0;
+         self.received_prior = 0;
++        self.received_prior_wire = 0;
++        self.repaired = 0;
++        self.hole_fill = false;
++        self.telemetry_fraction_lost = 0;
+         self.jitter = 0.0;
+     }
+ 
+@@ -220,20 +280,19 @@ impl ReceiverRegister {
+     // Calculations from here
+     // https://www.rfc-editor.org/rfc/rfc3550#appendix-A.3
+ 
+-    /// Fraction lost since last call.
+-    fn fraction_lost(&mut self, expected: i64, received: i64) -> u8 {
+-        let expected_interval = expected - self.expected_prior;
+-        self.expected_prior = expected;
+-
+-        let received_interval = received - self.received_prior;
+-        self.received_prior = received;
+-
+-        let lost_interval = expected_interval - received_interval;
++    /// Fraction lost over one report interval, given the expected and received deltas of that
++    /// interval. Both reception report calibers use it: the report itself and the telemetry value.
++    ///
++    /// A receive-side fill can make the interval gain more packets than it gains expectations. The
++    /// reference SFU reports that as no loss and caps the fraction at the top of the field
++    /// (`rtpstats_receiver.go:759-766`), so neither a negative nor an over-full fraction wraps.
++    fn fraction_lost(expected_interval: i64, received_interval: i64) -> u8 {
++        let lost_interval = (expected_interval - received_interval).max(0);
+ 
+         let lost = if expected_interval == 0 || lost_interval == 0 {
+             0
+         } else {
+-            (lost_interval << 8) / expected_interval
++            ((lost_interval << 8) / expected_interval).min(255)
+         } as u8;
+ 
+         trace!("Reception fraction lost: {}", lost);
+@@ -274,6 +333,7 @@ fn expected(first: SeqNo, last: SeqNo) -> i64 {
+ mod test {
+     use std::time::{Duration, Instant};
+ 
++    use crate::rtp::SeqNo;
+     use crate::streams::register::{ReceiverRegister, expected, packets_lost};
+ 
+     #[test]
+@@ -367,6 +427,190 @@ mod test {
+         assert_eq!(0, report.jitter);
+     }
+ 
++    fn arrive(r: &mut ReceiverRegister, seq: u64, now: Instant) -> bool {
++        r.update(seq.into(), now, (seq as u32) * 3000, 90_000)
++    }
++
++    #[test]
++    fn charged_repair_stays_lost_in_the_report() {
++        // One hole, filled by a repair. Identical arrivals, charged vs not: the report keeps the
++        // loss when the charge applies and clears it otherwise.
++        let now = Instant::now();
++
++        let run = |charge: bool| {
++            let mut r = ReceiverRegister::new(None);
++            for seq in 10..15 {
++                arrive(&mut r, seq, now);
++            }
++            for seq in 16..21 {
++                arrive(&mut r, seq, now);
++            }
++            let open = r.reception_report().expect("report").packets_lost;
++            let new = arrive(&mut r, 15, now);
++            assert!(new && r.filled_hole());
++            if charge {
++                r.charge_repair_as_loss();
++            }
++            for seq in 21..25 {
++                arrive(&mut r, seq, now);
++            }
++            (open, r.reception_report().expect("report").packets_lost)
++        };
++
++        assert_eq!((1, 1), run(true), "a charged fill stays lost");
++        assert_eq!((1, 0), run(false), "an uncharged fill clears the loss");
++    }
++
++    #[test]
++    fn two_charged_repairs_charge_once_each() {
++        let now = Instant::now();
++        let mut r = ReceiverRegister::new(None);
++        for seq in 10..15 {
++            arrive(&mut r, seq, now);
++        }
++        for seq in 17..21 {
++            arrive(&mut r, seq, now);
++        }
++        assert_eq!(2, r.reception_report().expect("report").packets_lost);
++
++        assert!(arrive(&mut r, 15, now));
++        r.charge_repair_as_loss();
++        assert!(arrive(&mut r, 16, now));
++        r.charge_repair_as_loss();
++
++        // Re-delivering either sequence number is a duplicate: not new, so a caller following the
++        // reference has nothing to charge (buffer_base.go:919 requires a filled loss).
++        assert!(!arrive(&mut r, 15, now));
++        assert!(!r.filled_hole());
++
++        for seq in 21..25 {
++            arrive(&mut r, seq, now);
++        }
++        assert_eq!(2, r.reception_report().expect("report").packets_lost);
++    }
++
++    #[test]
++    fn repair_at_the_head_is_not_a_hole_fill() {
++        // Sequence numbers past the highest one were never reported lost, so a repair of them
++        // cannot be charged. This is the shape of an RTX that arrives before the loss is known.
++        let now = Instant::now();
++        let mut r = ReceiverRegister::new(None);
++        for seq in 10..15 {
++            arrive(&mut r, seq, now);
++        }
++        assert!(arrive(&mut r, 15, now));
++        assert!(
++            !r.filled_hole(),
++            "15 extends the top, so no reported loss was filled"
++        );
++
++        let report = r.reception_report().expect("report");
++        assert_eq!(0, report.packets_lost);
++        assert_eq!(15, report.max_seq);
++    }
++
++    #[test]
++    fn telemetry_fraction_keeps_the_loss_after_repair() {
++        // The report charges the repair, the telemetry value does not: a hole (15) plus a jump
++        // (21..24 missing) after a charged fill of 10 wire packets out of 11 expectations.
++        let now = Instant::now();
++        let mut r = ReceiverRegister::new(None);
++        for seq in 10..15 {
++            arrive(&mut r, seq, now);
++        }
++        for seq in 16..21 {
++            arrive(&mut r, seq, now);
++        }
++        let first = r.reception_report().expect("report");
++        assert_eq!(1, first.packets_lost);
++        assert_eq!(23, first.fraction_lost);
++        assert_eq!(
++            23,
++            r.telemetry_fraction_lost(),
++            "no repair yet, both calibers agree"
++        );
++
++        assert!(arrive(&mut r, 15, now));
++        r.charge_repair_as_loss();
++        assert!(arrive(&mut r, 25, now));
++
++        let second = r.reception_report().expect("report");
++        // Interval: 5 expected, 1 charged / 2 uncharged received.
++        assert_eq!(204, second.fraction_lost);
++        assert_eq!(153, r.telemetry_fraction_lost());
++        assert_eq!(5, second.packets_lost);
++    }
++
++    #[test]
++    fn late_fills_do_not_wrap_the_fraction() {
++        // Two recoveries that arrive without moving the top make the interval receive more packets
++        // than it expects. The reference reports no loss there rather than overflowing the field.
++        let now = Instant::now();
++        let mut r = ReceiverRegister::new(None);
++        for seq in 10..15 {
++            arrive(&mut r, seq, now);
++        }
++        arrive(&mut r, 17, now);
++        let first = r.reception_report().expect("report");
++        assert_eq!(2, first.packets_lost);
++        assert_eq!(64, first.fraction_lost);
++
++        arrive(&mut r, 15, now);
++        arrive(&mut r, 16, now);
++        for seq in 18..21 {
++            arrive(&mut r, seq, now);
++        }
++        let second = r.reception_report().expect("report");
++        assert_eq!(0, second.packets_lost);
++        assert_eq!(0, second.fraction_lost);
++        assert_eq!(0, r.telemetry_fraction_lost());
++    }
++
++    #[test]
++    fn the_fraction_helper_clamps_both_ends_of_the_field() {
++        // Both arms of the clamp are load-bearing: an interval that received more than it expected
++        // (late fills) would otherwise wrap into a large fraction, and a wholly lost interval
++        // computes 256 for an 8-bit field. The reference floors the loss rate at zero and caps it
++        // at 1.0 (`rtpstats_receiver.go:781-784`).
++        assert_eq!(42, ReceiverRegister::fraction_lost(6, 5));
++        assert_eq!(
++            0,
++            ReceiverRegister::fraction_lost(3, 4),
++            "over-filled interval"
++        );
++        assert_eq!(0, ReceiverRegister::fraction_lost(0, 0), "idle interval");
++        assert_eq!(
++            255,
++            ReceiverRegister::fraction_lost(5, 0),
++            "wholly lost interval"
++        );
++        assert_eq!(
++            255,
++            ReceiverRegister::fraction_lost(3, -1),
++            "charged past the top"
++        );
++    }
++
++    #[test]
++    fn clear_drops_the_repair_charge() {
++        let now = Instant::now();
++        let mut r = ReceiverRegister::new(None);
++        for seq in 10..15 {
++            arrive(&mut r, seq, now);
++        }
++        arrive(&mut r, 17, now);
++        r.reception_report().expect("report");
++        arrive(&mut r, 16, now);
++        r.charge_repair_as_loss();
++        r.clear(None);
++
++        arrive(&mut r, 40, now);
++        arrive(&mut r, 42, now);
++        let report = r.reception_report().expect("report");
++        assert_eq!(1, report.packets_lost, "counting restarts after the reset");
++        assert_eq!(42, report.max_seq);
++    }
++
+     #[test]
+     fn simple_jitter_computation() {
+         // SimpleJitterComputation from receive_statistics_unittest.cc
+@@ -430,4 +674,145 @@ mod test {
+         // Same result as jitter_same_frequency_three_packets.
+         assert_eq!(r.jitter_in_rtp_ts(), 29);
+     }
++
++    /// Field extractors for the sealed Go corpus. The producer is `go encoding/json` over one flat
++    /// row struct, so a key is always followed by one scalar and row objects never nest.
++    fn json_string(hay: &str, key: &str) -> Option<String> {
++        let pat = format!("\"{key}\":\"");
++        let at = hay.find(&pat)? + pat.len();
++        let end = hay[at..].find('"')?;
++        Some(hay[at..at + end].to_string())
++    }
++
++    fn json_number(hay: &str, key: &str) -> Option<i64> {
++        let pat = format!("\"{key}\":");
++        let at = hay.find(&pat)? + pat.len();
++        let rest = &hay[at..];
++        let end = rest
++            .find(|c: char| !(c == '-' || c.is_ascii_digit()))
++            .unwrap_or(rest.len());
++        rest[..end].parse().ok()
++    }
++
++    fn json_bool(hay: &str, key: &str) -> Option<bool> {
++        let pat = format!("\"{key}\":");
++        let at = hay.find(&pat)? + pat.len();
++        if hay[at..].starts_with("true") {
++            Some(true)
++        } else if hay[at..].starts_with("false") {
++            Some(false)
++        } else {
++            None
++        }
++    }
++
++    /// Replays the sealed v1.14.1 reception-report corpus (`tests/oracles/rr-repair-charge`)
++    /// through this register and grades every row that the reference actually put on the wire.
++    ///
++    /// Each corpus line is one arrival plan under one FlexFEC negotiation state. The plan is fed
++    /// with the reference's own arrival spacing and timestamps, a repair token charges the register
++    /// exactly where `session.rs` charges it, and the report is taken after every arrival (plus the
++    /// closing sample) so the interval ladder advances on the same cadence the reference resets its
++    /// snapshot. `jitter` and the `has_rr: false` rows are not graded: the reference runs a
++    /// different jitter estimator and suppresses a report whose interval is empty, whereas str0m
++    /// emits the empty interval. `rtx-very-late` is skipped by name because str0m's
++    /// `MAX_MISORDER = 100` refuses that repair outright, which is a buffer window difference this
++    /// patch does not claim to close.
++    #[test]
++    fn the_sealed_go_reception_report_corpus_replays_on_the_wire_ladder() {
++        let path = concat!(
++            env!("CARGO_MANIFEST_DIR"),
++            "/../../tests/oracles/rr-repair-charge/vectors.jsonl"
++        );
++        let text = std::fs::read_to_string(path).expect("committed Go oracle corpus");
++        let clock_rate = 90_000u32;
++        let start = Instant::now();
++        let mut graded = 0usize;
++        let mut suppressed = 0usize;
++        let mut lines = 0usize;
++        let mut window_skipped = 0usize;
++
++        for line in text.lines().filter(|l| !l.trim().is_empty()) {
++            let scenario = json_string(line, "scenario").expect("scenario");
++            if scenario == "rtx-very-late" {
++                window_skipped += 1;
++                continue;
++            }
++            let fec = json_bool(line, "flexfec_negotiated").expect("flexfec_negotiated");
++            let plan = json_string(line, "plan").expect("plan");
++            let head = line
++                .find("\"rows\":[")
++                .expect("the producer emits its rows array")
++                + 8;
++            let rows: Vec<&str> = line[head..].split("},{").collect();
++            let tokens: Vec<&str> = plan.split(',').collect();
++            assert_eq!(
++                rows.len(),
++                tokens.len() + 1,
++                "{scenario}: one sample per arrival plus the closing sample"
++            );
++
++            let mut r = ReceiverRegister::new(None);
++            let mut arrivals = 0u64;
++            for (i, row) in rows.iter().enumerate() {
++                let label = json_string(row, "label").expect("label");
++                if i < tokens.len() {
++                    let seq: u16 = tokens[i][1..]
++                        .parse()
++                        .unwrap_or_else(|_| panic!("{} is a sequence token", tokens[i]));
++                    let is_rtx = tokens[i].starts_with('r');
++                    r.update(
++                        SeqNo::from(u64::from(seq)),
++                        start + Duration::from_millis(33 * arrivals),
++                        u32::from(seq) * 3000,
++                        clock_rate,
++                    );
++                    arrivals += 1;
++                    if is_rtx && r.filled_hole() && fec {
++                        r.charge_repair_as_loss();
++                    }
++                }
++                let report = r
++                    .reception_report()
++                    .expect("a report once the first packet is in");
++                if !json_bool(row, "has_rr").expect("has_rr") {
++                    assert_eq!(
++                        report.fraction_lost, 0,
++                        "{scenario}/{label}: the reference reported nothing for this interval"
++                    );
++                    suppressed += 1;
++                    continue;
++                }
++                assert_eq!(
++                    report.fraction_lost,
++                    json_number(row, "fraction_lost").expect("fraction_lost") as u8,
++                    "{scenario}/{label} (flexfec={fec}): interval fraction"
++                );
++                assert_eq!(
++                    report.packets_lost,
++                    json_number(row, "total_lost").expect("total_lost") as u32,
++                    "{scenario}/{label} (flexfec={fec}): cumulative loss"
++                );
++                graded += 1;
++            }
++            lines += 1;
++        }
++
++        assert_eq!(
++            lines, 20,
++            "two negotiation states over ten replayable plans"
++        );
++        assert_eq!(
++            window_skipped, 2,
++            "rtx-very-late is excluded in both negotiation states, nothing else"
++        );
++        assert_eq!(
++            graded, 252,
++            "every row the reference put on the wire is graded against the ladder"
++        );
++        assert_eq!(
++            suppressed, 40,
++            "the empty-interval rows are asserted as fraction 0 rather than skipped silently"
++        );
++    }
+ }
+--- a/src/transport_fallback_tests.rs
++++ b/src/transport_fallback_tests.rs
+@@ -469,3 +469,357 @@ fn patch58_media_packet_arrival_counter_vs_public_raw_packet_surface() {
+         mismatches.join("\n")
+     );
+ }
++
++/// One publisher receive stream (media SSRC 101, repair SSRC 201) fed through the authenticated
++/// RTP path, with the FlexFEC negotiation seam openable per leg.
++struct RepairLeg {
++    now: Instant,
++    exts: ExtensionMap,
++    media_pt: u8,
++    rtx_pt: u8,
++    tx: SrtpContext,
++    transport: u16,
++    repair_seq: u16,
++    session: Session,
++}
++
++impl RepairLeg {
++    fn new(protected: bool) -> Self {
++        let crypto = crate::crypto::test_default_provider();
++        let profile = SrtpProfile::AES128_CM_SHA1_80;
++        let material = vec![0x5a; profile.keying_material_len()];
++        let key = KeyingMaterial::new(&material);
++        let mut exts = ExtensionMap::empty();
++        exts.set(3, Extension::TransportSequenceNumber);
++        let mut session = Session::new(&RtcConfig::default().set_rtp_mode(true));
++        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
++        let params = session
++            .codec_config
++            .params()
++            .iter()
++            .find(|p| p.spec().codec == crate::format::Codec::Vp8 && p.resend().is_some())
++            .copied()
++            .unwrap();
++        let mid = Mid::from("v");
++        session.exts = exts.clone();
++        session
++            .streams
++            .expect_stream_rx(101.into(), Some(201.into()), MidRid(mid, None), false);
++        let mut media =
++            Media::from_direct_api(mid, 0, crate::media::MediaKind::Video, exts.clone());
++        media.set_remote_pts(vec![params.pt()]);
++        session.add_media(media);
++        if protected {
++            // The seam the engine drives once negotiation resolves flexfec-03 (`Rtc::set_fec_pair`).
++            session.fec.declare(crate::fec_repair::FecPair {
++                repair: 901.into(),
++                media: 101.into(),
++                payload_type: Pt::from(119u8),
++            });
++        }
++        RepairLeg {
++            now: Instant::now(),
++            exts,
++            media_pt: *params.pt(),
++            rtx_pt: *params.resend().unwrap(),
++            tx: SrtpContext::new(crypto, profile, &key, true),
++            transport: 500,
++            repair_seq: 8,
++            session,
++        }
++    }
++
++    /// An authenticated arrival. The RTP timestamp stays constant so the sequence space, not the
++    /// clock, decides admission.
++    fn bytes_for(&mut self, ssrc: u32, pt: u8, seq: u16, tail: &[u8]) -> Vec<u8> {
++        let mut bytes = vec![0u8; 12];
++        bytes[0] = 0x90;
++        bytes[1] = pt;
++        bytes[2..4].copy_from_slice(&seq.to_be_bytes());
++        bytes[4..8].copy_from_slice(&3000u32.to_be_bytes());
++        bytes[8..12].copy_from_slice(&ssrc.to_be_bytes());
++        bytes.extend_from_slice(&[
++            0xbe,
++            0xde,
++            0,
++            1,
++            0x31,
++            (self.transport >> 8) as u8,
++            self.transport as u8,
++            0,
++        ]);
++        self.transport += 1;
++        bytes.extend_from_slice(tail);
++        bytes
++    }
++
++    fn feed(&mut self, ssrc: u32, pt: u8, seq: u16, tail: &[u8]) {
++        let bytes = self.bytes_for(ssrc, pt, seq, tail);
++        let header = RtpHeader::parse(&bytes, &self.exts).unwrap();
++        let wire = self.tx.protect_rtp(&bytes, &header, u64::from(seq));
++        self.session.handle_rtp_receive(self.now, &wire);
++    }
++
++    /// A media packet the FlexFEC decoder rebuilt from a repair: the cleartext wire is committed
++    /// through the same seam the engine drains into (`Rtc::inject_fec_recovered`).
++    fn inject_recovered(&mut self, seq: u16) -> bool {
++        let wire = self.bytes_for(101, self.media_pt, seq, &[0x10, 0, 1]);
++        self.session.inject_fec_recovered(self.now, &wire)
++    }
++
++    fn media(&mut self, seq: u16) {
++        self.feed(101, self.media_pt, seq, &[0x10, 0, 1]);
++    }
++
++    /// An RTX retransmission of `original_seq`, i.e. the media packet itself on the repair stream.
++    fn repair(&mut self, original_seq: u16) {
++        let seq = self.repair_seq;
++        self.repair_seq += 1;
++        self.feed(201, self.rtx_pt, seq, &[0, original_seq as u8, 0x30, 0, 9]);
++    }
++
++    fn reception_report(&mut self) -> crate::rtp_::ReceptionReport {
++        let mut feedback = VecDeque::new();
++        self.session
++            .streams
++            .stream_rx(&101.into())
++            .unwrap()
++            .create_rr_and_update(self.now, 999.into(), &mut feedback);
++        feedback
++            .iter()
++            .find_map(|f| match f {
++                Rtcp::ReceiverReport(rr) if !rr.reports.is_empty() => Some(rr.reports[0]),
++                _ => None,
++            })
++            .expect("a reception report for the media stream")
++    }
++
++    fn received(&mut self) -> u64 {
++        self.session
++            .streams
++            .stream_rx(&101.into())
++            .unwrap()
++            .media_packets_received()
++    }
++
++    /// The ingress loss the WebRTC stats surface reports, which is what the media engine scores
++    /// track quality from.
++    fn ingress_loss(&mut self) -> Option<f32> {
++        let mut snapshot = StatsSnapshot::new(self.now);
++        self.session.visit_stats(self.now, &mut snapshot);
++        snapshot
++            .ingress
++            .values()
++            .next()
++            .expect("ingress stats for the declared media stream")
++            .loss
++    }
++}
++
++#[test]
++fn a_flexfec_protected_publisher_is_reported_an_rtx_filled_hole_as_still_lost() {
++    // The reference routes an RTX fill of a reported loss into `UpdateRepaired` exclusively when
++    // the buffer resolved a flexfec-03 payload type (`pkg/sfu/buffer/buffer_base.go:919-925`), so
++    // that publisher keeps being reported the hole as lost while one without returns to
++    // loss-after-repair. Every leg runs the same arrival script (media 100, 101, 102, 104, 105
++    // withholding 103, then an RTX, then media 106, 107, 108) and the second reception report is
++    // the graded one. The pair of totals mirrors the sealed Go rows `rtx-fills-hole` (`total_lost`
++    // 1 with the type negotiated, 0 without, `fraction_lost` 0 in both); the third leg restates
++    // `rtx-not-a-loss`, where the repair duplicates a delivered packet.
++    let mut uncharged = RepairLeg::new(false);
++    let mut charged = RepairLeg::new(true);
++    let mut duplicate = RepairLeg::new(true);
++
++    for leg in [&mut uncharged, &mut charged, &mut duplicate] {
++        for seq in [100u16, 101, 102, 104, 105] {
++            leg.media(seq);
++        }
++        let first = leg.reception_report();
++        assert_eq!(
++            (first.fraction_lost, first.packets_lost),
++            (42, 1),
++            "the withheld 103 is lost in the first report of every leg"
++        );
++    }
++
++    uncharged.repair(103);
++    charged.repair(103);
++    duplicate.repair(102);
++    for leg in [&mut uncharged, &mut charged, &mut duplicate] {
++        for seq in [106u16, 107, 108] {
++            leg.media(seq);
++        }
++    }
++
++    // The charge narrows the reported reception, never the arrival count: both fills arrived.
++    assert_eq!(
++        (uncharged.received(), charged.received()),
++        (9, 9),
++        "an RTX fill of a reported hole is received in both legs"
++    );
++    assert_eq!(
++        duplicate.received(),
++        8,
++        "an RTX of an already received sequence is a duplicate"
++    );
++
++    let uncharged = uncharged.reception_report();
++    assert_eq!(
++        (uncharged.fraction_lost, uncharged.packets_lost),
++        (0, 0),
++        "a publisher that negotiated no FlexFEC keeps the loss-after-repair caliber, and the \
++         over-filled interval must not wrap the fraction"
++    );
++    let charged = charged.reception_report();
++    assert_eq!(
++        (charged.fraction_lost, charged.packets_lost),
++        (0, 1),
++        "a FlexFEC-negotiated publisher is still reported the repaired hole lost"
++    );
++    let duplicate = duplicate.reception_report();
++    assert_eq!(
++        (duplicate.fraction_lost, duplicate.packets_lost),
++        (0, 1),
++        "the still-open 103 is one loss; a redundant RTX of a delivered packet adds no charge"
++    );
++}
++
++#[test]
++fn the_charged_reception_report_does_not_reach_the_ingress_telemetry() {
++    // The repair charge belongs to the wire report alone. The reference derives track quality from
++    // `rtpStats` deltas, which count a filled loss as received, so feeding the charged fraction to
++    // `MediaIngressStats::loss` would score a FlexFEC publisher worse than the identical loss on
++    // any other stream. Here the two calibers differ on the second report.
++    let mut charged = RepairLeg::new(true);
++    let mut uncharged = RepairLeg::new(false);
++
++    for leg in [&mut charged, &mut uncharged] {
++        leg.media(100);
++        leg.media(101);
++        leg.media(105);
++        let first = leg.reception_report();
++        assert_eq!(
++            (first.fraction_lost, first.packets_lost),
++            (128, 3),
++            "the gap 102-104 is open in the first report of either leg"
++        );
++    }
++
++    for leg in [&mut charged, &mut uncharged] {
++        leg.repair(102);
++        leg.repair(103);
++        leg.media(110);
++    }
++
++    let charged_report = charged.reception_report();
++    let uncharged_report = uncharged.reception_report();
++    assert_eq!(
++        (charged_report.fraction_lost, charged_report.packets_lost),
++        (204, 7),
++        "the two repairs of an already reported loss stay lost on the wire"
++    );
++    assert_eq!(
++        (
++            uncharged_report.fraction_lost,
++            uncharged_report.packets_lost
++        ),
++        (102, 5),
++        "without the negotiated type the same arrivals read as two fills"
++    );
++    assert_eq!(
++        Some(102.0 / 255.0),
++        charged.ingress_loss(),
++        "the telemetry keeps the loss-after-repair caliber of the reference stats"
++    );
++    assert_eq!(Some(102.0 / 255.0), uncharged.ingress_loss());
++}
++
++#[test]
++fn a_flexfec_recovered_packet_stays_lost_in_the_wire_report() {
++    // The FlexFEC decoder re-enters the media buffer as a repair (`buffer_base.go:1220`), so a
++    // recovered sequence number keeps the loss the report already counted, whereas the same
++    // sequence number arriving as ordinary media fills it. Both graded legs negotiate the type: only
++    // the kind of arrival differs, which is what isolates the charge at the injection seam. The
++    // third leg is the gate itself: without a declared pair the recovered packet is refused.
++    let mut recovered = RepairLeg::new(true);
++    let mut delivered = RepairLeg::new(true);
++
++    for leg in [&mut recovered, &mut delivered] {
++        for seq in [100u16, 101, 102, 104, 105] {
++            leg.media(seq);
++        }
++        let first = leg.reception_report();
++        assert_eq!(
++            (first.fraction_lost, first.packets_lost),
++            (42, 1),
++            "the withheld 103 is lost in the first report of both legs"
++        );
++    }
++
++    assert!(
++        recovered.inject_recovered(103),
++        "the declared pair protects the media stream"
++    );
++    delivered.media(103);
++    for leg in [&mut recovered, &mut delivered] {
++        for seq in [106u16, 107, 108] {
++            leg.media(seq);
++        }
++    }
++
++    let recovered = recovered.reception_report();
++    assert_eq!(
++        (recovered.fraction_lost, recovered.packets_lost),
++        (0, 1),
++        "a repair the decoder rebuilt stays lost, as the reference counts it in packetsRepaired"
++    );
++    let delivered = delivered.reception_report();
++    assert_eq!(
++        (delivered.fraction_lost, delivered.packets_lost),
++        (0, 0),
++        "the same sequence number arriving on the media stream is not a repair"
++    );
++
++    let mut refused = RepairLeg::new(false);
++    refused.media(100);
++    refused.media(101);
++    assert!(
++        !refused.inject_recovered(102),
++        "a publisher with no negotiated flexfec-03 type has no decoder feeding this stream"
++    );
++    assert_eq!(
++        2,
++        refused.received(),
++        "the refused packet is not registered at all"
++    );
++}
++
++#[test]
++fn an_rtx_beyond_the_reported_range_is_not_charged_as_a_fill() {
++    // A retransmission of a sequence number above the reported top extends the range rather than
++    // filling it, so the reference decrements the loss without any `UpdateRepaired`: `IsLossFilled`
++    // needs `gapSN <= 0` plus an in-range, unset history bit (`rtpstats_receiver.go:441-456`). This
++    // is the RTX an SFU asks for before it noticed the hole, and it is Go's `rtx-not-a-loss` row.
++    let mut leg = RepairLeg::new(true);
++    for seq in [100u16, 101, 102, 104] {
++        leg.media(seq);
++    }
++    let first = leg.reception_report();
++    assert_eq!(
++        (first.fraction_lost, first.packets_lost),
++        (51, 1),
++        "103 is the one open loss of the first report"
++    );
++
++    leg.repair(105);
++    for seq in [106u16, 107] {
++        leg.media(seq);
++    }
++    let second = leg.reception_report();
++    assert_eq!(
++        (second.fraction_lost, second.packets_lost),
++        (0, 1),
++        "the extension counts as received with no repair charge, leaving only the open 103"
++    );
++    assert_eq!(7, leg.received());
++}
