@@ -107,8 +107,16 @@ fn node_failure_and_migration_close_the_participant_without_a_leave() {
 }
 
 #[test]
-fn switch_candidate_protocol_sets_both_pc_preferences_restarts_subscriber_ice_and_is_remembered() {
-    for (kind, preference) in [(1, IcePreference::Tcp), (2, IcePreference::Tls)] {
+fn switch_candidate_protocol_reconfigures_both_pcs_and_remembers_only_an_offered_one() {
+    // (kind, preference, inherited) — the default policy runs an ICE/TCP listener without TURN
+    // (`transport_fallback: Default::default()`), so TCP is a fallback this node can offer and TLS is not.
+    // v1.14.1's `SimulateICEFallback` (`participant.go:2005-2015`) reports only the former; the two rows
+    // below used to assert the same inheritance for both, which is what a v1.13.10-shaped arm does.
+    // `simulate_ice_fallback.rs` walks the full preference x node-offer matrix.
+    for (kind, preference, inherited) in [
+        (1, IcePreference::Tcp, true),
+        (2, IcePreference::Tls, false),
+    ] {
         let (mut room, now) = room();
         let alice = room.join(params("alice", 16, false), now).unwrap();
         let initial = room.take_effects();
@@ -125,7 +133,8 @@ fn switch_candidate_protocol_sets_both_pc_preferences_restarts_subscriber_ice_an
             assert!(effects.iter().any(|e| matches!(e, Effect::Media(MediaCommand::SetIcePreference { transport: t, preference: p }) if *t == transport && *p == preference)));
         }
         assert!(effects.iter().any(|e| matches!(e, Effect::Media(MediaCommand::IceRestart { transport }) if *transport == subscriber)));
-        // The SDK follows with a reconnect: the resumed session carries the preference.
+        // The SDK follows with a reconnect: the resumed session carries the preference only when the
+        // simulate arm was allowed to report it.
         let mut resume = params("alice", 16, false);
         resume.reconnect = true;
         resume.participant_sid = Some(alice.sid.clone());
@@ -135,7 +144,7 @@ fn switch_candidate_protocol_sets_both_pc_preferences_restarts_subscriber_ice_an
                 .resumed
         );
         assert!(signals_to(&room.take_effects(), &alice.sid).iter().any(
-            |s| matches!(s, SignalEvent::Reconnect(info) if info.ice_preference == preference)
+            |s| matches!(s, SignalEvent::Reconnect(info) if info.ice_preference == if inherited { preference } else { IcePreference::Any })
         ));
     }
 }

@@ -8488,3 +8488,5 @@ mod data_track_demand;
 mod join_reliable_queue;
 
 mod resume_pong_window;
+
+mod simulate_ice_fallback;

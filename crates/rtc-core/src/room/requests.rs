@@ -528,9 +528,12 @@ impl Room {
                 self.simulated_speaker_clears
                     .push((now + delay, sid.clone()));
             }
-            // Fixed Go participant.ICERestart: set the ICE candidate preference for both PCs
-            // (configureICE with reset, remembered for the participant's next resume), then
-            // restart ICE on the subscriber PC when one exists. ICT_TCP = 1, ICT_TLS = 2.
+            // Go v1.14.1 `SimulateICEFallback` (`participant.go:1998-2025`, called by
+            // `room.go:1041-1046`): restart ICE with the requested preference, then report it *as a learned
+            // fallback* so the rejoin inherits it -- but only for a transport this node actually offers.
+            // TCP needs the mux listener, TLS needs TURN, and UDP/NONE or an out-of-enum value falls through
+            // `default: return` so it cannot erase a fallback the client really learned. The report follows
+            // the restart, so a gated value still reconfigures this session.
             Simulate::SwitchCandidateProtocol(kind) => {
                 let preference = match kind {
                     1 => crate::transport_fallback::IcePreference::Tcp,
@@ -544,7 +547,9 @@ impl Room {
                     }
                     _ => return,
                 };
-                self.apply_ice_preference(sid, true, now);
+                let offered = preference != crate::transport_fallback::IcePreference::Any
+                    && self.policy.transport_fallback.supported(preference) == preference;
+                self.apply_ice_preference(sid, offered, now);
                 if let Some(t) = subscriber {
                     self.media(MediaCommand::IceRestart { transport: t });
                 }
