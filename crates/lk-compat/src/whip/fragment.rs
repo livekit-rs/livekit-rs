@@ -343,14 +343,41 @@ impl Document {
             .map(|s| format!("{s}\r\n"))
             .collect()
     }
+    pub fn bundle_mid(&self) -> Option<&str> {
+        let mut group = attr(&self.session, "group")?.split(' ');
+        if !group.next()?.eq_ignore_ascii_case("BUNDLE") {
+            return None;
+        }
+        group.next()
+    }
+
+    /// Pion selects a credential pair from one scope. Rejected media outside
+    /// the bundle may still carry the previous ICE generation.
+    pub fn effective_ice_credentials(&self) -> Result<(String, String), Error> {
+        let source = if attr(&self.session, "ice-ufrag").is_some_and(|u| !u.is_empty()) {
+            &self.session
+        } else {
+            match self.bundle_mid() {
+                Some(mid) => self
+                    .media
+                    .iter()
+                    .find(|lines| attr(lines, "mid") == Some(mid)),
+                None => self.media.first(),
+            }
+            .ok_or(Error::MissingUfrag)?
+        };
+        let ufrag = attr(source, "ice-ufrag")
+            .filter(|v| !v.is_empty())
+            .ok_or(Error::MissingUfrag)?;
+        let pwd = attr(source, "ice-pwd")
+            .filter(|v| !v.is_empty())
+            .ok_or(Error::MissingPwd)?;
+        Ok((ufrag.to_owned(), pwd.to_owned()))
+    }
+
     pub fn extract_fragment(&self) -> Result<Fragment, Error> {
         let group = attr(&self.session, "group").ok_or(Error::MissingBundle)?;
-        let ids: Vec<_> = group.split(' ').collect();
-        // Actual GetBundleMid accepts case-insensitive BUNDLE and >=2 items.
-        if ids.len() < 2 || !ids[0].eq_ignore_ascii_case("BUNDLE") {
-            return Err(Error::MissingBundle);
-        }
-        let mid = ids[1];
+        let mid = self.bundle_mid().ok_or(Error::MissingBundle)?;
         let lines = self
             .media
             .iter()
@@ -386,6 +413,34 @@ impl Document {
 #[cfg(test)]
 mod restart_limits {
     use super::*;
+
+    #[test]
+    fn full_sdp_uses_one_credential_pair_while_fragments_reject_conflicts() {
+        let session = "a=ice-ufrag:s\r\na=ice-pwd:sp\r\n";
+        let group = "a=group:BUNDLE 1\r\n";
+        let first = "m=audio 0 RTP/AVP 0\r\na=mid:0\r\na=ice-ufrag:a\r\na=ice-pwd:ap\r\n";
+        let second = "m=video 9 RTP/AVP 96\r\na=mid:1\r\na=ice-ufrag:b\r\na=ice-pwd:bp\r\n";
+        let pair = |s: String| Document::from_validated(&s).effective_ice_credentials();
+        assert_eq!(
+            pair(format!("{session}{group}{first}{second}")),
+            Ok(("s".into(), "sp".into()))
+        );
+        assert_eq!(
+            pair(format!("{group}{first}{second}")),
+            Ok(("b".into(), "bp".into()))
+        );
+        assert_eq!(
+            pair(format!("{first}{second}")),
+            Ok(("a".into(), "ap".into()))
+        );
+        assert_eq!(pair(format!("{group}{first}")), Err(Error::MissingUfrag));
+        assert_eq!(
+            pair(format!("a=ice-ufrag:s\r\n{first}")),
+            Err(Error::MissingPwd)
+        );
+        let fragment = Fragment::parse(&format!("{session}{second}")).unwrap();
+        assert_eq!(fragment.credentials(), Err(Error::ConflictingUfrag));
+    }
 
     #[test]
     fn only_first_matching_mid_gets_candidates_but_all_sections_change_credentials() {

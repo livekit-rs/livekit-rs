@@ -454,11 +454,8 @@ impl Owner {
                     if let Some(accepted) = self.pending_remote.remove(&got) {
                         self.remote = accepted;
                     }
-                    let fragment = Document::from_validated(&sdp)
-                        .extract_fragment()
-                        .map_err(|e| Failure::Internal(format!("local SDP fragment: {e:?}")))?;
-                    let (ufrag, _) = fragment
-                        .credentials()
+                    let (ufrag, _) = Document::from_validated(&sdp)
+                        .effective_ice_credentials()
                         .map_err(|e| Failure::Internal(format!("local ICE credentials: {e:?}")))?;
                     let answer = Answer {
                         sid: self.session.participant_sid.clone(),
@@ -482,8 +479,7 @@ impl Owner {
               Some(SessionOutput::Signal(SignalEvent::Answer{sdp,id,..}))=>{
                if let Some(accepted)=self.pending_remote.remove(&id){
                 self.remote=accepted;
-                if let Ok(fragment) = Document::from_validated(&sdp).extract_fragment()
-                    && let Ok((ufrag, _)) = fragment.credentials()
+                if let Ok((ufrag, _)) = Document::from_validated(&sdp).effective_ice_credentials()
                 {
                     self.local = Some(Answer {
                         sid: self.session.participant_sid.clone(),
@@ -528,18 +524,17 @@ impl Owner {
             });
         }
         let fragment = Fragment::parse(text).map_err(|_| Failure::InvalidFragment)?;
-        let remote = self
-            .remote
-            .extract_fragment()
-            .map_err(|e| Failure::Internal(format!("remote SDP: {e:?}")))?;
-        if fragment.media.mid != remote.media.mid {
+        let mid = self.remote.bundle_mid().ok_or_else(|| {
+            Failure::Internal("remote SDP: MissingBundle".into())
+        })?;
+        if fragment.media.mid != mid {
             return Err(Failure::MidMismatch);
         }
         let (u, p) = fragment
             .credentials()
             .map_err(|_| Failure::InvalidFragment)?;
-        let (ru, rp) = remote
-            .credentials()
+        let (ru, rp) = self.remote
+            .effective_ice_credentials()
             .map_err(|e| Failure::Internal(format!("remote ICE: {e:?}")))?;
         if (!u.is_empty() && u != ru) || (!p.is_empty() && p != rp) {
             return Err(Failure::CredentialMismatch);
