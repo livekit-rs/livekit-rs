@@ -40,20 +40,6 @@ pub async fn call(
     deadline: Option<Instant>,
 ) -> Result<Response, TwirpError> {
     let services = state.worker_services.as_deref();
-    // Without Redis the local bus still yields a non-nil ingress client, but
-    // getIngressStore returns nil: Update/Delete pass the "not connected"
-    // guard and dereference the nil store (Twirp panic recovery).
-    macro_rules! stored_backend {
-        () => {{
-            let Some(services) = services else {
-                ensure_ingress_admin(auth)?;
-                // ensurePanicResponses writes this before re-panicking; the
-                // connection is then closed (see panic_response).
-                return Ok(panic_response());
-            };
-            services
-        }};
-    }
     macro_rules! backend {
         () => {{
             let Some(services) = services else {
@@ -104,7 +90,7 @@ pub async fn call(
         }
         "UpdateIngress" => {
             let request: WireValue<pb::UpdateIngressRequest> = input(codec, body)?;
-            let services = stored_backend!();
+            let services = backend!();
             let mut options = services.call_options();
             options.deadline = deadline;
             match services.ingress.update(auth, request, options).await {
@@ -114,7 +100,7 @@ pub async fn call(
         }
         "DeleteIngress" => {
             let request: WireValue<pb::DeleteIngressRequest> = input(codec, body)?;
-            let services = stored_backend!();
+            let services = backend!();
             let mut options = services.call_options();
             options.deadline = deadline;
             match services.ingress.delete(auth, request, options).await {

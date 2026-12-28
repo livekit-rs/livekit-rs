@@ -323,15 +323,11 @@ impl IngressGateway {
             &req.participant_metadata,
         )?;
         self.client()?;
-        let store = self
-            .store
-            .as_deref()
-            .ok_or(super::failure::IngressFailure::PanicRecovery)?;
+        let store = self.store()?;
         let mut info = store.load_ingress_wire(&request.message.ingress_id).await?;
         // The info and its state live under separate keys, so the state can be gone while the info
         // remains: a concurrent DeleteIngress, or a create whose state write failed. Source substitutes
-        // an empty state here (`ingress.go:337-341`), before the reusable check, and only a missing
-        // store stays an explicit boundary.
+        // an empty state here (`ingress.go:337-341`), before the reusable check.
         let status = info
             .message
             .state
@@ -403,10 +399,7 @@ impl IngressGateway {
     ) -> Result<WireValue<pb::IngressInfo>, super::failure::IngressFailure> {
         Self::grant(auth)?;
         self.client()?;
-        let store = self
-            .store
-            .as_deref()
-            .ok_or(super::failure::IngressFailure::PanicRecovery)?;
+        let store = self.store()?;
         let mut info = store.load_ingress_wire(&request.message.ingress_id).await?;
         // The same vanished-state shape as `update`: source substitutes an empty state, which reads as
         // inactive and so skips the live-ingress call entirely (`ingress.go:435-438`).
@@ -932,32 +925,25 @@ mod tests {
         })
     }
 
-    /// A record with no state key is the shape Go substitutes for, so panic recovery is left with the
-    /// only shape it ever stood for: no store behind a live client.
     #[tokio::test]
-    async fn a_missing_store_remains_the_panic_boundary() {
+    async fn missing_store_with_local_client_returns_disconnected() {
         let node = node_with(None, Some(local_client()));
         let options = CallOptions::new(std::time::Duration::from_secs(1));
-        assert!(
-            matches!(
-                node.update(
-                    Some(&admin()),
-                    update_request_for("IN_none", "room"),
-                    options.clone()
-                )
-                .await,
-                Err(crate::workers::ingress::IngressFailure::PanicRecovery)
-            ),
-            "an update with no store must stay the panic-recovery arm"
-        );
-        assert!(
-            matches!(
-                node.delete(Some(&admin()), delete_request_for("IN_none"), options)
-                    .await,
-                Err(crate::workers::ingress::IngressFailure::PanicRecovery)
-            ),
-            "a delete with no store must stay the panic-recovery arm"
-        );
+        let update = node
+            .update(
+                Some(&admin()),
+                update_request_for("IN_none", "room"),
+                options.clone(),
+            )
+            .await;
+        let delete = node
+            .delete(Some(&admin()), delete_request_for("IN_none"), options)
+            .await;
+        for result in [update, delete] {
+            let error = rpc(result.err().expect("missing store must fail"));
+            assert_eq!(error.code, "internal");
+            assert_eq!(error.message, "ingress not connected (redis required)");
+        }
     }
 
     #[tokio::test]
