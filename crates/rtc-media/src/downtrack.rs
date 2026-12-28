@@ -584,6 +584,25 @@ impl DownTrack {
         }
     }
 
+    pub(crate) fn grant_locked(&self, grant: crate::allocator::LayerGrant, up: &UpTrack) -> bool {
+        if self.current != grant.spatial {
+            return false;
+        }
+        // Whole-layer rates are stored in the last temporal column even
+        // when the publisher has not signalled temporal layering.
+        let Some(highest) = up.max_seen_temporal else {
+            return true;
+        };
+        let current = if up.mime.eq_ignore_ascii_case("video/vp8") {
+            self.vp8_temporal
+        } else if up.svc || up.mime.eq_ignore_ascii_case("video/av1") {
+            self.svc_temporal
+        } else {
+            return true;
+        };
+        i32::from(current).min(highest) == grant.temporal.min(highest)
+    }
+
     /// Needs a keyframe from the publisher to lock onto the target.
     pub(crate) fn wants_keyframe(&self) -> bool {
         // Fixed Base.CheckSync uses requested spatial only. A temporal-only

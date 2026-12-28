@@ -391,20 +391,27 @@ pub(crate) fn recovery_distance(track: &AllocTrack, grant: LayerGrant) -> f64 {
     f64::from(distance) / f64::from(width)
 }
 
-struct ProbeCandidate {
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeCandidate {
     priority: u8,
     distance: f64,
-    payload: u64,
-    delta: i64,
+    pub payload: u64,
+    pub delta: i64,
 }
 
 /// MaxDistanceSorter ranks deficient managed tracks by priority, then distance.
 /// Select the first reachable transition without sorting or allocating a list.
-fn probe_candidate(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<ProbeCandidate> {
+pub(crate) fn probe_candidate(
+    tracks: &[AllocTrack],
+    plan: &AllocationPlan,
+    mut locked: impl FnMut(usize, LayerGrant) -> bool,
+) -> Option<ProbeCandidate> {
     let mut best: Option<ProbeCandidate> = None;
     for (index, track) in tracks.iter().enumerate() {
         let grant = plan.grant(index);
-        if !is_deficient(track, grant) {
+        // GetNextHigherTransition waits for a valid target to lock. A
+        // paused track has no target and can still probe for its base layer.
+        if !is_deficient(track, grant) || (grant.valid() && !locked(index, grant)) {
             continue;
         }
         let Some((_, next_cost)) = next_higher_cell(track, grant) else {
@@ -435,20 +442,29 @@ fn probe_candidate(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<Probe
     best
 }
 
-/// Wire budget for the same transition used to set the probe goal.
-pub(crate) fn next_probe_budget(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<u64> {
-    next_probe_payload(tracks, plan).map(|bps| bps.saturating_add(bps.div_ceil(9)))
+impl ProbeCandidate {
+    pub(crate) fn wire_budget(self) -> u64 {
+        self.payload.saturating_add(self.payload.div_ceil(9))
+    }
 }
 
+#[cfg(test)]
+/// Wire budget for the same transition used to set the probe goal.
+pub(crate) fn next_probe_budget(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<u64> {
+    probe_candidate(tracks, plan, |_, _| true).map(ProbeCandidate::wire_budget)
+}
+
+#[cfg(test)]
 pub(crate) fn next_probe_payload(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<u64> {
-    probe_candidate(tracks, plan).map(|candidate| candidate.payload)
+    probe_candidate(tracks, plan, |_, _| true).map(|candidate| candidate.payload)
 }
 
 /// `Track.GetNextHigherTransition` for the track `maybeProbeWithPadding` would
 /// pick: `Some(delta)` is upstream's `available == true` (a zero delta still
 /// probes), `None` means no higher layer is reachable and nothing is scheduled.
+#[cfg(test)]
 pub(crate) fn next_probe_transition(tracks: &[AllocTrack], plan: &AllocationPlan) -> Option<i64> {
-    probe_candidate(tracks, plan).map(|candidate| candidate.delta)
+    probe_candidate(tracks, plan, |_, _| true).map(|candidate| candidate.delta)
 }
 
 /// The spatial projection of a cost matrix: the cost of the highest measured cell, which is what
@@ -1374,6 +1390,10 @@ mod tests {
         assert_eq!(recovery_distance(&tracks[0], allocation.grant(0)), 0.0);
         tracks[0].max_seen_temporal = Some(1);
         tracks[1].max_seen_temporal = Some(0);
+        // While the screen share is still switching, the paused camera
+        // remains eligible for a base-layer probe.
+        let pending = probe_candidate(&tracks, &allocation, |_, _| false).unwrap();
+        assert_eq!((pending.delta, pending.payload), (50, 150));
         // A paused camera cannot displace a higher priority screen share.
         assert_eq!(next_probe_transition(&tracks, &allocation), Some(300));
         assert_eq!(next_probe_budget(&tracks, &allocation), Some(445));
@@ -1388,6 +1408,7 @@ mod tests {
         allocation.temporals[1] = 0;
         allocation.allocated_bps = 150;
         allocation.video_bps = 150;
+        assert!(probe_candidate(&tracks, &allocation, |_, _| false).is_none());
         assert_eq!(next_probe_transition(&tracks, &allocation), Some(450));
         assert_eq!(next_probe_budget(&tracks, &allocation), Some(667));
 

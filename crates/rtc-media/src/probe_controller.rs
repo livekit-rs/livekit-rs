@@ -96,6 +96,8 @@ pub(crate) struct ProbeController {
     can_probe: bool,
     discovery_goal: DiscoveryGoal,
     upgrade_goal: Option<u64>,
+    // No eligible transition while the current grant is still switching.
+    pub(crate) awaiting_layer: bool,
     demand_bps: u64,
     admission_hard_limit: Option<u64>,
     admitted_probe: Option<(u64, Instant)>,
@@ -133,6 +135,7 @@ impl ProbeController {
             can_probe: false,
             discovery_goal: DiscoveryGoal::NextLayer,
             upgrade_goal: None,
+            awaiting_layer: false,
             demand_bps: 0,
             admission_hard_limit: None,
             admitted_probe: None,
@@ -742,6 +745,7 @@ impl ProbeController {
         let feedback_fresh = now.saturating_duration_since(self.feedback_at) < STALE_AFTER;
         if self.can_probe
             && deficient
+            && !self.awaiting_layer
             && (feedback_fresh || all_video_paused)
             && self.probe.is_none()
             && now >= self.next_probe_at
@@ -760,6 +764,7 @@ impl ProbeController {
         let reset_bwe_to = if self.can_probe
             && self.validation.is_none()
             && deficient
+            && !self.awaiting_layer
             && reset_due
             && now >= self.reset_allowed_at
             && (all_video_paused
@@ -797,6 +802,7 @@ impl ProbeController {
         };
         let start_validation_bps = if self.can_probe
             && deficient
+            && !self.awaiting_layer
             // The native cancellation must be applied before authorizing a
             // replacement request, even when a hard cap still leaves demand.
             && !self.cancel_validation_pending
@@ -931,6 +937,21 @@ mod tests {
         );
         c.validation_started(Some(7), requested);
         (c, requested)
+    }
+
+    #[test]
+    fn pending_layer_blocks_total_demand_fallback_until_lock() {
+        let now = Instant::now();
+        let mut c = controller(now, 400_000);
+        let at = now + BASE_INTERVAL;
+        c.awaiting_layer = true;
+        let action = c.tick(at, 1_000_000, 150_000, None, true, false);
+        assert_eq!(action.start_validation_bps, None);
+        assert_eq!(c.counters.attempts, 0);
+        c.awaiting_layer = false;
+        c.set_upgrade_goal(Some(704_445));
+        let action = c.tick(at, 1_000_000, 150_000, None, true, false);
+        assert_eq!(action.start_validation_bps, Some(704_445));
     }
 
     #[test]

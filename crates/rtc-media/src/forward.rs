@@ -2286,24 +2286,6 @@ impl MediaEngine {
                 disable_unmanaged_estimation,
             )
         };
-        let payload_demand = allocator::desired_usage(&tracks);
-        let desired_wire = payload_demand.saturating_add(payload_demand.div_ceil(9));
-        if t.remote_feedback.is_none() {
-            // The vendor-facing controller mirrors that commit so its probe
-            // gates read the same authority `Transport::capacity()` returns
-            // (`streamallocator.go:1257-1277`).
-            t.probes
-                .sync_committed_capacity(t.capacity().unwrap_or_default());
-            t.probes.prepare_admission(
-                desired_wire,
-                allocator::next_probe_budget(&tracks, &plan),
-                (t.bw_override_bps > 0).then_some(t.bw_override_bps),
-                connected,
-            );
-            if let Some(snapshot) = t.rtc.bwe().snapshot() {
-                t.probes.observe_native(snapshot, now);
-            }
-        }
         if !retain_grants
             && t.has_bwe
             && let Some(remote) = &mut t.remote_feedback
@@ -2332,6 +2314,34 @@ impl MediaEngine {
                 plan = allocator::plan_for_grants(capacity, &tracks, audio_count, &grants);
             }
         }
+        let mut pending_layer = false;
+        let probe = allocator::probe_candidate(&tracks, &plan, |index, grant| {
+            let Some(d) = downs.get(video[index]) else {
+                return false;
+            };
+            let locked = ups.get(d.up).is_some_and(|up| d.grant_locked(grant, up));
+            pending_layer |= !locked;
+            locked
+        });
+        let next_layer_wire_bps = probe.map(|candidate| candidate.wire_budget());
+        let payload_demand = allocator::desired_usage(&tracks);
+        let desired_wire = payload_demand.saturating_add(payload_demand.div_ceil(9));
+        if t.remote_feedback.is_none() {
+            // The vendor-facing controller mirrors that commit so its probe
+            // gates read the same authority `Transport::capacity()` returns
+            // (`streamallocator.go:1257-1277`).
+            t.probes
+                .sync_committed_capacity(t.capacity().unwrap_or_default());
+            t.probes.prepare_admission(
+                desired_wire,
+                next_layer_wire_bps,
+                (t.bw_override_bps > 0).then_some(t.bw_override_bps),
+                connected,
+            );
+            if let Some(snapshot) = t.rtc.bwe().snapshot() {
+                t.probes.observe_native(snapshot, now);
+            }
+        }
         t.allocated_bps = plan.allocated_bps;
         t.allocation_overshoot_bps = plan.overshoot_bps;
         t.paused_video_tracks = plan
@@ -2350,7 +2360,7 @@ impl MediaEngine {
             allocated_bps=plan.allocated_bps, video_budget_bps=?plan.video_budget_bps,
             caps=?plan.caps, temporals=?plan.temporals, slots=?slot_dbg,
             deficient=t.allocator_deficient, congested,
-            next_probe_wire_bps=?allocator::next_probe_budget(&tracks, &plan),
+            next_probe_wire_bps=?next_layer_wire_bps,
             costs=?cost_dbg, ladder=?ladder_dbg, "alloc cost sample");
         let mut reacquire = Vec::new();
         if !retain_grants && tracks.len() == video.len() && !tracks.is_empty() {
@@ -2421,7 +2431,7 @@ impl MediaEngine {
                 remote.finish(&mut t.rtc, &stats, false, now);
             }
             if t.has_bwe {
-                let next = allocator::next_probe_payload(&tracks, &plan);
+                let next = probe.map(|candidate| candidate.payload);
                 remote.maybe_start(next, connected, t.bw_override_bps > 0, &mut t.rtc, now);
                 if !dirty.contains(&tid) {
                     dirty.push(tid);
@@ -2431,8 +2441,8 @@ impl MediaEngine {
             // Inverse of the allocator's 10% wire reserve, rounded up: otherwise
             // a probe could stop 10% below the capacity needed for the next layer.
             let desired = desired_wire;
-            let next_layer_wire_bps = allocator::next_probe_budget(&tracks, &plan);
             t.probes.set_upgrade_goal(next_layer_wire_bps);
+            t.probes.awaiting_layer = pending_layer && probe.is_none();
             let action = t.probes.tick(
                 now,
                 desired,
@@ -2468,7 +2478,7 @@ impl MediaEngine {
             if let Some(send_side) = &mut t.send_side {
                 send_side.note_allocation(
                     i64::try_from(plan.video_bps).unwrap_or(i64::MAX),
-                    allocator::next_probe_transition(&tracks, &plan),
+                    probe.map(|candidate| candidate.delta),
                 );
             }
             tracing::debug!(transport = %tid, native_estimate_bps = ?t.estimate_bps, capacity_bps = ?capacity, video_budget_bps = ?plan.video_budget_bps,
