@@ -1047,7 +1047,6 @@ impl RoomAllocator {
             Err(e) => return Err(e),
         };
         let mut replace_agents = !req.agents.is_empty();
-        let requested_egress = req.egress.clone();
         if !req.room_preset.is_empty() {
             let preset = self
                 .config
@@ -1057,18 +1056,11 @@ impl RoomAllocator {
                 .ok_or_else(|| CatalogError::PresetUnknown)?
                 .as_ref()
                 .ok_or(CatalogError::PresetNil)?;
-            let mut projected = crate::twirp::room_service::room_config_from_request(&req);
-            projected.inherit(preset);
-            // The Go allocator materializes an empty slice for a named
-            // preset even when its agent list is omitted.
+            apply_preset(&mut req, preset);
+            // Go materializes an empty agent slice even for an empty preset.
             replace_agents = true;
-            apply_config(&mut req, &projected);
         }
-        // roomallocator.go:95-99: the named configuration is applied first, then an
-        // impossible v1/v2 shape is rejected before anything is stored. `apply_config`
-        // re-encodes the request's own message through the v1-only core model, so the
-        // request's raw shape is what the check needs to see.
-        if let Some(egress) = requested_egress.as_ref().or(req.egress.as_ref())
+        if let Some(egress) = req.egress.as_ref()
             && let Err(reason) = crate::workers::auto_egress_policy::validate_room_egress(egress)
         {
             return Err(CatalogError::EgressShape(reason));
@@ -1179,18 +1171,38 @@ impl RoomAllocator {
         Ok(id)
     }
 }
-fn apply_config(req: &mut pb::CreateRoomRequest, c: &RoomConfig) {
-    if let Some(policy) = &c.automatic_recording {
-        req.egress = Some(crate::workers::auto_egress_policy::room_egress_out(policy));
+// Match applyNamedRoomConfiguration: an explicit egress (even empty)
+// replaces the entire preset. Keep the original protobuf through validation
+// and storage, without round-tripping credentials or v2 sources through core.
+fn apply_preset(req: &mut pb::CreateRoomRequest, c: &RoomConfig) {
+    if req.egress.is_none() {
+        req.egress = c
+            .automatic_recording
+            .as_ref()
+            .map(crate::workers::auto_egress_policy::room_egress_out);
     }
-    req.empty_timeout = c.empty_timeout_s.unwrap_or(0);
-    req.departure_timeout = c.departure_timeout_s.unwrap_or(0);
-    req.max_participants = c.max_participants.unwrap_or(0);
-    req.metadata = c.metadata.clone().unwrap_or_default();
-    req.min_playout_delay = c.min_playout_delay.unwrap_or(0);
-    req.max_playout_delay = c.max_playout_delay.unwrap_or(0);
-    req.sync_streams = c.sync_streams.unwrap_or(false);
-    if let Some(agents) = &c.agent_dispatches {
+    if req.empty_timeout == 0 {
+        req.empty_timeout = c.empty_timeout_s.unwrap_or(0);
+    }
+    if req.departure_timeout == 0 {
+        req.departure_timeout = c.departure_timeout_s.unwrap_or(0);
+    }
+    if req.max_participants == 0 {
+        req.max_participants = c.max_participants.unwrap_or(0);
+    }
+    if req.metadata.is_empty() {
+        req.metadata = c.metadata.clone().unwrap_or_default();
+    }
+    if req.min_playout_delay == 0 {
+        req.min_playout_delay = c.min_playout_delay.unwrap_or(0);
+    }
+    if req.max_playout_delay == 0 {
+        req.max_playout_delay = c.max_playout_delay.unwrap_or(0);
+    }
+    req.sync_streams |= c.sync_streams.unwrap_or(false);
+    if req.agents.is_empty()
+        && let Some(agents) = &c.agent_dispatches
+    {
         req.agents = agents
             .iter()
             .map(|a| pb::RoomAgentDispatch {
@@ -1205,6 +1217,33 @@ fn apply_config(req: &mut pb::CreateRoomRequest, c: &RoomConfig) {
             .collect();
     }
 }
+
+#[test]
+fn preset_inherits_egress_only_when_the_whole_field_is_absent() {
+    let egress = pb::RoomEgress {
+        tracks: Some(pb::AutoTrackEgress::default()),
+        ..Default::default()
+    };
+    let preset = RoomConfig {
+        automatic_recording: Some(crate::workers::auto_egress_policy::room_egress_in(&egress)),
+        empty_timeout_s: Some(45),
+        metadata: Some("preset".into()),
+        ..Default::default()
+    };
+    let mut req = pb::CreateRoomRequest {
+        egress: Some(pb::RoomEgress::default()),
+        metadata: "caller".into(),
+        ..Default::default()
+    };
+    apply_preset(&mut req, &preset);
+    assert_eq!(req.egress, Some(pb::RoomEgress::default()));
+    assert_eq!(req.metadata, "caller");
+    assert_eq!(req.empty_timeout, 45);
+    req.egress = None;
+    apply_preset(&mut req, &preset);
+    assert_eq!(req.egress, Some(egress));
+}
+
 pub fn runtime_config(room: &SharedRoom) -> RoomConfig {
     let r = &room.room.message;
     let i = room.internal.as_ref().map(|v| &v.message);
