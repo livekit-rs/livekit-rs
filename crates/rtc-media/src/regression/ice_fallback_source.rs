@@ -221,6 +221,33 @@ fn post_ice_timeout_skips_established_and_reset_transports() {
 }
 
 #[test]
+fn bundled_ice_candidates_come_only_from_the_selected_media_in_wire_order() {
+    let header = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
+    let candidate = |port| format!("a=candidate:1 1 udp 123 192.0.2.1 {port} typ host\r\n");
+    let first =
+        "m=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=inactive\r\na=rtpmap:111 opus/48000/2\r\n";
+    let second =
+        "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=sendonly\r\na=rtpmap:96 VP8/90000\r\n";
+    for (group, ports) in [
+        ("a=group:BUNDLE 1\r\n", vec![5002, 5003]),
+        ("a=group:BUNDLE 1 0\r\n", vec![5002, 5003]),
+        ("", vec![5001]),
+        ("a=group:BUNDLE 2\r\n", vec![]),
+    ] {
+        let sdp = format!(
+            "{header}{group}a=ice-ufrag:session\r\na=ice-pwd:sessionpasswordsession\r\n{}{first}{}{second}{}{}",
+            candidate(5000),
+            candidate(5001),
+            candidate(5002),
+            candidate(5003)
+        );
+        let offer = str0m::change::SdpOffer::from_sdp_string(&sdp).unwrap();
+        let actual: Vec<_> = offer.ice_candidates().map(|c| c.addr().port()).collect();
+        assert_eq!(actual, ports, "{group}");
+    }
+}
+
+#[test]
 fn bundle_tag_drives_native_and_room_ice_restart_detection() {
     let now = Instant::now();
     let mut engine = engine(now);

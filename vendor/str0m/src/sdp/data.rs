@@ -2,7 +2,6 @@
 
 use combine::EasyParser;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fmt::{self};
 use std::ops::Deref;
 
@@ -69,32 +68,29 @@ impl Sdp {
         let creds = if session_ufrag.is_some_and(|value| !value.is_empty()) {
             self.session.ice_creds()?
         } else {
-            let media = match self.bundle_mids().and_then(|mids| mids.first()) {
-                // Called before consistency checks, so a missing MID must not panic.
-                Some(tag) => self.media_lines.iter().find(|line| {
-                    line.attrs
-                        .iter()
-                        .any(|attr| matches!(attr, MediaAttribute::Mid(mid) if mid == tag))
-                }),
-                None => self.media_lines.first(),
-            }?;
-            media.ice_creds()?
+            self.ice_media()?.ice_creds()?
         };
         (!creds.ufrag.is_empty() && !creds.pass.is_empty()).then_some(creds)
     }
 
-    pub(crate) fn ice_candidates(&self) -> impl Iterator<Item = &Candidate> {
-        let mut candidates: HashSet<&Candidate> = HashSet::new();
-
-        // Session level ice candidates.
-        candidates.extend(self.session.ice_candidates());
-
-        // Ice candidates.
-        for m in &self.media_lines {
-            candidates.extend(m.ice_candidates());
+    // Pion selects one media section even with session-level credentials.
+    // This runs before consistency checks, so a missing MID must not panic.
+    fn ice_media(&self) -> Option<&MediaLine> {
+        match self.bundle_mids().and_then(|mids| mids.first()) {
+            Some(tag) => self.media_lines.iter().find(|line| {
+                line.attrs
+                    .iter()
+                    .any(|attr| matches!(attr, MediaAttribute::Mid(mid) if mid == tag))
+            }),
+            None => self.media_lines.first(),
         }
+    }
 
-        candidates.into_iter()
+    /// Remote candidates from the selected media section in SDP order.
+    pub fn ice_candidates(&self) -> impl Iterator<Item = &Candidate> {
+        self.ice_media()
+            .into_iter()
+            .flat_map(MediaLine::ice_candidates)
     }
 
     /// Get the `a=sctp-init` value from the application m-line, if present.
