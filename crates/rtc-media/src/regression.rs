@@ -290,6 +290,142 @@ fn published_mid(events: &[MediaEvent]) -> Mid {
 }
 
 #[test]
+fn publication_reoffer_retires_removed_simulcast_rid() {
+    use str0m::media::{Simulcast, SimulcastLayer};
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "video/vp8".into(),
+        fmtp_line: String::new(),
+    });
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    let mut peer = client(now);
+    let mid = published_mid(&offer(&mut engine, &mut peer, tid, now, |api| {
+        api.add_media(
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            Some("sim".into()),
+            Some(Simulcast {
+                send: vec![SimulcastLayer::new("q"), SimulcastLayer::new("f")],
+                recv: vec![],
+            }),
+        );
+    }));
+    let pt = peer
+        .writer(mid)
+        .unwrap()
+        .payload_params()
+        .find(|p| p.spec().codec == str0m::format::Codec::Vp8)
+        .unwrap()
+        .pt();
+    let receive = |engine: &mut MediaEngine, rid: &str, ssrc: u32| {
+        engine
+            .transports
+            .get_mut(&tid)
+            .unwrap()
+            .rtc
+            .direct_api()
+            .expect_stream_rx(ssrc.into(), None, mid, Some(rid.into()));
+        let header = str0m::rtp::RtpHeader {
+            ssrc: ssrc.into(),
+            payload_type: pt,
+            ..Default::default()
+        };
+        engine.handle_event(
+            tid,
+            str0m::Event::RawPacket(Box::new(str0m::rtp::RawPacket::RtpRx(header, vec![1]))),
+            now,
+        );
+    };
+    receive(&mut engine, "q", 101);
+    assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
+    offer_with_sdp(
+        &mut engine,
+        &mut peer,
+        tid,
+        now,
+        |api| {
+            api.add_channel("reoffer".into());
+        },
+        |sdp| {
+            sdp.replace("a=rid:q ", "a=rid:h ")
+                .replace("send q;f", "send h;f")
+        },
+    );
+    assert_eq!(engine.transports[&tid].remote_info[&mid].rids, ["h", "f"]);
+    assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
+    receive(&mut engine, "q", 101);
+    assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
+    receive(&mut engine, "h", 102);
+    assert_eq!(engine.transports[&tid].publication_rtp[&mid].ssrc, 102);
+}
+
+#[test]
+fn publication_reoffer_retires_only_replaced_source_before_bind() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "video/vp8".into(),
+        fmtp_line: String::new(),
+    });
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    let mut peer = client(now);
+    let mid = published_mid(&offer(&mut engine, &mut peer, tid, now, |api| {
+        api.add_media(
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            Some("same-cid".into()),
+            None,
+        );
+    }));
+    let old = peer
+        .direct_api()
+        .stream_tx_by_mid(mid, None)
+        .unwrap()
+        .ssrc();
+    let pt = peer
+        .writer(mid)
+        .unwrap()
+        .payload_params()
+        .find(|p| p.spec().codec == str0m::format::Codec::Vp8)
+        .unwrap()
+        .pt();
+    let packet = |ssrc| {
+        str0m::Event::RawPacket(Box::new(str0m::rtp::RawPacket::RtpRx(
+            str0m::rtp::RtpHeader {
+                ssrc,
+                payload_type: pt,
+                ..Default::default()
+            },
+            vec![1],
+        )))
+    };
+    engine.handle_event(tid, packet(old), now);
+    assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
+    offer(&mut engine, &mut peer, tid, now, |api| {
+        api.add_channel("unchanged".into());
+    });
+    assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
+    let new = peer.direct_api().new_ssrc();
+    peer.direct_api()
+        .reset_stream_tx(mid, None, new, None)
+        .unwrap();
+    offer(&mut engine, &mut peer, tid, now, |api| {
+        api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    });
+    let info = &engine.transports[&tid].remote_info[&mid];
+    assert_eq!(info.msid_track_id, "same-cid");
+    assert_eq!(info.primary_ssrcs.as_deref(), Some(&[*new][..]));
+    assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
+    engine.handle_event(tid, packet(old), now);
+    assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
+    engine.handle_event(tid, packet(new), now);
+    assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
+}
+
+#[test]
 fn publication_ignores_foreign_payload_before_first_video_packet() {
     let now = Instant::now();
     let mut engine = engine(now);

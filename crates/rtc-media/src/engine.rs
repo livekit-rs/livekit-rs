@@ -1759,11 +1759,7 @@ impl MediaEngine {
         let Some(info) = t.remote_info.get(&mid) else {
             return;
         };
-        if info
-            .primary_ssrcs
-            .as_ref()
-            .is_some_and(|sources| !sources.contains(&*header.ssrc))
-        {
+        if !info.accepts_source(*header.ssrc, receiver.map(|(rid, _, _)| rid)) {
             // A native stream's MID can survive a publication replacement.
             // Only the current declared source can complete that publication.
             return;
@@ -1778,6 +1774,7 @@ impl MediaEngine {
             mid,
             crate::transport::PublicationRtp {
                 cid,
+                ssrc: *header.ssrc,
                 mime: mime.to_owned(),
                 payload_type: *header.payload_type,
                 receiver,

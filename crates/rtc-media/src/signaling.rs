@@ -716,6 +716,14 @@ impl MediaEngine {
                     {
                         receive_epoch_resets.push(s.mid);
                     }
+                    // A re-offer can replace the receiver without changing either
+                    // MID or CID. Never replay its predecessor on a late BindTrack.
+                    if t.publication_rtp.get(&s.mid).is_some_and(|proof| {
+                        proof.cid != info.msid_track_id
+                            || !info.accepts_source(proof.ssrc, proof.receiver.map(|r| r.0))
+                    }) {
+                        t.publication_rtp.remove(&s.mid);
+                    }
                     t.remote_info.insert(s.mid, info);
                 } else {
                     not_receiving.push(s.mid);

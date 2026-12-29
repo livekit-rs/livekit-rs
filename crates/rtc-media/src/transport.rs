@@ -80,11 +80,22 @@ pub(crate) struct RemoteInfo {
     pub primary_ssrcs: Option<Vec<u32>>,
 }
 
+impl RemoteInfo {
+    /// A native stream can outlive the SDP source that created it.
+    pub(crate) fn accepts_source(&self, ssrc: u32, rid: Option<str0m::media::Rid>) -> bool {
+        if let Some(sources) = &self.primary_ssrcs {
+            return sources.contains(&ssrc);
+        }
+        self.rids.is_empty() || rid.is_some_and(|r| self.rids.iter().any(|id| id == &*r))
+    }
+}
+
 /// First authenticated native primary receiver, retained for late BindTrack.
 /// CID guards cached replay, but is not packet-level generation proof for RID
 /// sources reusing a MID without a declared SSRC allowlist.
 pub(crate) struct PublicationRtp {
     pub cid: String,
+    pub ssrc: u32,
     pub mime: String,
     pub payload_type: u8,
     pub receiver: Option<(str0m::media::Rid, u32, u32)>,
