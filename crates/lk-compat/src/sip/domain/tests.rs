@@ -286,7 +286,7 @@ fn number_and_address_matching_preserve_permissive_source_edges() {
         "host",
         &["192.0.2.0/24".into()]
     ));
-    assert!(match_address_masks(
+    assert!(!match_address_masks(
         "2001:db8::1%eth0",
         "host",
         &["2001:db8::1%eth0".into()]
@@ -736,4 +736,31 @@ fn a_uri_the_trunk_already_stores_stays_editable() {
         Ok(())
     );
     assert!(validate_inbound_numbers_no_uri(&["Alice6r@example.com".into()], &[stored]).is_err());
+}
+
+#[test]
+fn address_masks_match_ip_rules_only_against_the_source() {
+    for mask in [
+        "192.0.2.1",
+        "192.0.2.0/24",
+        "[2001:db8::1]",
+        "[2001:db8::]/64",
+    ] {
+        assert!(!match_address_masks("198.51.100.1", mask, &[mask.into()]));
+    }
+    assert!(match_address_masks(
+        "2001:db8::a",
+        "",
+        &["[2001:db8::]/64".into()]
+    ));
+    assert!(!match_address_masks(
+        "2001:db9::a",
+        "",
+        &["[2001:db8::]/64".into()]
+    ));
+    assert!(match_address_masks(
+        "192.0.2.1",
+        "carrier.example",
+        &["198.51.100.2".into(), "carrier.example".into()]
+    ));
 }

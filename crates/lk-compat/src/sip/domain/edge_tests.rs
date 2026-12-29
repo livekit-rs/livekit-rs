@@ -23,7 +23,13 @@ fn fixed_go_quote_and_network_parser_edges() {
                     v["host"].as_str().unwrap(),
                     &masks
                 ),
-                r["matches"].as_bool().unwrap(),
+                // Replayed with protocol 74479d5d92ba. Prefix.Contains excludes
+                // zoned sources and parseIPMask now accepts bracketed literals.
+                match name {
+                    "network-7" | "network-8" => false,
+                    "network-11" => true,
+                    _ => r["matches"].as_bool().unwrap(),
+                },
                 "{name}"
             );
         }

@@ -60,41 +60,49 @@ pub(super) fn prefix_bits(bits: &str, ip: IpAddr) -> Option<u8> {
     (bits <= if ip.is_ipv4() { 32 } else { 128 }).then_some(bits)
 }
 
-fn match_ip_mask(ip: IpAddr, zone: Option<&str>, mask: &str) -> bool {
-    if let Some((base, bits)) = mask.split_once('/') {
-        if zone.is_some() {
-            return false;
+// An IP rule is authoritative even when the source does not match. Only
+// non-IP entries may match the caller-supplied From host.
+fn parse_ip_mask(mask: &str) -> Option<(IpAddr, u8)> {
+    let (addr, bits) = mask
+        .split_once('/')
+        .map_or((mask, None), |(a, b)| (a, Some(b)));
+    let addr = addr
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(addr);
+    let (base, zone) = parsed_ip(addr)?;
+    let width = match bits {
+        Some(_) if zone.is_some() => return None,
+        Some(bits) => prefix_bits(bits, base)?,
+        None if base.is_ipv4() => 32,
+        None => 128,
+    };
+    Some((base, width))
+}
+
+fn prefix_contains(base: IpAddr, width: u8, ip: IpAddr) -> bool {
+    match (base, ip) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            (u32::from(a) ^ u32::from(b)).leading_zeros() >= u32::from(width)
         }
-        let Some((base, None)) = parsed_ip(base) else {
-            return false;
-        };
-        let Some(n) = prefix_bits(bits, base) else {
-            return false;
-        };
-        match (ip, base) {
-            (IpAddr::V4(ip), IpAddr::V4(base)) if n <= 32 => {
-                let mask = if n == 0 { 0 } else { u32::MAX << (32 - n) };
-                u32::from(ip) & mask == u32::from(base) & mask
-            }
-            (IpAddr::V6(ip), IpAddr::V6(base)) if n <= 128 => {
-                let mask = if n == 0 { 0 } else { u128::MAX << (128 - n) };
-                u128::from(ip) & mask == u128::from(base) & mask
-            }
-            _ => false,
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            (u128::from(a) ^ u128::from(b)).leading_zeros() >= u32::from(width)
         }
-    } else {
-        parsed_ip(mask).is_some_and(|(other, other_zone)| ip == other && zone == other_zone)
+        _ => false,
     }
 }
+
 pub fn match_address_masks(address: &str, host: &str, masks: &[String]) -> bool {
     let Some((ip, zone)) = parsed_ip(address) else {
         return true;
     };
-    let valid: Vec<_> = masks.iter().filter(|m| valid_mask(m)).collect();
-    valid.is_empty()
-        || valid
-            .into_iter()
-            .any(|m| m == host || match_ip_mask(ip, zone, m))
+    let mut valid = masks.iter().filter(|m| valid_mask(m)).peekable();
+    valid.peek().is_none()
+        || valid.any(|mask| match parse_ip_mask(mask) {
+            // netip.Prefix.Contains never accepts a zoned source.
+            Some((base, width)) => zone.is_none() && prefix_contains(base, width, ip),
+            None => mask == host,
+        })
 }
 fn id(value: &str) -> &str {
     if value.is_empty() { "<new>" } else { value }
