@@ -1615,6 +1615,11 @@ fn offered_flexfec(section: &str) -> Vec<FlexFecOffer> {
     };
     let mut out = Vec::new();
     for pt in m_line.split_whitespace().skip(3) {
+        // RTP has a seven-bit PT. A zero repair PT leaves the peer's
+        // LiveKit decoder unconfigured even if the rtpmap names FlexFEC.
+        if !matches!(pt.parse::<u8>(), Ok(1..=127)) {
+            continue;
+        }
         let mapped = lines.iter().any(|l| {
             rtpmap_body(l).is_some_and(|(cand, name, clock, channels)| {
                 cand == pt
@@ -1665,10 +1670,7 @@ pub(crate) fn video_flexfec_pts(sdp: &str) -> Vec<(String, u8)> {
         let Some(mid) = section_mid(section) else {
             continue;
         };
-        if let Some(pt) = offered_flexfec(section)
-            .into_iter()
-            .find_map(|o| o.pt.parse::<u8>().ok())
-        {
+        if let Some(pt) = section_flexfec_pt(section) {
             out.push((mid.to_string(), pt));
         }
     }
@@ -1978,11 +1980,7 @@ fn repair_source_lines(section: &str, media: u32, repair: u32) -> Option<Vec<Str
 /// `a=rtpmap` list (`pkg/sfu/downtrack_fec.go:33-41`), so this is the answer's own fact rather than
 /// a re-read of the offer.
 fn section_flexfec_pt(section: &str) -> Option<u8> {
-    section.lines().find_map(|l| {
-        let (pt, name, _, _) = rtpmap_body(l)?;
-        name.eq_ignore_ascii_case("flexfec-03")
-            .then(|| pt.parse().ok())?
-    })
+    offered_flexfec(section).first()?.pt.parse().ok()
 }
 
 /// Declare a repair stream on a **single-PC answer** section, i.e. what pion does for a server-side
@@ -2006,11 +2004,14 @@ pub(crate) fn answer_fec_send(
     if section_kind(section) != Some("video") || section_direction(section) != Some("sendonly") {
         return None;
     }
+    // A retained answer mapping is not proof of a current negotiation.
+    // Go binds the first negotiated repair codec on this transceiver.
+    let pt = section_flexfec_pt(offered)?;
     let with_codec = match section_flexfec_pt(section) {
-        Some(_) => section.to_owned(),
+        Some(existing) if existing == pt => section.to_owned(),
+        Some(_) => return None,
         None => negotiate_flexfec(section, offered)?,
     };
-    let pt = section_flexfec_pt(&with_codec)?;
     let media = send_section_ssrc(&with_codec)?;
     let used = section_ssrcs(&with_codec);
     let repair = match declared {
@@ -2194,6 +2195,27 @@ mod fec_answer_send_tests {
 
     const FLEXFEC_IN_OFFER: &str =
         "a=rtpmap:53 flexfec-03/90000\r\na=fmtp:53 repair-window=10000000\r\n";
+
+    #[test]
+    fn retained_flexfec_mapping_requires_a_matching_current_offer() {
+        let offer = recv_offer(FLEXFEC_IN_OFFER);
+        let retained = negotiate_flexfec(&send_answer(), &offer).unwrap();
+        assert!(answer_fec_send(&retained, &offer, None, || 7000).is_some());
+        for changed in [
+            recv_offer(""),
+            offer.replace("53", "54"),
+            offer.replace("flexfec-03/90000", "flexfec-03/45000"),
+        ] {
+            assert!(answer_fec_send(&retained, &changed, None, || 7000).is_none());
+        }
+        let unlisted = retained.replace(" 53 ", " ");
+        assert!(answer_fec_send(&unlisted, &offer, None, || 7000).is_none());
+        for pt in ["0", "128", "255"] {
+            let invalid = offer.replace("53", pt);
+            assert!(video_flexfec_pts(&invalid).is_empty());
+            assert!(answer_fec_send(&send_answer(), &invalid, None, || 7000).is_none());
+        }
+    }
 
     #[test]
     fn a_single_pc_answer_declares_a_repair_stream_on_the_offered_type() {
@@ -2612,11 +2634,7 @@ pub(crate) fn fec_flows(sdp: &str, consolidated: bool) -> Vec<FecFlowDecl> {
         if groups.is_empty() {
             continue;
         }
-        let Some(payload_type) = offered_flexfec(section)
-            .first()
-            .and_then(|o| o.pt.parse::<u8>().ok())
-            .filter(|pt| (1..=127).contains(pt))
-        else {
+        let Some(payload_type) = section_flexfec_pt(section) else {
             continue;
         };
         let mutable_ext_ids = fec_mutable_ids(section, consolidated);
