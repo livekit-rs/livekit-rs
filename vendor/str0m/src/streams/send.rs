@@ -217,6 +217,8 @@ pub struct StreamTx {
     /// Audio defaults to not being paced.
     unpaced: Option<bool>,
 
+    /// Origin of the logical subscription millisecond retransmission clock.
+    nack_epoch: Option<Instant>,
     /// Receiver-policy counters are explicitly enabled, independent of native RTX behavior.
     remote_feedback: Option<crate::remote_feedback::RemoteFeedbackMeter>,
     remote_feedback_rtt: Duration,
@@ -493,6 +495,7 @@ impl StreamTx {
             unpaced: None,
             pending_nacks: VecDeque::new(),
             resends: VecDeque::new(),
+            nack_epoch: None,
             remote_feedback: None,
             remote_feedback_rtt: Duration::from_millis(70),
             remote_feedback_generation: 0,
@@ -566,10 +569,22 @@ impl StreamTx {
             .sent_at_position(seq, position, bytes, primary, padding, now);
     }
 
+    /// Start the downstream sequencer clock at logical subscription bind.
+    /// Keep the feedback meter lazy until there is actual sender activity.
+    pub fn bind_nack_clock(&mut self, now: Instant) {
+        self.nack_epoch = Some(now);
+        if let Some(meter) = &mut self.remote_feedback {
+            meter.epoch = Some(now);
+        }
+    }
+
     fn output_meter(&mut self) -> &mut crate::remote_feedback::RemoteFeedbackMeter {
         let capacity = self.rtx_cache.capacity();
         let meter = self.remote_feedback.get_or_insert_with(|| {
-            crate::remote_feedback::RemoteFeedbackMeter::new(self.midrid.mid(), capacity)
+            let mut meter =
+                crate::remote_feedback::RemoteFeedbackMeter::new(self.midrid.mid(), capacity);
+            meter.epoch = self.nack_epoch;
+            meter
         });
         meter.stats.generation = self.remote_feedback_generation;
         meter.stats.ssrc = *self.ssrc;
@@ -2315,6 +2330,7 @@ impl StreamTx {
         self.debug_primary = Default::default();
         self.set_nack_throttled(false);
         self.rtx_max_spatial = None;
+        self.nack_epoch = None;
         self.reset_remote_feedback_meter();
     }
 
@@ -2752,6 +2768,41 @@ mod test {
         let repairs: Vec<_> = stream.resends.iter().map(|r| *r.seq_no).collect();
         assert_eq!(repairs, [65535, 65536]);
         assert_eq!(*stream.rtx_cache.last_cached_seq_no().unwrap(), 65536);
+    }
+
+    #[test]
+    fn nack_clock_uses_bind_time_across_receiver_flush_and_rebind() {
+        let start = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("vid"), None),
+            false,
+            1200,
+        );
+        stream.bind_nack_clock(start);
+        assert!(stream.remote_feedback.is_none());
+        for seq in 1..=2 {
+            let base = start + Duration::from_secs(seq);
+            let source = base + Duration::from_micros(900);
+            stream.observe_remote_output(seq, 1000, true, false, source);
+            let meter = stream.remote_feedback.as_mut().unwrap();
+            // 100.1 ms since output, but 101 whole bind-relative ticks.
+            let at = base + Duration::from_millis(101);
+            let rtt = Duration::from_millis(70);
+            assert_eq!(meter.reserve_nack(seq, rtt, source, at), Some(false));
+            stream.flush_receiver_restart_history();
+        }
+        stream.retire_subscription();
+        let rebound = start + Duration::from_micros(3_000_900);
+        stream.bind_nack_clock(rebound);
+        stream.observe_remote_output(3, 1000, true, false, rebound);
+        let meter = stream.remote_feedback.as_mut().unwrap();
+        let at = rebound + Duration::from_micros(100_100);
+        assert_eq!(
+            meter.reserve_nack(3, Duration::from_millis(70), rebound, at),
+            None
+        );
     }
 
     #[test]

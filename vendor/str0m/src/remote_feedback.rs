@@ -94,7 +94,7 @@ impl PrimaryWindow {
 pub(crate) struct RemoteFeedbackMeter {
     pub stats: RemoteFeedbackStats,
     primary: PrimaryWindow,
-    epoch: Option<Instant>,
+    pub(crate) epoch: Option<Instant>,
     sent: EvictingBuffer<Entry>,
 }
 impl RemoteFeedbackMeter {
@@ -129,7 +129,7 @@ impl RemoteFeedbackMeter {
         }
     }
     pub fn reset_history(&mut self, capacity: usize) {
-        self.epoch = None;
+        // Go sequencer.flush clears packet history but preserves startTime.
         if self.sent.max_size() == capacity.max(1) {
             self.sent.clear();
         } else {
@@ -195,7 +195,7 @@ impl RemoteFeedbackMeter {
             return None;
         }
         // Go sequencer.getRefTime truncates each timestamp before subtraction.
-        // Anchor the sans-I/O clock at the first primary output of this history.
+        // Standalone senders without a bind time fall back to first primary output.
         let epoch = self.epoch?;
         let tick = |at: Instant| {
             if at >= epoch {

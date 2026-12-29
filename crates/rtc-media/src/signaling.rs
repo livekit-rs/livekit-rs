@@ -1344,6 +1344,7 @@ impl MediaEngine {
                 self.cfg.rtc.packet_buffer_size_audio
             };
             stream.set_rtx_cache(size.max(1), std::time::Duration::MAX, None);
+            stream.bind_nack_clock(now);
             // Go builds the retransmit budget once per down track, keyed by media kind
             // (`pkg/sfu/downtrack.go:414`); a non-positive `max_ratio` leaves it unbounded.
             let budget = if d.is_video() {
