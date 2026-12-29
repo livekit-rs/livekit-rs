@@ -209,7 +209,7 @@ pub struct StreamTx {
     remote_feedback_rtt: Duration,
     remote_feedback_generation: u64,
     /// Raw requests waiting for the next retransmission batch.
-    pending_nacks: VecDeque<SeqNo>,
+    pending_nacks: VecDeque<u16>,
     /// Scheduled resends due to NACK or spurious padding.
     resends: VecDeque<Resend>,
 
@@ -1684,12 +1684,7 @@ impl StreamTx {
         if self.nack_throttled {
             return;
         }
-        // Turning NackEntry into SeqNo we need to know a SeqNo "close by" to lengthen the 16 bit
-        // sequence number into the 64 bit we have in SeqNo.
-        let Some(last) = self.rtx_cache.last_cached_seq_no() else {
-            return;
-        };
-        for seq_no in entries.flat_map(|n| n.into_iter(last)) {
+        for seq_no in entries.flat_map(NackEntry::wire_sequences) {
             if self.pending_nacks.len() == MAX_PENDING_NACKS {
                 self.pending_nacks.pop_front();
             }
@@ -1703,7 +1698,21 @@ impl StreamTx {
         if self.pending_nacks.is_empty() || !self.resends.is_empty() {
             return;
         }
-        for seq_no in self.pending_nacks.drain(..) {
+        // Go resolves the wire PID against the sequencer head when draining
+        // the batch. Padding can advance that head without evicting media.
+        let Some(head) = self.rtx_cache.last_cached_seq_no() else {
+            self.pending_nacks.clear();
+            return;
+        };
+        for pid in self.pending_nacks.drain(..) {
+            let distance = (*head as u16).wrapping_sub(pid);
+            if distance > 1 << 15 {
+                continue;
+            }
+            let Some(extended) = head.checked_sub(u64::from(distance)) else {
+                continue;
+            };
+            let seq_no = SeqNo::from(extended);
             let Some(position) = self.rtx_cache.media_position(*seq_no) else {
                 continue;
             };
@@ -2577,6 +2586,35 @@ mod test {
             stream.remote_feedback_stats().unwrap().last_output_at,
             Some(sent)
         );
+    }
+
+    #[test]
+    fn nack_half_range_uses_the_head_at_batch_processing() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(42.into(), None, MidRid("vid".into(), None), false, 1200);
+        stream.set_rtx_cache(2, Duration::MAX, None);
+        let seq = 65535u64;
+        stream.write_rtp(
+            RtpWrite::new(96.into(), seq.into(), 90_000, now, vec![0x10u8; 100]).nackable(true),
+        );
+        stream.send_queue.handle_timeout(now);
+        let packet = stream.send_queue.pop(now).unwrap();
+        stream.rtx_cache.cache_sent_packet(packet, now);
+        let nack = || [NackEntry { pid: 65535, blp: 0 }].into_iter();
+        stream.enqueue_nacks(nack());
+        for sn in seq + 1..=seq + 32768 {
+            stream.rtx_cache.exclude_primary_padding(sn);
+        }
+        let later = now + Duration::from_millis(101);
+        stream.prepare_nacks(later);
+        assert_eq!(*stream.resends.pop_front().unwrap().seq_no, seq);
+        // At exactly half a cycle the wire PID still names the old packet.
+        stream.handle_nack(nack(), later);
+        assert_eq!(*stream.resends.pop_front().unwrap().seq_no, seq);
+        stream.enqueue_nacks(nack());
+        stream.rtx_cache.exclude_primary_padding(seq + 32769);
+        stream.prepare_nacks(later);
+        assert!(stream.resends.is_empty());
     }
 
     #[test]

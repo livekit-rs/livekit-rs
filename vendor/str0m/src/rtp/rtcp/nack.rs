@@ -97,33 +97,21 @@ impl NackEntry {
     ///
     /// The given sequence number is used to interpret ROC.
     pub fn into_iter(self, seq_no: SeqNo) -> impl Iterator<Item = SeqNo> {
-        NackEntryIterator(self, 0, seq_no)
+        self.wire_sequences()
+            .map(move |sn| extend_u16(Some(*seq_no), sn).into())
     }
-}
 
-pub struct NackEntryIterator(NackEntry, u16, SeqNo);
-
-impl Iterator for NackEntryIterator {
-    type Item = SeqNo;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let seq_16 = if self.1 == 0 {
-            self.1 += 1;
-            self.0.pid
-        } else {
-            loop {
-                if self.1 >= 17 {
-                    return None;
-                }
-                let i = self.1 - 1;
-                self.1 += 1;
-                if 1 << i & self.0.blp > 0 {
-                    break self.0.pid.wrapping_add(self.1 - 1);
-                }
+    /// Expand PID and the set BLP bits without choosing a rollover cycle.
+    pub(crate) fn wire_sequences(self) -> impl Iterator<Item = u16> {
+        let mut bits = self.blp;
+        std::iter::once(self.pid).chain(std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
             }
-        };
-        let l = extend_u16(Some(*self.2), seq_16);
-        Some(l.into())
+            let offset = bits.trailing_zeros() as u16 + 1;
+            bits &= bits - 1;
+            Some(self.pid.wrapping_add(offset))
+        }))
     }
 }
 
