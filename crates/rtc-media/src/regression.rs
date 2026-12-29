@@ -11163,8 +11163,10 @@ fn three_layer_srtp_quality_and_padding(
         }
         if independent_padding && tick == 1720 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            // One byte above three estimated 275-byte padding packets.
+            let bytes = if primary_padding { 826 } else { 1100 };
             rtc.direct_api()
-                .request_receiver_probe(1100, Duration::from_millis(100), now, None)
+                .request_receiver_probe(bytes, Duration::from_millis(100), now, None)
                 .expect("recent media probe");
         }
         if independent_padding && !primary_padding && tick == 1710 {
@@ -11212,7 +11214,7 @@ fn three_layer_srtp_quality_and_padding(
             assert_eq!(previous.status, str0m::PaddingStatus::Completed);
             assert_eq!(previous.sent_packets, 4);
             rtc.direct_api()
-                .request_receiver_probe(1100, Duration::from_millis(100), now, Some(mid))
+                .request_receiver_probe(826, Duration::from_millis(100), now, Some(mid))
                 .unwrap();
             // Restart between probe selection and the first SRTP write.
             rtc.direct_api()

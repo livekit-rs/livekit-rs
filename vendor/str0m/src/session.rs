@@ -475,6 +475,11 @@ impl Session {
         // Go handleSignalSendProbe passes only unsent bytes to the next
         // eligible downtrack. Never revisit a sender in the same batch.
         let mut batch = self.remote_padding.replay.take().unwrap();
+        if batch.remaining == 0 {
+            // The old sender covered the byte demand before losing eligibility.
+            self.remote_padding.stop(crate::PaddingStatus::Completed);
+            return None;
+        }
         batch.exhausted.push(batch.source);
         let Some(owner) = self.select_padding_source_where(None, true, |ssrc| {
             !batch.exhausted.contains(&ssrc)

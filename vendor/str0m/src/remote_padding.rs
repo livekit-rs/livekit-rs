@@ -258,7 +258,9 @@ impl PaddingExecutor {
         } else {
             None
         };
-        if self.replay.as_ref().is_some_and(|r| r.remaining == 0)
+        // Go WritePaddingRTP fixes the packet count before adding RTP
+        // extensions. Larger headers must not end a padding pass early.
+        if (self.packet_limit.is_none() && self.replay.as_ref().is_some_and(|r| r.remaining == 0))
             || self.packet_limit == Some(o.sent_packets)
             || o.max_protected_bytes - o.sent_protected_bytes < bound as u64
         {
