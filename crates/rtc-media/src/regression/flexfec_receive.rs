@@ -127,6 +127,7 @@ enum Fill {
     ReassignedRepair,
     FreshAfterReassign,
     RestartedMedia,
+    RejectedCodec,
     /// The packet reaches the SFU late on the media stream itself. Same wire loss, same fill, and
     /// in the reference the only case that clears the loss in the publisher's reception report.
     LateMedia,
@@ -361,7 +362,13 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
                 engine.transports.get_mut(&tid).unwrap().rtc.direct_api()
                     .restart_receive_traffic(mid_media);
             }
-            engine.note_fec_pairs(tid, &text, gate);
+            if fill == Fill::RejectedCodec {
+                let rejected = text.replace("flexfec-03/90000", "flexfec-03/45000");
+                engine.note_fec_pairs(tid, &rejected, gate);
+                assert_eq!(engine.transports[&tid].fec_pairs[&repair_ssrc], media_ssrc);
+            } else {
+                engine.note_fec_pairs(tid, &text, gate);
+            }
             let mut members: Vec<Vec<u8>> = media_wire
                 .iter()
                 .map(|raw| {
@@ -443,7 +450,7 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
     assert!(registered, "the publication must register its RTP");
     match fill {
         Fill::Repair | Fill::OverlappingRepairs | Fill::ReassignedRepair
-        | Fill::FreshAfterReassign | Fill::RestartedMedia => {
+        | Fill::FreshAfterReassign | Fill::RestartedMedia | Fill::RejectedCodec => {
             assert!(repair_sent, "the publisher must have queued its repair");
         }
         Fill::LateMedia => {
@@ -477,6 +484,14 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
         rr_seen,
         rr_final,
     }
+}
+
+#[test]
+fn fec_rebind_rejects_repairs_when_the_redeclared_codec_is_not_accepted() {
+    let hit = recovery_case(true, Fill::RejectedCodec);
+    assert_eq!(hit.flows_declared, 1);
+    assert_eq!(hit.repairs_fed, 0);
+    assert_eq!(hit.recovered, 0);
 }
 
 #[test]

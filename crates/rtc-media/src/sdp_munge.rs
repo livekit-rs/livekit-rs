@@ -2615,6 +2615,7 @@ pub(crate) fn fec_flows(sdp: &str, consolidated: bool) -> Vec<FecFlowDecl> {
         let Some(payload_type) = offered_flexfec(section)
             .first()
             .and_then(|o| o.pt.parse::<u8>().ok())
+            .filter(|pt| (1..=127).contains(pt))
         else {
             continue;
         };
@@ -2760,6 +2761,10 @@ a=ssrc-group:FEC-FR 1 2\r\n";
             "{TWCC}a=rtpmap:119 flexfec-03/45000\r\na=ssrc-group:FEC-FR 5 6\r\n"
         ));
         assert_eq!(fec_flows(&wrong_rate, true), Vec::new());
+        // Go uses zero as the unconfigured decoder payload type.
+        let zero = publisher_section("a=rtpmap:119 flexfec-03/90000\r\na=ssrc-group:FEC-FR 5 6\r\n")
+            .replace("119", "0");
+        assert!(fec_flows(&zero, true).is_empty());
         // A group with no flexfec mapping in its section at all is equally inert.
         let bare = publisher_section(&format!("{TWCC}a=ssrc-group:FEC-FR 5 6\r\n"));
         assert_eq!(fec_flows(&bare, true), Vec::new());

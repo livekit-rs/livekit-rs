@@ -1650,7 +1650,8 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
         };
-        for (fec, base) in sdp_munge::fec_fr_pairs(sdp) {
+        let pairs = sdp_munge::fec_fr_pairs(sdp);
+        for &(fec, base) in &pairs {
             // A repair SSRC moving away ends its decoder's recovery window.
             // Moving back must not resurrect packets from before the move.
             if let Some(old) = t.fec_pairs.insert(fec, base)
@@ -1662,7 +1663,21 @@ impl MediaEngine {
         }
         if t.role() != PcRole::Subscriber {
             let consolidated = t.role() == PcRole::Single;
-            for flow in sdp_munge::fec_flows(sdp, consolidated) {
+            let flows = sdp_munge::fec_flows(sdp, consolidated);
+            let accepted: std::collections::HashSet<_> =
+                flows.iter().map(|flow| (flow.repair, flow.media)).collect();
+            // An explicit pair without a usable repair codec is recorded but
+            // cannot inherit a previously negotiated decoder or packet route.
+            for (repair, media) in pairs {
+                if t.fec_pairs.get(&repair) != Some(&media) || accepted.contains(&(repair, media)) {
+                    continue;
+                }
+                t.rtc.clear_fec_pair(repair.into());
+                if t.fec_flows.get(&media).is_some_and(|flow| flow.cfg().repair == repair) {
+                    t.fec_flows.remove(&media);
+                }
+            }
+            for flow in flows {
                 if t.fec_pairs.get(&flow.repair) != Some(&flow.media) {
                     continue;
                 }

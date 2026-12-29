@@ -113,6 +113,15 @@ impl FecIngress {
         }
     }
 
+    pub(crate) fn remove(&mut self, repair: Ssrc) {
+        if let Some(old) = self.pairs.remove(&repair)
+            && !self.pairs.values().any(|other| other.media == old.media)
+        {
+            self.protected.remove(&old.media);
+            self.inputs.retain(|input| input.ssrc() != old.media);
+        }
+    }
+
     /// The pair whose repair SSRC is `ssrc`, provided the packet carries the declared repair
     /// payload type. Go rejects a different payload type on the paired stream and leaves the
     /// packet unhandled (`pkg/sfu/buffer/buffer_base.go:1162-1166`).

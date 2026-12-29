@@ -1560,6 +1560,11 @@ impl Rtc {
         });
     }
 
+    /// Stop routing a redeclared repair SSRC that has no usable payload type.
+    pub fn clear_fec_pair(&mut self, repair: Ssrc) {
+        self.session.fec.remove(repair);
+    }
+
     /// Drain the authenticated repair and protected-media packets, plus the restart markers,
     /// that the declared FlexFEC flows produced since the last call.
     pub fn take_fec_inputs(&mut self) -> Vec<FecInput> {
