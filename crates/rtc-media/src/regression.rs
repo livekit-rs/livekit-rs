@@ -4896,6 +4896,33 @@ fn cooperative_unmute_does_not_displace_an_active_subscription() {
 }
 
 #[test]
+fn flush_after_unpublish_does_not_block_a_surviving_video_grant() {
+    use str0m::media::{Frequency, MediaTime};
+    let now = Instant::now();
+    let (mut engine, tid, first, mut peer, _) = peer_stats_connected_fixture(now);
+    let live = add_managed_track(&mut engine, &mut peer, tid, now, "TR_live".into(), 400_000);
+    let down = engine.downs.get_mut(first).unwrap();
+    down.out_time(MediaTime::new(90_000, Frequency::NINETY_KHZ), now);
+    down.media_sent(96.into(), 96.into());
+    let sid = down.spec.track_sid.clone();
+    engine.unpublish(&sid, now);
+    let closing = engine.downs.get(first).unwrap();
+    assert!(closing.close_deadline.is_some());
+    assert!(engine.downs.get(live).unwrap().last_grant.valid());
+
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.bw_override_bps = 1;
+    engine.allocate_transport(tid, now);
+    assert!(engine.downs.get(live).unwrap().bw_paused);
+    assert_eq!(engine.transports[&tid].paused_video_tracks, 1);
+    engine.transports.get_mut(&tid).unwrap().bw_override_bps = 800_000;
+    engine.allocate_transport(tid, now);
+    assert!(engine.downs.get(live).unwrap().last_grant.valid());
+    assert!(engine.downs.get(first).unwrap().close_deadline.is_some());
+}
+
+#[test]
 fn cooperative_resume_commits_peer_offers_only_when_sufficient() {
     for (requested, expected) in [(500_000, (-1, 2)), (300_000, (0, 0))] {
         let now = Instant::now();

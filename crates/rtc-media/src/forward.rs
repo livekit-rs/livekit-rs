@@ -36,7 +36,7 @@ pub(crate) fn feedback_video_usage(
 ) -> u64 {
     let tid = t.id();
     downs.iter()
-        .filter(|(_, d)| d.transport == Some(tid) && d.is_video() && d.negotiated)
+        .filter(|(_, d)| d.transport == Some(tid) && d.is_video() && d.negotiated && d.close_deadline.is_none())
         .map(|(_, d)| {
             let grant = d.last_grant;
             let Some(up) = ups.get(d.up).filter(|_| grant.valid()) else {
@@ -376,22 +376,28 @@ impl MediaEngine {
     }
 
     pub(crate) fn flush_down(&mut self, di: usize, disable_blank_video: bool, now: Instant) -> bool {
-        self.downs.get_mut(di).is_some_and(|d| {
-            if d.close_deadline.is_some() {
-                return true;
+        let Some(d) = self.downs.get_mut(di) else { return false };
+        if d.close_deadline.is_some() {
+            return true;
+        }
+        if d.is_video() {
+            let supported = self.ups.get(d.up).is_some_and(|up| {
+                up.mime.eq_ignore_ascii_case("video/vp8")
+                    || up.mime.eq_ignore_ascii_case("video/h264")
+            });
+            if disable_blank_video || !supported {
+                return false;
             }
-            if d.is_video() {
-                let supported = self.ups.get(d.up).is_some_and(|up| {
-                    up.mime.eq_ignore_ascii_case("video/vp8")
-                        || up.mime.eq_ignore_ascii_case("video/h264")
-                });
-                if disable_blank_video || !supported {
-                    return false;
-                }
-            }
-            crate::forward::downtrack_writable(d, &self.transports)
-                && d.begin_decoder_flush(now)
-        })
+        }
+        if !downtrack_writable(d, &self.transports) || !d.begin_decoder_flush(now) {
+            return false;
+        }
+        // Only the sender survives for blank frames. Remove its demand now,
+        // preserving other subscriptions as Go RemoveTrack/AdjustState does.
+        if let Some(tid) = d.transport {
+            self.update_transport_allocation(tid, now, AllocationPass::Retain);
+        }
+        true
     }
 
     pub(crate) fn remove_down(&mut self, di: usize, now: Instant) {
@@ -2935,12 +2941,12 @@ impl MediaEngine {
         }
         let video: Vec<usize> = downs
             .iter()
-            .filter(|(_, d)| d.transport == Some(tid) && d.is_video() && d.negotiated)
+            .filter(|(_, d)| d.transport == Some(tid) && d.is_video() && d.negotiated && d.close_deadline.is_none())
             .map(|(i, _)| i)
             .collect();
         let audio_count = downs
             .iter()
-            .filter(|(_, d)| d.transport == Some(tid) && !d.is_video())
+            .filter(|(_, d)| d.transport == Some(tid) && !d.is_video() && d.close_deadline.is_none())
             .count() as u64;
         let active = video
             .iter()
