@@ -20,6 +20,9 @@ impl MediaEngine {
             return;
         };
         d.reset_report_source(Some(stream.reset_receiver_report_source()));
+        if let Some(owner) = &mut t.send_side {
+            owner.bind_feedback(mid, *stream.ssrc(), stream.rtx().map(|ssrc| *ssrc));
+        }
         if d.is_video()
             && let Some(limits) = t.spec.effective_playout_delay(self.cfg.playout_delay)
             && let Some(up) = self.ups.get(d.up)
@@ -34,6 +37,9 @@ impl MediaEngine {
         if let (Some(tid), Some(mid)) = (d.transport, d.mid)
             && let Some(t) = self.transports.get_mut(&tid)
         {
+            if let Some(owner) = &mut t.send_side {
+                owner.unbind_feedback(mid);
+            }
             let mut direct = t.rtc.direct_api();
             if let Some(stream) = direct.stream_tx_by_mid(mid, None) {
                 stream.reset_receiver_report_source();

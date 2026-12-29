@@ -61,7 +61,8 @@
 //!   harness (`oracle_input`, `#[cfg(test)]`) remains the consumer that
 //!   executes every one of them.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use str0m::media::Mid;
 use std::time::{Duration, Instant};
 
 use rtc_core::config::{CongestionControl, PolicyDuration, SendSidePacer};
@@ -515,12 +516,8 @@ pub(crate) struct SendSideBwe {
     /// `#[cfg(test)]` parity harness starts a cluster without the prober.
     // no shipped caller yet: the `#[cfg(test)]` oracle replay executes it; C74-e wires the pacer/prober/allocator consumer
     next_cluster_id: ProbeClusterId,
-    /// The accepted `MediaSSRC` set. Upstream dispatches a report only to the
-    /// downtrack whose `ssrc`/`ssrcRTx` it names, so a report for a stream this
-    /// transport never emitted reaches no BWE at all. The set grows from the
-    /// sends, which is the only SSRC knowledge this mode has: the remote
-    /// feedback meter that would list SSRCs per m-line is deliberately off here.
-    media_ssrcs: HashSet<u32>,
+    /// DownTrack.handleRTCP and handleRTCPRTX route TWCC only while bound.
+    media_ssrcs: HashMap<u32, Mid>,
     retired: bool,
     origin: Instant,
     // no shipped caller yet: the `#[cfg(test)]` oracle replay executes it; C74-e wires the pacer/prober/allocator consumer
@@ -557,7 +554,7 @@ impl SendSideBwe {
             next_higher_delta_bps: 0,
             expected_usage_bps: 0,
             next_cluster_id: PROBE_CLUSTER_ID_INVALID,
-            media_ssrcs: HashSet::new(),
+            media_ssrcs: HashMap::new(),
             retired: false,
             origin: now,
             pacer,
@@ -589,6 +586,18 @@ impl SendSideBwe {
         stats
     }
 
+    pub(crate) fn bind_feedback(&mut self, mid: Mid, primary: u32, repair: Option<u32>) {
+        self.unbind_feedback(mid);
+        self.media_ssrcs.insert(primary, mid);
+        if let Some(ssrc) = repair {
+            self.media_ssrcs.insert(ssrc, mid);
+        }
+    }
+
+    pub(crate) fn unbind_feedback(&mut self, mid: Mid) {
+        self.media_ssrcs.retain(|_, owner| *owner != mid);
+    }
+
     /// The one authenticated input boundary. Everything a malformed later
     /// packet could have touched stays untouched, because the compound is
     /// parsed before any packet is delivered.
@@ -609,7 +618,6 @@ impl SendSideBwe {
     /// `patchRTPHeaderExtensions` for one actual datagram.
     fn record_sent(&mut self, packet: SendSidePacket) -> Result<Outcome, InputError> {
         self.stats.sent_packets = self.stats.sent_packets.wrapping_add(1);
-        self.media_ssrcs.insert(packet.ssrc);
 
         // Upstream records the estimator first and the observer second, but the
         // observer call sits outside the transport-wide gate, so it happens for
@@ -702,7 +710,7 @@ impl SendSideBwe {
             match feedback {
                 CompoundFeedback::Twcc(twcc) => {
                     self.stats.twcc_reports = self.stats.twcc_reports.wrapping_add(1);
-                    if !self.media_ssrcs.contains(&twcc.media_ssrc) {
+                    if !self.media_ssrcs.contains_key(&twcc.media_ssrc) {
                         self.stats.twcc_unknown_ssrc = self.stats.twcc_unknown_ssrc.wrapping_add(1);
                         continue;
                     }
@@ -1499,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_for_an_ssrc_this_transport_never_sent_is_not_delivered() {
+    fn a_report_for_an_unbound_ssrc_is_not_delivered() {
         let now = Instant::now();
         let mut bwe = owner(now);
         // A delivered report always opens a group, so the group count is the
@@ -1514,8 +1522,9 @@ mod tests {
         assert_eq!((stats.report_datagrams, stats.twcc_reports), (1, 1));
         assert_eq!(stats.twcc_unknown_ssrc, 1);
         assert_eq!(bwe.detector_stats().0, 0, "the detector saw nothing");
-        // The same report for an SSRC this transport emitted is delivered.
-        bwe.handle(sent(now, 999, 1, 1_200)).unwrap();
+        // A bound repair SSRC can carry feedback for a primary send.
+        bwe.bind_feedback("v".into(), 4, Some(999));
+        bwe.handle(sent(now, 4, 1, 1_200)).unwrap();
         bwe.handle(SendSideFeedback::Report {
             at: now,
             packet: unknown,
@@ -1532,6 +1541,7 @@ mod tests {
         let now = Instant::now();
         let mut bwe = owner(now);
         bwe.handle(sent(now, 4, 1, 1_200)).unwrap();
+        bwe.bind_feedback("v".into(), 4, None);
         let good = twcc_datagram(4, 1, 2);
         let mut compound = good.clone();
         // A second packet that claims more bytes than the datagram holds.

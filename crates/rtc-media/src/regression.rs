@@ -3362,6 +3362,45 @@ fn whole_request_proof(
 
 const SEND_SIDE_SSRC: u32 = 600;
 
+#[test]
+fn native_twcc_dispatch_retires_primary_and_repair_with_downtrack() {
+    let now = Instant::now();
+    let (mut engine, tid, di) = peer_stats_allocation_fixture(now);
+    let mid = engine.downs.get(di).unwrap().mid.unwrap();
+    let t = engine.transports.get_mut(&tid).unwrap();
+    let mut api = t.rtc.direct_api();
+    let tx = api.stream_tx_by_mid(mid, None).unwrap();
+    let primary = *tx.ssrc();
+    let repair = tx.rtx().map(|ssrc| *ssrc);
+    let report = |ssrc: u32| {
+        let mut packet = send_side_twcc(1, 1000, &[0, 250]);
+        packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        str0m::SendSideFeedback::Report { at: now, packet }
+    };
+    let unknown = |e: &MediaEngine| {
+        e.transports[&tid].send_side.as_ref().unwrap().stats().twcc_unknown_ssrc
+    };
+    let mut sources = vec![primary];
+    sources.extend(repair);
+    for &ssrc in &sources {
+        let str0m::SendSideFeedback::Sent(mut sent) = send_side_sent(now, 1) else { unreachable!() };
+        sent.ssrc = ssrc;
+        engine.on_native_input(tid, str0m::SendSideFeedback::Sent(sent));
+        engine.on_native_input(tid, report(ssrc));
+    }
+    assert_eq!(unknown(&engine), 0);
+    engine.remove_down(di, now);
+    for &ssrc in &sources {
+        engine.on_native_input(tid, report(ssrc));
+    }
+    assert_eq!(unknown(&engine), sources.len() as u64);
+}
+
+fn bind_replay_ssrc(engine: &mut MediaEngine, tid: TransportId) {
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.send_side.as_mut().unwrap().bind_feedback("replay".into(), SEND_SIDE_SSRC, None);
+}
+
 fn send_side_sent(at: Instant, sequence: u16) -> str0m::SendSideFeedback {
     str0m::SendSideFeedback::Sent(str0m::SendSidePacket {
         at,
@@ -3448,6 +3487,7 @@ fn drive_esmj30x_group(
     start: Instant,
     group: u16,
 ) -> Instant {
+    bind_replay_ssrc(engine, tid);
     let at = |us: u64| start + Duration::from_micros(1_000_000_000 + us);
     // (first send time, report time, TWCC start sequence, reference time, per-packet delta)
     let (first_us, report_us, base, reference_time, drift_us) = if group == 0 {
@@ -4993,6 +5033,7 @@ fn send_side_twcc_reports_are_the_allocation_authority_for_the_stream_allocator(
     // from `start`, so every event is offset by the same 1000 s. Without that
     // offset the TWCC reference time would not sit at the same distance from the
     // send clock as it does in the fixed Go run.
+    bind_replay_ssrc(&mut engine, tid);
     let at = |us: u64| start + Duration::from_micros(1_000_000_000 + us);
     // The authority starts cold: Go gives `committedChannelCapacity` no
     // initializer (`streamallocator.go:234`) and `MinChannelCapacity` defaults to
