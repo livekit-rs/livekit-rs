@@ -130,11 +130,11 @@ pub(crate) fn join_params(start: &pb::StartSession) -> Result<JoinParams, RpcErr
         room_config: decoded.room_config,
         expires_at: start.token_expires_at.max(0),
     };
+    // ParticipantInitFromStartSession falls back only when CreateRoom is absent.
     let room = start
         .create_room
         .as_ref()
         .map(|r| r.name.as_str())
-        .filter(|r| !r.is_empty())
         .unwrap_or(&start.room_name);
     Ok(JoinParams {
         room: RoomKey::new(ProjectId::local(), room),

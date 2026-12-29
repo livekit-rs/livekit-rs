@@ -697,15 +697,14 @@ async fn owner_session(
         ));
     };
     let session_started_at = tokio::time::Instant::now().into_std();
-    let prepared =
-        control
-            .prepare_signal_room(start.create_room.clone().unwrap_or_else(|| {
-                pb::CreateRoomRequest {
-                    name: start.room_name.clone(),
-                    ..Default::default()
-                }
-            }))
-            .await;
+    // Use the same room for owner selection, join and the admission ledger.
+    // The legacy StartSession.room_name may be absent or stale.
+    let room = params.room.name.0.clone();
+    let create = start.create_room.unwrap_or_else(|| pb::CreateRoomRequest {
+        name: room.clone(),
+        ..Default::default()
+    });
+    let prepared = control.prepare_signal_room(create).await;
     if let Err(error) = prepared {
         state.manager.record_rtc_init();
         state.manager.record_rtc_canceled(
@@ -770,7 +769,7 @@ async fn owner_session(
     let admission =
         state
             .routing_events
-            .wait_participant_admitted(&start.room_name, &identity.0, &sid.0);
+            .wait_participant_admitted(&room, &identity.0, &sid.0);
     tokio::pin!(admission);
     let mut input_admitted = false;
     // Hold only the initial Join until its own real topic/store attempt.

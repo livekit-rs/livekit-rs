@@ -761,11 +761,22 @@ async fn verify_relay_resume_inventory(signal: &ClusterSignal, room: &str) {
     params.client.version = "1.6.3".into();
     params.capabilities = crate::profile::capabilities(&params.client);
     let SignalConnection::Remote(mut initial) =
-        signal.connect(params.clone(), vec![]).await.unwrap()
+        signal
+            .connect_attempts(params.clone(), 1, true, |params| {
+                let mut start = codec::start_session(params, vec![])?;
+                // Modern relay senders can omit the legacy room_name.
+                start.room_name.clear();
+                Ok(start)
+            })
+            .await
+            .unwrap()
     else {
         panic!("expected remote owner")
     };
-    let first = initial.incoming.recv().await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), initial.incoming.recv())
+        .await
+        .expect("owner must admit against CreateRoom.name")
+        .expect("missing initial join");
     let Some(pb::signal_response::Message::Join(joined)) =
         pb::SignalResponse::decode(first.as_slice())
             .unwrap()
@@ -814,4 +825,15 @@ async fn verify_relay_resume_inventory(signal: &ClusterSignal, room: &str) {
     assert_eq!(leave.action, pb::leave_request::Action::Reconnect as i32);
     resumed.close().await;
     initial.close().await;
+}
+
+#[test]
+fn start_session_uses_legacy_room_only_without_a_create_request() {
+    let mut start = codec::start_session(&join("owner-room", "alice"), vec![]).unwrap();
+    start.room_name = "legacy".into();
+    assert_eq!(codec::join_params(&start).unwrap().room.name.0, "owner-room");
+    start.create_room.as_mut().unwrap().name.clear();
+    assert_eq!(codec::join_params(&start).unwrap().room.name.0, "");
+    start.create_room = None;
+    assert_eq!(codec::join_params(&start).unwrap().room.name.0, "legacy");
 }
