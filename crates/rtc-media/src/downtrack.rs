@@ -479,7 +479,15 @@ impl DownTrack {
             } else {
                 self.subscriber_temporal_limit
             };
-        Self::codec_temporal_limit(up, limit.min(self.alloc_temporal_cap))
+        // Go SetMaxTemporal changes the preference, not the forwarding
+        // target. A cooperative no-op may retain a grant that matched the
+        // previous preference, leaving alloc_temporal_cap unrestricted.
+        let target = if !self.allow_opportunistic_start && grant.valid() {
+            limit.min(grant.temporal as u8)
+        } else {
+            limit
+        };
+        Self::codec_temporal_limit(up, target.min(self.alloc_temporal_cap))
     }
 
     /// UpdateTrackSettings with 100 ms debounce, immediate on disabled→enabled.

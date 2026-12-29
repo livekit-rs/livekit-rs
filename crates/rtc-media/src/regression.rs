@@ -4289,6 +4289,44 @@ fn cooperative_dry_feed_only_releases_a_pending_target() {
 }
 
 #[test]
+fn cooperative_fps_increase_waits_for_a_new_temporal_grant() {
+    let now = Instant::now();
+    let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);
+    let b = add_managed_track(&mut e, &mut peer, tid, now, "TR_other_camera".into(), 800_000);
+    measured_fps_limit(&mut e, a);
+    e.downs.get_mut(a).unwrap().settings.fps = 8;
+    e.on_settings_applied(a, now);
+    let at = now + Duration::from_secs(1);
+    for di in [a, b] {
+        let up = e.ups.get_mut(e.downs.get(di).unwrap().up).unwrap();
+        up.configure_bitrate_reports(Default::default());
+        for temporal in 0..3 {
+            up.record_bitrate_bytes(0, temporal, 25_000, now);
+        }
+        up.advance_bitrate_reports(at);
+    }
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 600_000;
+    e.allocate_transport(tid, at);
+    assert!(e.transports[&tid].allocator_deficient);
+    let down = e.downs.get_mut(a).unwrap();
+    assert_eq!(down.subscriber_temporal_limit, 0);
+    down.settings.fps = 15;
+    e.on_settings_applied(a, at);
+    let down = e.downs.get(a).unwrap();
+    assert_eq!(down.subscriber_temporal_limit, 1);
+    assert_eq!(down.last_grant.temporal, 0);
+    assert_eq!(down.forwarded_temporal_limit(e.ups.get(down.up).unwrap()), 0);
+
+    e.transports.get_mut(&tid).unwrap().committed_channel_capacity_bps = 1_000_000;
+    e.allocate_transport(tid, at);
+    let down = e.downs.get(a).unwrap();
+    assert_eq!(down.last_grant.temporal, 1);
+    assert_eq!(down.forwarded_temporal_limit(e.ups.get(down.up).unwrap()), 1);
+}
+
+#[test]
 fn cooperative_bind_uses_weighted_offer_on_connected_transport() {
     let now = Instant::now();
     let (mut e, tid, active, mut peer, _) = peer_stats_connected_fixture(now);
