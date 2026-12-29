@@ -231,6 +231,25 @@ pub struct PliThrottle {
     pub high: Duration,
 }
 
+impl PliThrottle {
+    // Outside Go's signed nanosecond range. Negative durations disable
+    // throttling, whereas zero leaves the receiver buffer default intact.
+    pub const DISABLED: Duration = Duration::MAX;
+
+    pub fn buffer_interval(&self, layer: usize) -> Duration {
+        let configured = match layer {
+            0 => self.low,
+            2 => self.high,
+            _ => self.mid,
+        };
+        match configured {
+            Duration::ZERO => Duration::from_millis(500),
+            Self::DISABLED => Duration::ZERO,
+            duration => duration,
+        }
+    }
+}
+
 /// Feedback-estimate source, independent of whether allocation control is enabled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FeedbackMode {

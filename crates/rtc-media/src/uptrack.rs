@@ -1448,11 +1448,7 @@ impl UpTrack {
         } else {
             spatial.clamp(0, 2) as usize
         };
-        let limit = match i {
-            0 => throttle.low,
-            1 => throttle.mid,
-            _ => throttle.high,
-        };
+        let limit = throttle.buffer_interval(i);
         let s = &mut self.stats[i];
         if s.last_pli
             .is_some_and(|t| now.saturating_duration_since(t) < limit)
@@ -1942,6 +1938,26 @@ mod svc_tests {
             Some(None)
         );
     }
+    #[test]
+    fn zero_pli_throttle_keeps_buffer_default_per_encoding() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.svc = false;
+        let throttle = PliThrottle {
+            low: Duration::ZERO,
+            mid: Duration::from_millis(80),
+            high: Duration::ZERO,
+        };
+        for layer in [0, 1, 2] {
+            assert!(up.pli_allowed(layer, &throttle, now).is_some());
+            let ms = if layer == 1 { 80 } else { 500 };
+            let deadline = now + Duration::from_millis(ms);
+            let early = deadline - Duration::from_nanos(1);
+            assert!(up.pli_allowed(layer, &throttle, early).is_none());
+            assert!(up.pli_allowed(layer, &throttle, deadline).is_some());
+        }
+    }
+
     #[test]
     fn bitrate_availability_tracks_zero_crossings_not_rate_jitter() {
         let now = Instant::now();

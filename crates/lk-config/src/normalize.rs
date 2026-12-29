@@ -22,6 +22,14 @@ use crate::official::{Config, RoomConfiguration};
 
 use rtc_core::config::{PolicyDuration, SendSidePacer};
 
+fn pli_interval(value: crate::duration::GoDuration) -> Duration {
+    if value.nanos() < 0 {
+        PliThrottle::DISABLED
+    } else {
+        value.to_std()
+    }
+}
+
 fn project_stream_allocator_config(
     c: &crate::official::StreamAllocatorConfig,
 ) -> rtc_core::config::StreamAllocatorConfig {
@@ -665,9 +673,9 @@ pub(crate) fn to_server_config(
         packet_buffer_size_audio: pba.max(0) as usize,
         rtx_budget: project_rtx_budget_config(&r.rtx_budget),
         pli_throttle: PliThrottle {
-            low: r.pli_throttle.low_quality.to_std(),
-            mid: r.pli_throttle.mid_quality.to_std(),
-            high: r.pli_throttle.high_quality.to_std(),
+            low: pli_interval(r.pli_throttle.low_quality),
+            mid: pli_interval(r.pli_throttle.mid_quality),
+            high: pli_interval(r.pli_throttle.high_quality),
         },
         congestion_control: project_congestion_control(&r.congestion_control)?,
         // `pkg/rtc/config.go:150-152,225`: the two legs stay independent here; the per-PC

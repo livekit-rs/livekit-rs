@@ -731,6 +731,10 @@ fn rtc_pli_throttle_parent_projects_three_distinct_durations() {
     );
     assert_eq!(cfg.pli_throttle.mid, Duration::ZERO);
     assert_eq!(cfg.pli_throttle.high, Duration::ZERO);
+    assert_eq!(cfg.pli_throttle.buffer_interval(2), Duration::from_millis(500));
+    let yaml = "rtc:\n  pli_throttle:\n    low_quality: -1ms\n";
+    let negative = rtc(&["--config-body", yaml], &Env::default());
+    assert_eq!(negative.pli_throttle.buffer_interval(0), Duration::ZERO);
     let bad = std::panic::catch_unwind(|| {
         rtc(
             &[
