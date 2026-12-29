@@ -3023,6 +3023,16 @@ impl MediaEngine {
                 let grant = plan.grant(k);
                 // Hold and budgeted grants must not start on an unpriced RID.
                 d.allow_opportunistic_start = !hold && (capacity.is_none() || tracks[k].exempt);
+                // A bitrate report can change the desired layer even when the
+                // grant stays put. Account for temporal as well as spatial loss.
+                if grant.valid() || !allocator::is_deficient(&tracks[k], grant) {
+                    let distance = if d.pub_muted || tracks[k].max_spatial < 0 {
+                        0.0
+                    } else {
+                        allocator::recovery_distance(&tracks[k], grant)
+                    };
+                    d.scorer.add_layer_distance(distance, now);
+                }
                 // Go AllocateNextHigher updates lastAllocation only on a
                 // successful transition. Live rates still price the whole
                 // plan, but cannot replace an untouched track's fallback.
@@ -3225,17 +3235,6 @@ impl MediaEngine {
         for (_, d) in downs.iter_mut() {
             if !d.negotiated {
                 continue;
-            }
-            if d.is_video()
-                && d.current >= 0
-                && let Some(u) = ups.get(d.up)
-            {
-                let avail = u.available(now);
-                let best = (0..=d.max_spatial.min(MAX_SPATIAL))
-                    .rev()
-                    .find(|s| avail[*s as usize])
-                    .unwrap_or(d.current);
-                d.scorer.add_layer_distance(best - d.current);
             }
             let s = d.scorer.update(now);
             merge(&d.spec.subscriber, s);

@@ -49,7 +49,8 @@ pub(crate) struct Scorer {
     // a stats event landed in the current window: without one there is no window to score
     sampled: bool,
     layer_distance_sum: f64,
-    layer_samples: u32,
+    layer_duration: Duration,
+    last_layer: Option<(Instant, f64)>,
     last_packet_at: Option<Instant>,
     last_rtcp_at: Option<Instant>,
     unmuted_at: Option<Instant>,
@@ -72,7 +73,8 @@ impl Scorer {
             lost: 0.0,
             sampled: false,
             layer_distance_sum: 0.0,
-            layer_samples: 0,
+            layer_duration: Duration::ZERO,
+            last_layer: None,
             last_packet_at: None,
             last_rtcp_at: None,
             unmuted_at: None,
@@ -104,10 +106,16 @@ impl Scorer {
         self.last_rtcp_at = Some(now);
     }
 
-    /// Down tracks: how many spatial layers below the wanted one we forward.
-    pub(crate) fn add_layer_distance(&mut self, distance: i32) {
-        self.layer_distance_sum += distance.max(0) as f64;
-        self.layer_samples += 1;
+    // Like Go TimedAggregator, charge the previous grant until the transition.
+    pub(crate) fn add_layer_distance(&mut self, distance: f64, now: Instant) {
+        if let Some((at, previous)) = self.last_layer {
+            let Some(elapsed) = now.checked_duration_since(at) else {
+                return;
+            };
+            self.layer_distance_sum += previous * elapsed.as_secs_f64();
+            self.layer_duration += elapsed;
+        }
+        self.last_layer = Some((now, distance.max(0.0)));
     }
 
     pub(crate) fn set_muted(&mut self, muted: bool, now: Instant) {
@@ -125,7 +133,8 @@ impl Scorer {
     pub(crate) fn set_layer_muted(&mut self, muted: bool) {
         if muted && !self.layer_muted {
             self.layer_distance_sum = 0.0;
-            self.layer_samples = 0;
+            self.layer_duration = Duration::ZERO;
+            self.last_layer = None;
             self.score = MAX_SCORE;
         }
         self.layer_muted = muted;
@@ -135,7 +144,8 @@ impl Scorer {
     pub(crate) fn set_paused(&mut self, paused: bool) {
         if paused && !self.paused {
             self.layer_distance_sum = 0.0;
-            self.layer_samples = 0;
+            self.layer_duration = Duration::ZERO;
+            self.last_layer = None;
             self.score = MIN_SCORE;
         }
         self.paused = paused;
@@ -188,8 +198,12 @@ impl Scorer {
         }
         let packets = std::mem::take(&mut self.packets);
         let lost = std::mem::take(&mut self.lost);
+        // Carry the current grant across windows, even without a new allocation.
+        if let Some((_, distance)) = self.last_layer {
+            self.add_layer_distance(distance, now);
+        }
         let dist_sum = std::mem::take(&mut self.layer_distance_sum);
-        let dist_n = std::mem::take(&mut self.layer_samples);
+        let seconds = std::mem::take(&mut self.layer_duration).as_secs_f64();
         self.sampled = false;
         // Go requires more than half a window of unmuted media.
         if self.muted
@@ -213,8 +227,8 @@ impl Scorer {
         }
         let loss_pct = lost * 100.0 / packets as f64;
         let packet_score = (MAX_SCORE - loss_pct * weight).max(0.0);
-        let layer_score = if dist_n > 0 {
-            (MAX_SCORE - (dist_sum / dist_n as f64) * DISTANCE_WEIGHT).clamp(0.0, MAX_SCORE)
+        let layer_score = if seconds > 0.0 {
+            (MAX_SCORE - (dist_sum / seconds) * DISTANCE_WEIGHT).clamp(0.0, MAX_SCORE)
         } else {
             MAX_SCORE
         };
@@ -396,7 +410,7 @@ mod tests {
     fn pause_discards_previous_layer_deficit() {
         let mut s = Scorer::new("video/VP8");
         let t = Instant::now();
-        s.add_layer_distance(3);
+        s.add_layer_distance(3.0, t - QUALITY_WINDOW);
         s.set_paused(true);
         s.set_paused(false);
         s.add_sample(100, Some(0.0), t);
@@ -417,12 +431,28 @@ mod tests {
     }
 
     #[test]
+    fn layer_distance_weights_temporal_deficits_by_duration() {
+        let mut s = Scorer::new("video/VP8");
+        let t = Instant::now();
+        s.add_layer_distance(0.5, t);
+        s.add_layer_distance(0.5, t + Duration::from_secs(1));
+        s.add_layer_distance(-1.0, t + Duration::from_secs(4));
+        s.add_sample(500, None, t + QUALITY_WINDOW);
+        // Four seconds half a layer down, one second overshooting.
+        assert!((s.update(t + QUALITY_WINDOW) - 88.8).abs() < 1e-6);
+        s.add_sample(500, None, t + 2 * QUALITY_WINDOW);
+        assert!((s.update(t + 2 * QUALITY_WINDOW) - 93.28).abs() < 1e-6);
+    }
+
+    #[test]
     fn layer_distance_costs_a_level() {
         let t0 = Instant::now();
         let mut s = Scorer::new("video/VP8");
         s.add_sample(500, Some(0.0), t0);
-        s.add_layer_distance(1);
+        s.add_layer_distance(1.0, t0 - QUALITY_WINDOW);
         let v = s.update(t0);
         assert!((v - (0.8 * 65.0 + 0.2 * 100.0)).abs() < 1e-6, "{v}");
+        s.add_sample(500, Some(0.0), t0 + QUALITY_WINDOW);
+        assert!((s.update(t0 + QUALITY_WINDOW) - 66.4).abs() < 1e-6);
     }
 }
