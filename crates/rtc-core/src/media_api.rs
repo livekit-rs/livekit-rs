@@ -84,7 +84,8 @@ pub struct TransportSpec {
     pub participant: ParticipantSid,
     pub role: PcRole,
     pub ice_lite: bool,
-    /// Subscriber-primary dual PC: server creates `_reliable`/`_lossy` channels.
+    /// Server creates in-band channels on a primary subscriber PC or
+    /// fixed negotiated streams on a protocol 18+ consolidated PC.
     pub server_data_channels: bool,
     /// Independent raw data-track SCTP channel authorization.
     pub enable_data_tracks: bool,

@@ -1474,6 +1474,27 @@ fn join_response_is_first_and_shows_joining() {
 }
 
 #[test]
+fn single_pc_negotiated_channels_require_protocol_18_and_regular_signaling() {
+    for (protocol, one_shot, expected) in [(17, false, false), (18, false, true), (20, true, false)]
+    {
+        let (mut room, now) = room();
+        let mut request = params("alice", protocol, true);
+        request.capabilities.one_shot = one_shot;
+        room.join(request, now).unwrap();
+        let effects = room.take_effects();
+        let spec = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Media(MediaCommand::CreateTransport(spec)) => Some(spec),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(spec.role, PcRole::Single);
+        assert_eq!(spec.server_data_channels, expected);
+    }
+}
+
+#[test]
 fn single_pc_is_never_subscriber_primary() {
     let (mut room, now) = room();
     let joined = room.join(params("alice", 16, true), now).unwrap();

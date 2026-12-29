@@ -1020,6 +1020,22 @@ fn single_pc_g711_recovers_dropped_srtp_on_primary_ssrc() {
 }
 
 fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
+    single_pc_channel_mode(data_track, nack_loss, audio_pt, None);
+}
+
+#[test]
+fn single_pc_negotiated_channels_exchange_encrypted_data_without_dcep() {
+    for id in [100, 101, 102] {
+        single_pc_channel_mode(id == 102, false, 111, Some(id));
+    }
+}
+
+fn single_pc_channel_mode(
+    data_track: bool,
+    nack_loss: bool,
+    audio_pt: u8,
+    negotiated: Option<u16>,
+) {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::TrackSettings;
@@ -1054,7 +1070,23 @@ fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
     }
     let packets = PacketQueue::default();
     engine.out = Box::new(packets.clone());
-    let tid = transport(&mut engine, PcRole::Single, start);
+    let tid = TransportId::next();
+    let mut spec = transport_spec(tid, PcRole::Single);
+    spec.server_data_channels = negotiated.is_some();
+    let lossy = negotiated == Some(101);
+    let packet_kind = if lossy {
+        DataKind::Lossy
+    } else {
+        DataKind::Reliable
+    };
+    let expected_label = if data_track {
+        "_data_track"
+    } else if lossy {
+        "_lossy"
+    } else {
+        "_reliable"
+    };
+    engine.create_transport(spec, IceCredentials::random(), vec![], start);
     let server_addr: std::net::SocketAddr = "127.0.0.1:9001".parse().unwrap();
     let client_addr: std::net::SocketAddr = "127.0.0.1:9002".parse().unwrap();
     let t = engine.transports.get_mut(&tid).unwrap();
@@ -1090,14 +1122,10 @@ fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
         change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
         channel_id = Some(
             change.add_channel_with_config(str0m::channel::ChannelConfig {
-                label: if data_track {
-                    "_data_track"
-                } else {
-                    "_reliable"
-                }
-                .into(),
-                ordered: !data_track,
-                reliability: if data_track {
+                label: expected_label.into(),
+                negotiated,
+                ordered: !data_track && !lossy,
+                reliability: if data_track || lossy {
                     str0m::channel::Reliability::MaxRetransmits { retransmits: 0 }
                 } else {
                     str0m::channel::Reliability::Reliable
@@ -1290,15 +1318,8 @@ fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
                 ..
             } = ev
             {
-                assert_eq!(kind, DataKind::Reliable);
-                assert_eq!(
-                    label,
-                    if data_track {
-                        "_data_track"
-                    } else {
-                        "_reliable"
-                    }
-                );
+                assert_eq!(kind, packet_kind);
+                assert_eq!(label, expected_label);
                 assert_eq!(payload.as_slice(), b"reliable-upstream");
                 got_server_data = true;
             }
@@ -1309,7 +1330,7 @@ fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
             } else {
                 engine.send_data(
                     &ParticipantSid::from("PA_test"),
-                    DataKind::Reliable,
+                    packet_kind,
                     b"reliable-downstream",
                 );
             }

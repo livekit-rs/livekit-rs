@@ -386,6 +386,36 @@ impl MediaEngine {
                 }
             }
         }
+        if role == PcRole::Single && t.spec.server_data_channels && !t.spec.one_shot {
+            use crate::transport::{LABEL_DATA_TRACK, LABEL_LOSSY, LABEL_RELIABLE};
+            use str0m::channel::{ChannelConfig, Reliability};
+
+            // NegotiatedDataChannelID in livekit_rtc.proto. No DCEP or
+            // server offer: the client supplies the SCTP m-line.
+            for (stream, label) in [
+                (100, LABEL_RELIABLE),
+                (101, LABEL_LOSSY),
+                (102, LABEL_DATA_TRACK),
+            ] {
+                if label == LABEL_DATA_TRACK && !t.spec.enable_data_tracks {
+                    continue;
+                }
+                let ordered = label == LABEL_RELIABLE;
+                let id = t.rtc.direct_api().create_data_channel(ChannelConfig {
+                    label: label.into(),
+                    negotiated: Some(stream),
+                    ordered,
+                    reliability: if ordered {
+                        Reliability::Reliable
+                    } else {
+                        Reliability::MaxRetransmits { retransmits: 0 }
+                    },
+                    ..Default::default()
+                });
+                t.local_channel_ids.push(id);
+            }
+            t.channels_created = true;
+        }
         if let Some(previous) = self.transports.insert(tid, t) {
             self.retired_media_traffic += previous.rtc.media_traffic_stats();
             self.retired_fec += previous.fec_counters();

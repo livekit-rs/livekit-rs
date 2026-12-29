@@ -246,7 +246,10 @@ impl Room {
                 participant: sid.clone(),
                 role: *role,
                 ice_lite,
-                server_data_channels: *role == PcRole::Subscriber && subscriber_primary,
+                server_data_channels: (*role == PcRole::Subscriber && subscriber_primary)
+                    || (*role == PcRole::Single
+                        && params.client.protocol > 17
+                        && !params.capabilities.one_shot),
                 enable_data_tracks: self.policy.enable_data_tracks,
                 primary: *id == primary,
                 client_supports_red: supports_red,
