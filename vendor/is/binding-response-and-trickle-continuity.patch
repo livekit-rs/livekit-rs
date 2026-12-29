@@ -1,0 +1,253 @@
+--- a/src/agent.rs
++++ b/src/agent.rs
+@@ -881,4 +881,6 @@
+                 v.foundation() == REMOTE_PEER_REFLEXIVE_TEMP_FOUNDATION
+                     && v.kind() == CandidateKind::PeerReflexive
++                    && c.kind() != CandidateKind::PeerReflexive
++                    && v.proto() == c.proto()
+                     && v.addr() == c.addr()
+             });
+@@ -970,4 +972,10 @@
+-
++
+                     if redundant {
++                        // Trickle can replace a peer-reflexive remote in place.
++                        // Like Pion replaceRemoteInPairs, retain priority, the
++                        // selected ID and outstanding checks for this tuple.
++                        if check.local_idx() == *local_idx && check.remote_idx() == *remote_idx {
++                            continue 'outer;
++                        }
+                         if check.prio() >= pair.prio() {
+                             // skip this new pair since there is a redundant pair already in the
+@@ -1286,4 +1294,9 @@
+         }
+-
++
++        if packet.message.is_successful_binding_response()
++            && !self.stun_client_handle_response(now, &packet)
++        {
++            return false;
++        }
+         self.start_nomination_clock(now);
+-
++
+@@ -1303,6 +1316,4 @@
+         if packet.message.is_binding_request() {
+             self.stun_server_handle_message(now, &packet);
+-        } else if packet.message.is_successful_binding_response() {
+-            self.stun_client_handle_response(now, packet.message);
+         } else if packet.message.is_failed_binding_response() {
+             self.stun_client_handle_error(now, packet.message);
+@@ -2021,24 +2032,40 @@
+     }
+-
++
+-    fn stun_client_handle_response(&mut self, now: Instant, message: StunMessage<'_>) {
+-        // Find the candidate pair that this trans_id was sent for.
++    fn stun_client_handle_response(&mut self, now: Instant, packet: &StunPacket) -> bool {
++        // Pion compares transport addresses after unmapping IPv4 and keeps
++        // the interface zone only for link-local IPv6.
++        fn canonical(addr: SocketAddr) -> SocketAddr {
++            let mut result = SocketAddr::new(addr.ip().to_canonical(), addr.port());
++            if let (SocketAddr::V6(original), SocketAddr::V6(v6)) = (addr, &mut result) {
++                if v6.ip().is_unicast_link_local() {
++                    v6.set_scope_id(original.scope_id());
++                }
++            }
++            result
++        }
++
++        let message = &packet.message;
+         let trans_id = message.trans_id();
+-        let maybe_pair = self
++        let Some(pair) = self
+             .candidate_pairs
+             .iter_mut()
+-            .find(|p| p.binding_attempt(trans_id).is_some());
+-
++            .find(|p| p.binding_attempt(trans_id).is_some())
++        else {
++            return false;
++        };
++        // Consume after integrity validation and before symmetry checks,
++        // matching Pion handleInboundBindingSuccess and responseSymmetric.
++        if !pair.consume_binding_success(now, trans_id) {
++            return false;
++        }
++        let local = pair.local_candidate(&self.local_candidates);
++        let remote = pair.remote_candidate(&self.remote_candidates);
++        if local.proto() != packet.proto
++            || canonical(local.base()).is_ipv4() != canonical(packet.destination).is_ipv4()
++            || canonical(remote.addr()) != canonical(packet.source)
++        {
++            return false;
++        }
+         self.stats.bind_success_recv += 1;
+-
+-        let pair = match maybe_pair {
+-            Some(v) => v,
+-            // Not finding the candidate pair is fine. That might mean the
+-            // binding response came in "too late", after we discarded the
+-            // pair for some reason.
+-            None => {
+-                debug!("No pair found for STUN response: {:?}", message);
+-                return;
+-            }
+-        };
+-
++
+         // The ICE agent MUST check the mapped address from the STUN response.
+@@ -2126,4 +2153,5 @@
+         // State might change when we get a response.
+         self.evaluate_state(now);
++        true
+     }
+-
++
+@@ -2872,4 +2900,51 @@
+             if let IceAgentEvent::IceConnectionStateChange(s) = ev {
+                 assert!(s != IceConnectionState::Disconnected);
++            }
++        }
++    }
++
++    #[test]
++    fn binding_success_requires_a_fresh_symmetric_transaction_once() {
++        for controlling in [true, false] {
++            for (source, proto, age_ms, expected) in [
++                (ipv4_3(), Protocol::Udp, 3999, true),
++                (ipv4_3(), Protocol::Udp, 4000, false),
++                (ipv4_4(), Protocol::Udp, 1, false),
++                ("3.4.5.6:5001".parse().unwrap(), Protocol::Udp, 1, false),
++                (ipv4_3(), Protocol::Tcp, 1, false),
++                (
++                    "[::ffff:3.4.5.6]:5000".parse().unwrap(),
++                    Protocol::Udp,
++                    1,
++                    true,
++                ),
++            ] {
++                let mut agent = new_test_agent();
++                agent.set_controlling(controlling);
++                let remote = IceCreds::new();
++                agent.set_remote_credentials(remote.clone());
++                agent
++                    .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
++                    .unwrap();
++                agent.add_remote_candidate(Candidate::host(ipv4_3(), "udp").unwrap());
++                let start = Instant::now();
++                agent.handle_timeout(start);
++                let request = agent.poll_transmit().unwrap();
++                let tx = StunMessage::parse(&request.contents).unwrap().trans_id();
++                let bytes = make_authenticated_stun_reply(tx, ipv4_1(), &remote.pass);
++                let packet = |source, proto| StunPacket {
++                    message: StunMessage::parse(&bytes).unwrap(),
++                    source,
++                    destination: ipv4_1(),
++                    proto,
++                };
++                let now = start + Duration::from_millis(age_ms);
++                assert_eq!(agent.handle_packet(now, packet(source, proto)), expected);
++                assert!(!agent.handle_packet(now, packet(ipv4_3(), Protocol::Udp)));
++                assert_eq!(
++                    agent.candidate_pairs[0].state() == CheckState::Succeeded,
++                    expected
++                );
++                assert_eq!(agent.stats.bind_success_recv, if expected { 1 } else { 0 });
+             }
+         }
+--- a/src/pair.rs
++++ b/src/pair.rs
+@@ -111,4 +111,8 @@
+     /// The time we sent the binding request.
+     request_sent: Instant,
++
++    // A mismatched authenticated response consumes the transaction but
++    // must not count as a successful check for RTT or retransmission.
++    consumed: bool,
+-
++
+     /// The time we got a binding response, if ever.
+@@ -302,4 +306,5 @@
+             trans_id: TransId::new(),
+             request_sent: now,
++            consumed: false,
+             respone_recv: None,
+             nominated: self.is_nominated(),
+@@ -335,5 +340,17 @@
+         self.binding_attempts
+             .iter()
+-            .find(|b| b.trans_id == trans_id)
++            .find(|b| b.trans_id == trans_id && !b.consumed)
++    }
++
++    pub fn consume_binding_success(&mut self, now: Instant, id: TransId) -> bool {
++        let Some(attempt) = self.binding_attempts.iter_mut().find(|b| b.trans_id == id) else {
++            return false;
++        };
++        if attempt.consumed {
++            return false;
++        }
++        attempt.consumed = true;
++        // LiveKit ICE maxBindingRequestTimeout uses a strict cutoff.
++        now.saturating_duration_since(attempt.request_sent) < Duration::from_secs(4)
+     }
+-
++
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -855,5 +855,5 @@
+-
++
+     #[test]
+-    pub fn pair_replacement_in_attempt_window_stays_connected() {
++    pub fn pair_replacement_in_attempt_window_preserves_pending_check() {
+         let mut a1 = TestAgent::new(info_span!("L"));
+         let mut a2 = TestAgent::new(info_span!("R"));
+@@ -893,27 +893,21 @@
+         assert!(nominate_request.use_candidate);
+-
++
+-        // The controlled side answers that request and then sends a reverse binding
+-        // request to confirm the nomination. The reply is queued when the request
+-        // arrives, then the reverse binding request is queued on the next timeout.
+-        progress_without_network(&mut a2, &mut a1);
+-        assert!(a2.state().is_connected());
+-
++        // Full ICE triggers a reverse check on the initial request, before
++        // the nomination arrives. Delay both reverse checks until trickle.
++        let initial_reverse = a2.poll_next_stun_message();
++        assert!(initial_reverse.is_binding_request);
+         let nominate_reply = a2.poll_next_stun_message();
+         assert!(nominate_reply.is_successful_binding_response);
+         let reverse_request = a2.poll_next_stun_message();
+         assert!(reverse_request.is_binding_request);
+-
+-        // Before the reverse binding response arrives, the signalling layer delivers the
+-        // controller's real remote candidate. This replaces the prflx pair during Attempt.
++        progress_without_network(&mut a2, &mut a1);
++        assert!(!a2.state().is_connected());
++
++        // Signalling must preserve the in-flight check on the same tuple.
+         a2.add_remote_candidate(c1);
+         progress_without_network(&mut a2, &mut a1);
+-
+-        assert!(a2.state().is_connected());
+-        assert!(!a2.has_event(|e| matches!(
+-            e,
+-            IceAgentEvent::IceConnectionStateChange(IceConnectionState::Checking)
+-        )));
+-
+-        // Finish the delayed round trip and ensure the controlled side stays connected.
++        assert!(!a2.state().is_connected());
++
++        // Only the delayed reply may promote the controlled side to connected.
+         deliver_transmit(&mut a2, &mut a1, &nominate_reply.transmit);
+         deliver_transmit(&mut a2, &mut a1, &reverse_request.transmit);
+@@ -921,4 +915,5 @@
+         let reverse_reply = progress_one_message(&mut a1, &mut a2);
+         assert!(reverse_reply.is_successful_binding_response);
++        assert!(a2.state().is_connected());
+-
++
+         for _ in 0..20 {

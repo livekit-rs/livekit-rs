@@ -111,6 +111,10 @@ pub struct BindingAttempt {
     /// The time we sent the binding request.
     request_sent: Instant,
 
+    // A mismatched authenticated response consumes the transaction but
+    // must not count as a successful check for RTT or retransmission.
+    consumed: bool,
+
     /// The time we got a binding response, if ever.
     respone_recv: Option<Instant>,
 
@@ -301,6 +305,7 @@ impl CandidatePair {
         let attempt = BindingAttempt {
             trans_id: TransId::new(),
             request_sent: now,
+            consumed: false,
             respone_recv: None,
             nominated: self.is_nominated(),
             controlling,
@@ -334,7 +339,19 @@ impl CandidatePair {
     pub fn binding_attempt(&self, trans_id: TransId) -> Option<&BindingAttempt> {
         self.binding_attempts
             .iter()
-            .find(|b| b.trans_id == trans_id)
+            .find(|b| b.trans_id == trans_id && !b.consumed)
+    }
+
+    pub fn consume_binding_success(&mut self, now: Instant, id: TransId) -> bool {
+        let Some(attempt) = self.binding_attempts.iter_mut().find(|b| b.trans_id == id) else {
+            return false;
+        };
+        if attempt.consumed {
+            return false;
+        }
+        attempt.consumed = true;
+        // LiveKit ICE maxBindingRequestTimeout uses a strict cutoff.
+        now.saturating_duration_since(attempt.request_sent) < Duration::from_secs(4)
     }
 
     /// Marks a binding request attempt as having a successful response.

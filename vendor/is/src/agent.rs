@@ -880,6 +880,8 @@ impl IceAgent {
             .find(|(_, v)| {
                 v.foundation() == REMOTE_PEER_REFLEXIVE_TEMP_FOUNDATION
                     && v.kind() == CandidateKind::PeerReflexive
+                    && c.kind() != CandidateKind::PeerReflexive
+                    && v.proto() == c.proto()
                     && v.addr() == c.addr()
             });
 
@@ -969,6 +971,12 @@ impl IceAgent {
                         && remote.proto() == check_remote.proto();
 
                     if redundant {
+                        // Trickle can replace a peer-reflexive remote in place.
+                        // Like Pion replaceRemoteInPairs, retain priority, the
+                        // selected ID and outstanding checks for this tuple.
+                        if check.local_idx() == *local_idx && check.remote_idx() == *remote_idx {
+                            continue 'outer;
+                        }
                         if check.prio() >= pair.prio() {
                             // skip this new pair since there is a redundant pair already in the
                             // list with higher/equal priority.
@@ -1285,6 +1293,11 @@ impl IceAgent {
             return false;
         }
 
+        if packet.message.is_successful_binding_response()
+            && !self.stun_client_handle_response(now, &packet)
+        {
+            return false;
+        }
         self.start_nomination_clock(now);
 
         // Authentication above precedes any DTLS injection. Attributes after
@@ -1302,8 +1315,6 @@ impl IceAgent {
         }
         if packet.message.is_binding_request() {
             self.stun_server_handle_message(now, &packet);
-        } else if packet.message.is_successful_binding_response() {
-            self.stun_client_handle_response(now, packet.message);
         } else if packet.message.is_failed_binding_response() {
             self.stun_client_handle_error(now, packet.message);
         }
@@ -2020,26 +2031,42 @@ impl IceAgent {
         self.switch_role(!self.controlling, now);
     }
 
-    fn stun_client_handle_response(&mut self, now: Instant, message: StunMessage<'_>) {
-        // Find the candidate pair that this trans_id was sent for.
+    fn stun_client_handle_response(&mut self, now: Instant, packet: &StunPacket) -> bool {
+        // Pion compares transport addresses after unmapping IPv4 and keeps
+        // the interface zone only for link-local IPv6.
+        fn canonical(addr: SocketAddr) -> SocketAddr {
+            let mut result = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+            if let (SocketAddr::V6(original), SocketAddr::V6(v6)) = (addr, &mut result) {
+                if v6.ip().is_unicast_link_local() {
+                    v6.set_scope_id(original.scope_id());
+                }
+            }
+            result
+        }
+
+        let message = &packet.message;
         let trans_id = message.trans_id();
-        let maybe_pair = self
+        let Some(pair) = self
             .candidate_pairs
             .iter_mut()
-            .find(|p| p.binding_attempt(trans_id).is_some());
-
-        self.stats.bind_success_recv += 1;
-
-        let pair = match maybe_pair {
-            Some(v) => v,
-            // Not finding the candidate pair is fine. That might mean the
-            // binding response came in "too late", after we discarded the
-            // pair for some reason.
-            None => {
-                debug!("No pair found for STUN response: {:?}", message);
-                return;
-            }
+            .find(|p| p.binding_attempt(trans_id).is_some())
+        else {
+            return false;
         };
+        // Consume after integrity validation and before symmetry checks,
+        // matching Pion handleInboundBindingSuccess and responseSymmetric.
+        if !pair.consume_binding_success(now, trans_id) {
+            return false;
+        }
+        let local = pair.local_candidate(&self.local_candidates);
+        let remote = pair.remote_candidate(&self.remote_candidates);
+        if local.proto() != packet.proto
+            || canonical(local.base()).is_ipv4() != canonical(packet.destination).is_ipv4()
+            || canonical(remote.addr()) != canonical(packet.source)
+        {
+            return false;
+        }
+        self.stats.bind_success_recv += 1;
 
         // The ICE agent MUST check the mapped address from the STUN response.
         // If the transport address does not match any of the local candidates
@@ -2125,6 +2152,7 @@ impl IceAgent {
 
         // State might change when we get a response.
         self.evaluate_state(now);
+        true
     }
 
     fn evaluate_nomination(&mut self, now: Instant) {
@@ -2871,6 +2899,53 @@ mod test {
         while let Some(ev) = agent.poll_event() {
             if let IceAgentEvent::IceConnectionStateChange(s) = ev {
                 assert!(s != IceConnectionState::Disconnected);
+            }
+        }
+    }
+
+    #[test]
+    fn binding_success_requires_a_fresh_symmetric_transaction_once() {
+        for controlling in [true, false] {
+            for (source, proto, age_ms, expected) in [
+                (ipv4_3(), Protocol::Udp, 3999, true),
+                (ipv4_3(), Protocol::Udp, 4000, false),
+                (ipv4_4(), Protocol::Udp, 1, false),
+                ("3.4.5.6:5001".parse().unwrap(), Protocol::Udp, 1, false),
+                (ipv4_3(), Protocol::Tcp, 1, false),
+                (
+                    "[::ffff:3.4.5.6]:5000".parse().unwrap(),
+                    Protocol::Udp,
+                    1,
+                    true,
+                ),
+            ] {
+                let mut agent = new_test_agent();
+                agent.set_controlling(controlling);
+                let remote = IceCreds::new();
+                agent.set_remote_credentials(remote.clone());
+                agent
+                    .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
+                    .unwrap();
+                agent.add_remote_candidate(Candidate::host(ipv4_3(), "udp").unwrap());
+                let start = Instant::now();
+                agent.handle_timeout(start);
+                let request = agent.poll_transmit().unwrap();
+                let tx = StunMessage::parse(&request.contents).unwrap().trans_id();
+                let bytes = make_authenticated_stun_reply(tx, ipv4_1(), &remote.pass);
+                let packet = |source, proto| StunPacket {
+                    message: StunMessage::parse(&bytes).unwrap(),
+                    source,
+                    destination: ipv4_1(),
+                    proto,
+                };
+                let now = start + Duration::from_millis(age_ms);
+                assert_eq!(agent.handle_packet(now, packet(source, proto)), expected);
+                assert!(!agent.handle_packet(now, packet(ipv4_3(), Protocol::Udp)));
+                assert_eq!(
+                    agent.candidate_pairs[0].state() == CheckState::Succeeded,
+                    expected
+                );
+                assert_eq!(agent.stats.bind_success_recv, if expected { 1 } else { 0 });
             }
         }
     }

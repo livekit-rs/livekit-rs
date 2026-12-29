@@ -854,7 +854,7 @@ pub(crate) mod test {
     }
 
     #[test]
-    pub fn pair_replacement_in_attempt_window_stays_connected() {
+    pub fn pair_replacement_in_attempt_window_preserves_pending_check() {
         let mut a1 = TestAgent::new(info_span!("L"));
         let mut a2 = TestAgent::new(info_span!("R"));
 
@@ -892,34 +892,29 @@ pub(crate) mod test {
         assert!(nominate_request.is_binding_request);
         assert!(nominate_request.use_candidate);
 
-        // The controlled side answers that request and then sends a reverse binding
-        // request to confirm the nomination. The reply is queued when the request
-        // arrives, then the reverse binding request is queued on the next timeout.
-        progress_without_network(&mut a2, &mut a1);
-        assert!(a2.state().is_connected());
-
+        // Full ICE triggers a reverse check on the initial request, before
+        // the nomination arrives. Delay both reverse checks until trickle.
+        let initial_reverse = a2.poll_next_stun_message();
+        assert!(initial_reverse.is_binding_request);
         let nominate_reply = a2.poll_next_stun_message();
         assert!(nominate_reply.is_successful_binding_response);
         let reverse_request = a2.poll_next_stun_message();
         assert!(reverse_request.is_binding_request);
+        progress_without_network(&mut a2, &mut a1);
+        assert!(!a2.state().is_connected());
 
-        // Before the reverse binding response arrives, the signalling layer delivers the
-        // controller's real remote candidate. This replaces the prflx pair during Attempt.
+        // Signalling must preserve the in-flight check on the same tuple.
         a2.add_remote_candidate(c1);
         progress_without_network(&mut a2, &mut a1);
+        assert!(!a2.state().is_connected());
 
-        assert!(a2.state().is_connected());
-        assert!(!a2.has_event(|e| matches!(
-            e,
-            IceAgentEvent::IceConnectionStateChange(IceConnectionState::Checking)
-        )));
-
-        // Finish the delayed round trip and ensure the controlled side stays connected.
+        // Only the delayed reply may promote the controlled side to connected.
         deliver_transmit(&mut a2, &mut a1, &nominate_reply.transmit);
         deliver_transmit(&mut a2, &mut a1, &reverse_request.transmit);
 
         let reverse_reply = progress_one_message(&mut a1, &mut a2);
         assert!(reverse_reply.is_successful_binding_response);
+        assert!(a2.state().is_connected());
 
         for _ in 0..20 {
             if a1.state().is_connected() && a2.state().is_connected() {

@@ -35,13 +35,13 @@
     "Cargo.toml.orig": "b932a3e3d476a2248016bce4a7390d6ec11944799bf83b89406c9aec3a7bd81a",
     "src/stun.rs": "7db40578e98e9de962de993561e2c1e840c22a241f4b8be1b6fa49ce41e54d03",
     "src/error.rs": "5d87bba7f1602066494f084ae1f74bb11a97ed671262f68292876f69ae713e3f",
-    "src/lib.rs": "464e3f471266fd182d150ab15635bd416b561e29c44620a249eb7171fe17ff72",
+    "src/lib.rs": "c7bfd822590da073cfdc6e097f68fe921a73ba6c48e2385dc87fdb40f1d59168",
     "src/preference.rs": "f1576467af30c50f7a803b402d5e4ad36134ade02e4c4617b4de3d5c90ae6487",
-    "src/pair.rs": "b44fc5a20993a054d598715b9f777b4b5f648830f803337759214b3e012c1091",
+    "src/pair.rs": "d3db24dd2fba8a6e76052955cee05555193ac43f4490ca1cbc6208f353a1aedf",
     "src/hmac_provider.rs": "d9b7628dd65467193cdcdda8f22375adc872933bb700d7d20ba3b048a78b396d",
     "src/parse.rs": "547eff2aecf973a40ac02c66385428bac032b0a6514bd144640a2bf7b5da4767",
     "src/candidate.rs": "a32b6845a9e82173fd8ba503398273f817733bc8b4498e2300c9965cfa0a1ad9",
-    "src/agent.rs": "ce023902c204a870bb3fee8cae0952efadcafa93dd3c2b9fadadbf51f686f97b",
+    "src/agent.rs": "b60f29c4432c2598d07f16450d4f545bc17d3877640d9daaa2f4fd6373349e09",
     "src/sped.rs": "62ae82b860421e5db788cd8e085817fb8296730ef81cce5de84bda156b1239a1",
     "src/agent_acceptance_tests.rs": "d9e3428e52e8fa3627fdc51f4c77983ce5aba15bb367be7e0de06a7ee5da7b85",
     "src/agent_transport_fallback_tests.rs": "331ed1820d3cc05eee794e427d3dc67b9fe4f8f083779e39fff08c6a5dc1dcfb",
@@ -61,7 +61,8 @@
     "server-reflexive-socket-base.patch",
     "controlled-triggered-check.patch",
     "controlled-nomination-validation.patch",
-    "trickle-candidate-parsing.patch"
+    "trickle-candidate-parsing.patch",
+    "binding-response-and-trickle-continuity.patch"
   ],
   "metadata_sha256": {
     "PATCHES.md": "a1671bc0546b8256bfced33f70321523421a4a6ab1111a6cddc76261bc002664",
@@ -76,7 +77,8 @@
     "server-reflexive-socket-base.patch": "57ed4bede2418a208204bea4b06913b443883bd18dd1e28454891dcef01717f0",
     "controlled-triggered-check.patch": "c6f206be94e717dc8da91e6252bf8fa0294fbd75d895868d95a8792acd746199",
     "controlled-nomination-validation.patch": "a16c8ff6af15cdb0cb5bc04e96cfd41c481564128ee659076e4fc13cd2e82363",
-    "trickle-candidate-parsing.patch": "f8b92dfd098f47491ef00639935744f9fd104d6850e65027181e6e2051583932"
+    "trickle-candidate-parsing.patch": "f8b92dfd098f47491ef00639935744f9fd104d6850e65027181e6e2051583932",
+    "binding-response-and-trickle-continuity.patch": "cbcb515246e6970330c9333c9fd784740c32d5bddb9ab7ebbec1ec11d8c0c0e7"
   },
   "execution": "NOT_COMPILED_NOT_RUN",
   "sequential_patches": [
@@ -89,7 +91,8 @@
     "server-reflexive-socket-base.patch",
     "controlled-triggered-check.patch",
     "controlled-nomination-validation.patch",
-    "trickle-candidate-parsing.patch"
+    "trickle-candidate-parsing.patch",
+    "binding-response-and-trickle-continuity.patch"
   ],
   "modified_native_files": [
     "src/agent.rs",
