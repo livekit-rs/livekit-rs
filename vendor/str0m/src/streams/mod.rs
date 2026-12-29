@@ -318,7 +318,6 @@ impl Streams {
 
         if let Some(stream) = maybe_stream {
             let ssrc_from = stream.ssrc();
-            let rtx_from = stream.rtx();
 
             // Handle changes in SSRC.
             if ssrc_from != ssrc_main {
@@ -331,13 +330,6 @@ impl Streams {
 
                 // A replacement SSRC can restart any payload's sequence space.
                 media.reset_depayloaders_for_rid(midrid.rid());
-            }
-
-            // Handle changes in RTX
-            if let (Some(rtx_from), Some(rtx_to)) = (rtx_from, rtx) {
-                if rtx_from != rtx_to {
-                    self.change_stream_rx_rtx(rtx_from, rtx_to);
-                }
             }
         }
 
@@ -373,6 +365,11 @@ impl Streams {
         });
 
         if let Some(rtx) = rtx {
+            if stream.rtx() != Some(rtx)
+                && let Some(retired) = stream.previous_rtx()
+            {
+                self.rx_lookup.remove(&retired);
+            }
             stream.maybe_reset_rtx(rtx);
         }
 
@@ -646,7 +643,7 @@ impl Streams {
             }
 
             // Need to check RTX as well.
-            let has_rtx_rx = self.streams_rx.values().any(|s| s.rtx() == Some(ssrc));
+            let has_rtx_rx = self.streams_rx.values().any(|s| s.owns_rtx(ssrc));
             if has_rtx_rx {
                 continue;
             }
@@ -862,29 +859,10 @@ impl Streams {
         did_change
     }
 
-    fn change_stream_rx_rtx(&mut self, rtx_from: Ssrc, rtx_to: Ssrc) {
-        // Invalidate since we might need to enable nacks now.
-        self.any_nack_active = None;
-
-        // Remove the SSRC mapping
-        self.rx_lookup.remove(&rtx_from);
-
-        let Some(to_change) = self
-            .streams_rx
-            .values_mut()
-            .find(|s| s.rtx() == Some(rtx_from))
-        else {
-            // If there's no main stream associated with the RTX our job is done.
-            return;
-        };
-
-        to_change.maybe_reset_rtx(rtx_to);
-    }
-
     fn stream_rx_by_ssrc_or_rtx(&self, ssrc: Ssrc) -> Option<&StreamRx> {
         self.streams_rx
             .values()
-            .find(|s| s.ssrc() == ssrc || s.rtx() == Some(ssrc))
+            .find(|s| s.ssrc() == ssrc || s.owns_rtx(ssrc))
     }
 
     pub(crate) fn update_video_nack(&mut self, mid: Mid, enabled: bool) {

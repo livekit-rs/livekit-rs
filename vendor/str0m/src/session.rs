@@ -981,7 +981,7 @@ impl Session {
             return false;
         }
         let candidate = stream.extend_seq(&header, false, |_| None);
-        if !stream.is_new_packet(false, candidate) {
+        if !stream.is_new_packet(None, candidate) {
             return false;
         }
         let admission = stream.receive_traffic.receive(
@@ -1237,7 +1237,7 @@ impl Session {
         let (mut seq_no, reset_crypto_roc) =
             stream.extend_crypto_seq(&header, is_repair, previous_crypto_seq);
 
-        let is_new_wire_packet = stream.is_new_packet(is_repair, seq_no);
+        let is_new_wire_packet = stream.is_new_packet(is_repair.then_some(header.ssrc), seq_no);
 
         // The decrypted plaintext borrows from the SRTP scratch buffer. We
         // narrow it down to the actual payload via slicing only, then build
@@ -4618,6 +4618,40 @@ mod tests {
             assert!(!session.streams.has_stream_rx(101.into()));
             assert_eq!(resolve(&mut session, &repair), Some((mid, 102.into())));
             assert_eq!(resolve(&mut session, &next), Some((mid, 102.into())));
+
+            // Overlapping repair streams each have their own transport sequence
+            // space. A late repair may omit MID and RID after initial mapping.
+            repair.sequence_number = 500;
+            let mut new_repair = repair.clone();
+            new_repair.ssrc = 202.into();
+            assert_eq!(resolve(&mut session, &new_repair), Some((mid, 102.into())));
+            repair.ext_vals = Default::default();
+            assert_eq!(resolve(&mut session, &repair), Some((mid, 102.into())));
+            let stream = session.streams.stream_rx(&102.into()).unwrap();
+            assert_eq!(stream.rtx(), Some(202.into()));
+            for (packet, fresh) in [
+                (&repair, true),
+                (&new_repair, true),
+                (&repair, false),
+                (&new_repair, false),
+            ] {
+                let (seq, _) = stream.extend_crypto_seq(packet, true, None);
+                stream.ensure_media_register(true);
+                let receipt = stream.update_register(
+                    now,
+                    packet,
+                    crate::rtp_::Frequency::NINETY_KHZ,
+                    true,
+                    seq,
+                );
+                assert_eq!(receipt.is_new_packet, fresh);
+            }
+            let mut third = new_repair.clone();
+            third.ssrc = 203.into();
+            assert_eq!(resolve(&mut session, &third), Some((mid, 102.into())));
+            assert_eq!(resolve(&mut session, &repair), None);
+            new_repair.ext_vals = Default::default();
+            assert_eq!(resolve(&mut session, &new_repair), Some((mid, 102.into())));
         }
     }
 

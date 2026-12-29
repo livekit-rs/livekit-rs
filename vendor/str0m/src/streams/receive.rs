@@ -84,6 +84,9 @@ pub struct StreamRx {
     ///
     /// Set on first ever RTXpacket.
     register_rtx: Option<ReceiverRegister>,
+    // During an RTX handoff the prior repair SSRC can still fill holes.
+    // Its outer sequence numbers are independent of the replacement's.
+    previous_repair: Option<Box<(Ssrc, Option<ReceiverRegister>)>>,
 
     /// The most recent main-stream packets as `(seq_no, extended rtp time)`, used to place
     /// RFC 2198 RED redundant blocks (which carry a timestamp, not a seq no) at the right
@@ -206,6 +209,7 @@ impl StreamRx {
             register: None,
             publisher_nack: None,
             register_rtx: None,
+            previous_repair: None,
             red_recent: VecDeque::new(),
             last_time: None,
             pending_request_keyframe: None,
@@ -228,6 +232,14 @@ impl StreamRx {
     /// The resend (RTX) SSRC of this encoded stream.
     pub fn rtx(&self) -> Option<Ssrc> {
         self.rtx
+    }
+
+    pub(crate) fn previous_rtx(&self) -> Option<Ssrc> {
+        self.previous_repair.as_ref().map(|old| old.0)
+    }
+
+    pub(crate) fn owns_rtx(&self, ssrc: Ssrc) -> bool {
+        self.rtx == Some(ssrc) || self.previous_rtx() == Some(ssrc)
     }
 
     /// Mid for this stream.
@@ -491,8 +503,12 @@ impl StreamRx {
         }
     }
 
-    pub(crate) fn is_new_packet(&self, is_repair: bool, seq_no: SeqNo) -> bool {
-        let register_ref = if is_repair {
+    pub(crate) fn is_new_packet(&self, repair: Option<Ssrc>, seq_no: SeqNo) -> bool {
+        let register_ref = if let Some(old) = &self.previous_repair
+            && repair == Some(old.0)
+        {
+            old.1.as_ref()
+        } else if repair.is_some() {
             self.register_rtx.as_ref()
         } else {
             self.register.as_ref()
@@ -635,14 +651,16 @@ impl StreamRx {
         }
         self.check_paused_at = Some(now + self.pause_threshold);
 
-        let register_ref = if is_repair {
-            &mut self.register_rtx
+        let register = if is_repair
+            && let Some(old) = &mut self.previous_repair
+            && old.0 == header.ssrc
+        {
+            old.1.get_or_insert_with(|| ReceiverRegister::new(None))
+        } else if is_repair {
+            self.register_rtx.as_mut().unwrap()
         } else {
-            &mut self.register
+            self.register.as_mut().unwrap()
         };
-
-        // Unwrap is OK because we always call extend_seq() for the same is_repair flag beforehand
-        let register = register_ref.as_mut().unwrap();
 
         let is_new_packet = register.update(seq_no, now, header.timestamp, clock_rate.get());
         let hole_fill = register.filled_hole();
@@ -1083,7 +1101,12 @@ impl StreamRx {
         }
 
         if let Some(r) = &mut self.register_rtx {
-            r.clear(self.rtx.and_then(max_seq_lookup));
+            r.clear(self.rtx.and_then(&max_seq_lookup));
+        }
+        if let Some(old) = &mut self.previous_repair
+            && let Some(r) = &mut old.1
+        {
+            r.clear(max_seq_lookup(old.0));
         }
         self.pending_request_keyframe = None;
     }
@@ -1106,6 +1129,7 @@ impl StreamRx {
         self.reset_publisher_nack();
         self.stats.rtt = None;
         self.ssrc = ssrc;
+        self.previous_repair = None;
         self.restart_receive_traffic();
 
         // Reset all SSRC-specific state
@@ -1141,8 +1165,16 @@ impl StreamRx {
             debug!("SSRC {} associated with RTX: {}", self.ssrc, rtx);
         }
 
+        let restored = self
+            .previous_repair
+            .take()
+            .filter(|old| old.0 == rtx)
+            .and_then(|old| old.1);
+        self.previous_repair = self
+            .rtx
+            .map(|ssrc| Box::new((ssrc, self.register_rtx.take())));
         self.rtx = Some(rtx);
-        self.register_rtx = None;
+        self.register_rtx = restored;
     }
 
     /// Reset the current rollover counter (ROC).
@@ -1162,6 +1194,9 @@ impl StreamRx {
         self.reset_publisher_nack();
         self.register = None;
         self.register_rtx = None;
+        if let Some(old) = &mut self.previous_repair {
+            old.1 = None;
+        }
         self.red_recent.clear();
         self.reset_roc = Some(roc);
     }
@@ -1376,7 +1411,7 @@ mod tests {
         // frame is rejected instead of being pushed into a neighbouring hole.
         stream.mark_red_recovered(12.into(), 1920);
         assert_eq!(stream.red_locate_seq(14.into(), 1920), None);
-        assert!(!stream.is_new_packet(false, 12.into()));
+        assert!(!stream.is_new_packet(None, 12.into()));
         let nacked: Vec<SeqNo> = stream
             .register
             .as_mut()
