@@ -628,14 +628,20 @@ pub(crate) fn cooperative_resume(
     if spare > 0 {
         // ProvisionalAllocate credits the previous provisional layer at each step.
         let mut best = LayerGrant::PAUSED;
-        for spatial in 0..=cap.spatial {
+        'layers: for spatial in 0..=cap.spatial {
             for temporal in 0..=MAX_TEMPORAL {
                 let layer = LayerGrant { spatial, temporal };
                 let rate = track.cost(layer);
-                if layer.affordable(cap) && rate > 0
-                    && rate <= spare.saturating_add(track.cost(best))
-                {
+                if !layer.affordable(cap) || rate == 0 {
+                    continue;
+                }
+                if rate <= spare.saturating_add(track.cost(best)) {
                     best = layer;
+                } else if !allow_pause && !best.valid() {
+                    // ProvisionalAllocate forces the first measured layer.
+                    // allocateTrack stops when its delta exceeds headroom
+                    // and retries the minimum via cooperative offers below.
+                    break 'layers;
                 }
             }
         }
@@ -1043,6 +1049,21 @@ mod tests {
         assert!(probe_with_state(&tracks, &plan, stable, |_, _| true).is_none());
         catch_up_with_state(&tracks, &mut grants, 800, stable);
         assert_eq!(grants, [low]);
+    }
+
+    #[test]
+    fn cooperative_no_pause_stops_at_first_forced_layer_before_requesting_donors() {
+        // A higher spatial encoding can be cheaper than the lower one.
+        // Only allowPause may skip the unaffordable first candidate.
+        let mut donor = track(PRIORITY_DEFAULT, 1, [200, 600, 0]);
+        donor.bitrates = [[200; 4], [600; 4], [0; 4]];
+        let tracks = [track(PRIORITY_DEFAULT, 1, [300, 100, 0]), donor];
+        let high = LayerGrant { spatial: 1, temporal: MAX_TEMPORAL };
+        for (pause, expected) in [(true, [1, 1]), (false, [0, 0])] {
+            let mut grants = [LayerGrant::PAUSED, high];
+            cooperative_resume(&tracks, &mut grants, 0, 750, pause);
+            assert_eq!(spatial(&grants), expected);
+        }
     }
 
     #[test]
