@@ -28,6 +28,15 @@ pub struct SendSidePacket {
     /// Transport sequence actually encoded in this packet, when present.
     pub transport_sequence: Option<u16>,
 }
+impl SendSidePacket {
+    /// RtpWrite::padding_only occupies a dropped sequence slot with exactly
+    /// one padding octet. Generated probe padding uses larger payloads.
+    pub fn is_dropped_slot(&self) -> bool {
+        self.is_padding && !self.is_rtx && self.payload_bytes == 0
+            && self.packet_bytes.checked_sub(self.header_bytes) == Some(1)
+    }
+}
+
 /// Actual send/authenticated-feedback inputs for a separate estimator owner.
 #[derive(Clone)]
 pub enum SendSideFeedback {

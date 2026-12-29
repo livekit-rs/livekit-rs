@@ -265,6 +265,15 @@ fn controlled_consumer(native: bool, probe: bool) {
                             .nackable(probe)
                             .marker(probe),
                         );
+                    if probe {
+                        // Occupy a dropped frame slot without contributing probe bytes.
+                        t.rtc.direct_api()
+                            .stream_tx_by_mid(mid, None)
+                            .unwrap()
+                            .write_rtp(str0m::rtp::RtpWrite::padding_only(
+                                pt, 2.into(), 93_000, now,
+                            ));
+                    }
                 }
                 engine.dirty.push(tid);
                 sent = true;
@@ -373,6 +382,7 @@ fn controlled_consumer(native: bool, probe: bool) {
             assert!(owner_disabled);
             assert_eq!(status.sent_packets, 1);
             assert_eq!(status.mid, Some(camera_mid));
+            assert!(rtc.media_traffic_stats().padding_packets_out >= 2);
             let stats = rtc.direct_api().remote_feedback_stats();
             for mid in [share_mid, camera_mid] {
                 let track = stats.iter().find(|s| s.mid == mid).unwrap();

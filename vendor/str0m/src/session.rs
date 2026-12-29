@@ -2350,21 +2350,23 @@ impl Session {
         if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
             self.last_bwe_output = Some(now);
         }
+        let sent = crate::SendSidePacket {
+            at: now,
+            sequence: header.sequence_number,
+            ssrc: *header.ssrc,
+            header_bytes: header.header_len,
+            payload_bytes: pion_payload_size,
+            packet_bytes: plain_size,
+            is_padding,
+            is_rtx: is_retransmission,
+            twcc_negotiated: twcc_enabled,
+            transport_sequence: header.ext_vals.transport_cc,
+        };
         if let Some(observer) = &mut self.send_side_observer {
-            observer.push(crate::SendSideFeedback::Sent(crate::SendSidePacket {
-                at: now,
-                sequence: header.sequence_number,
-                ssrc: *header.ssrc,
-                header_bytes: header.header_len,
-                payload_bytes: pion_payload_size,
-                packet_bytes: plain_size,
-                is_padding,
-                is_rtx: is_retransmission,
-                twcc_negotiated: twcc_enabled,
-                transport_sequence: header.ext_vals.transport_cc,
-            }));
+            observer.push(crate::SendSideFeedback::Sent(sent));
         }
-        if self.remote_feedback_enabled {
+        // Dropped slots count as wire traffic but carry no probe cluster ID.
+        if self.remote_feedback_enabled && !sent.is_dropped_slot() {
             stream.observe_remote_output(
                 *seq_no,
                 plain_size,

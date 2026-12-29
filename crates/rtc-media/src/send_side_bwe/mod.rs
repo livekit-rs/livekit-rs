@@ -616,12 +616,20 @@ impl SendSideBwe {
         // every datagram either way. The two orders differ only for the input
         // this boundary cannot produce from str0m: a negotiated media with no
         // stamped value, which is metered here and then reported.
-        let stamp = self.stamped_cluster_id;
+        // DownTrack.writeDroppedSlotPadding uses ProbeClusterIdInvalid
+        // even while an allocator probe is active. Still track its TWCC.
+        let dropped_slot = packet.is_dropped_slot();
+        let is_probe = packet.is_padding && !dropped_slot;
+        let stamp = if dropped_slot {
+            PROBE_CLUSTER_ID_INVALID
+        } else {
+            self.stamped_cluster_id
+        };
         let completed = self.observer.record(
             i64::try_from(packet.packet_bytes).unwrap_or(i64::MAX),
             packet.is_rtx,
             stamp,
-            packet.is_padding,
+            is_probe,
             packet.at,
             self.origin,
         );
@@ -663,7 +671,7 @@ impl SendSideBwe {
                 packet.packet_bytes,
                 packet.is_rtx,
                 stamp,
-                packet.is_padding,
+                is_probe,
                 sequence,
             );
             self.stats.tracked_packets = self.stats.tracked_packets.wrapping_add(1);
@@ -1375,6 +1383,15 @@ mod tests {
             matches!(started.first(), Some(ProbeAction::StartCluster { .. })),
             "the cluster has to be promoted by the prober clock, not by the test"
         );
+        let SendSideFeedback::Sent(mut slot) = emitted_padding(now, 9) else {
+            unreachable!()
+        };
+        slot.payload_bytes = 0;
+        slot.packet_bytes = slot.header_bytes + 1;
+        baseline.handle(SendSideFeedback::Sent(slot)).unwrap();
+        assert_eq!(baseline.stats().tracked_packets, 1);
+        assert_eq!(baseline.stats().uncharged_padding_packets, 1);
+        assert_eq!(baseline.observer.pci.result.bytes(), 0);
         let asked = demand(&baseline.process_prober(now + Duration::from_millis(60)));
 
         let mut charged = owner(now);
