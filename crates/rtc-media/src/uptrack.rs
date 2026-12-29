@@ -1619,7 +1619,11 @@ impl UpTrack {
         if self.next_temporal_sample().is_some_and(|due| now >= due) {
             let ticks = now.duration_since(self.temporal_sample_at).as_secs();
             self.temporal_sample_at += Duration::from_secs(ticks);
+            let previous = self.max_seen_temporal;
             self.observe_temporal_ceiling(now);
+            // Go OnMaxPublishedTemporalChanged posts allocateTrack even if
+            // the bitrate availability event was consumed on an earlier tick.
+            self.bitrate_report_pending |= self.max_seen_temporal != previous;
             self.update_layer_quality(now);
         }
         std::mem::take(&mut self.bitrate_report_pending)
@@ -2503,6 +2507,37 @@ mod svc_tests {
         assert_eq!(up.publisher_distance(dry), 1.0);
         up.set_expected_at(-1, dry);
         assert_eq!(up.publisher_distance(dry), 0.0);
+    }
+
+    #[test]
+    fn new_temporal_ceiling_wakes_allocator_between_bitrate_reports() {
+        let start = Instant::now();
+        let mut up = track(start);
+        up.set_mime("video/VP8", start);
+        up.bitrate_intervals = Some([Some(Duration::from_millis(600)); 3]);
+        for ms in [0, 600, 1200, 1800] {
+            let now = start + Duration::from_millis(ms);
+            up.observe_layer_count(0, ms / 600 + 1, now);
+            if ms > 0 {
+                assert_eq!(up.advance_bitrate_reports(now), ms != 1800);
+                up.take_bitrate_price_change();
+            }
+            up.record_bitrate_bytes(0, 0, 500, now);
+            if ms >= 600 {
+                up.record_bitrate_bytes(0, 1, 500, now);
+            }
+            if ms == 600 {
+                let sample = start + Duration::from_secs(1);
+                assert!(up.advance_bitrate_reports(sample));
+                assert_eq!(up.max_seen_temporal, Some(0));
+                assert!(!up.advance_bitrate_reports(sample));
+            }
+        }
+        let next = start + Duration::from_secs(2);
+        assert!(!up.take_bitrate_price_change());
+        assert!(up.advance_bitrate_reports(next));
+        assert_eq!(up.max_seen_temporal, Some(1));
+        assert!(!up.advance_bitrate_reports(next));
     }
 
     #[test]
