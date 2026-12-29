@@ -1189,10 +1189,7 @@ impl MediaEngine {
                 if d.current != before && d.current >= 0 {
                     layer_changed = true;
                 }
-                if d.wants_keyframe()
-                    && d.next_pli_at.is_none_or(|t| t <= now)
-                {
-                    d.arm_layer_lock(now);
+                if d.take_layer_pli(now) {
                     want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
                 }
                 if d.allocation_deficient

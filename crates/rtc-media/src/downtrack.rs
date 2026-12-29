@@ -702,8 +702,9 @@ impl DownTrack {
         }
     }
 
-    pub(crate) fn commit_one_dd_selection(&mut self, spatial: i32, cap: u8) {
+    pub(crate) fn commit_one_dd_selection(&mut self, spatial: i32, cap: u8, now: Instant) {
         self.commit_simulcast_layer(spatial);
+        self.update_dd_lock_timer(now);
         self.svc_temporal = self.one_dd.current_temporal().unwrap_or(0);
         self.svc_temporal_target = cap;
     }
@@ -1005,6 +1006,16 @@ impl DownTrack {
     /// ICE and TWCC estimates belong to the shared transport.
     pub(crate) fn arm_layer_lock(&mut self, now: Instant) {
         self.next_pli_at = Some(now + pli_interval(self.rr_rtt));
+    }
+
+    // Packet paths share the requester deadline. Rejected packets must
+    // neither flood the receiver with PLIs nor postpone the next retry.
+    pub(crate) fn take_layer_pli(&mut self, now: Instant) -> bool {
+        if self.next_pli_at.is_some_and(|at| at > now) || !self.wants_keyframe() {
+            return false;
+        }
+        self.arm_layer_lock(now);
+        true
     }
 
     // Go Forwarder.NeedsPeriodicSyncCheck keeps the DD timer running even
@@ -2789,6 +2800,23 @@ mod tests {
         assert_eq!(d.on_vp9_packet(1, 0, false, 0, 0x4c, false), (true, true));
         assert_eq!(d.current, 0);
         assert_eq!(d.on_vp9_packet(0, 0, false, 0, 0x4c, false), (true, true));
+    }
+
+    #[test]
+    fn one_dd_intermediate_layer_keeps_keyframe_retry_until_target_locks() {
+        let now = Instant::now();
+        let mut down = video(now);
+        down.negotiated = true;
+        down.max_spatial = 2;
+        down.target = 2;
+        down.commit_one_dd_selection(0, 0, now);
+        let due = now + pli_interval(None);
+        assert_eq!(down.layer_lock_deadline(), Some(due));
+        assert!(!down.take_layer_pli(due - Duration::from_millis(1)));
+        assert!(down.take_layer_pli(due));
+        assert!(!down.take_layer_pli(due));
+        down.commit_one_dd_selection(2, 0, due);
+        assert_eq!(down.layer_lock_deadline(), None);
     }
 
     #[test]

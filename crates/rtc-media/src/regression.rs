@@ -4046,7 +4046,7 @@ fn one_dd_probe_lock_uses_the_next_temporal_layer_after_the_marker() {
                 .select(&packet, cap, cap == 2, false, marker)
                 .unwrap();
             assert_eq!(output, 2, "finish the packet at the old temporal layer");
-            d.commit_one_dd_selection(0, cap);
+            d.commit_one_dd_selection(0, cap, now);
             assert_eq!(d.current_layer(up), expected, "{mime} marker={marker}");
             assert_eq!(d.grant_locked(low, up), marker);
             assert_eq!(d.grant_locked(high, up), !marker);

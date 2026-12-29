@@ -339,10 +339,10 @@ impl MediaEngine {
                 }
                 let resuming = d.current < 0;
                 if selection.is_none() {
+                    want_pli |= d.take_layer_pli(now);
                     d.update_dd_lock_timer(now);
                 }
                 if selection.is_none() && resuming {
-                    want_pli = true;
                     continue;
                 }
                 let mut direct = t.rtc.direct_api();

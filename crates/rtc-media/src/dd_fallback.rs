@@ -525,7 +525,7 @@ impl MediaEngine {
                     }
                 };
                 changed |= before != (d.current, d.forwarded_temporal_cap());
-                want_pli |= !selected && d.wants_keyframe();
+                want_pli |= d.take_layer_pli(now);
                 // An inactive DD selector's initial rejection is irrelevant to
                 // RTPMunger. An already live selector marks this genuine drop.
                 if trigger && !was_active {
