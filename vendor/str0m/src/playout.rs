@@ -10,7 +10,9 @@ pub(crate) struct Playout {
     sent_at: Option<Instant>,
     first_seq: Option<u16>,
     acked: bool,
-    packets: u64,
+    highest: Option<u64>,
+    expected: u64,
+    padding: u64,
     nacks: u64,
 }
 
@@ -29,13 +31,14 @@ impl Playout {
             sent_at: None,
             first_seq: None,
             acked: false,
-            packets: 0,
+            highest: None,
+            expected: 0,
+            padding: 0,
             nacks: 0,
         }
     }
 
     pub(crate) fn extension(&mut self, seq: u16, now: Instant) -> Option<(u32, u32)> {
-        self.packets += 1;
         if self.acked {
             return None;
         }
@@ -48,6 +51,20 @@ impl Playout {
 
     pub(crate) fn restart(&mut self) {
         *self = Self::new((self.min, self.max), self.screen);
+    }
+
+    // RTPStatsSender.DeltaInfoSender measures sequence progress, including
+    // gaps but excluding padding. Late repairs never advance the high water mark.
+    pub(crate) fn sent(&mut self, seq: u64, padding: bool) {
+        if self.screen || (padding && self.highest.is_none()) {
+            return;
+        }
+        let advance = self.highest.map_or(1, |last| seq.saturating_sub(last));
+        if advance != 0 {
+            self.highest = Some(seq);
+            self.expected = self.expected.saturating_add(advance);
+            self.padding += u64::from(padding);
+        }
     }
 
     pub(crate) fn nack(&mut self, count: u64) {
@@ -65,13 +82,14 @@ impl Playout {
         if self.screen {
             return;
         }
-        let percent = self
-            .nacks
-            .saturating_mul(100)
-            .checked_div(self.packets)
-            .unwrap_or(0);
-        self.nacks = 0;
-        self.packets = 0;
+        let expected = std::mem::take(&mut self.expected);
+        let packets = expected.saturating_sub(std::mem::take(&mut self.padding));
+        let nacks = std::mem::take(&mut self.nacks);
+        let percent = if expected > 65536 {
+            0
+        } else {
+            nacks.saturating_mul(100).checked_div(packets).unwrap_or(0)
+        };
         // LiveKit video uses a 90 kHz RTP clock. Convert to whole ms first.
         let target = u64::from(jitter.wrapping_mul(1000) / 90000) * 10
             + percent.saturating_sub(60).saturating_mul(2);
@@ -116,6 +134,37 @@ mod tests {
     }
 
     #[test]
+    fn nack_ratio_uses_expected_media_positions_across_sequence_gaps() {
+        let t = Instant::now();
+        let later = t + Duration::from_millis(1010);
+        for (first, expected) in [(7, None), (9, Some((80, 500)))] {
+            let mut p = Playout::new((10, 500), false);
+            for seq in [first, 10] {
+                p.extension(seq, t);
+                p.sent(u64::from(seq), false);
+            }
+            p.nack(2);
+            p.report(10, 0, later);
+            assert_eq!(p.extension(11, later), expected);
+        }
+    }
+
+    #[test]
+    fn padding_and_late_packets_do_not_dilute_nacks_at_wrap() {
+        let t = Instant::now();
+        let mut p = Playout::new((10, 500), false);
+        p.extension(65534, t);
+        p.sent(65534, false);
+        p.sent(65535, true);
+        p.sent(65536, false);
+        p.sent(65534, false);
+        p.nack(2);
+        let later = t + Duration::from_secs(1);
+        p.report(0, 0, later);
+        assert_eq!(p.extension(1, later), Some((80, 500)));
+    }
+
+    #[test]
     fn playout_ack_wrap_slew_and_screen_share() {
         let t = Instant::now();
         let mut p = Playout::new((100, 120), false);
@@ -135,6 +184,7 @@ mod tests {
         for screen in [false, true] {
             let mut p = Playout::new((10, 0), screen);
             assert_eq!(p.extension(7, t), Some((10, 10000)));
+            p.sent(7, false);
             p.nack(1);
             p.report(7, 0, later);
             assert_eq!(p.extension(8, later), (!screen).then_some((26, 10000)));

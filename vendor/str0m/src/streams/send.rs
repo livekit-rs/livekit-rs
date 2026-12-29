@@ -1220,6 +1220,11 @@ impl StreamTx {
         let seq_no = next.seq_no;
         let kind = next.kind;
         let is_retransmission = matches!(kind, NextPacketKind::Resend(_));
+        if (primary_padding || kind == NextPacketKind::Regular)
+            && let Some(playout) = &mut self.playout
+        {
+            playout.sent(*seq_no, primary_padding || is_padding || header.has_padding);
+        }
         if primary_padding {
             self.rtx_cache.exclude_primary_padding(*seq_no);
             self.primary_barrier = self.last_rtp_write_seq;
