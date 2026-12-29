@@ -1057,7 +1057,7 @@ impl MediaEngine {
             self.emit_bound(di, now);
         }
         if !bound_now.is_empty() {
-            self.allocate_writable_video(tid, now);
+            self.on_downtracks_writable(tid, now);
         }
         self.mark_dirty(tid);
     }
@@ -1203,7 +1203,7 @@ impl MediaEngine {
             self.emit_bound(di, now);
         }
         if !bound.is_empty() {
-            self.allocate_writable_video(tid, now);
+            self.on_downtracks_writable(tid, now);
         }
         for di in failed {
             if let Some(d) = self.downs.get_mut(di)

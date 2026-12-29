@@ -250,6 +250,7 @@ impl Room {
                 enable_data_tracks: self.policy.enable_data_tracks,
                 primary: *id == primary,
                 client_supports_red: supports_red,
+                fire_track_by_rtp: params.capabilities.video_publication_requires_rtp,
                 codec_restrictions,
                 codec_switch_requires_renegotiation: params
                     .capabilities

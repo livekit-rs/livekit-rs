@@ -132,6 +132,7 @@ fn transport_spec(tid: TransportId, role: PcRole) -> TransportSpec {
         enable_data_tracks: true,
         primary: true,
         client_supports_red: false,
+        fire_track_by_rtp: false,
         codec_restrictions: Default::default(),
         answer_dtls_role_server: true,
         trims_publisher_answer_codecs: false,
@@ -310,18 +311,25 @@ fn mute_wire_opus() {
     check_mute_wire("audio/opus", 111, &expected);
 }
 
-fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
-    check_audio_mute(mime, output, silence, false, 50);
-    check_audio_mute(mime, output, silence, true, 50);
-    check_audio_mute(mime, output, silence, true, 5);
+#[test]
+fn go_startup_video_padding_wire() {
+    check_mute_packets("video/VP8", 96, &[], false, 50, true);
 }
 
-fn check_audio_mute(
+fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
+    check_mute_packets(mime, output, silence, false, 50, false);
+    check_mute_packets(mime, output, silence, false, 250, true);
+    check_mute_packets(mime, output, silence, true, 50, false);
+    check_mute_packets(mime, output, silence, true, 5, false);
+}
+
+fn check_mute_packets(
     mime: &str,
     output: u8,
     silence: &[u8],
     subscriber_mute: bool,
     expected_frames: usize,
+    startup: bool,
 ) {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
@@ -333,6 +341,12 @@ fn check_audio_mute(
     let start = Instant::now();
     let mut engine = engine(start);
 
+    let video = mime.starts_with("video/");
+    let kind = if video {
+        MediaKind::Video
+    } else {
+        MediaKind::Audio
+    };
     let red = output == 63;
     engine.cfg.audio.active_red_encoding = red;
     if !red {
@@ -358,6 +372,7 @@ fn check_audio_mute(
         .set_crypto_provider(rtc_crypto::provider().into())
         .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
         .clear_codecs()
+        .enable_vp8(video)
         .enable_opus(output == 111 || red, red)
         .enable_pcmu(output == 0, false)
         .enable_pcma(output == 8, false)
@@ -365,7 +380,7 @@ fn check_audio_mute(
         .build(start);
     client.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
     let tx_mid = published_mid(&offer(&mut engine, &mut client, tid, start, |change| {
-        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        change.add_media(kind, Direction::SendOnly, None, None, None);
     }));
 
     client.direct_api().set_red_send(tx_mid, false);
@@ -384,18 +399,24 @@ fn check_audio_mute(
     );
 
     offer(&mut engine, &mut client, tid, start, |change| {
-        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        change.add_media(kind, Direction::RecvOnly, None, None, None);
     });
+    engine
+        .transports
+        .get_mut(&tid)
+        .unwrap()
+        .spec
+        .fire_track_by_rtp = startup || subscriber_mute;
     let mut sent = 0;
     let mut muted = false;
     let mut reenabled = false;
     let mut resumed = false;
     let mut timestamps = vec![];
     let step = if output < 10 { 160 } else { 960 };
-    for tick in 0..400u64 {
+    for tick in 0..620u64 {
         let now = start + Duration::from_millis(tick * 10);
         client.handle_input(Input::Timeout(now)).unwrap();
-        if client.is_connected() && (!muted || subscriber_mute) && tick % 2 == 0 {
+        if !startup && client.is_connected() && (!muted || subscriber_mute) && tick % 2 == 0 {
             let writer = client.writer(tx_mid).unwrap();
             let pt = writer.payload_params().next().unwrap().pt();
             let payload = if output < 10 {
@@ -434,8 +455,16 @@ fn check_audio_mute(
 
                 Output::Event(Event::RawPacket(packet)) => {
                     if let str0m::rtp::RawPacket::RtpRx(header, payload) = &*packet {
+                        if video && *header.payload_type == 97 {
+                            // Independently scheduled RTX probes are not the VP8 startup SSRC.
+                            assert!(header.has_padding);
+                            continue;
+                        }
                         assert_eq!(*header.payload_type, output);
-                        if payload.last() != Some(&17) {
+                        if video {
+                            assert!(header.has_padding && !header.marker);
+                            timestamps.push(header.timestamp);
+                        } else if payload.last() != Some(&17) {
                             assert!(header.marker);
                             assert_eq!(payload.as_slice(), silence);
                             timestamps.push(header.timestamp);
@@ -472,7 +501,7 @@ fn check_audio_mute(
             }
             muted = true;
         }
-        if expected_frames < 50 && !reenabled && timestamps.len() == expected_frames {
+        if !startup && expected_frames < 50 && !reenabled && timestamps.len() == expected_frames {
             engine.handle_command(
                 rtc_core::media_api::MediaCommand::UpdateTrackSettings {
                     subscriber: ParticipantSid::from("PA_test"),
@@ -494,6 +523,16 @@ fn check_audio_mute(
                 ))
                 .unwrap();
         }
+    }
+    if startup {
+        assert_eq!(timestamps.len(), expected_frames, "Go SDK startup packets");
+        let advance = if video { 9000 } else { step as u32 };
+        assert!(
+            timestamps
+                .windows(2)
+                .all(|p| p[1].wrapping_sub(p[0]) == advance)
+        );
+        return;
     }
     assert!(muted);
     assert_eq!(timestamps.len(), expected_frames);
@@ -1388,6 +1427,7 @@ fn dual_pc_publisher_and_subscriber_exchange_opus_and_reliable_data() {
             enable_data_tracks: true,
             primary: true,
             client_supports_red: false,
+            fire_track_by_rtp: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
             trims_publisher_answer_codecs: false,
@@ -1820,6 +1860,7 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
             enable_data_tracks: true,
             primary: true,
             client_supports_red: false,
+            fire_track_by_rtp: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
             trims_publisher_answer_codecs: false,
@@ -5093,6 +5134,7 @@ fn one_shot_final_answer_contains_a_real_late_subscription_and_ordinary_offer_is
             enable_data_tracks: false,
             primary: true,
             client_supports_red: false,
+            fire_track_by_rtp: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
             trims_publisher_answer_codecs: false,
@@ -5519,6 +5561,7 @@ fn one_shot_sendrecv_offer_binds_real_publication_and_subscription_on_same_mid()
             enable_data_tracks: false,
             primary: true,
             client_supports_red: false,
+            fire_track_by_rtp: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
             trims_publisher_answer_codecs: false,
@@ -10492,6 +10535,7 @@ fn three_layer_srtp_quality_and_padding(
             enable_data_tracks: true,
             primary: true,
             client_supports_red: false,
+            fire_track_by_rtp: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
             trims_publisher_answer_codecs: false,

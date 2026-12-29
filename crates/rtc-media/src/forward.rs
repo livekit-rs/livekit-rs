@@ -3,7 +3,7 @@
 //! connection quality (sfu-media.md §2-§7).
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rtc_core::config::PliThrottle;
 use rtc_core::ids::{ParticipantSid, TrackSid, TransportId};
@@ -552,7 +552,23 @@ impl MediaEngine {
 
     // Go DownTrack.onBindAndConnectedChange starts layer acquisition when
     // both conditions hold. Allocate once per SDP batch, in either order.
-    pub(crate) fn allocate_writable_video(&mut self, tid: TransportId, now: Instant) {
+    pub(crate) fn on_downtracks_writable(&mut self, tid: TransportId, now: Instant) {
+        if self
+            .transports
+            .get(&tid)
+            .is_some_and(|t| t.spec.fire_track_by_rtp && t.connected && t.usable())
+        {
+            for (_, d) in self.downs.iter_mut() {
+                if d.transport == Some(tid)
+                    && d.negotiated
+                    && !d.codec_failed
+                    && d.startup_left.is_none()
+                {
+                    d.startup_left = Some(if d.is_video() { 50 } else { 250 });
+                    d.startup_next = Some(now + Duration::from_millis(100));
+                }
+            }
+        }
         if self
             .transports
             .get(&tid)
@@ -1420,11 +1436,15 @@ impl MediaEngine {
         let mut applied = Vec::new();
         let mut retries = Vec::new();
         let mut silence = Vec::new();
+        let mut startup = Vec::new();
         for (i, d) in self.downs.iter_mut() {
             if d.poll_settings(now) {
                 applied.push(i);
             } else if d.layer_lock_deadline().is_some_and(|t| t <= now) {
                 retries.push(i);
+            }
+            if d.startup_next.is_some_and(|t| t <= now) {
+                startup.push(i);
             }
             if d.silence_next.is_some_and(|t| t <= now) {
                 silence.push(i);
@@ -1450,36 +1470,60 @@ impl MediaEngine {
             }
         }
         for di in silence {
-            self.inject_silence(di, now);
+            self.inject_synthetic(di, now, false);
+        }
+        for di in startup {
+            self.inject_synthetic(di, now, true);
         }
     }
 
-    /// Flush the subscriber decoder with 20 ms silence packets after publisher mute.
-    fn inject_silence(&mut self, di: usize, now: Instant) {
+    /// Go sendPaddingOnMute starts Pion tracks even if the publisher has
+    /// never sent media. Regular mute flushes use the last forwarded PT.
+    fn inject_synthetic(&mut self, di: usize, now: Instant, startup: bool) {
         use str0m::format::Codec;
         let Some(d) = self.downs.get_mut(di) else {
             return;
         };
-        d.silence_next = None;
-        let (Some(tid), Some(mid), Some((_, pt))) = (d.transport, d.mid, d.last_pt) else {
+        if startup {
+            d.startup_next = None;
+            if d.last_pt.is_some() || !downtrack_writable(d, &self.transports) {
+                return;
+            }
+        } else {
+            d.silence_next = None;
+            if d.silence_left == 0 || d.last_pt.is_none() {
+                return;
+            }
+        }
+        let (Some(tid), Some(mid)) = (d.transport, d.mid) else {
             return;
         };
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
         };
-        if d.silence_left == 0 || !t.usable() || !t.can_send(mid) {
+        if !t.usable() || !t.can_send(mid) {
             return;
         }
-        let Some(params) = t
-            .rtc
-            .writer(mid)
-            .and_then(|w| w.payload_params().find(|p| p.pt() == pt).copied())
-        else {
+        let Some(up) = self.ups.get(d.up) else { return };
+        let Some(params) = t.rtc.writer(mid).and_then(|w| {
+            w.payload_params()
+                .find(|p| {
+                    if let Some((_, pt)) = d.last_pt {
+                        return p.pt() == pt;
+                    }
+                    codecs::mime_of(p.spec().codec).eq_ignore_ascii_case(&up.mime)
+                        || (p.spec().codec == Codec::Opus
+                            && up.mime.eq_ignore_ascii_case("audio/red"))
+                })
+                .copied()
+        }) else {
             return;
         };
+        let pt = params.pt();
         let mut payload = Vec::new();
         let mut wire_pt = pt;
         match params.spec().codec {
+            _ if d.is_video() => {}
             Codec::PCMU => payload.resize(160, 0xff),
             Codec::PCMA => payload.resize(160, 0xd5),
             Codec::Opus => {
@@ -1497,25 +1541,41 @@ impl MediaEngine {
             }
             _ => return,
         }
-        if d.encrypted && payload.len() + self.cfg.sif_trailer.len() <= 1000 {
+        if !d.is_video() && d.encrypted && payload.len() + self.cfg.sif_trailer.len() <= 1000 {
             payload.extend_from_slice(&self.cfg.sif_trailer);
         }
         let mut direct = t.rtc.direct_api();
         let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
             return;
         };
-        let Some(rtp_time) = d.synth_time(SILENCE_INTERVAL, now) else {
-            return;
+        let interval = if d.is_video() {
+            Duration::from_millis(100)
+        } else {
+            SILENCE_INTERVAL
+        };
+        let rtp_time = match d.synth_time(interval, now) {
+            Some(time) => time,
+            None if startup => d.startup_time(params.spec().clock_rate, now),
+            None => return,
         };
         let seq = stream.next_seq_no();
-        stream.write_rtp(
-            // Go sends generated silence directly to the pacer without a retransmit mapping.
-            str0m::rtp::RtpWrite::new(wire_pt, seq, rtp_time.numer() as u32, now, payload)
+        let ts = rtp_time.numer() as u32;
+        stream.write_rtp(if d.is_video() {
+            str0m::rtp::RtpWrite::startup_padding(pt, seq, ts, now)
+        } else {
+            str0m::rtp::RtpWrite::new(wire_pt, seq, ts, now, payload)
                 .marker(true)
-                .nackable(false),
-        );
-        d.silence_left -= 1;
-        d.silence_next = (d.silence_left > 0).then(|| now + SILENCE_INTERVAL);
+                .nackable(false)
+        });
+        if startup {
+            if let Some(left) = &mut d.startup_left {
+                *left -= 1;
+                d.startup_next = (*left > 0).then(|| now + interval);
+            }
+        } else {
+            d.silence_left -= 1;
+            d.silence_next = (d.silence_left > 0).then(|| now + interval);
+        }
         if !self.dirty.contains(&tid) {
             self.dirty.push(tid);
         }

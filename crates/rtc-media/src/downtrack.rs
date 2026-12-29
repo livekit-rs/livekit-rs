@@ -250,6 +250,9 @@ pub(crate) struct DownTrack {
     // audio silence on publisher mute
     pub silence_left: u32,
     pub silence_next: Option<Instant>,
+    /// None until first bind + connect. Never restart on renegotiation.
+    pub startup_left: Option<u8>,
+    pub startup_next: Option<Instant>,
 
     pub scorer: Scorer,
     /// Last cumulative egress counters from str0m stats (deltas).
@@ -352,6 +355,8 @@ impl DownTrack {
             pending_seq_gap: 0,
             silence_left: 0,
             silence_next: None,
+            startup_left: None,
+            startup_next: None,
             scorer: Scorer::new(mime),
             egress_packets: 0,
             egress_nacks: 0,
@@ -1282,8 +1287,13 @@ impl DownTrack {
         MediaTime::new(out, freq)
     }
 
-    /// RTP time for a synthesized frame `step` after the last output (in the last
-    /// output's clock rate).
+    /// Keep the first real media timestamp continuous with the synthetic stream.
+    pub(crate) fn startup_time(&mut self, freq: Frequency, now: Instant) -> MediaTime {
+        let time = self.out_time(MediaTime::new(0, freq), now);
+        self.resync = true;
+        time
+    }
+
     pub(crate) fn synth_time(&mut self, step: Duration, wallclock: Instant) -> Option<MediaTime> {
         let last = self.last_out?;
         let ticks = (step.as_micros() as u64).saturating_mul(last.freq.get() as u64) / 1_000_000;
@@ -1303,7 +1313,10 @@ impl DownTrack {
         if self.is_video() {
             return;
         }
-        if muted && self.last_out.is_some() {
+        if muted
+            && self.last_out.is_some()
+            && (self.startup_left.is_none() || self.last_pt.is_some())
+        {
             self.silence_left = SILENCE_FRAMES;
             self.silence_next = Some(now);
         } else {
@@ -1338,6 +1351,7 @@ impl DownTrack {
         [
             self.settings_deadline(),
             self.silence_next,
+            self.startup_next,
             self.layer_lock_deadline(),
         ]
         .into_iter()

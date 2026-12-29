@@ -354,6 +354,15 @@ impl RtpWrite {
         write
     }
 
+    /// A full padding packet for starting a silent video SSRC.
+    pub fn startup_padding(pt: Pt, seq_no: SeqNo, time: u32, wallclock: Instant) -> Self {
+        let mut payload = vec![0; 255];
+        payload[254] = 255;
+        let mut write = Self::new(pt, seq_no, time, wallclock, payload);
+        write.padding_only = true;
+        write
+    }
+
     /// Set the RTP marker bit.
     pub fn marker(mut self, marker: bool) -> Self {
         self.marker = marker;

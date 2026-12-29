@@ -132,6 +132,7 @@ impl Pair {
         let peer = "127.0.0.1:9502".parse().unwrap();
         engine.create_transport(
             TransportSpec {
+                ice_preference: Default::default(),
                 one_shot: false,
                 id: tid,
                 participant: ParticipantSid::from("PA_consumer"),
@@ -141,6 +142,12 @@ impl Pair {
                 enable_data_tracks: true,
                 primary: true,
                 client_supports_red: false,
+                fire_track_by_rtp: false,
+                codec_restrictions: Default::default(),
+                codec_switch_requires_renegotiation: false,
+                disable_playout_delay: false,
+                answer_dtls_role_server: true,
+                trims_publisher_answer_codecs: false,
                 allow_pause: false,
             },
             IceCredentials::random(),

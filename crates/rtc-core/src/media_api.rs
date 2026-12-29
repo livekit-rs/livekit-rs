@@ -92,6 +92,8 @@ pub struct TransportSpec {
     pub primary: bool,
     /// Client is Firefox / Safari / supports RED (codec negotiation tweaks).
     pub client_supports_red: bool,
+    /// Pion Go SDK requires a first RTP packet to fire OnTrack.
+    pub fire_track_by_rtp: bool,
     /// Answer an actpass offer as the DTLS server when supported by the client.
     pub answer_dtls_role_server: bool,
     pub trims_publisher_answer_codecs: bool,

@@ -27,6 +27,7 @@ fn source_ice_preference_filters_actual_both_pc_sdp_and_trickle_and_remote_admis
                     enable_data_tracks: false,
                     primary: true,
                     client_supports_red: false,
+                    fire_track_by_rtp: false,
                     codec_restrictions: Default::default(),
                     answer_dtls_role_server: true,
                     trims_publisher_answer_codecs: false,

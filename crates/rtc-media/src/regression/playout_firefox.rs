@@ -103,6 +103,7 @@ fn same_room_chrome_firefox_safari_consume_independent_playout_sdp_and_encrypted
                     enable_data_tracks: false,
                     primary: true,
                     client_supports_red: false,
+                    fire_track_by_rtp: false,
                     codec_restrictions: Default::default(),
                     answer_dtls_role_server: true,
                     trims_publisher_answer_codecs: false,

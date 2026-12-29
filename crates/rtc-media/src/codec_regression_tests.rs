@@ -316,6 +316,7 @@ fn actual_dual_codec(
             enable_data_tracks: true,
             primary: true,
             client_supports_red: false,
+            fire_track_by_rtp: false,
             codec_restrictions: Default::default(),
             answer_dtls_role_server: true,
             trims_publisher_answer_codecs: false,
