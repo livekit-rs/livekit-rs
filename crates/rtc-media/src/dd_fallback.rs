@@ -246,6 +246,59 @@ fn vp9(data: &[u8]) -> Option<Payload> {
         switching_up,
     })
 }
+// Match mediatransportutil/codec/keyframe.go for BufferBase's seeder.
+// Decoder random access (IDR) and reception of parameter sets are distinct.
+pub(crate) fn h264_seed(payload: &[u8]) -> bool {
+    let Some((&header, rest)) = payload.split_first() else { return false };
+    let kind = header & 31;
+    match kind {
+        7 => true,
+        28 | 29 => rest.first().is_some_and(|fu| fu & 0x9f == 0x87),
+        24..=27 => {
+            let offset = match kind {
+                26 => 3,
+                27 => 4,
+                _ => 0,
+            };
+            let mut units = if kind == 24 { rest } else { rest.get(2..).unwrap_or_default() };
+            while let [hi, lo, body @ ..] = units {
+                let size = usize::from(u16::from_be_bytes([*hi, *lo]));
+                if size <= offset || size > body.len() {
+                    return false;
+                }
+                if body[offset] & 31 == 7 {
+                    return true;
+                }
+                units = &body[size..];
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn h265_seed(payload: &[u8]) -> bool {
+    let [first, _, rest @ ..] = payload else { return false };
+    let parameter = |byte: &u8| matches!((byte >> 1) & 63, 33 | 34);
+    match (first >> 1) & 63 {
+        48 => {
+            let mut units = rest;
+            while let [hi, lo, body @ ..] = units {
+                if body.first().is_some_and(parameter) {
+                    return true;
+                }
+                let size = usize::from(u16::from_be_bytes([*hi, *lo]));
+                let Some(tail) = body.get(size..) else { return false };
+                units = tail;
+            }
+            false
+        }
+        // Upstream applies the same NAL type mask to the FU header.
+        49 => rest.first().is_some_and(parameter),
+        _ => parameter(first),
+    }
+}
+
 pub(crate) fn vp9_key(data: &[u8]) -> bool {
     vp9(data).is_some_and(|payload| payload.key)
 }
@@ -666,6 +719,20 @@ impl MediaEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h26x_seed_parameter_sets_follow_wire_packetization() {
+        assert!(h264_seed(&[0x67]));
+        assert!(h264_seed(&[24, 0, 1, 0x68, 0, 1, 0x67]));
+        assert!(h264_seed(&[26, 0, 0, 0, 4, 0, 0, 0, 0x67]));
+        assert!(!h264_seed(&[24, 0, 2, 0x67]));
+        assert!(!h264_seed(&[28, 7]));
+        assert!(h265_seed(&[96, 1, 0, 2, 64, 1, 0, 2, 66, 1]));
+        assert!(h265_seed(&[98, 1, 0x44]));
+        assert!(!h265_seed(&[98, 1, 0x93]));
+        assert!(!h265_seed(&[96, 1, 0, 4, 64]));
+    }
+
     #[test]
     fn buffer_and_selector_latches_preserve_padding_malformed_and_real_source_lifetimes() {
         let mut source = Source::default();

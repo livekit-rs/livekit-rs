@@ -1374,7 +1374,14 @@ impl MediaEngine {
                     if !up.accepts_initial_codec(crate::codecs::mime_of(data.params.spec().codec)) {
                         return;
                     }
-                    let key = match data.params.spec().codec {
+                    let codec = data.params.spec().codec;
+                    if matches!(codec, str0m::format::Codec::H264 | str0m::format::Codec::H265) {
+                        // Bind before seeding: a codec change resets the seed window.
+                        up.set_mime(crate::codecs::mime_of(codec), data.packet.timestamp);
+                    }
+                    let key = match codec {
+                        str0m::format::Codec::H264 => crate::dd_fallback::h264_seed(&data.packet.payload),
+                        str0m::format::Codec::H265 => crate::dd_fallback::h265_seed(&data.packet.payload),
                         str0m::format::Codec::Vp8 => str0m::format::detect_vp8_keyframe(&data.packet.payload),
                         str0m::format::Codec::Vp9 => crate::dd_fallback::vp9_key(&data.packet.payload),
                         str0m::format::Codec::Av1 => crate::dd_fallback::av1_key(&data.packet.payload),
@@ -1414,7 +1421,6 @@ impl MediaEngine {
                     && let Some(up) = self.ups.get_mut(ui)
                 {
                     let codec = data.params.spec().codec;
-                    up.set_mime(crate::codecs::mime_of(codec), data.packet.timestamp);
                     let layer = up.tracker_spatial(data.rid);
                     up.one_dd.bind_frame_source(layer as usize, &data);
                     let temporal = if codec == str0m::format::Codec::H265 {

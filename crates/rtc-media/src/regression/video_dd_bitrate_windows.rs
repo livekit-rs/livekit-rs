@@ -257,9 +257,9 @@ fn report_after(
                 let mut api = peer.direct_api();
                 let writer = api.stream_tx_by_mid(mid, None).unwrap();
                 let mut start_payload = if selected == Codec::H264 {
-                    vec![0x7c, 0x85]
+                    vec![0x7c, if unassembled { 0x87 } else { 0x85 }]
                 } else if selected == Codec::H265 {
-                    vec![0x62, 1, 0x93]
+                    if unassembled { vec![0x44, 1, 0x80] } else { vec![0x62, 1, 0x93] }
                 } else if vp8 {
                     vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
                 } else {
@@ -397,6 +397,11 @@ fn report_after(
                 break;
             }
         }
+    }
+    if let ReportProfile::H26x { codec, complete } = profile {
+        // Parameter sets satisfy Go's seeder before a complete frame arrives.
+        // The complete variant carries only IDR slices, without parameter sets.
+        assert_eq!(engine.ups.get(ui).unwrap().seed_deadline().is_some(), complete, "{codec:?}");
     }
     if unassembled {
         let up = engine.ups.get(ui).unwrap();

@@ -1117,7 +1117,9 @@ impl MediaEngine {
                 && av1
                     .as_ref()
                     .map_or_else(|| data.is_keyframe(), |picture| picture.keyframe);
-            if is_video {
+            // H.26x packet events already checked for parameter sets. An
+            // assembled IDR alone must not cancel pending seed requests.
+            if is_video && !(h26x && packet_cost_owned) {
                 up.observe_seed_frame(data.rid, keyframe, now);
             }
             if up.muted || up.subscribers.is_empty() {
