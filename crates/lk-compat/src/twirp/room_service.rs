@@ -350,6 +350,12 @@ async fn create_room_wire(
         ));
     }
     for agent in &req.agents {
+        if agent.agent_name.len() > super::other_services::agent_dispatch::MAX_AGENT_NAME_BYTES {
+            return Err(TwirpError::invalid_argument_arg(
+                "agent_name",
+                "agent name exceeds limit",
+            ));
+        }
         check_metadata(state, &agent.metadata)?;
         check_attributes(state, &agent.attributes)?;
         // roomservice.go:116-121, per agent entry and in this order.
@@ -618,7 +624,7 @@ async fn remove_participant(
 }
 
 /// `roomservice.go:252-260` — the two wrapped psrpc sentinels, cap included.
-fn check_room_name_limit(limit: i64, room: &str) -> TwirpResult<()> {
+pub(super) fn check_room_name_limit(limit: i64, room: &str) -> TwirpResult<()> {
     if rtc_core::config::signed_byte_length_allowed(limit, room.len()) {
         Ok(())
     } else {
@@ -1202,6 +1208,34 @@ mod signed_name_consumer_tests {
             .code,
             Code::Unauthenticated
         );
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
+    #[tokio::test]
+    async fn create_room_rejects_oversized_agent_name_before_allocation() {
+        let (state, net) = crate::test_support::state().await;
+        let mut auth = VerifiedToken::default();
+        auth.grants.video.room_create = true;
+        auth.extra.has_video = true;
+        let error = create_room(
+            &state,
+            Some(&auth),
+            pb::CreateRoomRequest {
+                name: "agent-limit".into(),
+                agents: vec![pb::RoomAgentDispatch {
+                    agent_name: "界".repeat(86),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, Code::InvalidArgument);
+        assert_eq!(error.msg, "agent_name agent name exceeds limit");
+        assert_eq!(error.meta["argument"], "agent_name");
+        assert!(!state.manager().room_exists(&state.room_key("agent-limit")));
         state.manager().close_all().await;
         net.shutdown();
     }

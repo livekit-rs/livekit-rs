@@ -311,6 +311,40 @@ where
 }
 
 #[tokio::test]
+async fn create_limits_check_utf8_names_in_order_before_auto_create() {
+    let mut config = crate::test_support::config();
+    config.room.auto_create = true;
+    config.limits.max_room_name_length = 3;
+    let (state, net) = state_with_config(config).await;
+    let token = admin("éé");
+    for (len, expected) in [
+        (129, "agent name exceeds limit"),
+        (128, "room name length exceeds limits: max length 3"),
+    ] {
+        let body = pb::CreateAgentDispatchRequest {
+            room: "éé".into(),
+            agent_name: "é".repeat(len),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let error = call(
+            &state,
+            Some(&token),
+            "CreateDispatch",
+            Codec::Protobuf,
+            &body,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, Code::InvalidArgument);
+        assert_eq!(error.msg, expected);
+        assert!(!state.manager().room_exists(&state.room_key("éé")));
+    }
+    state.manager().close_all().await;
+    net.shutdown();
+}
+
+#[tokio::test]
 async fn real_room_dispatch_crud_is_shared_cloned_and_filtered_across_codecs() {
     let (state, net) = state(true).await;
     let token = admin("room");

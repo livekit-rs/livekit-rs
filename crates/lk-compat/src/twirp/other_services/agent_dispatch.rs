@@ -13,6 +13,16 @@ use crate::state::AppState;
 use axum::response::Response;
 use lk_protocol::twirp_json::livekit as tj;
 
+// Go pkg/limits.MaxIdentifierLength applies to both agent creation paths.
+pub(crate) const MAX_AGENT_NAME_BYTES: usize = 256;
+
+struct DispatchLimits {
+    room_name: i64,
+    metadata: Option<usize>,
+    attributes: Option<usize>,
+    lk_attributes: Option<usize>,
+}
+
 /// Typed requests after the generated transport decoder and service preflight.
 #[derive(Debug)]
 pub enum DispatchRequest {
@@ -32,12 +42,40 @@ pub fn prepare(
     max_attributes: Option<usize>,
     max_lk_attributes: Option<usize>,
 ) -> Result<DispatchRequest, TwirpError> {
+    prepare_with_limits(
+        auth,
+        method,
+        codec,
+        body,
+        DispatchLimits {
+            room_name: 0,
+            metadata: max_metadata,
+            attributes: max_attributes,
+            lk_attributes: max_lk_attributes,
+        },
+    )
+}
+
+fn prepare_with_limits(
+    auth: Option<&VerifiedToken>,
+    method: &str,
+    codec: Codec,
+    body: &[u8],
+    limits: DispatchLimits,
+) -> Result<DispatchRequest, TwirpError> {
     match method {
         "CreateDispatch" => {
             let req: pb::CreateAgentDispatchRequest = decode(codec, body)?;
             ensure_admin(auth, &req.room)?;
             validate_deployment(&req.deployment)?;
-            if exceeds(max_metadata, req.metadata.len()) {
+            if req.agent_name.len() > MAX_AGENT_NAME_BYTES {
+                return Err(TwirpError::new(
+                    Code::InvalidArgument,
+                    "agent name exceeds limit",
+                ));
+            }
+            crate::twirp::room_service::check_room_name_limit(limits.room_name, &req.room)?;
+            if exceeds(limits.metadata, req.metadata.len()) {
                 return Err(TwirpError::new(
                     Code::InvalidArgument,
                     "metadata size exceeds limits",
@@ -48,18 +86,18 @@ pub fn prepare(
             let (general_size, lk_size) = rtc_core::config::split_attributes_size(
                 req.attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             );
-            if exceeds(max_attributes, general_size) {
+            if exceeds(limits.attributes, general_size) {
                 return Err(TwirpError::new(
                     Code::InvalidArgument,
                     "attribute size exceeds limits",
                 ));
             }
-            if exceeds(max_lk_attributes, lk_size) {
+            if exceeds(limits.lk_attributes, lk_size) {
                 return Err(TwirpError::new(
                     Code::InvalidArgument,
                     format!(
                         "attribute size exceeds limits: lk. attributes max size {}",
-                        max_lk_attributes.unwrap_or(0)
+                        limits.lk_attributes.unwrap_or(0)
                     ),
                 ));
             }
@@ -146,14 +184,17 @@ pub async fn call(
     codec: Codec,
     body: &[u8],
 ) -> Result<Response, TwirpError> {
-    let prepared = prepare(
+    let prepared = prepare_with_limits(
         auth,
         method,
         codec,
         body,
-        state.config.limits.max_metadata_size,
-        state.config.limits.max_attributes_size,
-        state.config.limits.max_lk_attributes_size,
+        DispatchLimits {
+            room_name: state.config.limits.max_room_name_length,
+            metadata: state.config.limits.max_metadata_size,
+            attributes: state.config.limits.max_attributes_size,
+            lk_attributes: state.config.limits.max_lk_attributes_size,
+        },
     )?;
     match prepared {
         DispatchRequest::Create(req) => {
