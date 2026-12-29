@@ -4409,21 +4409,47 @@ fn cooperative_fps_increase_waits_for_a_new_temporal_grant() {
 
 #[test]
 fn cooperative_bind_uses_weighted_offer_on_connected_transport() {
+    check_cooperative_bind(false);
+}
+
+#[test]
+fn cooperative_bind_when_estimator_is_congested_but_no_track_is_deficient() {
+    check_cooperative_bind(true);
+}
+
+fn check_cooperative_bind(congested: bool) {
     let now = Instant::now();
     let (mut e, tid, active, mut peer, _) = peer_stats_connected_fixture(now);
     let first = now + Duration::from_secs(1);
     let up = e.ups.get_mut(e.downs.get(active).unwrap().up).unwrap();
     up.configure_bitrate_reports(Default::default());
-    for temporal in 0..4 {
+    for temporal in 0..if congested { 3 } else { 4 } {
         up.record_bitrate_bytes(0, temporal, 25_000, now);
     }
     up.advance_bitrate_reports(first);
     let t = e.transports.get_mut(&tid).unwrap();
     t.spec.allow_pause = true;
-    t.allocator_deficient = true;
+    if congested {
+        let mut config = rtc_core::config::CongestionControl::default();
+        config.stream_allocator.min_channel_capacity = 600_000;
+        let estimate = &mut config.remote_bwe.channel_observer_non_probe.estimate;
+        estimate.required_samples = 3;
+        estimate.required_samples_min = 3;
+        estimate.collapse_threshold = rtc_core::config::PolicyDuration::ZERO;
+        let mut feedback = crate::feedback::Feedback::new(&config, now);
+        feedback.update_tracks(vec![Mid::new()], 1_000_000);
+        for (ms, rate) in [(10, 800_000), (20, 600_000), (30, 400_000)] {
+            feedback.estimate(rate, &[], &mut t.rtc, now + Duration::from_millis(ms));
+        }
+        assert!(feedback.is_congested());
+        assert_eq!(feedback.capacity(), 600_000);
+        t.remote_feedback = Some(feedback);
+    }
+    t.allocator_deficient = !congested;
     t.committed_channel_capacity_bps = 600_000;
     e.allocate_transport(tid, first);
     assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 2);
+    assert_eq!(e.transports[&tid].allocator_deficient, !congested);
     let added = add_managed_track_with_source(
         &mut e, &mut peer, tid, first, "TR_added".into(), 200_000,
         |up| {

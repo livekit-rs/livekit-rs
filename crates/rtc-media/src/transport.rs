@@ -388,6 +388,27 @@ pub(crate) struct NativeProbeCounters {
 }
 
 impl Transport {
+    pub(crate) fn estimator_congested(&self) -> bool {
+        match &self.remote_feedback {
+            Some(remote) => remote.is_congested(),
+            None => {
+                self.has_bwe
+                    && self.send_side.as_ref().is_some_and(|send_side| {
+                        send_side.congestion_state()
+                            == crate::send_side_bwe::CongestionState::Congested
+                    })
+            }
+        }
+    }
+
+    // StreamAllocator.allocateTrack requires both a stable allocator and
+    // a non-congested estimator before it can grant optimal layers freely.
+    pub(crate) fn needs_cooperative_allocation(&self) -> bool {
+        self.has_bwe
+            && self.bw_override_bps == 0
+            && (self.allocator_deficient || self.estimator_congested())
+    }
+
     /// Match this MID's negotiated codecs, including RED which str0m folds
     /// into the payload it protects. A session-wide RED mapping is insufficient.
     pub(crate) fn any_negotiated_codec(&self, mid: Mid, matches: impl Fn(&str) -> bool) -> bool {

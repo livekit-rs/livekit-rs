@@ -2328,7 +2328,7 @@ impl MediaEngine {
             t.prober_deadline = None;
         }
         let pass = match changes.as_ref() {
-            Some(list) if t.has_bwe && t.allocator_deficient && t.bw_override_bps == 0 => {
+            Some(list) if t.needs_cooperative_allocation() => {
                 if list.is_empty() {
                     AllocationPass::Retain
                 } else {
@@ -2363,7 +2363,7 @@ impl MediaEngine {
             .map(|t| {
                 // Statistics alone are not a congestion or layer change.
                 // Keep probe gains until a real allocation event arrives.
-                let pass = if t.has_bwe && t.allocator_deficient && t.bw_override_bps == 0 {
+                let pass = if t.needs_cooperative_allocation() {
                     AllocationPass::Retain
                 } else {
                     AllocationPass::Rebuild
@@ -3081,16 +3081,7 @@ impl MediaEngine {
                 .committed_channel_capacity_bps
                 .max(i64::try_from(bps).unwrap_or(i64::MAX));
         }
-        let congested = match &t.remote_feedback {
-            Some(remote) => remote.is_congested(),
-            None => {
-                t.has_bwe
-                    && t.send_side.as_ref().is_some_and(|send_side| {
-                        send_side.congestion_state()
-                            == crate::send_side_bwe::CongestionState::Congested
-                    })
-            }
-        };
+        let congested = t.estimator_congested();
         let capacity = if t.bw_override_bps > 0 || t.allocator_deficient || congested {
             t.capacity()
         } else {
