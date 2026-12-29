@@ -205,7 +205,7 @@ pub(crate) struct DownTrack {
     pub max_spatial: i32,
     /// Allocator cap (-1 = BW paused).
     pub alloc_cap: i32,
-    // Unlike alloc_cap, this retains the exact granted cell even when unconstrained.
+    // Selector target used for pricing, including packet-path simulcast locks.
     pub(crate) last_grant: crate::allocator::LayerGrant,
     pub(crate) last_requested_bps: u64,
     pub(crate) allocation_deficient: bool,
@@ -699,6 +699,11 @@ impl DownTrack {
         // Simulcast.Select locks the selector at the subscription ceiling,
         // but Base.CheckSync still uses the allocator's requested RID. Only
         // the next allocation may change that request or retire its PLI.
+        // Go BandwidthRequested prices the selector target, not the original
+        // opportunistic grant. Keep the last committed price for dry windows.
+        if self.allow_opportunistic_start && self.last_grant.valid() && layer >= self.max_spatial {
+            self.last_grant.spatial = layer;
+        }
         self.overshoot_locked = layer >= self.max_spatial && self.target != layer;
         self.current = layer;
         if self.current == self.target {
@@ -2924,6 +2929,38 @@ mod tests {
             d.refresh_target([true, false, true], configured);
             assert_eq!(d.on_frame(2, true, now), Forward::Drop);
             assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: true });
+        }
+    }
+
+    #[test]
+    fn simulcast_lock_reprices_retained_target_without_replacing_fallback() {
+        use crate::allocator::{AllocTrack, LayerGrant};
+
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 1;
+        d.last_grant = LayerGrant { spatial: 2, temporal: 1 };
+        d.last_requested_bps = 900;
+        d.refresh_target([true; 3], [true; 3]);
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: true });
+        assert_eq!(d.last_grant.spatial, 2, "still climbing to the preference");
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
+        assert_eq!(d.last_grant, LayerGrant { spatial: 1, temporal: 1 });
+        assert_eq!(d.last_requested_bps, 900);
+        for (rate, expected) in [(300, 300), (0, 900)] {
+            let rates = [[0; 4], [150, rate, 0, 0], [500, 850, 0, 0]];
+            let mut track = AllocTrack {
+                priority: 1,
+                max_spatial: 1,
+                max_temporal: 1,
+                recovery: crate::allocator::recovery_target(
+                    d.last_grant, Some(1), &rates, [true; 3],
+                ),
+                bitrates: rates,
+                exempt: false,
+            };
+            track.price_allocation(Some((d.last_grant, d.last_requested_bps)));
+            assert_eq!(track.cost(d.last_grant), expected);
         }
     }
 
