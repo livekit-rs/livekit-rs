@@ -13,6 +13,28 @@ assert a.output.is_absolute(),'absolute independent output required';a.output.mk
 assert 5000<=a.duration_ms<=30000,'bounded meaningful media duration5000..30000ms'
 sha=lambda f:hashlib.sha256(f.read_bytes()).hexdigest()
 manifest={'runner_sha256':sha(Path(__file__)), 'status':'INCOMPLETE','scope':'Official unmodified livekit-client2.23.0 two actual entries/shared Redis with real tones/data/VP8/reconnect/release; no workers/global certification','binaries':{key:{'path':str(getattr(a,key).resolve()),'sha256':sha(getattr(a,key))}for key in ['go','rust','redis_server']},'sdk_inputs':{str(f.relative_to(interop)):sha(f)for f in [interop/'package.json',interop/'package-lock.json',interop/'run.mjs',interop/'client.html']},'selection':a.only or 'all8','cases':[]}
+sdk_root = interop / 'node_modules/livekit-client'
+sdk_entry = Path(subprocess.check_output(
+    ['node', '-p', "require.resolve('livekit-client')"], cwd=interop, text=True
+).strip()).relative_to(sdk_root.resolve())
+manifest['sdk_version'] = json.loads((sdk_root / 'package.json').read_text())['version']
+assert manifest['sdk_version'] == '2.23.0', 'unexpected installed SDK'
+for path in [sdk_root / 'package.json', sdk_root / sdk_entry]:
+    manifest['sdk_inputs'][str(path.relative_to(interop))] = sha(path)
+for key in ['go', 'rust']:
+    manifest['binaries'][key]['version'] = subprocess.check_output(
+        [str(getattr(a, key).resolve()), '--version'], text=True, timeout=10
+    ).strip()
+
+def check_listener(proc, record, port, protocol='TCP'):
+    args = ['lsof', '-nP', '-t', f'-i{protocol}:{port}']
+    if protocol == 'TCP':
+        args.append('-sTCP:LISTEN')
+    owners = set(subprocess.check_output(args, text=True, timeout=5).split())
+    if proc.poll() is not None or owners != {str(proc.pid)}:
+        raise RuntimeError(f'{protocol} {port} expected PID {proc.pid}, observed {owners}')
+    record.setdefault('listeners', {})[f'{protocol}/{port}'] = proc.pid
+
 def save():(a.output/'execution.json').write_text(json.dumps(manifest,indent=2)+'\n')
 def redis(port,*args):
  with socket.create_connection(('127.0.0.1',port),timeout=2)as s:
@@ -95,11 +117,15 @@ for kinds in [('go','go'),('rust','rust'),('go','rust'),('rust','go')]:
     try:return redis(redis_port,'PING')==b'PONG'
     except OSError:return False
    wait(redis_ready,'owned redis ready')
+   check_listener(rp, rr, redis_port)
    ids=set()
    for index,kind in enumerate(kinds):
     cfg=out/f'node-{index}.yaml';cfg.write_text(json.dumps(config(http_ports[index],media_tcp[index],media_udp[index],redis_port),indent=2)+'\n');log=(out/f'node-{index}.log').open('wb');logs.append(log)
     proc=subprocess.Popen([str(getattr(a,kind).resolve()),'--config',str(cfg),'--dev'],stdout=log,stderr=subprocess.STDOUT);record={'kind':kind,'index':index,'pid':proc.pid,'config_sha256':sha(cfg),'entry':'ws://127.0.0.1:'+str(http_ports[index]),'media_tcp':media_tcp[index],'media_udp':media_udp[index]};owned.append((proc,record));row['servers'].append(record);save();wait(lambda:alive_http(http_ports[index],proc),'node http readiness')
     wait(lambda:len(set(x.decode()for x in redis(redis_port,'HKEYS','nodes'))-ids)==1,'one actual Redis node registration')
+    check_listener(proc, record, http_ports[index])
+    check_listener(proc, record, media_tcp[index])
+    check_listener(proc, record, media_udp[index], 'UDP')
     current=set(x.decode()for x in redis(redis_port,'HKEYS','nodes'));record['node_id']=(current-ids).pop();ids=current;save()
    assert len(ids)==2
    def collect():
