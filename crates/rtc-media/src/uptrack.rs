@@ -495,6 +495,9 @@ impl UpTrack {
     ) {
         let new_receiver = self.transport != transport || self.mid != mid;
         if new_receiver {
+            // Check the new receiver's first payload against the publication
+            // again. The logical track's codec regression decision stays sticky.
+            self.started = false;
             // The ingress counters and DD structures belong to the old RTP
             // receiver even when the publication SID and codec are unchanged.
             self.ingress_packets.clear();
@@ -2133,6 +2136,27 @@ mod svc_tests {
             Some(None)
         );
     }
+    #[test]
+    fn rebind_checks_initial_codec_again_only_on_receiver_replacement() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.spec.codecs.push(rtc_core::model::TrackCodec {
+            mime_type: "video/VP9".into(),
+            ..Default::default()
+        });
+        let original = up.transport;
+        for (tid, mid, retained) in [
+            (original, up.mid, true),
+            (original, Mid::from("1"), false),
+            (TransportId::next(), Mid::from("1"), false),
+        ] {
+            up.started = true;
+            up.rebind_source(tid, mid, vec![], "video/VP9", up.spec.clone(), now);
+            assert_eq!(up.accepts_initial_codec("video/VP8"), retained);
+            assert!(up.accepts_initial_codec("video/VP9"));
+        }
+    }
+
     #[test]
     fn rebind_restarts_layer_activity_and_pli_only_for_a_new_receiver() {
         let now = Instant::now();

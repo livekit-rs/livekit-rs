@@ -2102,8 +2102,14 @@ impl MediaEngine {
             });
         let ui = match existing {
             Some(ui) => {
-                let u = self.ups.get_mut(ui).expect("indexed up track");
+                let u = self.ups.get(ui).expect("indexed up track");
                 let old_key = (u.transport, u.mid);
+                if old_key != (tid, mid) {
+                    // Drain before reusing the slot. Late source snapshots must
+                    // not restart the replacement or invalidate its codec.
+                    self.retire_receiver_traffic(ui, now);
+                }
+                let u = self.ups.get_mut(ui).expect("indexed up track");
                 let receiver_changed = old_key != (tid, mid) || !u.mime.eq_ignore_ascii_case(&mime);
                 u.rebind_source(tid, mid, rids, &mime, spec, now);
                 if receiver_changed {

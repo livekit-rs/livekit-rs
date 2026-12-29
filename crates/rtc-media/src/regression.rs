@@ -13075,6 +13075,17 @@ fn authenticated_source_restart_config_discards_only_old_partial_window_and_keep
             if enabled { 2 } else { 7 },
             "old unreported source must be discarded only on enabled restart; disabled sees original plus final legal packet"
         );
+        if enabled {
+            let now = start + Duration::from_secs(7);
+            let added = offer(&mut engine, &mut peer, tid, now, |api| {
+                api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+            });
+            let replacement = published_mid(&added);
+            assert_ne!(replacement, mid);
+            engine.bind_track(tid, &replacement.to_string(), sid.clone(), now);
+            assert_eq!(engine.up_by_mid[&(tid, replacement)], original_up);
+            assert_eq!(engine.receiver_traffic.test_bound_sources().0, 0);
+        }
         engine.unpublish(&sid, start + Duration::from_secs(8));
         assert!(engine.up_by_mid.is_empty());
         assert!(engine.up_by_sid.is_empty());
