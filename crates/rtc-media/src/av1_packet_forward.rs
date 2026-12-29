@@ -321,6 +321,9 @@ impl MediaEngine {
                     d.current,
                     packet.time.numer(),
                 );
+                let selection = selection.filter(|s| {
+                    !up.svc || !d.hold_for_downgrade(i32::from(s.spatial))
+                });
                 if selection_availability != available {
                     d.refresh_target(available, configured_layers);
                 }

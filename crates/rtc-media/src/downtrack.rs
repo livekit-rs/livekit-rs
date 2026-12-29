@@ -180,7 +180,7 @@ pub(crate) struct DownTrack {
     // Unlike alloc_cap, this retains the exact granted cell even when unconstrained.
     pub(crate) last_grant: crate::allocator::LayerGrant,
     pub(crate) last_requested_bps: u64,
-    pub(crate) rtx_deficient: bool,
+    pub(crate) allocation_deficient: bool,
     /// Temporal layer the allocator granted, `MAX_TEMPORAL` when unconstrained.
     /// This is the ladder step that turns a granted `(spatial, temporal)` cost into
     /// packets that are actually forwarded.
@@ -294,7 +294,7 @@ impl DownTrack {
             alloc_cap: MAX_SPATIAL,
             last_grant: crate::allocator::LayerGrant::PAUSED,
             last_requested_bps: 0,
-            rtx_deficient: false,
+            allocation_deficient: false,
             alloc_temporal_cap: crate::layers::MAX_TEMPORAL as u8,
             pub_muted: false,
             bw_paused: false,
@@ -723,10 +723,16 @@ impl DownTrack {
         i32::from(current).min(highest) == grant.temporal.min(highest)
     }
 
+    /// Go FlagPauseOnDowngrade holds the old layer only for a bandwidth
+    /// shortfall. A subscriber preference change can keep sending until lock.
+    pub(crate) fn hold_for_downgrade(&self, selected: i32) -> bool {
+        self.allocation_deficient && self.target < selected
+    }
+
     /// Go Forwarder.FilterRTX suppresses all repairs during a deficient
     /// downgrade, then excludes old higher encodings until bandwidth recovers.
     pub(crate) fn rtx_max_spatial(&self) -> Option<i32> {
-        self.rtx_deficient.then_some(if self.target < self.current {
+        self.allocation_deficient.then_some(if self.hold_for_downgrade(self.current) {
             INVALID_SPATIAL
         } else {
             self.current
@@ -996,7 +1002,7 @@ impl DownTrack {
             self.commit_simulcast_layer(new);
             self.resync = true;
         }
-        if layer != self.current {
+        if layer != self.current || self.hold_for_downgrade(self.current) {
             return Forward::Drop;
         }
         Forward::Send { resumed }
@@ -1026,7 +1032,11 @@ impl DownTrack {
                 self.next_pli_at = None;
             }
         }
-        if self.current < 0 || highest < self.current || temporal > self.svc_temporal {
+        if self.current < 0
+            || highest < self.current
+            || temporal > self.svc_temporal
+            || self.hold_for_downgrade(self.current)
+        {
             Forward::Drop
         } else {
             Forward::Send { resumed }
@@ -1071,7 +1081,10 @@ impl DownTrack {
             switching_up && beginning,
             ending,
         );
-        if self.target < 0 || (previous < 0 && verdict == Forward::Drop) {
+        if self.target < 0
+            || (previous < 0 && verdict == Forward::Drop)
+            || self.hold_for_downgrade(self.current)
+        {
             return (false, false);
         }
         let this_spatial = previous.max(self.current);
@@ -2209,8 +2222,14 @@ mod tests {
         d.alloc_cap = 0;
         d.refresh_target([true; 3], [true; 3]);
         assert_eq!(d.rtx_max_spatial(), None);
-        d.rtx_deficient = true;
+        // A subscriber quality change alone still forwards the old layer.
+        assert_eq!(d.on_frame(2, false, now), Forward::Send { resumed: false });
+        d.allocation_deficient = true;
         assert_eq!(d.rtx_max_spatial(), Some(-1));
+        assert_eq!(d.on_frame(2, false, now), Forward::Drop);
+        assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+        assert_eq!(d.current, 2);
+        assert!(d.wants_keyframe());
         assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
         assert_eq!(d.rtx_max_spatial(), Some(0));
         d.alloc_cap = 1;
@@ -2218,8 +2237,29 @@ mod tests {
         assert_eq!(d.rtx_max_spatial(), Some(0));
         assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
         assert_eq!(d.rtx_max_spatial(), Some(1));
-        d.rtx_deficient = false;
+        d.allocation_deficient = false;
         assert_eq!(d.rtx_max_spatial(), None);
+    }
+
+    #[test]
+    fn deficient_downgrade_keeps_the_switch_clock_behind_unsent_frames() {
+        let now = Instant::now();
+        let time = |ticks| MediaTime::new(ticks, Frequency::NINETY_KHZ);
+        for trail_ms in [40, 60] {
+            let mut d = video(now);
+            d.target = 2;
+            d.current = 2;
+            d.out_time(time(1_003_000), now);
+            d.target = 0;
+            d.allocation_deficient = true;
+            assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+            // The lower RID trails the rejected frame, not the last sent one.
+            let mapped = 1_006_000 - trail_ms * 90;
+            let low = time(106_000 - u64::from(trail_ms) * 90);
+            assert!(d.rebase_one_dd_clock(low, Some(mapped)));
+            let next = d.out_original_packet_time(low, now, false);
+            assert_eq!(next.numer(), 1_003_001);
+        }
     }
 
     #[test]

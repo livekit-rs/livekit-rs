@@ -429,6 +429,9 @@ impl MediaEngine {
             } else {
                 Some(0)
             };
+            // Filter before sequence translation: a contiguous drop must
+            // not advance the switch clock, but a gap still needs padding.
+            let selected = selected.filter(|_| !down.hold_for_downgrade(spatial));
             // A filtered marker can still finish a temporal downgrade.
             changed |= previous_temporal != down.one_dd.current_temporal();
             let Some(slot) = down

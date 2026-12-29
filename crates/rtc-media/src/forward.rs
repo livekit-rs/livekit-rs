@@ -538,7 +538,7 @@ impl MediaEngine {
         let Some(up) = ups.get_mut(d.up) else { return };
         let changed = d.refresh_target(up.available(now), up.configured_layers());
         if changed
-            && d.rtx_deficient
+            && d.allocation_deficient
             && let (Some(tid), Some(mid)) = (d.transport, d.mid)
             && let Some(t) = transports.get_mut(&tid)
             && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
@@ -949,7 +949,7 @@ impl MediaEngine {
                     d.arm_layer_lock(now);
                     want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
                 }
-                if d.rtx_deficient
+                if d.allocation_deficient
                     && (target_changed || before != d.current)
                     && let Some(t) = transports.get_mut(&out_tid)
                     && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
@@ -2600,7 +2600,7 @@ impl MediaEngine {
                 }
                 d.last_grant = grant;
                 let deficient = allocator::is_deficient(&tracks[k], d.last_grant);
-                d.rtx_deficient = !hold && deficient;
+                d.allocation_deficient = !hold && deficient;
                 d.last_requested_bps = if dry { 0 } else { tracks[k].cost(d.last_grant) };
                 if tracks[k].max_spatial < 0 {
                     continue;
