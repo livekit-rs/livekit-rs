@@ -286,6 +286,38 @@ mod source_history_tests {
     use super::*;
 
     #[test]
+    fn source_history_expires_old_retransmissions_and_accepts_low_sequences_after_rebind() {
+        let now = Instant::now();
+        for replace_ssrc in [false, true] {
+            let mut stream = StreamRx::new(
+                7.into(),
+                MidRid("mid".into(), None),
+                false,
+                Duration::from_millis(1500),
+            );
+            stream.history.observe(now, 65000, false);
+            let cached = stream.history.window(500, 0, 65000);
+            stream.history.observe(now, 65001, true);
+            stream.history.observe(now, 65002, false);
+            assert!(!stream.change_ssrc(7.into()));
+            assert!(cached.readable());
+
+            if replace_ssrc {
+                assert!(stream.change_ssrc(8.into()));
+            } else {
+                stream.restart_receive_traffic();
+            }
+            assert!(!cached.readable());
+            stream.history.observe(now, 10, false);
+            let fresh = stream.history.window(500, 0, 10);
+            assert!(fresh.readable());
+            assert_eq!(stream.history.ordinal(10), 10);
+            stream.history.observe(now, 310, false);
+            assert!(!fresh.readable());
+        }
+    }
+
+    #[test]
     fn gaps_wrap_padding_and_late_repair_share_one_ring() {
         let now = Instant::now();
         let mut history = SourceHistory::default();
@@ -383,6 +415,9 @@ impl StreamRx {
     // Loss, redundant audio and pending feedback belong to one publication.
     // Leave the transport replay register intact when a MID is reused.
     fn reset_source_recovery(&mut self) {
+        // Drop the old floor so cached subscriber packets lose their weak
+        // source windows, even if the new sequence space starts lower.
+        self.history = SourceHistory::default();
         if let Some(queue) = &mut self.publisher_nack {
             queue.restart_source();
         }
@@ -1334,7 +1369,6 @@ impl StreamRx {
     }
 
     pub(crate) fn reset_detected_source(&mut self) {
-        self.history = SourceHistory::default();
         self.reset_source_recovery();
         // Keep an empty register object: constructing it from the crypto ROC
         // watermark would mark the very restart packet already received.

@@ -209,15 +209,6 @@ impl Streams {
     pub(crate) fn generated_receive_nacks(&self) -> u64 {
         self.receive_traffic.generated_nacks()
     }
-    pub(crate) fn restart_receive_traffic(&mut self, mid: Mid) {
-        for stream in self
-            .streams_rx
-            .values_mut()
-            .filter(|stream| stream.mid() == mid)
-        {
-            stream.restart_receive_traffic();
-        }
-    }
     pub(crate) fn new(enable_stats: bool, mtu_warn: usize, pause_threshold: Duration) -> Self {
         Self {
             streams_rx: Default::default(),

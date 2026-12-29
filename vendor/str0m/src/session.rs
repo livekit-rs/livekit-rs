@@ -957,6 +957,19 @@ impl Session {
         self.handle_rtp(now, header, message);
     }
 
+    pub(crate) fn restart_receive_traffic(&mut self, mid: Mid) {
+        self.pending_media_packets.retain(|packet| packet.mid != mid);
+        for stream in self.streams.streams_rx_by_mid(mid) {
+            stream.restart_receive_traffic();
+            // Retained repair packets must never decode against a new
+            // publication, even when the negotiated FEC pair is unchanged.
+            let ssrc = stream.ssrc();
+            if self.fec.protects(ssrc) {
+                self.fec.push(crate::fec_repair::FecInput::Reset { ssrc });
+            }
+        }
+    }
+
     /// Consume a packet from a declared FlexFEC-03 repair stream.
     ///
     /// pion gives the repair stream a buffer that is never bound (`buffer.go:441-446`), so the
@@ -3761,6 +3774,14 @@ mod tests {
         let packet = session.pending_media_packets.pop_front().unwrap();
         assert_ne!(Some(packet.source_id), actual_source);
         assert_eq!(*packet.packet.seq_no, 110);
+        session.pending_media_packets.push_back(packet);
+        session.restart_receive_traffic("other".into());
+        assert_eq!(session.pending_media_packets.len(), 1);
+        assert!(session.fec.take().is_empty());
+        session.restart_receive_traffic(mid);
+        assert!(session.pending_media_packets.is_empty());
+        assert!(matches!(session.fec.take().as_slice(),
+            [crate::FecInput::Reset { ssrc }] if **ssrc == 101));
         session.remove_media(mid);
         assert!(session.pending_media_packets.is_empty());
         assert!(session.streams.stream_rx(&101.into()).is_none());
