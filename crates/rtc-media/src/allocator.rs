@@ -131,7 +131,14 @@ impl AllocTrack {
         }
         self.max_temporal = self.cap().temporal.min(recovery.width - 1);
         let (selected, price) = optimal(self);
-        self.bitrates[selected.spatial as usize][self.max_temporal as usize] = price;
+        // A resumed RID can be requested before its first bitrate window.
+        // Charge the best measured rate without exposing it to probing.
+        let spatial = recovery.available[..=self.cap().spatial as usize]
+            .iter()
+            .rposition(|&active| active)
+            .unwrap_or(0)
+            .max(selected.spatial as usize);
+        self.bitrates[spatial][self.max_temporal as usize] = price;
     }
 
     fn for_recovery(&self) -> Self {
@@ -525,6 +532,7 @@ pub(crate) fn next_boost_layer(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RecoveryTarget {
     desired: LayerGrant,
+    available: [bool; 3],
     width: i32,
     measured: [[bool; 4]; 3],
     pub(crate) simulcast: bool,
@@ -566,6 +574,7 @@ pub(crate) fn recovery_target(
         });
     Some(RecoveryTarget {
         desired,
+        available,
         width: highest + 1,
         simulcast: false,
         measured: rates.map(|row| row.map(|bps| bps != 0)),
@@ -1997,6 +2006,18 @@ mod tests {
         assert_eq!(next_probe_transition(std::slice::from_ref(&camera), &plan), Some(770));
         catch_up(&[camera], &mut grants, 880);
         assert_eq!(grants, [high]);
+    }
+
+    #[test]
+    fn optimal_requests_resumed_rid_before_its_first_rate_window() {
+        let mut camera = track(1, 2, B);
+        let mut measured = [[0; 4]; 3];
+        measured[0][0] = 100;
+        camera.bitrates = measured;
+        camera.recovery = recovery_target(camera.cap(), Some(2), &measured, [true, false, true]);
+        camera.price_optimal_temporal();
+        assert_eq!(optimal(&camera), (LayerGrant { spatial: 2, temporal: 2 }, 100));
+        assert_eq!(camera.recovery_rates(), measured);
     }
 
     #[test]
