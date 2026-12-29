@@ -856,3 +856,59 @@ async fn blocked_local_grant_survives_method_timeout() {
     requests.unsubscribe(&spec.request_channel()).await.unwrap();
     client.close();
 }
+
+#[tokio::test]
+async fn blocked_local_bid_finishes_publish_without_starting_expired_work() {
+    let local = local();
+    let bus = RpcBus::from(local.clone());
+    let spec = spec();
+    let server = RpcServer::register_with_raw(
+        local.clone(),
+        spec.clone(),
+        ServerLimits {
+            concurrent: 1,
+            max_request_duration: Duration::from_secs(3),
+            allow_skip_claim: false,
+        },
+        |_, req: RawRequest<lk_protocol::livekit::AgentDispatch>| async move { Ok(req.message) },
+        None,
+    )
+    .await
+    .unwrap();
+    let channel = channels::claim_request(&spec.service, "client");
+    let mut bids = local.subscribe_sized(&channel, false, 1).await;
+    bus.publish(&channel, &pb::ClaimRequest::default())
+        .await
+        .unwrap();
+    let request = pb::Request {
+        request_id: "blocked".into(),
+        client_id: "client".into(),
+        sent_at: unix_ns(),
+        expiry: unix_ns() + 250_000_000,
+        ..Default::default()
+    };
+    bus.publish(&spec.request_channel(), &request)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(server.pending_claims(), 1);
+    bids.recv().await.unwrap();
+    let bytes = tokio::time::timeout(Duration::from_secs(1), bids.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let bid = wire::decode::<pb::ClaimRequest>(&bytes, bus.limits().wire)
+        .unwrap()
+        .message;
+    assert_eq!(bid.request_id, request.request_id);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while server.pending_claims() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.handler_started_for_test(), 0);
+    bids.unsubscribe(&channel).await.unwrap();
+    server.shutdown().await;
+}

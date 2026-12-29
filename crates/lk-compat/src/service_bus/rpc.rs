@@ -1694,20 +1694,45 @@ impl ServerRun {
                         id: request.request_id.clone(),
                     }
                 };
-                self.bus
-                    .publish(
-                        &answer_channel(&self.spec.service, &request, channels::claim_request),
-                        &pb::ClaimRequest {
-                            request_id: request.request_id.clone(),
-                            server_id: self.server_id(),
-                            affinity,
-                        },
-                    )
-                    .await?;
-                let grant = rx.await.map_err(|_| {
-                    RpcError::new("canceled", "server is closed")
-                        .with_origin(RpcErrorOrigin::Closed)
-                })?;
+                let channel = answer_channel(&self.spec.service, &request, channels::claim_request);
+                let bid = pb::ClaimRequest {
+                    request_id: request.request_id.clone(),
+                    server_id: self.server_id(),
+                    affinity,
+                };
+                // Go localbus finishes Publish before starting the grant timer.
+                // Keep Redis and draining servers bounded by the original expiry.
+                let publish_limit = async {
+                    if self.bus.is_local() {
+                        tokio::select! {
+                            _ = self.shutdown.cancelled() => (),
+                            _ = self.retire.cancelled() => (),
+                        }
+                    }
+                    tokio::time::sleep_until(deadline.into()).await;
+                };
+                tokio::select! {
+                    biased;
+                    _ = publish_limit => return Ok(None),
+                    // A failed bid never reached selection. Go returns from
+                    // claimRequest without sending an application response.
+                    result = self.bus.publish(&channel, &bid) => {
+                        if result.is_err() {
+                            return Ok(None);
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let grant = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline.into()) => return Ok(None),
+                    grant = rx => grant.map_err(|_| {
+                        RpcError::new("canceled", "server is closed")
+                            .with_origin(RpcErrorOrigin::Closed)
+                    })?,
+                };
                 if grant.server_id != self.server_id() {
                     return Ok(None);
                 }
@@ -1722,14 +1747,15 @@ impl ServerRun {
             #[cfg(test)]
             self.handler_started
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            (self.handler)(ctx, request.raw_request.clone())
-                .await
-                .map(Some)
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline.into()) => Ok(None),
+                result = async { (self.handler)(ctx, request.raw_request.clone()).await } => result.map(Some),
+            }
         };
         let result = tokio::select! {
             biased;
             _=self.cancel.cancelled()=>return,
-            _=tokio::time::sleep_until(deadline.into())=>return,
             result=body=>result,
         };
         match result {
