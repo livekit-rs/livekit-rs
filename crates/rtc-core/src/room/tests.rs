@@ -7120,13 +7120,19 @@ fn update_audio_owner_request(
 }
 
 #[test]
-fn old_public_update_audio_pending_sorts_flags_any_kind_without_broadcast() {
+fn old_public_update_audio_pending_sorts_flags_matching_kind_without_broadcast() {
     for kind in [TrackKind::Audio, TrackKind::Video] {
         let (mut room, now) = room();
         let owner = room.join(params("alice", 16, true), now).unwrap();
         let transport = transport_of(&room.take_effects(), &owner.sid, PcRole::Single);
         let sid = update_audio_owner_track(&mut room, now, &owner, transport, kind, false);
         update_audio_owner_request(&mut room, &owner, &sid, &[99, -1, 4, 99], now);
+        if kind != TrackKind::Audio {
+            assert!(signals_to(&room.take_effects(), &owner.sid).iter().any(|s| matches!(
+                s, SignalEvent::RequestResponse { outcome: RequestOutcome::NotFound, .. }
+            )));
+            continue;
+        }
         assert!(
             room.take_effects().is_empty(),
             "pending update has no published callback or response"
@@ -7461,6 +7467,22 @@ fn old_public_update_audio_compact_tail_duplicate_unique_empty_controls() {
                     kind,
                     false,
                 );
+                if kind == TrackKind::Video {
+                    let before = pending_room.participants[&pending_owner.sid].pending[0].info.clone();
+                    update_audio_owner_request(
+                        &mut pending_room,
+                        &pending_owner,
+                        &pending_sid,
+                        &vectors[wanted],
+                        pending_now,
+                    );
+                    let effects = pending_room.take_effects();
+                    assert!(signals_to(&effects, &pending_owner.sid).iter().any(|event|
+                        matches!(event, SignalEvent::RequestResponse { outcome: RequestOutcome::NotFound, .. })
+                    ));
+                    assert_eq!(pending_room.participants[&pending_owner.sid].pending[0].info, before);
+                    continue;
+                }
                 update_audio_owner_request(
                     &mut pending_room,
                     &pending_owner,
@@ -7686,7 +7708,7 @@ fn video_owner_request(
     );
 }
 #[test]
-fn old_public_update_video_pending_any_kind_dimensions_no_callback() {
+fn old_public_update_video_pending_matching_kind_dimensions_no_callback() {
     for kind in [TrackKind::Audio, TrackKind::Video] {
         let (mut room, now) = room();
         let owner = room.join(params("alice", 16, true), now).unwrap();
@@ -7694,12 +7716,22 @@ fn old_public_update_video_pending_any_kind_dimensions_no_callback() {
         let sid = video_owner_track(&mut room, now, &owner, transport, kind, false);
         for _ in 0..2 {
             video_owner_request(&mut room, &owner, &sid, 1280, 720, now);
+            if kind != TrackKind::Video {
+                assert!(signals_to(&room.take_effects(), &owner.sid).iter().any(|s| matches!(
+                    s, SignalEvent::RequestResponse { outcome: RequestOutcome::NotFound, .. }
+                )));
+                continue;
+            }
             assert!(room.take_effects().is_empty());
         }
         video_owner_bind(&mut room, now, &owner, transport, kind);
         room.take_effects();
         let p = room.get_participant(&"alice".into()).unwrap();
         let t = p.tracks.iter().find(|t| t.sid == sid).unwrap();
+        if kind != TrackKind::Video {
+            assert_ne!((t.width, t.height), (1280, 720));
+            continue;
+        }
         assert_eq!((t.width, t.height), (1280, 720));
     }
 }

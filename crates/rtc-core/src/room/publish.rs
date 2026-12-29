@@ -11,14 +11,14 @@ use crate::session::{AddTrack, RequestOutcome};
 
 impl Room {
     pub(super) fn add_track(&mut self, sid: &ParticipantSid, req: AddTrack, now: Instant) {
-        self.add_track_with_reserved_sid(sid, req, now, None);
+        self.add_track_with_info(sid, req, now, None);
     }
-    fn add_track_with_reserved_sid(
+    fn add_track_with_info(
         &mut self,
         sid: &ParticipantSid,
         mut req: AddTrack,
         now: Instant,
-        reserved_sid: Option<TrackSid>,
+        queued_info: Option<TrackInfo>,
     ) {
         let supports_rr = match self.participants.get(sid) {
             Some(p) => p.capabilities.request_response,
@@ -141,7 +141,7 @@ impl Room {
         // `reconnect_on_publication_error` to false, so without the reclaim a participant that reaches
         // the cap is locked out of publishing for the rest of the peer connection.
         // Promotion consumes the slot already reserved by the queued CID.
-        if reserved_sid.is_none() {
+        if queued_info.is_none() {
             let pending_count = self.reclaim_at_pending_cap(sid, now);
             if pending_count >= MAX_PENDING_TRACKS {
                 return reject(
@@ -179,22 +179,29 @@ impl Room {
                     ),
                 );
             }
-            if reserved_sid.is_none() {
+            if queued_info.is_none() {
                 self.lifecycle.publish_outcome(req.kind, "attempt", 1);
             }
             // ParticipantImpl.setTrackID shares a SID across a pending
             // group. A published track alone starts a fresh replacement group.
-            let track_sid = reserved_sid
-                .or_else(|| pending.map(|t| t.info.sid.clone()))
-                .or_else(|| queue?.front().map(|(_, id)| id.clone()))
-                .unwrap_or_else(|| self.track_sid_for(&req));
+            let info = queued_info.unwrap_or_else(|| {
+                let shared_sid = pending
+                    .map(|t| t.info.sid.clone())
+                    .or_else(|| queue?.front().map(|(_, info)| info.sid.clone()));
+                self.build_track_info(
+                    &req,
+                    shared_sid,
+                    p.capabilities.incomplete_rtcp_sender_reports,
+                    p.codec_restrictions,
+                )
+            });
             self.participants
                 .get_mut(sid)
                 .expect("checked")
                 .queued
                 .entry(req.cid.clone())
                 .or_default()
-                .push_back((req, track_sid));
+                .push_back((req, info));
             return reject(self, RequestOutcome::Queued, String::new());
         }
 
@@ -209,7 +216,7 @@ impl Room {
                         .any(|codec| group.contains(&codec.cid))
             });
         }
-        if reserved_sid.is_none() {
+        if queued_info.is_none() {
             self.lifecycle.publish_outcome(req.kind, "attempt", 1);
         }
         let incomplete_sr = self
@@ -218,12 +225,14 @@ impl Room {
             .expect("checked")
             .capabilities
             .incomplete_rtcp_sender_reports;
-        let info = self.build_track_info(
-            &req,
-            reserved_sid,
-            incomplete_sr,
-            self.participants[sid].codec_restrictions,
-        );
+        let info = queued_info.unwrap_or_else(|| {
+            self.build_track_info(
+                &req,
+                None,
+                incomplete_sr,
+                self.participants[sid].codec_restrictions,
+            )
+        });
         let spec = published_spec(&info, &req.cid);
         let transport = {
             let p = self.participants.get_mut(sid).expect("checked");
@@ -909,8 +918,8 @@ impl Room {
                 .get_mut(&pending.request.cid)
                 .and_then(|q| q.pop_front())
         });
-        if let Some((next, reserved_sid)) = next {
-            self.add_track_with_reserved_sid(sid, next, now, Some(reserved_sid));
+        if let Some((next, info)) = next {
+            self.add_track_with_info(sid, next, now, Some(info));
         }
     }
 
@@ -1165,8 +1174,8 @@ impl Room {
             track,
         });
 
-        for (next, reserved_sid) in replacements {
-            self.add_track_with_reserved_sid(sid, next, now, Some(reserved_sid));
+        for (next, info) in replacements {
+            self.add_track_with_info(sid, next, now, Some(info));
         }
     }
 
@@ -1180,6 +1189,14 @@ impl Room {
     ) -> Option<TrackInfo> {
         let (published, changed, info) = {
             let p = self.participants.get_mut(sid)?;
+            let mut pending = None;
+            for (req, info) in p.pending_declarations_mut() {
+                if &info.sid == track_sid {
+                    req.muted = muted;
+                    info.muted = muted;
+                    pending.get_or_insert_with(|| info.clone());
+                }
+            }
             if let Some(track) = p.published_mut(track_sid) {
                 let changed = track.muted != muted;
                 track.muted = muted;
@@ -1192,10 +1209,7 @@ impl Room {
                 }
                 (true, changed, info)
             } else {
-                let pending = p.pending.iter_mut().find(|t| &t.info.sid == track_sid)?;
-                pending.info.muted = muted;
-                pending.request.muted = muted;
-                (false, false, pending.info.clone())
+                (false, false, pending?)
             }
         };
         if let Some(watch) = self
@@ -1234,6 +1248,15 @@ impl Room {
             let Some(p) = self.participants.get_mut(sid) else {
                 return false;
             };
+            let mut matched = false;
+            for (_, info) in p.pending_declarations_mut() {
+                if &info.sid == track_sid && info.kind == TrackKind::Audio {
+                    info.audio_features.clone_from(&features);
+                    info.stereo = stereo;
+                    info.disable_dtx = disable_dtx;
+                    matched = true;
+                }
+            }
             if let Some(track) = p.published_mut(track_sid) {
                 // Receiver ignores published non-AUDIO and proto-equal updates.
                 // UpdatePublishedAudioTrack still invokes its outer callback.
@@ -1248,14 +1271,8 @@ impl Room {
                     // Source UpdateAudioTrack does not rewrite TrackInfo.Version.
                 }
                 p.mark_dirty();
-            } else if let Some(pending) = p.pending.iter_mut().find(|t| &t.info.sid == track_sid) {
-                // The source pending branch intentionally has no kind guard.
-                pending.info.audio_features = features;
-                pending.info.stereo = stereo;
-                pending.info.disable_dtx = disable_dtx;
-                return true;
             } else {
-                return false;
+                return matched;
             }
         }
         // This callback is unconditional for an existing published track, even
@@ -1276,6 +1293,14 @@ impl Room {
             let Some(p) = self.participants.get_mut(sid) else {
                 return false;
             };
+            let mut matched = false;
+            for (_, info) in p.pending_declarations_mut() {
+                if &info.sid == track_sid && info.kind == TrackKind::Video {
+                    info.width = width;
+                    info.height = height;
+                    matched = true;
+                }
+            }
             if let Some(track) = p.published_mut(track_sid) {
                 // The fixed receiver ignores non-VIDEO and proto-equal updates;
                 // the outer UpTrackManager callback still dirties/broadcasts.
@@ -1288,12 +1313,8 @@ impl Room {
                 }
                 p.mark_dirty();
                 true
-            } else if let Some(pending) = p.pending.iter_mut().find(|t| &t.info.sid == track_sid) {
-                pending.info.width = width;
-                pending.info.height = height;
-                return true;
             } else {
-                return false;
+                return matched;
             }
         };
         if published {

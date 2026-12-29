@@ -272,12 +272,21 @@ fn queued_republish_reuses_only_the_pending_groups_sid() {
             );
             room.take_effects();
             let track = room.participants[&sid].info.tracks[0].sid.clone();
+            if queued_before_media && mid != "1" {
+                let info = &room.participants[&sid].info.tracks[0];
+                assert!(info.muted);
+                assert_eq!((info.width, info.height), (960, 540));
+            }
             published.push(track.clone());
             if mid == "1" {
                 if !queued_before_media {
                     declare(&mut room, &sid, generation, "camera", now);
                 }
                 declare(&mut room, &sid, generation, "camera", now);
+            }
+            if mid == "1" {
+                room.set_track_muted(&sid, &track, true, now).unwrap();
+                assert!(room.update_video_track(&sid, &track, 960, 540, now));
             }
             room.unpublish_track(&sid, &track, false, TrackClose::Announce, now);
             room.take_effects();

@@ -195,7 +195,7 @@ pub(crate) struct Participant {
 
     pub pending: Vec<PendingTrack>,
     /// AddTracks waiting for an earlier publication with the same cid.
-    pub queued: HashMap<String, VecDeque<(AddTrack, TrackSid)>>,
+    pub queued: HashMap<String, VecDeque<(AddTrack, TrackInfo)>>,
     pub released_cids: VecDeque<Vec<String>>,
     /// Remote media not yet matched to an AddTrack.
     pub parked_media: Vec<crate::media_api::RemoteMedia>,
@@ -355,6 +355,28 @@ impl Participant {
 
     pub fn published(&self, sid: &TrackSid) -> Option<&TrackInfo> {
         self.info.tracks.iter().find(|t| &t.sid == sid)
+    }
+
+    /// Go pendingTracks includes queued replacements and declarations
+    /// whose SDP section is bound but still waiting for first RTP.
+    pub fn pending_declarations_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&mut AddTrack, &mut TrackInfo)> {
+        self.pending
+            .iter_mut()
+            .map(|t| (&mut t.request, &mut t.info))
+            .chain(
+                self.deferred_publications
+                    .iter_mut()
+                    .filter(|d| d.needs_rtp)
+                    .map(|d| (&mut d.pending.request, &mut d.info)),
+            )
+            .chain(
+                self.queued
+                    .values_mut()
+                    .flatten()
+                    .map(|(req, info)| (req, info)),
+            )
     }
 
     pub fn published_mut(&mut self, sid: &TrackSid) -> Option<&mut TrackInfo> {
