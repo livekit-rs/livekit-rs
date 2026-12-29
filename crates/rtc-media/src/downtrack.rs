@@ -390,6 +390,12 @@ impl DownTrack {
 
     /// Recompute `max_spatial` from the applied settings and the publisher layers.
     pub(crate) fn apply_settings_layers(&mut self, up: &UpTrack) {
+        // StreamAllocator.IsSubscribeMutable follows the last reported state.
+        // Hiding a bandwidth-paused tile must not suppress its recovery probe,
+        // even after a grant is restored but before the first resumed packet.
+        if self.settings.disabled && self.stream_state == Some(StreamState::Paused) {
+            return;
+        }
         self.sub_muted = self.settings.disabled;
         if self.sub_muted {
             self.stream_state = None;
@@ -420,7 +426,7 @@ impl DownTrack {
     /// SubscribedTrack.applySettings uses the requested spatial layer even
     /// when a lower RID is still forwarding while waiting for a keyframe.
     pub(crate) fn subscriber_temporal_limit(&mut self, up: &UpTrack) -> u8 {
-        if !self.sub_muted && self.settings.fps > 0 {
+        if !self.settings.disabled && !self.sub_muted && self.settings.fps > 0 {
             self.subscriber_temporal_limit =
                 up.svc_temporal_cap_for_spatial(self.max_spatial, self.settings.fps);
         }

@@ -3503,6 +3503,15 @@ fn receiver_ping_wakes_idle_padding_only_when_due() {
 
 #[test]
 fn media_probe_resumes_a_paused_sender_without_a_capacity_commit() {
+    check_paused_media_probe(false);
+}
+
+#[test]
+fn media_probe_resumes_a_paused_sender_after_visibility_mute() {
+    check_paused_media_probe(true);
+}
+
+fn check_paused_media_probe(hide: bool) {
     let now = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(now);
     let mut cfg = engine.cfg.rtc.congestion_control.clone();
@@ -3518,8 +3527,33 @@ fn media_probe_resumes_a_paused_sender_without_a_capacity_commit() {
     assert!(engine.downs.get(di).unwrap().bw_paused);
     let due = now + Duration::from_millis(100);
     assert_eq!(engine.transports[&tid].allocator_ping_at, Some(due));
+    let down = engine.downs.get(di).unwrap();
+    let limits = (down.max_spatial, down.subscriber_temporal_limit);
+    if hide {
+        engine.handle_command(
+            rtc_core::media_api::MediaCommand::UpdateTrackSettings {
+                subscriber: down.spec.subscriber.clone(),
+                track_sid: down.spec.track_sid.clone(),
+                settings: rtc_core::model::TrackSettings {
+                    disabled: true,
+                    fps: 1,
+                    ..Default::default()
+                },
+            },
+            now,
+        );
+        assert_eq!(engine.downs.get(di).unwrap().settings_deadline(), Some(due));
+    }
     engine.probe_ping(due - Duration::from_millis(1));
     assert!(engine.downs.get(di).unwrap().bw_paused);
+    if hide {
+        engine.down_timers(due);
+        let down = engine.downs.get(di).unwrap();
+        assert!(down.settings.disabled);
+        assert!(!down.sub_muted);
+        assert_eq!((down.max_spatial, down.subscriber_temporal_limit), limits);
+        assert!(down.bw_paused);
+    }
     engine.probe_ping(due);
     assert_eq!(
         engine.transports[&tid].allocator_ping_at,
