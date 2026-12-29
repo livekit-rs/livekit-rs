@@ -52,6 +52,11 @@ impl PublicationMonitor {
         self.desired.push_back(false);
         self.update(now);
     }
+    // Each queued declaration appends one start/stop pair. A permission
+    // change can remove that pair while an older publication is still live.
+    pub fn cancel_queued(&mut self) {
+        self.desired.truncate(self.desired.len().saturating_sub(2));
+    }
     pub fn connected(&mut self, now: Instant) {
         self.connected = true;
         self.maybe_start(now);

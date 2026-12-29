@@ -295,3 +295,42 @@ fn queued_republish_reuses_only_the_pending_groups_sid() {
         assert_eq!(published[1], published[2]);
     }
 }
+
+#[test]
+fn abandoned_replacements_expire_without_retiring_the_live_track() {
+    let (mut room, sid, generation) = connected_publisher();
+    let now = Instant::now();
+    declare(&mut room, &sid, generation, "live", now);
+    room.media_arrives(
+        RemoteMedia {
+            receiver_ssrc: None,
+            registration: crate::media_api::PublicationRegistration::Pending,
+            participant: sid.clone(),
+            transport: room.participants[&sid].primary,
+            mid: "1".into(),
+            kind: TrackKind::Video,
+            msid_track_id: "live".into(),
+            rids: vec![],
+            mime_type: "video/VP8".into(),
+        },
+        now,
+    );
+    let active = room.participants[&sid].info.tracks[0].sid.clone();
+    room.publication_observed(&sid, &active, now);
+    for _ in 0..2 {
+        declare(&mut room, &sid, generation, "live", now);
+    }
+    let replacement = room.participants[&sid].queued["live"][0].1.sid.clone();
+    assert_ne!(replacement, active);
+    let later = now + Duration::from_secs(31);
+    room.supervise_errors(later);
+    for i in 1..MAX_PENDING_TRACKS {
+        declare(&mut room, &sid, generation, &format!("fresh-{i}"), later);
+    }
+    let events = declare(&mut room, &sid, generation, "probe", later);
+    assert_eq!(withdrawn(&events), [replacement.0]);
+    assert_eq!(accepted(&events), ["probe"]);
+    assert!(room.participants[&sid].published(&active).is_some());
+    room.unpublish_track(&sid, &active, false, TrackClose::Announce, later);
+    assert!(accepted(&signals_to(&room.take_effects(), &sid)).is_empty());
+}

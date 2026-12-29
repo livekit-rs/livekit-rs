@@ -141,7 +141,8 @@ impl Room {
         // `reconnect_on_publication_error` to false, so without the reclaim a participant that reaches
         // the cap is locked out of publishing for the rest of the peer connection.
         // Promotion consumes the slot already reserved by the queued CID.
-        if queued_info.is_none() {
+        let new_attempt = queued_info.is_none();
+        if new_attempt {
             let pending_count = self.reclaim_at_pending_cap(sid, now);
             if pending_count >= MAX_PENDING_TRACKS {
                 return reject(
@@ -179,7 +180,7 @@ impl Room {
                     ),
                 );
             }
-            if queued_info.is_none() {
+            if new_attempt {
                 self.lifecycle.publish_outcome(req.kind, "attempt", 1);
             }
             // ParticipantImpl.setTrackID shares a SID across a pending
@@ -195,6 +196,10 @@ impl Room {
                     p.codec_restrictions,
                 )
             });
+            // Go registers even a queued AddTrack with the supervisor.
+            if new_attempt {
+                self.publication_pending(sid, &info.sid, info.muted, now);
+            }
             self.participants
                 .get_mut(sid)
                 .expect("checked")
@@ -216,7 +221,7 @@ impl Room {
                         .any(|codec| group.contains(&codec.cid))
             });
         }
-        if queued_info.is_none() {
+        if new_attempt {
             self.lifecycle.publish_outcome(req.kind, "attempt", 1);
         }
         let incomplete_sr = self
@@ -242,7 +247,14 @@ impl Room {
             });
             p.publish_transport()
         };
-        self.publication_pending(sid, &info.sid, info.muted, now);
+        // Promotion must not reset a replacement's original timeout.
+        if new_attempt
+            || !self
+                .publication_monitors
+                .contains_key(&(sid.clone(), info.sid.clone()))
+        {
+            self.publication_pending(sid, &info.sid, info.muted, now);
+        }
         self.signal(
             sid,
             SignalEvent::TrackPublished {
@@ -799,7 +811,6 @@ impl Room {
                     if timed_out.contains(&pending.info.sid) {
                         // The queued siblings of a released cid carry the same SID in the source, so
                         // releasing the group drops them with it and none of them is ever answered.
-                        p.queued.remove(&pending.request.cid);
                         released.push(pending);
                     } else {
                         held.push(pending);
@@ -812,10 +823,32 @@ impl Room {
                         .partition::<Vec<_>, _>(|d| d.needs_rtp && timed_out.contains(&d.info.sid));
                 p.deferred_publications = waiting;
                 for mut d in expired {
-                    p.queued.remove(&d.pending.request.cid);
                     d.pending.info.codecs = d.info.codecs;
                     released.push(d.pending);
                 }
+                // A replacement queued behind an open publication can have
+                // its own SID without an entry in pending or deferred.
+                p.queued.retain(|_, queue| {
+                    let Some((_, first)) = queue.front() else {
+                        return false;
+                    };
+                    if !timed_out.contains(&first.sid) {
+                        return true;
+                    }
+                    // One withdrawal per SID, including every alias so late
+                    // media cannot bind to a different pending declaration.
+                    let mut group = released.iter_mut().find(|t| t.info.sid == first.sid);
+                    if group.is_none() {
+                        let (request, info) = queue.pop_front().expect("checked");
+                        released.push(PendingTrack { request, info });
+                        group = released.last_mut();
+                    }
+                    let pending = group.expect("released group");
+                    for (_, sibling) in queue.drain(..) {
+                        pending.info.codecs.extend(sibling.codecs);
+                    }
+                    false
+                });
                 released
             }
             None => return 0,
