@@ -1,0 +1,183 @@
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -182,8 +182,10 @@
+     debug_primary: debug::PrimaryPacketHistory,
+     playout: Option<crate::playout::Playout>,
+     rr_rtt: crate::receiver_report_rtt::Tracker,
+     // Go RTPStatsSender keeps separate counters for each SSRC.
++    publisher_clock: Option<(u32, u32, Frequency, u32)>,
++    publisher_report: Option<(SenderInfo, Instant, u32)>,
+     sr_packets: u32,
+     sr_octets: u32,
+
+     /// Most recent RTP output across primary, retransmission and padding.
+@@ -464,8 +466,10 @@
+             primary_gaps: BTreeMap::new(),
+             debug_primary: Default::default(),
+             playout: None,
+             rr_rtt: Default::default(),
++            publisher_clock: None,
++            publisher_report: None,
+             sr_packets: 0,
+             sr_octets: 0,
+             last_emitted: None,
+             rtp_and_wallclock: None,
+@@ -597,8 +601,10 @@
+     /// Retire RTT history when a logical subscription reuses this sender.
+     /// Does not reset SRTP, sequence numbers, retransmission caches or BWE.
+     pub fn reset_receiver_report_source(&mut self) -> u64 {
+         self.rr_rtt = Default::default();
++        self.publisher_clock = None;
++        self.publisher_report = None;
+         self.sr_packets = 0;
+         self.sr_octets = 0;
+         self.remote_feedback_rtt = Duration::from_millis(70);
+         self.playout = None;
+@@ -1645,10 +1651,50 @@
+     fn is_audio(&self) -> bool {
+         self.kind.is_some_and(|kind| kind.is_audio())
+     }
+
++    /// Bind the forwarded RTP timeline to the currently selected publisher SSRC.
++    pub fn set_publisher_clock(
++        &mut self,
++        ssrc: u32,
++        input: MediaTime,
++        output: MediaTime,
++        report: Option<(SenderInfo, Instant)>,
++    ) {
++        let offset = (output.numer() as u32).wrapping_sub(input.numer() as u32);
++        if let Some((old, previous, rate, _)) = self.publisher_clock {
++            if old == ssrc && rate == output.frequency() {
++                if previous == offset {
++                    return;
++                }
++                // Keep the old SR paired with its original offset until a
++                // post-resume report reaches the new input timestamp.
++            } else {
++                self.publisher_report = None;
++            }
++        }
++        self.publisher_clock = Some((ssrc, offset, output.frequency(), input.numer() as u32));
++        if let Some((sr, at)) = report {
++            self.update_publisher_report(sr, at);
++        }
++    }
++
++    /// Refresh the clock during a gap in media without switching simulcast layers.
++    pub fn update_publisher_report(&mut self, sr: SenderInfo, at: Instant) {
++        if let Some((ssrc, offset, _, start)) = &mut self.publisher_clock
++            && *sr.ssrc == *ssrc
++            && sr.has_ntp_timestamp()
++            && (sr.rtp_time.numer() as u32).wrapping_sub(*start) as i32 >= 0
++            && self.publisher_report.is_none_or(|(old, _, _)| !sr.is_older_than(&old))
++        {
++            *start = sr.rtp_time.numer() as u32;
++            self.publisher_report = Some((sr, at, *offset));
++        }
++    }
++
+     pub(super) fn reportable(&self, require_primary: bool) -> bool {
+-        !require_primary || self.rr_rtt.has_primary()
++        !require_primary || (self.rr_rtt.has_primary()
++            && (self.publisher_clock.is_none() || self.publisher_report.is_some()))
+     }
+
+     pub(crate) fn sender_report_at(&self, intervals: RtcpReportIntervals) -> Instant {
+         if self.kind.is_none() {
+@@ -1864,13 +1910,26 @@
+         Some(d)
+     }
+
+     fn sender_info(&self, now: Instant) -> SenderInfo {
+-        let rtp_time = self.current_rtp_time(now).unwrap_or(MediaTime::ZERO);
++        // Forward both components from the same SR arrival. Reordered media
++        // and pacer delay must not move the NTP/RTP synchronization point.
++        let translated = self.publisher_clock.zip(self.publisher_report).and_then(
++            |((_, _, rate, _), (sr, at, offset))| {
++                let elapsed = now.checked_duration_since(at)?;
++                let ntp = sr.ntp_time.checked_add(elapsed)?;
++                let ticks = elapsed.as_nanos() * u128::from(rate.get()) / 1_000_000_000;
++                let rtp = (sr.rtp_time.numer() as u32).wrapping_add(offset).wrapping_add(ticks as u32);
++                Some((ntp, MediaTime::new(u64::from(rtp), rate)))
++            },
++        );
++        let (ntp_time, rtp_time) = translated.unwrap_or_else(|| {
++            (now.to_system_time(), self.current_rtp_time(now).unwrap_or(MediaTime::ZERO))
++        });
+
+         SenderInfo {
+             ssrc: self.ssrc,
+-            ntp_time: now.to_system_time(),
++            ntp_time,
+             rtp_time,
+             sender_packet_count: self.stats.packets as u32,
+             sender_octet_count: self.stats.bytes as u32,
+         }
+@@ -2102,8 +2161,10 @@
+
+     /// Flush old receiver retransmission history without resetting this
+     /// subscriber's outgoing RTP sequence, clock, crypto or logical binding.
+     pub fn flush_receiver_restart_history(&mut self) {
++        self.publisher_clock = None;
++        self.publisher_report = None;
+         // Even without a padding burst, old sequence holes no longer belong
+         // to this receiver. Already paced writes can finish but cannot repopulate RTX.
+         self.primary_barrier = self.last_rtp_write_seq;
+         self.primary_gaps.clear();
+@@ -2171,8 +2232,10 @@
+         self.primary_gaps.clear();
+         self.last_sent_seq_no = 0.into();
+         self.debug_primary = Default::default();
+         self.rr_rtt = Default::default();
++        self.publisher_clock = None;
++        self.publisher_report = None;
+         self.sr_packets = 0;
+         self.sr_octets = 0;
+         if let Some(p) = &mut self.playout {
+             p.restart();
+@@ -3329,8 +3392,44 @@
+         assert_eq!(snapshot.packet_count, 1);
+     }
+
+     #[test]
++    fn sender_report_translates_publisher_clock_across_wrap_and_layer_switch() {
++        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
++        let at = Instant::now();
++        let ntp = std::time::UNIX_EPOCH + Duration::from_secs(12345);
++        let sr = SenderInfo {
++            ssrc: 7.into(),
++            ntp_time: ntp,
++            rtp_time: MediaTime::from_90khz(u64::from(u32::MAX) - 99),
++            sender_packet_count: 12,
++            sender_octet_count: 900,
++        };
++        stream.rr_rtt.primary(1);
++        stream.set_publisher_clock(
++            7,
++            MediaTime::from_90khz(u64::from(u32::MAX) - 200),
++            MediaTime::from_90khz(u64::from(u32::MAX) - 150),
++            None,
++        );
++        assert!(!stream.reportable(true));
++        stream.update_publisher_report(sr, at);
++        assert!(stream.reportable(true));
++        let info = stream.sender_info(at + Duration::from_millis(500));
++        assert_eq!(info.ssrc, 42.into());
++        assert_eq!(info.ntp_time, ntp + Duration::from_millis(500));
++        assert_eq!(info.rtp_time, MediaTime::from_90khz(44_950));
++        stream.set_publisher_clock(7, MediaTime::from_90khz(100), MediaTime::from_90khz(900), Some((sr, at)));
++        assert_eq!(stream.sender_info(at + Duration::from_millis(500)), info);
++        stream.set_publisher_clock(9, MediaTime::from_90khz(1200), MediaTime::from_90khz(100), Some((sr, at)));
++        stream.update_publisher_report(sr, at);
++        assert!(!stream.reportable(true));
++        let next = SenderInfo { ssrc: 9.into(), rtp_time: MediaTime::from_90khz(1500), ..sr };
++        stream.update_publisher_report(next, at);
++        assert_eq!(stream.sender_info(at).rtp_time, MediaTime::from_90khz(400));
++    }
++
++    #[test]
+     fn sender_report_uses_supplied_intervals() {
+         let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+         let now = Instant::now();
+         stream.kind = Some(MediaKind::Audio);

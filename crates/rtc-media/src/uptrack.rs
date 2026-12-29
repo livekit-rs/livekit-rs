@@ -149,6 +149,7 @@ pub(crate) struct UpTrack {
     pub(crate) av1_packets: crate::av1::PacketReceiver,
     av1_packet_t0_time: Option<MediaTime>,
     pub(crate) dd_source: crate::dd_fallback::Source,
+    pub(crate) publisher_reports: [Option<(str0m::rtp::rtcp::SenderInfo, Instant)>; 3],
     pub(crate) one_dd: crate::one_dd_forward::Sources,
     pub(crate) source_rates: crate::temporal_packet::Receivers,
     /// RFC 2198 blocks captured from this publication's raw inbound packets, keyed by
@@ -284,6 +285,7 @@ impl UpTrack {
             av1_packets: Default::default(),
             av1_packet_t0_time: None,
             dd_source: Default::default(),
+            publisher_reports: [None; 3],
             one_dd: Default::default(),
             source_rates: Default::default(),
             red_chain: Default::default(),
@@ -421,6 +423,7 @@ impl UpTrack {
     }
 
     pub(crate) fn detected_source_restart(&mut self, audio: &AudioLevelParams, now: Instant) {
+        self.publisher_reports = [None; 3];
         self.stats = Default::default();
         for (layer, seeder) in self.seeders.iter_mut().enumerate() {
             if seeder.seen && layer as i32 <= self.max_expected {
@@ -755,6 +758,10 @@ impl UpTrack {
             .iter()
             .find(|codec| codec.mime_type.eq_ignore_ascii_case(mime))
             .map(|codec| codec.layer_mode)
+    }
+
+    pub(crate) fn publisher_report(&self, ssrc: u32) -> Option<(str0m::rtp::rtcp::SenderInfo, Instant)> {
+        self.publisher_reports.iter().flatten().find(|(sr, _)| *sr.ssrc == ssrc).copied()
     }
 
     pub(crate) fn reference_report_layer(&self, rid: Option<Rid>) -> i32 {

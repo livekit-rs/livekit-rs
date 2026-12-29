@@ -937,6 +937,10 @@ impl MediaEngine {
             } else {
                 None
             };
+            let clock_ssrc = observed_ssrc.map(|(ssrc, _)| ssrc).or_else(|| {
+                transports.get_mut(&tid)?.rtc.direct_api().stream_rx_by_mid(data.mid, data.rid)
+                    .map(|rx| *rx.ssrc())
+            });
             let h26x = matches!(
                 data.params.spec().codec,
                 str0m::format::Codec::H264 | str0m::format::Codec::H265
@@ -1528,6 +1532,11 @@ impl MediaEngine {
                         d.on_forwarded_switch(now, &mut want_pli);
                     }
                     d.media_sent(data.pt, pt);
+                    if let Some(ssrc) = clock_ssrc
+                        && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
+                    {
+                        stream.set_publisher_clock(ssrc, data.time, rtp_time, up.publisher_report(ssrc));
+                    }
                     // The send-side encoder reads the frame flag off the packet, which Go gets from
                     // the forwarding layer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence
                     // numbers inside its send stream, so the identity travels by RTP timestamp.

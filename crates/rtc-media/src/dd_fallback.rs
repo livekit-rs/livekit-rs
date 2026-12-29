@@ -596,6 +596,10 @@ impl MediaEngine {
                         }
                         if !blank {
                             d.media_sent(data.params.pt(), out_pt);
+                            if !late {
+                                let ssrc = *packet.header.ssrc;
+                                stream.set_publisher_clock(ssrc, packet.time, time, up.publisher_report(ssrc));
+                            }
                         }
                         stream.write_rtp(
                             RtpWrite::new(

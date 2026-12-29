@@ -1469,9 +1469,26 @@ impl MediaEngine {
                         u.one_dd.report(layer, f.sender_info);
                     }
                     let layer = u.reference_report_layer(f.rid);
+                    let slot = u.publisher_reports.get_mut(layer as usize);
+                    let accepted = slot.is_some_and(|slot| {
+                        if !f.sender_info.has_ntp_timestamp()
+                            || slot.is_some_and(|(old, _)| f.sender_info.is_older_than(&old))
+                        {
+                            return false;
+                        }
+                        *slot = Some((f.sender_info, f.received_at));
+                        true
+                    });
                     for di in &u.subscribers {
                         if let Some(down) = self.downs.get_mut(*di) {
                             down.observe_reference_report(layer);
+                            if accepted
+                                && let Some(t) = down.transport.and_then(|id| self.transports.get_mut(&id))
+                                && let Some(mid) = down.mid
+                                && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
+                            {
+                                stream.update_publisher_report(f.sender_info, f.received_at);
+                            }
                         }
                     }
                 }

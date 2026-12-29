@@ -413,6 +413,10 @@ impl MediaEngine {
                                 Some(str0m::media::MediaTime::from_millis(u64::from(max)));
                         }
                         d.media_sent(data.params.pt(), out_pt);
+                        if !late {
+                            let ssrc = *packet.header.ssrc;
+                            stream.set_publisher_clock(ssrc, packet.time, rtp_time, up.publisher_report(ssrc));
+                        }
                         stream.write_rtp(
                             RtpWrite::new(
                                 out_pt,
