@@ -1637,6 +1637,7 @@ impl MediaEngine {
         }
         if force {
             t.debounce_at = None;
+            t.last_negotiation = Some(now);
             self.create_offer(tid, now);
             return;
         }
@@ -1849,7 +1850,6 @@ impl MediaEngine {
         t.neg = NegState::Remote;
         t.offer_seq = t.offer_seq.wrapping_add(1).max(1);
         t.answer_deadline = Some(now + ANSWER_TIMEOUT);
-        t.last_negotiation = Some(now);
         t.offered = offered;
         if restart_ufrag.is_some() {
             t.pending_restart_ufrag = restart_ufrag;

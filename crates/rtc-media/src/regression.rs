@@ -11212,6 +11212,23 @@ fn actual_go_joining_connection_callback_sequence_all_eighteen_stages() {
 // Old-public command/control regression: real native SDP offer, no answer and no
 // injected connection callback. This proves resend/pending recovery, not SRTP.
 #[test]
+fn negotiation_debounce_counts_requests_while_waiting_for_an_answer() {
+    let now = Instant::now();
+    let mut e = engine(now);
+    let tid = transport(&mut e, PcRole::Subscriber, now);
+    e.transports.get_mut(&tid).unwrap().spec.server_data_channels = true;
+    e.negotiate(tid, true, now);
+    let at = now + Duration::from_millis(200);
+    e.negotiate(tid, false, at);
+    let due = at + Duration::from_millis(10);
+    assert_eq!(e.transports[&tid].debounce_at, Some(due));
+    e.handle_timeout(due);
+    assert_eq!(e.transports[&tid].neg, crate::transport::NegState::Retry);
+    e.negotiate(tid, false, due);
+    assert_eq!(e.transports[&tid].debounce_at, Some(due + Duration::from_millis(150)));
+}
+
+#[test]
 fn local_restart_before_first_answer_resends_same_offer_then_restarts_credentials() {
     use rtc_core::media_api::MediaCommand;
     let now = Instant::now();

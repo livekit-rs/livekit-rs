@@ -738,7 +738,9 @@ impl MediaEngine {
                         t.selected_ice_last_receive = None;
                         t.disconnected_since = None;
                         t.tcp_ice_deadline = None;
-                        self.negotiate(transport, true, now);
+                        // Go doICERestart bypasses Negotiate. Keep pending
+                        // subscription changes and their debounce deadline.
+                        self.create_offer(transport, now);
                     } else {
                         tracing::debug!(transport = %transport, "ice restart ignored: client offers on this transport");
                     }
@@ -1574,6 +1576,9 @@ impl MediaEngine {
             }
             if t.debounce_at.is_some_and(|d| d <= now) {
                 t.debounce_at = None;
+                // Count the request even when an outstanding answer forces
+                // Retry. Sending that retry later does not reset the window.
+                t.last_negotiation = Some(now);
                 offers.push(t.id());
             }
             if t.neg != NegState::Idle
