@@ -810,14 +810,8 @@ impl MediaEngine {
                 {
                     tracing::debug!(track=%up.sid,source_flexible=flags.flexible,source_picture_bits=flags.picture_bits,source_picture_id=flags.picture_id,"VP9 original reference profile");
                 }
-                let mime = if up.mime.eq_ignore_ascii_case("audio/red")
-                    && data.params.spec().codec == str0m::format::Codec::Opus
-                {
-                    "audio/red"
-                } else {
-                    codecs::mime_of(data.params.spec().codec)
-                };
-                if !mime.is_empty() {
+                let mime = codecs::mime_of(data.params.spec().codec);
+                if !up.has_bound_audio_codec() && !mime.is_empty() {
                     up.set_mime(mime, now);
                 }
             }

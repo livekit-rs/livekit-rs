@@ -242,6 +242,7 @@ impl MediaEngine {
         if !up.accepts_initial_codec(observed_mime) {
             return false;
         }
+        let adopt_payload_codec = !up.has_bound_audio_codec() && !observed_mime.is_empty();
         let sid = up.sid.clone();
         let policy = up.spec.backup_codec_policy;
         let target = up.spec.codecs.get(1).map(|codec| codec.mime_type.clone());
@@ -251,7 +252,7 @@ impl MediaEngine {
                 .iter()
                 .any(|receiver| receiver.up == ui && !receiver.started)
         });
-        if new_receiver && !observed_mime.is_empty() {
+        if new_receiver && adopt_payload_codec {
             self.ups.get_mut(ui).unwrap().set_mime(observed_mime, now);
         }
         let regressed = self.codec_receivers.get_mut(&sid).and_then(|group| {
@@ -262,7 +263,7 @@ impl MediaEngine {
                 .iter_mut()
                 .find(|receiver| receiver.up == ui)
                 && !receiver.started
-                && !observed_mime.is_empty()
+                && adopt_payload_codec
             {
                 receiver.mime = observed_mime.to_ascii_lowercase();
             }

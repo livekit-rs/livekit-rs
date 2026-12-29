@@ -136,7 +136,12 @@ impl MediaEngine {
                 crate::codecs::mime_of(codec)
             };
             let up = self.ups.get(ui).unwrap();
-            let Some(priority) = crate::codecs::receiver_priority(&up.spec.codecs, mime) else {
+            let identity = if up.has_bound_audio_codec() {
+                up.mime.as_str()
+            } else {
+                mime
+            };
+            let Some(priority) = crate::codecs::receiver_priority(&up.spec.codecs, identity) else {
                 continue;
             };
             let primary = priority == 0;

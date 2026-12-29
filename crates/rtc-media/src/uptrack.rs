@@ -295,6 +295,12 @@ impl UpTrack {
         t
     }
 
+    /// TrackRemoteFromSdp fixes the audio receiver's codec before RTP.
+    /// A RED chain and its decoded Opus frames share that identity.
+    pub(crate) fn has_bound_audio_codec(&self) -> bool {
+        self.kind == TrackKind::Audio && !self.mime.is_empty()
+    }
+
     /// AddReceiver checks the actual video codec before creating a receiver.
     /// An established stream handles subsequent codec changes separately.
     pub(crate) fn accepts_initial_codec(&self, mime: &str) -> bool {

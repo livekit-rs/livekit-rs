@@ -6294,6 +6294,7 @@ fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payloa
 
         let mut sent = false;
         let mut registered: Vec<(String, u8)> = vec![];
+        let mut started = None;
         for tick in 0..2000u64 {
             let now = start + Duration::from_millis(tick);
             peer.handle_input(Input::Timeout(now)).unwrap();
@@ -6349,6 +6350,15 @@ fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payloa
             let mut events = vec![];
             engine.drain_events(&mut events);
             for event in events {
+                if let MediaEvent::TrackMediaStarted {
+                    track_sid,
+                    mime_type,
+                    ..
+                } = &event
+                {
+                    assert_eq!(track_sid, &sid);
+                    started = Some(mime_type.clone());
+                }
                 if let MediaEvent::PublicationRtpRegistered {
                     track_sid,
                     mime_type,
@@ -6365,11 +6375,20 @@ fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payloa
                     registered.push((mime_type, payload_type));
                 }
             }
-            if sent && !registered.is_empty() {
+            if sent && !registered.is_empty() && started.is_some() {
                 break;
             }
         }
         assert!(sent, "the peer must connect and protect a first packet");
+        assert_eq!(
+            started, bound,
+            "first decoded audio must keep the negotiated receiver identity"
+        );
+        let ui = engine.up_by_mid[&(tid, mid)];
+        assert_eq!(
+            engine.codec_receivers[&sid].find(bound.as_deref().unwrap()),
+            Some(ui)
+        );
         let want = (
             if promoted { "audio/red" } else { "audio/opus" }.to_string(),
             if wire_red { 63u8 } else { 111u8 },
