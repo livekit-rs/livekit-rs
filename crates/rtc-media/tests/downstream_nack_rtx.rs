@@ -268,6 +268,8 @@ fn session(after_ms: u64, drop_primaries: usize, drop_rtx: usize) -> Outcome {
             outcome.packets_primary = s.packets_primary;
             outcome.packets_rtx = s.packets_rtx;
             outcome.bytes_rtx = s.bytes_rtx;
+            assert_eq!(u64::from(s.packet_nacks), outcome.nacks_received);
+            assert_eq!(s.throttled_nacks, 0);
             outcome.repeated_nacks = s.repeated_nacks;
         }
     }

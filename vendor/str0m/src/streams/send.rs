@@ -1626,11 +1626,17 @@ impl StreamTx {
                 self.stats.update_with_rr(now, self.last_sent_seq_no, r)
             }
             Nack(_, list) => {
-                self.stats.increase_nacks(
-                    list.iter()
-                        .map(|entry| 1 + entry.blp.count_ones() as u64)
-                        .sum(),
-                );
+                let count = list.iter().map(|entry| 1 + entry.blp.count_ones()).sum::<u32>();
+                self.stats.increase_nacks(u64::from(count));
+                // DownTrack.UpdateNack counts each PID and BLP bit, even when
+                // the repair worker subsequently suppresses the whole batch.
+                if let Some(meter) = &mut self.remote_feedback {
+                    let stats = &mut meter.stats;
+                    stats.packet_nacks = stats.packet_nacks.wrapping_add(count);
+                    if self.nack_throttled {
+                        stats.throttled_nacks = stats.throttled_nacks.wrapping_add(count);
+                    }
+                }
                 self.enqueue_nacks(list.into_iter());
             }
             Pli(_) => {

@@ -518,6 +518,8 @@ impl Feedback {
             packets_delta=packets,repeated_packet_nacks_delta=repeated,policy_state=?self.policy.state(),
             committed_capacity_bps=self.committed,observation=%self.policy.observation(now),
             remb_owner=?self.remb_mid.map(|m| m.to_string()),remb_ssrc=?self.remb_ssrc,
+            nack_totals=?stats.iter().filter(|s| self.video_mids.contains(&s.mid))
+                .map(|s| (s.ssrc, s.generation, s.packet_nacks, s.throttled_nacks)).collect::<Vec<_>>(),
             streams=?self.inventory(stats),
             "remote feedback sample");
         if let Some(change) = change
@@ -1332,6 +1334,8 @@ mod counter_tests {
             generation,
             packets_primary: packets,
             packets_seen: packets,
+            packet_nacks: 0,
+            throttled_nacks: 0,
             repeated_nacks: 0,
             bytes_primary: bytes,
             packets_fec: 0,

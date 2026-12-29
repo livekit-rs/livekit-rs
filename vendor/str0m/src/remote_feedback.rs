@@ -20,6 +20,10 @@ pub struct RemoteFeedbackStats {
     pub packets_primary: u32,
     /// Unique primary media packets for the receiver BWE NACK denominator.
     pub packets_seen: u32,
+    /// Requested sequence numbers before duplicate, layer and RTX budget checks.
+    pub packet_nacks: u32,
+    /// Subset rejected while awaiting a keyframe after PLI.
+    pub throttled_nacks: u32,
     /// Cumulative accepted repeat packet-NACK requests, not RTCP message count.
     pub repeated_nacks: u32,
     /// Actual output primary RTP bytes, including RTP header, excluding SRTP tag.
@@ -104,6 +108,8 @@ impl RemoteFeedbackMeter {
                 generation: 0,
                 packets_primary: 0,
                 packets_seen: 0,
+                packet_nacks: 0,
+                throttled_nacks: 0,
                 repeated_nacks: 0,
                 bytes_primary: 0,
                 packets_fec: 0,
