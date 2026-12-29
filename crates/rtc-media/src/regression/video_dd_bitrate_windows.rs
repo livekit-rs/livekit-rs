@@ -171,6 +171,7 @@ fn report_after(
         // authenticated datagram length. Neither the engine payload counter
         // nor its decoded header length determines the expected result.
         let mut duplicate = None;
+        let mut first_fragment = false;
         if contents.len() >= 12 && contents[0] >> 6 == 2 {
             let observed_pt = contents[1] & 0x7f;
             let seq = u16::from_be_bytes([contents[2], contents[3]]);
@@ -184,6 +185,7 @@ fn report_after(
                     assert!(mixed);
                     observed_padding = true;
                 } else {
+                    first_fragment = unassembled && wire_packets.is_empty();
                     wire_packets.push((now, seq, contents.len()));
                 }
             } else if mixed && rtx.is_some_and(|pt| *pt == observed_pt) {
@@ -205,6 +207,12 @@ fn report_after(
             data: contents,
             received_at: now,
         });
+        if first_fragment {
+            let up = engine.ups.get(ui).unwrap();
+            if up.packet_tracking_eligible() {
+                assert!(up.layer_available(0, now), "{profile:?}: first fragment before timeout");
+            }
+        }
         if let Some(bytes) = duplicate {
             engine.handle_datagram(crate::net::Datagram {
                 transport: tid,

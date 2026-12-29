@@ -1389,6 +1389,11 @@ impl MediaEngine {
                     };
                     up.observe_seed_frame(data.rid, key, now);
                 }
+                let arrival = (!data.packet.payload.is_empty()).then_some((
+                    data.mid,
+                    data.rid,
+                    data.packet.timestamp,
+                ));
                 let frame = self.up_by_mid.get(&(tid, data.mid)).and_then(|&ui| {
                     self.ups
                         .get(ui)?
@@ -1439,6 +1444,24 @@ impl MediaEngine {
                             self.observe_temporal_packet(tid, &data);
                         }
                     }
+                }
+                // Count fragments even when no frame is emitted before the
+                // next tracker tick. The cumulative counter also covers the
+                // descriptor path and frame delivery without counting twice.
+                if let Some((mid, rid, received)) = arrival
+                    && let Some(&ui) = self.up_by_mid.get(&(tid, mid))
+                    && !self.codec_receiver_unavailable(ui)
+                    && let Some(up) = self.ups.get_mut(ui)
+                    && up.packet_tracking_eligible()
+                    && let Some(count) = self.transports.get_mut(&tid).and_then(|t| {
+                        t.rtc
+                            .direct_api()
+                            .stream_rx_by_mid(mid, rid)
+                            .map(|stream| stream.media_packets_received())
+                    })
+                {
+                    let spatial = up.tracker_spatial(rid);
+                    up.observe_layer_count(spatial, count, received);
                 }
                 // Descriptor-driven SVC can claim the tracker on this very
                 // packet. Its availability takes precedence over frame mode.
