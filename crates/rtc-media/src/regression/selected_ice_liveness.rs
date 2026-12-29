@@ -2,6 +2,7 @@
 //! selected-path loss. No hand-promoted ICE state or injected timestamp/stat.
 use super::*;
 use crate::net::Datagram;
+use rtc_core::transport_fallback::IceConnection;
 use str0m::net::{Protocol, Receive};
 use str0m::{Input, Output};
 fn connect_selected(
@@ -204,6 +205,10 @@ fn actual_new_ice_credentials_clear_old_received_deadline_without_replacing_tran
     };
     engine.transports.get_mut(&tid).unwrap().trickled_candidates = 256;
     engine.on_remote_description(tid, SdpType::Offer, offer.to_sdp_string(), 77, at);
+    assert!(engine.events.iter().any(|event| matches!(
+        event,
+        MediaEvent::IcePath { transport, connection: IceConnection::Unknown, .. } if *transport == tid
+    )));
     assert_eq!(engine.transports[&tid].trickled_candidates, 0);
     assert_eq!(
         engine.transports[&tid].selected_ice_last_receive, None,
@@ -328,6 +333,8 @@ fn pending_local_subscriber_offer_fences_old_pair_keepalive_until_real_answer_an
     let at = last + Duration::from_secs(11);
     engine.handle_timeout(at);
     let (id, sdp) = begin_pending_restart(&mut engine, tid, at);
+    let first = engine.transports[&tid].ice_first_connected_at;
+    assert_eq!(engine.transports[&tid].last_ice_path, Some((IceConnection::Unknown, first)));
     // Native still owns the OLD pair until accept_answer applies new credentials.
     assert!(
         engine.transports[&tid]
@@ -357,6 +364,8 @@ fn pending_local_subscriber_offer_fences_old_pair_keepalive_until_real_answer_an
         engine.transports[&tid].selected_ice_last_receive, None,
         "old pair cannot initialize the pending credential epoch"
     );
+    engine.observe_ice_path(tid, false, stale_at);
+    assert_eq!(engine.transports[&tid].last_ice_path, Some((IceConnection::Unknown, first)));
     engine.handle_timeout(last + Duration::from_secs(15) + Duration::from_nanos(1));
     let mut premature = vec![];
     engine.drain_events(&mut premature);
@@ -393,6 +402,7 @@ fn pending_local_subscriber_offer_fences_old_pair_keepalive_until_real_answer_an
         }
     }
     let restored = restored.expect("actual new-credential STUN must restore selected receipt");
+    assert_eq!(engine.transports[&tid].last_ice_path.map(|p| p.0), Some(IceConnection::Udp));
     assert!(!engine.transports[&tid].failed);
     assert_eq!(engine.transports[&tid].disconnected_since, None);
     engine.handle_command(

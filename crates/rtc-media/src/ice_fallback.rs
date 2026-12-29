@@ -31,6 +31,21 @@ pub(crate) fn filter_sdp_candidates(sdp: &str, preference: IcePreference) -> Str
         })
         .collect()
 }
+impl crate::transport::Transport {
+    pub(crate) fn report_ice_path(&mut self, connection: IceConnection, events: &mut Vec<MediaEvent>) {
+        let path = (connection, self.ice_first_connected_at);
+        if self.last_ice_path == Some(path) {
+            return;
+        }
+        self.last_ice_path = Some(path);
+        events.push(MediaEvent::IcePath {
+            transport: self.id(),
+            connection,
+            first_connected: path.1,
+        });
+    }
+}
+
 impl MediaEngine {
     pub(crate) fn set_ice_preference(&mut self, transport: TransportId, preference: IcePreference) {
         if let Some(t) = self.transports.get_mut(&transport) {
@@ -60,6 +75,10 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&transport) else {
             return;
         };
+        // str0m keeps the previous pair selected until the restart answer arrives.
+        if t.pending_restart_ufrag.is_some() {
+            return;
+        }
         if connected {
             t.record_ice_connected(now);
         }
@@ -77,16 +96,7 @@ impl MediaEngine {
             })
             .or_else(|| t.last_ice_path.map(|(kind, _)| kind));
         let Some(connection) = connection else { return };
-        let path = (connection, t.ice_first_connected_at);
-        if t.last_ice_path == Some(path) {
-            return;
-        }
-        t.last_ice_path = Some(path);
-        self.events.push(MediaEvent::IcePath {
-            transport,
-            connection,
-            first_connected: path.1,
-        });
+        t.report_ice_path(connection, &mut self.events);
     }
 }
 

@@ -546,6 +546,10 @@ impl MediaEngine {
                 Ok(a) => {
                     t.pc_start_pending = true;
                     if actual_restart {
+                        t.report_ice_path(
+                            rtc_core::transport_fallback::IceConnection::Unknown,
+                            &mut self.events,
+                        );
                         if let Some(pending) = t.recovery_pending.as_mut() {
                             pending.sdp_applied = true;
                         }
@@ -1662,6 +1666,7 @@ impl MediaEngine {
         t.offered = offered;
         if restart_ufrag.is_some() {
             t.pending_restart_ufrag = restart_ufrag;
+            t.report_ice_path(rtc_core::transport_fallback::IceConnection::Unknown, events);
         }
         t.last_local_first_mid = sdp_munge::mids(&sdp).first().map(|(m, _)| m.clone());
         events.push(MediaEvent::LocalDescription {
