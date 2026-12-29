@@ -2847,8 +2847,12 @@ impl MediaEngine {
         } else {
             None
         };
+        let committed_deficit = |index: usize, grant| {
+            let down = downs.get(*video.get(index)?)?;
+            (use_current && grant == down.last_grant).then_some(down.allocation_deficient)
+        };
         if catch_up && let Some(budget) = t.recovery_capacity() {
-            allocator::catch_up(&tracks, &mut fixed_grants, budget);
+            allocator::catch_up_with_state(&tracks, &mut fixed_grants, budget, committed_deficit);
         }
         let mut plan = if use_current || hold {
             allocator::plan_for_grants(capacity, &tracks, audio_count, &fixed_grants)
@@ -2874,6 +2878,7 @@ impl MediaEngine {
                     let down = downs.get(*di)?;
                     Some(crate::feedback::MediaDemand {
                         mid: down.mid?,
+                        committed: use_current.then_some((down.last_grant, down.allocation_deficient)),
                         current: down.current_layer(ups.get(down.up)?),
                         desired: track.cap(),
                         priority: track.priority,
@@ -2903,7 +2908,7 @@ impl MediaEngine {
         }
         let mut pending_layer = hold;
         t.probe_locks.clear();
-        let probe = allocator::probe_candidate(&tracks, &plan, |index, grant| {
+        let probe = allocator::probe_with_state(&tracks, &plan, committed_deficit, |index, grant| {
             let Some(d) = downs.get(video[index]) else {
                 return false;
             };
@@ -2939,11 +2944,8 @@ impl MediaEngine {
         // one. Losing a temporal sample must not reset BWE in that case.
         let deficient = |k: usize| {
             let grant = plan.grant(k);
-            if use_current
-                && let Some(d) = video.get(k).and_then(|&di| downs.get(di))
-                && grant == d.last_grant
-            {
-                return d.allocation_deficient;
+            if let Some(deficient) = committed_deficit(k, grant) {
+                return deficient;
             }
             !hold && allocator::is_deficient(&tracks[k], grant)
         };

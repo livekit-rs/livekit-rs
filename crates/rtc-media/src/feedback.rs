@@ -65,6 +65,7 @@ struct Active {
 /// Source allocator inputs for one currently negotiated managed video track.
 #[derive(Clone, Copy)]
 pub(crate) struct MediaDemand {
+    pub committed: Option<(crate::allocator::LayerGrant, bool)>,
     pub current: crate::allocator::LayerGrant,
     pub mid: Mid,
     /// `Forwarder.vls.GetMax()`: the subscribed layer the boost may not exceed.
@@ -147,7 +148,10 @@ pub(crate) fn media_grants(
         .enumerate()
         .filter_map(|(index, (d, grant))| {
             let track = d.track();
-            if !crate::allocator::is_deficient(&track, *grant) {
+            let committed = d.committed.and_then(|(old, deficient)| {
+                (old == *grant).then_some(deficient)
+            });
+            if !crate::allocator::recovery_eligible(&track, *grant, committed) {
                 return None;
             }
             let layer = crate::allocator::next_boost_layer(&d.rates, *grant, d.desired)?;
@@ -1005,6 +1009,7 @@ mod tests {
         let mut targets = HashMap::from([(mid, old)]);
         let mut demand = MediaDemand {
             mid,
+            committed: None,
             current: crate::allocator::LayerGrant::PAUSED,
             desired: LayerGrant { spatial: 1, temporal: 2 },
             priority: 1,
@@ -1026,6 +1031,11 @@ mod tests {
         demand.rates = [[0; 4]; 3];
         media_grants(&mut targets, &[demand], &base, false, false);
         assert!(targets.is_empty());
+        demand.rates = [[100, 0, 0, 0], [100, 0, 0, 0], [0; 4]];
+        demand.committed = Some((base[0], true));
+        let (grants, boosted) = media_grants(&mut targets, &[demand], &base, false, true);
+        assert!(boosted);
+        assert_eq!(grants[0], LayerGrant { spatial: 1, temporal: 0 });
     }
 
     #[test]
@@ -1042,6 +1052,7 @@ mod tests {
         };
         let track = MediaDemand {
             mid: Mid::new(),
+            committed: None,
             current: crate::allocator::LayerGrant::PAUSED,
             desired: LayerGrant {
                 spatial: 0,
@@ -1092,6 +1103,7 @@ mod tests {
         // highest grantable cell, which is the shape the pre-ladder `[u64; 3]` carried.
         let tracks = [MediaDemand {
             mid,
+            committed: None,
             current: crate::allocator::LayerGrant::PAUSED,
             desired: crate::allocator::LayerGrant {
                 spatial: 2,

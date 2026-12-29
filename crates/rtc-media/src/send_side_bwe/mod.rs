@@ -1687,6 +1687,7 @@ mod tests {
         assert!(ping.media_boost && ping.actions.is_empty());
         let demands = [crate::feedback::MediaDemand {
             mid: str0m::media::Mid::new(),
+            committed: None,
             current: crate::allocator::LayerGrant::PAUSED,
             desired: LayerGrant {
                 spatial: 0,

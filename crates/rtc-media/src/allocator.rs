@@ -550,9 +550,19 @@ pub(crate) struct ProbeCandidate {
     pub delta: i64,
 }
 
+#[cfg(test)]
+fn catch_up(tracks: &[AllocTrack], grants: &mut [LayerGrant], capacity: u64) {
+    catch_up_with_state(tracks, grants, capacity, |_, _| None);
+}
+
 /// Go maybeBoostDeficientTracks spends only spare capacity. Re-rank after
 /// each step, skipping a track whose immediate next layer does not fit.
-pub(crate) fn catch_up(tracks: &[AllocTrack], grants: &mut [LayerGrant], capacity: u64) {
+pub(crate) fn catch_up_with_state(
+    tracks: &[AllocTrack],
+    grants: &mut [LayerGrant],
+    capacity: u64,
+    committed: impl Fn(usize, LayerGrant) -> Option<bool>,
+) {
     let mut spare = capacity.saturating_sub(AllocationPlan::video_cost(tracks, grants));
     while spare > 0 {
         let choice = tracks
@@ -561,7 +571,7 @@ pub(crate) fn catch_up(tracks: &[AllocTrack], grants: &mut [LayerGrant], capacit
             .enumerate()
             .filter_map(|(index, (track, &grant))| {
                 let track = &track.for_recovery();
-                if !deficient_at_rates(track, grant) {
+                if !recovery_eligible(track, grant, committed(index, grant)) {
                     return None;
                 }
                 let next = next_boost_layer(&track.bitrates, grant, track.cap())?;
@@ -588,11 +598,28 @@ pub(crate) fn catch_up(tracks: &[AllocTrack], grants: &mut [LayerGrant], capacit
     }
 }
 
-/// MaxDistanceSorter ranks deficient managed tracks by priority, then distance.
-/// Select the first reachable transition without sorting or allocating a list.
-pub(crate) fn probe_candidate(
+// Go IsDeficient reads lastAllocation, even when a new rate sample
+// changes the price. Recompute only after committing a different layer.
+pub(crate) fn recovery_eligible(track: &AllocTrack, grant: LayerGrant, committed: Option<bool>) -> bool {
+    !track.exempt && track.cap().valid()
+        && committed.unwrap_or_else(|| deficient_at_rates(track, grant))
+}
+
+#[cfg(test)]
+fn probe_candidate(
     tracks: &[AllocTrack],
     plan: &AllocationPlan,
+    locked: impl FnMut(usize, LayerGrant) -> bool,
+) -> Option<ProbeCandidate> {
+    probe_with_state(tracks, plan, |_, _| None, locked)
+}
+
+/// MaxDistanceSorter ranks deficient managed tracks by priority, then distance.
+/// Select the first reachable transition without sorting or allocating a list.
+pub(crate) fn probe_with_state(
+    tracks: &[AllocTrack],
+    plan: &AllocationPlan,
+    committed: impl Fn(usize, LayerGrant) -> Option<bool>,
     mut locked: impl FnMut(usize, LayerGrant) -> bool,
 ) -> Option<ProbeCandidate> {
     let mut best: Option<ProbeCandidate> = None;
@@ -601,7 +628,9 @@ pub(crate) fn probe_candidate(
         let track = &track.for_recovery();
         // GetNextHigherTransition waits for a valid target to lock. A
         // paused track has no target and can still probe for its base layer.
-        if !deficient_at_rates(track, grant) || (grant.valid() && !locked(index, grant)) {
+        if !recovery_eligible(track, grant, committed(index, grant))
+            || (grant.valid() && !locked(index, grant))
+        {
             continue;
         }
         let Some((_, next_cost)) = next_higher_cell(track, grant) else {
@@ -865,6 +894,29 @@ mod tests {
         assert!(!pacer_idle(Some(sent), deadline, wait));
         assert!(pacer_idle(Some(sent), deadline + std::time::Duration::from_nanos(1), wait));
         assert!(pacer_idle(Some(sent), sent, PolicyDuration::from_nanos(-1)));
+    }
+
+    #[test]
+    fn committed_deficit_survives_repricing_until_the_next_transition() {
+        let low = LayerGrant { spatial: 0, temporal: 0 };
+        let high = LayerGrant { spatial: 1, temporal: 0 };
+        // Equal measured rates still permit a zero-delta transition.
+        let mut tracks = [ladder(1, 1, [[500, 0, 0, 0], [500, 0, 0, 0], [0; 4]])];
+        let mut grants = [low];
+        let committed = |_, grant| (grant == low).then_some(true);
+        let plan = plan_for_grants(Some(501), &tracks, 0, &grants);
+        let probe = probe_with_state(&tracks, &plan, committed, |_, _| true).unwrap();
+        assert_eq!(probe.delta, 0);
+        catch_up_with_state(&tracks, &mut grants, 501, committed);
+        assert_eq!(grants, [high]);
+
+        // New demand alone cannot turn a stable grant into a probe candidate.
+        tracks[0].bitrates[1][0] = 700;
+        grants = [low];
+        let stable = |_, _| Some(false);
+        assert!(probe_with_state(&tracks, &plan, stable, |_, _| true).is_none());
+        catch_up_with_state(&tracks, &mut grants, 800, stable);
+        assert_eq!(grants, [low]);
     }
 
     #[test]
