@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Four owned Go/Rust cross-node public RoomService media/API pairs on real Redis.
 
-The separately built probe uses the fixed official Go protocol/auth/Twirp
-packages. This runner owns every server/broker process; no external Redis or
+The probe uses the official browser and server SDKs. This runner owns every server/broker process; no external Redis or
 server process is stopped. No Cargo or Go compilation happens here.
 """
 import argparse
@@ -21,7 +20,22 @@ import urllib.request
 
 KEY = 'agentpaired'
 SECRET = 'public-agent-paired-test-fixture-secret-0123456'
-FIXED_GO_SHA256 = '4bc2378e636740b29093061036249ffc9ebbef91f4ece1de12177c8dfee1e7dc'
+# Keep old campaigns reproducible. Never label a new artifact with the old source IDs.
+REFERENCES = {
+    '4bc2378e636740b29093061036249ffc9ebbef91f4ece1de12177c8dfee1e7dc':
+        ('1.13.10', 'e5655ac20267fa5005dccaf3f0e3bfc3ea688c07', '9bb708cdb81918a6c63dd25e915b4644310b45b6'),
+    'f86a4752ca94c99be55a09e7a50f7ec931ebdb744501ea040f4f99c71c913ac7':
+        ('1.14.1', '8a74bad9688b94282ffb8f511a1f6645738886d1', '74479d5d92bae40496828f67c087c3257312748c'),
+}
+
+def verify_listener(proc, port, protocol='TCP'):
+    args = ['lsof', '-nP', '-t', f'-i{protocol}:{port}']
+    if protocol == 'TCP':
+        args.append('-sTCP:LISTEN')
+    owners = set(subprocess.run(args, capture_output=True, text=True).stdout.split())
+    if proc.poll() is not None or owners != {str(proc.pid)}:
+        raise RuntimeError(f'{protocol}/{port}: expected pid {proc.pid}, observed {owners}')
+    return {'port': port, 'protocol': protocol, 'pid': proc.pid}
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -55,15 +69,24 @@ def main():
     args=parser.parse_args()
     binaries={'go':args.go_server.resolve(strict=True),'rust':args.rust_server.resolve(strict=True)}
     probe=Path(__file__).resolve().parent/'probe.mjs'
-    if sha(binaries['go']) != FIXED_GO_SHA256:
+    reference = REFERENCES.get(sha(binaries['go']))
+    if reference is None:
         raise RuntimeError('fixed source Go binary identity mismatch before execution')
+    release, go_commit, protocol_commit = reference
+    versions = {name: subprocess.check_output([path, '--version'], text=True).strip()
+                for name, path in binaries.items()}
+    if not all(value.endswith(' version ' + release) for value in versions.values()):
+        raise RuntimeError(f'server versions disagree with {release}: {versions}')
+    sdk_root = probe.parent.parent / 'node_modules'
+    sdk = {name: json.loads((sdk_root / name / 'package.json').read_text())['version']
+           for name in ('livekit-client', 'livekit-server-sdk')}
     output=args.evidence_dir.resolve();output.mkdir(parents=True,exist_ok=False)
     redis_server,redis_cli=shutil.which('redis-server'),shutil.which('redis-cli')
     if not redis_server or not redis_cli:raise RuntimeError('redis-server and redis-cli required')
     fixture_inputs=[probe,probe.parent.parent/'owned-browser-exit.mjs',probe.parent/'client.html',Path(__file__).resolve()]
     fixture_hashes={str(path):sha(path) for path in fixture_inputs}
-    summary={'fixture_sha256':fixture_hashes,'fixed_go_source':'e5655ac20267fa5005dccaf3f0e3bfc3ea688c07',
-             'fixed_protocol_source':'9bb708cdb81918a6c63dd25e915b4644310b45b6',
+    summary={'fixture_sha256':fixture_hashes,'fixed_go_source':go_commit,
+             'fixed_protocol_source':protocol_commit,'versions':versions,'sdk':sdk,
              'binary_sha256':{side:sha(path) for side,path in binaries.items()},'probe_sha256':sha(probe),'pairs':[], 'meaning':'a=HTTP front, b=actual room/media owner'}
     pairs=[('go','go'),('rust','rust'),('go','rust'),('rust','go')]
     if args.pair:
@@ -90,15 +113,19 @@ def main():
                     if ping.returncode==0 and ping.stdout.strip()==b'PONG':break
                     if time.monotonic()>deadline:raise TimeoutError('owned broker readiness')
                     time.sleep(.05)
+                case['listeners'] = [verify_listener(broker, redis_port)]
                 for side,kind,http,tcp,udp in [('b',b,http_b,tcp_b,udp_b),('a',a,http_a,tcp_a,udp_a)]:
-                    config=(f'keys: {{{KEY}: {SECRET}}}\nlogging: {{level: info, json: true}}\n'
+                    config=(f'port: {http}\nkeys: {{{KEY}: {SECRET}}}\nlogging: {{level: info, json: true}}\n'
                       'bind_addresses: [127.0.0.1]\nroom: {enable_remote_unmute: true}\n'
                       f'rtc: {{node_ip: 127.0.0.1, use_external_ip: false, tcp_port: {tcp}, udp_port: {udp}, enable_loopback_candidate: true}}\n'
                       f'debug_handler: {{port: {debug_b if side == chr(98) else debug_a}}}\nturn: {{enabled: false}}\nredis: {{address: 127.0.0.1:{redis_port}}}\n')
                     path=staging/f'{side}.yaml';path.write_text(config);path.chmod(0o600)
                     (directory/f'{side}.config.yaml').write_text(config)
-                    proc=start([str(binaries[kind]),'--dev','--config',str(path),'--port',str(http)],side)
+                    proc=start([str(binaries[kind]),'--dev','--config',str(path)],side)
                     wait_http(proc,http)
+                    for port in (http, tcp, debug_b if side == 'b' else debug_a):
+                        case['listeners'].append(verify_listener(proc, port))
+                    case['listeners'].append(verify_listener(proc, udp, 'UDP'))
                     if side=='b':
                         end=time.monotonic()+10
                         while True:
