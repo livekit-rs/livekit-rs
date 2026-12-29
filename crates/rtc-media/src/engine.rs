@@ -621,6 +621,11 @@ impl MediaEngine {
             // Select one outgoing timing source for the Pion feedback modes.
             rtc.direct_api()
                 .set_send_abs_time(mode == rtc_core::config::FeedbackMode::ReceiverEstimate);
+            if mode == rtc_core::config::FeedbackMode::ReceiverEstimate {
+                // Inbound datagrams can wait in the room queue. Their arrival
+                // clock is correct for receive statistics, but not outgoing AST.
+                rtc.direct_api().set_abs_send_time_clock(Some(Instant::now));
+            }
             rtc.direct_api().set_remote_feedback_meter(true);
             rtc.direct_api()
                 .set_send_transport_cc(mode == rtc_core::config::FeedbackMode::InterceptorEstimate);

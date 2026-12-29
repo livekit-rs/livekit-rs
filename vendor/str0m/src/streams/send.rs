@@ -240,6 +240,7 @@ pub struct StreamTx {
 
     pub(crate) retained_opus_nack: bool,
     pub(crate) send_abs_time: bool,
+    pub(crate) abs_send_time_clock: Option<fn() -> Instant>,
 
     /// Determines retransmitted bytes ratio value to clear queued resends.
     rtx_ratio_cap: Option<f32>,
@@ -513,6 +514,7 @@ impl StreamTx {
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             retained_opus_nack: false,
             send_abs_time: true,
+            abs_send_time_clock: None,
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             rtx_budget: None,
             rtx_capped: [0, 0],
@@ -1047,6 +1049,7 @@ impl StreamTx {
         let remote_acked_ssrc = self.remote_acked_ssrc;
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
         let send_abs_time = self.send_abs_time;
+        let abs_send_time_clock = self.abs_send_time_clock;
         let retained_opus_nack = self.retained_opus_nack;
 
         let retired_head = self.send_queue.front_is_retired();
@@ -1255,7 +1258,7 @@ impl StreamTx {
 
         // Absolute Send Time might not be enabled for this m-line.
         if send_abs_time && bwe_participating && exts.id_of(Extension::AbsoluteSendTime).is_some() {
-            header.ext_vals.abs_send_time = Some(now);
+            header.ext_vals.abs_send_time = Some(abs_send_time_clock.map_or(now, |clock| clock()));
         } else {
             // Do not leak an upstream/cache extension onto an unmanaged SSRC.
             header.ext_vals.abs_send_time = None;
@@ -3430,6 +3433,35 @@ mod test {
             .collect();
         assert_eq!(queues.len(), 1);
         assert!(queues[0].use_for_padding);
+    }
+
+    #[test]
+    fn absolute_send_time_excludes_the_inbound_queue_delay() {
+        let received = Instant::now() - Duration::from_millis(700);
+        let codecs = CodecConfig::new_with_defaults();
+        let mut exts = ExtensionMap::empty();
+        exts.set(2, Extension::AbsoluteSendTime);
+        let mut stream = StreamTx::new(
+            42.into(), Some(44.into()), MidRid("vid".into(), None), false, 1200,
+        );
+        stream.write_rtp(
+            RtpWrite::new(96.into(), 7.into(), 90000, received, vec![0x10; 100])
+                .nackable(true),
+        );
+        stream.send_queue.handle_timeout(received);
+        let mut buf = vec![];
+        stream.abs_send_time_clock = Some(Instant::now);
+        let before = Instant::now();
+        let receipt = stream
+            .poll_packet(received, &exts, None, codecs.params(), &mut buf)
+            .unwrap();
+        let after = Instant::now();
+        let stamp = receipt.header.ext_vals.abs_send_time.unwrap();
+        assert!((before..=after).contains(&stamp));
+        let mut header = RtpHeader::parse(&buf, &exts).unwrap();
+        header.ext_vals.update_absolute_send_time(after + Duration::from_millis(1));
+        let wire = header.ext_vals.abs_send_time.unwrap();
+        assert!(wire.max(stamp) - wire.min(stamp) < Duration::from_micros(10));
     }
 
     #[test]

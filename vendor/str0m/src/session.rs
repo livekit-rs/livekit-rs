@@ -165,6 +165,7 @@ pub(crate) struct Session {
     enable_twcc_feedback: bool,
     send_transport_cc: bool,
     pub(crate) send_abs_time: bool,
+    pub(crate) abs_send_time_clock: Option<fn() -> Instant>,
     rtp_output_started: bool,
     remote_feedback_enabled: bool,
     pub(crate) last_bwe_output: Option<Instant>,
@@ -314,6 +315,7 @@ impl Session {
             enable_twcc_feedback: false,
             send_transport_cc: true,
             send_abs_time: true,
+            abs_send_time_clock: None,
             rtp_output_started: false,
             remote_feedback_enabled: false,
             last_bwe_output: None,
@@ -2286,6 +2288,7 @@ impl Session {
         let exts = media.remote_extmap();
         stream.retained_opus_nack = media.retained_opus_nack;
         stream.send_abs_time = self.send_abs_time;
+        stream.abs_send_time_clock = self.abs_send_time_clock;
 
         // TWCC might not be enabled for this m-line. Firefox do use TWCC, but not
         // for audio. This is indiciated via the SDP.
@@ -2533,7 +2536,7 @@ impl Session {
             // (`pkg/sfu/pacer/base.go:148-163`), under the same m-line gate the media path uses
             // (`streams/send.rs:902-908`), so the entry the engine reserved carries a real send time.
             if self.send_abs_time && bwe_participating && let Some(id) = exts.id_of(Extension::AbsoluteSendTime) {
-                header.ext_vals.abs_send_time = Some(now);
+                header.ext_vals.abs_send_time = Some(self.abs_send_time_clock.map_or(now, |clock| clock()));
                 let mut stamped = [0u8; 3];
                 if !Extension::AbsoluteSendTime
                     .write_to(&mut stamped, &header.ext_vals)

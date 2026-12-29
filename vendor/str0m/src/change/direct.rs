@@ -52,6 +52,13 @@ impl<'a> DirectApi<'a> {
         self.rtc.session.send_abs_time = enabled;
     }
 
+    /// Sample the clock when serializing absolute send time. By default the
+    /// timestamp follows the input clock, including in simulated sessions.
+    /// Does not advance timers, pacing, or the transport feedback clock.
+    pub fn set_abs_send_time_clock(&mut self, clock: Option<fn() -> std::time::Instant>) {
+        self.rtc.session.abs_send_time_clock = clock;
+    }
+
     /// Suppress outgoing transport sequence insertion only. Receiving TWCC,
     /// generating receiver feedback and negotiated SDP maps are unchanged.
     /// Defaults to true; the native BWE path must retain true.
