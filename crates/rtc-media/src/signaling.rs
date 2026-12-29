@@ -191,19 +191,21 @@ fn match_expected<'a>(
     claimed: &[TrackSid],
 ) -> Option<&'a PublishedTrackSpec> {
     let free = |e: &&PublishedTrackSpec| e.kind == kind && !claimed.contains(&e.sid);
-    expected
-        .iter()
-        .filter(free)
-        .find(|e| !msid_track.is_empty() && e.cid == msid_track)
-        .or_else(|| {
-            expected.iter().filter(free).find(|e| {
-                !msid_track.is_empty()
-                    && e.codecs
-                        .iter()
-                        .any(|c| c.cid == msid_track || c.sdp_cid == msid_track)
+    // getPendingTrack checks kind after resolving the ID. Filtering
+    // first lets an unrelated section consume another sender's settings.
+    if !msid_track.is_empty() {
+        let identified = expected.iter().find(|e| e.cid == msid_track).or_else(|| {
+            expected.iter().find(|e| {
+                e.codecs
+                    .iter()
+                    .any(|c| c.cid == msid_track || c.sdp_cid == msid_track)
             })
-        })
-        .or_else(|| expected.iter().find(free))
+        });
+        if identified.is_some() {
+            return identified.filter(free);
+        }
+    }
+    expected.iter().find(free)
 }
 
 /// `mid → track sid` for every mid of `tid` carrying a down track.
@@ -2518,6 +2520,7 @@ mod tests {
     fn expected_track_matching_order() {
         let mut with_codec = spec("TR_c", TrackKind::Audio, "x");
         with_codec.codecs.push(TrackCodec {
+            cid: "codec-cid".into(),
             sdp_cid: "sdp-cid".into(),
             ..Default::default()
         });
@@ -2540,6 +2543,12 @@ mod tests {
                 .as_str(),
             "TR_c"
         );
+        // An identified section cannot inherit another track's Opus or video settings.
+        for id in ["cid-a", "codec-cid", "sdp-cid"] {
+            assert!(match_expected(&list, TrackKind::Video, id, &[]).is_none());
+        }
+        assert!(match_expected(&list, TrackKind::Audio, "cid-v", &[]).is_none());
+        assert!(match_expected(&list, TrackKind::Audio, "cid-a", &[TrackSid::from("TR_a")]).is_none());
         // unknown msid → first pending of that kind
         assert_eq!(
             match_expected(&list, TrackKind::Audio, "zzz", &[])
