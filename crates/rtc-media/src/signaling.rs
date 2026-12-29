@@ -1043,8 +1043,33 @@ impl MediaEngine {
         self.mark_dirty(tid);
     }
 
+    fn fail_subscriber_answer(&mut self, tid: TransportId) {
+        let Some(t) = self.transports.get_mut(&tid) else {
+            return;
+        };
+        if t.negotiation_failed {
+            return;
+        }
+        // Go propagates remote SDP errors immediately to OnNegotiationFailed.
+        // Keep old ICE credentials fenced until the room replaces this PC.
+        t.negotiation_failed = true;
+        t.pending_offer = None;
+        t.answer_deadline = None;
+        t.debounce_at = None;
+        self.events.push(MediaEvent::NegotiationFailed {
+            participant: t.spec.participant.clone(),
+            recovery_epoch: t.recovery_epoch,
+        });
+    }
+
     fn handle_answer(&mut self, tid: TransportId, sdp: &str, id: u32, now: Instant) {
+        if !self.transports.get(&tid).is_some_and(|t| {
+            t.pending_offer.is_some() && !t.negotiation_failed
+        }) {
+            return;
+        }
         if !remote_sdp_within_limits(sdp) {
+            self.fail_subscriber_answer(tid);
             return;
         }
         let filtered = self
@@ -1057,6 +1082,7 @@ impl MediaEngine {
             Ok(a) => a,
             Err(e) => {
                 tracing::warn!(transport = %tid, error = %e, "unparseable subscriber answer");
+                self.fail_subscriber_answer(tid);
                 return;
             }
         };
@@ -1081,7 +1107,7 @@ impl MediaEngine {
             t.answer_deadline = None;
             if let Err(e) = t.rtc.sdp_api().accept_answer(pending, answer) {
                 tracing::warn!(transport = %tid, error = %e, "subscriber answer rejected");
-                t.pending_restart_ufrag = None;
+                self.fail_subscriber_answer(tid);
                 (prev, false)
             } else {
                 t.pc_start_pending = true;
@@ -1099,7 +1125,7 @@ impl MediaEngine {
         let (prev, accepted) = prev;
         self.drive_now(tid, now);
         if !accepted {
-            // Roll the offered m-lines back so the next offer adds them again.
+            // Release provisional m-line bindings before full reconnect.
             let offered: Vec<Mid> = self
                 .transports
                 .get_mut(&tid)
@@ -1116,7 +1142,6 @@ impl MediaEngine {
                     }
                 }
             }
-            self.negotiate(tid, false, now);
             return;
         }
         self.apply_queued_candidates(tid, now);
@@ -1446,6 +1471,7 @@ impl MediaEngine {
             return;
         };
         if t.role() != PcRole::Subscriber
+            || t.negotiation_failed
             || !t.rtc.is_alive()
             || (t.failed && !t.ice_restart_requested)
         {
@@ -1486,6 +1512,7 @@ impl MediaEngine {
             return;
         };
         if t.role() != PcRole::Subscriber
+            || t.negotiation_failed
             || !t.rtc.is_alive()
             || (t.failed && !t.ice_restart_requested)
         {

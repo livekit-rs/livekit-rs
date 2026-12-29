@@ -412,6 +412,53 @@ fn pending_local_subscriber_offer_fences_old_pair_keepalive_until_real_answer_an
     assert!(engine.transports.is_empty());
 }
 #[test]
+fn invalid_restart_answer_requests_one_full_reconnect_without_waiting_for_timeout() {
+    for malformed in [true, false] {
+        let (mut engine, mut peer, tid, _queue, _server, _peer_addr, now) =
+            connect_selected_subscriber(Instant::now());
+        let at = now + Duration::from_millis(1);
+        let (id, offer) = begin_pending_restart(&mut engine, tid, at);
+        let answer = peer
+            .sdp_api()
+            .accept_offer(str0m::change::SdpOffer::from_sdp_string(&offer).unwrap())
+            .unwrap()
+            .to_sdp_string();
+        let invalid = if malformed {
+            "invalid SDP".to_owned()
+        } else {
+            let stripped = answer
+                .split_inclusive('\n')
+                .filter(|line| !line.starts_with("a=ice-pwd:"))
+                .collect::<String>();
+            assert!(str0m::change::SdpAnswer::from_sdp_string(&stripped).is_ok());
+            stripped
+        };
+        let epoch = engine.transports[&tid].recovery_epoch;
+        for _ in 0..2 {
+            engine.on_remote_description(tid, SdpType::Answer, invalid.clone(), id, at);
+        }
+        engine.handle_command(
+            rtc_core::media_api::MediaCommand::IceRestart { transport: tid },
+            at,
+        );
+        engine.negotiate(tid, true, at);
+        engine.observe_ice_path(tid, false, at);
+        let t = &engine.transports[&tid];
+        assert!(t.pending_offer.is_none());
+        assert!(t.negotiation_failed && t.answer_deadline.is_none());
+        assert_eq!(t.last_ice_path.map(|p| p.0), Some(IceConnection::Unknown));
+        let mut events = vec![];
+        engine.drain_events(&mut events);
+        assert_eq!(
+            events.iter().filter(|event| matches!(
+                event,
+                MediaEvent::NegotiationFailed { recovery_epoch, .. } if *recovery_epoch == epoch
+            )).count(),
+            1
+        );
+    }
+}
+#[test]
 fn pending_restart_retains_real_answer_deadline_and_cancellation_releases_transport() {
     for cancel in [false, true] {
         let start = Instant::now();
