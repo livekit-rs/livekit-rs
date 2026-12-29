@@ -4336,6 +4336,26 @@ fn cooperative_bind_uses_weighted_offer_on_connected_transport() {
     assert!(e.downs.get(audio).unwrap().negotiated);
     assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 0);
     assert_eq!(e.downs.get(added).unwrap().last_grant.temporal, 0);
+
+    // A newly measured 15 fps ceiling permits T1, but the current T0
+    // remains viable. Refreshing layer metadata is not a bandwidth boost.
+    measured_fps_limit(&mut e, active);
+    let ui = e.downs.get(active).unwrap().up;
+    let changes = MediaEngine::observe_video_sizes(
+        e.ups.get_mut(ui).unwrap(),
+        &mut e.downs,
+        &mut e.events,
+        0,
+        false,
+        &[(640, 360)],
+        false,
+        first,
+    );
+    changes.apply(&mut e, ui, first, false);
+    let down = e.downs.get(active).unwrap();
+    assert_eq!(down.subscriber_temporal_limit, 1);
+    assert_eq!(down.last_grant.temporal, 0);
+    assert_eq!(e.downs.get(added).unwrap().last_grant.temporal, 0);
 }
 
 #[test]

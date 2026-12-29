@@ -122,7 +122,7 @@ pub(crate) struct LayerChanges {
     changed: bool,
     refreshed: Vec<usize>,
     // No hash seeding or allocation on the unchanged packet path.
-    transports: std::collections::BTreeSet<TransportId>,
+    affected: std::collections::BTreeSet<(TransportId, usize)>,
 }
 
 impl LayerChanges {
@@ -150,22 +150,20 @@ impl LayerChanges {
                 };
                 let changes = MediaEngine::refresh_subscriber_limits(up, &mut engine.downs, now);
                 self.refreshed.extend(changes.refreshed);
-                self.transports.extend(changes.transports);
+                self.affected.extend(changes.affected);
                 if changes.changed {
                     siblings.push(receiver.up);
                 }
             }
         }
-        engine.finish_settings_refresh(self.refreshed, &mut self.transports, now);
+        engine.finish_settings_refresh(self.refreshed, &mut self.affected, now);
         for sibling in siblings {
             engine.update_dynacast(sibling, now);
         }
         if self.changed || refresh {
             engine.update_dynacast(ui, now);
         }
-        for tid in self.transports {
-            engine.allocate_transport(tid, now);
-        }
+        engine.allocate_refreshed_tracks(self.affected, now);
     }
 }
 
@@ -421,16 +419,14 @@ impl MediaEngine {
             if changes.changed || (Some(ui) == primary && !up.subscribers.is_empty()) {
                 refresh.push(ui);
             }
-            affected.extend(changes.transports);
+            affected.extend(changes.affected);
             refreshed.extend(changes.refreshed);
         }
         self.finish_settings_refresh(refreshed, &mut affected, now);
         for ui in refresh {
             self.update_dynacast(ui, now);
         }
-        for tid in affected {
-            self.allocate_transport(tid, now);
-        }
+        self.allocate_refreshed_tracks(affected, now);
         if mute_changed {
             self.set_publisher_muted(&spec.sid, spec.muted, now);
         }
@@ -582,13 +578,34 @@ impl MediaEngine {
     fn finish_settings_refresh(
         &mut self,
         refreshed: Vec<usize>,
-        affected: &mut std::collections::BTreeSet<TransportId>,
+        affected: &mut std::collections::BTreeSet<(TransportId, usize)>,
         now: Instant,
     ) {
         for di in refreshed {
             if let Some(d) = self.downs.get_mut(di) {
-                affected.extend(Self::apply_fec(d, &mut self.transports));
+                if let Some(tid) = Self::apply_fec(d, &mut self.transports) {
+                    affected.insert((tid, di));
+                }
                 self.refresh_subscription_target(di, now);
+            }
+        }
+    }
+
+    // A size, FPS or protection change can affect several codec receivers.
+    // Keep track identities until all settings have been applied, then post
+    // one cooperative allocation per subscriber transport.
+    fn allocate_refreshed_tracks(
+        &mut self,
+        affected: std::collections::BTreeSet<(TransportId, usize)>,
+        now: Instant,
+    ) {
+        let mut entries = affected.into_iter().peekable();
+        let mut batch = Vec::new();
+        while let Some((tid, di)) = entries.next() {
+            batch.push(di);
+            if entries.peek().is_none_or(|(next, _)| *next != tid) {
+                self.allocate_changed_tracks(tid, &batch, now);
+                batch.clear();
             }
         }
     }
@@ -788,7 +805,7 @@ impl MediaEngine {
                     if d.negotiated
                         && let Some(tid) = d.transport
                     {
-                        changes.transports.insert(tid);
+                        changes.affected.insert((tid, di));
                     }
                 }
             }
