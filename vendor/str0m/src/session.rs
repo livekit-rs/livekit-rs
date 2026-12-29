@@ -4540,7 +4540,7 @@ mod tests {
         assert_eq!(session.nack_at(), Some(first + Duration::from_millis(70)));
         let mut bytes = vec![0x80, 207, 0, 5, 0, 0, 0, 101, 5, 0, 0, 3, 0, 0, 3, 231];
         let ntp = (first.to_system_time().as_ntp_64() >> 16) as u32;
-        let stamp = ntp.wrapping_sub(8192).max(1);
+        let stamp = ntp.wrapping_sub(8192).clamp(1, u32::MAX - 1);
         bytes.extend_from_slice(&stamp.to_be_bytes());
         bytes.extend_from_slice(&ntp.wrapping_sub(stamp).wrapping_sub(8192).to_be_bytes());
         session.handle_rtcp_receive(first, &peer.protect_rtcp(&bytes));
@@ -4549,6 +4549,32 @@ mod tests {
         assert!(session.streams.has_publisher_xr(mid));
         session.streams.set_publisher_rtt(mid, 350);
         assert_eq!(session.nack_at(), Some(first + Duration::from_millis(111)));
+        // Restart rebuilds the loss queue, but the RTCP reader still knows
+        // the last XR. A delayed copy must not inflate the fresh queue's RTT.
+        let restart = first + Duration::from_millis(300);
+        let stream = session.streams.stream_rx(&101.into()).unwrap();
+        stream.reset_detected_source();
+        assert!(stream.publisher_nack_at().is_none());
+        for seq in [200u64, 202] {
+            stream.update_register(
+                restart,
+                &RtpHeader::default(),
+                crate::rtp_::Frequency::NINETY_KHZ,
+                false,
+                seq.into(),
+            );
+        }
+        let retry = restart + Duration::from_millis(20);
+        stream.maybe_create_nack(retry, 999.into(), &mut session.feedback_tx);
+        session.handle_rtcp_receive(retry, &peer.protect_rtcp(&bytes));
+        assert_eq!(session.nack_at(), Some(retry + Duration::from_millis(70)));
+        // A newer report must still update the new queue.
+        let next = stamp.saturating_add(1);
+        let compact = (retry.to_system_time().as_ntp_64() >> 16) as u32;
+        bytes[16..20].copy_from_slice(&next.to_be_bytes());
+        bytes[20..24].copy_from_slice(&compact.wrapping_sub(next).wrapping_sub(8192).to_be_bytes());
+        session.handle_rtcp_receive(retry, &peer.protect_rtcp(&bytes));
+        assert_eq!(session.nack_at(), Some(retry + Duration::from_millis(111)));
         session.streams.remove_stream_rx(101.into());
         assert!(session.streams.has_publisher_xr(mid));
         session.streams.clear_publisher_rtt(mid);

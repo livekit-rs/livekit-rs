@@ -83,6 +83,15 @@ impl Queue {
         None
     }
 
+    pub fn restart_source(&mut self) {
+        // Go recreates the NACK queue, but lastRR belongs to the RTCP
+        // reader, which survives a detected restart on the same SSRC.
+        *self = Self {
+            last_rr: self.last_rr,
+            ..Self::default()
+        };
+    }
+
     pub fn has_xr(&self) -> bool {
         self.last_rr != 0
     }

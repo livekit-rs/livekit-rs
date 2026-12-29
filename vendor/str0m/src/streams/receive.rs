@@ -1061,7 +1061,10 @@ impl StreamRx {
     pub(crate) fn reset_detected_source(&mut self) {
         // Keep an empty register object: constructing it from the crypto ROC
         // watermark would mark the very restart packet already received.
-        self.reset_publisher_nack();
+        if let Some(queue) = &mut self.publisher_nack {
+            queue.restart_source();
+        }
+        self.stats.rtt = None;
         self.register = Some(ReceiverRegister::new(None));
         self.admitted_timestamp = None;
         self.red_recent.clear();
