@@ -243,6 +243,7 @@ pub(crate) struct DownTrack {
     // time continuity
     ts_offset: i64,
     last_out: Option<OutClock>,
+    video_origin: Option<OutClock>,
     startup_origin: Option<OutClock>,
     // Translation from the first publisher layer to this sender's RTP clock.
     // Unlike ts_offset, it must survive switches to other RIDs.
@@ -356,6 +357,7 @@ impl DownTrack {
             next_pli_at: None,
             ts_offset: 0,
             last_out: None,
+            video_origin: None,
             startup_origin: None,
             reference_offset: None,
             resync: true,
@@ -777,8 +779,7 @@ impl DownTrack {
             return None;
         }
         let rate = i64::from(last.freq.get());
-        let gap = arrival.saturating_duration_since(last.wallclock);
-        let expected = (gap.as_nanos() * rate as u128 / 1_000_000_000) as i64;
+        let expected = self.expected_timestamp(last, arrival) as i64 - last.numer as i64;
         let delta = mapped.wrapping_add(offset).wrapping_sub(last.numer as u32) as i32;
         // Go processSourceSwitch allows 200 ms after publisher mute, otherwise 2 s.
         let tolerance = if self.resume_after_pub_mute {
@@ -1432,8 +1433,19 @@ impl DownTrack {
         )
     }
 
-    /// Outgoing RTP time for an input frame. Continuous across layer switches and
-    /// mutes: on resync, continue from the last output plus the wallclock gap.
+    // Go RTPStatsSender.GetExpectedRTPTimestamp uses the first sent packet.
+    // Anchoring to the last packet would carry pacing delays into later resumes.
+    fn expected_timestamp(&self, last: OutClock, at: Instant) -> u64 {
+        let base = self
+            .startup_origin
+            .or(self.video_origin)
+            .filter(|origin| origin.freq == last.freq)
+            .unwrap_or(last);
+        let gap = at.saturating_duration_since(base.wallclock);
+        base.numer + (gap.as_nanos() * u128::from(base.freq.get()) / 1_000_000_000) as u64
+    }
+
+    /// Keep resync ahead of the last outgoing packet, including startup padding.
     pub(crate) fn out_time(&mut self, input: MediaTime, wallclock: Instant) -> MediaTime {
         let freq = input.frequency();
         let in_numer = input.numer() as i64;
@@ -1441,12 +1453,8 @@ impl DownTrack {
             self.resync = false;
             self.ts_offset = match self.last_out {
                 Some(last) if last.freq == freq => {
-                    // Go anchors the first real packet to preStartTime, not
-                    // the last timer wakeup. Never overlap the last dummy packet.
-                    let base = self.startup_origin.unwrap_or(last);
-                    let gap = wallclock.saturating_duration_since(base.wallclock);
-                    let ticks = (gap.as_nanos() * u128::from(freq.get()) / 1_000_000_000) as u64;
-                    (base.numer + ticks).max(last.numer + 1) as i64 - in_numer
+                    let expected = self.expected_timestamp(last, wallclock);
+                    expected.max(last.numer + 1) as i64 - in_numer
                 }
                 _ => self.ts_offset,
             };
@@ -1466,6 +1474,9 @@ impl DownTrack {
     pub(crate) fn media_started(&mut self) {
         self.resume_after_pub_mute = false;
         if self.is_video() {
+            if self.video_origin.is_none() {
+                self.video_origin = self.startup_origin.or(self.last_out);
+            }
             self.reference_offset.get_or_insert(self.ts_offset as u32);
         }
         self.startup_origin = None;
@@ -1491,6 +1502,7 @@ impl DownTrack {
 
     pub(crate) fn reset_sender_clock(&mut self) {
         self.last_out = None;
+        self.video_origin = None;
         self.startup_origin = None;
         self.reference_offset = None;
         self.ts_offset = 0;
@@ -2621,11 +2633,13 @@ mod tests {
         );
         d.media_started();
         d.stop_forwarding();
+        // The first resume accepted 100 ms of pacing lag. The stalled
+        // source must recover to 3.3 s from the original sender clock.
         let later = next + Duration::from_secs(3);
         d.resume_packet_clock(time(600), Some(9100), later);
         assert_eq!(
             d.out_original_packet_time(time(600), later, false).numer(),
-            base + 288000
+            base + 297000
         );
     }
 
