@@ -4059,6 +4059,11 @@ mod test {
         let now = Instant::now();
         let mut exts = ExtensionMap::empty();
         exts.set(2, Extension::PlayoutDelay);
+        exts.set(3, Extension::AbsoluteCaptureTime);
+        let capture = crate::rtp_::AbsCaptureTime {
+            capture_time: std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            clock_offset: Some(-17),
+        };
         let codecs = CodecConfig::new_with_defaults();
         let mut stream = StreamTx::new(
             42.into(),
@@ -4073,6 +4078,7 @@ mod test {
             RtpWrite::new(96.into(), 7.into(), 90000, now, vec![0x10; 100])
                 .nackable(true)
                 .ext_vals(ExtensionValues {
+                    abs_capture_time: Some(capture),
                     play_delay_min: Some(MediaTime::from_millis(100)),
                     play_delay_max: Some(MediaTime::from_millis(500)),
                     ..Default::default()
@@ -4115,6 +4121,7 @@ mod test {
             assert!(receipt.is_retransmission);
             let header = RtpHeader::parse(&buf, &exts).unwrap();
             assert_eq!(*header.ssrc, if pts.is_empty() { 42 } else { 44 });
+            assert_eq!(header.ext_vals.abs_capture_time, Some(capture));
             assert_eq!(header.ext_vals.play_delay_min, None);
             assert_eq!(header.ext_vals.play_delay_max, None);
         }

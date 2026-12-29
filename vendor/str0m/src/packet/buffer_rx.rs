@@ -756,6 +756,7 @@ impl DepacketizingBuffer {
                 }
                 if let (Some(parts), Some(&descriptor)) = (&mut fragments, entry.remaining().first()) {
                     parts.push(crate::media::Vp8Fragment {
+                        capture: entry.meta.header.ext_vals.abs_capture_time,
                         received: Some(entry.meta.received),
                         end: data.len(),
                         descriptor,

@@ -471,6 +471,7 @@ impl Vp8Packetizer {
     ) -> Result<Vec<Vec<u8>>, PacketError> {
         // Reuse the source partition boundaries only for an unchanged frame size.
         let fallback = [crate::media::Vp8Fragment {
+            capture: None,
             received: None,
             end: payload.len(),
             descriptor: (u8::from(hint.discardable) << 5) | 0x10,

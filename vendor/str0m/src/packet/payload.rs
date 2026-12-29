@@ -79,6 +79,7 @@ impl Payloader {
             ..
         } = to_payload;
 
+        let fragments = ext_vals.user_values.get::<crate::media::Vp8Fragments>();
         let mut sources = Vec::new();
         let mut forwarding_vp9 = false;
         let chunks = if let (crate::packet::CodecPacketizer::Vp9(packetizer), Some(hint)) = (
@@ -95,7 +96,7 @@ impl Payloader {
                 mtu,
                 data.as_ref(),
                 *hint,
-                ext_vals.user_values.get::<crate::media::Vp8Fragments>(),
+                fragments,
                 &mut sources,
             )?
         } else {
@@ -117,7 +118,17 @@ impl Payloader {
 
             let mut pkt_ext_vals = ext_vals.clone();
             let mut source_at = wallclock;
+            if !first {
+                pkt_ext_vals.abs_capture_time = None;
+            }
             if let Some(&(received, distance)) = sources.get(idx) {
+                // A frame's merged capture time can belong to its last packet.
+                // Preserve each source extension on its first outgoing piece only.
+                if first || sources[idx - 1].1 != distance {
+                    pkt_ext_vals.abs_capture_time = fragments
+                        .and_then(|layout| layout.0.iter().rev().nth(distance))
+                        .and_then(|part| part.capture);
+                }
                 source_at = received;
                 pkt_ext_vals.user_values.remove::<crate::media::Vp8Fragments>();
                 if distance != 0 {
@@ -141,7 +152,6 @@ impl Payloader {
             }
 
             if !first {
-                pkt_ext_vals.abs_capture_time = None;
                 pkt_ext_vals.user_values.remove::<VideoLayersAllocation>();
             }
 
@@ -326,6 +336,67 @@ mod frame_custom_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn vp8_capture_time_stays_on_the_source_fragment_after_an_mtu_split() {
+        use crate::packet::{CodecDepacketizer, DepacketizingBuffer, RtpMeta};
+        use crate::rtp_::{AbsCaptureTime, RtpHeader};
+
+        let now = Instant::now();
+        let capture = |offset| AbsCaptureTime {
+            capture_time: std::time::SystemTime::now(),
+            clock_offset: Some(offset),
+        };
+        let middle = capture(-17);
+        let tail = capture(23);
+        let mut rx = DepacketizingBuffer::new(CodecDepacketizer::Vp8(Default::default()), 30);
+        for (seq, stamp, bytes) in [
+            (1u64, None, [0x10, 0, 1, 2]),
+            (2, Some(middle), [0, 3, 4, 5]),
+            (3, Some(tail), [0, 6, 7, 8]),
+        ] {
+            let meta = RtpMeta {
+                vp9_dependency: None,
+                received: now,
+                seq_no: seq.into(),
+                time: MediaTime::from_90khz(100),
+                last_sender_info: None,
+                header: RtpHeader {
+                    marker: seq == 3,
+                    sequence_number: seq as u16,
+                    timestamp: 100,
+                    ext_vals: ExtensionValues {
+                        abs_capture_time: stamp,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            };
+            rx.push(meta, bytes);
+        }
+        let frame = rx.pop(now, None).unwrap().unwrap();
+        let mut tx = Payloader::new(CodecSpec {
+            codec: Codec::Vp8,
+            clock_rate: Frequency::NINETY_KHZ,
+            channels: None,
+            format: FormatParams::default(),
+        }, Vp9PacketizerMode::default());
+        let mut sink = Sink::default();
+        tx.push_sample(ToPayload {
+            pt: Pt::new_with_value(96),
+            rid: None,
+            wallclock: now,
+            rtp_time: frame.time,
+            not_before: None,
+            start_of_talk_spurt: false,
+            sequence_gap: 0,
+            dropped_slot: false,
+            ext_vals: frame.ext_vals(),
+            data: frame.data.into(),
+        }, 3, &mut sink).unwrap();
+        let stamps: Vec<_> = sink.0.iter().map(|p| p.ext_vals.abs_capture_time).collect();
+        assert_eq!(stamps, [None, None, Some(middle), None, Some(tail), None]);
     }
 
     #[test]
