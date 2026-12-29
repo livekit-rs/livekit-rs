@@ -388,6 +388,54 @@ fn trickled_ice_candidates_share_a_per_transport_budget_before_filtering() {
 }
 
 #[test]
+fn malformed_trickle_fails_when_remote_description_is_available() {
+    for early in [false, true] {
+        let now = Instant::now();
+        let mut engine = engine(now);
+        let tid = transport(&mut engine, PcRole::Publisher, now);
+        let send = |engine: &mut MediaEngine, raw: &str| {
+            engine.on_remote_candidate(
+                tid,
+                CandidateInit {
+                    candidate: raw.into(),
+                    sdp_mid: None,
+                    sdp_mline_index: None,
+                    username_fragment: None,
+                },
+            );
+        };
+        let bad = "candidate:1 1 udp x 192.0.2.10 5000 typ host";
+        if early {
+            send(&mut engine, bad);
+            assert!(!engine.transports[&tid].negotiation_failed);
+        }
+        let mut peer = client(now);
+        let mut api = peer.sdp_api();
+        api.add_channel("_reliable".into());
+        let (offer, _) = api.apply().unwrap();
+        engine.on_remote_description(tid, SdpType::Offer, offer.to_sdp_string(), 1, now);
+        if !early {
+            for ignored in [
+                "candidate:1 1 udp 1 192.0.2.10 5000 typ future",
+                "candidate:1 1 future 1 192.0.2.10 5000 typ host",
+                "candidate:1 1 udp 1 client.local 5000 typ host",
+                "candidate:",
+                "",
+            ] {
+                send(&mut engine, ignored);
+            }
+            assert!(!engine.transports[&tid].negotiation_failed);
+            send(&mut engine, bad);
+        }
+        assert!(engine.transports[&tid].negotiation_failed);
+        assert!(engine.events.iter().any(|e| matches!(e, MediaEvent::NegotiationFailed { .. })));
+        if early {
+            assert!(!engine.events.iter().any(|e| matches!(e, MediaEvent::LocalDescription { .. })));
+        }
+    }
+}
+
+#[test]
 fn actual_remote_sdp_starts_one_shot_tcp_checking_timer_and_close_releases_it() {
     for (rtt, delay) in [
         (0, Some(5000)),

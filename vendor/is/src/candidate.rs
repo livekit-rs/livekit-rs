@@ -325,6 +325,12 @@ impl Candidate {
         crate::parse::parse_candidate(s)
     }
 
+    /// Pion ignores unsupported protocols, candidate kinds and unresolvable
+    /// addresses in trickle. Other malformed fields fail negotiation.
+    pub fn from_trickle_string(s: &str) -> Result<Option<Self>, IceError> {
+        crate::parse::parse_trickle(s)
+    }
+
     /// Creates a peer reflexive ICE candidate.
     ///
     /// Peer reflexive candidates are NAT:ed addresses discovered via STUN

@@ -9,7 +9,9 @@ use str0m_proto::TcpType;
 /// Expects the format defined in RFC 5245 section 15.1, starting with `candidate:`.
 /// Does not parse an `a=` prefix or trailing newline.
 pub fn parse_candidate(s: &str) -> Result<Candidate, IceError> {
-    parse_candidate_inner(s).map_err(|e| IceError::BadCandidate(format!("{}: {}", s, e)))
+    parse_candidate_inner(s, false)
+        .and_then(|c| c.ok_or_else(|| "unsupported candidate".to_owned()))
+        .map_err(|e| IceError::BadCandidate(format!("{}: {}", s, e)))
 }
 
 // Pion checks the wire width as well as the target integer range.
@@ -20,7 +22,11 @@ fn decimal<T: FromStr>(token: &str, width: usize, field: &str) -> Result<T, Stri
     token.parse().map_err(|_| format!("invalid {field}"))
 }
 
-fn parse_candidate_inner(s: &str) -> Result<Candidate, String> {
+pub(crate) fn parse_trickle(s: &str) -> Result<Option<Candidate>, IceError> {
+    parse_candidate_inner(s, true).map_err(IceError::BadCandidate)
+}
+
+fn parse_candidate_inner(s: &str, trickle: bool) -> Result<Option<Candidate>, String> {
     let s = s
         .strip_prefix("candidate:")
         .ok_or("missing 'candidate:' prefix")?;
@@ -42,14 +48,20 @@ fn parse_candidate_inner(s: &str) -> Result<Candidate, String> {
         "component-id",
     )?;
     let proto_str = iter.next().ok_or("missing protocol")?;
-    let proto = proto_str
-        .try_into()
-        .map_err(|_| format!("invalid protocol: {proto_str}"))?;
+    let proto = match proto_str.try_into() {
+        Ok(proto) => proto,
+        Err(_) if trickle => return Ok(None),
+        Err(_) => return Err(format!("invalid protocol: {proto_str}")),
+    };
     let prio: u32 = decimal(iter.next().ok_or("missing priority")?, 10, "priority")?;
     // Zone identifiers refer to the sender's interfaces, never local ones.
     let address = iter.next().ok_or("missing address")?;
     let address = address.split_once('%').map_or(address, |(ip, _)| ip);
-    let addr: IpAddr = address.parse().map_err(|e| format!("bad address: {e}"))?;
+    let addr: IpAddr = match address.parse() {
+        Ok(addr) => addr,
+        Err(_) if trickle => return Ok(None),
+        Err(e) => return Err(format!("bad address: {e}")),
+    };
     let port: u16 = decimal(iter.next().ok_or("missing port")?, 5, "port")?;
 
     // expect "typ"
@@ -64,6 +76,7 @@ fn parse_candidate_inner(s: &str) -> Result<Candidate, String> {
         "prflx" => CandidateKind::PeerReflexive,
         "srflx" => CandidateKind::ServerReflexive,
         "relay" => CandidateKind::Relayed,
+        _ if trickle => return Ok(None),
         other => return Err(format!("unknown candidate type: {other}")),
     };
 
@@ -104,7 +117,7 @@ fn parse_candidate_inner(s: &str) -> Result<Candidate, String> {
         _ => None,
     };
 
-    Ok(Candidate::from_parts(
+    Ok(Some(Candidate::from_parts(
         foundation,
         component_id,
         proto,
@@ -114,5 +127,5 @@ fn parse_candidate_inner(s: &str) -> Result<Candidate, String> {
         raddr_sock,
         tcptype,
         ufrag,
-    ))
+    )))
 }

@@ -588,7 +588,9 @@ impl MediaEngine {
             changed
         };
         self.drive_now(tid, now);
-        self.apply_queued_candidates(tid, now);
+        if !self.apply_queued_candidates(tid, now) {
+            return;
+        }
         self.note_remote_red_pts(tid, sdp);
 
         let role = self.transports[&tid].role();
@@ -1151,7 +1153,9 @@ impl MediaEngine {
             }
             return;
         }
-        self.apply_queued_candidates(tid, now);
+        if !self.apply_queued_candidates(tid, now) {
+            return;
+        }
         self.note_remote_red_pts(tid, sdp);
         self.note_fec_answered(tid, sdp);
 
@@ -1446,7 +1450,11 @@ impl MediaEngine {
         }
     }
 
-    fn apply_queued_candidates(&mut self, tid: TransportId, now: Instant) {
+    fn apply_queued_candidates(&mut self, tid: TransportId, now: Instant) -> bool {
+        if self.transports.get(&tid).is_some_and(|t| t.queued_candidate_error) {
+            self.fail_sdp_negotiation(tid);
+            return false;
+        }
         let queued = match self.transports.get_mut(&tid) {
             Some(t) => {
                 t.remote_description_applied = true;
@@ -1457,7 +1465,7 @@ impl MediaEngine {
                 }
                 std::mem::take(&mut t.queued_remote_candidates)
             }
-            None => return,
+            None => return false,
         };
         for c in queued {
             if let Some(t) = self.transports.get_mut(&tid) {
@@ -1465,6 +1473,7 @@ impl MediaEngine {
             }
             self.drive_now(tid, now);
         }
+        true
     }
 
     // ------------------------------------------------------------------
@@ -1729,7 +1738,7 @@ impl MediaEngine {
             return;
         };
         // PCTransport.AddICECandidate charges before parsing or TCP filtering.
-        if t.trickled_candidates >= MAX_ICE_CANDIDATES {
+        if t.negotiation_failed || t.trickled_candidates >= MAX_ICE_CANDIDATES {
             return;
         }
         t.trickled_candidates += 1;
@@ -1749,10 +1758,22 @@ impl MediaEngine {
         } else {
             format!("candidate:{raw}")
         };
-        let mut c = match Candidate::from_sdp_string(&line) {
-            Ok(c) => c,
+        if line == "candidate:" {
+            return;
+        }
+        let mut c = match Candidate::from_trickle_string(&line) {
+            Ok(Some(c)) => c,
+            Ok(None) => return,
             Err(e) => {
                 tracing::debug!(transport = %tid, error = %e, "unparseable remote candidate");
+                if !t.spec.one_shot {
+                    if t.remote_description_applied {
+                        self.fail_sdp_negotiation(tid);
+                    } else {
+                        // Go queues raw trickle until SetRemoteDescription.
+                        t.queued_candidate_error = true;
+                    }
+                }
                 return;
             }
         };

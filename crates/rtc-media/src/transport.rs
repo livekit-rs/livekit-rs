@@ -186,6 +186,7 @@ pub(crate) struct Transport {
     /// (`pkg/sfu/downtrack_fec.go:135-137`). Consumed by the drive that produced it.
     pub fec_alloc_due: bool,
     pub queued_remote_candidates: Vec<Candidate>,
+    pub queued_candidate_error: bool,
     pub trickled_candidates: usize,
 
     // ---- connection ----
@@ -420,6 +421,7 @@ impl Transport {
             fec_send_states: Default::default(),
             fec_alloc_due: false,
             queued_remote_candidates: Vec::new(),
+            queued_candidate_error: false,
             trickled_candidates: 0,
             connected: false,
             established_reported: false,
