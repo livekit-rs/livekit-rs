@@ -12,12 +12,9 @@
 //         Older captures lack these keys and require the capacity/time joins below.
 //   Go    `stream allocation: <mode>` (sfu/forwarder.go:1755) carries `participant` (the subscriber, also
 //         visible in `subscriberID`), `trackID`, `allocation.TargetLayer.Spatial`, `Bitrates`,
-//         `BandwidthRquested` and `BandwidthNeeded`, so grants are per-path natively. But
-//         `stream allocator: probe result` (streamallocator.go:749) and `remote bwe: probe finalized`
-//         (remote_bwe.go:318) are both logged with `transport: "PUBLISHER"` on this fixture (measured:
-//         zero SUBSCRIBER-transport records in the pinned-Go congestion log), so the reference exposes no
-//         subscriber-path probe completion. That stage is reported SOURCE-ABSENT, giving PARTIAL rather
-//         than borrowing an uplink estimate for a downlink verdict or pretending the stage passed.
+//         `BandwidthRquested` and `BandwidthNeeded`, so grants are per-path natively.
+//         With a single peer connection Go sends downlink media on PUBLISHER. Only a matching
+//         RTC session can establish that role. Keep dual-PC publisher probes out of the chain.
 // Client side, a subscriber has one inbound-rtp object per layer the SFU ever sent, and only the currently
 // forwarded one grows framesReceived. Reading the largest frameWidth therefore returns a frozen pre-wall
 // tail (measured: run 510 reported 960 for a path whose active stream was still at 635), so delivery is
@@ -54,10 +51,11 @@ const ladderCost = value => {
     .map(match => match[1].split(',').map(Number).filter(Number.isFinite));
   return rows.length ? Math.max(...rows.map(row => Math.max(...row))) : undefined;
 };
-const RELEVANT = ['remote probe receiver policy settled', 'remote feedback sample', 'alloc cost sample',
+const GO_CUT = 'stream allocator: channel congestion detected, updating channel capacity';
+const RELEVANT = ['starting RTC session', GO_CUT, 'remote probe receiver policy settled', 'remote feedback sample', 'alloc cost sample',
   'remote probe padding binding', 'stream allocator: probe result', 'stream allocation: '];
 
-export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Map(), participantToClient = new Map() } = {}) {
+export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Map(), participantToClient = new Map(), goSessions = new Map() } = {}) {
   const commits = [];
   const completions = [];
   const grants = [];
@@ -75,6 +73,12 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
     try {
       record = JSON.parse(payload);
     } catch {
+      continue;
+    }
+    const sessionKey = record.roomID && record.participantID && record.participant
+      ? JSON.stringify([record.roomID, record.participantID, record.participant]) : null;
+    if (message === 'starting RTC session') {
+      if (sessionKey) goSessions.set(sessionKey, { single: record.participantInit?.UseSinglePeerConnection === true });
       continue;
     }
     const engine = message.startsWith('stream ') ? 'go' : 'rust';
@@ -119,10 +123,21 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
         client: clientOfSsrc(owner) ?? null });
       continue;
     }
-    if (message.includes('stream allocator: probe result')) {
-      completions.push({ atMs, engine, probeId: record.activeProbeClusterId, signal: record.probeSignal,
-        capacityBps: int(record.channelCapacity), transport: record.transport,
-        client: participantToClient.get(record.participant) ?? null, participant: record.participant });
+    if (message === GO_CUT || message === 'stream allocator: probe result') {
+      const session = goSessions.get(sessionKey);
+      const client = participantToClient.get(record.participant) ?? null;
+      const downlink = record.transport === 'SUBSCRIBER' || (record.transport === 'PUBLISHER' && session?.single === true);
+      const capacity = message === GO_CUT ? record['new(bps)'] : record.channelCapacity;
+      if (message !== GO_CUT) {
+        completions.push({ atMs, engine, probeId: record.activeProbeClusterId, signal: record.probeSignal,
+          capacityBps: int(capacity), transport: record.transport, sessionKey, downlink, client: downlink ? client : null,
+          participant: record.participant });
+      }
+      if (!session || !downlink || client === null || !Number.isSafeInteger(capacity) || capacity < 0) continue;
+      // Mirror Go's allocator. A successful probe can raise an established capacity only.
+      if (message !== GO_CUT && !(record.probeSignal === 'NOT_CONGESTING' && capacity > session.capacity)) continue;
+      session.capacity = capacity;
+      commits.push({ atMs, engine, client, sessionKey, transport: record.transport, committedBps: capacity });
       continue;
     }
     if (message.includes('stream allocation: ')) {
@@ -208,6 +223,7 @@ export function attributeCompletions({ completions, commits, toleranceMs = 6000 
   let ambiguous = 0;
   let unbound = 0;
   for (const completion of completions) {
+    if (completion.engine === 'go') continue;
     if (completion.engine === 'rust' && completion.transport != null) {
       const ids = new Set(commits.filter(row => row.transport === completion.transport
         && row.client != null).map(row => row.client));
@@ -403,9 +419,11 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
   for (let i = 1; i < pathCommits.length && !p1; i++) {
     const row = pathCommits[i];
     const prev = pathCommits[i - 1];
+    if (row.sessionKey && prev.sessionKey !== row.sessionKey) continue;
     if (row.atMs <= restoreAtMs || !(row.committedBps > prev.committedBps * 1.05)) continue;
     if (floor !== null && !(row.committedBps > floor)) continue;
-    const near = each => each.atMs <= row.atMs && row.atMs - each.atMs <= 6000
+    const near = each => (!row.sessionKey || (each.sessionKey === row.sessionKey && each.signal === 'NOT_CONGESTING'))
+      && each.atMs <= row.atMs && row.atMs - each.atMs <= 6000
       && (row.transport == null || (row.transport === each.transport && each.capacityBps === row.committedBps));
     const bound = pathDone.find(each => near(each) && uniqueBindingOf(each) !== null);
     const exact = pathDone.find(each => near(each) && each.capacityBps === row.committedBps);
@@ -700,12 +718,10 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
   latencyMs: Object.fromEntries(STAGES.filter(stage => stages[stage]?.ok).map(stage => [stage.slice(0, 2), stages[stage].atMs - restoreAtMs])) };
 }
 
-// An empty P1 window is a failed completion on Rust (which settles a policy verdict for every probe it
-// runs, measured at 86 records in run 510), but a missing source on Go, whose probe records on this
-// fixture are all publisher-transport and so cannot describe a subscriber path at all.
-export function stageAvailability(records, engine) {
+// Older captures lack the RTC session binding and cannot establish a shared transport.
+export function stageAvailability(records, engine, client = null) {
   return { [STAGES[0]]: engine === 'rust' || records.completions.some(row => row.engine === engine
-      && row.transport && row.transport !== 'PUBLISHER'),
+      && (client === null || row.client === client) && (row.downlink ?? (row.transport === 'SUBSCRIBER'))),
   [STAGES[1]]: records.grants.some(row => row.engine === engine), [STAGES[2]]: true, [STAGES[3]]: true };
 }
 
@@ -715,7 +731,7 @@ export function evaluateRecoveryChain({ clients, engine = 'rust', wallAtMs, rest
   const paths = clients.map(client => evaluatePath({ client, baseline: baselines?.[client],
     measured: measuredTracks?.get ? measuredTracks.get(client) : measuredTracks?.[client] ?? null,
     wallAtMs, restoreAtMs,
-    records, observed: ticksByClient.get(client) ?? [], deadlines, availability }));
+    records, observed: ticksByClient.get(client) ?? [], deadlines, availability: stageAvailability(records, engine, client) }));
   const statuses = paths.map(path => path.status);
   const status = statuses.includes('FAIL') ? 'FAIL'
     : statuses.length && statuses.every(value => value === 'PASS') ? 'PASS'
@@ -734,6 +750,7 @@ export function evaluateRecoveryChain({ clients, engine = 'rust', wallAtMs, rest
 export class RecoveryChainTracker {
   constructor(options) {
     this.options = options;
+    this.goSessions = new Map();
     this.records = { commits: [], completions: [], grants: [], bindings: [], census: {} };
     this.ticksByClient = new Map((options.clients ?? []).map(client => [client, []]));
     this.transportToClient = new Map();
@@ -743,7 +760,7 @@ export class RecoveryChainTracker {
 
   ingest(lines) {
     const parsed = parseServerRecords(lines, { atLeastMs: (this.options.wallAtMs ?? 0) - (this.options.baselineMs ?? 60000),
-      ssrcToClient: this.options.ssrcToClient, participantToClient: this.options.participantToClient });
+      ssrcToClient: this.options.ssrcToClient, participantToClient: this.options.participantToClient, goSessions: this.goSessions });
     for (const key of ['commits', 'completions', 'grants', 'bindings']) this.records[key].push(...parsed[key]);
     for (const [message, count] of Object.entries(parsed.census)) this.records.census[message] = (this.records.census[message] ?? 0) + count;
     this.lineCount += lines.length;

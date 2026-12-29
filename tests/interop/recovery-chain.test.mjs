@@ -674,3 +674,19 @@ test('equal probe ids and capacities remain local to their video transports', ()
   assert.deepEqual(records.completions.map(row => row.client), [null, 1]);
   assert.deepEqual(records.grants.map(row => row.client), [null, 1]);
 });
+
+test('Go publisher probes describe downlink only on the same single-PC RTC session', () => {
+  const tracker = new RecoveryChainTracker({ participantToClient: new Map([['client-0', 0]]) });
+  const line = (message, fields, participantID = 'PA_0') => [
+    '2026-12-29T15:52:20.101+0800', 'DEBUG', 'livekit', 'fixture', message,
+    JSON.stringify({ roomID: 'RM_0', participantID, participant: 'client-0', transport: 'PUBLISHER', ...fields }),
+  ].join('\t');
+  const session = single => line('starting RTC session', { participantInit: { UseSinglePeerConnection: single } });
+  const cut = line('stream allocator: channel congestion detected, updating channel capacity', { 'new(bps)': 200000 });
+  const probe = (id, signal = 'NOT_CONGESTING') =>
+    line('stream allocator: probe result', { probeSignal: signal, channelCapacity: 900000 }, id);
+  tracker.ingest([session(false), cut, probe(), session(true)]);
+  const records = tracker.ingest([cut, probe('PA_other'), probe('PA_0', 'CONGESTING'), probe()]);
+  assert.deepEqual(records.completions.map(row => row.client), [null, null, 0, 0]);
+  assert.deepEqual(records.commits.map(row => row.committedBps), [200000, 900000]);
+});
