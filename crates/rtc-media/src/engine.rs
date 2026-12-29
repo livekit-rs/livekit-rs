@@ -1052,6 +1052,7 @@ impl MediaEngine {
         for (_, u) in self.ups.iter() {
             take(u.dynacast.as_ref().and_then(|d| d.next_deadline()));
             take(u.next_bitrate_report());
+            take(u.next_temporal_sample());
             take(u.next_layer_change());
             take(u.seed_deadline());
         }

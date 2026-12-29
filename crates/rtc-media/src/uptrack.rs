@@ -136,6 +136,7 @@ pub(crate) struct UpTrack {
     // Per upstream encoding, independent of subscriber layer-lock requests.
     seeders: [KeyframeSeeder; 3],
     window_start: Instant,
+    temporal_sample_at: Instant,
     cost_completed_at: [Option<Instant>; 3],
     bitrate_intervals: Option<[Option<Duration>; 3]>,
     bitrate_started_at: [Option<Instant>; 3],
@@ -278,6 +279,7 @@ impl UpTrack {
             stats: Default::default(),
             seeders: Default::default(),
             window_start: now,
+            temporal_sample_at: now,
             cost_completed_at: [None; 3],
             bitrate_intervals: None,
             bitrate_started_at: [None; 3],
@@ -508,6 +510,7 @@ impl UpTrack {
     fn reset_cost_measurements(&mut self, now: Instant) {
         self.dd_bitrate_aggregated = false;
         self.max_seen_temporal = None;
+        self.temporal_sample_at = now;
         self.update_layer_quality(now);
         self.reset_bitrate_epoch(now);
     }
@@ -1540,7 +1543,6 @@ impl UpTrack {
         stat.window_bytes = 0;
         self.bitrate_started_at[layer] = Some(now - late);
         self.cost_completed_at[layer] = Some(now);
-        self.observe_temporal_ceiling(now);
         self.update_layer_quality(now);
     }
 
@@ -1605,8 +1607,21 @@ impl UpTrack {
         std::mem::take(&mut self.bitrate_price_pending)
     }
 
+    pub(crate) fn next_temporal_sample(&self) -> Option<Instant> {
+        self.bitrate_intervals?;
+        self.temporal_sample_at.checked_add(Duration::from_secs(1))
+    }
+
     pub(crate) fn advance_bitrate_reports(&mut self, now: Instant) -> bool {
         self.close_due_bitrate_windows(now);
+        // StreamTrackerManager.bitrateReporter samples all encodings together
+        // once a second, independently of each tracker's bitrate window.
+        if self.next_temporal_sample().is_some_and(|due| now >= due) {
+            let ticks = now.duration_since(self.temporal_sample_at).as_secs();
+            self.temporal_sample_at += Duration::from_secs(ticks);
+            self.observe_temporal_ceiling(now);
+            self.update_layer_quality(now);
+        }
         std::mem::take(&mut self.bitrate_report_pending)
     }
 
@@ -2488,6 +2503,36 @@ mod svc_tests {
         assert_eq!(up.publisher_distance(dry), 1.0);
         up.set_expected_at(-1, dry);
         assert_eq!(up.publisher_distance(dry), 0.0);
+    }
+
+    #[test]
+    fn temporal_ceiling_samples_completed_rates_on_the_receiver_clock() {
+        let start = Instant::now();
+        let mut up = track(start);
+        up.set_mime("video/VP8", start);
+        up.bitrate_intervals = Some([Some(Duration::from_millis(250)); 3]);
+        for ms in [0, 250, 500, 750, 1000] {
+            let now = start + Duration::from_millis(ms);
+            up.advance_bitrate_reports(now);
+            assert_eq!(up.max_seen_temporal, (ms == 1000).then_some(0));
+            up.observe_layer_count(0, ms / 250 + 1, now);
+            up.record_bitrate_bytes(0, 0, 500, now);
+            if ms == 0 || ms == 1000 {
+                up.record_bitrate_bytes(0, 1, 500, now);
+            }
+        }
+        // A delayed manager sample keeps the original one-second phase.
+        let late = start + Duration::from_millis(2250);
+        up.observe_layer_count(0, 6, start + Duration::from_millis(1750));
+        up.advance_bitrate_reports(late);
+        assert_eq!(up.max_seen_temporal, Some(1));
+        up.observe_layer_count(0, 7, late);
+        for temporal in 0..=2 {
+            up.record_bitrate_bytes(0, temporal, 500, late);
+        }
+        up.observe_layer_count(0, 8, start + Duration::from_millis(2750));
+        up.advance_bitrate_reports(start + Duration::from_secs(3));
+        assert_eq!(up.max_seen_temporal, Some(2));
     }
 
     #[test]
