@@ -692,9 +692,16 @@ where
 
     let unused = typed_line('a', any_value()).map(MediaAttribute::Unused);
 
+    // Simulcast offers repeat feedback and codec lines for every payload on
+    // every MID. Try their distinct attribute names before per-MID metadata
+    // to avoid repeated backtracking while the room is processing media.
     // Split into two choice() calls because combine's choice macro supports at most 25 parsers.
     choice((
         attempt(choice((
+            attempt(rtcp_fb),
+            attempt(rtpmap),
+            attempt(fmtp),
+            attempt(extmap),
             attempt(ice_ufrag),
             attempt(ice_pwd),
             attempt(ice_opt),
@@ -704,7 +711,6 @@ where
             attempt(sctp_port),
             attempt(max_message_size),
             attempt(sctp_init),
-            attempt(extmap),
             attempt(direction),
             attempt(msid),
             attempt(rtcp),
@@ -715,9 +721,6 @@ where
             attempt(rtcprsize),
             attempt(cand),
             attempt(endof),
-            attempt(rtpmap),
-            attempt(rtcp_fb),
-            attempt(fmtp),
             attempt(rid),
             attempt(simulcast),
             attempt(ssrc_group),
