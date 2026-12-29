@@ -1179,9 +1179,9 @@ impl StreamTx {
         }
 
         // TWCC might not be enabled for this m-line.
-        if let Some(twcc) = twcc.filter(|_| bwe_participating) {
-            header.ext_vals.transport_cc = Some(*twcc as u16);
-            *twcc += 1;
+        let twcc = twcc.filter(|_| bwe_participating);
+        if let Some(sequence) = twcc.as_deref() {
+            header.ext_vals.transport_cc = Some(*sequence as u16);
         } else {
             // An explicit send-side gate may suppress TWCC while keeping the
             // consolidated SDP extension map and receive feedback unchanged.
@@ -1253,6 +1253,11 @@ impl StreamTx {
             }
         };
 
+        // Commit only when encoding succeeded. Failed writes never enter
+        // the transport feedback register and must not consume a wire ID.
+        if let Some(sequence) = twcc {
+            *sequence += 1;
+        }
         buf.truncate(header_len + body_len);
 
         #[cfg(feature = "_internal_dont_use_log_stats")]
@@ -2387,8 +2392,12 @@ mod test {
             stream.write_rtp(RtpWrite::new(96.into(), seq.into(), 90_000, now, vec![0x10; size]));
         }
         stream.send_queue.handle_timeout(now);
-        assert!(stream.poll_packet(now, &exts, None, codecs.params(), &mut buf).is_none());
-        let next = stream.poll_packet(now, &exts, None, codecs.params(), &mut buf).unwrap();
+        // An unsent packet must not create a loss in the receiver's TWCC history.
+        let mut twcc = 65535;
+        assert!(stream.poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf).is_none());
+        let next = stream.poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf).unwrap();
+        assert_eq!(next.header.ext_vals.transport_cc, Some(65535));
+        assert_eq!(twcc, 65536);
         assert_eq!(*next.seq_no, 11);
     }
 
