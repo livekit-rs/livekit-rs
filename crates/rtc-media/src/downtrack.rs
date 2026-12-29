@@ -254,6 +254,9 @@ pub(crate) struct DownTrack {
     reference_offset: Option<u32>,
     resync: bool,
     pub last_pt: Option<(Pt, Pt)>,
+    // ReceiverRestart invalidates the input mapping but retains the active
+    // sender's payload type for mute and close before the next real frame.
+    pub(crate) sender_pt: Option<Pt>,
     pub codec_failed: bool,
 
     // sequence continuity (fixed Go RTPMunger): the forwarded source stream and
@@ -368,6 +371,7 @@ impl DownTrack {
             reference_offset: None,
             resync: true,
             last_pt: None,
+            sender_pt: None,
             codec_failed: false,
             seq_source: None,
             pending_seq_gap: 0,
@@ -1513,7 +1517,13 @@ impl DownTrack {
 
     /// Like Go RTPStats.IsActive, real media ends startup for this sender
     /// even when a later source restart invalidates the payload-type cache.
-    pub(crate) fn media_started(&mut self) {
+    pub(crate) fn media_sent(&mut self, input: Pt, output: Pt) {
+        self.last_pt = Some((input, output));
+        self.sender_pt = Some(output);
+        self.media_started();
+    }
+
+    fn media_started(&mut self) {
         self.resume_after_pub_mute = false;
         if self.sender_origin.is_none() {
             // RTPStatsSender ignores padding until the first media packet.
@@ -1544,6 +1554,7 @@ impl DownTrack {
     pub(crate) fn reset_sender_clock(&mut self) {
         self.last_out = None;
         self.sender_origin = None;
+        self.sender_pt = None;
         self.startup_origin = None;
         self.reference_offset = None;
         self.ts_offset = 0;
@@ -1628,7 +1639,7 @@ impl DownTrack {
         if self.close_deadline.is_some() {
             return true;
         }
-        if self.last_pt.is_none() || self.last_out.is_none() {
+        if self.sender_pt.is_none() || self.last_out.is_none() {
             return false;
         }
         self.pending_settings = None;
@@ -1650,7 +1661,7 @@ impl DownTrack {
         }
         if muted
             && self.last_out.is_some()
-            && (self.startup_left.is_none() || self.last_pt.is_some())
+            && self.sender_origin.is_some()
         {
             self.silence_left = SILENCE_FRAMES;
             self.silence_next = Some(now);

@@ -412,8 +412,7 @@ impl MediaEngine {
                             exts.play_delay_max =
                                 Some(str0m::media::MediaTime::from_millis(u64::from(max)));
                         }
-                        d.media_started();
-                        d.last_pt = Some((data.params.pt(), out_pt));
+                        d.media_sent(data.params.pt(), out_pt);
                         stream.write_rtp(
                             RtpWrite::new(
                                 out_pt,

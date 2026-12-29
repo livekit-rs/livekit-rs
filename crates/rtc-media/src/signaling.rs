@@ -2110,12 +2110,16 @@ impl MediaEngine {
                     self.retire_receiver_traffic(ui, now);
                 }
                 let u = self.ups.get_mut(ui).expect("indexed up track");
-                let receiver_changed = old_key != (tid, mid) || !u.mime.eq_ignore_ascii_case(&mime);
+                let codec_changed = !u.mime.eq_ignore_ascii_case(&mime);
+                let receiver_changed = old_key != (tid, mid) || codec_changed;
                 u.rebind_source(tid, mid, rids, &mime, spec, now);
                 if receiver_changed {
                     for di in &u.subscribers {
                         if let Some(down) = self.downs.get_mut(*di) {
                             down.restart_receiver();
+                            if codec_changed {
+                                down.sender_pt = None;
+                            }
                             down.av1 = Default::default();
                             down.av1_packet_selector.restart();
                             down.av1_packet_sequences = Default::default();

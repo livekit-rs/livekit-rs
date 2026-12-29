@@ -504,7 +504,7 @@ impl MediaEngine {
         };
         let previous = down.up;
         down.up = target;
-        down.last_pt = None;
+        down.sender_pt = None;
         down.codec_failed = false;
         down.av1 = Default::default();
         down.av1_packet_selector = Default::default();

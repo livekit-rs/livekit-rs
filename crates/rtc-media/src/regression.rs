@@ -571,6 +571,14 @@ fn check_mute_packets(
             assert!(down.startup_next.is_none());
         }
         if sent >= 4 && !muted {
+            if close == CloseAction::Unpublish || (!video && !subscriber_mute) {
+                // The upstream restarted but has not delivered a new frame.
+                // The existing subscriber decoder still needs its flush.
+                let di = engine.down_by_key[&("PA_test".into(), track.clone())];
+                let down = engine.downs.get_mut(di).unwrap();
+                down.restart_receiver();
+                assert!(down.last_pt.is_none());
+            }
             if close == CloseAction::MidFrame {
                 // Interrupt the outgoing sender between two fragments.
                 let di = engine.down_by_key[&("PA_test".into(), track.clone())];

@@ -1521,7 +1521,7 @@ impl MediaEngine {
                     },
                 };
                 if written {
-                    d.media_started();
+                    d.media_sent(data.pt, pt);
                     // The send-side encoder reads the frame flag off the packet, which Go gets from
                     // the forwarding layer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence
                     // numbers inside its send stream, so the identity travels by RTP timestamp.
@@ -1766,7 +1766,7 @@ impl MediaEngine {
             }
         } else {
             d.silence_next = None;
-            if d.silence_left == 0 || d.last_pt.is_none() {
+            if d.silence_left == 0 || d.sender_pt.is_none() {
                 return;
             }
         }
@@ -1782,7 +1782,7 @@ impl MediaEngine {
         let Some(params) = t.rtc.writer(mid).and_then(|w| {
             w.payload_params()
                 .find(|p| {
-                    if let Some((_, pt)) = d.last_pt {
+                    if let Some(pt) = d.sender_pt {
                         return p.pt() == pt;
                     }
                     let Some(up) = self.ups.get(d.up) else { return false };
