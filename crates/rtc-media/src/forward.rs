@@ -1266,6 +1266,9 @@ impl MediaEngine {
                         Some(prepared) => Some(prepared),
                         None => {
                             d.stop_forwarding();
+                            // Resync clears the deadline. Retry even if the first
+                            // PLI is lost and no more AV1 packets arrive.
+                            d.arm_layer_lock(now);
                             want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
                             continue;
                         }
