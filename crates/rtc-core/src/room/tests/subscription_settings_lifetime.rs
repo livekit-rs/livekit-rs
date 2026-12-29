@@ -7,6 +7,9 @@ struct Fixture {
     track: TrackSid,
 }
 fn fixture() -> Fixture {
+    publication_fixture(TrackKind::Audio, TrackSource::Microphone, "audio/opus")
+}
+fn publication_fixture(kind: TrackKind, source: TrackSource, mime: &str) -> Fixture {
     let (mut r, at) = room();
     let a = r.join(params("publisher", 17, true), at).unwrap();
     let effects = r.take_effects();
@@ -21,11 +24,7 @@ fn fixture() -> Fixture {
     r.handle_request(
         &a.sid,
         a.generation,
-        SessionRequest::AddTrack(add_track(
-            "audio",
-            TrackKind::Audio,
-            TrackSource::Microphone,
-        )),
+        SessionRequest::AddTrack(add_track("track", kind, source)),
         at,
     );
     r.media_arrives(
@@ -35,10 +34,10 @@ fn fixture() -> Fixture {
             participant: a.sid.clone(),
             transport: t,
             mid: "a".into(),
-            kind: TrackKind::Audio,
-            msid_track_id: "audio".into(),
+            kind,
+            msid_track_id: "track".into(),
             rids: vec![],
-            mime_type: "audio/opus".into(),
+            mime_type: mime.into(),
         },
         at,
     );
@@ -132,3 +131,31 @@ fn settings_only_expiry_and_repeated_undesired_update_use_source_keep_until() {
 }
 
 mod lifecycle;
+
+#[test]
+fn adaptive_video_defaults_low_only_without_cached_settings() {
+    for explicit in [false, true] {
+        let mut f = publication_fixture(TrackKind::Video, TrackSource::Camera, "video/VP8");
+        f.r.participants.get_mut(&f.b.sid).unwrap().adaptive_stream = true;
+        if explicit {
+            f.r.handle_request(
+                &f.b.sid,
+                f.b.generation,
+                SessionRequest::TrackSettings {
+                    track_sids: vec![f.track.clone()],
+                    settings: TrackSettings::default(),
+                },
+                f.at,
+            );
+        }
+        let expected = if explicit {
+            VideoQuality::High
+        } else {
+            VideoQuality::Low
+        };
+        assert!(f.sub(true, 1).iter().any(|effect| matches!(
+            effect, Effect::Media(MediaCommand::Subscribe(spec))
+            if spec.adaptive_stream && spec.settings.quality == expected
+        )));
+    }
+}

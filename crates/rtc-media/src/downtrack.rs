@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use rtc_core::ids::TransportId;
 use rtc_core::media_api::{DownTrackSpec, MediaEvent};
-use rtc_core::model::{StreamState, TrackKind, TrackSettings, VideoQuality};
+use rtc_core::model::{StreamState, TrackKind, TrackSettings};
 use str0m::media::{Frequency, MediaTime, Mid, Pt};
 
 use crate::layers::{self, INVALID_SPATIAL, MAX_SPATIAL};
@@ -281,16 +281,9 @@ impl DownTrack {
         mime: &str,
         _now: Instant,
     ) -> Self {
-        let mut settings = spec.settings.clone();
-        if kind == TrackKind::Video && spec.adaptive_stream {
-            if settings == TrackSettings::default() {
-                // §2.1: no settings yet + adaptive stream → start LOW.
-                settings.quality = VideoQuality::Low;
-            } else {
-                // Settings exist: adaptive stream re-sends visibility, start enabled.
-                settings.disabled = false;
-            }
-        }
+        // Room resolves missing adaptive settings to LOW. A default-valued
+        // request here is explicit HIGH. Visibility is restored at video bind.
+        let settings = spec.settings.clone();
         // Go runs `applySettings` for the cached subscription settings as soon as the down track
         // exists (`pkg/rtc/subscribedtrack.go:246`), so protection that arrived before the bind is
         // already in force at creation.
@@ -382,7 +375,6 @@ impl DownTrack {
         let mut spec = self.spec.clone();
         spec.settings = self.settings.clone();
         let mut replacement = Self::new(spec, up.kind, target, up.spec.encrypted, &up.mime, now);
-        replacement.settings = self.settings.clone();
         if replacement.settings.fec.is_none() {
             replacement.fec_protection = self.fec_protection;
         }
@@ -1496,6 +1488,7 @@ impl DownTrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rtc_core::model::VideoQuality;
     use rtc_core::ids::{ParticipantSid, TrackSid};
 
     fn spec(adaptive: bool, settings: TrackSettings) -> DownTrackSpec {
@@ -2882,7 +2875,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_stream_starts_low() {
+    fn adaptive_stream_preserves_explicit_high_and_waits_for_bind_to_enable() {
         let t0 = Instant::now();
         let d = DownTrack::new(
             spec(true, TrackSettings::default()),
@@ -2892,14 +2885,14 @@ mod tests {
             "video/VP8",
             t0,
         );
-        assert_eq!(d.settings.quality, VideoQuality::Low);
+        assert_eq!(d.settings.quality, VideoQuality::High);
         let s = TrackSettings {
             disabled: true,
             width: 100,
             ..Default::default()
         };
         let d = DownTrack::new(spec(true, s), TrackKind::Video, 0, false, "video/VP8", t0);
-        assert!(!d.settings.disabled);
+        assert!(d.settings.disabled && d.sub_muted);
     }
 
     #[test]
