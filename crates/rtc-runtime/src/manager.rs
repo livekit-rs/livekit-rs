@@ -679,15 +679,19 @@ impl RoomManager {
         self.rooms().contains_key(key)
     }
 
-    /// Ordinary callers retain the inbox/snapshot interface.
-    async fn get_or_create(
-        &self,
-        key: &RoomKey,
-        overrides: &rtc_core::permission::RoomConfig,
-    ) -> Result<(mpsc::Sender<RoomInput>, SharedSnapshot), ApiError> {
-        let mut lease = self.get_or_create_generation(key, overrides)?;
-        lease.wait_owner_ready().await?;
-        Ok((lease.inbox.clone(), lease.snapshot.clone()))
+    /// Direct creates and join-created rooms consume the same create-only leg.
+    /// Adapter-owned leases launch separately to retain their wire fields and deadlines.
+    async fn launch_created_room(&self, lease: &mut RoomCreationLease) -> Result<(), String> {
+        if lease.created()
+            && let Some(leg) = lease.room_leg.take()
+        {
+            // Keep the exact generation held until the worker RPC finishes.
+            self.inner
+                .recording
+                .launch_room(lease.snapshot(), leg)
+                .await?;
+        }
+        Ok(())
     }
 
     /// The created bit is decided under the same room-map lock as registration.
@@ -986,17 +990,9 @@ impl RoomManager {
                 .wait_owner_ready()
                 .await
                 .map_err(|e| JoinError::Internal(e.to_string()))?;
-            if lease.created()
-                && let Some(leg) = lease.room_leg().cloned()
-            {
-                // getOrCreateRoom holds the exact generation while worker starts;
-                // failure releases the hold, never deletes a replacement.
-                self.inner
-                    .recording
-                    .launch_room(lease.snapshot(), leg)
-                    .await
-                    .map_err(JoinError::Internal)?;
-            }
+            self.launch_created_room(&mut lease)
+                .await
+                .map_err(JoinError::Internal)?;
             let inbox = lease.inbox.clone();
             let (reply_tx, reply_rx) = oneshot::channel();
             let p = params.take().expect("params present");
@@ -1035,13 +1031,11 @@ impl RoomManager {
         key: RoomKey,
         opts: CreateRoomOptions,
     ) -> Result<RoomInfo, ApiError> {
-        let (_, snapshot) = self.get_or_create(&key, &opts.config).await?;
-        let info = snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .info
-            .clone();
-        Ok(info)
+        let mut lease = self.create_room_lease(key, opts).await?;
+        self.launch_created_room(&mut lease)
+            .await
+            .map_err(ApiError::Internal)?;
+        Ok(lease.snapshot())
     }
 
     /// Resolve a named configuration only if this call creates the actual owner.

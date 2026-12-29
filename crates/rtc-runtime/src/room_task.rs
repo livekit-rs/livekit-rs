@@ -4244,6 +4244,43 @@ mod automatic_recording_owner_tests {
         }
     }
     #[tokio::test]
+    async fn direct_create_room_launches_once_and_propagates_launcher_failure() {
+        let (manager, net) = super::tests::dispatch_manager().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        manager
+            .attach_recording_launcher(Arc::new(CreationRecorder(tx)))
+            .unwrap();
+        let key = RoomKey::new(ProjectId::local(), "record-on-create");
+        let opts = || crate::CreateRoomOptions {
+            config: RoomConfig {
+                automatic_recording: Some(AutomaticRecording {
+                    room: Some(RoomCompositeRecordingPolicy::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let (first, second) = tokio::join!(
+            manager.create_room(key.clone(), opts()),
+            manager.create_room(key, opts()),
+        );
+        let (room, leg) = rx.try_recv().expect("created room must launch recording");
+        assert_eq!(room.sid, first.unwrap().sid);
+        assert_eq!(room.sid, second.unwrap().sid);
+        assert!(matches!(leg, RoomRecordingLeg::Composite(_)));
+        assert!(rx.try_recv().is_err());
+
+        drop(rx);
+        let failed = RoomKey::new(ProjectId::local(), "worker-unavailable");
+        assert!(manager.create_room(failed.clone(), opts()).await.is_err());
+        // Go releases the hold on failure, leaving the room registered.
+        assert!(manager.room_exists(&failed));
+        manager.create_room(failed, opts()).await.unwrap();
+        manager.close_all().await;
+        net.shutdown();
+    }
+
+    #[tokio::test]
     async fn owner_join_inherits_whole_preset_and_existing_owner_does_not_relaunch() {
         let (_, net) = super::tests::dispatch_manager().await;
         let mut config = super::tests::test_config();
