@@ -425,6 +425,17 @@ async fn two_node_remote_join_case(
         assert_eq!(rejected.participant_rtc_canceled, local_stats.participant_rtc_canceled);
         assert!(!owner.room_exists(&join(&moved, &identity).room));
         registry.clear_room_state(&moved).await.unwrap();
+        // A missing preset is resolved by the owner after relay setup.
+        // Both entry nodes must see the same closed signal source.
+        for entry in &states {
+            let rejected_room = rtc_core::ids::new_sid("missing_preset_");
+            registry.set_node_for_room(&rejected_room, &nodes[1].id()).await.unwrap();
+            let response = rejected_preset_response(entry, &rejected_room).await;
+            assert!(response.starts_with("HTTP/1.1 500 "), "{response}");
+            assert!(response.ends_with("\r\n\r\nconnection closed by media"), "{response}");
+            assert!(!owner.room_exists(&join(&rejected_room, &identity).room));
+            registry.clear_room_state(&rejected_room).await.unwrap();
+        }
     }
     controls[0]
         .create_room(pb::CreateRoomRequest {
@@ -925,4 +936,47 @@ fn start_session_accepts_nil_grants_for_room_creation_only() {
     assert!(!params.grants.video.room_join);
     start.identity = "participant".into();
     assert!(codec::join_params(&start).is_err());
+}
+
+async fn rejected_preset_response(state: &AppState, room: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let token = crate::auth::jwt::tests::make_token(
+        r#"{"alg":"HS256"}"#,
+        &serde_json::json!({
+            "iss":"devkey", "sub":"subscriber", "exp":99999999999_u64,
+            "video":{"roomJoin":true, "room":room}, "roomPreset":"missing"
+        }).to_string(),
+        "secret",
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = crate::http::router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        ).await.unwrap();
+    });
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET /rtc?protocol=15 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    let result = tokio::time::timeout(Duration::from_secs(8), socket.read_to_string(&mut response)).await;
+    server.abort();
+    let _ = server.await;
+    result.unwrap().unwrap();
+    response
+}
+
+#[tokio::test]
+async fn start_session_standalone_preset_rejection_closes_before_upgrade() {
+    let (state, net) = crate::test_support::state().await;
+    let response = rejected_preset_response(&state, "no-preset").await;
+    assert!(response.starts_with("HTTP/1.1 500 "), "{response}");
+    assert!(response.ends_with("\r\n\r\nconnection closed by media"), "{response}");
+    state.manager.close_all().await;
+    state.agents.shutdown().await;
+    net.shutdown_and_wait().await;
 }

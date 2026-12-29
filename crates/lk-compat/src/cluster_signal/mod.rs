@@ -68,9 +68,25 @@ fn method(node: &str) -> MethodSpec {
 pub enum SignalConnection {
     /// An empty-identity start created or retrieved the local room without a session.
     RoomOnly,
+    /// The owner ended the session before a response reached the signal source.
+    OwnerClosed,
     Local(rtc_runtime::SessionHandle),
     Remote(RemoteSession),
 }
+
+impl SignalConnection {
+    /// Go uses RelaySignal even for a local owner. Once routing succeeds,
+    /// HandleSession failures close the sink without exposing the owner error.
+    /// Reconnect mismatches send a Leave response before closing.
+    pub(crate) fn owner_failure(error: JoinError) -> Result<Self, JoinError> {
+        if matches!(error, JoinError::ReconnectStateMismatch) {
+            return Err(error);
+        }
+        tracing::warn!(%error, "local RTC owner closed the signal session");
+        Ok(Self::OwnerClosed)
+    }
+}
+
 pub struct ClusterSignal {
     state: AppState,
     bus: Arc<RedisTransport>,
@@ -202,18 +218,24 @@ impl ClusterSignal {
             .map(|node| node.id())
             .unwrap_or_else(|| self.state.config.node_id.clone());
         if owner == node {
-            let Some(session_started_at) = control
+            let result = match control
                 .prepare_rtc_session(crate::room_control::signal_create_request(&params), &params)
-                .await?
-            else {
-                return Ok(SignalConnection::RoomOnly);
-            };
-            return self
-                .state
-                .manager
-                .join_started(params, session_started_at)
                 .await
-                .map(SignalConnection::Local);
+            {
+                Ok(None) => Ok(SignalConnection::RoomOnly),
+                Ok(Some(started)) => self
+                    .state
+                    .manager
+                    .join_started(params, started)
+                    .await
+                    .map(SignalConnection::Local),
+                Err(error) => Err(error),
+            };
+            return if admission_validated {
+                result.or_else(SignalConnection::owner_failure)
+            } else {
+                result
+            };
         }
         let start = encode(&params).map_err(|e| JoinError::Internal(e.message))?;
         let mut error = None;

@@ -38,7 +38,8 @@ pub(super) async fn attempt(
                 .manager
                 .join(params)
                 .await
-                .map(SignalConnection::Local),
+                .map(SignalConnection::Local)
+                .or_else(SignalConnection::owner_failure),
             Err(message) => Err(JoinError::ProfileLimit(message)),
         },
     };
@@ -50,7 +51,7 @@ pub(super) async fn attempt(
         }
         Err(error) => Err(StartError::Join(error)),
         // As with an empty relay response, there is no participant to upgrade.
-        Ok(SignalConnection::RoomOnly) => Err(StartError::Closed),
+        Ok(SignalConnection::RoomOnly | SignalConnection::OwnerClosed) => Err(StartError::Closed),
         Ok(SignalConnection::Local(mut handle)) => {
             let deadline = tokio::time::Instant::now()
                 .checked_add(budget)
