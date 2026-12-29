@@ -186,6 +186,7 @@ pub struct Room {
     by_identity: HashMap<Identity, ParticipantSid>,
     /// Immutable copies updated by real participant changes, not private receiver metadata.
     stored_participants: BTreeMap<Identity, ParticipantInfo>,
+    participant_store_revision: u64,
     track_owner: HashMap<TrackSid, ParticipantSid>,
     /// Kind of every entry in `track_owner`, written and removed at the same two statements, so
     /// the per-kind counts of `livekit_track_published_total` sum to `published_track_count`.
@@ -361,6 +362,7 @@ impl Room {
             participants: BTreeMap::new(),
             by_identity: HashMap::new(),
             stored_participants: BTreeMap::new(),
+            participant_store_revision: 0,
             track_owner: HashMap::new(),
             track_kinds: HashMap::new(),
             published_kinds: TrackKindTally::default(),

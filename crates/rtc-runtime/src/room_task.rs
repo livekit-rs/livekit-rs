@@ -299,6 +299,7 @@ impl MdnsPolicy {
 }
 
 struct OwnerLifecycle {
+    admitted_revision: Option<u64>,
     service: Arc<dyn crate::RoomOwnerLifecycle>,
     owner: crate::RoomOwnerHandle,
     ready: crate::manager::OwnerReadySender,
@@ -443,6 +444,7 @@ impl RoomTask {
         ready: crate::manager::OwnerReadySender,
     ) {
         self.owner_lifecycle = lifecycle.map(|service| OwnerLifecycle {
+            admitted_revision: None,
             service,
             owner,
             ready,
@@ -732,7 +734,13 @@ impl RoomTask {
     }
 
     async fn refresh_owner_participants(&mut self) {
-        if let Some(lifecycle) = &self.owner_lifecycle {
+        if let Some(lifecycle) = &mut self.owner_lifecycle {
+            // Media-only turns should not clone every participant and acquire
+            // both RPC topic locks. A join (including resume) still needs an ack.
+            let revision = self.room.participant_store_revision();
+            if self.deferred_joins.is_empty() && lifecycle.admitted_revision == Some(revision) {
+                return;
+            }
             let result = lifecycle
                 .service
                 .participants(
@@ -746,6 +754,8 @@ impl RoomTask {
                     RoomEndReason::Unknown,
                     tokio::time::Instant::now().into_std(),
                 );
+            } else {
+                lifecycle.admitted_revision = Some(revision);
             }
         }
         for (reply, handle) in self.deferred_joins.drain(..) {

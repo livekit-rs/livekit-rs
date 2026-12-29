@@ -26,6 +26,11 @@ pub enum OpError {
 const PARTICIPANT_NOT_FOUND: &str = "participant does not exist";
 
 impl Room {
+    /// Changes only on writes to this room's stored participant view.
+    pub fn participant_store_revision(&self) -> u64 {
+        self.participant_store_revision
+    }
+
     /// Owner-local OSS participant-store view. Reads do not refresh the snapshot.
     pub fn list_participants_stored(&self) -> Vec<ParticipantInfo> {
         self.stored_participants.values().cloned().collect()
@@ -48,6 +53,7 @@ impl Room {
         if !p.is_disconnected() {
             let info = p.snapshot();
             self.stored_participants.insert(info.identity.clone(), info);
+            self.participant_store_revision = self.participant_store_revision.wrapping_add(1);
         }
     }
 

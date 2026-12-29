@@ -819,7 +819,9 @@ impl Room {
         if self.by_identity.get(&p.info.identity) == Some(sid) {
             self.by_identity.remove(&p.info.identity);
         }
-        self.stored_participants.remove(&p.info.identity);
+        if self.stored_participants.remove(&p.info.identity).is_some() {
+            self.participant_store_revision = self.participant_store_revision.wrapping_add(1);
+        }
         self.speakers.remove(sid);
         self.simulated_speaker_clears.retain(|(_, id)| id != sid);
         self.left_at_s = crate::util::unix_s();

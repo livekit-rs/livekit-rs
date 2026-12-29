@@ -5358,6 +5358,7 @@ fn stored_api_view_keeps_private_native_dimensions_until_real_participant_change
         now,
     );
     let identity = Identity("stored-native".into());
+    let published = room.participant_store_revision();
     let stored = room.get_participant_stored(&identity).unwrap();
     assert_eq!(
         stored.tracks.len(),
@@ -5382,6 +5383,7 @@ fn stored_api_view_keeps_private_native_dimensions_until_real_participant_change
         room.get_participant_stored(&identity).unwrap().tracks[0].width,
         0
     );
+    assert_eq!(room.participant_store_revision(), published);
     assert_eq!(room.list_participants_stored()[0].tracks[0].width, 0);
     assert!(
         room.take_effects()
@@ -5405,6 +5407,8 @@ fn stored_api_view_keeps_private_native_dimensions_until_real_participant_change
         now,
     )
     .unwrap();
+    let updated = room.participant_store_revision();
+    assert_ne!(updated, published);
     let refreshed = room.get_participant_stored(&identity).unwrap();
     assert_eq!(refreshed.metadata, "actual-metadata");
     assert_eq!(
@@ -5429,9 +5433,12 @@ fn stored_api_view_keeps_private_native_dimensions_until_real_participant_change
         640
     );
     room.api_remove_participant(&identity, now).unwrap();
+    let removed = room.participant_store_revision();
+    assert_ne!(removed, updated);
     assert!(room.get_participant_stored(&identity).is_err());
     assert!(room.list_participants_stored().is_empty());
     let replacement = room.join(params("stored-native", 17, true), now).unwrap();
+    assert_ne!(room.participant_store_revision(), removed);
     assert_ne!(replacement.sid, stored.sid);
     assert!(
         room.get_participant_stored(&identity)
