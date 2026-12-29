@@ -112,7 +112,9 @@ impl AgentDispatchTopics {
         let result: Result<(), RpcError> = async {
             let captured = owner.clone();
             let operations = accepted.clone();
-            let store = dispatch_store;
+            let mutations = Arc::new(tokio::sync::Mutex::new(()));
+            let create_lock = mutations.clone();
+            let store = dispatch_store.clone();
             servers.push(
                 RpcServer::register_with_raw_in_group::<pb::AgentDispatch, pb::AgentDispatch, _, _>(
                     method(&key.name.0, "CreateDispatch"),
@@ -120,12 +122,14 @@ impl AgentDispatchTopics {
                     move |_, request| {
                         let owner = captured.clone();
                         let store = store.clone();
+                        let lock = create_lock.clone();
                         {
                             let operations = operations.clone();
                             async move {
                                 let sid = owner.sid().clone();
                                 operations
                                     .run(&sid, async move {
+                                        let _guard = lock.lock().await;
                                         create(&owner, store.as_deref(), request.message).await
                                     })
                                     .await
@@ -149,13 +153,18 @@ impl AgentDispatchTopics {
                     method(&key.name.0, "DeleteDispatch"),
                     limits,
                     move |_, request| {
+                        let lock = mutations.clone();
+                        let store = dispatch_store.clone();
                         let owner = captured.clone();
                         {
                             let operations = operations.clone();
                             async move {
                                 let sid = owner.sid().clone();
                                 operations
-                                    .run(&sid, async move { delete(&owner, request.message).await })
+                                    .run(&sid, async move {
+                                        let _guard = lock.lock().await;
+                                        delete(&owner, store.as_deref(), request.message).await
+                                    })
                                     .await
                             }
                         }
@@ -258,41 +267,64 @@ async fn create(
     request: pb::AgentDispatch,
 ) -> Result<pb::AgentDispatch, RpcError> {
     check_room(owner, &request.room)?;
-    let record = owner
-        .create_agent_dispatch(AgentDispatchOptions {
-            id: request.id,
-            agent_name: request.agent_name,
-            metadata: request.metadata,
-            restart_policy: request.restart_policy,
-            deployment: request.deployment,
-            attributes: request.attributes.into_iter().collect(),
-            thread_id: request.thread_id,
-            thread_session_channel: request.thread_session_channel,
-        })
-        .await
-        .map(to_proto)
-        .map_err(api_error)?;
-    // Upstream inserts the dispatch before it stores it and only then reports a
-    // store failure (`room.go:1869-1877`), so the room keeps the record even when
-    // the create answers as an error.
-    if let Some(store) = dispatch_store {
-        store
-            .store_agent_dispatch(&record)
+    let options = AgentDispatchOptions {
+        id: request.id,
+        agent_name: request.agent_name,
+        metadata: request.metadata,
+        restart_policy: request.restart_policy,
+        deployment: request.deployment,
+        attributes: request.attributes.into_iter().collect(),
+        thread_id: request.thread_id,
+        thread_session_channel: request.thread_session_channel,
+    };
+    let Some(store) = dispatch_store else {
+        return owner
+            .create_agent_dispatch(options)
             .await
-            .map_err(RpcError::from)?;
+            .map(to_proto)
+            .map_err(api_error);
+    };
+    let (record, commit) = owner
+        .prepare_agent_dispatch(options)
+        .await
+        .map_err(api_error)?;
+    let record = to_proto(record);
+    store
+        .store_agent_dispatch(&record)
+        .await
+        .map_err(RpcError::from)?;
+    match commit.await {
+        Ok(Some(evicted)) => forget_dispatch(store, &record.room, &evicted).await,
+        Ok(None) => {}
+        Err(error) => {
+            if matches!(error, rtc_runtime::ApiError::ResourceExhausted(_)) {
+                forget_dispatch(store, &record.room, &record.id).await;
+            }
+            return Err(api_error(error));
+        }
     }
     Ok(record)
 }
+
+async fn forget_dispatch(store: &RoomCatalog, room: &str, id: &str) {
+    if let Err(error) = store.delete_agent_dispatch(room, id).await {
+        tracing::warn!(?error, id, "could not delete agent dispatch");
+    }
+}
 async fn delete(
     owner: &RoomOwnerHandle,
+    store: Option<&RoomCatalog>,
     request: pb::DeleteAgentDispatchRequest,
 ) -> Result<pb::AgentDispatch, RpcError> {
     check_room(owner, &request.room)?;
-    owner
+    let record = owner
         .delete_agent_dispatch(&request.dispatch_id)
         .await
-        .map(to_proto)
-        .map_err(api_error)
+        .map_err(api_error)?;
+    if let Some(store) = store {
+        forget_dispatch(store, &record.room, &record.id).await;
+    }
+    Ok(to_proto(record))
 }
 async fn list(
     owner: &RoomOwnerHandle,

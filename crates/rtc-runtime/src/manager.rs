@@ -285,6 +285,36 @@ impl RoomOwnerHandle {
     pub fn sid(&self) -> &RoomSid {
         &self.sid
     }
+    /// Check capacity without launching jobs. Poll the returned commit only
+    /// after persistence succeeds. Dropping it leaves the room unchanged.
+    pub async fn prepare_agent_dispatch(
+        &self,
+        options: AgentDispatchOptions,
+    ) -> Result<
+        (
+            AgentDispatchRecord,
+            impl std::future::Future<Output = Result<Option<String>, ApiError>> + '_,
+        ),
+        ApiError,
+    > {
+        let (reply, response) = oneshot::channel();
+        let record = call(
+            &self.inbox,
+            RoomInput::Api(ApiCall::PrepareAgentDispatch(options, reply)),
+            response,
+        )
+        .await??;
+        Ok((record.clone(), async move {
+            let (reply, response) = oneshot::channel();
+            call(
+                &self.inbox,
+                RoomInput::Api(ApiCall::CommitAgentDispatch(record, reply)),
+                response,
+            )
+            .await?
+        }))
+    }
+
     pub async fn create_agent_dispatch(
         &self,
         options: AgentDispatchOptions,

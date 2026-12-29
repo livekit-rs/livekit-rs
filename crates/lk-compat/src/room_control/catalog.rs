@@ -307,6 +307,20 @@ impl RoomCatalog {
             .await?;
         Ok(())
     }
+    pub(crate) async fn delete_agent_dispatch(
+        &self,
+        room: &str,
+        id: &str,
+    ) -> Result<(), CatalogError> {
+        let mut c = self.lease();
+        redis::cmd("HDEL")
+            .arg(format!("{AGENT_DISPATCH_PREFIX}{room}"))
+            .arg(id)
+            .query_async::<i64>(&mut c)
+            .await?;
+        Ok(())
+    }
+
     /// `redisstore.go:910-935` StoreAgentJob: one HSET of the marshalled job under
     /// `agent_job:<room>`, keyed by job id, with the room cleared and the
     /// participant reduced to its identity. Upstream never removes the field

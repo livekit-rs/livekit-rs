@@ -87,6 +87,14 @@ pub(crate) enum ApiCall {
         reply: oneshot::Sender<()>,
     },
     UpdateMetadata(String, oneshot::Sender<RoomInfo>),
+    PrepareAgentDispatch(
+        AgentDispatchOptions,
+        oneshot::Sender<Result<AgentDispatchRecord, ApiError>>,
+    ),
+    CommitAgentDispatch(
+        AgentDispatchRecord,
+        oneshot::Sender<Result<Option<String>, ApiError>>,
+    ),
     CreateAgentDispatch(
         AgentDispatchOptions,
         oneshot::Sender<Result<AgentDispatchRecord, ApiError>>,
@@ -322,6 +330,8 @@ pub(crate) struct RoomTask {
     token_revocation_enabled: bool,
     agent_events: crate::api::AgentEventSender,
     agent_publishers: HashSet<ParticipantSid>,
+    // Go handleNewJobs binds identity at acceptance, before the agent joins.
+    agent_jobs_by_identity: BTreeMap<String, String>,
     agent_outbox: RefCell<VecDeque<crate::api::AgentWorkEvent>>,
     /// Per-dispatch in-flight launch ids, mirroring Go's `agentDispatch.pending`
     /// (`room.go:177`). Registered synchronously at launch emit (only when the
@@ -399,6 +409,7 @@ impl RoomTask {
             token_revocation_enabled: cfg.token_revocation.enabled,
             agent_events: Arc::new(Mutex::new(None)),
             agent_publishers: HashSet::new(),
+            agent_jobs_by_identity: BTreeMap::new(),
             agent_outbox: RefCell::new(VecDeque::new()),
             agent_inflight: BTreeMap::new(),
             agent_draining: BTreeMap::new(),
@@ -1014,18 +1025,19 @@ impl RoomTask {
                 self.project_directory();
                 let _ = reply.send(result);
             }
+            ApiCall::PrepareAgentDispatch(options, reply) => {
+                let result = self
+                    .dispatch_eviction(&options.id)
+                    .map(|_| self.new_dispatch_record(options));
+                let _ = reply.send(result);
+            }
+            ApiCall::CommitAgentDispatch(record, reply) => {
+                let _ = reply.send(self.commit_agent_dispatch(record));
+            }
             ApiCall::CreateAgentDispatch(options, reply) => {
-                let outcome = self.create_agent_dispatch(options);
-                if let Ok(dispatch) = &outcome {
-                    for participant in self.room.list_participants() {
-                        if participant.is_publisher {
-                            self.launch_agent_targets(Some(dispatch), Some(participant.clone()), 1);
-                        }
-                        self.launch_agent_targets(Some(dispatch), Some(participant), 2);
-                    }
-                }
-                self.project_directory();
-                let _ = reply.send(outcome);
+                let record = self.new_dispatch_record(options);
+                let result = self.commit_agent_dispatch(record.clone()).map(|_| record);
+                let _ = reply.send(result);
             }
             ApiCall::AgentParticipantScope {
                 room_sid,
@@ -1181,37 +1193,40 @@ impl RoomTask {
     /// untouched. A same-ID create replaces its existing record and never counts
     /// toward the cap. The room-creation path is bounded separately by the
     /// `CreateRoom` request preflight (`limit.max_agent_dispatches_per_room`).
-    fn create_agent_dispatch(
+    fn dispatch_eviction(&self, id: &str) -> Result<Option<String>, ApiError> {
+        if self.agent_dispatches.contains_key(id)
+            || self.agent_dispatch_count_allowed(self.agent_dispatches.len() + 1)
+        {
+            return Ok(None);
+        }
+        self.oldest_finished_dispatch_id()
+            .map(Some)
+            .ok_or_else(|| ApiError::ResourceExhausted("agent dispatch limit exceeded".into()))
+    }
+
+    fn commit_agent_dispatch(
         &mut self,
-        options: AgentDispatchOptions,
-    ) -> Result<AgentDispatchRecord, ApiError> {
-        let replaced = self.agent_dispatches.contains_key(&options.id);
-        let at_limit =
-            !replaced && !self.agent_dispatch_count_allowed(self.agent_dispatches.len() + 1);
-        let evicted = if at_limit {
-            match self.oldest_finished_dispatch_id() {
-                Some(id) => Some(id),
-                // Nothing has finished, so no dispatch can give up its slot.
-                None => {
-                    return Err(ApiError::ResourceExhausted(
-                        "agent dispatch limit exceeded".into(),
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-        // Commit point: every rejection branch above returned before mutating, so
-        // a rejected create launches no job and changes no stored dispatch.
-        if let Some(id) = evicted {
-            self.agent_dispatches.remove(&id);
+        dispatch: AgentDispatchRecord,
+    ) -> Result<Option<String>, ApiError> {
+        // A join or publication during persistence can make a candidate busy.
+        let evicted = self.dispatch_eviction(&dispatch.id)?;
+        if let Some(id) = &evicted {
+            self.agent_dispatches.remove(id);
             self.emit_agent_work(crate::api::AgentWorkEvent::DeleteDispatch {
                 key: self.room.key().clone(),
                 room_sid: self.room.info().sid,
-                dispatch_id: id,
+                dispatch_id: id.clone(),
             });
         }
-        Ok(self.insert_agent_dispatch(options))
+        self.publish_dispatch(&dispatch);
+        for participant in self.room.list_participants() {
+            if participant.is_publisher {
+                self.launch_agent_targets(Some(&dispatch), Some(participant.clone()), 1);
+            }
+            self.launch_agent_targets(Some(&dispatch), Some(participant), 2);
+        }
+        self.project_directory();
+        Ok(evicted)
     }
 
     /// Upstream `LimitConfig.CheckAgentDispatchCount`: `0` is unlimited; otherwise
@@ -1234,7 +1249,7 @@ impl RoomTask {
 
     /// Upstream `isAgentDispatchFinishedLocked`: finished only once the dispatch has
     /// at least one job, none pending, and every job is a room job (`JT_ROOM` = 0)
-    /// that has ended (`JS_SUCCESS` = 2 / `JS_FAILED` = 3). A dispatch with
+    /// that has ended. Only jobs without an agent identity use terminal status. A dispatch with
     /// publisher/participant jobs launches per new participant, so never finishes.
     /// The in-flight set mirrors Go's `hasPendingJobs` (`room.go:210`): an emitted
     /// launch whose terminal result the bridge has not yet reported keeps the
@@ -1245,38 +1260,45 @@ impl RoomTask {
                 .agent_inflight
                 .get(&record.id)
                 .is_none_or(HashSet::is_empty)
-            && record
-                .jobs
-                .iter()
-                .all(|job| job.job_type == 0 && matches!(job.state.status, 2 | 3))
+            && record.jobs.iter().all(|job| {
+                let identity = &job.state.participant_identity;
+                job.job_type == 0
+                    && if identity.is_empty() {
+                        matches!(job.state.status, 2 | 3)
+                    } else {
+                        self.agent_jobs_by_identity.get(identity) != Some(&job.id)
+                    }
+            })
     }
 
     /// Append a committed job to its dispatch, whether the dispatch is still live or
     /// parked in the drain after a delete-with-in-flight-launch. Returns `false` only
     /// when no such dispatch exists (the caller maps that to `NotFound`).
     fn record_committed_job(&mut self, job: AgentJobRecord) -> bool {
-        if let Some(dispatch) = self.agent_dispatches.get_mut(&job.dispatch_id) {
-            if !dispatch.jobs.iter().any(|old| old.id == job.id) {
-                dispatch.jobs.push(job);
+        let Some(dispatch) = self
+            .agent_dispatches
+            .get_mut(&job.dispatch_id)
+            .or_else(|| self.agent_draining.get_mut(&job.dispatch_id))
+        else {
+            return false;
+        };
+        if !dispatch.jobs.iter().any(|old| old.id == job.id) {
+            if !job.state.participant_identity.is_empty() {
+                self.agent_jobs_by_identity
+                    .insert(job.state.participant_identity.clone(), job.id.clone());
             }
-            return true;
+            dispatch.jobs.push(job);
         }
-        if let Some(dispatch) = self.agent_draining.get_mut(&job.dispatch_id) {
-            if !dispatch.jobs.iter().any(|old| old.id == job.id) {
-                dispatch.jobs.push(job);
-            }
-            return true;
-        }
-        false
+        true
     }
 
-    fn insert_agent_dispatch(&mut self, options: AgentDispatchOptions) -> AgentDispatchRecord {
+    fn new_dispatch_record(&self, options: AgentDispatchOptions) -> AgentDispatchRecord {
         let created_at_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos()
             .min(i64::MAX as u128) as i64;
-        let dispatch = AgentDispatchRecord {
+        AgentDispatchRecord {
             jobs: Vec::new(),
             id: options.id,
             agent_name: options.agent_name,
@@ -1288,11 +1310,13 @@ impl RoomTask {
             thread_id: options.thread_id,
             thread_session_channel: options.thread_session_channel,
             created_at_ns,
-        };
+        }
+    }
+
+    fn publish_dispatch(&mut self, dispatch: &AgentDispatchRecord) {
         self.agent_dispatches
             .insert(dispatch.id.clone(), dispatch.clone());
-        self.launch_agent_targets(Some(&dispatch), None, 0);
-        dispatch
+        self.launch_agent_targets(Some(dispatch), None, 0);
     }
 
     /// Initializes the new room's internal dispatch configuration exactly once,
@@ -1320,7 +1344,7 @@ impl RoomTask {
                 );
                 continue;
             }
-            self.insert_agent_dispatch(AgentDispatchOptions {
+            let dispatch = self.new_dispatch_record(AgentDispatchOptions {
                 id: new_sid("AD_"),
                 agent_name: agent.agent_name.clone(),
                 metadata: agent.metadata.clone(),
@@ -1330,6 +1354,7 @@ impl RoomTask {
                 thread_id: agent.thread_id.clone(),
                 thread_session_channel: agent.thread_session_channel,
             });
+            self.publish_dispatch(&dispatch);
         }
     }
 
@@ -1464,6 +1489,7 @@ impl RoomTask {
                         }
                         self.agent_signal_retirements.remove(&participant.sid);
                         self.agent_publishers.remove(&participant.sid);
+                        self.agent_jobs_by_identity.remove(&participant.identity.0);
                         self.emit_agent_work(crate::api::AgentWorkEvent::ParticipantLeft {
                             key: self.room.key().clone(),
                             room_sid: self.room.info().sid,
@@ -3084,22 +3110,8 @@ mod tests {
         net.shutdown();
     }
 
-    /// KNOWN PARITY GAP, reported separately and deliberately NOT changed by the U1b
-    /// in-flight/cap fix: finished-ness here is decided by job status alone, while Go
-    /// also consults whether the agent participant is still in the room. Verified
-    /// against the real upstream methods in
-    /// `u1b-go-verify-20261216/oracle-copy/pkg/rtc/room_u1b_identity_jtroom_test.go`
-    /// (`isAgentJobEndedLocked`, room.go:2059-2069): for a job carrying a non-empty
-    /// `ParticipantIdentity` Go IGNORES the status and asks
-    /// `agentParticpants[identity]` instead, and there is no such presence table in
-    /// this actor. Empty-identity room jobs -- the shape every other cap test here
-    /// uses -- agree, which is why the status-only rule is safe for them. Pinned so
-    /// the divergence stays visible rather than being mistaken for fixed behaviour.
-    ///
-    /// Direction 1: the agent is still in the room and the job says success. Go keeps
-    /// the dispatch (un-ended, not evictable); Rust finishes and evicts it.
     #[tokio::test]
-    async fn present_agent_identity_does_not_hold_a_room_job_in_rust() {
+    async fn accepted_agent_identity_holds_even_a_successful_room_job() {
         let (manager, net) = dispatch_manager_with_limit(1).await;
         let (events, mut receiver) = mpsc::channel(ROOM_INBOX);
         manager.attach_agent_events(events).unwrap();
@@ -3119,7 +3131,7 @@ mod tests {
             .commit_agent_job(&key, room.sid.clone(), job)
             .await
             .unwrap();
-        assert!(
+        assert!(matches!(
             manager
                 .create_agent_dispatch(
                     &key,
@@ -3128,20 +3140,15 @@ mod tests {
                         ..Default::default()
                     },
                 )
-                .await
-                .is_ok(),
-            "Rust evicts a successful identity-carrying room job although its agent is \
-             still present, where Go keeps it"
-        );
+                .await,
+            Err(ApiError::ResourceExhausted(_))
+        ));
         manager.close_all().await;
         net.shutdown();
     }
 
-    /// Direction 2 of the same reported gap: the agent has left the room but the job
-    /// never reached a terminal status. Go considers it ended and would free the slot;
-    /// Rust keeps it un-finished and rejects the create.
     #[tokio::test]
-    async fn departed_agent_identity_does_not_end_a_running_room_job_in_rust() {
+    async fn departed_agent_identity_releases_a_running_room_job() {
         let (manager, net) = dispatch_manager_with_limit(1).await;
         let (events, mut receiver) = mpsc::channel(ROOM_INBOX);
         manager.attach_agent_events(events).unwrap();
@@ -3155,6 +3162,11 @@ mod tests {
             .notify_agent_launch_settled(&key, room.sid.clone(), dispatch_id.clone(), launch_id)
             .await
             .unwrap();
+        let mut params = super::owner_metadata_api_tests::owner_params("agent-gone", 17, true);
+        params.room = key.clone();
+        params.grants.video.room = key.name.0.clone();
+        params.grants.video.agent = true;
+        let _session = manager.join(params).await.unwrap();
         let mut job = ended_room_job(&dispatch_id, room.clone());
         job.state.participant_identity = "agent-gone".into();
         job.state.status = 1;
@@ -3162,21 +3174,31 @@ mod tests {
             .commit_agent_job(&key, room.sid.clone(), job)
             .await
             .unwrap();
-        assert!(
-            matches!(
-                manager
-                    .create_agent_dispatch(
-                        &key,
-                        AgentDispatchOptions {
-                            id: "AD_second".into(),
-                            ..Default::default()
-                        },
-                    )
-                    .await,
-                Err(ApiError::ResourceExhausted(_))
-            ),
-            "Rust keeps a still-running identity-carrying job un-finished, where Go \
-             would have ended it once the agent left"
+        manager
+            .remove_participant(&key, &Identity::from("agent-gone"))
+            .await
+            .unwrap();
+        let owner = manager.capture_room_owner(&key, &room.sid).unwrap();
+        let (_, commit) = owner
+            .prepare_agent_dispatch(AgentDispatchOptions {
+                id: "AD_second".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // The candidate is evictable now, but a new acceptance during HSET
+        // must protect it when commit rechecks the limit.
+        let mut accepted = ended_room_job(&dispatch_id, room.clone());
+        accepted.id = "AJ_new".into();
+        accepted.state.participant_identity = "agent-new".into();
+        manager
+            .commit_agent_job(&key, room.sid.clone(), accepted)
+            .await
+            .unwrap();
+        assert!(matches!(commit.await, Err(ApiError::ResourceExhausted(_))));
+        assert_eq!(
+            owner.list_agent_dispatches(None).await.unwrap()[0].id,
+            dispatch_id
         );
         manager.close_all().await;
         net.shutdown();
@@ -3569,7 +3591,7 @@ mod owner_metadata_api_tests {
             DataVerdict::Drop
         }
     }
-    fn owner_params(identity: &str, protocol: i32, single_pc: bool) -> JoinParams {
+    pub(super) fn owner_params(identity: &str, protocol: i32, single_pc: bool) -> JoinParams {
         JoinParams {
             room: RoomKey::new(ProjectId::local(), "r1"),
             grants: Grants {

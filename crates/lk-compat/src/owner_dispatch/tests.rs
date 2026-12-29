@@ -50,6 +50,105 @@ fn options() -> CallOptions {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated OWNER_DISPATCH_REDIS_URL"]
+async fn dispatch_store_failure_leaves_no_visible_or_replaced_dispatch() {
+    use redis::IntoConnectionInfo;
+    let (state, net) = crate::test_support::state().await;
+    let key = state.room_key(&rtc_core::ids::new_sid("dispatch_store_"));
+    let room = state
+        .manager
+        .create_room_lease(key.clone(), Default::default())
+        .await
+        .unwrap();
+    let owner = state
+        .manager
+        .capture_room_owner(&key, &room.snapshot().sid)
+        .unwrap();
+    let url = std::env::var("OWNER_DISPATCH_REDIS_URL").unwrap();
+    let conn = url.as_str().into_connection_info().unwrap();
+    let store = RoomCatalog::connect(conn.clone(), Duration::from_secs(3), 4096)
+        .await
+        .unwrap();
+    let mut redis = redis::Client::open(conn)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let hash = format!("agent_dispatch:{}", key.name.0);
+    let mut req = pb::AgentDispatch {
+        id: "AD_store".into(),
+        room: key.name.0.clone(),
+        agent_name: "original".into(),
+        ..Default::default()
+    };
+    redis::cmd("SET")
+        .arg(&hash)
+        .arg("wrong type")
+        .query_async::<()>(&mut redis)
+        .await
+        .unwrap();
+    assert!(create(&owner, Some(&store), req.clone()).await.is_err());
+    assert!(
+        owner
+            .list_agent_dispatches(Some(&req.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    redis::cmd("DEL")
+        .arg(&hash)
+        .query_async::<()>(&mut redis)
+        .await
+        .unwrap();
+    let created = create(&owner, Some(&store), req.clone()).await.unwrap();
+    let raw = redis::cmd("HGET")
+        .arg(&hash)
+        .arg(&req.id)
+        .query_async::<Vec<u8>>(&mut redis)
+        .await
+        .unwrap();
+    let stored: pb::AgentDispatch = prost::Message::decode(raw.as_slice()).unwrap();
+    assert_eq!(
+        stored.state.unwrap().created_at,
+        created.state.unwrap().created_at
+    );
+    req.agent_name = "replacement".into();
+    let tiny = RoomCatalog::connect(
+        url.into_connection_info().unwrap(),
+        Duration::from_secs(3),
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(create(&owner, Some(&tiny), req.clone()).await.is_err());
+    assert_eq!(
+        owner.list_agent_dispatches(Some(&req.id)).await.unwrap()[0].agent_name,
+        "original"
+    );
+    delete(
+        &owner,
+        Some(&store),
+        pb::DeleteAgentDispatchRequest {
+            room: req.room,
+            dispatch_id: req.id,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !redis::cmd("EXISTS")
+            .arg(&hash)
+            .query_async::<bool>(&mut redis)
+            .await
+            .unwrap()
+    );
+    drop(room);
+    state.manager.close_all().await;
+    net.shutdown();
+}
+
+#[tokio::test]
 #[ignore = "requires coordinator-owned exclusive OWNER_DISPATCH_REDIS_URL; real queue+claim subscriptions"]
 async fn actual_three_topics_crud_same_dispatch_id_and_owner_generation() {
     let (state, net) = crate::test_support::state().await;
