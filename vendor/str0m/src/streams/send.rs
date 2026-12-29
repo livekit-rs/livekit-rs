@@ -540,6 +540,7 @@ impl StreamTx {
     /// Does not reset SRTP, sequence numbers, retransmission caches or BWE.
     pub fn reset_receiver_report_source(&mut self) -> u64 {
         self.rr_rtt = Default::default();
+        self.remote_feedback_rtt = Duration::from_millis(70);
         self.playout = None;
         self.rr_rtt.source_id
     }
@@ -567,7 +568,14 @@ impl StreamTx {
         }
     }
     pub(crate) fn take_receiver_report_rtt(&mut self) -> Option<crate::ReceiverReportRtt> {
-        self.rr_rtt.pending.take()
+        // DownTrack.handleRTCP updates the sequencer once per compound packet.
+        // Native transport RTT also accepts SR blocks and unmatched timestamps,
+        // which must not change the retransmission cooldown.
+        let sample = self.rr_rtt.pending.take()?;
+        if sample.rtt_ms != 0 {
+            self.remote_feedback_rtt = Duration::from_millis(u64::from(sample.rtt_ms));
+        }
+        Some(sample)
     }
 
     /// The resend (RTX) SSRC of this encoded stream.
@@ -1504,18 +1512,6 @@ impl StreamTx {
                     self.remote_acked_ssrc = true;
                 }
 
-                // Same receiver-report RTT source as the upstream downtrack sequencer.
-                if let Some(rtt) = crate::util::calculate_rtt(
-                    now.to_ntp_duration(),
-                    r.last_sr_delay,
-                    r.last_sr_time,
-                ) {
-                    self.remote_feedback_rtt = if rtt.is_zero() {
-                        Duration::from_millis(70)
-                    } else {
-                        rtt
-                    };
-                }
                 self.stats.update_with_rr(now, self.last_sent_seq_no, r)
             }
             Nack(_, list) => {
@@ -2314,6 +2310,46 @@ mod test {
         let meter = stream.remote_feedback.as_mut().unwrap();
         assert_eq!(meter.reserve_nack(10, Duration::ZERO, start, later), Some(false));
         assert_eq!(meter.stats.packets_primary, 7);
+    }
+
+    #[test]
+    fn nack_cooldown_uses_only_the_final_matched_nonzero_receiver_rtt() {
+        use crate::util::SystemTimeExt;
+        let start = Instant::now();
+        let mut stream = nacked_stream(start, Some(MediaKind::Video));
+        stream.resends.clear();
+        stream.observe_remote_output(7, 1000, true, false, start);
+        let ntp = std::time::UNIX_EPOCH + Duration::from_secs(1);
+        stream.rr_rtt.primary(7);
+        stream.rr_rtt.sender_report(ntp, start);
+        let rr = crate::rtp_::ReceptionReport {
+            ssrc: stream.ssrc,
+            fraction_lost: 0,
+            packets_lost: 0,
+            max_seq: 7,
+            jitter: 0,
+            last_sr_time: (ntp.as_ntp_64() >> 16) as u32,
+            last_sr_delay: 0,
+        };
+        let at = |ms| start + Duration::from_millis(ms);
+        stream.observe_receiver_report_rtt(at(12), rr);
+        assert_eq!(stream.take_receiver_report_rtt().unwrap().rtt_ms, 12);
+        let nack = || [NackEntry { pid: 7, blp: 0 }].into_iter();
+        stream.handle_nack(nack(), at(24));
+        assert!(stream.resends.is_empty());
+        stream.handle_nack(nack(), at(25));
+        assert_eq!(stream.resends.len(), 1);
+
+        // The final change to zero suppresses the sequencer update for this compound RR.
+        stream.observe_receiver_report_rtt(at(125), rr);
+        stream.observe_receiver_report_rtt(at(125), crate::rtp_::ReceptionReport {
+            last_sr_delay: 8192,
+            ..rr
+        });
+        assert_eq!(stream.take_receiver_report_rtt().unwrap().rtt_ms, 0);
+        assert_eq!(stream.remote_feedback_rtt, Duration::from_millis(12));
+        stream.reset_receiver_report_source();
+        assert_eq!(stream.remote_feedback_rtt, Duration::from_millis(70));
     }
 
     #[test]
