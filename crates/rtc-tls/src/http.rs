@@ -7,6 +7,7 @@
 //! baseline's 10 s `TLSHandshakeTimeout`, disarmed the moment the handshake completes, so
 //! an endpoint that stalls the negotiation costs one bound rather than the request total.
 use std::{
+    borrow::Cow,
     fmt,
     future::Future,
     pin::Pin,
@@ -142,6 +143,23 @@ pub enum HttpsError {
     Tls(String),
     #[error("HTTPS request failed: {0}")]
     Transport(String),
+}
+
+/// Go net/url treats the redirect path as bytes. Escape undecodable
+/// octets individually so distinct resource names never collapse to U+FFFD.
+fn redirect_location(raw: &[u8]) -> Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return Cow::Borrowed(text);
+    }
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(raw.len());
+    for chunk in raw.utf8_chunks() {
+        encoded.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            write!(encoded, "%{byte:02X}").expect("writing to String");
+        }
+    }
+    Cow::Owned(encoded)
 }
 
 /// Check the raw spelling before URL normalization. Go net/url unescapes
@@ -629,15 +647,11 @@ impl HttpsClient {
                 else {
                     return Ok((status, response.headers().clone()));
                 };
-                // HeaderValue::to_str rejects raw UTF-8. Let URL resolution
-                // percent-encode non-ASCII paths like Go's net/http, but never
-                // let it silently strip embedded control bytes.
-                let location = std::str::from_utf8(location.as_bytes())
-                    .map_err(|e| HttpsError::Request(e.to_string()))?;
-                validate_url_encoding(location)
+                let location = redirect_location(location.as_bytes());
+                validate_url_encoding(&location)
                     .map_err(|reason| HttpsError::Transport(format!("{reason} in redirect")))?;
                 let next = url
-                    .join(location)
+                    .join(&location)
                     .map_err(|e| HttpsError::Transport(format!("invalid redirect URL: {e}")))?;
                 // net/http parses Location before calling CheckRedirect. Even
                 // guarded clients retry malformed responses at the original URL,
@@ -870,7 +884,8 @@ mod tests {
         let server = tokio::spawn(async move {
             for (method, path, status) in [
                 ("POST", "/", 307),
-                ("POST", "/%e5%bd%95%e5%88%b6", 303),
+                ("POST", "/%e5%bd%95%e5%88%b6", 307),
+                ("POST", "/record/%ff.mp4?x=1", 303),
                 ("GET", "/%e5%bd%95%e5%88%b6", 200),
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -891,10 +906,15 @@ mod tests {
                 if method == "POST" {
                     assert_eq!(stream.read_u8().await.unwrap(), b'x');
                 }
-                let reply = format!(
-                    "HTTP/1.1 {status} Test\r\nLocation: /录制\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                stream.write_all(reply.as_bytes()).await.unwrap();
+                let location: &[u8] = if path == "/%e5%bd%95%e5%88%b6" && method == "POST" {
+                    b"/record/\xff.mp4?x=1"
+                } else {
+                    "/录制".as_bytes()
+                };
+                let mut reply = format!("HTTP/1.1 {status} Test\r\nLocation: ").into_bytes();
+                reply.extend_from_slice(location);
+                reply.extend_from_slice(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.write_all(&reply).await.unwrap();
             }
         });
         let mut headers = HeaderMap::new();
