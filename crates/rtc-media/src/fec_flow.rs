@@ -11,7 +11,7 @@
 //!
 //! [`crate::flexfec`] deliberately stays free of str0m types, so the wiring lives here.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use str0m::FecInput;
 
@@ -50,20 +50,33 @@ pub(crate) struct FecFlowCfg {
 #[derive(Debug, Default)]
 struct MediaStore {
     packets: HashMap<u16, Vec<u8>>,
-    order: VecDeque<u16>,
+    head: Option<u16>,
 }
 
 impl MediaStore {
     fn insert(&mut self, seq: u16, wire: Vec<u8>) {
-        if self.packets.insert(seq, wire).is_none() {
-            self.order.push_back(seq);
-            if self.order.len() > MAX_TRACKED_MEDIA_PACKETS {
-                // Go's bucket is a ring: the oldest write is what a later write displaces.
-                if let Some(oldest) = self.order.pop_front() {
-                    self.packets.remove(&oldest);
+        // Go's bucket advances by sequence distance, including missing packets.
+        // An out-of-order fill does not extend the lifetime of its slot.
+        const WINDOW: u16 = MAX_TRACKED_MEDIA_PACKETS as u16;
+        if let Some(head) = self.head {
+            let advance = seq.wrapping_sub(head);
+            if advance == 0 || advance >= 0x8000 {
+                if head.wrapping_sub(seq) < WINDOW {
+                    self.packets.entry(seq).or_insert(wire);
+                }
+                return;
+            }
+            if advance >= WINDOW {
+                self.packets.clear();
+            } else {
+                for step in 1..=advance {
+                    self.packets
+                        .remove(&head.wrapping_add(step).wrapping_sub(WINDOW));
                 }
             }
         }
+        self.head = Some(seq);
+        self.packets.insert(seq, wire);
     }
 }
 
@@ -184,11 +197,24 @@ mod tests {
         })
     }
 
-    /// The store is what makes an old member unreadable, so a recovery must stop being possible
-    /// once its packets fell out of the window — and the window has to follow arrival order, not
-    /// sequence order, like Go's ring bucket.
     #[test]
-    fn media_store_keeps_the_newest_arrivals_and_dedups_a_retransmission() {
+    fn sparse_sequence_window_expires_across_wrap_and_accepts_late_holes() {
+        let mut store = MediaStore::default();
+        let first = 65530u16;
+        let head = first.wrapping_add(MAX_TRACKED_MEDIA_PACKETS as u16);
+        store.insert(first, media_packet(first, b"old"));
+        store.insert(head, media_packet(head, b"new"));
+        assert!(store.lookup(first, &mut [0; 1500]).is_none());
+        store.insert(first, media_packet(first, b"late"));
+        assert!(store.lookup(first, &mut [0; 1500]).is_none());
+        store.insert(first + 1, media_packet(first + 1, b"hole"));
+        assert!(store.lookup(first + 1, &mut [0; 1500]).is_some());
+        store.insert(head + 1, media_packet(head + 1, b"next"));
+        assert!(store.lookup(first + 1, &mut [0; 1500]).is_none());
+    }
+
+    #[test]
+    fn media_store_keeps_the_first_copy_of_a_sequence_number() {
         let mut store = MediaStore::default();
         for seq in 0..(MAX_TRACKED_MEDIA_PACKETS as u16 + 5) {
             store.insert(seq, media_packet(seq, b"x"));
@@ -215,7 +241,7 @@ mod tests {
             before,
             "a re-fed sequence number was counted twice"
         );
-        assert_eq!(store.packets.get(&9), Some(&media_packet(9, b"y")));
+        assert_eq!(store.packets.get(&9), Some(&media_packet(9, b"x")));
     }
 
     #[test]
