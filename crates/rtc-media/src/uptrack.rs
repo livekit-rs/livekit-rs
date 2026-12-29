@@ -713,6 +713,7 @@ impl UpTrack {
             // Once an aggregate DD worker exists, descriptor-free frames may
             // still be forwarded but do not feed that worker's counters.
             _ if self.dd_bitrate_aggregated => false,
+            Some(_) if self.muted => false,
             Some(intervals) => {
                 if let Some(interval) = intervals[i] {
                     self.bitrate_started_at[i].get_or_insert(now);
@@ -1479,13 +1480,20 @@ impl UpTrack {
         }
     }
 
-    pub(crate) fn set_dd_bitrate_muted(&mut self, muted: bool, now: Instant) {
-        if self.dd_bitrate_aggregated {
-            if muted {
-                self.start_dd_bitrate_epoch(now);
-            } else {
-                self.reset_bitrate_epoch(now);
-            }
+    pub(crate) fn set_bitrate_muted(&mut self, muted: bool, now: Instant) {
+        if self.configured_bitrate_intervals().is_none() {
+            return;
+        }
+        // StreamTracker.SetPaused stops its worker. Only the shared DD
+        // tracker keeps reporting while paused to drain its existing bytes.
+        if !muted {
+            self.reset_bitrate_epoch(now);
+        } else if self.dd_bitrate_aggregated {
+            self.start_dd_bitrate_epoch(now);
+        } else {
+            self.bitrate_started_at = [None; 3];
+            self.bitrate_report_pending = false;
+            self.bitrate_price_pending = false;
         }
     }
 

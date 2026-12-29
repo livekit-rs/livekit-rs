@@ -519,7 +519,7 @@ impl MediaEngine {
             up.muted = muted;
             up.spec.muted = muted;
             up.reset_stream_trackers();
-            up.set_dd_bitrate_muted(muted, now);
+            up.set_bitrate_muted(muted, now);
             up.scorer.set_muted(muted, now);
             up.update_layer_quality(now);
             if let Some(dynacast) = up.dynacast.as_mut() {

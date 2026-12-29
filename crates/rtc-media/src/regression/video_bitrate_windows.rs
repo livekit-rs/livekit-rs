@@ -343,3 +343,35 @@ fn frame_tracker_uses_authenticated_vp8_markers_before_depacketization() {
         "test did not exercise every timing window"
     );
 }
+
+#[test]
+fn publisher_mute_stops_video_bitrate_ticks_and_resume_waits_for_new_rtp() {
+    let start = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(start);
+    let ui = engine.downs.get(di).unwrap().up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    let sid = up.sid.clone();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 100, start);
+    let first = start + Duration::from_secs(1);
+    up.advance_bitrate_reports(first);
+    up.take_bitrate_price_change();
+    assert_eq!(up.bitrate_observation().bitrates[0][0], 800);
+    up.record_bitrate_bytes(0, 0, 300, first);
+
+    engine.set_publisher_muted(&sid, true, first + Duration::from_millis(50));
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.record_bitrate_bytes(0, 0, 500, first + Duration::from_millis(100));
+    assert_eq!(up.next_bitrate_report(), None);
+    let resume = first + Duration::from_millis(250);
+    engine.set_publisher_muted(&sid, false, resume);
+    let up = engine.ups.get_mut(ui).unwrap();
+    assert_eq!(up.bitrate_observation().completed_at, [None; 3]);
+    assert_eq!(up.bitrate_observation().bitrates[0], [0; 4]);
+    let packet = resume + Duration::from_millis(50);
+    up.record_bitrate_bytes(0, 0, 50, packet);
+    let report = packet + Duration::from_secs(1);
+    assert_eq!(up.next_bitrate_report(), Some(report));
+    assert!(up.advance_bitrate_reports(report));
+    assert_eq!(up.bitrate_observation().bitrates[0][0], 400);
+}
