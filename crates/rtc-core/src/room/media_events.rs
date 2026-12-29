@@ -295,6 +295,15 @@ impl Room {
                 }
                 self.publication_observed(&participant, &track_sid, now);
             }
+            MediaEvent::RemoteSectionInactive {
+                participant,
+                transport,
+                mid,
+            } => {
+                if let Some(p) = self.participants.get_mut(&participant) {
+                    p.parked_media.retain(|m| m.transport != transport || m.mid != mid);
+                }
+            }
             MediaEvent::RemoteMediaAdded(media) => self.remote_media_added(media, now),
             MediaEvent::LayerRepairBound { track_sid, primary, repair, rid } => {
                 // MediaTrackReceiver.setLayerRtxInfo updates both views internally.

@@ -913,9 +913,13 @@ fn inactive_unbound_section_is_rediscovered_when_resumed() {
     let mid = published_mid(&offer(&mut engine, &mut client, tid, now, |change| {
         change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
     }));
-    offer(&mut engine, &mut client, tid, now, |change| {
+    let stopped = offer(&mut engine, &mut client, tid, now, |change| {
         change.set_direction(mid, Direction::Inactive);
     });
+    assert!(stopped.iter().any(|e| matches!(e,
+        MediaEvent::RemoteSectionInactive { transport, mid: id, .. }
+            if *transport == tid && *id == mid.to_string()
+    )));
     assert_eq!(
         published_mid(&offer(&mut engine, &mut client, tid, now, |change| {
             change.set_direction(mid, Direction::SendOnly);

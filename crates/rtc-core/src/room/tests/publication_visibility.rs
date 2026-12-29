@@ -1387,3 +1387,33 @@ fn repeated_cid_before_first_rtp_keeps_the_next_audio_declaration_free() {
     assert_eq!(p.deferred_publications.len(), 1);
     assert_eq!(p.pending[0].request.cid, "second");
 }
+
+#[test]
+fn inactive_unbound_section_cannot_publish_a_later_microphone() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    let (mut room, now) = room();
+    let alice = room.join(params("alice", 16, true), now).unwrap();
+    let transport = transport_of(&room.take_effects(), &alice.sid, PcRole::Single);
+    connected(&mut room, &alice.sid, transport, now);
+    let mut media = audio(&alice.sid, transport, SdpReceiver, vec![]);
+    media.msid_track_id = "old".into();
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media.clone()), now);
+    assert_eq!(room.participants[&alice.sid].parked_media.len(), 1);
+    room.handle_media_event(
+        MediaEvent::RemoteSectionInactive {
+            participant: alice.sid.clone(),
+            transport,
+            mid: media.mid.clone(),
+        },
+        now,
+    );
+    room.add_track(
+        &alice.sid,
+        add_track("new", TrackKind::Audio, TrackSource::Microphone),
+        now,
+    );
+    assert_eq!(room.published_track_count(), 0);
+    media.msid_track_id = "new".into();
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    assert_eq!(room.published_track_count(), 1);
+}

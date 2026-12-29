@@ -426,6 +426,12 @@ pub enum MediaEvent {
         videos: u32,
     },
     RemoteMediaAdded(RemoteMedia),
+    /// An SDP section stopped receiving, possibly before AddTrack assigned a SID.
+    RemoteSectionInactive {
+        participant: ParticipantSid,
+        transport: TransportId,
+        mid: String,
+    },
     /// A bound published track received its first RTP; layer rids now known.
     TrackMediaStarted {
         track_sid: TrackSid,

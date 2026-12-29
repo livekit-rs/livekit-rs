@@ -1858,7 +1858,14 @@ impl MediaEngine {
         // An inactive section can resume later without a new str0m MediaAdded
         // event. Let the next receiving offer discover it again.
         if let Some(t) = self.transports.get_mut(&tid) {
-            t.remote_mids.remove(&mid);
+            if t.remote_mids.remove(&mid) {
+                // RemoteMediaAdded may be parked in the room before a SID exists.
+                self.events.push(MediaEvent::RemoteSectionInactive {
+                    participant: t.spec.participant.clone(),
+                    transport: tid,
+                    mid: mid.to_string(),
+                });
+            }
             t.remote_info.remove(&mid);
             t.publication_rtp.remove(&mid);
         }
