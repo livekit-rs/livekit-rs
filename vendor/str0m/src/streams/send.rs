@@ -1212,6 +1212,11 @@ impl StreamTx {
                 let body_len = pkt.payload.len();
                 // RTX can add an OSN and repair extensions to a full media packet.
                 if body_len > body_out.len() {
+                    // A regular packet stays at the FIFO head until explicitly
+                    // consumed. Retrying cannot make this datagram fit.
+                    if pop_send_queue {
+                        self.send_queue.pop(now);
+                    }
                     return None;
                 }
                 if let Some(patch) = pkt.vp8_patch.as_ref() {
@@ -1333,11 +1338,19 @@ impl StreamTx {
 
         if pop_send_queue {
             // poll_packet_regular leaves the packet in the head of the send_queue
-            let pkt = self
+            let mut pkt = self
                 .send_queue
                 .pop(now)
                 .expect("head of send_queue to be there");
+            // pop needs the original enqueue time to debit the pacer backlog.
+            // Only successful output advances traffic stats and the RTX clock.
+            let len = pkt.payload.len() as u64;
+            self.stats.update_packet_counts(len, false);
+            if let Some(h) = &mut self.stats.bytes_transmitted {
+                h.push(now, len);
+            }
             if pkt.nackable {
+                pkt.timestamp = now;
                 self.rtx_cache.cache_sent_packet(pkt, now);
             }
         }
@@ -1477,7 +1490,6 @@ impl StreamTx {
         // finish poll_packet, at which point we move it to the cache.
         let pkt = self.send_queue.peek()?;
 
-        pkt.timestamp = now;
         if pkt.header.ext_vals.play_delay_min.is_some()
             && let Some(p) = &mut self.playout
         {
@@ -1486,12 +1498,6 @@ impl StreamTx {
                 delay.map(|(min, _)| MediaTime::from_millis(u64::from(min)));
             pkt.header.ext_vals.play_delay_max =
                 delay.map(|(_, max)| MediaTime::from_millis(u64::from(max)));
-        }
-
-        let len = pkt.payload.len() as u64;
-        self.stats.update_packet_counts(len, false);
-        if let Some(h) = &mut self.stats.bytes_transmitted {
-            h.push(now, len)
         }
 
         let seq_no = pkt.seq_no;
@@ -1555,6 +1561,9 @@ impl StreamTx {
         let pkt = &mut self.blank_packet;
         pkt.seq_no = seq_no;
         // Unwrap here is correct because self.padding_enabled() above checks the we got the PT set.
+        // The scratch header may still carry a primary padding timestamp.
+        // DownTrack.WriteProbePackets uses timestamp zero on the RTX SSRC.
+        pkt.header.timestamp = 0;
         pkt.header.payload_type = self.pt_for_padding.unwrap();
 
         let len = self
@@ -2350,6 +2359,40 @@ mod test {
     }
 
     #[test]
+    fn paced_queue_charges_only_packets_still_waiting() {
+        let start = Instant::now();
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("vid"), None), false, 1200);
+        let exts = ExtensionMap::standard();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut buf = vec![];
+        for (seq, size) in [(10, 100), (11, 100)] {
+            stream.write_rtp(RtpWrite::new(96.into(), seq.into(), 90_000, start, vec![0x10; size]));
+        }
+        stream.send_queue.handle_timeout(start);
+        let later = start + Duration::from_millis(80);
+        stream.poll_packet(later, &exts, None, codecs.params(), &mut buf).unwrap();
+        let queue = stream.send_queue.snapshot(later);
+        assert_eq!(queue.packet_count, 1);
+        assert_eq!(queue.total_queue_time_origin, Duration::from_millis(80));
+    }
+
+    #[test]
+    fn paced_oversized_primary_does_not_block_the_next_frame() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("vid"), None), false, 1200);
+        let exts = ExtensionMap::standard();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut buf = vec![];
+        for (seq, size) in [(10, DATAGRAM_MAX_PACKET_SIZE), (11, 100)] {
+            stream.write_rtp(RtpWrite::new(96.into(), seq.into(), 90_000, now, vec![0x10; size]));
+        }
+        stream.send_queue.handle_timeout(now);
+        assert!(stream.poll_packet(now, &exts, None, codecs.params(), &mut buf).is_none());
+        let next = stream.poll_packet(now, &exts, None, codecs.params(), &mut buf).unwrap();
+        assert_eq!(*next.seq_no, 11);
+    }
+
+    #[test]
     fn primary_padding_does_not_evict_video_nack_history_across_wrap() {
         let start = Instant::now();
         let exts = ExtensionMap::standard();
@@ -2384,6 +2427,12 @@ mod test {
                         .unwrap();
                     stream.observe_remote_output(*pad.seq_no, buf.len(), true, true, start);
                 }
+                buf.clear();
+                let repair = stream
+                    .poll_independent_padding(false, true, start, &exts, None, codecs.params(), &mut buf)
+                    .unwrap();
+                assert_eq!(*repair.header.ssrc, 44);
+                assert_eq!(&buf[4..8], &0u32.to_be_bytes());
             }
         }
         let at = start + Duration::from_millis(101);
