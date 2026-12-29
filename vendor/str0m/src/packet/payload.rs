@@ -105,13 +105,16 @@ impl Payloader {
 
             let seq_no = sink.next_seq_no();
 
-            let nackable = self.pack.nackable();
+            let mut nackable = self.pack.nackable();
 
             let mut pkt_ext_vals = ext_vals.clone();
             if forwarding_vp9 {
                 // packetize_forwarding writes a two-byte picture ID followed
                 // by the layer byte. Each fragment carries its own SID.
                 pkt_ext_vals.rtx_source_spatial = (data[3] >> 1) & 7;
+                if pkt_ext_vals.rtx_base_only && pkt_ext_vals.rtx_source_spatial != 0 {
+                    nackable = false;
+                }
             }
             if !pkt_ext_vals.user_values.is_empty() {
                 pkt_ext_vals
@@ -268,31 +271,40 @@ mod frame_custom_tests {
             complete: true,
             keyframe: true,
         });
-        let mut sink = Sink::default();
-        payloader
-            .push_sample(
-                ToPayload {
-                    pt: Pt::new_with_value(96),
-                    rid: None,
-                    wallclock: Instant::now(),
-                    rtp_time: MediaTime::from_millis(1),
-                    not_before: None,
-                    start_of_talk_spurt: false,
-                    sequence_gap: 0,
-                    dropped_slot: false,
-                    data: vec![0x80, 0, 0x81, 0, 0x82, 0, 0xc2, 2, 2, 2, 0xc2].into(),
-                    ext_vals: values,
-                },
-                9,
-                &mut sink,
-            )
-            .unwrap();
-        let layers: Vec<_> = sink
-            .0
-            .iter()
-            .map(|p| p.ext_vals.rtx_source_spatial)
-            .collect();
-        assert_eq!(layers, [0, 0, 1, 1, 2, 2]);
+        for base_only in [false, true] {
+            values.rtx_base_only = base_only;
+            let mut sink = Sink::default();
+            payloader
+                .push_sample(
+                    ToPayload {
+                        pt: Pt::new_with_value(96),
+                        rid: None,
+                        wallclock: Instant::now(),
+                        rtp_time: MediaTime::from_millis(1),
+                        not_before: None,
+                        start_of_talk_spurt: false,
+                        sequence_gap: 0,
+                        dropped_slot: false,
+                        data: vec![0x80, 0, 0x81, 0, 0x82, 0, 0xc2, 2, 2, 2, 0xc2].into(),
+                        ext_vals: values.clone(),
+                    },
+                    9,
+                    &mut sink,
+                )
+                .unwrap();
+            let layers: Vec<_> = sink
+                .0
+                .iter()
+                .map(|p| p.ext_vals.rtx_source_spatial)
+                .collect();
+            assert_eq!(layers, [0, 0, 1, 1, 2, 2]);
+            for packet in &sink.0 {
+                assert_eq!(
+                    packet.nackable,
+                    !base_only || packet.ext_vals.rtx_source_spatial == 0
+                );
+            }
+        }
     }
 
     #[test]

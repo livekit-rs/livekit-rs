@@ -714,6 +714,16 @@ impl UpTrack {
             .map_or(0, |layer| layer.spatial_layer)
     }
 
+    // ReceiverBase.getBufferLocked only aliases SVC layers to buffer zero
+    // for MULTIPLE. An unknown mode with no RID binds just the base buffer.
+    pub(crate) fn base_buffer_only(&self) -> bool {
+        self.sdp_rids.is_empty()
+            && matches!(
+                self.declared_layer_mode(&self.mime),
+                Some(rtc_core::model::VideoLayerMode::Unrecognized(_))
+            )
+    }
+
     pub(crate) fn unrecognized_vp9_layer_mode(&self) -> bool {
         self.mime.eq_ignore_ascii_case("video/VP9")
             && matches!(
@@ -1419,7 +1429,7 @@ impl UpTrack {
     ) -> Option<Option<Rid>> {
         // Go only remaps higher spatial requests to buffer 0 for the declared
         // MULTIPLE mode. An unknown VP9 mode without RIDs has no higher buffer.
-        if spatial > 0 && self.sdp_rids.is_empty() && self.unrecognized_vp9_layer_mode() {
+        if spatial > 0 && self.base_buffer_only() {
             return None;
         }
         let i = if self.svc {
@@ -1907,10 +1917,15 @@ mod svc_tests {
             mid: Duration::from_secs(1),
             high: Duration::from_secs(1),
         };
+        assert!(up.base_buffer_only());
         assert_eq!(up.pli_allowed(2, &throttle, now), None);
         assert_eq!(up.pli_allowed(1, &throttle, now), None);
         assert_eq!(up.pli_allowed(0, &throttle, now), Some(None));
+        up.mime = "video/av1".into();
+        up.spec.codecs[0].mime_type = up.mime.clone();
+        assert_eq!(up.pli_allowed(1, &throttle, now + Duration::from_secs(1)), None);
         up.spec.codecs[0].layer_mode = VideoLayerMode::MultipleSpatialLayersPerStream;
+        assert!(!up.base_buffer_only());
         assert_eq!(
             up.pli_allowed(2, &throttle, now + Duration::from_secs(1)),
             Some(None)

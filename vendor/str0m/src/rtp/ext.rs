@@ -923,6 +923,8 @@ impl Extension {
 pub struct ExtensionValues {
     /// Local source encoding index for retransmission filtering. Never serialized.
     pub rtx_source_spatial: u8,
+    /// Only the base spatial layer has a readable source buffer. Local only.
+    pub rtx_base_only: bool,
 
     /// Audio level is measured in negative decibel. 0 is max and a "normal" value might be -30.
     pub audio_level: Option<i8>,

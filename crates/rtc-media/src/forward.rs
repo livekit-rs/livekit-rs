@@ -958,6 +958,7 @@ impl MediaEngine {
             let mut svc_payloads: [Option<crate::svc::Vp9Payload>; 8] = Default::default();
             let mut primary_allowed = None;
 
+            let base_buffer_only = svc.is_some() && up.base_buffer_only();
             for &di in &up.subscribers {
                 let Some(d) = downs.get_mut(di) else { continue };
                 if !downtrack_writable(d, transports) {
@@ -1266,6 +1267,9 @@ impl MediaEngine {
                         .get::<str0m::media::Vp9FrameDependencies>()
                         .map(|d| d.0)
                         .unwrap_or([Some(false), Some(true), Some(true)]);
+                    if base_buffer_only {
+                        w = w.rtx_base_only();
+                    }
                     w = w.user_extension_value(str0m::media::Vp9Forwarding {
                         source_picture_id: vp9_picture.0,
                         picture_bits: vp9_picture.1,

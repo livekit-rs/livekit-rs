@@ -49,6 +49,12 @@ impl<'a> Writer<'a> {
         self.write(pt, wallclock, rtp_time, Vec::new())
     }
 
+    /// Limit VP9 retransmission caching to fragments from the base buffer.
+    pub fn rtx_base_only(mut self) -> Self {
+        self.ext_vals.rtx_base_only = true;
+        self
+    }
+
     /// Label all packets of this frame for local retransmission filtering.
     pub fn rtx_source_spatial(mut self, spatial: u8) -> Self {
         self.ext_vals.rtx_source_spatial = spatial;

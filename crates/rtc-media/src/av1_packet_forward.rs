@@ -256,6 +256,7 @@ impl MediaEngine {
             let available = up.available(now);
             let configured_layers = up.configured_layers();
             let mut want_pli = false;
+            let base_buffer_only = up.base_buffer_only();
             for &di in &up.subscribers {
                 let Some(d) = downs.get_mut(di) else {
                     continue;
@@ -365,6 +366,7 @@ impl MediaEngine {
                         } else {
                             up.tracker_spatial(data.rid) as u8
                         };
+                        let nackable = exts.rtx_source_spatial == 0 || !base_buffer_only;
                         exts.mid = None;
                         exts.rid = None;
                         exts.rid_repair = None;
@@ -395,7 +397,7 @@ impl MediaEngine {
                             .marker(selection.marker)
                             .ext_vals(exts)
                             .csrc(&packet.header.csrc[..packet.header.csrc_count])
-                            .nackable(true),
+                            .nackable(nackable),
                         );
                         let keyframe = match codec {
                             Codec::Vp9 => crate::dd_fallback::vp9_key(&packet.payload),
