@@ -563,7 +563,8 @@ impl Candidate {
         self.ufrag.as_deref()
     }
 
-    pub(crate) fn clear_ufrag(&mut self) {
+    /// Remove the generation hint after validating it against the remote SDP.
+    pub fn clear_ufrag(&mut self) {
         self.ufrag = None;
     }
 

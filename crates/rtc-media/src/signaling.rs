@@ -549,8 +549,10 @@ impl MediaEngine {
                 t.trickled_candidates = 0;
                 t.consume_short_connection_reset();
             }
+            let ufrags = offer.trickle_ufrags();
             match t.rtc.sdp_api().accept_offer(offer) {
                 Ok(a) => {
+                    t.remote_trickle_ufrags = ufrags;
                     t.pc_start_pending = true;
                     if actual_restart {
                         t.report_ice_path(
@@ -1114,12 +1116,14 @@ impl MediaEngine {
             let prev = t.neg;
             t.neg = NegState::Idle;
             t.answer_deadline = None;
+            let ufrags = answer.trickle_ufrags();
             if let Err(e) = t.rtc.sdp_api().accept_answer(pending, answer) {
                 tracing::warn!(transport = %tid, error = %e, "subscriber answer rejected");
                 self.fail_sdp_negotiation(tid);
                 (prev, false)
             } else {
                 t.pc_start_pending = true;
+                t.remote_trickle_ufrags = ufrags;
                 if let Some(u) = t.pending_restart_ufrag.take() {
                     if let Some(pending) = t.recovery_pending.as_mut() {
                         pending.sdp_applied = true;
@@ -1469,7 +1473,7 @@ impl MediaEngine {
         };
         for c in queued {
             if let Some(t) = self.transports.get_mut(&tid) {
-                t.rtc.add_remote_candidate(c);
+                t.apply_trickle(c);
             }
             self.drive_now(tid, now);
         }
@@ -1761,7 +1765,7 @@ impl MediaEngine {
         if line == "candidate:" {
             return;
         }
-        let mut c = match Candidate::from_trickle_string(&line) {
+        let c = match Candidate::from_trickle_string(&line) {
             Ok(Some(c)) => c,
             Ok(None) => return,
             Err(e) => {
@@ -1777,13 +1781,9 @@ impl MediaEngine {
                 return;
             }
         };
-        if c.ufrag().is_none()
-            && let Some(uf) = init.username_fragment.as_deref().filter(|u| !u.is_empty())
-        {
-            c.set_ufrag(uf);
-        }
+        // Pion reads the inline ufrag only, never ICECandidateInit.usernameFragment.
         if t.remote_description_applied {
-            t.rtc.add_remote_candidate(c);
+            t.apply_trickle(c);
             self.mark_dirty(tid);
         } else {
             t.queued_remote_candidates.push(c);

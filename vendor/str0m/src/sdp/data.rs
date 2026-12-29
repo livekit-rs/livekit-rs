@@ -58,6 +58,22 @@ impl Sdp {
             .or_else(|| self.media_lines.iter().find_map(|m| m.fingerprint()))
     }
 
+    /// Pion checks trickled candidates against the first ufrag in each
+    /// section, independently of which BUNDLE tag supplies the ICE credentials.
+    pub fn trickle_ufrags(&self) -> Vec<String> {
+        let session = self.session.attrs.iter().find_map(|attr| match attr {
+            SessionAttribute::IceUfrag(value) => Some(value),
+            _ => None,
+        });
+        let media = self.media_lines.iter().filter_map(|line| {
+            line.attrs.iter().find_map(|attr| match attr {
+                MediaAttribute::IceUfrag(value) => Some(value),
+                _ => None,
+            })
+        });
+        session.into_iter().chain(media).cloned().collect()
+    }
+
     /// Resolve one credential pair like LiveKit's ExtractICECredential.
     /// A rejected m-line can still carry credentials from a previous restart.
     pub fn ice_creds(&self) -> Option<IceCreds> {

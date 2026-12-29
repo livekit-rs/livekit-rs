@@ -1433,6 +1433,11 @@ impl Rtc {
         self.ice.add_remote_candidate(c);
     }
 
+    /// Current non-discarded remote ICE candidates.
+    pub fn remote_candidates(&self) -> impl Iterator<Item = Candidate> + '_ {
+        self.ice.remote_candidates()
+    }
+
     /// Logical RTP lifetime counters after real SRTP authentication/production.
     /// Excludes transport/control datagrams and synthetic RED recovery frames.
     pub fn media_traffic_stats(&self) -> MediaTraffic {

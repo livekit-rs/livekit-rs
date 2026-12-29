@@ -388,6 +388,59 @@ fn trickled_ice_candidates_share_a_per_transport_budget_before_filtering() {
 }
 
 #[test]
+fn trickle_uses_inline_ufrag_across_current_sdp_sections_only() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    let mut peer = client(now);
+    let mut api = peer.sdp_api();
+    api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let (offer, _) = api.apply().unwrap();
+    let mut n = 0;
+    let mut text = String::new();
+    for line in offer.to_sdp_string().split_inclusive('\n') {
+        if line.starts_with("a=ice-ufrag:") {
+            n += 1;
+            text.push_str(&format!("a=ice-ufrag:media{n}\r\n"));
+        } else {
+            text.push_str(line);
+        }
+    }
+    assert_eq!(n, 2);
+    let send = |engine: &mut MediaEngine, port: u16, suffix: &str| {
+        engine.on_remote_candidate(
+            tid,
+            CandidateInit {
+                candidate: format!("candidate:1 1 udp 100 192.0.2.10 {port} typ host{suffix}"),
+                sdp_mid: None,
+                sdp_mline_index: None,
+                username_fragment: Some("stale".into()),
+            },
+        );
+    };
+    send(&mut engine, 5000, "");
+    send(&mut engine, 5001, " ufrag media2");
+    engine.on_remote_description(tid, SdpType::Offer, text.clone(), 1, now);
+    send(&mut engine, 5002, " ufrag stale");
+    send(&mut engine, 5003, " ufrag media1");
+    let ports = |engine: &MediaEngine| {
+        let mut ports: Vec<_> = engine.transports[&tid]
+            .rtc
+            .remote_candidates()
+            .map(|c| c.addr().port())
+            .collect();
+        ports.sort_unstable();
+        ports
+    };
+    assert_eq!(ports(&engine), [5000, 5001, 5003]);
+    engine.on_remote_description(tid, SdpType::Offer, text.replace("media", "fresh"), 2, now);
+    send(&mut engine, 5004, " ufrag media2");
+    send(&mut engine, 5005, " ufrag fresh2");
+    assert_eq!(ports(&engine), [5005]);
+}
+
+#[test]
 fn malformed_trickle_fails_when_remote_description_is_available() {
     for early in [false, true] {
         let now = Instant::now();

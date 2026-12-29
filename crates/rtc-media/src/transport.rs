@@ -187,6 +187,7 @@ pub(crate) struct Transport {
     pub fec_alloc_due: bool,
     pub queued_remote_candidates: Vec<Candidate>,
     pub queued_candidate_error: bool,
+    pub remote_trickle_ufrags: Vec<String>,
     pub trickled_candidates: usize,
 
     // ---- connection ----
@@ -422,6 +423,7 @@ impl Transport {
             fec_alloc_due: false,
             queued_remote_candidates: Vec::new(),
             queued_candidate_error: false,
+            remote_trickle_ufrags: Vec::new(),
             trickled_candidates: 0,
             connected: false,
             established_reported: false,
@@ -504,6 +506,17 @@ impl Transport {
             bw_override_bps: 0,
             rtt: None,
         }
+    }
+
+    pub(crate) fn apply_trickle(&mut self, mut candidate: Candidate) {
+        if let Some(ufrag) = candidate.ufrag() {
+            if !self.remote_trickle_ufrags.iter().any(|current| current == ufrag) {
+                return;
+            }
+            // The native agent only knows the selected BUNDLE credentials.
+            candidate.clear_ufrag();
+        }
+        self.rtc.add_remote_candidate(candidate);
     }
 
     pub(crate) fn id(&self) -> TransportId {
