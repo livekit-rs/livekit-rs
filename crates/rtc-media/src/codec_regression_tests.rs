@@ -95,6 +95,19 @@ fn reference_state_rebind_distinguishes_same_receiver_from_new_mid() {
         engine.downs.get(di).unwrap().reference_state(),
         (None, [true, false, false])
     );
+
+    // A newly restarted subscriber has not yet seen a valid reference clock.
+    // A late report cannot release its reference-layer demand.
+    let down = engine.downs.get_mut(di).unwrap();
+    down.restart_receiver();
+    down.observe_reference_layer(0);
+    let mut late = feedback(mids[1], None, current);
+    let Event::SenderFeedback(ref mut report) = late else { unreachable!() };
+    report.sender_info.ntp_time -= Duration::from_secs(1);
+    engine.handle_event(tid, late, now);
+    assert_eq!(engine.downs.get(di).unwrap().reference_state(), (Some(0), [false; 3]));
+    engine.handle_event(tid, feedback(mids[1], None, current), now);
+    assert_eq!(engine.downs.get(di).unwrap().reference_state(), (Some(0), [true, false, false]));
 }
 
 #[test]
