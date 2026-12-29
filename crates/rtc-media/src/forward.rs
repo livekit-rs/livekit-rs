@@ -2405,7 +2405,14 @@ impl MediaEngine {
             let Some(t) = self.transports.get_mut(&tid) else {
                 continue;
             };
-            t.allocator_ping_at = Some(now + allocator_interval(t.allocator_deficient));
+            // StreamAllocator.ping uses a periodic ticker. Drop missed ticks
+            // without accumulating scheduler delay or replaying old probes.
+            // Retain may already have started a new ticker on a state change.
+            if let Some(due) = t.allocator_ping_at.filter(|&at| at <= now) {
+                let period = allocator_interval(t.allocator_deficient);
+                let late = now.duration_since(due).as_nanos() % period.as_nanos();
+                t.allocator_ping_at = Some(now + (period - Duration::from_nanos(late as u64)));
+            }
             if let Some(remote) = &mut t.remote_feedback {
                 if t.allocator_deficient {
                     remote.maybe_reset_paused(&mut t.rtc, t.spec.allow_pause, now);

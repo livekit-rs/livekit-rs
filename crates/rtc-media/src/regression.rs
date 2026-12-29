@@ -4217,6 +4217,12 @@ fn receiver_ping_wakes_idle_padding_only_when_due() {
     let t = &e.transports[&tid];
     assert_eq!(t.probe_counters().0, 1);
     assert_eq!(t.allocator_ping_at, Some(due + Duration::from_millis(100)));
+
+    // A late engine wake skips missed ticks but preserves the ticker phase.
+    e.probe_ping(due + Duration::from_millis(337));
+    let t = &e.transports[&tid];
+    assert_eq!(t.allocator_ping_at, Some(due + Duration::from_millis(400)));
+    assert_eq!(t.probe_counters().0, 1);
 }
 
 #[test]
