@@ -4,6 +4,7 @@
 //! "layer presence" of the track's published qualities, never through the quality
 //! enum directly. Single-layer tracks are always spatial 0.
 
+pub(crate) use rtc_core::model::rid_space_from_sdp;
 use rtc_core::model::{VideoLayer, VideoQuality};
 
 /// Spatial value meaning "no layer" (upstream `InvalidLayerSpatial`).
@@ -14,9 +15,6 @@ pub(crate) const MAX_SPATIAL: i32 = 2;
 
 /// Highest temporal index the SFU handles (`buffer.DefaultMaxLayerTemporal`).
 pub(crate) const MAX_TEMPORAL: i32 = 3;
-
-const RIDS_QHF: [&str; 3] = ["q", "h", "f"];
-const RIDS_210: [&str; 3] = ["2", "1", "0"];
 
 /// Which of LOW/MEDIUM/HIGH are present in the track's layers. `None` when the
 /// track has no layers at all (upstream `lp == nil`).
@@ -198,36 +196,6 @@ pub(crate) fn quality_for_spatial(layers: &[VideoLayer], spatial: i32) -> VideoQ
         }
     }
     VideoQuality::Off
-}
-
-/// Rids from `a=simulcast` (in offer order, `~` already stripped) into the fixed
-/// 3-slot rid space, normalised to the known q/h/f or 2/1/0 order
-/// (`NormalizeVideoLayersRid`). Missing slots are "".
-pub(crate) fn rid_space_from_sdp(sdp_rids: &[String]) -> [String; 3] {
-    let mut out: [String; 3] = Default::default();
-    for (i, r) in sdp_rids.iter().take(3).enumerate() {
-        out[i] = r.trim_start_matches('~').to_string();
-    }
-    let known = |set: &[&str; 3]| {
-        out.iter()
-            .all(|r| r.is_empty() || set.contains(&r.as_str()))
-    };
-    for set in [&RIDS_QHF, &RIDS_210] {
-        if known(set) && out.iter().any(|r| !r.is_empty()) {
-            let present: Vec<&str> = set
-                .iter()
-                .copied()
-                .filter(|k| out.iter().any(|r| r == k))
-                .collect();
-            // Go overwrites only the prefix, retaining the tail for gaps and duplicates.
-            let mut normalised = out.clone();
-            for (i, k) in present.iter().enumerate() {
-                normalised[i] = (*k).to_string();
-            }
-            return normalised;
-        }
-    }
-    out
 }
 
 /// Rewrite every layer's spatial/rid as on first RTP (`mediaTrackReceived`,

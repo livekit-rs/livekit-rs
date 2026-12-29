@@ -9494,6 +9494,29 @@ mod addtrack_gates {
         )));
         assert_eq!(codec.layers[0].quality, VideoQuality::High);
         assert_eq!(codec.layers[0].bitrate, 44_000);
+
+        // A reversed numeric simulcast offer must not swap high and low,
+        // or change the order in which UpdateCodecInfo retained the layers.
+        room.handle_media_event(
+            MediaEvent::RemoteMediaAdded(RemoteMedia {
+                receiver_ssrc: None,
+                registration: crate::media_api::PublicationRegistration::Pending,
+                participant: publisher.sid.clone(),
+                transport,
+                mid: "1".into(),
+                kind: TrackKind::Video,
+                msid_track_id: "backup".into(),
+                rids: vec!["0".into(), "2".into()],
+                mime_type: "video/VP8".into(),
+            }),
+            now,
+        );
+        let bound = &room.participants[&publisher.sid].info.tracks[0].codecs[0];
+        expected[0].rid = "0".into();
+        expected[1].rid = "2".into();
+        assert_eq!(bound.layers, expected);
+        assert!(bound.sdp_cid.is_empty());
+        assert_eq!(room.participants[&publisher.sid].info.tracks[0].version, version);
     }
 }
 

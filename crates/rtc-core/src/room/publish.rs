@@ -500,14 +500,15 @@ impl Room {
             }
             let codec = &mut track.codecs[codec_index];
             codec.mid = media.mid.clone();
-            codec.sdp_cid = media.msid_track_id.clone();
+            // The owner lookup already matched the signal CID or SDP alias.
+            // Rebinding by signal CID must not overwrite an existing alias.
             if codec.mime_type.is_empty() || codec.mime_type.eq_ignore_ascii_case(&media.mime_type)
             {
                 codec.mime_type = media.mime_type.clone();
             }
             apply_sdp_rids(&mut codec.layers, &media.rids);
             apply_sdp_receiver_ssrc(track, codec_index, media.receiver_ssrc);
-            track.version.advance();
+            // A second receiver belongs to the existing publication version.
             let info = track.clone();
             p.mark_dirty();
             let primary_cid = info
@@ -608,7 +609,7 @@ impl Room {
             {
                 first.mime_type = media.mime_type.clone();
             }
-            if media.msid_track_id != pending.request.cid {
+            if media.msid_track_id != first.cid {
                 first.sdp_cid = media.msid_track_id.clone();
             }
         }
@@ -1642,33 +1643,26 @@ fn apply_sdp_receiver_ssrc(track: &mut TrackInfo, codec_index: usize, receiver_s
 }
 
 fn apply_sdp_rids(layers: &mut [VideoLayer], rids: &[String]) {
-    if rids.is_empty() {
-        let mut present = [false; 3];
-        for layer in layers.iter() {
-            if let Some(index) = layer.quality.spatial_index() {
-                present[index] = true;
-            }
-        }
-        for layer in layers {
-            layer.spatial_layer = layer
-                .quality
-                .spatial_index()
-                .map(|index| present[..index].iter().filter(|value| **value).count() as i32)
-                .unwrap_or(-1);
-            layer.rid.clear();
-        }
+    if layers.is_empty() {
         return;
     }
-    let n = layers.len();
-    for (i, layer) in layers.iter_mut().enumerate() {
-        layer.spatial_layer = if n <= 1 { 0 } else { i as i32 };
-        if let Some(rid) = rids.get(i) {
-            layer.rid = rid.clone();
-        } else if layer.rid.is_empty() && n > 1 {
-            layer.rid = ["q", "h", "f"]
-                .get(i)
-                .map(|s| s.to_string())
-                .unwrap_or_default();
+    let space = crate::model::rid_space_from_sdp(rids);
+    let mut present = [false; 3];
+    for layer in layers.iter() {
+        if let Some(index) = layer.quality.spatial_index() {
+            present[index] = true;
         }
+    }
+    // Codec updates retain request order. Spatial indices count lower
+    // qualities actually present, independently of the order of the rows.
+    for layer in layers {
+        let Some(index) = layer.quality.spatial_index() else {
+            layer.spatial_layer = -1;
+            layer.rid.clear();
+            continue;
+        };
+        let spatial = present[..index].iter().filter(|value| **value).count();
+        layer.spatial_layer = spatial as i32;
+        layer.rid.clone_from(&space[spatial]);
     }
 }
