@@ -1923,3 +1923,32 @@ fn publication_resize_refreshes_subscribers_on_every_codec() {
         assert_eq!(engine.downs.get(di).unwrap().max_spatial, 2);
     }
 }
+
+#[test]
+fn media_resize_refreshes_pending_settings_on_other_codecs() {
+    let now = Instant::now();
+    let (mut engine, tracks) = fixture(2, Duration::ZERO, now);
+    let (source, _) = tracks[0];
+    let (other, di) = tracks[1];
+    engine.refresh_down_layers(other, now);
+    let down = engine.downs.get_mut(di).unwrap();
+    let mut settings = down.settings.clone();
+    settings.disabled = true;
+    assert!(!down.update_settings(settings, now));
+    assert!(!down.sub_muted);
+    let mut events = Vec::new();
+    let changes = MediaEngine::observe_video_sizes(
+        engine.ups.get_mut(source).unwrap(),
+        &mut engine.downs,
+        &mut events,
+        0,
+        false,
+        &[(640, 360)],
+        false,
+    );
+    assert!(events.is_empty());
+    changes.apply(&mut engine, source, now, false);
+    let down = engine.downs.get(di).unwrap();
+    assert!(down.sub_muted);
+    assert!(down.settings_deadline().is_none());
+}
