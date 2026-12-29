@@ -152,7 +152,9 @@ impl LocalParticipantRpc {
         &self,
         request: pb::PerformRpcRequest,
     ) -> Result<pb::PerformRpcResponse, RpcError> {
-        self.request(
+        crate::rpc::call_participant(
+            &self.client,
+            self.policy,
             &spec(&request.room, &request.destination_identity),
             &request,
         )

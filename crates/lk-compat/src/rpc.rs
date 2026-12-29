@@ -2,8 +2,8 @@
 //!
 //! The server sends a reliable `DataPacket{participant_identity: <id>,
 //! rpc_request{id, method, payload, response_timeout_ms, version: 1}}` to the
-//! destination participant and waits for its `rpc_ack` (2 s) and `rpc_response`
-//! (the response timeout, default 10 s). Acks and responses from the destination
+//! destination participant and waits for its `rpc_ack` (7 s) and `rpc_response`
+//! (the response timeout, default 15 s). Acks and responses from the destination
 //! participant whose request id is pending here are consumed by
 //! [`crate::data::LiveKitDataHandler`] and routed to [`RpcRegistry`].
 //!
@@ -27,9 +27,53 @@ use crate::state::AppState;
 /// `DataChannelRpcMaxPayloadBytes`.
 pub const MAX_PAYLOAD_BYTES: usize = 15_360;
 /// `DataChannelRpcMaxRoundTripLatency`.
-pub const ACK_TIMEOUT: Duration = Duration::from_millis(2_000);
+pub const ACK_TIMEOUT: Duration = Duration::from_secs(7);
 /// `DataChannelRpcDefaultResponseTimeout`.
-pub const DEFAULT_RESPONSE_TIMEOUT_MS: u32 = 10_000;
+pub const DEFAULT_RESPONSE_TIMEOUT_MS: u32 = 15_000;
+
+fn response_budget_ms(requested: u32) -> u32 {
+    if requested == 0 {
+        DEFAULT_RESPONSE_TIMEOUT_MS
+    } else {
+        requested
+    }
+}
+
+fn wire_budget_ms(timeout: u32, rtt: u32) -> u32 {
+    if rtt < timeout {
+        timeout - rtt
+    } else {
+        timeout
+    }
+}
+
+fn request_budget(requested: u32) -> Duration {
+    Duration::from_millis(u64::from(response_budget_ms(requested))) + ACK_TIMEOUT
+}
+
+/// RoomService.PerformRpc gives every PSRPC attempt the full response window
+/// plus one ACK round trip. A generic retry timeout must not shorten that window.
+pub(crate) async fn call_participant(
+    client: &crate::service_bus::rpc::RpcClient,
+    policy: crate::workers::retry::RpcPolicy,
+    method: &crate::service_bus::rpc::MethodSpec,
+    request: &pb::PerformRpcRequest,
+) -> Result<pb::PerformRpcResponse, crate::service_bus::rpc::RpcError> {
+    let mut retry = crate::workers::retry::GenericRetry::new(policy);
+    let mut options = crate::service_bus::rpc::CallOptions::new(policy.request_timeout())
+        .with_request_timeout(request_budget(request.response_timeout_ms));
+    options.selection.accept_first = true;
+    options.selection.affinity_timeout = Some(Duration::from_secs(1));
+    loop {
+        let attempt = options.retry_attempt(retry.timeout());
+        match Box::pin(client.unary(method, request, attempt)).await {
+            Ok(response) => return Ok(response),
+            Err(error) if retry.next(&error) => error.pace_retry().await,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Bound on concurrently pending server RPCs.
 pub const MAX_PENDING: usize = 4_096;
 
@@ -403,11 +447,7 @@ async fn perform_rpc_impl(
         owner,
         expected_sid,
     } = context;
-    let timeout_ms = if response_timeout_ms == 0 {
-        DEFAULT_RESPONSE_TIMEOUT_MS
-    } else {
-        response_timeout_ms
-    };
+    let timeout_ms = response_budget_ms(response_timeout_ms);
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(RpcFailure::Rpc(DataChannelRpcError::built_in(
             codes::REQUEST_PAYLOAD_TOO_LARGE,
@@ -453,7 +493,12 @@ async fn perform_rpc_impl(
     };
 
     let started = tokio::time::Instant::now();
-    let packet = rpc_request_packet(&id, method, payload, timeout_ms.wrapping_sub(media_rtt_ms));
+    let packet = rpc_request_packet(
+        &id,
+        method,
+        payload,
+        wire_budget_ms(timeout_ms, media_rtt_ms),
+    );
     let sending = async {
         match owner {
             Some(owner) => {
@@ -576,6 +621,20 @@ async fn wait_for_outcome_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perform_rpc_budgets_match_go() {
+        assert_eq!(response_budget_ms(0), 15_000);
+        assert_eq!(request_budget(0), Duration::from_secs(22));
+        assert_eq!(request_budget(500), Duration::from_millis(7500));
+        assert_eq!(
+            request_budget(u32::MAX).as_millis(),
+            u128::from(u32::MAX) + 7000
+        );
+        assert_eq!(wire_budget_ms(500, 100), 400);
+        assert_eq!(wire_budget_ms(500, 500), 500);
+        assert_eq!(wire_budget_ms(500, 501), 500);
+    }
 
     #[test]
     fn uuid_format() {

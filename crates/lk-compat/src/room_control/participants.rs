@@ -401,7 +401,9 @@ impl RoomControl {
         &self,
         request: pb::PerformRpcRequest,
     ) -> Result<pb::PerformRpcResponse, RpcError> {
-        self.configured(
+        crate::rpc::call_participant(
+            &self.client,
+            self.policy,
             &participant_spec(&request.room, &request.destination_identity, "PerformRpc"),
             &request,
         )

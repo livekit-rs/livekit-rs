@@ -5,7 +5,7 @@ use crate::service_bus::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[tokio::test]
-async fn real_local_message_bus_uses_configured_timeout_backoff_and_independent_attempts() {
+async fn perform_rpc_waits_past_generic_timeout_without_duplicate_delivery() {
     let bus = LocalTransport::new(TransportLimits {
         wire: WireLimits {
             encoded_bytes: 1 << 20,
@@ -45,7 +45,11 @@ async fn real_local_message_bus_uses_configured_timeout_backoff_and_independent_
                     .lock()
                     .unwrap()
                     .push(ctx.expiry_ns - ctx.sent_at_ns);
-                tokio::time::sleep(Duration::from_millis(3500)).await;
+                if attempt == 1 {
+                    tokio::time::sleep(Duration::from_millis(3500)).await;
+                } else if attempt == 2 {
+                    return Err(RpcError::new("unavailable", "retry once"));
+                }
                 Ok(pb::PerformRpcResponse {
                     payload: attempt.to_string(),
                 })
@@ -65,12 +69,28 @@ async fn real_local_message_bus_uses_configured_timeout_backoff_and_independent_
         })
         .await
         .unwrap();
-    assert_eq!(result.payload, "2");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(result.payload, "1");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let values = expiries.lock().unwrap().clone();
-    assert_eq!(values.len(), 2);
-    assert!(values[0] <= 3_000_000_000 && values[0] > 2_900_000_000);
-    assert!(values[1] <= 5_000_000_000 && values[1] > 4_900_000_000);
+    assert_eq!(values.len(), 1);
+    assert!(values[0] <= 13_000_000_000 && values[0] > 12_900_000_000);
+    // A recoverable error still triggers retry, but neither attempt should
+    // inherit the generic three-second timeout or its backoff.
+    let retried = rpc
+        .perform(pb::PerformRpcRequest {
+            room: "r".into(),
+            destination_identity: "p".into(),
+            method: "default-window".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(retried.payload, "3");
+    let values = expiries.lock().unwrap().clone();
+    assert_eq!(values.len(), 3);
+    for &value in &values[1..] {
+        assert!(value <= 22_000_000_000 && value > 21_900_000_000);
+    }
     server.close().await;
     rpc.shutdown().await;
 }
@@ -239,7 +259,7 @@ fn local_bus() -> Arc<LocalTransport> {
 }
 
 /// A destination that answers inside the attempt window must run once per
-/// `perform`. A lost in-window answer costs the caller a whole 3 s attempt and a
+/// `perform`. A lost in-window answer costs the caller a full attempt and a
 /// second client-visible RPC dispatch, which is the shape the interoperability
 /// harness once mistook for duplicate queue membership.
 #[tokio::test]
