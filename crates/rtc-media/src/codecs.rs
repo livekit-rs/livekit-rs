@@ -160,9 +160,16 @@ pub(crate) fn configure_codecs(
             );
         }
         if en.mime("video/h265") {
-            // str0m's default H265 profile/tier/level (Main, Main tier, level 6.0);
-            // str0m mirrors the remote's fmtp shape on negotiation.
-            cc.add_h265(pt(116), r(117), 1, 0, 180);
+            // LiveKit registers H265 with an empty SDPFmtpLine. Let the peer
+            // supply profile parameters instead of advertising a fixed level.
+            cc.add_config(
+                pt(116),
+                r(117),
+                Codec::H265,
+                Frequency::NINETY_KHZ,
+                None,
+                FormatParams::default(),
+            );
         }
 
         // ---- RTCP feedback (§8.3) ----
@@ -407,6 +414,27 @@ mod tests {
                 "audio's list is `rtcpFeedback.Audio`, nack only, in both publisher arms"
             );
         }
+    }
+
+    #[test]
+    fn subscriber_h265_offer_leaves_profile_unspecified() {
+        use str0m::media::{Direction, MediaKind};
+        let mut rtc = configure_codecs(
+            str0m::Rtc::builder()
+                .set_crypto_provider(rtc_crypto::provider().into())
+                .set_dtls_cert(rtc_crypto::dtls_cert().unwrap()),
+            &[spec("video/H265", ""), spec("video/rtx", "")],
+            PcRole::Subscriber,
+            false,
+            false,
+        )
+        .build(std::time::Instant::now());
+        let mut change = rtc.sdp_api();
+        change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let sdp = change.apply().unwrap().0.to_sdp_string();
+        assert!(sdp.contains("a=rtpmap:116 H265/90000"), "{sdp}");
+        assert!(sdp.contains("a=fmtp:117 apt=116"), "{sdp}");
+        assert!(!sdp.contains("a=fmtp:116 "), "{sdp}");
     }
 
     #[test]
