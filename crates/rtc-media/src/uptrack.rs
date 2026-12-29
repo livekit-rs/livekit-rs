@@ -295,6 +295,14 @@ impl UpTrack {
         t
     }
 
+    /// AddReceiver checks the actual video codec before creating a receiver.
+    /// An established stream handles subsequent codec changes separately.
+    pub(crate) fn accepts_initial_codec(&self, mime: &str) -> bool {
+        self.started
+            || self.kind != TrackKind::Video
+            || crate::codecs::receiver_priority(&self.spec.codecs, mime).is_some()
+    }
+
     pub(crate) fn declared_layers(&self, mime: &str) -> &[VideoLayer] {
         crate::codecs::receiver_priority(&self.spec.codecs, mime)
             .and_then(|index| self.spec.codecs.get(index))

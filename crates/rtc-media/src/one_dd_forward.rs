@@ -209,8 +209,9 @@ impl MediaEngine {
                 );
                 return;
             }
-            self.codec_receiver_started(ui, "video/VP8", now);
-            if self.codec_receiver_unavailable(ui) {
+            if !self.codec_receiver_started(ui, "video/VP8", now)
+                || self.codec_receiver_unavailable(ui)
+            {
                 return;
             }
             self.select_codec_receivers(ui, now);

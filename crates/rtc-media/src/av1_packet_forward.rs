@@ -86,10 +86,9 @@ impl MediaEngine {
             }
             return;
         }
-        if !blank {
-            self.codec_receiver_started(ui, mime, now);
-        }
-        if self.codec_receiver_unavailable(ui) {
+        if (!blank && !self.codec_receiver_started(ui, mime, now))
+            || self.codec_receiver_unavailable(ui)
+        {
             return;
         }
         if !blank {

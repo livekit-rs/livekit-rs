@@ -721,8 +721,9 @@ impl MediaEngine {
                         .one_dd_layer(&up.mime, data.rid)
                         .is_some_and(|layer| up.one_dd.engaged(layer))
             });
-        self.codec_receiver_started(ui, codecs::mime_of(data.params.spec().codec), now);
-        if self.codec_receiver_unavailable(ui) {
+        if !self.codec_receiver_started(ui, codecs::mime_of(data.params.spec().codec), now)
+            || self.codec_receiver_unavailable(ui)
+        {
             return;
         }
         self.select_codec_receivers(ui, now);

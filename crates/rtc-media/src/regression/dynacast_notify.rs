@@ -505,6 +505,22 @@ fn shared_debounce_survives_origin_invalidation() {
 }
 
 #[test]
+fn undeclared_first_codec_does_not_consume_receiver_start() {
+    let now = Instant::now();
+    let (mut engine, tracks) = fixture(2, Duration::ZERO, now);
+    let ui = tracks[1].0;
+    let sid = TrackSid::from(SID);
+    engine.ups.get_mut(ui).unwrap().spec.backup_codec_policy = BackupCodecPolicy::Regression;
+    engine.codec_receiver_started(ui, "video/H264", now);
+    let group = &engine.codec_receivers[&sid];
+    assert_eq!(group.find("video/VP9"), Some(ui));
+    assert!(!group.receivers.iter().any(|r| r.started));
+    assert_eq!(group.regressed_target, None);
+    engine.codec_receiver_started(ui, "video/VP9", now);
+    assert_eq!(engine.codec_receivers[&sid].regressed_target, Some(ui));
+}
+
+#[test]
 fn codec_regression_wakes_backup_to_high_then_decays_forced() {
     let now = Instant::now();
     let sid = TrackSid::from(SID);

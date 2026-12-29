@@ -1332,6 +1332,9 @@ impl MediaEngine {
                     && let Some(up) = self.ups.get_mut(ui)
                     && up.kind == rtc_core::model::TrackKind::Video
                 {
+                    if !up.accepts_initial_codec(crate::codecs::mime_of(data.params.spec().codec)) {
+                        return;
+                    }
                     let key = match data.params.spec().codec {
                         str0m::format::Codec::Vp8 => str0m::format::detect_vp8_keyframe(&data.packet.payload),
                         str0m::format::Codec::Vp9 => crate::dd_fallback::vp9_key(&data.packet.payload),

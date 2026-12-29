@@ -230,10 +230,18 @@ impl MediaEngine {
         woken
     }
 
-    pub(crate) fn codec_receiver_started(&mut self, ui: usize, observed_mime: &str, now: Instant) {
+    pub(crate) fn codec_receiver_started(
+        &mut self,
+        ui: usize,
+        observed_mime: &str,
+        now: Instant,
+    ) -> bool {
         let Some(up) = self.ups.get(ui) else {
-            return;
+            return false;
         };
+        if !up.accepts_initial_codec(observed_mime) {
+            return false;
+        }
         let sid = up.sid.clone();
         let policy = up.spec.backup_codec_policy;
         let target = up.spec.codecs.get(1).map(|codec| codec.mime_type.clone());
@@ -292,6 +300,7 @@ impl MediaEngine {
             }
         }
         self.activate_invalid_receivers(&sid, now);
+        true
     }
 
     pub(crate) fn invalidate_codec_receiver(&mut self, ui: usize, now: Instant) {
