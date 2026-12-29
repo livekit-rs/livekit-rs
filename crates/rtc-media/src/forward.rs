@@ -1718,28 +1718,35 @@ impl MediaEngine {
             }
         }
         for di in silence {
-            self.inject_synthetic(di, now, false);
+            // Go writeBlankFrameRTP uses a ticker, unlike the startup loop.
+            // Keep its phase across late polls and skip missed ticks.
+            let Some(d) = self.downs.get(di) else { continue };
+            let Some(due) = d.silence_next.filter(|at| *at <= now) else { continue };
+            let interval = if d.is_video() {
+                Duration::from_millis(33)
+            } else {
+                SILENCE_INTERVAL
+            };
+            let late = now.duration_since(due).as_nanos() % interval.as_nanos();
+            let next = now + (interval - Duration::from_nanos(late as u64));
+            self.inject_synthetic(di, now, Some(next));
             if let Some(d) = self.downs.get_mut(di)
                 && let Some(deadline) = d.close_deadline
                 && d.silence_next.is_none()
             {
-                // Allow the last queued packet to drain before retiring the MID.
-                let interval = if d.is_video() {
-                    Duration::from_millis(33)
-                } else {
-                    SILENCE_INTERVAL
-                };
-                d.close_deadline = Some(deadline.min(now + interval));
+                // Wait one final tick for the queued packet to drain.
+                d.close_deadline = Some(deadline.min(next));
             }
         }
         for di in startup {
-            self.inject_synthetic(di, now, true);
+            self.inject_synthetic(di, now, None);
         }
     }
 
     /// Go sendPaddingOnMute starts Pion tracks even if the publisher has
     /// never sent media. Regular mute flushes use the last forwarded PT.
-    fn inject_synthetic(&mut self, di: usize, now: Instant, startup: bool) {
+    fn inject_synthetic(&mut self, di: usize, now: Instant, next_flush: Option<Instant>) {
+        let startup = next_flush.is_none();
         use str0m::format::Codec;
         let Some(d) = self.downs.get_mut(di) else {
             return;
@@ -1900,7 +1907,7 @@ impl MediaEngine {
         });
         if !startup {
             d.silence_left -= 1;
-            d.silence_next = (d.silence_left > 0).then(|| now + interval);
+            d.silence_next = next_flush.filter(|_| d.silence_left > 0);
         }
         if !self.dirty.contains(&tid) {
             self.dirty.push(tid);

@@ -705,9 +705,9 @@ fn check_mute_packets(
     }
     let gaps: Vec<_> = timestamps.windows(2).map(|p| p[1].wrapping_sub(p[0])).collect();
     if video && fragment.is_none() && expected_frames > 0 {
-        // 10 ms polling rounds the 33 ms timer to 40 ms (3600 ticks).
-        // The first blank starts 301 ticks ahead of the sender schedule.
-        assert_eq!(gaps, [3299, 3600, 3600, 3600, 3600]);
+        // The 33 ms ticker sampled every 10 ms fires at 40/70/100/140/170.
+        // Only the first gap catches up to the expected sender timestamp.
+        assert_eq!(gaps, [3299, 3001, 3001, 3001, 3001]);
     } else {
         assert_eq!(gaps, vec![step as u32 + 1; timestamps.len().saturating_sub(1)]);
     }
