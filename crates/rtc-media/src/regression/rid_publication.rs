@@ -577,35 +577,42 @@ fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: boo
             )
             .marker(marker || padding),
         );
-    for tick in 2000..2300 {
-        let now = start + Duration::from_millis(tick);
-        peer.handle_input(Input::Timeout(now)).unwrap();
-        loop {
-            match peer.poll_output().unwrap() {
-                Output::Transmit(packet) => engine.handle_datagram(Datagram {
-                    transport: tid,
-                    proto: Proto::Udp,
-                    source: peer_addr,
-                    destination: server_addr,
-                    data: &packet.contents,
-                    received_at: now,
-                }),
-                Output::Timeout(_) => break,
-                _ => {}
+    let drive = |ticks: std::ops::Range<u64>,
+                 peer: &mut Rtc,
+                 room: &mut Room,
+                 engine: &mut MediaEngine,
+                 observed: &mut Observed| {
+        for tick in ticks {
+            let now = start + Duration::from_millis(tick);
+            peer.handle_input(Input::Timeout(now)).unwrap();
+            loop {
+                match peer.poll_output().unwrap() {
+                    Output::Transmit(packet) => engine.handle_datagram(Datagram {
+                        transport: tid,
+                        proto: Proto::Udp,
+                        source: peer_addr,
+                        destination: server_addr,
+                        data: &packet.contents,
+                        received_at: now,
+                    }),
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+            engine.handle_timeout(now);
+            engine.run(now);
+            pump(room, engine, observed, now);
+            for (destination, bytes) in packets.0.lock().unwrap().drain(..).collect::<Vec<_>>() {
+                assert_eq!(destination, peer_addr);
+                peer.handle_input(Input::Receive(
+                    now,
+                    Receive::new(Protocol::Udp, server_addr, peer_addr, &bytes).unwrap(),
+                ))
+                .unwrap();
             }
         }
-        engine.handle_timeout(now);
-        engine.run(now);
-        pump(&mut room, &mut engine, &mut observed, now);
-        for (destination, bytes) in packets.0.lock().unwrap().drain(..).collect::<Vec<_>>() {
-            assert_eq!(destination, peer_addr);
-            peer.handle_input(Input::Receive(
-                now,
-                Receive::new(Protocol::Udp, server_addr, peer_addr, &bytes).unwrap(),
-            ))
-            .unwrap();
-        }
-    }
+    };
+    drive(2000..2300, &mut peer, &mut room, &mut engine, &mut observed);
     assert_eq!(observed.registrations, 2, "each RID registers on its first packet");
     if !marker && !padding {
         assert_eq!(observed.starts, 0, "neither RID has completed a frame");
@@ -641,6 +648,29 @@ fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: boo
             "after":after_rebind.iter().map(track_json).collect::<Vec<_>>(),
         })
     );
+    if !marker && !padding {
+        // Complete the pending f frame after two real SDP changes. Its first
+        // fragment is usable only if f remained negotiated throughout.
+        let changed = if late_bind {
+            offer_sdp.replace("a=rid:q ", "a=rid:h ").replace("send q;f", "send h;f")
+        } else {
+            offer_sdp.replace("a=rid:f ", "a=rid:h ").replace("send q;f", "send q;h")
+        };
+        engine.on_remote_description(tid, SdpType::Offer, changed, 2, rebind_at);
+        let expected = if late_bind { ["h", "f"] } else { ["q", "h"] };
+        assert_eq!(engine.transports[&tid].remote_info[&mid].rids, expected);
+        engine.on_remote_description(tid, SdpType::Offer, offer_sdp, 3, rebind_at);
+        assert_eq!(engine.transports[&tid].remote_info[&mid].rids, ["q", "f"]);
+        peer.direct_api()
+            .stream_tx_by_mid(mid, Some("f".into()))
+            .unwrap()
+            .write_rtp(
+                RtpWrite::new(96.into(), 1002.into(), 180_000, rebind_at, vec![0x00, 1, 2, 3])
+                    .marker(true),
+            );
+        drive(2300..2400, &mut peer, &mut room, &mut engine, &mut observed);
+        assert_eq!(observed.starts, usize::from(late_bind));
+    }
     let transports: Vec<_> = engine.transports.keys().copied().collect();
     for transport in transports {
         engine.handle_command(MediaCommand::CloseTransport(transport), rebind_at);

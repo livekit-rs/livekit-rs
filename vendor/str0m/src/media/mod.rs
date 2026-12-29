@@ -791,6 +791,15 @@ impl Media {
     }
 
     pub(crate) fn set_rid_rx(&mut self, rids: Rids) {
+        // Reusing a RID after its removal must not splice a previous
+        // frame into the new encoding. Preserve in-flight sibling frames.
+        self.depayloaders.retain(|(_, rid), _| match rid {
+            Some(rid) => {
+                self.rids_rx.is_specific() && self.rids_rx.contains(*rid)
+                    && rids.is_specific() && rids.contains(*rid)
+            }
+            None => !self.rids_rx.is_specific() && !rids.is_specific(),
+        });
         self.rids_rx = rids;
     }
 
