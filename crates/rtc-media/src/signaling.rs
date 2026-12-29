@@ -856,7 +856,7 @@ impl MediaEngine {
                         && let Some(up) = self.ups.get_mut(ui).filter(|up| !up.stopped_reported)
                     {
                         up.renegotiate_receiver(info.rids.clone(), replaced, now);
-                        remapped.push(ui);
+                        remapped.push((ui, replaced));
                         if rid_change {
                             self.events.push(MediaEvent::PublisherRidsChanged {
                                 participant: participant.clone(),
@@ -892,7 +892,12 @@ impl MediaEngine {
             }
         }
 
-        for ui in remapped {
+        for (ui, replaced) in remapped {
+            // A retained MID can now carry a different receiver. Discard old
+            // reference clocks and retransmissions before selecting a layer.
+            if replaced {
+                self.restart_receiver_subscribers(ui, false);
+            }
             self.refresh_down_layers(ui, now);
         }
 
@@ -2101,6 +2106,23 @@ impl MediaEngine {
         });
     }
 
+    fn restart_receiver_subscribers(&mut self, ui: usize, codec_changed: bool) {
+        let Some(u) = self.ups.get(ui) else { return };
+        for di in &u.subscribers {
+            if let Some(down) = self.downs.get_mut(*di) {
+                down.restart_receiver();
+                if codec_changed {
+                    down.sender_pt = None;
+                }
+                down.av1 = Default::default();
+                down.av1_packet_selector.restart();
+                down.av1_packet_sequences = Default::default();
+                down.dd_fallback = Default::default();
+                crate::receiver_traffic::flush_receiver_history(&mut self.transports, down);
+            }
+        }
+    }
+
     pub(crate) fn bind_track(
         &mut self,
         tid: TransportId,
@@ -2191,19 +2213,7 @@ impl MediaEngine {
                 let receiver_changed = old_key != (tid, mid) || codec_changed;
                 u.rebind_source(tid, mid, rids, &mime, spec, now);
                 if receiver_changed {
-                    for di in &u.subscribers {
-                        if let Some(down) = self.downs.get_mut(*di) {
-                            down.restart_receiver();
-                            if codec_changed {
-                                down.sender_pt = None;
-                            }
-                            down.av1 = Default::default();
-                            down.av1_packet_selector.restart();
-                            down.av1_packet_sequences = Default::default();
-                            down.dd_fallback = Default::default();
-                            crate::receiver_traffic::flush_receiver_history(&mut self.transports, down);
-                        }
-                    }
+                    self.restart_receiver_subscribers(ui, codec_changed);
                 }
                 if old_key != (tid, mid) && self.up_by_mid.get(&old_key) == Some(&ui) {
                     self.up_by_mid.remove(&old_key);

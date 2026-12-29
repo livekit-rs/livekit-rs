@@ -973,18 +973,40 @@ fn check_primary_reoffer(bound: bool) {
     };
     let receiver = bound.then(|| {
         engine.bind_track(tid, &mid.to_string(), TrackSid::from("TR_source"), now);
+        use rtc_core::{media_api::{DownTrackSpec, MediaCommand}, model::TrackSettings};
+        let sid = TrackSid::from("TR_source");
+        engine.handle_command(
+            MediaCommand::Subscribe(DownTrackSpec {
+                subscriber: "PA_test".into(),
+                publisher: "PA_test".into(),
+                track_sid: sid.clone(),
+                stream_id: "primary".into(),
+                settings: TrackSettings::default(),
+                adaptive_stream: false,
+            }),
+            now,
+        );
+        let di = engine.down_by_key[&("PA_test".into(), sid)];
+        let down = engine.downs.get_mut(di).unwrap();
+        down.observe_reference_layer(0);
+        down.observe_reference_report(0);
+        down.current = 0;
         let ui = engine.up_by_mid[&(tid, mid)];
         let up = engine.ups.get_mut(ui).unwrap();
         up.started = true;
         assert!(up.pli_allowed(0, &throttle, now).is_some());
-        (ui, up.bitrate_observation().generation)
+        (ui, di, up.bitrate_observation().generation)
     });
     offer(&mut engine, &mut peer, tid, now, |api| {
         api.add_channel("unchanged".into());
     });
     assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
-    if let Some((ui, generation)) = receiver {
+    if let Some((ui, di, generation)) = receiver {
         let up = engine.ups.get_mut(ui).unwrap();
+        assert_eq!(
+            engine.downs.get(di).unwrap().reference_state(),
+            (Some(0), [true, false, false])
+        );
         assert!(up.started);
         assert!(up.pli_allowed(0, &throttle, now).is_none());
         assert_eq!(up.bitrate_observation().generation, generation);
@@ -1000,8 +1022,11 @@ fn check_primary_reoffer(bound: bool) {
     assert_eq!(info.msid_track_id, "same-cid");
     assert_eq!(info.primary_ssrcs.as_deref(), Some(&[*new][..]));
     assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
-    if let Some((ui, generation)) = receiver {
+    if let Some((ui, di, generation)) = receiver {
         let up = engine.ups.get_mut(ui).unwrap();
+        let down = engine.downs.get(di).unwrap();
+        assert_eq!(down.reference_state(), (None, [false; 3]));
+        assert_eq!(down.current, -1);
         assert!(!up.started);
         assert!(up.pli_allowed(0, &throttle, now).is_some());
         assert_ne!(up.bitrate_observation().generation, generation);
