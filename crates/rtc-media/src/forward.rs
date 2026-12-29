@@ -1672,8 +1672,7 @@ impl MediaEngine {
         let mut wire_pt = pt;
         match params.spec().codec {
             _ if d.is_video() && startup => {}
-            Codec::Vp8 => payload = d.vp8_blank_frame(),
-            Codec::H264 => payload.extend_from_slice(crate::blank::H264_STAP_A),
+            Codec::Vp8 | Codec::H264 => {}
             Codec::PCMU => payload.resize(160, 0xff),
             Codec::PCMA => payload.resize(160, 0xd5),
             Codec::Opus => {
@@ -1691,13 +1690,38 @@ impl MediaEngine {
             }
             _ => return,
         }
-        if !payload.is_empty() && d.encrypted && payload.len() + self.cfg.sif_trailer.len() <= 1000 {
-            payload.extend_from_slice(&self.cfg.sif_trailer);
-        }
         let mut direct = t.rtc.direct_api();
         let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
             return;
         };
+        let trailer = &self.cfg.sif_trailer;
+        let encrypted = d.encrypted;
+        let append_trailer = |bytes: &mut Vec<u8>| {
+            if encrypted && !bytes.is_empty() && bytes.len() + trailer.len() <= 1000 {
+                bytes.extend_from_slice(trailer);
+            }
+        };
+        if d.is_video() && !startup {
+            let mut blank = |new_picture| match params.spec().codec {
+                Codec::Vp8 => d.vp8_blank_frame(new_picture),
+                Codec::H264 => crate::blank::H264_STAP_A.to_vec(),
+                _ => unreachable!("only VP8 and H264 send blank video frames"),
+            };
+            // Go GetSnTsForBlankFrames closes an interrupted picture at its
+            // original timestamp before starting the six independent keyframes.
+            if let Some(time) = stream.unfinished_frame_timestamp() {
+                let mut end = blank(false);
+                append_trailer(&mut end);
+                let seq = stream.next_seq_no();
+                stream.write_rtp(
+                    str0m::rtp::RtpWrite::new(pt, seq, time, now, end)
+                        .marker(true)
+                        .nackable(false),
+                );
+            }
+            payload = blank(true);
+        }
+        append_trailer(&mut payload);
         let interval = if d.is_video() {
             Duration::from_millis(if startup { 100 } else { 33 })
         } else {

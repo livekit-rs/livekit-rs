@@ -188,6 +188,7 @@ pub struct StreamTx {
     /// Last written media + wallclock time.
     rtp_and_wallclock: Option<(u32, Instant)>,
     last_rtp_write_seq: Option<SeqNo>,
+    unfinished_timestamp: Option<u32>,
 
     /// Queue of packets to send.
     ///
@@ -448,6 +449,7 @@ impl StreamTx {
             last_used: already_happened(),
             rtp_and_wallclock: None,
             last_rtp_write_seq: None,
+            unfinished_timestamp: None,
             send_queue: SendQueue::new(),
             queue_info: None,
             unpaced: None,
@@ -769,6 +771,9 @@ impl StreamTx {
         if self.last_rtp_write_seq.is_none_or(|last| seq_no >= last) {
             self.rtp_and_wallclock = Some((time, wallclock));
             self.last_rtp_write_seq = Some(seq_no);
+            if !padding_only && !payload.is_empty() {
+                self.unfinished_timestamp = (!marker).then_some(time);
+            }
         }
         let seq_no = wire_seq;
         let header = RtpHeader {
@@ -1995,7 +2000,14 @@ impl StreamTx {
         self.clear_retransmissions();
     }
 
+    /// Timestamp of an unfinished primary frame, including queued writes.
+    /// A late repair or padding packet cannot change the current frame boundary.
+    pub fn unfinished_frame_timestamp(&self) -> Option<u32> {
+        self.unfinished_timestamp
+    }
+
     pub(crate) fn reset_buffers(&mut self) {
+        self.unfinished_timestamp = None;
         self.primary_gaps.clear();
         self.send_queue.clear();
         self.queue_info = None;

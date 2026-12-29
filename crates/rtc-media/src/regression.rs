@@ -316,6 +316,17 @@ enum CloseAction {
     None,
     Unsubscribe,
     Unpublish,
+    MidFrame,
+}
+
+#[test]
+fn close_wire_mid_frame() {
+    for (mime, pt, blank) in [
+        ("video/VP8", 96, crate::blank::VP8),
+        ("video/H264", 108, crate::blank::H264_STAP_A),
+    ] {
+        check_mute_packets(mime, pt, blank, true, 7, false, CloseAction::MidFrame);
+    }
 }
 
 #[test]
@@ -439,6 +450,7 @@ fn check_mute_packets(
         .unwrap()
         .spec
         .fire_track_by_rtp = startup || subscriber_mute;
+    let mut fragment: Option<(u16, u32)> = None;
     let mut removed = 0;
     let mut sent = 0;
     let mut muted = false;
@@ -512,6 +524,16 @@ fn check_mute_packets(
                         } else if payload.last() != Some(&17) {
                             assert!(header.marker && !header.has_padding);
                             if video {
+                                if let Some((seq, ts)) = fragment {
+                                    assert_eq!(
+                                        header.sequence_number,
+                                        seq.wrapping_add(1 + timestamps.len() as u16)
+                                    );
+                                    assert_eq!(
+                                        header.timestamp,
+                                        ts.wrapping_add(timestamps.len() as u32 * 3000)
+                                    );
+                                }
                                 assert!(payload.ends_with(silence));
                                 assert_eq!(payload[0] & 0x1f, if output == 108 { 0x18 } else { 0x10 });
                             } else {
@@ -542,6 +564,27 @@ fn check_mute_packets(
             assert!(down.startup_next.is_none());
         }
         if sent >= 4 && !muted {
+            if close == CloseAction::MidFrame {
+                // Interrupt the outgoing sender between two fragments.
+                let di = engine.down_by_key[&("PA_test".into(), track.clone())];
+                let down = engine.downs.get_mut(di).unwrap();
+                let mid = down.mid.unwrap();
+                let pt = down.last_pt.unwrap().1;
+                let ts = down.out_time(MediaTime::new(90_000, Frequency::NINETY_KHZ), now);
+                let mut direct = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+                let stream = direct.stream_tx_by_mid(mid, None).unwrap();
+                let seq = stream.next_seq_no();
+                let payload = if output == 108 {
+                    vec![0x7c, 0x85, 17]
+                } else {
+                    vec![0x10, 1, 17]
+                };
+                stream.write_rtp(
+                    str0m::rtp::RtpWrite::new(pt, seq, ts.numer() as u32, now, payload)
+                        .marker(false),
+                );
+                fragment = Some((*seq as u16, ts.numer() as u32));
+            }
             if close == CloseAction::Unpublish {
                 let old = engine.up_by_sid[&track];
                 engine.handle_command(

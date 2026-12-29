@@ -1451,7 +1451,7 @@ impl DownTrack {
         Some(MediaTime::new(numer, last.freq))
     }
 
-    pub(crate) fn vp8_blank_frame(&mut self) -> Vec<u8> {
+    pub(crate) fn vp8_blank_frame(&mut self, new_picture: bool) -> Vec<u8> {
         let ids = &mut self.vp8_ids;
         let mut payload = Vec::with_capacity(6 + crate::blank::VP8.len());
         let flags = (u8::from(ids.picture.used) << 7)
@@ -1463,7 +1463,11 @@ impl DownTrack {
             payload.push(flags);
         }
         let next = |counter: &mut Vp8Counter, mask: u16| {
-            let id = (counter.last.unwrap_or_default() + 1) & mask;
+            let last = counter.last.unwrap_or_default();
+            if !new_picture {
+                return last;
+            }
+            let id = (last + 1) & mask;
             counter.last = Some(id);
             counter.offset = counter.offset.wrapping_sub(1);
             id
