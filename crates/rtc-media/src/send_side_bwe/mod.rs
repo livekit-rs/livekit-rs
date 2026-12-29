@@ -595,6 +595,8 @@ impl SendSideBwe {
     }
 
     pub(crate) fn unbind_feedback(&mut self, mid: Mid) {
+        // The probe grant belongs to the old downtrack, not the reusable MID.
+        self.media_targets.remove(&mid);
         self.media_ssrcs.retain(|_, owner| *owner != mid);
     }
 
@@ -1699,9 +1701,20 @@ mod tests {
             spatial: 0,
             temporal: 0,
         }];
+        let mid = demands[0].mid;
+        bwe.bind_feedback(mid, 42, Some(43));
         let step = bwe.media_caps(&demands, &base, true, false, at);
         assert_eq!(step[0].temporal, 1);
         assert_eq!(bwe.media_caps(&demands, &base, true, false, at), step);
+        // A replacement downtrack can reuse the m-line before the next ping.
+        let other = str0m::media::Mid::new();
+        bwe.media_targets.insert(other, step[0]);
+        bwe.unbind_feedback(mid);
+        assert_eq!(bwe.media_targets.get(&other), Some(&step[0]));
+        bwe.bind_feedback(mid, 44, Some(45));
+        assert_eq!(bwe.media_caps(&demands, &base, true, false, at), base);
+
+        bwe.media_targets.insert(mid, step[0]);
         bwe.clear_media_boosts();
         assert_eq!(bwe.media_caps(&demands, &base, true, false, at), base);
     }
