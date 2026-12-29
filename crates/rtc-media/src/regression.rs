@@ -11533,6 +11533,30 @@ fn three_layer_srtp_quality_and_padding(
                 .request_padding_burst(2048, Duration::from_millis(100), now, None)
                 .expect("actual negotiated RTX padding source");
         }
+        if primary_padding && tick == 1720 {
+            // Go WritePaddingRTP checks subscriber mute only. The publisher
+            // can stop sending while this established stream carries probes.
+            engine.downs.get_mut(di).unwrap().sub_muted = true;
+            engine.allocate_transport(sub_tid, now);
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            assert_eq!(
+                rtc.direct_api().request_receiver_probe(
+                    826,
+                    Duration::from_millis(100),
+                    now,
+                    None,
+                ),
+                Err(str0m::PaddingRequestError::NoSource)
+            );
+            let down = engine.downs.get_mut(di).unwrap();
+            down.sub_muted = false;
+            down.pub_muted = true;
+            engine.allocate_transport(sub_tid, now);
+        }
+        if primary_padding && tick == 1721 {
+            engine.downs.get_mut(di).unwrap().pub_muted = false;
+            engine.allocate_transport(sub_tid, now);
+        }
         if independent_padding && tick == 1720 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             // One byte above three estimated 275-byte padding packets.

@@ -2644,7 +2644,9 @@ impl MediaEngine {
                     .is_some_and(|up| up.unmanaged_screenshare());
             if let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None) {
                 stream.set_bwe_participating(!(disable_unmanaged_estimation && unmanaged));
-                stream.set_primary_padding_muted(down.sub_muted || down.pub_muted);
+                // Go WritePaddingRTP checks Forwarder.IsMuted (subscriber).
+                // Publisher silence still permits probes on an established MID.
+                stream.set_primary_padding_muted(down.sub_muted);
             }
         }
         let video: Vec<usize> = downs
