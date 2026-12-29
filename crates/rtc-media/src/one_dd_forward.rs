@@ -328,6 +328,7 @@ impl MediaEngine {
                     false,
                     sizes,
                     one_shot,
+                    now,
                 );
             }
             // The independent Go tracker charges the complete logical RTP packet.

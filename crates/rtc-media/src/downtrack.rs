@@ -390,7 +390,7 @@ impl DownTrack {
         replacement.subscriber_temporal_limit(up);
         replacement
             .scorer
-            .set_muted(replacement.pub_muted || replacement.sub_muted);
+            .set_muted(replacement.pub_muted || replacement.sub_muted, now);
         *self = replacement;
     }
 
@@ -1550,7 +1550,7 @@ impl DownTrack {
             }
         }
         self.update_audio_silence(muted, now);
-        self.scorer.set_muted(muted || self.sub_muted);
+        self.scorer.set_muted(muted || self.sub_muted, now);
     }
 
     /// Keep Go's layer-lock requester running even if no more RTP arrives.

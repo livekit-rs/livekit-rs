@@ -1945,6 +1945,7 @@ fn media_resize_refreshes_pending_settings_on_other_codecs() {
         false,
         &[(640, 360)],
         false,
+        now,
     );
     assert!(events.is_empty());
     changes.apply(&mut engine, source, now, false);

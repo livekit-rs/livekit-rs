@@ -52,6 +52,7 @@ pub(crate) struct Scorer {
     layer_samples: u32,
     last_packet_at: Option<Instant>,
     last_rtcp_at: Option<Instant>,
+    unmuted_at: Option<Instant>,
     muted: bool,
     paused: bool,
 }
@@ -73,6 +74,7 @@ impl Scorer {
             layer_samples: 0,
             last_packet_at: None,
             last_rtcp_at: None,
+            unmuted_at: None,
             muted: false,
             paused: false,
         }
@@ -106,7 +108,10 @@ impl Scorer {
         self.layer_samples += 1;
     }
 
-    pub(crate) fn set_muted(&mut self, muted: bool) {
+    pub(crate) fn set_muted(&mut self, muted: bool, now: Instant) {
+        if self.muted && !muted {
+            self.unmuted_at = Some(now);
+        }
         if muted && !self.muted && self.score > LOST_SCORE {
             // On mute the score jumps to max unless LOST.
             self.score = MAX_SCORE;
@@ -116,10 +121,12 @@ impl Scorer {
 
     /// Bandwidth pause: POOR immediately (scorer.go:342-355).
     pub(crate) fn set_paused(&mut self, paused: bool) {
-        self.paused = paused;
-        if paused {
+        if paused && !self.paused {
+            self.layer_distance_sum = 0.0;
+            self.layer_samples = 0;
             self.score = MIN_SCORE;
         }
+        self.paused = paused;
     }
 
     // Go getAdjustedPacketLossWeight: learn the usual active rate without
@@ -172,11 +179,13 @@ impl Scorer {
         let dist_sum = std::mem::take(&mut self.layer_distance_sum);
         let dist_n = std::mem::take(&mut self.layer_samples);
         self.sampled = false;
-        if self.muted {
-            return self.score;
-        }
-        if self.paused {
-            self.score = MIN_SCORE;
+        // Go requires more than half a window of unmuted media.
+        if self.muted
+            || self.paused
+            || self
+                .unmuted_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= duration / 2)
+        {
             return self.score;
         }
         let weight = self.adjusted_weight(packets, duration, now);
@@ -346,12 +355,40 @@ mod tests {
     }
 
     #[test]
+    fn unmute_requires_more_than_half_a_window() {
+        let t = Instant::now();
+        for (ms, skipped) in [(2500, true), (2499, false)] {
+            let mut s = Scorer::new("video/VP8");
+            s.set_muted(true, t);
+            s.set_muted(false, t + Duration::from_millis(ms));
+            s.add_sample(0, None, t + QUALITY_WINDOW);
+            assert_eq!(s.update(t + QUALITY_WINDOW) == MAX_SCORE, skipped);
+            s.add_sample(0, None, t + 2 * QUALITY_WINDOW);
+            assert_eq!(s.update(t + 2 * QUALITY_WINDOW), POOR_SCORE);
+        }
+    }
+
+    #[test]
+    fn pause_discards_previous_layer_deficit() {
+        let mut s = Scorer::new("video/VP8");
+        let t = Instant::now();
+        s.add_layer_distance(3);
+        s.set_paused(true);
+        s.set_paused(false);
+        s.add_sample(100, Some(0.0), t);
+        assert_eq!(
+            s.update(t),
+            MIN_SCORE + INCREASE_FACTOR * (MAX_SCORE - MIN_SCORE)
+        );
+    }
+
+    #[test]
     fn mute_skips_updates() {
         let t0 = Instant::now();
         let mut s = Scorer::new("audio/opus");
         s.add_sample(100, Some(0.5), t0);
         s.update(t0);
-        s.set_muted(true);
+        s.set_muted(true, t0);
         assert_eq!(s.update(t0 + QUALITY_WINDOW), MAX_SCORE);
     }
 

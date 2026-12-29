@@ -235,6 +235,7 @@ impl MediaEngine {
                     multiple,
                     sizes,
                     transports.get(&tid).is_some_and(|t| t.spec.one_shot),
+                    now,
                 );
             }
             let before_active_dd = up.active_vp9_dd_layers();

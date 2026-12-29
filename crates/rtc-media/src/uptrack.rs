@@ -291,7 +291,7 @@ impl UpTrack {
             ));
         }
         t.rebuild_layers(now);
-        t.scorer.set_muted(t.muted);
+        t.scorer.set_muted(t.muted, now);
         t
     }
 

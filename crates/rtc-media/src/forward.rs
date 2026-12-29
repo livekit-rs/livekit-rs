@@ -141,7 +141,7 @@ impl LayerChanges {
                 let Some(up) = engine.ups.get(receiver.up).filter(|up| up.sid == source.sid) else {
                     continue;
                 };
-                let changes = MediaEngine::refresh_subscriber_limits(up, &mut engine.downs);
+                let changes = MediaEngine::refresh_subscriber_limits(up, &mut engine.downs, now);
                 self.refreshed.extend(changes.refreshed);
                 self.transports.extend(changes.transports);
                 if changes.changed {
@@ -201,7 +201,7 @@ impl MediaEngine {
         d.pub_muted = up.muted;
         d.apply_settings_layers(up);
         d.subscriber_temporal_limit(up);
-        d.scorer.set_muted(d.pub_muted || d.sub_muted);
+        d.scorer.set_muted(d.pub_muted || d.sub_muted, now);
         let di = self.downs.insert(d);
         self.down_by_key.insert(key, di);
         if let Some(d) = self.downs.get(di) {
@@ -395,7 +395,7 @@ impl MediaEngine {
             }
             mute_changed |= up.muted != spec.muted;
             up.update_spec(spec.clone(), now);
-            let changes = Self::refresh_subscriber_limits(up, &mut self.downs);
+            let changes = Self::refresh_subscriber_limits(up, &mut self.downs, now);
             if changes.changed || Some(ui) == primary {
                 refresh.push(ui);
             }
@@ -448,7 +448,7 @@ impl MediaEngine {
             up.spec.muted = muted;
             up.reset_stream_trackers();
             up.set_dd_bitrate_muted(muted, now);
-            up.scorer.set_muted(muted);
+            up.scorer.set_muted(muted, now);
             if let Some(dynacast) = up.dynacast.as_mut() {
                 dynacast.set_muted(muted);
             }
@@ -594,7 +594,7 @@ impl MediaEngine {
                 cap = d.subscriber_temporal_limit,
                 "subscriber temporal cap applied"
             );
-            d.scorer.set_muted(d.sub_muted || d.pub_muted);
+            d.scorer.set_muted(d.sub_muted || d.pub_muted, now);
             (d.up, allocation_tid)
         };
         if let Some(tid) = allocation_tid {
@@ -687,6 +687,7 @@ impl MediaEngine {
         multiple: bool,
         sizes: &[(u32, u32)],
         one_shot: bool,
+        now: Instant,
     ) -> LayerChanges {
         let Some(sizes) = up.media_sizes.observe(&up.mime, spatial, multiple, sizes) else {
             return LayerChanges::default();
@@ -700,13 +701,14 @@ impl MediaEngine {
         }
         LayerChanges {
             video_size_changed: true,
-            ..Self::refresh_subscriber_limits(up, downs)
+            ..Self::refresh_subscriber_limits(up, downs, now)
         }
     }
 
     pub(crate) fn refresh_subscriber_limits(
         up: &UpTrack,
         downs: &mut crate::slab::Slab<DownTrack>,
+        now: Instant,
     ) -> LayerChanges {
         let mut changes = LayerChanges::default();
         for &di in &up.subscribers {
@@ -719,7 +721,7 @@ impl MediaEngine {
                 d.apply_settings_layers(up);
                 d.subscriber_temporal_limit(up);
                 if previous.0 != d.sub_muted {
-                    d.scorer.set_muted(d.sub_muted || d.pub_muted);
+                    d.scorer.set_muted(d.sub_muted || d.pub_muted, now);
                 }
                 if previous != (d.sub_muted, d.max_spatial, d.subscriber_temporal_limit) {
                     changes.changed = true;
@@ -738,7 +740,7 @@ impl MediaEngine {
     pub(crate) fn refresh_down_layers(&mut self, ui: usize, now: Instant) {
         let Self { ups, downs, .. } = self;
         let Some(up) = ups.get(ui) else { return };
-        Self::refresh_subscriber_limits(up, downs).apply(self, ui, now, true);
+        Self::refresh_subscriber_limits(up, downs, now).apply(self, ui, now, true);
     }
 
     // ------------------------------------------------------------------
@@ -952,7 +954,7 @@ impl MediaEngine {
                     let multiple =
                         crate::video_dimensions::multiple_spatial_layers(&up.spec.codecs, &up.mime);
                     limits = Self::observe_video_sizes(
-                        up, downs, events, spatial, multiple, &sizes, one_shot,
+                        up, downs, events, spatial, multiple, &sizes, one_shot, now,
                     );
                 }
             }
