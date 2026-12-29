@@ -239,6 +239,9 @@ pub(crate) struct DownTrack {
     ts_offset: i64,
     last_out: Option<OutClock>,
     startup_origin: Option<OutClock>,
+    // Translation from the first publisher layer to this sender's RTP clock.
+    // Unlike ts_offset, it must survive switches to other RIDs.
+    reference_offset: Option<u32>,
     resync: bool,
     pub last_pt: Option<(Pt, Pt)>,
     pub codec_failed: bool,
@@ -350,6 +353,7 @@ impl DownTrack {
             ts_offset: 0,
             last_out: None,
             startup_origin: None,
+            reference_offset: None,
             resync: true,
             last_pt: None,
             codec_failed: false,
@@ -546,6 +550,7 @@ impl DownTrack {
         self.stop_forwarding();
         self.target = INVALID_SPATIAL;
         self.reference_spatial = None;
+        self.reference_offset = None;
         self.reference_reports = [false; 3];
         self.last_pt = None;
         self.one_dd.restart_receiver();
@@ -648,7 +653,14 @@ impl DownTrack {
         let Some(last) = self.last_out else {
             return true;
         };
-        let delta = mapped.map_or(0, |mapped| mapped.wrapping_sub(last.numer as u32) as i32);
+        // Apply the offset modulo 2^32 before recovering the signed distance
+        // from the last output (Go processSourceSwitch). With incomplete SRs
+        // the fallback timestamp is already on the outgoing clock.
+        let delta = mapped.map_or(0, |mapped| {
+            mapped
+                .wrapping_add(self.reference_offset.unwrap_or(0))
+                .wrapping_sub(last.numer as u32) as i32
+        });
         if i64::from(delta) < -(i64::from(last.freq.get()) / 20) {
             return false;
         }
@@ -1297,6 +1309,9 @@ impl DownTrack {
     /// Like Go RTPStats.IsActive, real media ends startup for this sender
     /// even when a later source restart invalidates the payload-type cache.
     pub(crate) fn media_started(&mut self) {
+        if self.is_video() {
+            self.reference_offset.get_or_insert(self.ts_offset as u32);
+        }
         self.startup_origin = None;
         if self.startup_next.take().is_some() {
             self.startup_left = Some(0);
@@ -1321,6 +1336,7 @@ impl DownTrack {
     pub(crate) fn reset_sender_clock(&mut self) {
         self.last_out = None;
         self.startup_origin = None;
+        self.reference_offset = None;
         self.ts_offset = 0;
         self.resync = true;
     }
@@ -2632,6 +2648,43 @@ mod tests {
         d.media_started();
         let next = d.out_time(MediaTime::new(15345, f), start + Duration::from_millis(240));
         assert_eq!(next.numer(), first.numer() + 3000);
+    }
+
+    #[test]
+    fn reference_switch_preserves_dummy_offset_across_wrap_and_receiver_restart() {
+        let start = Instant::now();
+        let time = |ticks| MediaTime::new(ticks, Frequency::NINETY_KHZ);
+        let mut d = video(start);
+        d.startup_time(Frequency::NINETY_KHZ, start);
+        for (i, base) in [0xf000_0000u64, 0x2000_0000].into_iter().enumerate() {
+            let now = start + Duration::from_secs(i as u64 * 3601);
+            if i != 0 {
+                d.restart_receiver();
+            }
+            let low = d.out_time(time(base), now);
+            d.media_started();
+            // A second RID has an unrelated clock, mapped by the two SRs
+            // to the reference layer exactly one frame later.
+            let high = time(90000);
+            assert!(d.rebase_one_dd_clock(high, Some(base as u32 + 3000)));
+            let switched = d.out_original_packet_time(high, now, false);
+            assert_eq!(switched.numer(), low.numer() + 3000);
+            d.media_started();
+            let elapsed = 3600 * 90000;
+            let later = now + Duration::from_secs(3600);
+            d.out_time(time(90000 + elapsed - 3000), later);
+            let back = time(base + elapsed + 3000);
+            assert!(d.rebase_one_dd_clock(back, Some(back.numer() as u32)));
+            assert_eq!(
+                d.out_time(back, later).numer(),
+                low.numer() + elapsed + 3000
+            );
+            assert!(d.rebase_one_dd_clock(high, None));
+            assert_eq!(
+                d.out_time(high, later).numer(),
+                low.numer() + elapsed + 3001
+            );
+        }
     }
 
     #[test]
