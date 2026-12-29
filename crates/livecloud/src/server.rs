@@ -319,6 +319,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     let allocation_selector = allocation_selector_config(&loaded);
     let cfg = Arc::new(loaded.server);
     logging::init(&cfg.logging);
+    lk_compat::signal::prepare_user_agent_parser();
     // SPEC-0074 C16: mirror upstream `cmd/server/main.go:253` — install the
     // global OTLP/Jaeger tracer provider before the rest of startup when
     // `trace.jaeger_url` is set. It emits no startup line, so the server runs

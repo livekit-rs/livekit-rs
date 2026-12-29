@@ -10,6 +10,7 @@ mod remote;
 pub(crate) mod session;
 mod start;
 pub(crate) mod uaparse;
+pub use uaparse::prepare_user_agent_parser;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

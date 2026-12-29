@@ -98,13 +98,29 @@ pub(super) fn labels(ua: &str) -> Labels {
     slot.get_or_init(|| parse_labels(ua)).clone()
 }
 
-fn parse_labels(ua: &str) -> Labels {
+fn tables() -> &'static [Vec<Group>; 3] {
     static TABLES: OnceLock<[Vec<Group>; 3]> = OnceLock::new();
-    let [browsers, systems, devices] = TABLES.get_or_init(|| {
+    TABLES.get_or_init(|| {
         let data: [Vec<Vec<String>>; 3] =
             serde_json::from_str(include_str!("ua_rules.json")).expect("UA tables");
-        data.map(compile)
-    });
+        let [browsers, systems, devices] = data;
+        std::thread::scope(|scope| {
+            let browsers = scope.spawn(|| compile(browsers));
+            let systems = scope.spawn(|| compile(systems));
+            let devices = compile(devices);
+            [browsers.join().unwrap(), systems.join().unwrap(), devices]
+        })
+    })
+}
+
+/// Compile the shared filters before admission. The SDK uses connection setup
+/// time to seed video bitrate, so first-join compilation can suppress simulcast.
+pub fn prepare_user_agent_parser() {
+    tables();
+}
+
+fn parse_labels(ua: &str) -> Labels {
+    let [browsers, systems, devices] = tables();
     let (browser, version) = parse(browsers, ua, false);
     let (os, os_version) = parse(systems, ua, false);
     let (mut device, model) = parse(devices, ua, true);
