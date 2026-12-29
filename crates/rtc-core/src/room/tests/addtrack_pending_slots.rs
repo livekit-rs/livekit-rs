@@ -193,3 +193,54 @@ fn unknown_sid_is_refused_without_inventing_message_text() {
     // (`lk-compat/src/signal/encode.rs` caches the raw request), so the pair test is what grades it;
     // the legs here hold the reason, the empty message and the request id.
 }
+
+#[test]
+fn published_cid_replacements_share_one_pending_slot_and_promote_at_capacity() {
+    for cid in ["live", "sdp-alias"] {
+        let (mut room, sid, generation) = connected_publisher();
+        let now = Instant::now();
+        declare(&mut room, &sid, generation, "live", now);
+        room.media_arrives(
+            RemoteMedia {
+                receiver_ssrc: None,
+                registration: crate::media_api::PublicationRegistration::Pending,
+                participant: sid.clone(),
+                transport: room.participants[&sid].primary,
+                mid: "1".into(),
+                kind: TrackKind::Video,
+                msid_track_id: "sdp-alias".into(),
+                rids: vec![],
+                mime_type: "video/VP8".into(),
+            },
+            now,
+        );
+        room.take_effects();
+        let track = room.participants[&sid].info.tracks[0].sid.clone();
+        for _ in 0..MAX_QUEUED_PER_CID {
+            let events = declare(&mut room, &sid, generation, cid, now);
+            assert_eq!(
+                refusal(&events),
+                [(RequestOutcome::Queued, String::new(), 0)]
+            );
+        }
+        let over = declare(&mut room, &sid, generation, cid, now);
+        assert_eq!(
+            refusal(&over),
+            [(RequestOutcome::LimitExceeded, QUEUE_MSG.into(), 0)]
+        );
+        for i in 1..MAX_PENDING_TRACKS {
+            let cid = format!("other-{i}");
+            assert_eq!(
+                accepted(&declare(&mut room, &sid, generation, &cid, now)),
+                [cid]
+            );
+        }
+        let full = declare(&mut room, &sid, generation, "overflow", now);
+        assert_eq!(
+            refusal(&full),
+            [(RequestOutcome::LimitExceeded, PENDING_MSG.into(), 0)]
+        );
+        room.unpublish_track(&sid, &track, false, TrackClose::Announce, now);
+        assert_eq!(accepted(&signals_to(&room.take_effects(), &sid)), [cid]);
+    }
+}

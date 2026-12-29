@@ -140,15 +140,18 @@ impl Room {
         // a publish without any signal the server acts on; both engines default
         // `reconnect_on_publication_error` to false, so without the reclaim a participant that reaches
         // the cap is locked out of publishing for the rest of the peer connection.
-        let pending_count = self.reclaim_at_pending_cap(sid, now);
-        if pending_count >= MAX_PENDING_TRACKS {
-            return reject(
-                self,
-                RequestOutcome::LimitExceeded,
-                format!(
-                    "too many pending tracks, rejecting new track, numPendingTracks: {pending_count}"
-                ),
-            );
+        // Promotion consumes the slot already reserved by the queued CID.
+        if count_attempt {
+            let pending_count = self.reclaim_at_pending_cap(sid, now);
+            if pending_count >= MAX_PENDING_TRACKS {
+                return reject(
+                    self,
+                    RequestOutcome::LimitExceeded,
+                    format!(
+                        "too many pending tracks, rejecting new track, numPendingTracks: {pending_count}"
+                    ),
+                );
+            }
         }
 
         let (pending_for_cid, cid_busy, queued_for_cid) = {
@@ -164,12 +167,10 @@ impl Room {
             )
         };
         if cid_busy {
-            // `setTrackID` (participant.go:3890-3921) gives every AddTrack for one cid the same SID, so
-            // the pending declaration counts as the group's first entry and the source rejects at
-            // cMaxPendingQueuedTracks = 3, i.e. after two queued entries. A cid held only by a
-            // published track starts a fresh group and is never refused here.
+            // Go keeps up to three pending trackInfos per CID. An open
+            // publication is no longer pending, but its replacements are.
             let group = queued_for_cid + usize::from(pending_for_cid);
-            if pending_for_cid && group >= MAX_QUEUED_PER_CID {
+            if group >= MAX_QUEUED_PER_CID {
                 return reject(
                     self,
                     RequestOutcome::LimitExceeded,
@@ -741,11 +742,24 @@ impl Room {
     /// Returns the pending count afterwards, which is what the refusal's message reports.
     fn reclaim_at_pending_cap(&mut self, sid: &ParticipantSid, now: Instant) -> usize {
         let count = |p: &super::participant::Participant| {
-            p.pending.len()
-                + p.deferred_publications
-                    .iter()
-                    .filter(|d| d.needs_rtp)
-                    .count()
+            // Go counts keys in pendingTracks. A queued replacement behind
+            // a live track owns a slot even before it can be announced.
+            p.pending
+                .iter()
+                .map(|t| &t.request.cid)
+                .chain(
+                    p.deferred_publications
+                        .iter()
+                        .filter(|d| d.needs_rtp)
+                        .map(|d| &d.pending.request.cid),
+                )
+                .chain(
+                    p.queued
+                        .iter()
+                        .filter_map(|(cid, q)| (!q.is_empty()).then_some(cid)),
+                )
+                .collect::<std::collections::HashSet<_>>()
+                .len()
         };
         let pending_count = self.participants.get(sid).map_or(0, count);
         if pending_count < MAX_PENDING_TRACKS {
@@ -1014,7 +1028,7 @@ impl Room {
         route: TrackClose,
         now: Instant,
     ) {
-        let (track, supports_unpublish, cid) = {
+        let (track, supports_unpublish) = {
             let Some(p) = self.participants.get_mut(sid) else {
                 return;
             };
@@ -1026,12 +1040,7 @@ impl Room {
             // SetPermission is the explicit path that may recompute it false.
             p.track_subscribed_sent.remove(track_sid);
             p.mark_dirty();
-            let cid = track
-                .codecs
-                .first()
-                .map(|c| c.cid.clone())
-                .unwrap_or_default();
-            (track, p.capabilities.unpublish, cid)
+            (track, p.capabilities.unpublish)
         };
         self.publication_cleared(sid, track_sid, now);
         self.track_owner.remove(track_sid);
@@ -1120,18 +1129,27 @@ impl Room {
             None => return,
         };
         let room = self.webhook_room();
+        // Go wakes one replacement per signal or SDP CID, but an older
+        // receiver closing must not release a CID held by a newer track.
+        let mut replacements = Vec::new();
+        if let Some(p) = self.participants.get_mut(sid) {
+            p.queued.retain(|cid, queue| {
+                if track_has_cid(&track, cid)
+                    && !participant.tracks.iter().any(|open| track_has_cid(open, cid))
+                    && let Some(next) = queue.pop_front()
+                {
+                    replacements.push(next);
+                }
+                !queue.is_empty()
+            });
+        }
         self.event(EngineEvent::TrackUnpublished {
             room,
             participant: webhook_participant(&participant),
             track,
         });
 
-        // A queued AddTrack with the same cid can go now.
-        let next = self
-            .participants
-            .get_mut(sid)
-            .and_then(|p| p.queued.get_mut(&cid).and_then(|q| q.pop_front()));
-        if let Some(next) = next {
+        for next in replacements {
             self.add_track_counted(sid, next, now, false);
         }
     }
