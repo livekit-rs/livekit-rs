@@ -9061,6 +9061,27 @@ fn write_up_audio(
     ));
 }
 
+#[test]
+fn red_chain_does_not_cross_an_audio_source_restart() {
+    let start = Instant::now();
+    let mut engine = engine(start);
+    let tid = transport(&mut engine, PcRole::Publisher, start);
+    let mut client = client(start);
+    let mid = published_mid(&offer(&mut engine, &mut client, tid, start, |change| {
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    }));
+    let track = TrackSid::from("TR_red_restart");
+    engine.bind_track(tid, &mid.to_string(), track.clone(), start);
+    let up = engine.ups.get_mut(engine.up_by_sid[&track]).unwrap();
+    up.note_red_chain(4800, 7, &published_red_chain(1));
+    assert!(up.red_chain(4800, 7, 7).is_some());
+    up.detected_source_restart(&engine.audio_params, start + Duration::from_secs(1));
+    assert!(up.red_chain(4800, 7, 7).is_none());
+    let current = published_red_chain(2);
+    up.note_red_chain(4800, 7, &current);
+    assert_eq!(&**up.red_chain(4800, 7, 7).unwrap(), current.as_slice());
+}
+
 /// Real ICE/DTLS/SRTP one-PC audio forwarding in which several inbound packets collide on one RTP
 /// timestamp. This is the only situation where naming a retained chain by timestamp alone could bind
 /// it to the wrong frame, so the publisher's own writes are recorded and returned with the egress.

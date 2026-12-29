@@ -414,6 +414,9 @@ impl UpTrack {
                 seeder.start(now);
             }
         }
+        // A restarted publisher can reuse both timestamp and sequence number.
+        // Never attribute a previous generation's RED chain to the new frame.
+        self.red_chain = Default::default();
         self.ingress_packets.clear();
         self.reset_cost_measurements(now);
         self.av1 = Default::default();
