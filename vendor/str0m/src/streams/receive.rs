@@ -380,6 +380,18 @@ impl StreamRx {
         self.receive_traffic.registry = registry;
         self
     }
+    // Loss, redundant audio and pending feedback belong to one publication.
+    // Leave the transport replay register intact when a MID is reused.
+    fn reset_source_recovery(&mut self) {
+        if let Some(queue) = &mut self.publisher_nack {
+            queue.restart_source();
+        }
+        self.red_recent.clear();
+        self.highest_red_seq = None;
+        self.pending_request_keyframe = None;
+        self.pending_request_remb = None;
+    }
+
     pub(crate) fn restart_receive_traffic(&mut self) {
         let tracker = crate::receive_traffic::Tracker::new(
             self.mid(),
@@ -391,6 +403,7 @@ impl StreamRx {
         // belong to an initialized receiver clock.
         self.sender_info = None;
         self.media_clock_ready = false;
+        self.reset_source_recovery();
         self.receive_traffic = tracker;
     }
     pub(crate) fn new(
@@ -1322,23 +1335,17 @@ impl StreamRx {
 
     pub(crate) fn reset_detected_source(&mut self) {
         self.history = SourceHistory::default();
+        self.reset_source_recovery();
         // Keep an empty register object: constructing it from the crypto ROC
         // watermark would mark the very restart packet already received.
-        if let Some(queue) = &mut self.publisher_nack {
-            queue.restart_source();
-        }
         self.stats.rtt = None;
         self.register = Some(ReceiverRegister::new(None));
         self.admitted_timestamp = None;
-        self.red_recent.clear();
-        self.highest_red_seq = None;
         self.last_time = None;
         self.last_clock_rate = None;
         self.media_clock_ready = false;
         self.sender_info = None;
         self.last_receiver_report = already_happened();
-        self.pending_request_keyframe = None;
-        self.pending_request_remb = None;
     }
 
     pub(crate) fn reset_buffers(&mut self, max_seq_lookup: impl Fn(Ssrc) -> Option<SeqNo>) {
@@ -1380,14 +1387,10 @@ impl StreamRx {
 
         // Reset all SSRC-specific state
         self.register = None;
-        self.red_recent.clear();
-        self.highest_red_seq = None;
         self.last_time = None;
         self.last_clock_rate = None;
         self.last_receiver_report = already_happened();
         self.fir_seq_no = 0;
-        self.pending_request_keyframe = None;
-        self.pending_request_remb = None;
         self.reset_roc = None;
 
         // Note: We don't reset the RTX register here, as the RTX SSRC is managed separately
@@ -1510,6 +1513,45 @@ pub(crate) struct RegisterUpdateReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publisher_nack_and_red_restart_on_reused_publication() {
+        let now = Instant::now();
+        let mut stream = StreamRx::new(
+            7.into(),
+            MidRid("mid".into(), None),
+            false,
+            Duration::from_millis(1500),
+        )
+        .with_publisher_nack(true);
+        let queue = stream.publisher_nack.as_mut().unwrap();
+        queue.received(10, now);
+        queue.received(12, now);
+        assert!(stream.publisher_nack_at().is_some());
+        stream.remember_recent(12.into(), 900);
+        assert_eq!(stream.livekit_red_depth(12.into()), 0);
+        stream.request_keyframe(KeyframeRequestKind::Pli);
+        stream.request_remb(Bitrate::bps(100_000));
+
+        stream.restart_receive_traffic();
+        let mut feedback = VecDeque::new();
+        let later = now + Duration::from_millis(30);
+        stream.maybe_create_nack(later, 9.into(), &mut feedback);
+        assert!(feedback.is_empty());
+        assert!(stream.pending_request_keyframe.is_none());
+        assert!(stream.pending_request_remb.is_none());
+        assert!(stream.red_recent.is_empty());
+        assert_eq!(stream.livekit_red_depth(60.into()), 0);
+
+        // The first packet seeds a new sequence window. Only 61 is missing.
+        let queue = stream.publisher_nack.as_mut().unwrap();
+        queue.received(60, later);
+        assert!(queue.deadline().is_none());
+        queue.received(62, later);
+        let pairs = queue.pairs(later + Duration::from_millis(30));
+        assert_eq!(pairs.len(), 1);
+        assert_eq!((pairs[0].pid, pairs[0].blp), (61, 0));
+    }
 
     #[test]
     fn sender_clock_order_waits_for_media_in_each_epoch() {

@@ -80,7 +80,7 @@ impl<'a> DirectApi<'a> {
         }
     }
 
-    /// Rotate receive telemetry and reset sender clocks for a new publication.
+    /// Rotate receive telemetry and reset sender clocks and loss recovery for a new publication.
     /// RTP replay/sequence state, media negotiation and SCTP are preserved.
     pub fn restart_receive_traffic(&mut self, mid: Mid) {
         self.rtc.session.streams.restart_receive_traffic(mid);
