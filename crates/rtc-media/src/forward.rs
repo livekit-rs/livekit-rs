@@ -2908,12 +2908,6 @@ impl MediaEngine {
                 remote.reset_allocator(&mut t.rtc, now);
             }
         }
-        tracing::debug!(transport=%tid, capacity_bps=?t.capacity(), constrained_bps=?capacity,
-            allocated_bps=plan.allocated_bps, video_budget_bps=?plan.video_budget_bps,
-            caps=?plan.caps, temporals=?plan.temporals, slots=?slot_dbg,
-            deficient=t.allocator_deficient, congested,
-            next_probe_wire_bps=?next_layer_wire_bps,
-            costs=?cost_dbg, ladder=?ladder_dbg, "alloc cost sample");
         let mut reacquire = Vec::new();
         if !retain_grants && tracks.len() == video.len() && !tracks.is_empty() {
             for (k, &di) in video.iter().enumerate() {
@@ -2987,6 +2981,17 @@ impl MediaEngine {
                 }
             }
         }
+        tracing::debug!(transport=%tid, capacity_bps=?t.capacity(), constrained_bps=?capacity,
+            allocated_bps=plan.allocated_bps, video_budget_bps=?plan.video_budget_bps,
+            caps=?plan.caps, temporals=?plan.temporals, slots=?slot_dbg,
+            deficient=t.allocator_deficient, congested,
+            next_probe_wire_bps=?next_layer_wire_bps,
+            grants=?tracks.iter().enumerate().map(|(k, track)| {
+                let grant = plan.grant(k);
+                (track.cost(grant), allocator::optimal(track).1,
+                 !hold && allocator::is_deficient(track, grant))
+            }).collect::<Vec<_>>(),
+            costs=?cost_dbg, ladder=?ladder_dbg, "alloc cost sample");
         if let Some(remote) = &mut t.remote_feedback {
             let mids = video
                 .iter()

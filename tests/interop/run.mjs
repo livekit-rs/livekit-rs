@@ -182,6 +182,18 @@ function rustAllocationRows(line, at) {
     return [];
   }
   const caps = ((record.caps ?? '').match(/-?\d+/g) ?? []).map(Number);
+  const temporals = (String(record.temporals ?? '').match(/-?\d+/g) ?? []).map(Number);
+  // New captures carry the actual granted cell price, subscribed optimum and
+  // deficit per slot. Never attribute another track's deficit to this slot.
+  let grants;
+  if (record.grants !== undefined) {
+    try {
+      grants = JSON.parse(String(record.grants).replaceAll('(', '[').replaceAll(')', ']'));
+    } catch { return []; }
+    if (!Array.isArray(grants) || grants.length !== caps.length || temporals.length !== caps.length
+      || !grants.every(g => Array.isArray(g) && g.length === 3 && typeof g[2] === 'boolean'
+        && g.slice(0, 2).every(n => Number.isSafeInteger(n) && n >= 0))) return [];
+  }
   // `slots` is the (mid, track sid) pair list in `caps` order (published by forward.rs next to the caps),
   // so a cap belongs to a named track instead of to the transport position. The row carries the sid the
   // reader attributes grants by; slotless rows keep the positional label.
@@ -195,16 +207,18 @@ function rustAllocationRows(line, at) {
   const capacityBps = Number.isSafeInteger(capacity) ? capacity : undefined;
   const triplets = [...String(record.costs ?? '').matchAll(/\[([\d,\s]+)\],\s*\[([\d,\s]+)\],\s*\[([\d,\s]+)\]/g)]
     .map(m => [m[1], m[2], m[3]].map(list => list.split(',').map(value => Number(value.trim()))));
+  if (grants && triplets.length !== grants.length) return [];
   return triplets.map((triplet, index) => {
+    const grant = grants?.[index];
     const resolved = triplet[2];
     const cap = caps[index] ?? -1;
     const slot = slots[index] ?? null;
     return {
       atMs: at, mode: 'alloc cost sample', participant: `transport-${record.transport}`,
-      track: slot?.sid ?? `layer-${index}`, slot, IsDeficient: record.deficient === true, capacityBps,
-      BandwidthNeeded: Math.max(...resolved),
-      BandwidthRquested: cap >= 0 && resolved[cap] !== undefined ? resolved[cap] : 0,
-      TargetLayer: { Spatial: cap, Temporal: 0 },
+      track: slot?.sid ?? `layer-${index}`, slot, IsDeficient: grant?.[2] ?? (record.deficient === true), capacityBps,
+      BandwidthNeeded: grant?.[1] ?? Math.max(...resolved),
+      BandwidthRquested: grant?.[0] ?? (cap >= 0 && resolved[cap] !== undefined ? resolved[cap] : 0),
+      TargetLayer: { Spatial: cap, Temporal: grant ? temporals[index] : 0 },
     };
   }).filter(row => row.BandwidthNeeded > 0);
 }
@@ -949,6 +963,9 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       // transport-2 never congested and held its seed, so the summed gauge moved 0.03-0.10% per step
       // and the old 5%-staircase-on-the-sum arm saw 0 up-steps in 26 qualified samples on a server
       // that demonstrably responded.
+      // Pixels can return before a temporal upgrade. Read the allocation log
+      // after the concurrent observer closes, still enforcing the original deadline.
+      const { status: chainStatus, capture: chainCapture, ...recoveryChain } = await chainPromise;
       const recoveryLog = allocatorLogRecords(process.env.INTEROP_SERVER_LOG);
       const recoveryLogRows = Array.isArray(recoveryLog) ? recoveryLog : [];
       // Paths are named by their nominal source, not by transport position: a Rust row names the (mid,
@@ -1006,7 +1023,6 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const selectionRow = { phase: 'probe-selection', status: 'RECORDED', serverLog: process.env.INTEROP_SERVER_LOG ?? null,
         gate: serverMarks, failures: serverMarks ? probeGateFailures(selection) : [], ...selection };
       networkResults.push(selectionRow);
-      const { status: chainStatus, capture: chainCapture, ...recoveryChain } = await chainPromise;
       const chainRow = { phase: 'recovery-chain', status: chainGate ? 'PRE-ASSERT' : 'RECORDED', chainStatus,
         ...recoveryChain };
       networkResults.push(chainRow);
