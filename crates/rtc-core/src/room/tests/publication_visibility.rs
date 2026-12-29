@@ -1330,3 +1330,60 @@ fn revoked_deferred_tracks_cannot_publish_on_connect_or_first_rtp() {
         }
     }
 }
+
+#[test]
+fn wrong_kind_signal_or_codec_cid_does_not_consume_an_unrelated_microphone() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    for cid in ["camera", "camera-vp8"] {
+        let (mut room, now, alice, transport) = setup();
+        connected(&mut room, &alice.sid, transport, now);
+        let mut video = add_track("camera", TrackKind::Video, TrackSource::Camera);
+        video.simulcast_codecs = vec![SimulcastCodecRequest {
+            codec: "VP8".into(),
+            cid: "camera-vp8".into(),
+            layers: vec![],
+            layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+        }];
+        room.add_track(&alice.sid, video, now);
+        let mic = room.participants[&alice.sid].pending[0].info.sid.clone();
+        room.take_effects();
+        let mut wrong = audio(&alice.sid, transport, SdpReceiver, vec![]);
+        wrong.msid_track_id = cid.into();
+        wrong.mid = "wrong".into();
+        room.handle_media_event(MediaEvent::RemoteMediaAdded(wrong), now);
+        assert_eq!(room.published_track_count(), 0, "{cid}");
+        assert_eq!(room.participants[&alice.sid].pending.len(), 2);
+        assert!(
+            !room
+                .take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Media(MediaCommand::BindTrack { .. })))
+        );
+        room.handle_media_event(
+            MediaEvent::RemoteMediaAdded(audio(&alice.sid, transport, SdpReceiver, vec![])),
+            now,
+        );
+        assert_eq!(
+            room.participants[&alice.sid].published(&mic).unwrap().mid,
+            "0"
+        );
+    }
+}
+
+#[test]
+fn repeated_cid_before_first_rtp_keeps_the_next_audio_declaration_free() {
+    use crate::media_api::PublicationRegistration::Pending;
+    let (mut room, now, alice, transport) = setup();
+    connected(&mut room, &alice.sid, transport, now);
+    let first = audio(&alice.sid, transport, Pending, vec![]);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(first.clone()), now);
+    room.add_track(
+        &alice.sid,
+        add_track("second", TrackKind::Audio, TrackSource::Microphone),
+        now,
+    );
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(first), now);
+    let p = &room.participants[&alice.sid];
+    assert_eq!(p.deferred_publications.len(), 1);
+    assert_eq!(p.pending[0].request.cid, "second");
+}

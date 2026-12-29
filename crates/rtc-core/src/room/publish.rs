@@ -549,19 +549,33 @@ impl Room {
             {
                 return;
             }
-            let by_cid = p
-                .pending
-                .iter()
-                .position(|t| t.request.cid == media.msid_track_id && t.info.kind == media.kind);
-            let by_codec_cid = || {
-                p.pending.iter().position(|t| {
-                    t.info.kind == media.kind
-                        && t.info.codecs.iter().any(|c| c.cid == media.msid_track_id)
-                })
+            // Go getPendingTrack resolves the signal CID, then codec CID,
+            // before checking kind. Only an unknown ID may fall back by kind.
+            // Queued or already bound declarations still reserve their IDs.
+            let cid = &media.msid_track_id;
+            let signal = p.pending.iter().position(|t| t.request.cid == *cid);
+            let reserved = || {
+                p.deferred_publications
+                    .iter()
+                    .map(|d| (&d.pending.request.cid, &d.info))
+                    .chain(
+                        p.queued
+                            .iter()
+                            .filter_map(|(key, queue)| queue.front().map(|(_, info)| (key, info))),
+                    )
             };
-            let idx = by_cid
-                .or_else(by_codec_cid)
-                .or_else(|| p.pending.iter().position(|t| t.info.kind == media.kind));
+            let codec_matches = |info: &TrackInfo| info.codecs.iter().any(|c| c.cid == *cid);
+            let idx = if signal.is_some() || reserved().any(|(key, _)| key == cid) {
+                signal
+            } else {
+                let codec = p.pending.iter().position(|t| codec_matches(&t.info));
+                if codec.is_some() || reserved().any(|(_, info)| codec_matches(info)) {
+                    codec
+                } else {
+                    p.pending.iter().position(|t| t.info.kind == media.kind)
+                }
+            }
+            .filter(|&i| p.pending[i].info.kind == media.kind);
             match idx {
                 Some(i) => Some(p.pending.remove(i)),
                 None => {
