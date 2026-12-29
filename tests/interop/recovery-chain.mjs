@@ -7,20 +7,9 @@
 // that never reaches the peer, from a decoder that starves while the right layer is arriving.
 //
 // Record sources differ per engine, and that asymmetry is part of the measurement:
-//   Rust  `remote probe receiver policy settled` (feedback.rs:587) carries a probe id and the capacity it
-//         committed but no path. Probe ids are per RemoteFeedbackController, so two subscriber paths
-//         legitimately share id numbering - joining completions to paths by id would be wrong. Capacity
-//         continuity binds them instead: the settled value reappears in that path's `remote feedback
-//         sample.committed_capacity_bps` (feedback.rs:357, path-bound through its stream SSRCs). In run
-//         510 this bound 85 of 86 completions to exactly one path, with zero ambiguity.
-//         `alloc cost sample` (forward.rs:2106) is keyed by subscriber transport and carries the grant
-//         (caps), the layer bitrate ladder (costs) and the allocator's own next requirement
-//         (next_probe_wire_bps), but no client. A capacity value alone cannot bind it: run 510's second
-//         path stayed pinned at its 100Mbps estimate seed, so that transport's rows held two distinct
-//         values and a value-set join left it unbound. The join is a pair instead - an alloc row and a
-//         feedback row that agree on the capacity within a short window. Measured on run 510 the two
-//         records on a path are 2ms apart at the median and 356ms at p95, and the paired join bound all
-//         six subscriber transports with a 7x-to-29x vote margin over the runner-up.
+//   Rust  Feedback, allocation, probe binding and settlement share a transport ID.
+//         The feedback SSRCs identify the subscriber. Probe IDs are local to each transport.
+//         Older captures lack these keys and require the capacity/time joins below.
 //   Go    `stream allocation: <mode>` (sfu/forwarder.go:1755) carries `participant` (the subscriber, also
 //         visible in `subscriberID`), `trackID`, `allocation.TargetLayer.Spatial`, `Bitrates`,
 //         `BandwidthRquested` and `BandwidthNeeded`, so grants are per-path natively. But
@@ -95,7 +84,7 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
     if (message.includes('remote probe receiver policy settled')) {
       const outcome = /ProbeOutcome \{ id: (\d+), signal: (\w+), capacity: (\d+)/.exec(record.outcome ?? '');
       if (outcome) completions.push({ atMs, engine, probeId: Number(outcome[1]), signal: outcome[2],
-        capacityBps: Number(outcome[3]), transport: null, client: null });
+        capacityBps: Number(outcome[3]), transport: record.transport ?? null, client: null });
       continue;
     }
     if (message.includes('remote feedback sample')) {
@@ -103,7 +92,7 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
       if (committed === undefined) continue;
       const streams = tuples(record.streams);
       const clients = [...new Set(streams.map(tuple => clientOfSsrc(tuple.ssrc)).filter(v => v !== undefined))];
-      commits.push({ atMs, engine, client: clients.length === 1 ? clients[0] : null,
+      commits.push({ atMs, engine, transport: record.transport, client: clients.length === 1 ? clients[0] : null,
         ssrcs: streams.map(tuple => tuple.ssrc), streams, committedBps: committed,
         estimateBps: int(record.receiver_estimate_bps) });
       continue;
@@ -126,7 +115,7 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
     }
     if (message.includes('remote probe padding binding')) {
       const owner = int(record.owner_ssrc);
-      if (owner !== undefined) bindings.push({ atMs, engine, probeId: record.probe_id, ssrc: owner,
+      if (owner !== undefined) bindings.push({ atMs, engine, transport: record.transport, probeId: record.probe_id, ssrc: owner,
         client: clientOfSsrc(owner) ?? null });
       continue;
     }
@@ -150,7 +139,7 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
   return { commits, completions, grants, bindings, census };
 }
 
-// The only quantity a Rust alloc row and a Rust feedback row share is the committed capacity, so the join
+// In legacy captures the only quantity a Rust alloc row and a Rust feedback row share is the committed capacity, so the join
 // is a *pair*: an alloc row and a feedback row that agree on that value within a short window. Value alone
 // is not enough - a path pinned at its estimate seed contributes two or three distinct values and a
 // value-set join leaves it unbound - and time alone is not enough either, because every path runs on the
@@ -173,6 +162,17 @@ export function bindTransportsToClients({ grants, commits, windowMs = 1000, minV
     && row.transport !== null).map(row => row.transport))];
   for (const transport of transports) {
     const rows = grants.filter(row => row.transport === transport && row.capacityBps !== undefined);
+    const direct = commits.filter(row => row.transport === transport && row.client != null);
+    if (commits.some(row => row.transport != null)) {
+      const ids = new Set(direct.map(row => row.client));
+      const client = ids.size === 1 ? direct[0].client : null;
+      if (client != null) transportToClient.set(transport, client);
+      table.push({ transport, rows: rows.length, votes: direct.length, client,
+        distinctCapacities: new Set(direct.map(row => row.committedBps)).size,
+        verdict: ids.size > 1 ? 'conflicting-ssrc' : client == null ? 'unbound' : 'bound',
+        source: 'transport-ssrc' });
+      continue;
+    }
     const votes = new Map();
     let ambiguous = 0;
     for (const row of rows) {
@@ -195,7 +195,7 @@ export function bindTransportsToClients({ grants, commits, windowMs = 1000, minV
   return { transportToClient, table };
 }
 
-// Completions carry a capacity but no path, so attribution is "the capacity this path committed next".
+// Legacy completions carry a capacity but no path, so attribution is "the capacity this path committed next".
 // A completion claimed by two paths is dropped rather than counted twice; one matching no path stays
 // engine-level evidence.
 export function attributeCompletions({ completions, commits, toleranceMs = 6000 }) {
@@ -208,6 +208,15 @@ export function attributeCompletions({ completions, commits, toleranceMs = 6000 
   let ambiguous = 0;
   let unbound = 0;
   for (const completion of completions) {
+    if (completion.engine === 'rust' && completion.transport != null) {
+      const ids = new Set(commits.filter(row => row.transport === completion.transport
+        && row.client != null).map(row => row.client));
+      completion.client = ids.size === 1 ? [...ids][0] : null;
+      completion.attribution = ids.size === 1 ? 'transport-ssrc' : ids.size ? 'ambiguous' : 'unbound';
+      if (ids.size > 1) ambiguous++;
+      if (!ids.size) unbound++;
+      continue;
+    }
     if (completion.client !== null && completion.client !== undefined) continue;
     const winners = [...byClient.entries()].filter(([, rows]) => rows.some(row => row.committedBps === completion.capacityBps
       && row.atMs >= completion.atMs && row.atMs - completion.atMs <= toleranceMs));
@@ -321,18 +330,20 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
   const bindingRows = (records.bindings ?? [])
     .filter(row => row.client === client && row.probeId !== undefined).sort((a, b) => a.atMs - b.atMs);
   const inWindow = (from, to) => to >= from - 1000 && to - from <= 6000;
-  const bindingOf = done => bindingRows.find(row => row.probeId === done.probeId
+  const sameProbe = (row, done) => row.probeId === done.probeId
+    && (done.transport == null || row.transport === done.transport);
+  const bindingOf = done => bindingRows.find(row => sameProbe(row, done)
     && inWindow(row.atMs, done.atMs)) ?? null;
   const uniqueBindingOf = done => {
     const hit = bindingOf(done);
     if (!hit) return null;
-    const rival = (records.bindings ?? []).some(row => row.probeId === done.probeId && row.client !== client
+    const rival = (records.bindings ?? []).some(row => sameProbe(row, done) && row.client !== client
       && row.client !== null && row.client !== undefined && inWindow(row.atMs, done.atMs));
     return rival ? null : hit;
   };
   const pathDone = records.completions
     .filter(row => row.client === client || ((row.client === null || row.client === undefined)
-      && uniqueBindingOf(row) !== null))
+      && row.transport == null && uniqueBindingOf(row) !== null))
     .sort((a, b) => a.atMs - b.atMs);
   const pathSsrcs = new Set(pathCommits.flatMap(row => row.ssrcs ?? []));
   const ticks = [...observed].sort((a, b) => a.atMs - b.atMs);
@@ -394,7 +405,8 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
     const prev = pathCommits[i - 1];
     if (row.atMs <= restoreAtMs || !(row.committedBps > prev.committedBps * 1.05)) continue;
     if (floor !== null && !(row.committedBps > floor)) continue;
-    const near = each => each.atMs <= row.atMs && row.atMs - each.atMs <= 6000;
+    const near = each => each.atMs <= row.atMs && row.atMs - each.atMs <= 6000
+      && (row.transport == null || (row.transport === each.transport && each.capacityBps === row.committedBps));
     const bound = pathDone.find(each => near(each) && uniqueBindingOf(each) !== null);
     const exact = pathDone.find(each => near(each) && each.capacityBps === row.committedBps);
     // The last tier is the one run 510's client-1 verdict was built on, so it stays narrow and labelled:
@@ -402,12 +414,13 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
     // above the previous commit, within the pairing window) stand in for a probe result on this path.
     const loose = (records.bindings?.length ?? 0) === 0 ? records.completions.find(each => near(each)
       && each.capacityBps >= prev.committedBps
-      && (each.client === client || each.client === null || each.client === undefined)) : null;
+      && (each.client === client || (each.transport == null && each.client == null))) : null;
     const done = bound ?? exact ?? loose;
     if (done) {
       const hit = bound ? uniqueBindingOf(done) : null;
       p1 = { atMs: row.atMs, fromBps: prev.committedBps, toBps: row.committedBps, probeId: done.probeId,
         completionAtMs: done.atMs,
+        ...(row.transport != null ? { transport: row.transport } : {}),
         ...(hit ? { bindingAtMs: hit.atMs, bindingOwnerSsrc: hit.ssrc, probeLeadMs: done.atMs - hit.atMs } : {}),
         // `done.attribution` is the continuity classifier's own label ('capacity-continuity' / 'unbound'),
         // which says nothing about how this pairing was made - so the tier is named here instead.

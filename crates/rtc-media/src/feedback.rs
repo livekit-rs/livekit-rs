@@ -170,6 +170,7 @@ pub(crate) fn media_grants(
 
 /// Distinct policy/feedback owner. Never routes default REMB through native validation.
 pub(crate) struct Feedback {
+    transport: Option<String>,
     mode: FeedbackMode,
     interceptor_last_estimate: u64,
     interceptor: Option<interceptor::Provider>,
@@ -202,8 +203,19 @@ pub(crate) struct Feedback {
 /// Row shape of [`Feedback::inventory`], whose doc-comment names each position.
 type InventoryRow = (String, u32, u32, u64, u64, u64, u64, bool, bool);
 impl Feedback {
+    pub fn for_transport(
+        tid: rtc_core::ids::TransportId,
+        config: &CongestionControl,
+        now: Instant,
+    ) -> Self {
+        let mut owner = Self::new(config, now);
+        owner.transport = Some(tid.to_string());
+        owner
+    }
+
     pub fn new(config: &CongestionControl, now: Instant) -> Self {
         Self {
+            transport: None,
             mode: config.effective_feedback_mode(),
             interceptor_last_estimate: 1_000_000,
             interceptor: (config.effective_feedback_mode() == FeedbackMode::InterceptorEstimate)
@@ -472,7 +484,7 @@ impl Feedback {
             repeated,
             now,
         );
-        tracing::debug!(mode=?self.mode,receiver_estimate_bps=estimate,expected_usage_bps=self.expected,
+        tracing::debug!(transport=self.transport.as_deref(), mode=?self.mode,receiver_estimate_bps=estimate,expected_usage_bps=self.expected,
             packets_delta=packets,repeated_packet_nacks_delta=repeated,policy_state=?self.policy.state(),
             committed_capacity_bps=self.committed,observation=%self.policy.observation(now),
             remb_owner=?self.remb_mid.map(|m| m.to_string()),remb_ssrc=?self.remb_ssrc,
@@ -544,7 +556,7 @@ impl Feedback {
         active.done = true;
         let end = if completed { counts.last_send.unwrap_or(now) } else { now };
         active.result = Self::result(active, counts, self.origin, end, completed);
-        tracing::debug!(id=active.id,goal=?active.goal,actual=?active.result,"remote probe local execution ended");
+        tracing::debug!(transport=self.transport.as_deref(), id=active.id,goal=?active.goal,actual=?active.result,"remote probe local execution ended");
         self.policy.finish_probe(active.id, active.result, now); // exactly once, including abort.
         self.next_poll = None;
     }
@@ -642,7 +654,7 @@ impl Feedback {
             emitted_logged: None,
             schedule,
         });
-        tracing::debug!(id=self.next_id,goal=?goal,requested_at=?now,"remote probe starting");
+        tracing::debug!(transport=self.transport.as_deref(), id=self.next_id,goal=?goal,requested_at=?now,"remote probe starting");
         self.policy.start_probe(self.next_id, goal, now);
         self.counters.attempts += 1;
         self.next_poll = Some(now);
@@ -659,7 +671,7 @@ impl Feedback {
             self.finish(rtc, &stats, false, now);
         }
         if let Some(outcome) = self.policy.finalize(now) {
-            tracing::debug!(outcome=?outcome,"remote probe receiver policy settled");
+            tracing::debug!(transport=self.transport.as_deref(), outcome=?outcome,"remote probe receiver policy settled");
             if outcome.signal == ProbeSignal::Congesting {
                 self.counters.failures += 1;
             } else {
@@ -758,7 +770,7 @@ impl Feedback {
             // Fixed PassThrough writes each requested burst immediately. The
             // explicit executor also enforces a16-packet/1ms owner fairness yield.
             let bytes = requested as u64;
-            tracing::debug!(probe_id=active.id,
+            tracing::debug!(transport=self.transport.as_deref(), probe_id=active.id,
                 bound=?remb_mid.as_ref().map(|m| m.to_string()), owner_ssrc=?self.remb_ssrc,
                 burst_bytes=bytes, video_mids=?self.video_mids.iter().map(|m| m.to_string())
                     .collect::<Vec<_>>(), inventory=?inventory.clone().unwrap_or_default(),

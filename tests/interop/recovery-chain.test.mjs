@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CHAIN_ARMS, DEADLINES, P4_FRAMES_AFTER_DELIVERY, SEED_CAPACITY_BPS, STAGES, RecoveryChainTracker, activeVideoDelivery, alignSampleClock,
   bindTransportsToClients, chainArmFailures, chainGateFailures, chainSettled, deadlinesForWindow, engineFromLabel, evaluatePath,
-  goAllocation, parseServerRecords, recoveryScenario, replayCapture, runScenario, scenarioCapture,
+  rustSettled, rustFeedback, rustAlloc, goAllocation, parseServerRecords, recoveryScenario, replayCapture, runScenario, scenarioCapture,
   SCENARIO_PATHS } from './recovery-chain.mjs';
 import { CONTROLS, runControls, selftestCaptures } from './chain-record-controls.mjs';
 
@@ -656,4 +656,21 @@ test('deadline scaling is identity at the shipped window and moves every window-
   // a real function of the input, so the mutant below proves the identity branch is the only shortcut.
   assert.notDeepEqual(deadlinesForWindow(90000), DEADLINES);
   assert.equal(deadlinesForWindow(90000)[STAGES[3]], 90000);
+});
+
+test('equal probe ids and capacities remain local to their video transports', () => {
+  const at = 1800000000000;
+  const tracker = new RecoveryChainTracker({ clients: [0, 1], engine: 'rust', wallAtMs: at,
+    ssrcToClient: new Map([[101, 0], [102, 1]]) });
+  const tag = (line, transport) => line.replace('\t{', `\t{"transport":"${transport}",`);
+  const records = tracker.ingest(['1', '2'].flatMap((tid, i) => [
+    tag(rustSettled(at, 5, 500000), tid),
+    tag(rustFeedback(at + 1, 500000, 10 + i, 101 + i, 201 + i), tid),
+    rustAlloc(at + 2, tid, 500000, [1]),
+  ]));
+  assert.deepEqual(records.completions.map(row => row.client), [0, 1]);
+  assert.deepEqual(records.grants.map(row => row.client), [0, 1]);
+  tracker.ingest([tag(rustFeedback(at + 3, 500000, 11, 102, 202), '1')]);
+  assert.deepEqual(records.completions.map(row => row.client), [null, 1]);
+  assert.deepEqual(records.grants.map(row => row.client), [null, 1]);
 });
