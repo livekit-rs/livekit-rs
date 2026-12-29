@@ -1287,6 +1287,14 @@ impl DownTrack {
         MediaTime::new(out, freq)
     }
 
+    /// Like Go RTPStats.IsActive, real media ends startup for this sender
+    /// even when a later source restart invalidates the payload-type cache.
+    pub(crate) fn media_started(&mut self) {
+        if self.startup_next.take().is_some() {
+            self.startup_left = Some(0);
+        }
+    }
+
     /// Keep the first real media timestamp continuous with the synthetic stream.
     pub(crate) fn startup_time(&mut self, freq: Frequency, now: Instant) -> MediaTime {
         let time = self.out_time(MediaTime::new(0, freq), now);
@@ -1294,10 +1302,18 @@ impl DownTrack {
         time
     }
 
-    pub(crate) fn synth_time(&mut self, step: Duration, wallclock: Instant) -> Option<MediaTime> {
+    pub(crate) fn synth_time(
+        &mut self,
+        step: Duration,
+        wallclock: Instant,
+        startup: bool,
+    ) -> Option<MediaTime> {
         let last = self.last_out?;
         let ticks = (step.as_micros() as u64).saturating_mul(last.freq.get() as u64) / 1_000_000;
-        let numer = last.numer + ticks.max(1);
+        // Go GetSnTsForBlankFrames advances the uninitialized sender clock
+        // by one tick before adding the audio frame duration. Video startup
+        // uses GetSnTsForPadding and does not make this adjustment.
+        let numer = last.numer + ticks.max(1) + u64::from(startup && !self.is_video());
         self.last_out = Some(OutClock {
             numer,
             freq: last.freq,
@@ -2681,7 +2697,7 @@ mod tests {
         assert_eq!(d.silence_left, SILENCE_FRAMES);
         assert_eq!(d.on_frame(0, false, t0), Forward::Drop);
         let t = d
-            .synth_time(SILENCE_INTERVAL, t0 + SILENCE_INTERVAL)
+            .synth_time(SILENCE_INTERVAL, t0 + SILENCE_INTERVAL, false)
             .unwrap();
         assert_eq!(t.numer(), 48_960);
         d.set_pub_muted(false, t0);

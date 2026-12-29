@@ -465,7 +465,7 @@ fn check_mute_packets(
                             assert!(header.has_padding && !header.marker);
                             timestamps.push(header.timestamp);
                         } else if payload.last() != Some(&17) {
-                            assert!(header.marker);
+                            assert!(header.marker && !header.has_padding);
                             assert_eq!(payload.as_slice(), silence);
                             timestamps.push(header.timestamp);
                         } else {
@@ -483,6 +483,14 @@ fn check_mute_packets(
             }
         }
 
+        if subscriber_mute && sent == 1 {
+            // A receiver restart clears the PT cache, but it must never
+            // resurrect synthetic startup packets after real RTP.
+            let di = engine.down_by_key[&("PA_test".into(), track.clone())];
+            let down = engine.downs.get_mut(di).unwrap();
+            down.restart_receiver();
+            assert!(down.startup_next.is_none());
+        }
         if sent >= 4 && !muted {
             if subscriber_mute {
                 engine.handle_command(
@@ -526,7 +534,16 @@ fn check_mute_packets(
     }
     if startup {
         assert_eq!(timestamps.len(), expected_frames, "Go SDK startup packets");
-        let advance = if video { 9000 } else { step as u32 };
+        let di = engine.down_by_key[&("PA_test".into(), track.clone())];
+        let mid = engine.downs.get(di).unwrap().mid.unwrap();
+        let mut direct = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+        let tx = direct.stream_tx_by_mid(mid, None).unwrap();
+        assert_eq!(
+            tx.debug_primary_packets(),
+            (None, None),
+            "startup is padding"
+        );
+        let advance = if video { 9000 } else { step as u32 + 1 };
         assert!(
             timestamps
                 .windows(2)
@@ -2681,6 +2698,32 @@ fn early_video_frame_cannot_lock_an_unconnected_subscriber() {
     });
     assert_eq!(engine.io.plis, 1);
     assert!(engine.downs.get(di).unwrap().wants_keyframe());
+}
+
+#[test]
+fn go_startup_window_belongs_to_the_subscriber_transport() {
+    let now = Instant::now();
+    let (mut engine, tid, di, _, _) = video_bind_fixture(now, false, |engine, di| {
+        let tid = engine.downs.get(di).unwrap().transport.unwrap();
+        engine
+            .transports
+            .get_mut(&tid)
+            .unwrap()
+            .spec
+            .fire_track_by_rtp = true;
+    });
+    let first = now + Duration::from_millis(100);
+    assert_eq!(engine.downs.get(di).unwrap().startup_next, Some(first));
+    engine.down_timers(first);
+    engine.on_downtracks_writable(tid, first);
+    assert_eq!(engine.downs.get(di).unwrap().startup_left, Some(49));
+    engine.handle_command(
+        rtc_core::media_api::MediaCommand::CloseTransport(tid),
+        first,
+    );
+    let d = engine.downs.get(di).unwrap();
+    assert_eq!(d.startup_next, None);
+    assert_eq!(d.startup_left, None);
 }
 
 #[test]

@@ -295,7 +295,17 @@ pub struct RtpWrite {
     vp8_patch: Option<Vp8Patch>,
 }
 
+// Local accounting metadata only. Pion needs an actual audio payload
+// with the RTP padding bit clear to fire OnTrack.
+struct StartupSilence;
+
 impl RtpWrite {
+    /// Count a silent startup frame as padding without changing the wire header.
+    pub fn startup_silence(mut self) -> Self {
+        self.ext_vals.user_values.set(StartupSilence);
+        self
+    }
+
     /// Create a direct RTP write command.
     ///
     /// The `payload` argument is expected to be only the RTP payload, not the
@@ -955,7 +965,14 @@ impl StreamTx {
             (next, false)
         } else if let Some(next) = self.poll_packet_regular(now) {
             // Dropped-slot padding uses the regular send queue for ordering.
-            let padding = next.pkt.header.has_padding;
+            let padding = next.pkt.header.has_padding
+                || next
+                    .pkt
+                    .header
+                    .ext_vals
+                    .user_values
+                    .get::<StartupSilence>()
+                    .is_some();
             (next, padding)
         } else {
             let next = self.poll_packet_padding(now)?;
@@ -1211,7 +1228,7 @@ impl StreamTx {
         }
         if kind == NextPacketKind::Regular {
             if seq_no >= self.last_sent_seq_no {
-                self.primary_boundary = (header.marker && !header.has_padding)
+                self.primary_boundary = (header.marker && !is_padding)
                     .then_some((header.payload_type, header.timestamp));
                 self.last_sent_seq_no = seq_no;
             }

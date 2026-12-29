@@ -552,6 +552,7 @@ impl MediaEngine {
                                 Some(str0m::media::MediaTime::from_millis(u64::from(max)));
                         }
                         if !blank {
+                            d.media_started();
                             d.last_pt = Some((data.params.pt(), out_pt));
                         }
                         stream.write_rtp(

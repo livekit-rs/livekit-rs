@@ -1270,6 +1270,7 @@ impl MediaEngine {
                     },
                 };
                 if written {
+                    d.media_started();
                     // The send-side encoder reads the frame flag off the packet, which Go gets from
                     // the forwarding layer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence
                     // numbers inside its send stream, so the identity travels by RTP timestamp.
@@ -1486,7 +1487,7 @@ impl MediaEngine {
         };
         if startup {
             d.startup_next = None;
-            if d.last_pt.is_some() || !downtrack_writable(d, &self.transports) {
+            if !downtrack_writable(d, &self.transports) {
                 return;
             }
         } else {
@@ -1553,7 +1554,7 @@ impl MediaEngine {
         } else {
             SILENCE_INTERVAL
         };
-        let rtp_time = match d.synth_time(interval, now) {
+        let rtp_time = match d.synth_time(interval, now, startup) {
             Some(time) => time,
             None if startup => d.startup_time(params.spec().clock_rate, now),
             None => return,
@@ -1563,9 +1564,14 @@ impl MediaEngine {
         stream.write_rtp(if d.is_video() {
             str0m::rtp::RtpWrite::startup_padding(pt, seq, ts, now)
         } else {
-            str0m::rtp::RtpWrite::new(wire_pt, seq, ts, now, payload)
+            let write = str0m::rtp::RtpWrite::new(wire_pt, seq, ts, now, payload)
                 .marker(true)
-                .nackable(false)
+                .nackable(false);
+            if startup {
+                write.startup_silence()
+            } else {
+                write
+            }
         });
         if startup {
             if let Some(left) = &mut d.startup_left {
