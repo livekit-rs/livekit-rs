@@ -1149,7 +1149,7 @@ impl MediaEngine {
             self.emit_bound(di, now);
         }
         if !bound_now.is_empty() {
-            self.on_downtracks_writable(tid, now);
+            self.on_downtracks_bound(tid, &bound_now, now);
         }
         self.mark_dirty(tid);
     }
@@ -1294,7 +1294,7 @@ impl MediaEngine {
             self.emit_bound(di, now);
         }
         if !bound.is_empty() {
-            self.on_downtracks_writable(tid, now);
+            self.on_downtracks_bound(tid, &bound, now);
         }
         for di in failed {
             if let Some(d) = self.downs.get_mut(di)
@@ -1390,7 +1390,7 @@ impl MediaEngine {
         self.bind_receiver_report_source(di);
         self.bind_fec_send_track(di);
         if refresh {
-            self.on_settings_applied(di, now);
+            self.apply_subscription_settings(di, now, true);
         } else {
             self.update_dynacast(up, now);
         }

@@ -3688,6 +3688,18 @@ fn add_managed_track(
     sid: TrackSid,
     bitrate: u32,
 ) -> usize {
+    add_managed_track_with_source(engine, peer, tid, now, sid, bitrate, |_| {})
+}
+
+fn add_managed_track_with_source(
+    engine: &mut MediaEngine,
+    peer: &mut Rtc,
+    tid: TransportId,
+    now: Instant,
+    sid: TrackSid,
+    bitrate: u32,
+    prepare: impl FnOnce(&mut crate::uptrack::UpTrack),
+) -> usize {
     let mid = published_mid(&offer(engine, peer, tid, now, |api| {
         api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
     }));
@@ -3705,6 +3717,7 @@ fn add_managed_track(
         rid: String::new(),
         repair_ssrc: 0,
     }];
+    prepare(up);
     engine.subscribe(
         rtc_core::media_api::DownTrackSpec {
             subscriber: "PA_test".into(),
@@ -4273,6 +4286,56 @@ fn cooperative_dry_feed_only_releases_a_pending_target() {
         assert_eq!(e.transports[&tid].allocated_bps, 600_000);
         assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, i32::from(!locked));
     }
+}
+
+#[test]
+fn cooperative_bind_uses_weighted_offer_on_connected_transport() {
+    let now = Instant::now();
+    let (mut e, tid, active, mut peer, _) = peer_stats_connected_fixture(now);
+    let first = now + Duration::from_secs(1);
+    let up = e.ups.get_mut(e.downs.get(active).unwrap().up).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    for temporal in 0..4 {
+        up.record_bitrate_bytes(0, temporal, 25_000, now);
+    }
+    up.advance_bitrate_reports(first);
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 600_000;
+    e.allocate_transport(tid, first);
+    assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 2);
+    let added = add_managed_track_with_source(
+        &mut e, &mut peer, tid, first, "TR_added".into(), 200_000,
+        |up| {
+            up.configure_bitrate_reports(Default::default());
+            up.record_bitrate_bytes(0, 0, 25_000, now);
+            up.advance_bitrate_reports(first);
+        },
+    );
+    assert_eq!(e.downs.get(added).unwrap().last_grant.temporal, 0);
+    // Both lower layers offer equal saving per step. Go takes the larger
+    // contribution and does not immediately re-spend its surplus.
+    assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 0);
+    assert_eq!(e.transports[&tid].allocated_bps, 400_000);
+
+    // Adding only audio must not redistribute the unused video budget.
+    let mid = published_mid(&offer(&mut e, &mut peer, tid, first, |api| {
+        api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    }));
+    let sid = TrackSid::from("TR_audio_added");
+    e.bind_track(tid, &mid.to_string(), sid.clone(), first);
+    let mut spec = e.downs.get(added).unwrap().spec.clone();
+    spec.track_sid = sid.clone();
+    spec.stream_id = format!("PA_test|{sid}");
+    e.subscribe(spec, first);
+    offer(&mut e, &mut peer, tid, first, |api| {
+        api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    });
+    let audio = e.down_by_key[&("PA_test".into(), sid)];
+    assert!(e.downs.get(audio).unwrap().negotiated);
+    assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 0);
+    assert_eq!(e.downs.get(added).unwrap().last_grant.temporal, 0);
 }
 
 #[test]

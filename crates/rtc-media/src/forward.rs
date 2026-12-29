@@ -595,6 +595,10 @@ impl MediaEngine {
 
     /// Settings were applied (immediately or after the debounce).
     pub(crate) fn on_settings_applied(&mut self, di: usize, now: Instant) {
+        self.apply_subscription_settings(di, now, false);
+    }
+
+    pub(crate) fn apply_subscription_settings(&mut self, di: usize, now: Instant, binding: bool) {
         let (ui, allocation_tid) = {
             let Self {
                 ups,
@@ -635,7 +639,7 @@ impl MediaEngine {
             d.scorer.set_muted(d.sub_muted || d.pub_muted, now);
             (d.up, allocation_tid)
         };
-        if let Some(tid) = allocation_tid {
+        if !binding && let Some(tid) = allocation_tid {
             if self.downs.get(di).is_some_and(|d| d.negotiated && d.is_video()) {
                 self.allocate_changed_tracks(tid, &[di], now);
             } else {
@@ -649,11 +653,15 @@ impl MediaEngine {
     // Go DownTrack.onBindAndConnectedChange starts layer acquisition when
     // both conditions hold. Allocate once per SDP batch, in either order.
     pub(crate) fn on_downtracks_writable(&mut self, tid: TransportId, now: Instant) {
-        if self
-            .transports
-            .get(&tid)
-            .is_some_and(|t| t.spec.fire_track_by_rtp && t.connected && t.usable())
-        {
+        self.on_downtracks_bound(tid, &[], now);
+    }
+
+    pub(crate) fn on_downtracks_bound(&mut self, tid: TransportId, bound: &[usize], now: Instant) {
+        let Some(t) = self.transports.get(&tid) else { return };
+        if !t.connected || !t.usable() {
+            return;
+        }
+        if t.spec.fire_track_by_rtp {
             for (_, d) in self.downs.iter_mut() {
                 if d.transport == Some(tid)
                     && d.negotiated
@@ -665,15 +673,25 @@ impl MediaEngine {
                 }
             }
         }
-        if self
-            .transports
-            .get(&tid)
-            .is_some_and(|t| t.connected && t.usable())
-            && self.downs.iter().any(|(_, d)| {
-                d.transport == Some(tid) && d.negotiated && !d.codec_failed && d.is_video()
-            })
-        {
-            self.allocate_transport(tid, now);
+        let video = |d: &DownTrack| {
+            d.transport == Some(tid) && d.negotiated && !d.codec_failed && d.is_video()
+        };
+        if bound.is_empty() {
+            // ICE connected after SDP. All negotiated tracks become writable.
+            if self.downs.iter().any(|(_, d)| video(d)) {
+                self.allocate_transport(tid, now);
+            }
+            return;
+        }
+        // StreamAllocator.AddTrack posts allocateTrack for new videos only.
+        // An audio-only reoffer must not redistribute existing video grants.
+        let added: Vec<_> = bound.iter().copied()
+            .filter(|&di| self.downs.get(di).is_some_and(video))
+            .collect();
+        if !added.is_empty() {
+            self.allocate_changed_tracks(tid, &added, now);
+        } else if self.downs.iter().any(|(_, d)| video(d)) {
+            self.update_transport_allocation(tid, now, AllocationPass::Retain);
         }
     }
 
