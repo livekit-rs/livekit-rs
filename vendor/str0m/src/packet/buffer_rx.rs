@@ -320,8 +320,13 @@ impl DepacketizingBuffer {
                 }
 
                 let (head, tail) = partition.unwrap_or_else(|| {
+                    // VP8 sets S at each partition boundary. Only partition zero
+                    // can start a frame, even if a later partition arrives first.
+                    let head = self.depack.is_partition_head(data.as_ref())
+                        && (!matches!(self.depack, CodecDepacketizer::Vp8(_))
+                            || data.first().is_some_and(|b| b & 0x07 == 0));
                     (
-                        self.depack.is_partition_head(data.as_ref()),
+                        head,
                         self.depack
                             .is_partition_tail(meta.header.marker, data.as_ref()),
                     )
@@ -2538,6 +2543,20 @@ mod keyframe_skip_boundaries {
 
     fn is_key(dep: &Depacketized) -> bool {
         codec_extra_is_keyframe(&dep.codec_extra)
+    }
+
+    #[test]
+    fn vp8_late_partition_zero_repairs_a_multi_partition_frame() {
+        let now = Instant::now();
+        let mut buf = vp8();
+        // S=1 on partition one starts a partition within the same picture.
+        buf.push(meta(now, 12, 600, true), [0x11, 0xcc, 0xcc]);
+        assert!(buf.pop(now, TIMEOUT).is_none());
+        buf.push(meta(now, 11, 600, false), VP8_KEY_START);
+        let frame = buf.pop(now, TIMEOUT).expect("repaired frame").unwrap();
+        assert!(is_key(&frame));
+        assert_eq!(frame.seq_range(), SeqNo::from(11)..=SeqNo::from(12));
+        assert!(buf.pop(now, TIMEOUT).is_none());
     }
 
     #[test]
