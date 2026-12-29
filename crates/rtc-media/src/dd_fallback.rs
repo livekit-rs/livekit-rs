@@ -544,7 +544,12 @@ impl MediaEngine {
                 match slot {
                     crate::av1::PacketSlot::Media(sequence) if selected => {
                         let mut extensions = packet.header.ext_vals.clone();
-                        extensions.rtx_source_spatial = max_layer.max(0) as u8;
+                        extensions.rtx_source_spatial = if up.svc {
+                            dd_layer.map_or(info.spatial, |layer| layer.0)
+                        } else {
+                            max_layer
+                        }
+                        .max(0) as u8;
                         extensions.mid = None;
                         extensions.rid = None;
                         extensions.rid_repair = None;

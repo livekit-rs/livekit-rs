@@ -78,10 +78,12 @@ impl Payloader {
             ..
         } = to_payload;
 
+        let mut forwarding_vp9 = false;
         let chunks = if let (crate::packet::CodecPacketizer::Vp9(packetizer), Some(hint)) = (
             &mut self.pack,
             ext_vals.user_values.get::<crate::media::Vp9Forwarding>(),
         ) {
+            forwarding_vp9 = true;
             packetizer.packetize_forwarding(mtu, data.as_ref(), *hint)?
         } else if let (crate::packet::CodecPacketizer::Vp8(packetizer), Some(hint)) = (
             &mut self.pack,
@@ -106,6 +108,11 @@ impl Payloader {
             let nackable = self.pack.nackable();
 
             let mut pkt_ext_vals = ext_vals.clone();
+            if forwarding_vp9 {
+                // packetize_forwarding writes a two-byte picture ID followed
+                // by the layer byte. Each fragment carries its own SID.
+                pkt_ext_vals.rtx_source_spatial = (data[3] >> 1) & 7;
+            }
             if !pkt_ext_vals.user_values.is_empty() {
                 pkt_ext_vals
                     .user_values
@@ -237,6 +244,57 @@ mod frame_custom_tests {
             self.0.push(packet);
         }
     }
+    #[test]
+    fn vp9_forwarding_tags_each_fragment_with_its_rtx_layer() {
+        let spec = CodecSpec {
+            codec: Codec::Vp9,
+            clock_rate: Frequency::NINETY_KHZ,
+            channels: None,
+            format: FormatParams::default(),
+        };
+        let mut payloader = Payloader::new(spec, Vp9PacketizerMode::default());
+        let mut values = ExtensionValues::default();
+        values.user_values.set(crate::media::Vp9Forwarding {
+            source_picture_id: 0,
+            picture_bits: 0,
+            flexible: [false; 3],
+            predicted: [false; 3],
+            reference_diffs: [[0; 3]; 3],
+            ends: [Some(2), Some(4), Some(6)],
+            temporal: 0,
+            switching_up: [false; 3],
+            dependent: [false, true, true],
+            target_spatial: 2,
+            complete: true,
+            keyframe: true,
+        });
+        let mut sink = Sink::default();
+        payloader
+            .push_sample(
+                ToPayload {
+                    pt: Pt::new_with_value(96),
+                    rid: None,
+                    wallclock: Instant::now(),
+                    rtp_time: MediaTime::from_millis(1),
+                    not_before: None,
+                    start_of_talk_spurt: false,
+                    sequence_gap: 0,
+                    dropped_slot: false,
+                    data: vec![0x80, 0, 0x81, 0, 0x82, 0, 0xc2, 2, 2, 2, 0xc2].into(),
+                    ext_vals: values,
+                },
+                9,
+                &mut sink,
+            )
+            .unwrap();
+        let layers: Vec<_> = sink
+            .0
+            .iter()
+            .map(|p| p.ext_vals.rtx_source_spatial)
+            .collect();
+        assert_eq!(layers, [0, 0, 1, 1, 2, 2]);
+    }
+
     #[test]
     fn vp8_forwarding_fragments_keep_ids_sync_and_mtu() {
         let spec = CodecSpec {

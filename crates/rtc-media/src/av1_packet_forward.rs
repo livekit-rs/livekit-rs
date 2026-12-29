@@ -358,6 +358,13 @@ impl MediaEngine {
                 match (slot, selection) {
                     (PacketSlot::Media(sequence), Some(selection)) => {
                         let mut exts = packet.header.ext_vals.clone();
+                        // Cache the packet's layer, not the selected decode target:
+                        // a high target also forwards packets from lower layers.
+                        exts.rtx_source_spatial = if up.svc {
+                            parsed.spatial()
+                        } else {
+                            up.tracker_spatial(data.rid) as u8
+                        };
                         exts.mid = None;
                         exts.rid = None;
                         exts.rid_repair = None;
