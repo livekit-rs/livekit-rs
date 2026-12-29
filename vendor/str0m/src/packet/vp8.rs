@@ -783,8 +783,6 @@ impl Depacketizer for Vp8Depacketizer {
 
         if self.l == 1 {
             self.tl0_pic_idx = reader.get_u8().ok_or(PacketError::ErrShortPacket)?;
-            self.extended_tl0_pic_idx =
-                Some(extend_u8(self.extended_tl0_pic_idx, self.tl0_pic_idx));
             payload_index += 1;
         }
 
@@ -843,6 +841,11 @@ impl Depacketizer for Vp8Depacketizer {
             1
         };
 
+        // Advance both counters only after validating the entire descriptor and payload.
+        if self.l == 1 {
+            self.extended_tl0_pic_idx =
+                Some(extend_u8(self.extended_tl0_pic_idx, self.tl0_pic_idx));
+        }
         if self.i == 1 {
             self.extended_pid = Some(self.extend_picture(wide));
         }
@@ -887,6 +890,28 @@ impl Depacketizer for Vp8Depacketizer {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn vp8_truncated_descriptor_does_not_shift_base_layer_epoch() -> Result<(), PacketError> {
+        let mut dep = Vp8Depacketizer::default();
+        let mut out = Vec::new();
+        for (id, base) in [(1, 200), (2, 205)] {
+            let mut extra = CodecExtra::None;
+            dep.depacketize(&[0x90, 0xe0, id, base, 0, 1], &mut out, &mut extra)?;
+            let CodecExtra::Vp8(frame) = extra else {
+                panic!("missing VP8 metadata");
+            };
+            assert_eq!(frame.tl0_picture_id, Some(u64::from(base)));
+            if id == 1 {
+                // TL0 is present but the required temporal byte is missing.
+                let mut partial = CodecExtra::None;
+                let truncated = [0x90, 0xe0, 2, 75];
+                let result = dep.depacketize(&truncated, &mut out, &mut partial);
+                assert!(matches!(result, Err(PacketError::ErrShortPacket)));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn vp8_mixed_picture_widths_use_the_previous_wrap_size() -> Result<(), PacketError> {
