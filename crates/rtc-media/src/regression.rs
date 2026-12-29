@@ -4066,6 +4066,37 @@ fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
 }
 
 #[test]
+fn svc_probe_waits_for_the_selected_temporal_layer_before_first_rate_sample() {
+    let now = Instant::now();
+    let high = crate::allocator::LayerGrant { spatial: 0, temporal: 2 };
+    let low = crate::allocator::LayerGrant { spatial: 0, temporal: 0 };
+    for (mime, svc) in [("video/VP9", true), ("video/AV1", true), ("video/AV1", false)] {
+        let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+        let d = engine.downs.get_mut(di).unwrap();
+        let up = engine.ups.get_mut(d.up).unwrap();
+        up.mime = mime.into();
+        up.svc = svc;
+        assert_eq!(up.max_seen_temporal, None);
+        d.target = 0;
+        if mime == "video/VP9" {
+            d.on_vp9_frame(0, 0, true, 2, false, true);
+            d.on_vp9_frame(0, 2, false, 2, false, true);
+        } else {
+            d.commit_av1_packet_selection(0, 0, 2);
+        }
+        assert!(d.grant_locked(low, up));
+        assert!(!d.grant_locked(high, up), "{mime} svc={svc}");
+        if mime == "video/VP9" {
+            d.on_vp9_frame(0, 2, false, 2, true, true);
+        } else {
+            d.commit_av1_packet_selection(0, 2, 2);
+        }
+        assert!(d.grant_locked(high, up));
+        assert!(!d.grant_locked(low, up));
+    }
+}
+
+#[test]
 fn vp8_probe_waits_for_temporal_sync_before_first_rate_sample() {
     let now = Instant::now();
     let (mut engine, _, di) = peer_stats_allocation_fixture(now);
