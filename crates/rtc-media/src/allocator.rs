@@ -141,6 +141,34 @@ impl AllocTrack {
         self.bitrates[spatial][self.max_temporal as usize] = price;
     }
 
+    /// AllocateOptimal chooses a locked stream's target from tracker activity,
+    /// even before a bitrate sample. Only simulcast can overshoot preference.
+    pub(crate) fn optimal_grant(&mut self, current: i32) -> LayerGrant {
+        if !self.cap().valid() {
+            return LayerGrant::PAUSED;
+        }
+        let Some(recovery) = self.recovery.filter(|_| current >= 0) else {
+            return optimal(self).0;
+        };
+        let active = recovery.available[..=self.cap().spatial as usize]
+            .iter()
+            .rposition(|&seen| seen)
+            .or_else(|| {
+                if recovery.simulcast {
+                    recovery.available.iter().rposition(|&seen| seen)
+                } else {
+                    None
+                }
+            });
+        let target = LayerGrant {
+            spatial: active.map_or(current, |layer| layer as i32),
+            temporal: self.cap().temporal,
+        };
+        let price = optimal_at(&self.recovery_rates(), target).1;
+        self.bitrates[target.spatial as usize][target.temporal as usize] = price;
+        target
+    }
+
     fn for_recovery(&self) -> Self {
         Self { bitrates: self.recovery_rates(), ..self.clone() }
     }
@@ -1896,6 +1924,39 @@ mod tests {
             result.commit_dry_target(0, &camera, LayerGrant::PAUSED);
             assert_eq!(result.grant(0), expected);
             assert_eq!(result.video_bps, cost);
+        }
+    }
+
+    #[test]
+    fn optimal_prices_overshoot_only_when_simulcast_has_no_in_range_layer() {
+        let mut camera = track(1, 0, B);
+        camera.bitrates = [[0; 4], [0; 4], [400, 500, 0, 0]];
+        camera.recovery = recovery_target(camera.cap(), Some(2), &camera.bitrates, [false, false, true]);
+        camera.price_optimal_temporal();
+        assert_eq!(camera.optimal_grant(0).spatial, 0);
+        camera.recovery.as_mut().unwrap().simulcast = true;
+        let grant = camera.optimal_grant(0);
+        assert_eq!(grant, LayerGrant { spatial: 2, temporal: 2 });
+        assert_eq!(camera.cost(grant), 500);
+        assert_eq!(camera.recovery_rates()[2][2], 0);
+    }
+
+    #[test]
+    fn optimal_zero_rate_follows_locked_or_resumed_encoding() {
+        for (current, active, expected) in [
+            (0, [false; 3], 0),
+            (0, [true, true, false], 1),
+            (2, [true, false, false], 0),
+            (-1, [false; 3], 2),
+        ] {
+            let mut camera = track(1, 2, B);
+            camera.recovery = recovery_target(camera.cap(), Some(1), &[[0; 4]; 3], active);
+            camera.price_allocation(None);
+            camera.price_optimal_temporal();
+            let grant = camera.optimal_grant(current);
+            let result = plan_for_grants(None, &[camera], 0, &[grant]);
+            assert_eq!(result.grant(0), LayerGrant { spatial: expected, temporal: 1 });
+            assert_eq!(result.video_bps, 0);
         }
     }
 

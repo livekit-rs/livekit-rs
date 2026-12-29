@@ -3118,8 +3118,12 @@ impl MediaEngine {
         };
         let optimal_pass = !use_current && !hold && capacity.is_none();
         if optimal_pass {
-            for track in tracks.iter_mut().filter(|track| !track.exempt) {
-                track.price_optimal_temporal();
+            for (&di, track) in video.iter().zip(&mut tracks) {
+                if !track.exempt {
+                    track.price_optimal_temporal();
+                }
+                let current = downs.get(di).map_or(INVALID_SPATIAL, |d| d.current);
+                fixed_grants.push(track.optimal_grant(current));
             }
         }
         // Unmuting can leave the same invalid grant but change its reason
@@ -3179,7 +3183,7 @@ impl MediaEngine {
                 committed_deficit(index, grant)
             }
         };
-        let mut plan = if use_current || hold {
+        let mut plan = if use_current || hold || optimal_pass {
             allocator::plan_for_grants(capacity, &tracks, audio_count, &fixed_grants)
         } else {
             allocator::plan_with_unmanaged_policy(
