@@ -2449,8 +2449,7 @@ impl MediaEngine {
         let mut reallocate = Vec::new();
         for tid in tids {
             // A keyframe or a temporal switching point can land between
-            // allocations. Go reads GetCurrent on every padding probe. Only
-            // refresh the ranking when a tracked layer changed lock state.
+            // allocations. Refresh lock state before pricing a padding probe.
             let t = &self.transports[&tid];
             if t.allocator_deficient && t.probe_locks.iter().any(|&(di, locked)| {
                 let Some(d) = self.downs.get(di).filter(|d| d.transport == Some(tid)) else {
@@ -2459,6 +2458,12 @@ impl MediaEngine {
                 self.ups.get(d.up).is_none_or(|up| d.grant_locked(d.last_grant, up) != locked)
             }) {
                 self.update_transport_allocation(tid, now, AllocationPass::Retain);
+            } else if t.allocator_deficient && t.bw_override_bps == 0
+                && t.remote_feedback.is_none()
+                && t.send_side.as_ref().is_some_and(|s| !s.probes_with_media() && s.can_probe(now))
+            {
+                // A bitrate window may close before its allocation notification.
+                self.update_transport_allocation(tid, now, AllocationPass::PaddingProbe);
             }
             let Some(t) = self.transports.get_mut(&tid) else {
                 continue;
@@ -3308,6 +3313,14 @@ impl MediaEngine {
         let probe = probe.filter(|_| !hold);
         // Like maybeProbeWithPadding, price both the current usage and the
         // next transition at the due ping. Never commit a grant on a probe.
+        if t.has_bwe && t.remote_feedback.is_none()
+            && let Some(send_side) = &mut t.send_side
+        {
+            send_side.note_allocation(
+                i64::try_from(plan.video_bps).unwrap_or(i64::MAX),
+                probe.map(|candidate| candidate.delta),
+            );
+        }
         if pass == AllocationPass::PaddingProbe {
             if let Some(remote) = &mut t.remote_feedback {
                 let mids = video.iter().filter_map(|di| downs.get(*di)?.mid).collect();
@@ -3531,16 +3544,6 @@ impl MediaEngine {
             t.rtc
                 .bwe()
                 .set_desired_bitrate(Bitrate::bps(action.desired_bps));
-            // The probe lifecycle reads its two track-derived values from the
-            // pass that owns the layer costs: the expected usage and the
-            // next-higher transition of the farthest deficient track. Go reads
-            // both straight out of its track registry on every ping.
-            if let Some(send_side) = &mut t.send_side {
-                send_side.note_allocation(
-                    i64::try_from(plan.video_bps).unwrap_or(i64::MAX),
-                    probe.map(|candidate| candidate.delta),
-                );
-            }
             tracing::debug!(transport = %tid, native_estimate_bps = ?t.estimate_bps, capacity_bps = ?capacity, video_budget_bps = ?plan.video_budget_bps,
                 next_layer_wire_bps = ?next_layer_wire_bps, desired_wire_bps = desired, caps = ?plan.caps, layer_costs = ?tracks,
                 allocated_bps = plan.allocated_bps, overshoot_bps = plan.overshoot_bps,

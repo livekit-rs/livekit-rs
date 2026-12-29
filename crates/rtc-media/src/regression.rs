@@ -4291,6 +4291,34 @@ fn check_receiver_reprobe(keep_base: bool) {
 }
 
 #[test]
+fn native_probe_prices_the_latest_completed_window() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let ui = e.downs.get(di).unwrap().up;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 125_000, now);
+    let at = now + Duration::from_secs(1);
+    up.advance_bitrate_reports(at);
+    let due = now + Duration::from_secs(4);
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.allocator_ping_at = Some(due);
+    e.allocate_transport(tid, at);
+    let grant = e.downs.get(di).unwrap().last_grant;
+    // A complete new window can precede the allocator's price notification.
+    let up = e.ups.get_mut(ui).unwrap();
+    up.record_bitrate_bytes(0, 0, 225_000, at);
+    up.advance_bitrate_reports(due);
+    e.probe_ping(due);
+    assert_eq!(e.downs.get(di).unwrap().last_grant, grant);
+    let t = e.transports.get_mut(&tid).unwrap();
+    let probe = t.send_side.as_mut().unwrap().stop_probe_cluster(due).unwrap();
+    assert_eq!(probe.goal.desired_bps, 720_000);
+}
+
+#[test]
 fn receiver_ping_wakes_idle_padding_only_when_due() {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
@@ -5679,6 +5707,18 @@ fn encrypted_probe_fixture(start: Instant) -> (MediaEngine, TransportId, Rtc) {
     (engine, tid, peer)
 }
 
+// Give the real allocator a measured, paused layer to probe on the next tick.
+fn seed_probe_layer(engine: &mut MediaEngine, di: usize, due: Instant, bytes: usize) {
+    let d = engine.downs.get_mut(di).unwrap();
+    let tid = d.transport.unwrap();
+    let up = engine.ups.get_mut(d.up).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, bytes, due - Duration::from_secs(1));
+    up.advance_bitrate_reports(due);
+    engine.transports.get_mut(&tid).unwrap().spec.allow_pause = true;
+    engine.allocate_transport(tid, due);
+}
+
 #[test]
 fn expired_padding_window_releases_the_probe_without_feedback() {
     let start = Instant::now();
@@ -5687,7 +5727,8 @@ fn expired_padding_window_releases_the_probe_without_feedback() {
     let t = engine.transports.get_mut(&tid).unwrap();
     t.allocator_deficient = true;
     t.allocator_ping_at = Some(due);
-    t.send_side.as_mut().unwrap().note_allocation(0, Some(500_000));
+    let di = engine.downs.iter().next().unwrap().0;
+    seed_probe_layer(&mut engine, di, due, 62_500);
     engine.probe_ping(due);
     let t = engine.transports.get_mut(&tid).unwrap();
     let cluster = t.send_side.as_ref().unwrap().probe_cluster_id();
@@ -5718,10 +5759,8 @@ fn native_warning_cancels_the_active_padding_window_before_finalization() {
     t.allocator_deficient = true;
     t.allocator_ping_at = Some(due);
     // Keep the probe byte goal above the 36 KB feedback replay.
-    t.send_side
-        .as_mut()
-        .unwrap()
-        .note_allocation(0, Some(10_000_000));
+    let di = engine.downs.iter().next().unwrap().0;
+    seed_probe_layer(&mut engine, di, due, 1_250_000);
     engine.probe_ping(due);
     let t = engine.transports.get_mut(&tid).unwrap();
     assert!(t.native_probe_expiry.is_some());

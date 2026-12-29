@@ -411,7 +411,7 @@ fn controlled_consumer(native: bool, probe: bool) {
             t.bw_override_bps = 0;
             t.allocator_deficient = true;
             t.allocator_ping_at = Some(due);
-            t.send_side.as_mut().unwrap().note_allocation(0, Some(500_000));
+            seed_probe_layer(&mut engine, camera, due, 62_500);
             engine.probe_ping(due);
             for ms in 0..100 {
                 engine.handle_timeout(due + Duration::from_millis(ms));
