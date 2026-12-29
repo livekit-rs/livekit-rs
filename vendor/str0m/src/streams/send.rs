@@ -297,6 +297,7 @@ pub struct StreamTx {
 /// no header extension values, no CSRC entries and no VP8 rewrite.
 #[derive(Debug)]
 pub struct RtpWrite {
+    source_at: Instant,
     pt: Pt,
     seq_no: SeqNo,
     time: u32,
@@ -319,6 +320,13 @@ struct StartupSilence;
 pub(crate) struct DecoderFlush;
 
 impl RtpWrite {
+    // The sequencer starts the first retry cooldown at packet arrival,
+    // independently of the frame clock used for sender reports.
+    pub(crate) fn source_at(mut self, at: Instant) -> Self {
+        self.source_at = at;
+        self
+    }
+
     /// Exclude decoder flush frames from FlexFEC without counting them as padding.
     pub fn decoder_flush(mut self) -> Self {
         self.ext_vals.user_values.set(DecoderFlush);
@@ -370,6 +378,7 @@ impl RtpWrite {
             seq_no,
             time,
             wallclock,
+            source_at: wallclock,
             marker: false,
             padding_only: false,
             ext_vals: ExtensionValues::default(),
@@ -805,6 +814,7 @@ impl StreamTx {
     /// The write command carries the RTP payload and optional RTP metadata.
     pub fn write_rtp(&mut self, rtp: RtpWrite) {
         let RtpWrite {
+            source_at,
             pt,
             seq_no,
             time,
@@ -865,7 +875,7 @@ impl StreamTx {
             header,
             payload,
             vp8_patch,
-            source_at: wallclock,
+            source_at,
             nackable,
             // The overall idea for str0m is to only drive time forward from handle_input. If we
             // used a "now" argument to write_rtp(), we effectively get a second point that also need
@@ -2884,7 +2894,8 @@ mod test {
         let mut stream = nacked_stream(arrival, Some(MediaKind::Video));
         stream.set_rtx_cache(32, DEFAULT_RTX_CACHE_DURATION, None);
         stream.write_rtp(
-            RtpWrite::new(96.into(), 7.into(), 90_000, arrival, vec![0x10u8; 100])
+            RtpWrite::new(96.into(), 7.into(), 90_000, arrival - Duration::from_millis(30), vec![0x10u8; 100])
+                .source_at(arrival)
                 .nackable(true),
         );
         stream.send_queue.handle_timeout(sent);

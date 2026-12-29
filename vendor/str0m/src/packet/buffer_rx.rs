@@ -756,6 +756,7 @@ impl DepacketizingBuffer {
                 }
                 if let (Some(parts), Some(&descriptor)) = (&mut fragments, entry.remaining().first()) {
                     parts.push(crate::media::Vp8Fragment {
+                        received: Some(entry.meta.received),
                         end: data.len(),
                         descriptor,
                         fields: (vp8.i << 7) | (vp8.l << 6) | (vp8.t << 5) | (vp8.k << 4),
@@ -2572,17 +2573,22 @@ mod keyframe_skip_boundaries {
         // S=1 on partition one starts a partition within the same picture.
         buf.push(meta(now, 12, 600, true), [0x11, 0xcc, 0xcc]);
         assert!(buf.pop(now, TIMEOUT).is_none());
-        buf.push(meta(now, 11, 600, false), VP8_KEY_START);
-        let frame = buf.pop(now, TIMEOUT).expect("repaired frame").unwrap();
+        let late = now + Duration::from_millis(7);
+        buf.push(meta(late, 11, 600, false), VP8_KEY_START);
+        let frame = buf.pop(late, TIMEOUT).expect("repaired frame").unwrap();
         assert!(is_key(&frame));
         assert_eq!(frame.seq_range(), SeqNo::from(11)..=SeqNo::from(12));
         let ext = frame.ext_vals();
         let hint = *ext.user_values.get::<crate::media::Vp8Forwarding>().unwrap();
         let parts = ext.user_values.get::<crate::media::Vp8Fragments>();
         let mut tx = crate::packet::Vp8Packetizer::default();
-        let packets = tx.packetize_forwarding(1200, &frame.data, hint, parts).unwrap();
+        let mut arrivals = Vec::new();
+        let packets = tx.packetize_forwarding(1200, &frame.data, hint, parts, &mut arrivals).unwrap();
+        assert_eq!(arrivals, [late, now]);
+        arrivals.clear();
         assert_eq!(packets, [VP8_KEY_START.to_vec(), vec![0x11, 0xcc, 0xcc]]);
-        let split = tx.packetize_forwarding(2, &frame.data, hint, parts).unwrap();
+        let split = tx.packetize_forwarding(2, &frame.data, hint, parts, &mut arrivals).unwrap();
+        assert_eq!(arrivals, [late, late, late, now, now]);
         assert_eq!(split, [[0x10, 0], [0, 0xaa], [0, 0xaa], [0x11, 0xcc], [1, 0xcc]]);
         assert!(buf.pop(now, TIMEOUT).is_none());
     }
@@ -2614,7 +2620,7 @@ mod keyframe_skip_boundaries {
         rewritten.picture_id = Some(130);
         let packets = crate::packet::Vp8Packetizer::default()
             .packetize_forwarding(1200, &frame.data, rewritten,
-                ext.user_values.get::<crate::media::Vp8Fragments>())
+                ext.user_values.get::<crate::media::Vp8Fragments>(), &mut Vec::new())
             .unwrap();
         assert_eq!(packets[0], [0xb0, 0xf0, 0x80, 130, 9, 0x21, 0, 1]);
         assert_eq!(packets[1], VP8_CONT);

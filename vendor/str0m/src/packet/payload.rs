@@ -30,6 +30,7 @@ pub(crate) struct OutgoingPacket {
     pub seq_no: SeqNo,
     pub rtp_time: u32,
     pub wallclock: Instant,
+    pub source_at: Instant,
     pub marker: bool,
     pub nackable: bool,
     pub ext_vals: ExtensionValues,
@@ -78,6 +79,7 @@ impl Payloader {
             ..
         } = to_payload;
 
+        let mut arrivals = Vec::new();
         let mut forwarding_vp9 = false;
         let chunks = if let (crate::packet::CodecPacketizer::Vp9(packetizer), Some(hint)) = (
             &mut self.pack,
@@ -94,6 +96,7 @@ impl Payloader {
                 data.as_ref(),
                 *hint,
                 ext_vals.user_values.get::<crate::media::Vp8Fragments>(),
+                &mut arrivals,
             )?
         } else {
             self.pack.packetize(mtu, data.as_ref())?
@@ -113,6 +116,9 @@ impl Payloader {
             let mut nackable = self.pack.nackable();
 
             let mut pkt_ext_vals = ext_vals.clone();
+            if !arrivals.is_empty() {
+                pkt_ext_vals.user_values.remove::<crate::media::Vp8Fragments>();
+            }
             if forwarding_vp9 {
                 // packetize_forwarding writes a two-byte picture ID followed
                 // by the layer byte. Each fragment carries its own SID.
@@ -145,6 +151,7 @@ impl Payloader {
                 seq_no,
                 rtp_time: rtp_time_u32,
                 wallclock,
+                source_at: arrivals.get(idx).copied().unwrap_or(wallclock),
                 marker,
                 nackable,
                 ext_vals: pkt_ext_vals,
@@ -175,6 +182,7 @@ impl PacketSink for StreamTx {
                 packet.wallclock,
                 packet.payload,
             )
+            .source_at(packet.source_at)
             .marker(packet.marker)
             .ext_vals(packet.ext_vals)
             .nackable(packet.nackable),
@@ -227,6 +235,7 @@ impl PacketSink for RedSink<'_> {
                 packet.wallclock,
                 wrapped.into_payload(),
             )
+            .source_at(packet.source_at)
             .marker(packet.marker)
             .ext_vals(packet.ext_vals)
             .nackable(packet.nackable),

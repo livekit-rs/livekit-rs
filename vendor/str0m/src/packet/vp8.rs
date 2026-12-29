@@ -467,9 +467,11 @@ impl Vp8Packetizer {
         payload: &[u8],
         hint: crate::media::Vp8Forwarding,
         fragments: Option<&crate::media::Vp8Fragments>,
+        arrivals: &mut Vec<std::time::Instant>,
     ) -> Result<Vec<Vec<u8>>, PacketError> {
         // Reuse the source partition boundaries only for an unchanged frame size.
         let fallback = [crate::media::Vp8Fragment {
+            received: None,
             end: payload.len(),
             descriptor: (u8::from(hint.discardable) << 5) | 0x10,
             fields: 0xf0,
@@ -511,6 +513,9 @@ impl Vp8Packetizer {
                     packet[0] &= !0x10;
                 }
                 packet.extend_from_slice(chunk);
+                if let Some(received) = part.received {
+                    arrivals.push(received);
+                }
                 packets.push(packet);
             }
             start = end;

@@ -235,6 +235,7 @@ pub struct Vp8Fragments(pub(crate) std::sync::Arc<[Vp8Fragment]>);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Vp8Fragment {
+    pub received: Option<Instant>,
     pub end: usize,
     pub descriptor: u8,
     pub fields: u8,
