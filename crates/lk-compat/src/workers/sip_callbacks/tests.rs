@@ -150,7 +150,8 @@ fn modern_call_wins_legacy_normalization_but_dispatch_filters_use_real_legacy_fi
     let mut rule = direct("specific", "r", "");
     rule.value.numbers = vec!["modern-to".into()];
     assert!(match_rule(None, &[rule.clone()], &req).unwrap().is_none());
-    rule.value.numbers = vec![req.called_number.clone()];
+    rule.value.numbers = vec!["1-800".into()];
+    rule.value.inbound_numbers = vec!["(123) 45678".into()];
     assert!(match_rule(None, &[rule], &req).unwrap().is_some());
     assert_eq!(split_legacy_address("[fe80::1%eth0]:sip"), "fe80::1%eth0");
     assert_eq!(split_legacy_address("2001:db8::1"), "2001:db8::1");
@@ -207,6 +208,19 @@ fn room_generation_uses_caller_mask_for_individual_and_called_number_for_callee(
     let mut req = request();
     let out = evaluate_selected(None, &r, &req, || "fixed".into()).unwrap();
     assert_eq!(out.message.room_name, "in_+12345678_fixed");
+    req.calling_number = "1".repeat(247);
+    let exact = evaluate_selected(None, &r, &req, || "fixed".into()).unwrap();
+    assert_eq!(
+        exact.message.room_name,
+        format!("in_{}_fixed", req.calling_number)
+    );
+    req.calling_number.push('2');
+    let long = evaluate_selected(None, &r, &req, || "fixed".into()).unwrap();
+    assert_eq!(long.message.room_name.len(), 256);
+    assert_eq!(
+        long.message.participant_identity,
+        format!("sip_{}", req.calling_number)
+    );
     r.value.rule = Some(pb::SipDispatchRule {
         rule: Some(pb::sip_dispatch_rule::Rule::DispatchRuleCallee(
             pb::SipDispatchRuleCallee {
@@ -216,6 +230,12 @@ fn room_generation_uses_caller_mask_for_individual_and_called_number_for_callee(
             },
         )),
     });
+    req.called_number = "猫".repeat(100);
+    let out = evaluate_selected(None, &r, &req, || "fixed".into()).unwrap();
+    assert_eq!(
+        out.message.room_name,
+        format!("callee_{}_31d340fd2960d9f2_fixed", "猫".repeat(75))
+    );
     req.called_number = "+999".into();
     let out = evaluate_selected(None, &r, &req, || "fixed".into()).unwrap();
     assert_eq!(out.message.room_name, "callee_+999_fixed");
@@ -357,5 +377,59 @@ fn trunk_conflict_quotes_non_printable_unicode_with_fixed_go_strconv_rules() {
     assert_eq!(
         error.message,
         "twirp error failed_precondition: Multiple SIP Trunks matched for \"called\\u200dnumber\""
+    );
+}
+
+#[test]
+fn weighted_dispatch_preserves_config_and_selects_one_agent_on_the_wire() {
+    let mut rule = direct("split", "room", "").value;
+    let target = |name: &str, weight| pb::SipAgentSplitTarget {
+        weight,
+        agent: Some(pb::RoomAgentDispatch {
+            agent_name: name.into(),
+            ..Default::default()
+        }),
+    };
+    let mut split = pb::SipAgentSplit {
+        targets: vec![
+            target("a", u32::MAX),
+            target("off", 0),
+            target("b", u32::MAX),
+        ],
+    };
+    assert_eq!(split_target(&split, u64::from(u32::MAX) - 1), Some(0));
+    assert_eq!(split_target(&split, u64::from(u32::MAX)), Some(2));
+    split.targets[0].weight = 0;
+    rule.agent_split = Some(split);
+    rule.room_config = Some(pb::RoomConfiguration {
+        max_participants: 7,
+        ..Default::default()
+    });
+    domain::validate_dispatch(&rule).unwrap();
+    let stored = Stored::typed(rule.clone());
+    let out = evaluate_selected(None, &stored, &request(), || panic!()).unwrap();
+    let config = out.message.room_config.unwrap();
+    assert_eq!(config.max_participants, 7);
+    assert_eq!(config.agents.len(), 1);
+    assert_eq!(config.agents[0].agent_name, "b");
+    assert_eq!(
+        out.wire
+            .nested("room_config")
+            .unwrap()
+            .project::<pb::RoomConfiguration>(),
+        config
+    );
+    rule.room_config = Some(config);
+    assert!(
+        domain::validate_dispatch(&rule)
+            .unwrap_err()
+            .contains("together")
+    );
+    rule.room_config = None;
+    rule.agent_split.as_mut().unwrap().targets[2].weight = 0;
+    assert!(
+        domain::validate_dispatch(&rule)
+            .unwrap_err()
+            .contains("positive weight")
     );
 }

@@ -317,8 +317,8 @@ fn match_rule<'a>(
     for rule in rules {
         // These filters intentionally use the legacy request fields, just like
         // fixed MatchDispatchRuleIter; SIPCall normalization does not mutate req.
-        if (!rule.inbound_numbers.is_empty() && !rule.inbound_numbers.contains(&req.calling_number))
-            || (!rule.numbers.is_empty() && !rule.numbers.contains(&req.called_number))
+        if !domain::match_numbers(&req.calling_number, &rule.inbound_numbers)
+            || !domain::match_numbers(&req.called_number, &rule.numbers)
         {
             continue;
         }
@@ -378,6 +378,47 @@ fn merged_media_wire(
     }
     wire.overlay(media)
 }
+// Go EvaluateDispatchRule uses the protocol's 256-byte default. Only the URI
+// user is shortened, and only when the separator and digest both fit.
+fn dispatch_room(prefix: &str, number: &str, random: Option<String>) -> String {
+    use std::fmt::Write;
+    const HASH_HEX_LEN: usize = 16;
+    let mut room = prefix.to_owned();
+    if !prefix.is_empty() {
+        room.push('_');
+    }
+    let suffix_len = random.as_ref().map_or(0, |id| 1 + id.len());
+    let limit = 256usize.saturating_sub(room.len() + suffix_len);
+    if number.len() > limit && limit > HASH_HEX_LEN {
+        let end = number.floor_char_boundary(limit - HASH_HEX_LEN - 1);
+        room.push_str(&number[..end]);
+        room.push('_');
+        for byte in &Sha256::digest(number.as_bytes())[..HASH_HEX_LEN / 2] {
+            write!(room, "{byte:02x}").unwrap();
+        }
+    } else {
+        room.push_str(number);
+    }
+    if let Some(id) = random {
+        room.push('_');
+        room.push_str(&id);
+    }
+    room
+}
+
+// Each target owns a half-open interval. A zero weight disables a target
+// without changing the stored rule. Sum in u64 even on 32-bit hosts.
+fn split_target(split: &pb::SipAgentSplit, mut position: u64) -> Option<usize> {
+    split.targets.iter().position(|target| {
+        let weight = u64::from(target.weight);
+        if position < weight {
+            return true;
+        }
+        position -= weight;
+        false
+    })
+}
+
 fn evaluate_selected(
     trunk: Option<&Stored<pb::SipInboundTrunkInfo>>,
     rule: &Stored<pb::SipDispatchRuleInfo>,
@@ -459,28 +500,10 @@ fn evaluate_selected(
     };
     let room = match upgraded_rule.rule.as_ref().and_then(|r| r.rule.as_ref()) {
         Some(pb::sip_dispatch_rule::Rule::DispatchRuleIndividual(v)) => {
-            let mut r = if v.room_prefix.is_empty() {
-                caller.clone()
-            } else {
-                format!("{}_{}", v.room_prefix, caller)
-            };
-            if !v.no_randomness {
-                r.push('_');
-                r.push_str(&random());
-            }
-            r
+            dispatch_room(&v.room_prefix, &caller, (!v.no_randomness).then(random))
         }
         Some(pb::sip_dispatch_rule::Rule::DispatchRuleCallee(v)) => {
-            let mut r = if v.room_prefix.is_empty() {
-                to(&call).user.clone()
-            } else {
-                format!("{}_{}", v.room_prefix, to(&call).user)
-            };
-            if v.randomize {
-                r.push('_');
-                r.push_str(&random());
-            }
-            r
+            dispatch_room(&v.room_prefix, &to(&call).user, v.randomize.then(random))
         }
         _ => room.into(),
     };
@@ -493,6 +516,26 @@ fn evaluate_selected(
     result.participant_attributes = attrs;
     result.room_preset = rule.room_preset.clone();
     result.room_config = rule.room_config.clone();
+    let mut config_wire = rule.wire.nested("room_config");
+    if let Some(split) = &rule.agent_split {
+        let total: u64 = split.targets.iter().map(|t| u64::from(t.weight)).sum();
+        if total > 0 {
+            let position = super::sip_gateway::uniform_index(total)?;
+            let index = split_target(split, position).expect("position below total weight");
+            let agent = split.targets[index].agent.clone().unwrap_or_default();
+            let agent_wire = rule
+                .wire
+                .nested("agent_split")
+                .and_then(|s| s.repeated("targets").into_iter().nth(index))
+                .and_then(|target| target.nested("agent"))
+                .unwrap_or_else(|| PreservedMessage::from_message(&agent));
+            let config = result.room_config.get_or_insert_with(Default::default);
+            config.agents = vec![agent];
+            config_wire
+                .get_or_insert_with(|| PreservedMessage::from_message(config))
+                .replace_repeated("agents", [agent_wire]);
+        }
+    }
     if let Some(t) = &upgraded_trunk {
         result.headers = t.headers.clone();
         result.headers_to_attributes = t.headers_to_attributes.clone();
@@ -513,7 +556,7 @@ fn evaluate_selected(
         .replace_nested("media", Some(&merged_media_wire(trunk, rule, &media)));
     output
         .wire
-        .replace_nested("room_config", rule.wire.nested("room_config").as_ref());
+        .replace_nested("room_config", config_wire.as_ref());
     if let Some(trunk) = trunk {
         for field in ["ringing_timeout", "max_call_duration"] {
             output

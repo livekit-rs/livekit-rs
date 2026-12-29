@@ -257,14 +257,17 @@ fn upgrade(req: &mut pb::CreateSipParticipantRequest) {
 }
 /// Rejection sampling, not biased modulo selection and not first-number fallback.
 fn choose_number(count: usize) -> Result<usize, RpcError> {
-    let count = count as u64;
+    uniform_index(count as u64).map(|n| n as usize)
+}
+
+pub(super) fn uniform_index(count: u64) -> Result<u64, RpcError> {
     let minimum = count.wrapping_neg() % count;
     loop {
         let mut bytes = [0u8; 8];
         getrandom::fill(&mut bytes).map_err(|e| RpcError::new("unknown", e.to_string()))?;
         let n = u64::from_le_bytes(bytes);
         if n >= minimum {
-            return Ok((n % count) as usize);
+            return Ok(n % count);
         }
     }
 }

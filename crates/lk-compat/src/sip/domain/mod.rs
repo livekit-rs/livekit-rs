@@ -671,7 +671,35 @@ pub fn validate_dispatch(info: &pb::SipDispatchRuleInfo) -> Result<(), String> {
     if info.rule.is_none() {
         return Err("missing rule".into());
     }
-    validate_media(info.media.as_ref())
+    validate_media(info.media.as_ref())?;
+    if let Some(split) = &info.agent_split {
+        if split.targets.is_empty() {
+            return Err("agent split must have at least one target".into());
+        }
+        if split.targets.len() > 10 {
+            return Err("agent split must have at most 10 targets".into());
+        }
+        for (i, target) in split.targets.iter().enumerate() {
+            if target
+                .agent
+                .as_ref()
+                .is_none_or(|a| a.agent_name.is_empty())
+            {
+                return Err(format!("agent split target {i}: missing agent name"));
+            }
+        }
+        if split.targets.iter().all(|t| t.weight == 0) {
+            return Err("agent split must have at least one target with a positive weight".into());
+        }
+        if info
+            .room_config
+            .as_ref()
+            .is_some_and(|c| !c.agents.is_empty())
+        {
+            return Err("agent split cannot be set together with agents in room config".into());
+        }
+    }
+    Ok(())
 }
 pub fn validate_create_dispatch(request: &pb::CreateSipDispatchRuleRequest) -> Result<(), String> {
     if request
