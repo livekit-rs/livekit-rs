@@ -1158,6 +1158,9 @@ impl UpTrack {
 
     pub(crate) fn set_expected_at(&mut self, layer: i32, now: Instant) {
         let layer = layer.clamp(-1, layers::MAX_SPATIAL);
+        if self.kind == TrackKind::Video {
+            self.scorer.set_layer_muted(layer == layers::INVALID_SPATIAL);
+        }
         for (index, seeder) in self.seeders.iter_mut().enumerate() {
             let spatial = index as i32;
             if spatial > layer {

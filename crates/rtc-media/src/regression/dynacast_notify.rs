@@ -209,6 +209,29 @@ fn assert_trace(trace: Trace) {
 }
 
 #[test]
+fn layer_mute_clears_lost_and_resumes_scoring_independently() {
+    let now = Instant::now();
+    let (mut engine, tracks) = fixture(2, Duration::ZERO, now);
+    let up = engine.ups.get_mut(tracks[0].0).unwrap();
+    up.set_expected_at(0, now);
+    up.scorer.mark_rtcp(now);
+    let dry = |up: &mut crate::uptrack::UpTrack, seconds| {
+        let at = now + Duration::from_secs(seconds);
+        up.scorer.add_sample(0, None, at);
+        up.scorer.update(at)
+    };
+    assert_eq!(dry(up, 6), 20.0);
+    up.set_expected_at(-1, now + Duration::from_secs(7));
+    assert_eq!(dry(up, 11), 100.0);
+    up.set_expected_at(0, now + Duration::from_secs(15));
+    assert_eq!(dry(up, 16), 20.0);
+    up.scorer.set_muted(true, now + Duration::from_secs(17));
+    up.set_expected_at(-1, now + Duration::from_secs(18));
+    up.set_expected_at(0, now + Duration::from_secs(19));
+    assert_eq!(dry(up, 21), 100.0);
+}
+
+#[test]
 fn single_codec_snapshot_control() {
     for batch in [false, true] {
         assert_trace(trace(1, batch));

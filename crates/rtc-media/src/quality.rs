@@ -54,6 +54,7 @@ pub(crate) struct Scorer {
     last_rtcp_at: Option<Instant>,
     unmuted_at: Option<Instant>,
     muted: bool,
+    layer_muted: bool,
     paused: bool,
 }
 
@@ -76,6 +77,7 @@ impl Scorer {
             last_rtcp_at: None,
             unmuted_at: None,
             muted: false,
+            layer_muted: false,
             paused: false,
         }
     }
@@ -117,6 +119,16 @@ impl Scorer {
             self.score = MAX_SCORE;
         }
         self.muted = muted;
+    }
+
+    // Dynacast OFF resets even LOST and resumes without publisher mute grace.
+    pub(crate) fn set_layer_muted(&mut self, muted: bool) {
+        if muted && !self.layer_muted {
+            self.layer_distance_sum = 0.0;
+            self.layer_samples = 0;
+            self.score = MAX_SCORE;
+        }
+        self.layer_muted = muted;
     }
 
     /// Bandwidth pause: POOR immediately (scorer.go:342-355).
@@ -181,6 +193,7 @@ impl Scorer {
         self.sampled = false;
         // Go requires more than half a window of unmuted media.
         if self.muted
+            || self.layer_muted
             || self.paused
             || self
                 .unmuted_at
@@ -194,7 +207,7 @@ impl Scorer {
             // sighting is the dry case.
             let rtcp_stale = self
                 .last_rtcp_at
-                .is_some_and(|t| now.saturating_duration_since(t) > QUALITY_WINDOW);
+                .is_some_and(|t| now.saturating_duration_since(t) > duration);
             self.score = if rtcp_stale { LOST_SCORE } else { POOR_SCORE };
             return self.score;
         }
@@ -320,7 +333,18 @@ mod tests {
         // and LOST needs an RTCP sighting that went stale, not merely the absence of packets.
         s.mark_rtcp(t0 + Duration::from_secs(10));
         s.add_sample(0, None, t0 + Duration::from_secs(16));
-        assert_eq!(s.update(t0 + Duration::from_secs(16)), LOST_SCORE);
+        // Six seconds since RTCP is still inside this eleven-second window.
+        assert_eq!(s.update(t0 + Duration::from_secs(16)), POOR_SCORE);
+        let end = t0 + Duration::from_secs(19);
+        s.mark_rtcp(end);
+        s.add_sample(0, None, end);
+        assert_eq!(s.update(end), POOR_SCORE);
+        let boundary = end + Duration::from_secs(3);
+        s.add_sample(0, None, boundary);
+        assert_eq!(s.update(boundary), POOR_SCORE);
+        let stale = boundary + Duration::from_secs(1);
+        s.add_sample(0, None, stale);
+        assert_eq!(s.update(stale), LOST_SCORE);
         assert_eq!(quality_of(s.score()), ConnectionQuality::Lost);
     }
 
