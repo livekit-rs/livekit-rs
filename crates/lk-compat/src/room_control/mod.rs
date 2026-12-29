@@ -1065,7 +1065,7 @@ impl RoomControl {
         // The source five-second lock is not claimed to be a perpetual HA lease.
         let lock = self
             .registry
-            .lock_room(&owner.key().name.0)
+            .scoped_lock(&owner.key().name.0)
             .await
             .map_err(error)?;
         let result = async {
@@ -1094,7 +1094,7 @@ impl RoomControl {
             Ok(())
         }
         .await;
-        if self.registry.unlock_room(&lock).await.is_err() {
+        if lock.release().await.is_err() {
             tracing::warn!("room deletion unlock failed");
         }
         result

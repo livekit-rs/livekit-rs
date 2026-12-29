@@ -4,7 +4,7 @@
 use crate::redis_endpoint::{ManagedLease, RedisEndpoint, SharedConnection};
 use crate::workers::preserved::WireValue;
 use lk_protocol::livekit as pb;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 pub const NODES_KEY: &str = "nodes";
 pub const ROOM_NODE_KEY: &str = "room_node_map";
@@ -58,6 +58,50 @@ pub struct RoomLock {
     pub room_name: String,
     pub token: String,
 }
+/// Normal exits await the unlock. Dropping a cancelled operation must also
+/// release its token, even when the SET or unlock reply is still in flight.
+pub(super) struct RoomLockGuard {
+    registry: Arc<RedisRegistry>,
+    lock: RoomLock,
+    released: bool,
+}
+
+impl RoomLockGuard {
+    pub(super) async fn release(mut self) -> Result<(), RegistryError> {
+        let result = self.registry.unlock_room(&self.lock).await;
+        self.released = true;
+        result
+    }
+}
+
+impl Drop for RoomLockGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        // Lua compares the unique token, so a late cleanup cannot release a
+        // successor's lock. Redis TTL remains the fallback on runtime exit.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let registry = self.registry.clone();
+            let lock = self.lock.clone();
+            runtime.spawn(async move {
+                if let Err(RegistryError::Redis { source, .. }) = registry.unlock_room(&lock).await {
+                    tracing::warn!(%source, "cancelled room operation unlock failed");
+                }
+            });
+        }
+    }
+}
+
+impl RoomLock {
+    fn new(name: &str) -> Self {
+        Self {
+            room_name: name.to_owned(),
+            token: rtc_core::ids::new_sid("LOCK"),
+        }
+    }
+}
+
 pub struct RedisRegistry {
     connection: SharedConnection,
     max_node_bytes: usize,
@@ -214,19 +258,34 @@ impl RedisRegistry {
     /// Source StandardRoomAllocator uses a 5s creation lock, not a permanent
     /// assignment lease. It retries SET NX PX at 100ms until elapsed strictly>5s.
     /// Caller must explicitly unlock even if following creation/allocation fails.
-    pub async fn lock_room(&self, name: &str) -> Result<RoomLock, RegistryError> {
-        let lock = RoomLock {
-            room_name: name.to_owned(),
-            token: rtc_core::ids::new_sid("LOCK"),
+    pub(super) async fn scoped_lock(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> Result<RoomLockGuard, RegistryError> {
+        let guard = RoomLockGuard {
+            registry: self.clone(),
+            lock: RoomLock::new(name),
+            released: false,
         };
-        let key = format!("{ROOM_LOCK_PREFIX}{name}");
+        self.acquire(&guard.lock).await?;
+        Ok(guard)
+    }
+
+    pub async fn lock_room(&self, name: &str) -> Result<RoomLock, RegistryError> {
+        let lock = RoomLock::new(name);
+        self.acquire(&lock).await?;
+        Ok(lock)
+    }
+
+    async fn acquire(&self, lock: &RoomLock) -> Result<(), RegistryError> {
+        let key = format!("{ROOM_LOCK_PREFIX}{}", lock.room_name);
         let start = tokio::time::Instant::now();
         loop {
             let mut cmd = redis::cmd("SET");
             cmd.arg(&key).arg(&lock.token).arg("NX").arg("PX").arg(5000);
             let accepted: Option<String> = self.query(cmd, "could not lock room").await?;
             if accepted.is_some() {
-                return Ok(lock);
+                return Ok(());
             }
             if start.elapsed() > Duration::from_secs(5) {
                 return Err(RegistryError::LockFailed);
@@ -307,6 +366,38 @@ mod tests {
 #[cfg(test)]
 mod redis_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated CLUSTER_TEST_REDIS_URL"]
+    async fn cancelled_room_operation_releases_its_token_before_expiry() {
+        let url = std::env::var("CLUSTER_TEST_REDIS_URL").unwrap();
+        let info = redis::IntoConnectionInfo::into_connection_info(url).unwrap();
+        let registry = std::sync::Arc::new(
+            RedisRegistry::connect(info, Duration::from_secs(2), 1024 * 1024)
+                .await
+                .unwrap(),
+        );
+        let name = rtc_core::ids::new_sid("cancel-room-");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let registry = registry.clone();
+            let name = name.clone();
+            async move {
+                let _held = registry.scoped_lock(&name).await.unwrap();
+                tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let next = tokio::time::timeout(Duration::from_secs(2), registry.lock_room(&name))
+            .await
+            .expect("cancellation leaked the five-second room lock")
+            .unwrap();
+        registry.unlock_room(&next).await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "coordinator-owned dedicated real Redis; no cluster/SDK media acceptance"]
     async fn two_real_registry_connections_share_mapping_and_lock_tokens() {

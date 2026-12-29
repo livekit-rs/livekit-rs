@@ -977,7 +977,7 @@ impl RoomAllocator {
         use crate::service_bus::rpc::RpcError;
         let lock = self
             .registry
-            .lock_room(&request.name)
+            .scoped_lock(&request.name)
             .await
             .map_err(|e| RpcError::new("unknown", e.to_string()))?;
         let result = async {
@@ -999,7 +999,7 @@ impl RoomAllocator {
             self.create_locked(request, raw).await.map_err(RpcError::from)
         }
         .await;
-        if self.registry.unlock_room(&lock).await.is_err() {
+        if lock.release().await.is_err() {
             tracing::warn!("room creation unlock failed");
         }
         result
@@ -1008,9 +1008,9 @@ impl RoomAllocator {
         &self,
         req: pb::CreateRoomRequest,
     ) -> Result<(SharedRoom, pb::CreateRoomRequest), CatalogError> {
-        let lock = self.registry.lock_room(&req.name).await?;
+        let lock = self.registry.scoped_lock(&req.name).await?;
         let result = self.create_locked(req, None).await;
-        if self.registry.unlock_room(&lock).await.is_err() {
+        if lock.release().await.is_err() {
             tracing::warn!("room creation unlock failed");
         }
         result.map(|(room, effective, _created)| (room, effective))
