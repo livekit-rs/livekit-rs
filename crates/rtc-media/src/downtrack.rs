@@ -447,21 +447,29 @@ impl DownTrack {
     /// Forwarder.updateAllocation restricts H.264 targets to T0. Keep the
     /// subscriber's own limit intact for a later change of codec.
     pub(crate) fn allocation_temporal_limit(&self, up: &UpTrack) -> u8 {
+        Self::codec_temporal_limit(up, self.subscriber_temporal_limit)
+    }
+
+    fn codec_temporal_limit(up: &UpTrack, limit: u8) -> u8 {
         if up.mime.eq_ignore_ascii_case("video/h264") || up.mime.eq_ignore_ascii_case("h264") {
             0
         } else {
-            self.subscriber_temporal_limit
+            limit
         }
     }
 
-    /// The temporal ceiling this downtrack may forward: the subscriber's own
-    /// fps-derived limit ∧ the allocator's granted layer. Go intersects the same three
-    /// maxima (`forwarder.go:2603-2605`: subscribed, seen, available), and `alloc_cap`
-    /// is the spatial half of that intersection.
-    /// A codec switch retains the subscriber limit until settings, size or FPS
-    /// changes refresh it. A packet alone has no new layer measurements.
+    /// Go compares spatial first. A constrained lower spatial grant may use
+    /// a higher temporal layer than the subscriber requested at max spatial.
     pub(crate) fn forwarded_temporal_limit(&self, up: &UpTrack) -> u8 {
-        self.allocation_temporal_limit(up).min(self.alloc_temporal_cap)
+        let grant = self.last_grant;
+        let limit =
+            if grant.valid() && grant.spatial == self.alloc_cap && grant.spatial < self.max_spatial
+            {
+                grant.temporal as u8
+            } else {
+                self.subscriber_temporal_limit
+            };
+        Self::codec_temporal_limit(up, limit.min(self.alloc_temporal_cap))
     }
 
     /// UpdateTrackSettings with 100 ms debounce, immediate on disabled→enabled.

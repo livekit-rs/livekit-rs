@@ -3517,6 +3517,34 @@ fn packet_keeps_subscriber_fps_limit_until_layer_refresh() {
 }
 
 #[test]
+fn sparse_grant_keeps_its_temporal_target_below_requested_spatial() {
+    let (mut engine, _, di, _, _) = peer_stats_connected_fixture(Instant::now());
+    let d = engine.downs.get_mut(di).unwrap();
+    let up = engine.ups.get_mut(d.up).unwrap();
+    up.mime = "video/VP8".into();
+    d.max_spatial = 1;
+    d.subscriber_temporal_limit = 0;
+    let camera = crate::allocator::AllocTrack {
+        priority: 1,
+        max_spatial: d.max_spatial,
+        max_temporal: d.allocation_temporal_limit(up) as i32,
+        recovery: None,
+        bitrates: [[0, 0, 300, 0], [0, 0, 400, 0], [0; 4]],
+        exempt: false,
+    };
+    d.last_grant = crate::allocator::plan(Some(300), &[camera], 0, true).grant(0);
+    d.alloc_cap = d.last_grant.spatial;
+    d.alloc_temporal_cap = 3;
+    assert_eq!(d.alloc_cap, 0);
+    assert_eq!(d.forwarded_temporal_limit(up), 2);
+    up.mime = "video/H264".into();
+    assert_eq!(d.forwarded_temporal_limit(up), 0);
+    up.mime = "video/VP8".into();
+    d.max_spatial = 0;
+    assert_eq!(d.forwarded_temporal_limit(up), 0);
+}
+
+#[test]
 fn h264_target_is_base_only_without_rewriting_subscriber_fps_limits() {
     let now = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(now);
