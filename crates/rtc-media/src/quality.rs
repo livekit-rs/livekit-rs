@@ -30,8 +30,8 @@ pub(crate) fn loss_weight(mime: &str) -> f64 {
     } else if m.starts_with("video/") {
         10.0
     } else {
-        // PCMU/PCMA and unknown audio: no weight upstream (0) would hide loss; use opus.
-        8.0
+        // Go leaves the loss weight at zero for G.711 and unrecognized audio.
+        0.0
     }
 }
 
@@ -150,7 +150,7 @@ impl Scorer {
             MAX_SCORE
         };
         let raw = packet_score.min(layer_score);
-        // Coming back from LOST/POOR-without-packets restarts from the raw score.
+        // Recovery from a dry or stale window also uses the previous score.
         let factor = if raw > self.score {
             INCREASE_FACTOR
         } else {
@@ -212,6 +212,20 @@ mod tests {
         s.add_sample(1000, Some(0.0), t0);
         let w = s.update(t0);
         assert!((w - (0.4 * 100.0 + 0.6 * v)).abs() < 1e-6, "{w}");
+    }
+
+    #[test]
+    fn g711_loss_weight_follows_codec_changes() {
+        let now = Instant::now();
+        let mut s = Scorer::new("audio/PCMU");
+        for mime in ["audio/PCMU", "audio/PCMA"] {
+            s.set_mime(mime);
+            s.add_sample(100, Some(0.125), now);
+            assert_eq!(s.update(now), MAX_SCORE);
+        }
+        s.set_mime("audio/opus");
+        s.add_sample(100, Some(0.125), now);
+        assert!(s.update(now) < MAX_SCORE);
     }
 
     #[test]
