@@ -170,13 +170,15 @@ pub(crate) fn configure_codecs(
                 p.set_fb_fir(true);
                 p.set_fb_pli(true);
                 p.set_fb_nack(true);
-                // transport-cc stays on everywhere: str0m's send-side BWE needs TWCC
-                // feedback (deviation: upstream subscriber default is REMB-only).
+                // The transport narrows subscriber feedback to its selected estimator.
                 p.set_fb_transport_cc(true);
                 p.set_fb_remb(role != PcRole::Publisher && !one_shot);
-            } else if codec == Codec::Opus {
-                p.set_fb_nack(true);
-                p.set_fb_transport_cc(true);
+            } else if codec.is_audio() {
+                if codec == Codec::Opus {
+                    p.set_fb_nack(true);
+                }
+                p.set_fb_transport_cc(false);
+                p.set_fb_remb(false);
             }
         }
     }

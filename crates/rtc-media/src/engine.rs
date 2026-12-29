@@ -499,57 +499,37 @@ impl MediaEngine {
         );
         let sending = matches!(spec.role, PcRole::Subscriber | PcRole::Single);
         let mode = rtc_cfg.congestion_control.effective_feedback_mode();
-        if spec.role == PcRole::Subscriber && mode != rtc_core::config::FeedbackMode::NativeSendSide
-        {
+        // Go getSubscriberConfig selects exactly one video feedback family.
+        // A single PC keeps the publisher union, including both video clocks.
+        if spec.role == PcRole::Subscriber {
+            let twcc = mode != rtc_core::config::FeedbackMode::ReceiverEstimate;
             for payload in cfg.codec_config().iter_mut() {
-                payload.set_fb_transport_cc(
-                    mode == rtc_core::config::FeedbackMode::InterceptorEstimate
-                        && payload.spec().codec.is_video(),
-                );
-                payload.set_fb_remb(
-                    mode == rtc_core::config::FeedbackMode::ReceiverEstimate
-                        && payload.spec().codec.is_video(),
-                );
+                let video = payload.spec().codec.is_video();
+                payload.set_fb_transport_cc(twcc && video);
+                payload.set_fb_remb(!twcc && video);
             }
-            let kept: Vec<_> = cfg
-                .extension_map()
-                .iter()
-                .filter(|(_, ext)| {
-                    if mode == rtc_core::config::FeedbackMode::ReceiverEstimate {
-                        **ext != str0m::rtp::Extension::TransportSequenceNumber
-                    } else {
-                        **ext != str0m::rtp::Extension::AbsoluteSendTime
-                    }
-                })
-                .map(|(id, ext)| (id, ext.clone()))
-                .collect();
+            let excluded = if twcc {
+                str0m::rtp::Extension::AbsoluteSendTime
+            } else {
+                str0m::rtp::Extension::TransportSequenceNumber
+            };
             let mut extensions = str0m::rtp::ExtensionMap::empty();
-            for (id, ext) in kept {
-                extensions.set(id, ext);
+            for (id, ext) in cfg.extension_map().iter() {
+                if *ext != excluded {
+                    extensions.set(id, ext.clone());
+                }
             }
             cfg = cfg.set_extension_map(extensions);
         }
-        if mode != rtc_core::config::FeedbackMode::NativeSendSide {
-            // Fixed config.go audio has neither TWCC nor ABS (all directions,
-            // including the Single union). Do not erase the video extensions.
-            cfg.extension_map().set_media_applicability(
-                str0m::rtp::Extension::TransportSequenceNumber,
-                false,
-                true,
-            );
-            cfg.extension_map().set_media_applicability(
-                str0m::rtp::Extension::AbsoluteSendTime,
-                false,
-                true,
-            );
-            for payload in cfg
-                .codec_config()
-                .iter_mut()
-                .filter(|p| p.spec().codec.is_audio())
-            {
-                payload.set_fb_transport_cc(false);
-                payload.set_fb_remb(false);
-            }
+        // Apply after rebuilding the map so it also governs remote offers.
+        for ext in [
+            str0m::rtp::Extension::TransportSequenceNumber,
+            str0m::rtp::Extension::AbsoluteSendTime,
+            str0m::rtp::Extension::RepairedRtpStreamId,
+            str0m::rtp::Extension::PlayoutDelay,
+        ] {
+            cfg.extension_map()
+                .set_media_applicability(ext, false, true);
         }
         if sending && mode == rtc_core::config::FeedbackMode::NativeSendSide {
             cfg = cfg.enable_bwe(Some(INITIAL_BWE));

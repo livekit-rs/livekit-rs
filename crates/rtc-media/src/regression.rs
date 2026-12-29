@@ -8006,6 +8006,7 @@ fn real_feedback_mode_factory_selects_source_direction_without_native_fallback()
         (true, true, FeedbackMode::NativeSendSide),
     ] {
         let mut e = engine(now);
+        e.cfg.playout_delay = Some((30, 90));
         e.cfg.rtc.congestion_control.use_send_side_bwe = send_side;
         e.cfg.rtc.congestion_control.use_send_side_bwe_interceptor = interceptor;
         e.cfg.enabled_codecs.extend([
@@ -8073,42 +8074,30 @@ fn real_feedback_mode_factory_selects_source_direction_without_native_fallback()
                 .split("m=")
                 .next()
                 .unwrap();
-            if mode != FeedbackMode::NativeSendSide {
+            for field in [
+                "transport-wide-cc-extensions",
+                "abs-send-time",
+                "transport-cc",
+                "goog-remb",
+                "repaired-rtp-stream-id",
+                "playout-delay",
+            ] {
                 assert!(
-                    !audio.contains("transport-wide-cc-extensions"),
-                    "source audio has no TWCC for {role:?}"
-                );
-                assert!(
-                    !audio.contains("abs-send-time"),
-                    "source audio has no ABS for {role:?}"
-                );
-                assert!(!audio.contains("transport-cc"));
-                assert!(!audio.contains("goog-remb"));
-                assert!(
-                    video.contains("transport-wide-cc-extensions")
-                        || role == PcRole::Subscriber && mode == FeedbackMode::ReceiverEstimate
-                );
-            } else {
-                assert!(
-                    audio.contains("transport-wide-cc-extensions"),
-                    "explicit native policy remains unchanged"
+                    !audio.contains(field),
+                    "{role:?} {mode:?} audio advertised {field}"
                 );
             }
-            if role == PcRole::Subscriber && mode == FeedbackMode::ReceiverEstimate {
-                assert!(sdp.contains("goog-remb"));
-                assert!(!sdp.contains("transport-cc"));
-                assert!(sdp.contains("abs-send-time"));
-                assert!(!sdp.contains("transport-wide-cc-extensions"));
-            } else {
-                assert!(sdp.contains("transport-cc"));
-                assert!(sdp.contains("transport-wide-cc-extensions"));
-            }
-            if role == PcRole::Single && mode != FeedbackMode::NativeSendSide {
-                assert!(
-                    sdp.contains("goog-remb") && sdp.contains("abs-send-time"),
-                    "singlePC keeps publisher union"
-                );
-            }
+            let twcc = role != PcRole::Subscriber || mode != FeedbackMode::ReceiverEstimate;
+            let remb = role == PcRole::Single || (role == PcRole::Subscriber && !twcc);
+            assert_eq!(video.contains("transport-wide-cc-extensions"), twcc);
+            assert_eq!(video.contains("transport-cc"), twcc);
+            assert_eq!(video.contains("abs-send-time"), remb);
+            assert_eq!(video.contains("goog-remb"), remb);
+            assert_eq!(video.contains("playout-delay"), role != PcRole::Publisher);
+            assert_eq!(
+                video.contains("repaired-rtp-stream-id"),
+                role != PcRole::Subscriber
+            );
         }
     }
 }
