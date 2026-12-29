@@ -1312,6 +1312,17 @@ fn unknown_codec_releases_pending_rid_unless_replacement_is_queued() {
             },
             now,
         );
+        // The same packet can also complete a frame. A queued replacement
+        // keeps the SID alive, but does not authorize this receiver.
+        room.handle_media_event(
+            MediaEvent::TrackMediaStarted {
+                track_sid: ack.sid.clone(),
+                mime_type: "video/H265".into(),
+                layers: ack.layers.clone(),
+            },
+            now,
+        );
+        assert!(room.participants[&alice.sid].info.tracks.is_empty());
         let p = &room.participants[&alice.sid];
         assert_eq!(p.deferred_publications.is_empty(), !queued);
         assert_eq!(p.is_released_cid("webrtc-camera"), !queued);
@@ -1535,4 +1546,25 @@ fn undeclared_sdp_video_codec_is_released_at_on_track() {
             matches!(event, SignalEvent::TrackUnpublished { track_sid } if track_sid == &ack.sid)
         }));
     }
+}
+
+#[test]
+fn undeclared_frame_cannot_replace_published_video_codec_or_layers() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+    connected(&mut room, &alice.sid, transport, now);
+    let media = video_media(&alice, transport, SdpReceiver);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    let before = room.participants[&alice.sid].info.tracks[0].clone();
+    let mut layers = before.layers.clone();
+    layers[0].ssrc = 42;
+    room.handle_media_event(
+        MediaEvent::TrackMediaStarted {
+            track_sid: ack.sid,
+            mime_type: "video/H265".into(),
+            layers,
+        },
+        now,
+    );
+    assert_eq!(room.participants[&alice.sid].info.tracks[0], before);
 }

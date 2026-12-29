@@ -232,19 +232,13 @@ impl Room {
                     return;
                 }
                 let kind = track.kind;
-                let declared = track.codecs.is_empty()
-                    || (track.codecs.len() == 1 && track.codecs[0].mime_type.is_empty())
-                    || track
-                        .codecs
-                        .iter()
-                        .any(|codec| codec.mime_type.eq_ignore_ascii_case(&mime_type));
                 if receiver_layers
                     .as_ref()
                     .is_some_and(|layers| kind != TrackKind::Video || layers.is_empty())
                 {
                     return;
                 }
-                if kind == TrackKind::Video && !declared {
+                if undeclared_video_codec(track, &mime_type) {
                     self.release_unknown_codec(&participant, &track_sid, &mime_type, now);
                     return;
                 }
@@ -361,21 +355,28 @@ impl Room {
                 } else {
                     mime_type
                 };
-                let deferred_owner = self.participants.iter_mut().find_map(|(sid, p)| {
-                    let deferred = p
+                // A packet rejected at registration can still complete a frame.
+                // Do not let that frame publish a SID retained for a replacement.
+                for (sid, p) in &mut self.participants {
+                    let Some(deferred) = p
                         .deferred_publications
                         .iter_mut()
-                        .find(|d| d.info.sid == track_sid)?;
+                        .find(|d| d.info.sid == track_sid)
+                    else {
+                        continue;
+                    };
+                    let owner = sid.clone();
+                    if undeclared_video_codec(&deferred.info, &mime_type) {
+                        self.release_unknown_codec(&owner, &track_sid, &mime_type, now);
+                        return;
+                    }
                     if update_receiver_metadata(&mut deferred.info, &mime_type, &layers) {
                         deferred.info.version.advance();
                     }
-                    Some(sid.clone())
-                });
-                if let Some(owner) = deferred_owner {
                     self.release_deferred_publications(&owner, Some(&track_sid), now);
-                } else {
-                    self.track_media_started(&track_sid, mime_type, layers, now);
+                    return;
                 }
+                self.track_media_started(&track_sid, mime_type, layers, now);
             }
             MediaEvent::RemoteMediaStopped {
                 participant,
@@ -541,6 +542,9 @@ impl Room {
             let Some(track) = p.published_mut(track_sid) else {
                 return;
             };
+            if undeclared_video_codec(track, &mime_type) {
+                return;
+            }
             let changed = update_receiver_metadata(track, &mime_type, &layers);
             if changed {
                 track.version.advance();
@@ -685,6 +689,17 @@ impl Room {
             self.effects.push(Effect::CloseSignal { to: sid.clone() });
         }
     }
+}
+
+fn undeclared_video_codec(track: &TrackInfo, mime_type: &str) -> bool {
+    track.kind == TrackKind::Video
+        && !mime_type.is_empty()
+        && !track.codecs.is_empty()
+        && !(track.codecs.len() == 1 && track.codecs[0].mime_type.is_empty())
+        && !track
+            .codecs
+            .iter()
+            .any(|codec| codec.mime_type.eq_ignore_ascii_case(mime_type))
 }
 
 fn update_receiver_metadata(track: &mut TrackInfo, mime_type: &str, layers: &[VideoLayer]) -> bool {
