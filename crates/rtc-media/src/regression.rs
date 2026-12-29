@@ -4289,6 +4289,39 @@ fn cooperative_dry_feed_only_releases_a_pending_target() {
 }
 
 #[test]
+fn svc_spatial_upgrade_updates_both_initial_selection_and_keyframe_target() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let d = e.downs.get_mut(di).unwrap();
+    let up = e.ups.get_mut(d.up).unwrap();
+    up.svc = true;
+    up.mime = "video/VP9".into();
+    up.on_frame(0, None, 0, 25_000, now);
+    up.on_frame(1, None, 0, 50_000, now);
+    let at = now + Duration::from_secs(1);
+    up.roll_bitrate_window(at);
+    d.max_spatial = 0;
+    e.transports.get_mut(&tid).unwrap().bw_override_bps = 600_000;
+    e.allocate_transport(tid, at);
+
+    let d = e.downs.get_mut(di).unwrap();
+    assert_eq!(d.last_grant.spatial, 0);
+    assert_eq!(d.alloc_cap, crate::layers::MAX_SPATIAL);
+    // A higher preference arrives before the first dependency descriptor.
+    d.max_spatial = 1;
+    d.refresh_source_target([true, true, false], [true; 3], true);
+    assert_eq!(d.target, 0);
+    assert_eq!(d.effective_max(), 0);
+    d.current = 0;
+    e.allocate_transport(tid, at);
+    let d = e.downs.get(di).unwrap();
+    assert_eq!(d.last_grant.spatial, 1);
+    assert_eq!(d.effective_max(), 1);
+    assert_eq!(d.target, 1);
+    assert!(d.wants_keyframe());
+}
+
+#[test]
 fn cooperative_fps_increase_waits_for_a_new_temporal_grant() {
     let now = Instant::now();
     let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);

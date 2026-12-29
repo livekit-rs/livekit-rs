@@ -3158,6 +3158,7 @@ impl MediaEngine {
                         plan.commit_dry_target(k, &tracks[k], d.current_layer(up))
                     });
                 let grant = plan.grant(k);
+                let old_ceiling = d.spatial_ceiling();
                 // Hold and budgeted grants must not start on an unpriced RID.
                 d.allow_opportunistic_start = !hold && (capacity.is_none() || tracks[k].exempt);
                 // A bitrate report can change the desired layer even when the
@@ -3189,7 +3190,6 @@ impl MediaEngine {
                     continue;
                 }
                 let resumed = d.bw_paused;
-                let old_cap = d.alloc_cap;
                 if resumed {
                     d.bw_paused = false;
                     d.scorer.set_paused(false);
@@ -3218,7 +3218,7 @@ impl MediaEngine {
                     continue;
                 }
                 let awaiting_first_frame = t.connected && d.current < 0 && d.next_pli_at.is_none();
-                if resumed || old_cap != d.alloc_cap || awaiting_first_frame {
+                if resumed || old_ceiling != d.spatial_ceiling() || awaiting_first_frame {
                     reacquire.push(di);
                 }
             }

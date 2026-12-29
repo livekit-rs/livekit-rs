@@ -545,7 +545,17 @@ impl DownTrack {
         if !self.is_video() {
             return 0;
         }
-        self.max_spatial.min(self.alloc_cap)
+        self.max_spatial.min(self.spatial_ceiling())
+    }
+
+    // A retained bandwidth grant can be lower than a new preference even
+    // when it met the old preference and left alloc_cap unrestricted.
+    pub(crate) fn spatial_ceiling(&self) -> i32 {
+        if !self.allow_opportunistic_start && self.last_grant.valid() {
+            self.alloc_cap.min(self.last_grant.spatial)
+        } else {
+            self.alloc_cap
+        }
     }
 
     pub(crate) fn demand_spatial(&self) -> i32 {
@@ -605,11 +615,7 @@ impl DownTrack {
         let max = self.effective_max();
         // Simulcast may overshoot a preference, but never a committed
         // bandwidth grant. Filter before both active and dry-feed fallback.
-        let ceiling = if !self.allow_opportunistic_start && self.last_grant.valid() {
-            self.alloc_cap.min(self.last_grant.spatial)
-        } else {
-            self.alloc_cap
-        };
+        let ceiling = self.spatial_ceiling();
         let configured = std::array::from_fn(|i| configured[i] && i as i32 <= ceiling);
         if self.current < 0 {
             self.start_layers = std::array::from_fn(|i| available[i] && configured[i]);
