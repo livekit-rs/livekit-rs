@@ -628,7 +628,7 @@ impl MediaEngine {
         let Some(sizes) = up.media_sizes.observe(&up.mime, spatial, multiple, sizes) else {
             return LayerChanges::default();
         };
-        if one_shot {
+        if one_shot || up.is_screenshare() {
             events.push(MediaEvent::TrackVideoSizeChanged {
                 track_sid: up.sid.clone(),
                 mime_type: up.mime.clone(),

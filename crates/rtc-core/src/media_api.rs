@@ -384,7 +384,7 @@ pub enum MediaEvent {
         participant: ParticipantSid,
         transport: TransportId,
     },
-    /// Actual bounded one-shot codec/DD dimensions.
+    /// Observed codec/DD dimensions for one-shot publications and screen shares.
     TrackVideoSizeChanged {
         track_sid: TrackSid,
         mime_type: String,

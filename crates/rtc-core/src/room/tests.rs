@@ -5285,6 +5285,23 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
     );
     assert_eq!(room.participants[&publisher.sid].info.tracks[0].width, 640);
     assert!(room.take_effects().is_empty());
+    let participant = room.participants.get_mut(&publisher.sid).unwrap();
+    participant.info.tracks[0].source = TrackSource::ScreenShare;
+    room.handle_media_event(
+        MediaEvent::TrackVideoSizeChanged {
+            track_sid: track.sid.clone(),
+            mime_type: "video/VP8".into(),
+            sizes: vec![(1280, 720)],
+        },
+        now,
+    );
+    let shared = &room.participants[&publisher.sid].info.tracks[0];
+    assert_eq!((shared.width, shared.height), (1280, 720));
+    assert_eq!(shared.layers, shared.codecs[0].layers);
+    assert!(matches!(
+        room.take_effects().as_slice(),
+        [Effect::Media(MediaCommand::UpdatePublishedTrack { .. })]
+    ));
     room.participants
         .get_mut(&publisher.sid)
         .unwrap()

@@ -5785,7 +5785,7 @@ fn one_shot_vp8_dimensions_are_observed_from_the_actual_bound_native_media_frame
     engine.transports.get_mut(&tid).unwrap().spec.one_shot = false;
     events.clear();
     data[6..8].copy_from_slice(&1280u16.to_le_bytes());
-    engine.on_media_data(tid, frame(data), now);
+    engine.on_media_data(tid, frame(data.clone()), now);
     engine.drain_events(&mut events);
     assert!(
         !events
@@ -5793,6 +5793,17 @@ fn one_shot_vp8_dimensions_are_observed_from_the_actual_bound_native_media_frame
             .any(|e| matches!(e, MediaEvent::TrackVideoSizeChanged { .. })),
         "ordinary SDK metadata path must remain unchanged"
     );
+    let ui = engine.up_by_sid[&sid];
+    engine.ups.get_mut(ui).unwrap().spec.source = rtc_core::model::TrackSource::ScreenShare;
+    events.clear();
+    data[6..8].copy_from_slice(&1920u16.to_le_bytes());
+    data[8..10].copy_from_slice(&1080u16.to_le_bytes());
+    engine.on_media_data(tid, frame(data), now);
+    engine.drain_events(&mut events);
+    assert!(events.iter().any(|e| matches!(
+        e, MediaEvent::TrackVideoSizeChanged { track_sid, sizes, .. }
+        if track_sid == &sid && sizes == &[(1920, 1080)]
+    )));
 }
 
 #[test]

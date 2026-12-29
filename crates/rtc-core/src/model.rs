@@ -898,7 +898,7 @@ pub struct DataTrackHandleInfo {
 impl TrackInfo {
     /// Apply actual receiver video dimensions (MediaTrackReceiver.UpdateVideoSize).
     /// This pure projection does not authorize a source or advance a track version;
-    /// the room's generation/one-shot owner validates the incoming observation.
+    /// the room checks the publication and source before applying the observation.
     pub fn apply_observed_video_sizes(&mut self, mime: &str, sizes: &[(u32, u32)]) -> bool {
         if self.kind != TrackKind::Video || sizes.len() > 3 {
             return false;

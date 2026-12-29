@@ -702,11 +702,13 @@ impl Room {
             return;
         };
         let mut spec = None;
-        if let Some(p) = self
-            .participants
-            .get_mut(&owner)
-            .filter(|p| p.capabilities.one_shot)
-            && let Some(track) = p.published_mut(sid).filter(|t| t.kind == TrackKind::Video)
+        let Some(p) = self.participants.get_mut(&owner) else {
+            return;
+        };
+        let one_shot = p.capabilities.one_shot;
+        if let Some(track) = p.published_mut(sid)
+            && track.kind == TrackKind::Video
+            && (one_shot || track.source == TrackSource::ScreenShare)
             && track.apply_observed_video_sizes(mime, sizes)
         {
             spec = Some(super::publish::published_spec(
