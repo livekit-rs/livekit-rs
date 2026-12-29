@@ -110,7 +110,7 @@ pub(crate) fn join_params(start: &pb::StartSession) -> Result<JoinParams, RpcErr
             "json: cannot unmarshal {kind} into Go value of type auth.ClaimGrants"
         ))
     })?;
-    let decoded = crate::auth::claims::decode_grants(object).map_err(failure)?;
+    let decoded = crate::auth::claims::decode_relay_grants(object).map_err(failure)?;
     let client = crate::convert::client_info_to_meta(&start.client.clone().unwrap_or_default());
     let mut capabilities = crate::profile::capabilities(&client);
     // Fixed ClientInfo.SupportsICETCP distinguishes absent StartSession.client

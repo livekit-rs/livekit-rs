@@ -236,24 +236,59 @@ fn room_agent_to_proto(agent: &RoomAgentDispatchOptions) -> pb::RoomAgentDispatc
 
 /// Decode the grant part of a claim set.
 pub fn decode_grants(claims: &Map<String, Value>) -> Result<DecodedGrants, String> {
-    decode_inner(claims).map_err(|e| e.0)
+    decode_inner(claims, "tokenClaims").map_err(|e| e.0)
 }
 
-fn decode_inner(claims: &Map<String, Value>) -> Result<DecodedGrants, DecodeError> {
-    let o = GoObject::new(claims, "tokenClaims");
+pub(crate) fn decode_relay_grants(claims: &Map<String, Value>) -> Result<DecodedGrants, String> {
+    decode_inner(claims, "ClaimGrants").map_err(|e| e.0)
+}
+
+fn decode_inner(claims: &Map<String, Value>, root: &str) -> Result<DecodedGrants, DecodeError> {
+    let o = GoObject::new(claims, root);
     // Decoded for type checking only (the verifier overwrites identity; the cloud-only
     // grants are not used by the OSS server). `kindDetails` is kept: the fixed baseline
     // echoes it back on every `ParticipantInfo` it serves for this participant.
     o.string("identity")?;
     let kind_details = o.string_list("kindDetails")?;
-    for (tag, ty) in [
-        ("agent", "auth.AgentGrant"),
-        ("inference", "auth.InferenceGrant"),
-        ("observability", "auth.ObservabilityGrant"),
-        ("agentEndpoint", "auth.AgentEndpointGrant"),
-        ("agentThread", "auth.AgentThreadGrant"),
+    // Go unmarshals every known grant before the server selects the
+    // permissions it uses. This applies to both JWTs and StartSession.
+    for (tag, ty, flags) in [
+        ("messaging", "auth.MessagingGrant", &["admin", "send"][..]),
+        (
+            "agent",
+            "auth.AgentGrant",
+            &["admin", "simulationAdmin", "dispatchAdmin"],
+        ),
+        ("inference", "auth.InferenceGrant", &["perform"]),
+        ("observability", "auth.ObservabilityGrant", &["write", "clientWrite"]),
+        (
+            "agentThread",
+            "auth.AgentThreadGrant",
+            &["all", "list", "create", "write", "read", "delete", "sql"],
+        ),
+        (
+            "agentDatabase",
+            "auth.AgentDatabaseGrant",
+            &["read", "write", "delete", "create", "list"],
+        ),
     ] {
-        o.object(tag, ty)?;
+        if let Some(fields) = o.object(tag, ty)? {
+            let path = format!("{root}.{tag}");
+            let grant = GoObject::new(fields, &path);
+            for flag in flags {
+                grant.bool(flag)?;
+            }
+            match tag {
+                "agentThread" => {
+                    grant.string("scope")?;
+                    grant.string_list("threadIds")?;
+                }
+                "agentDatabase" => {
+                    grant.string_list("databaseIds")?;
+                }
+                _ => {}
+            }
+        }
     }
 
     let mut out = DecodedGrants {
@@ -271,13 +306,14 @@ fn decode_inner(claims: &Map<String, Value>) -> Result<DecodedGrants, DecodeErro
     };
 
     if let Some(video) = o.object("video", "auth.VideoGrant")? {
-        let (v, manage) = video_grant(GoObject::new(video, "tokenClaims.video"))?;
+        let (v, manage) = video_grant(GoObject::new(video, &format!("{root}.video")))?;
         out.video = v;
         out.extra.can_manage_agent_session = manage;
         out.extra.has_video = true;
     }
     if let Some(endpoint) = o.object("agentEndpoint", "auth.AgentEndpointGrant")? {
-        let endpoint = GoObject::new(endpoint, "tokenClaims.agentEndpoint");
+        let path = format!("{root}.agentEndpoint");
+        let endpoint = GoObject::new(endpoint, &path);
         out.extra.agent_endpoint = AgentEndpointGrant {
             call: endpoint.bool("call")?,
             agent_name: endpoint.string("agentName")?,
@@ -285,7 +321,8 @@ fn decode_inner(claims: &Map<String, Value>) -> Result<DecodedGrants, DecodeErro
         };
     }
     if let Some(sip) = o.object("sip", "auth.SIPGrant")? {
-        let s = GoObject::new(sip, "tokenClaims.sip");
+        let path = format!("{root}.sip");
+        let s = GoObject::new(sip, &path);
         out.extra.sip = SipGrant {
             admin: s.bool("admin")?,
             call: s.bool("call")?,
@@ -333,6 +370,32 @@ mod tests {
     use rtc_core::model::{ParticipantKind, TrackSource};
     use rtc_core::permission::SensitivityClass;
     use serde_json::json;
+
+    #[test]
+    fn auxiliary_grants_validate_known_fields_without_enabling_services() {
+        for invalid in [
+            json!({"messaging":false}),
+            json!({"messaging":{"send":1}}),
+            json!({"agent":{"dispatchAdmin":"true"}}),
+            json!({"agent":{"simulationAdmin":[]}}),
+            json!({"inference":{"perform":{}}}),
+            json!({"observability":{"clientWrite":"false"}}),
+            json!({"agentThread":{"scope":false}}),
+            json!({"agentThread":{"threadIds":[1]}}),
+            json!({"agentThread":{"sql":"yes"}}),
+            json!({"agentDatabase":{"databaseIds":"all"}}),
+            json!({"agentDatabase":{"READ":0}}),
+        ] {
+            assert!(decode(invalid.clone()).is_err(), "{invalid}");
+        }
+        let valid = decode(json!({
+            "agentDatabase":{"databaseIds":[null, "db"], "read":true},
+            "agentThread":{"threadIds":null, "scope":"project", "sql":false},
+            "messaging":{"admin":true, "futureField":[]},
+            "inference":null
+        })).unwrap();
+        assert!(!valid.extra.has_video);
+    }
 
     #[test]
     fn endpoint_grant_is_exact_case_sensitive_and_cannot_be_replaced_by_video_agent() {

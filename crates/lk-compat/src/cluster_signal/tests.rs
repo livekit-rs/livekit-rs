@@ -1,4 +1,18 @@
 use super::*;
+
+#[test]
+fn start_session_rejects_mistyped_nested_grants() {
+    let start = pb::StartSession {
+        grants_json: r#"{"messaging":{"send":1}}"#.into(),
+        ..Default::default()
+    };
+    let error = codec::join_params(&start).err().expect("invalid grant");
+    assert_eq!(
+        error.message,
+        "json: cannot unmarshal number into Go struct field ClaimGrants.messaging.send of type bool"
+    );
+}
+
 #[test]
 fn signal_sequence_deduplicates_retried_prefix_and_rejects_gap() {
     let make = |id: u64| pb::SignalRequest {
