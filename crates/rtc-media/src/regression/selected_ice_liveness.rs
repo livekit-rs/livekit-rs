@@ -189,6 +189,39 @@ fn real_selected_stun_refresh_cancels_pending_failure_without_fake_rtp_or_rtt() 
 }
 
 #[test]
+fn rejected_publisher_restart_requests_full_reconnect_and_stops_old_negotiation() {
+    let (mut engine, mut peer, tid, _, _, _, now) = connect_selected(Instant::now());
+    let mut api = peer.sdp_api();
+    api.ice_restart(true);
+    let (offer, _pending) = api.apply().unwrap();
+    let valid = offer.to_sdp_string();
+    let invalid = valid
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("a=ice-pwd:"))
+        .collect::<String>();
+    assert!(str0m::change::SdpOffer::from_sdp_string(&invalid).is_ok());
+    let epoch = engine.transports[&tid].recovery_epoch;
+    engine.events.clear();
+    engine.on_remote_description(tid, SdpType::Offer, invalid, 77, now);
+    assert!(engine.transports[&tid].negotiation_failed);
+    engine.on_remote_description(tid, SdpType::Offer, "invalid".into(), 78, now);
+    engine.on_remote_description(tid, SdpType::Offer, valid, 79, now);
+    let mut failures = 0;
+    for event in &engine.events {
+        match event {
+            MediaEvent::NegotiationFailed { recovery_epoch, .. } => {
+                assert_eq!(*recovery_epoch, epoch);
+                failures += 1;
+            }
+            MediaEvent::RemoteDescriptionRejected { .. }
+            | MediaEvent::LocalDescription { .. } => panic!("unexpected response"),
+            _ => {}
+        }
+    }
+    assert_eq!(failures, 1);
+}
+
+#[test]
 fn actual_new_ice_credentials_clear_old_received_deadline_without_replacing_transport() {
     let start = Instant::now();
     let (mut engine, mut peer, tid, _queue, _server, _peer_addr, _now) = connect_selected(start);

@@ -476,8 +476,15 @@ impl MediaEngine {
     }
 
     fn handle_offer(&mut self, tid: TransportId, sdp: &str, id: u32, now: Instant) {
+        if self
+            .transports
+            .get(&tid)
+            .is_some_and(|t| t.negotiation_failed && !t.spec.one_shot)
+        {
+            return;
+        }
         if !remote_sdp_within_limits(sdp) {
-            self.reject_one_shot_offer(
+            self.reject_remote_offer(
                 tid,
                 id,
                 "remote description exceeds transport limits".into(),
@@ -502,7 +509,7 @@ impl MediaEngine {
             Ok(o) => o,
             Err(e) => {
                 tracing::warn!(transport = %tid, error = %e, "unparseable client offer");
-                self.reject_one_shot_offer(tid, id, e.to_string());
+                self.reject_remote_offer(tid, id, e.to_string());
                 return;
             }
         };
@@ -562,7 +569,7 @@ impl MediaEngine {
                 }
                 Err(e) => {
                     tracing::warn!(transport = %tid, error = %e, "client offer rejected");
-                    self.reject_one_shot_offer(tid, id, e.to_string());
+                    self.reject_remote_offer(tid, id, e.to_string());
                     self.mark_dirty(tid);
                     return;
                 }
@@ -1043,7 +1050,7 @@ impl MediaEngine {
         self.mark_dirty(tid);
     }
 
-    fn fail_subscriber_answer(&mut self, tid: TransportId) {
+    fn fail_sdp_negotiation(&mut self, tid: TransportId) {
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
         };
@@ -1069,7 +1076,7 @@ impl MediaEngine {
             return;
         }
         if !remote_sdp_within_limits(sdp) {
-            self.fail_subscriber_answer(tid);
+            self.fail_sdp_negotiation(tid);
             return;
         }
         let filtered = self
@@ -1082,7 +1089,7 @@ impl MediaEngine {
             Ok(a) => a,
             Err(e) => {
                 tracing::warn!(transport = %tid, error = %e, "unparseable subscriber answer");
-                self.fail_subscriber_answer(tid);
+                self.fail_sdp_negotiation(tid);
                 return;
             }
         };
@@ -1107,7 +1114,7 @@ impl MediaEngine {
             t.answer_deadline = None;
             if let Err(e) = t.rtc.sdp_api().accept_answer(pending, answer) {
                 tracing::warn!(transport = %tid, error = %e, "subscriber answer rejected");
-                self.fail_subscriber_answer(tid);
+                self.fail_sdp_negotiation(tid);
                 (prev, false)
             } else {
                 t.pc_start_pending = true;
@@ -2395,7 +2402,7 @@ fn minimal_spec(sid: &TrackSid, kind: TrackKind) -> PublishedTrackSpec {
 }
 
 impl MediaEngine {
-    fn reject_one_shot_offer(&mut self, tid: TransportId, id: u32, message: String) {
+    fn reject_remote_offer(&mut self, tid: TransportId, id: u32, message: String) {
         if let Some(t) = self.transports.get_mut(&tid).filter(|t| t.spec.one_shot) {
             t.one_shot_offer = None;
             t.one_shot_answer_waiting = None;
@@ -2405,6 +2412,8 @@ impl MediaEngine {
                 id,
                 message,
             });
+        } else {
+            self.fail_sdp_negotiation(tid);
         }
     }
     pub(crate) fn prepare_one_shot_offer(

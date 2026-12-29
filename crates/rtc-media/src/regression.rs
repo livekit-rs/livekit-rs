@@ -4557,7 +4557,7 @@ fn one_shot_final_answer_contains_a_real_late_subscription_and_ordinary_offer_is
 }
 
 #[test]
-fn one_shot_rejected_offer_has_a_real_matching_error_receipt_but_sdk_path_does_not_change() {
+fn rejected_offer_reconnects_sdk_but_returns_matching_error_to_one_shot() {
     use rtc_core::media_api::MediaCommand;
     let now = Instant::now();
     let mut engine = engine(now);
@@ -4569,8 +4569,11 @@ fn one_shot_rejected_offer_has_a_real_matching_error_receipt_but_sdk_path_does_n
         !events
             .iter()
             .any(|e| matches!(e, MediaEvent::RemoteDescriptionRejected { .. })),
-        "ordinary SDK error behavior remains unchanged"
+        "SDK negotiation errors must not produce WHIP receipts"
     );
+    assert!(events.iter().any(|e| matches!(e, MediaEvent::NegotiationFailed { .. })));
+    events.clear();
+    let ordinary = transport(&mut engine, PcRole::Single, now);
     engine.transports.get_mut(&ordinary).unwrap().spec.one_shot = true;
     engine.handle_command(
         MediaCommand::PrepareOneShotOffer {
@@ -4581,6 +4584,7 @@ fn one_shot_rejected_offer_has_a_real_matching_error_receipt_but_sdk_path_does_n
         now,
     );
     engine.drain_events(&mut events);
+    assert!(!events.iter().any(|e| matches!(e, MediaEvent::NegotiationFailed { .. })));
     assert_eq!(events.iter().filter(|e|matches!(e,MediaEvent::RemoteDescriptionRejected{id:72,message,..} if !message.is_empty())).count(),1);
     engine.handle_command(
         MediaCommand::FinalizeOneShotAnswer {
