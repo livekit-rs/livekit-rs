@@ -313,6 +313,12 @@ impl RoutingEvents {
                         let l = slot.as_mut().expect("attached ledger");
                         match result {
                             Ok(()) => l.acknowledge(&snapshot),
+                            // A join or publication superseded this projection while
+                            // Redis was in flight. The new revision is already pending.
+                            // Do not delay every room on this node by 100 ms to 1 s.
+                            Err(error) if error.code == "aborted" && !l.is_current(&snapshot) => {
+                                Vec::new()
+                            }
                             Err(error) => {
                                 failed = true;
                                 if error.code != "aborted" {

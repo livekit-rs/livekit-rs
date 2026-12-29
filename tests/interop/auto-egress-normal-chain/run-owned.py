@@ -16,6 +16,7 @@ import os
 import platform
 import signal
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
@@ -1590,7 +1591,7 @@ def present(value):
     return value not in (None, "", 0, "0", [], {}, False)
 
 
-def retain_row(row):
+def retain_row(row, sizes=None):
     """One stored/carried EgressInfo reduced to what it keeps and the class of each value.
 
     The graded listing columns mask per-run values by key name, so a field whose value one
@@ -1614,20 +1615,27 @@ def retain_row(row):
         else:
             digits[k] = type(v).__name__
     out["classes"] = digits
-    files = row.get("fileResults") or []
+    files = row.get("fileResults") or row.get("file_results") or []
     out["files"] = [sorted(f) if isinstance(f, dict) else None for f in files]
     out["file_classes"] = [{k: (len(str(v)) if str(v).isdigit() else type(v).__name__)
                             for k, v in sorted((f or {}).items())
                             if k in ("filename", "startedAt", "endedAt", "duration", "size",
                                      "location", "tracks", "sid", "uploader")}
                            for f in files]
+    # The byte count of two separately encoded recordings can cross a
+    # decimal boundary. Require exact agreement with each local file.
+    for f, classes in zip(files, out["file_classes"]):
+        if sizes and isinstance(f, dict) and f.get("filename") in sizes:
+            if str(f.get("size")) != str(sizes[f["filename"]]):
+                raise ValueError("egress result size disagrees with the recorded file")
+            classes["size"] = "verified-bytes"
     for arm in out["arms"]:
         body = row.get(arm)
         out["arm_keys"] = sorted(body) if isinstance(body, dict) else None
     return out
 
 
-def retain_facts(ids, rows, mid_raw, end_raw, events):
+def retain_facts(ids, rows, mid_raw, end_raw, events, sizes=None):
     """Per egress: what the store keeps at each stage, and what each event carries."""
     out = []
     for ordinal in range(len(ids)):
@@ -1635,9 +1643,9 @@ def retain_facts(ids, rows, mid_raw, end_raw, events):
         end = (end_raw[ordinal] or {}).get("items") if ordinal < len(end_raw) else None
         mine = [e for e in events if e.get("egress_id") == ids[ordinal]]
         carried = [{"event": str(e.get("event")), "status": str(e.get("status")),
-                    "info": retain_row(e.get("info"))} for e in mine]
+                    "info": retain_row(e.get("info"), sizes)} for e in mine]
         carried.sort(key=lambda x: (x["event"], str(x["status"])))
-        m, r = retain_row((mid or [None])[0]), retain_row((end or [None])[0])
+        m, r = retain_row((mid or [None])[0], sizes), retain_row((end or [None])[0], sizes)
         entry = {"mid": m, "end": r, "events": carried}
         if r and m:
             # The launch-time identity must survive the worker's terminal whole-record replace.
@@ -1652,6 +1660,20 @@ def retain_facts(ids, rows, mid_raw, end_raw, events):
                                             for c in entry["events"] if c["info"]]
         out.append(entry)
     return out
+
+
+class LocalBinding(socketserver.BaseRequestHandler):
+    """Reply to loopback ICE gathering with the actual UDP source address."""
+    def handle(self):
+        packet, sock = self.request
+        if len(packet) < 20 or packet[:2] != b"\x00\x01" or packet[4:8] != bytes.fromhex("2112a442"):
+            return
+        ip, port = self.client_address
+        if not ip.startswith("127."):
+            return
+        mapped = int.from_bytes(socket.inet_aton(ip), "big") ^ 0x2112A442
+        attr = struct.pack("!HHHHI", 0x20, 8, 1, port ^ 0x2112, mapped)
+        sock.sendto(struct.pack("!HH", 0x101, len(attr)) + packet[4:20] + attr, self.client_address)
 
 
 class Engine:
@@ -1694,6 +1716,7 @@ class Engine:
         # on, and a receipt that files the bodies without the clock cannot say whether it measured a difference or
         # an interleaving.
         self.t0 = time.monotonic()
+        self.started_ms = time.time_ns() // 1_000_000
         # The stall the armed leg is owed, as [room, event, seconds], and what the sink actually held:
         # one row per consumed stall, filed by the handler thread with the wall time it slept. Kept out
         # of `events` so no graded column changes shape for the legs that never arm one.
@@ -1706,11 +1729,16 @@ class Engine:
                                                  "redis": self.redis_port},
                        "legs": [], "with_worker": with_worker}
         self.worker_path = self.dir / "worker.jsonl"
+        self.stun = socketserver.UDPServer(("127.0.0.1", 0), LocalBinding)
+        self.stun_thread = threading.Thread(target=self.stun.serve_forever, daemon=True)
         config = {
             "port": self.http_port, "bind_addresses": ["127.0.0.1"],
             "keys": {KEY: SECRET},
             "redis": {"address": f"127.0.0.1:{self.redis_port}", "db": self.redis_db},
             "rtc": {"tcp_port": self.tcp_port, "udp_port": self.udp_port,
+                    # Empty STUN settings make both servers advertise public
+                    # defaults to the recorder. Keep all gathering on loopback.
+                    "stun_servers": [f"127.0.0.1:{self.stun.server_address[1]}"],
                     "node_ip": "127.0.0.1", "use_external_ip": False,
                     "enable_loopback_candidate": True, "ips": {"includes": ["127.0.0.1/32"]}},
             "turn": {"enabled": False},
@@ -1796,6 +1824,7 @@ class Engine:
                 held.close()
 
     def start(self):
+        self.stun_thread.start()
         self.leg_time = [time.monotonic(), None]
         if self.owns_redis:
             self.release("redis")
@@ -1874,16 +1903,40 @@ class Engine:
         threading.Thread(target=self.sink.serve_forever, daemon=True).start()
         # The three ports the server itself binds go last: exec'ing the binary is what races for them.
         self.release("http", "tcp", "udp")
-        self.launch("main", [str(self.binary), "--config", str(self.config_path), "--dev"],
+        server = self.launch("main", [str(self.binary), "--config", str(self.config_path), "--dev"],
                     "main.log")
         self.wait(lambda: self._health(), "server http", 45)
         time.sleep(.5)
+        # A healthy HTTP response alone may belong to a process that won
+        # the bind race. Verify the local endpoints before publishing.
+        if sys.platform == "darwin":
+            for label, proto, port in (("http", "TCP", self.http_port),
+                                       ("rtc_tcp", "TCP", self.tcp_port),
+                                       ("rtc_udp", "UDP", self.udp_port)):
+                command = ["lsof", "-nP", "-Fpn", f"-i{proto}:{port}"]
+                if proto == "TCP":
+                    command.append("-sTCP:LISTEN")
+                lines = subprocess.check_output(command, text=True, timeout=5).splitlines()
+                owners = set()
+                pid = None
+                for field in lines:
+                    if field.startswith("p"):
+                        pid = int(field[1:])
+                    elif field.startswith("n") and field.split("->", 1)[0].endswith(f":{port}"):
+                        owners.add(pid)
+                if server.poll() is not None or owners != {server.pid}:
+                    raise RuntimeError(f"{label} {port} expected PID {server.pid}, found {owners}")
+                self.report.setdefault("listeners", {})[label] = {"port": port, "pid": server.pid}
 
     def stop(self):
         if self.leg_time is not None:
             self.leg_time[1] = time.monotonic()
         # Read the broker's counters while its clients are still connected: after the teardown below they
         # all read zero, and a zero is exactly the figure a reader cannot audit.
+        if self.stun_thread.is_alive():
+            self.stun.shutdown()
+            self.stun_thread.join()
+        self.stun.server_close()
         self.audit_redis()
         # A run that died before binding every port must still hand the reservations back, or the
         # release check below reports this process as the one still holding them.
@@ -2332,6 +2385,19 @@ class Engine:
                 items = kept
             rest = {k: norm(v, volatile) for k, v in sorted(payload.items()) if k != list_key}
             rows = norm(items, volatile)
+            if method == "ListParticipants":
+                # Each engine owns a different wall-clock interval. Check
+                # membership before comparing, retaining missing attributes.
+                now_ms = time.time_ns() // 1_000_000
+                for row in rows:
+                    attrs = row.get("attributes") or {}
+                    key = "lk.rtc.joinRequestTime"
+                    if key in attrs:
+                        stamp = attrs[key]
+                        if not (isinstance(stamp, str) and stamp.isascii() and stamp.isdigit()
+                                and len(stamp) == 13 and self.started_ms <= int(stamp) <= now_ms):
+                            raise ValueError("participant join timestamp outside this engine run")
+                        attrs[key] = "<join-ms>"
             return {"status": status, "count": len(items),
                     "items": jsort(deep(rows) if deep else rows), "rest": rest,
                     "baseline_rows": hidden}
@@ -2503,8 +2569,10 @@ class Engine:
             st, pl = self.twirp("Egress", "ListEgress", {"egressId": i})
             end_raw.append({"status": st, "items": (pl or {}).get("items")
                             if isinstance(pl, dict) else None})
+        sizes = {str(f.relative_to(self.record_dir)): f.stat().st_size
+                 for f in self.record_dir.rglob("*.ogg")} if recording else None
         retain = retain_facts(ids, [], mid_raw, end_raw,
-                              [e for e in seen if e.get("egress_id") in set(ids)])
+                              [e for e in seen if e.get("egress_id") in set(ids)], sizes)
         (self.dir / ("retain-%s.json" % name)).write_text(json.dumps(
             {"ids": ids, "mid": mid_raw, "end": end_raw, "by_id": by_id,
              "events": [e for e in seen if e.get("egress_id") in set(ids)],
@@ -3461,6 +3529,10 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
             script, env = "publisher.mjs", {
                 "LIVEKIT_URL": "http://127.0.0.1:%d" % engine.http_port,
                 "LIVEKIT_TOKEN": tok, "PUBLISH_SECONDS": str(seconds)}
+            # This leg writes Opus into Ogg and requires one track launch.
+            # Never pass a VP8 payload to the audio-only container writer.
+            if room.startswith(RECORD_PREFIX):
+                env["PUBLISH_MEDIA"] = "audio"
             keep = VOLATILE_ITEMS
             accepted = lambda r: r.get("phase") in ("published", "closed")
         else:
