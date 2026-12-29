@@ -9,6 +9,85 @@ struct Frame {
     temporal: usize,
 }
 const MINIMUM: [usize; 4] = [8, 15, 40, 60];
+#[derive(Clone, Copy)]
+struct HevcFrame {
+    ts: u32,
+    start: u16,
+    end: u16,
+    temporal: usize,
+}
+
+// Buffer.FrameRateCalculatorH26x uses RTP sequence ranges, not picture IDs.
+// A late fragment can reconnect two previously disjoint runs.
+#[derive(Default)]
+pub(crate) struct Hevc {
+    frames: Vec<HevcFrame>,
+    base: Option<u16>,
+    pub(crate) rates: [f32; 4],
+}
+
+impl Hevc {
+    pub(crate) fn observe(&mut self, seq: u16, ts: u32, temporal: usize) -> bool {
+        if temporal >= self.rates.len() {
+            return false;
+        }
+        let base = *self.base.get_or_insert(seq);
+        if !self.frames.is_empty() && (seq == base || seq.wrapping_sub(base) > 0x8000) {
+            return false;
+        }
+        let mut pos = self.frames.len();
+        while pos > 0 {
+            let frame = &self.frames[pos - 1];
+            if frame.ts == ts || frame.ts.wrapping_sub(ts) > 0x8000_0000 {
+                break;
+            }
+            pos -= 1;
+        }
+        if pos > 0 && self.frames[pos - 1].ts == ts {
+            let frame = &mut self.frames[pos - 1];
+            if frame.end.wrapping_sub(seq) > 0x8000 {
+                frame.end = seq;
+            }
+            if seq.wrapping_sub(frame.start) > 0x8000 {
+                frame.start = seq;
+            }
+        } else {
+            self.frames.insert(pos, HevcFrame { ts, start: seq, end: seq, temporal });
+            if self.frames.len() > 256 {
+                self.frames.remove(0);
+                self.base = Some(self.frames[0].start);
+            }
+        }
+        if self.frames.len() <= MINIMUM[3] {
+            return false;
+        }
+        let mut counts = [0usize; 4];
+        let mut ticks = 0u64;
+        for pair in self.frames.windows(2) {
+            let (prev, next) = (pair[0], pair[1]);
+            if next.start.wrapping_sub(prev.end) != 1 {
+                counts.fill(0);
+                ticks = 0;
+                continue;
+            }
+            ticks += u64::from(next.ts.wrapping_sub(prev.ts));
+            for count in &mut counts[next.temporal..] {
+                *count += 1;
+            }
+            if counts[3] == MINIMUM[3] {
+                for (i, rate) in self.rates.iter_mut().enumerate() {
+                    if i == 0 || counts[i] != counts[i - 1] {
+                        *rate = 90_000.0 / ticks as f32 * counts[i] as f32;
+                    }
+                }
+                self.frames = Vec::new();
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub(crate) struct Vpx {
     rates: [f32; 4],
     first: [Option<Frame>; 4],

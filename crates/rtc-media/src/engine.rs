@@ -1417,19 +1417,21 @@ impl MediaEngine {
                     up.set_mime(crate::codecs::mime_of(codec), data.packet.timestamp);
                     let layer = up.tracker_spatial(data.rid);
                     up.one_dd.bind_frame_source(layer as usize, &data);
-                    // HEVC carries nuh_temporal_id_plus1 in the payload header.
                     let temporal = if codec == str0m::format::Codec::H265 {
-                        data.packet.payload.get(1).and_then(|b| (b & 7).checked_sub(1))
+                        crate::temporal_packet::hevc_temporal(&data.packet.payload)
                     } else {
                         Some(0)
                     };
-                    if let Some(tid) = temporal.filter(|&t| t < 4) {
+                    if let Some(temporal) = temporal {
                         up.record_bitrate_bytes(
                             layer,
-                            usize::from(tid),
+                            usize::from(temporal),
                             data.logical_rtp_bytes,
                             data.packet.timestamp,
                         );
+                        if codec == str0m::format::Codec::H265 {
+                            self.observe_temporal_packet(tid, &data);
+                        }
                     }
                 }
                 // Descriptor-driven SVC can claim the tracker on this very

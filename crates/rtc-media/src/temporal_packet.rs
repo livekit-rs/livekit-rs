@@ -4,7 +4,7 @@
 use crate::{
     av1,
     engine::MediaEngine,
-    temporal_rate::{Dd, Vpx},
+    temporal_rate::{Dd, Hevc, Vpx},
 };
 use rtc_core::ids::TransportId;
 use str0m::{format::Codec, media::MediaPacket};
@@ -65,11 +65,17 @@ fn vp9_header(payload: &[u8]) -> Option<(u16, usize, usize)> {
     let (spatial, temporal) = crate::dd_fallback::vp9_layer(payload)?;
     Some((picture, spatial, temporal))
 }
+// HEVC carries nuh_temporal_id_plus1 in the payload header.
+pub(crate) fn hevc_temporal(payload: &[u8]) -> Option<u8> {
+    (payload.get(1)? & 7).checked_sub(1).filter(|&t| t < 4)
+}
+
 struct Encoding {
     source: Option<u64>,
     dd_allowed: bool,
     using_dd: bool,
     calculated: bool,
+    hevc: Option<Box<Hevc>>,
     vpx: [Vpx; 3],
     dd: Dd,
     parser: av1::RateParser,
@@ -81,6 +87,7 @@ impl Default for Encoding {
             dd_allowed: true,
             using_dd: true,
             calculated: false,
+            hevc: None,
             vpx: Default::default(),
             dd: Default::default(),
             parser: Default::default(),
@@ -114,6 +121,9 @@ impl Receivers {
         let Some(encoding) = self.encodings.get(slot) else {
             return [0.0; 4];
         };
+        if let Some(hevc) = &encoding.hevc {
+            return if inside == 0 { hevc.rates } else { [0.0; 4] };
+        }
         if encoding.using_dd {
             encoding.dd.rates(inside)
         } else {
@@ -150,6 +160,14 @@ impl Receivers {
                 source: Some(source),
                 ..Default::default()
             };
+        }
+        if codec == Codec::H265 {
+            if !encoding.calculated && let Some(temporal) = hevc_temporal(payload) {
+                encoding.using_dd = false;
+                encoding.calculated = encoding.hevc.get_or_insert_with(Default::default)
+                    .observe(sequence as u16, timestamp, usize::from(temporal));
+            }
+            return;
         }
         if encoding.dd_allowed {
             if values.user_values.get::<av1::RawDescriptor>().is_some() {
@@ -353,6 +371,30 @@ mod receiver_domain_tests {
             values,
         }
     }
+    #[test]
+    fn h265_rate_waits_for_contiguous_frames_and_resets_per_source() {
+        let mut receivers = Receivers::default();
+        let values = Default::default();
+        let send = |rx: &mut Receivers, source, frame: u32, fragment: u64| {
+            let seq = 65500 + u64::from(frame) * 2 + fragment;
+            let ts = (u32::MAX - 90000).wrapping_add(frame * 3000);
+            let payload = [0x62, 1 + (frame % 2) as u8, if fragment == 0 { 0x93 } else { 0x53 }];
+            rx.observe(source, 1, true, Codec::H265, obs(seq, ts, &payload, &values));
+        };
+        for frame in 0..=60 {
+            send(&mut receivers, 7, frame, 0);
+            if frame != 23 {
+                send(&mut receivers, 7, frame, 1);
+            }
+        }
+        assert_eq!(receivers.rates(1), [0.0; 4]);
+        send(&mut receivers, 7, 23, 1);
+        assert_eq!(receivers.rates(1), [15.0, 30.0, 0.0, 0.0]);
+        assert_eq!(receivers.rates(0), [0.0; 4]);
+        send(&mut receivers, 8, 61, 0);
+        assert_eq!(receivers.rates(1), [0.0; 4]);
+    }
+
     #[test]
     fn valid_vp9_dd_precedes_missing_picture_id_and_malformed_present_does_not_disable_it() {
         let mut receivers = Receivers::default();

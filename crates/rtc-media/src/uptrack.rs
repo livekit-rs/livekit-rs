@@ -964,7 +964,7 @@ impl UpTrack {
     }
 
     pub(crate) fn rate_is_per_encoding(&self, rid: Option<Rid>) -> bool {
-        if self.mime.eq_ignore_ascii_case("video/vp8") {
+        if self.mime.eq_ignore_ascii_case("video/vp8") || self.mime.eq_ignore_ascii_case("video/h265") {
             return true;
         }
         if let Some(codec) = self
