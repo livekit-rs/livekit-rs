@@ -186,7 +186,11 @@ impl SourceWindow {
 #[derive(Debug, Default)]
 struct SourceHistory {
     floor: Arc<AtomicU64>,
-    ordinal: u64,
+    head: Option<u64>,
+    // (first padding SN, last padding SN, cumulative excluded packets).
+    padding: VecDeque<(u64, u64, u64)>,
+    prior_padding: u64,
+    received: u64,
     slots: u64,
     limit: u64,
     sample: Option<(Instant, u64)>,
@@ -199,32 +203,71 @@ impl SourceHistory {
         self.slots = self.slots.max(requested.div_ceil(300).saturating_mul(300));
     }
 
-    fn observe(&mut self, now: Instant) {
-        self.ordinal += 1;
+    fn ordinal(&self, sn: u64) -> u64 {
+        let skipped = self.padding.iter().rev()
+            .find(|(_, end, _)| *end < sn)
+            .map_or(self.prior_padding, |&(_, _, count)| count);
+        sn.saturating_sub(skipped)
+    }
+
+    fn observe(&mut self, now: Instant, sn: u64, blank: bool) {
+        let advances = self.head.is_none_or(|head| sn > head);
+        if advances {
+            self.head = Some(sn);
+        }
+        if blank {
+            if advances {
+                let skipped = self.padding.back().map_or(0, |run| run.2);
+                if let Some(run) = self.padding.back_mut()
+                    && run.1.checked_add(1) == Some(sn)
+                {
+                    run.1 = sn;
+                    run.2 += 1;
+                } else {
+                    // Match the bounded Go SN range map even before the
+                    // first subscriber requests a history window.
+                    if self.padding.len() == 100 {
+                        let (_, end, count) = self.padding.pop_front().unwrap();
+                        self.prior_padding = count;
+                        let oldest = end.saturating_sub(count).saturating_add(1);
+                        self.floor.fetch_max(oldest, Ordering::Relaxed);
+                    }
+                    self.padding.push_back((sn, sn, skipped + 1));
+                }
+            }
+            return;
+        }
+        // Gaps consume ring slots. Late repairs reuse those slots, but still
+        // contribute to the measured arrival rate.
+        self.received += 1;
+        let ordinal = self.ordinal(sn);
         if self.slots > 0 {
             // Growing the ring cannot bring overwritten packets back.
-            self.floor.fetch_max(self.ordinal.saturating_sub(self.slots - 1), Ordering::Relaxed);
+            if advances {
+                let floor = ordinal.saturating_sub(self.slots - 1);
+                self.floor.fetch_max(floor, Ordering::Relaxed);
+            }
             if self.slots >= self.limit {
                 return;
             }
         }
-        let (at, count) = *self.sample.get_or_insert((now, self.ordinal));
+        let (at, count) = *self.sample.get_or_insert((now, self.received));
         let elapsed = now.saturating_duration_since(at);
         if elapsed >= Duration::from_secs(1) && self.slots > 0 {
-            let pps = u128::from(self.ordinal - count) * 1_000_000_000 / elapsed.as_nanos();
+            let pps = u128::from(self.received - count) * 1_000_000_000 / elapsed.as_nanos();
             self.grow(pps as u64);
-            self.sample = Some((now, self.ordinal));
+            self.sample = Some((now, self.received));
         }
     }
 
-    fn window(&mut self, max_packets: usize, bitrate: u32) -> SourceWindow {
+    fn window(&mut self, max_packets: usize, bitrate: u32, sn: u64) -> SourceWindow {
         if self.slots == 0 {
             self.limit = max_packets as u64;
             self.grow(u64::from(bitrate) / 8 / 1200);
         }
         SourceWindow {
             floor: Arc::downgrade(&self.floor),
-            ordinal: self.ordinal,
+            ordinal: self.ordinal(sn),
         }
     }
 }
@@ -234,29 +277,62 @@ mod source_history_tests {
     use super::*;
 
     #[test]
+    fn gaps_wrap_padding_and_late_repair_share_one_ring() {
+        let now = Instant::now();
+        let mut history = SourceHistory::default();
+        history.observe(now, 65534, false);
+        let first = history.window(500, 0, 65534);
+        history.observe(now, 65536, true);
+        history.observe(now, 65537, true);
+        history.observe(now, 65835, false);
+        history.observe(now, 65535, false);
+        let repair = history.window(500, 0, 65535);
+        assert!(first.readable());
+        history.observe(now, 65836, false);
+        assert!(!first.readable());
+        assert!(repair.readable());
+        history.observe(now, 65837, false);
+        assert!(!repair.readable());
+    }
+
+    #[test]
+    fn bounded_padding_keeps_the_offset_before_the_first_remaining_run() {
+        let mut history = SourceHistory::default();
+        let now = Instant::now();
+        for sn in 0..=202 {
+            history.observe(now, sn, sn % 2 == 1);
+        }
+        assert_eq!(history.padding.len(), 100);
+        assert!(!history.window(500, 0, 0).readable());
+        assert_eq!(history.ordinal(2), 1);
+        assert!(history.window(500, 0, 2).readable());
+        assert_eq!(history.ordinal(202), 101);
+    }
+
+    #[test]
     fn growth_preserves_survivors_only() {
         let now = Instant::now();
         let mut history = SourceHistory::default();
-        history.observe(now);
-        let first = history.window(500, 0);
-        history.observe(now);
-        let second = history.window(500, 0);
+        history.observe(now, history.received + 1, false);
+        let first = history.window(500, 0, history.received);
+        history.observe(now, history.received + 1, false);
+        let second = history.window(500, 0, history.received);
         for _ in 2..300 {
-            history.observe(now);
+            history.observe(now, history.received + 1, false);
         }
         assert!(first.readable());
-        history.observe(now);
+        history.observe(now, history.received + 1, false);
         assert!(!first.readable());
         assert!(second.readable());
-        history.observe(now + Duration::from_secs(1));
+        history.observe(now + Duration::from_secs(1), 302, false);
         assert_eq!(history.slots, 600);
         assert!(!second.readable());
-        let recent = history.window(500, 0);
+        let recent = history.window(500, 0, history.received);
         for _ in 0..599 {
-            history.observe(now + Duration::from_secs(2));
+            history.observe(now + Duration::from_secs(2), history.received + 1, false);
         }
         assert!(recent.readable());
-        history.observe(now + Duration::from_secs(2));
+        history.observe(now + Duration::from_secs(2), history.received + 1, false);
         assert!(!recent.readable());
     }
 
@@ -264,7 +340,7 @@ mod source_history_tests {
     fn declared_rate_uses_integer_packets_per_second() {
         for (pps, slots) in [(300, 300), (301, 600), (901, 600)] {
             let mut history = SourceHistory::default();
-            history.window(500, pps * 9600);
+            history.window(500, pps * 9600, 0);
             assert_eq!(history.slots, slots);
         }
     }
@@ -406,13 +482,18 @@ impl StreamRx {
         self.stats.media_packets
     }
 
+    pub(crate) fn observe_source_packet(&mut self, now: Instant, packet: &RtpPacket) {
+        self.history.observe(now, *packet.seq_no, packet.payload.is_empty());
+    }
+
     /// Tag forwarded video with the lifetime of its publisher cache entry.
     pub fn video_source_window(
         &mut self,
         max_packets: usize,
         bitrate: u32,
+        sn: u64,
     ) -> impl Clone + Send + Sync + 'static + use<> {
-        self.history.window(max_packets, bitrate)
+        self.history.window(max_packets, bitrate, sn)
     }
 
     /// Suppress NACK sending.
@@ -861,7 +942,6 @@ impl StreamRx {
         if !packet.payload.is_empty() {
             self.media_clock_ready = true;
             self.stats.media_packets += 1;
-            self.history.observe(now);
         }
 
         packet

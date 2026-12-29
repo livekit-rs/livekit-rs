@@ -1065,6 +1065,9 @@ impl Session {
 
         let payload: Arc<[u8]> = Arc::from(&wire[header.header_len..]);
         let mut packet = stream.handle_rtp(now, header, payload, seq_no, receipt.time, rx_bytes);
+        if receipt.is_new_packet {
+            stream.observe_source_packet(now, &packet);
+        }
         let rid = stream.rid();
         let codec = params.spec().codec;
         let supported = !self.video_packet_events || supported_sfu_layer(codec, &packet.payload);
@@ -1627,6 +1630,9 @@ impl Session {
         let payload: Arc<[u8]> = Arc::from(data);
 
         let mut packet = stream.handle_rtp(now, header, payload, seq_no, receipt.time, rx_bytes);
+        if receipt.is_new_packet {
+            stream.observe_source_packet(now, &packet);
+        }
         if self.forwarding_timing_enabled {
             packet
                 .header

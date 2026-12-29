@@ -254,7 +254,7 @@ fn controlled_consumer(native: bool, probe: bool) {
                     if probe && mid == camera_mid {
                         let window = t.rtc.direct_api()
                             .expect_stream_rx(901234.into(), None, mid, None)
-                            .video_source_window(500, 0);
+                            .video_source_window(500, 0, 0);
                         exts.user_values.set(window);
                     }
                     t.rtc

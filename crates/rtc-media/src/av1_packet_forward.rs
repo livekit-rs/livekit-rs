@@ -108,6 +108,7 @@ impl MediaEngine {
             self.on_one_dd_packet(ui, tid, layer, &data, pipeline, now);
             return;
         }
+        let source_sn = *data.packet.seq_no;
         // Buffer source-SN normalization occurs before DD parsing, independently
         // of each subscriber RTPMunger and without touching native SRTP/ROC state.
         {
@@ -134,7 +135,9 @@ impl MediaEngine {
         let bitrate = self.ups.get(ui).map_or(0, |up| up.source_bitrate(data.rid));
         let source_window = self.transports.get_mut(&tid).and_then(|t| {
             t.rtc.direct_api().stream_rx_by_mid(data.mid, data.rid)
-                .map(|stream| stream.video_source_window(self.cfg.rtc.packet_buffer_size_video, bitrate))
+                .map(|stream| {
+                    stream.video_source_window(self.cfg.rtc.packet_buffer_size_video, bitrate, source_sn)
+                })
         });
         let packet = &data.packet;
         let (parsed, input) = {
