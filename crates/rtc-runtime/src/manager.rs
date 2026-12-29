@@ -1709,20 +1709,17 @@ impl RoomManager {
     /// (first SIGTERM upstream). Logs progress every 5 s.
     pub async fn drain(&self) {
         self.inner.draining.store(true, Ordering::Relaxed);
-        let mut waited = Duration::ZERO;
-        loop {
-            let stats = self.node_stats();
-            if stats.participants == 0 {
-                return;
-            }
-            if waited.as_secs().is_multiple_of(5) {
-                tracing::info!(
-                    participants = stats.participants,
-                    "waiting for participants to exit"
-                );
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            waited += Duration::from_secs(1);
+        // LivekitServer.Stop polls HasParticipants on a five-second ticker.
+        // Avoid node_stats here: it also samples process and media counters.
+        let period = Duration::from_secs(5);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while self.rooms().values().any(|entry| {
+            let snapshot = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            snapshot.participants != 0
+        }) {
+            ticker.tick().await;
+            tracing::info!("waiting for participants to exit");
         }
     }
 
