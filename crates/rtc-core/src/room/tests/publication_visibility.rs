@@ -1276,3 +1276,57 @@ fn unknown_codec_releases_pending_rid_unless_replacement_is_queued() {
         }), !queued);
     }
 }
+
+#[test]
+fn revoked_deferred_tracks_cannot_publish_on_connect_or_first_rtp() {
+    use crate::media_api::PublicationRegistration::{Pending, SdpReceiver};
+    for registration in [Pending, SdpReceiver] {
+        for source_only in [false, true] {
+            let (mut room, now, alice, transport) = setup();
+            if registration == Pending {
+                connected(&mut room, &alice.sid, transport, now);
+            }
+            room.handle_media_event(
+                MediaEvent::RemoteMediaAdded(audio(&alice.sid, transport, registration, vec![])),
+                now,
+            );
+            let p = &room.participants[&alice.sid];
+            let track = p.deferred_publications[0].info.sid.clone();
+            let mut permission = p.info.permission.clone();
+            if source_only {
+                permission.can_publish_sources = vec![TrackSource::Camera];
+            } else {
+                permission.can_publish = false;
+            }
+            room.take_effects();
+            room.api_update_participant(
+                &Identity::from("alice"),
+                "",
+                "",
+                &BTreeMap::new(),
+                Some(permission),
+                now,
+            )
+            .unwrap();
+            if registration == SdpReceiver {
+                connected(&mut room, &alice.sid, transport, now);
+            }
+            room.handle_media_event(
+                MediaEvent::TrackMediaStarted {
+                    track_sid: track.clone(),
+                    mime_type: "audio/opus".into(),
+                    layers: vec![],
+                },
+                now,
+            );
+            assert_eq!(room.published_track_count(), 0, "{registration:?}");
+            let effects = room.take_effects();
+            assert!(effects.iter().any(|e| matches!(e,
+                Effect::Media(MediaCommand::UnpublishTrack { track_sid }) if track_sid == &track
+            )));
+            assert!(!effects.iter().any(|e| matches!(e,
+                Effect::Event(crate::events::EngineEvent::TrackPublished { .. })
+            )));
+        }
+    }
+}

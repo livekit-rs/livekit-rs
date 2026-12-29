@@ -270,10 +270,22 @@ impl Room {
                         queued.retain(|(request, _)| new_perm.can_publish_source(request.source));
                         !queued.is_empty()
                     });
-                    let (allowed, revoked): (Vec<_>, Vec<_>) = std::mem::take(&mut p.pending)
+                    let (allowed, mut revoked): (Vec<_>, Vec<_>) = std::mem::take(&mut p.pending)
                         .into_iter()
                         .partition(|pending| new_perm.can_publish_source(pending.info.source));
                     p.pending = allowed;
+                    // A negotiated receiver may still be waiting for DTLS or first RTP.
+                    // Retire it before either event can announce the revoked source.
+                    let (allowed, denied): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut p.deferred_publications)
+                            .into_iter()
+                            .partition(|d| new_perm.can_publish_source(d.info.source));
+                    p.deferred_publications = allowed;
+                    revoked.extend(denied.into_iter().map(|mut d| {
+                        // Include negotiated SDP aliases in the late-media filter.
+                        d.pending.info = d.info;
+                        d.pending
+                    }));
                     revoked
                 } else {
                     Vec::new()
