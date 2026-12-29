@@ -2533,6 +2533,12 @@ impl Session {
                     transport_sequence: header.ext_vals.transport_cc,
                 }));
             }
+            if self.remote_feedback_enabled
+                && let Some(stream) = self.streams.stream_tx(&pair.media)
+                && stream.ssrc() == pair.media
+            {
+                stream.observe_remote_fec(wire.len(), now);
+            }
             if !ssrc.is_probe() {
                 self.node_traffic.send_rtp(wire.len(), false, false);
                 self.media_bytes_tx += payload_size as u64;

@@ -37,8 +37,10 @@ impl Counts {
     }
 
     fn plus(&mut self, s: RemoteFeedbackStats) {
-        self.primary_packets += u64::from(s.packets_primary);
-        self.primary_bytes += s.bytes_primary;
+        // Go pacer/base.go gives repairs the video cluster ID with both
+        // IsProbe and IsRTX clear. ProbeObserver counts them as non-probe primary.
+        self.primary_packets += u64::from(s.packets_primary) + s.packets_fec;
+        self.primary_bytes += s.bytes_primary + s.bytes_fec;
         self.rtx_packets += s.packets_rtx - s.packets_probe_rtx;
         self.rtx_bytes += s.bytes_rtx - s.bytes_probe_rtx;
         self.padding_packets += s.packets_padding;
@@ -291,9 +293,11 @@ impl Feedback {
                 .insert((s.mid, s.ssrc, s.generation), *s);
             if let Some(old) = old {
                 self.output_totals.primary_packets +=
-                    u64::from(s.packets_primary.wrapping_sub(old.packets_primary));
+                    u64::from(s.packets_primary.wrapping_sub(old.packets_primary))
+                        + s.packets_fec.saturating_sub(old.packets_fec);
                 self.output_totals.primary_bytes +=
-                    s.bytes_primary.saturating_sub(old.bytes_primary);
+                    s.bytes_primary.saturating_sub(old.bytes_primary)
+                        + s.bytes_fec.saturating_sub(old.bytes_fec);
                 // A replay is real RTX on the wire, but belongs only to
                 // BytesProbe in Go's pacer observation.
                 self.output_totals.rtx_packets += (s.packets_rtx - s.packets_probe_rtx)
@@ -1279,6 +1283,8 @@ mod counter_tests {
             packets_primary: packets,
             repeated_nacks: 0,
             bytes_primary: bytes,
+            packets_fec: 0,
+            bytes_fec: 0,
             bytes_rtx: 0,
             packets_rtx: 0,
             packets_probe_rtx: 0,
@@ -1329,6 +1335,24 @@ mod counter_tests {
         let after = f.counts(&[s]);
         assert_eq!((after.rtx_packets, after.rtx_bytes), (2, 600));
         assert_eq!((after.padding_packets, after.padding_bytes), (3, 1400));
+    }
+
+    #[test]
+    fn flexfec_advances_non_probe_output_once_without_spending_probe_bytes() {
+        let mid = Mid::new();
+        let mut f = Feedback::new(&CongestionControl::default(), Instant::now());
+        f.update_tracks(vec![mid], 0);
+        let mut s = sample(mid, 0, 3, 900);
+        s.packets_fec = 1;
+        s.bytes_fec = 340;
+        let first = f.counts(&[s]);
+        assert_eq!((first.primary_packets, first.primary_bytes), (4, 1240));
+        s.packets_fec += 1;
+        s.bytes_fec += 380;
+        f.counts(&[s]);
+        let after = f.counts(&[s]);
+        assert_eq!((after.primary_packets, after.primary_bytes), (5, 1620));
+        assert_eq!((after.padding_bytes, after.rtx_bytes), (0, 0));
     }
 
     #[test]

@@ -517,6 +517,15 @@ impl StreamTx {
         padding: bool,
         now: Instant,
     ) {
+        let position = if primary && !padding {
+            self.rtx_cache.media_position(seq).unwrap_or(seq)
+        } else {
+            seq
+        };
+        self.output_meter().sent(position, bytes, primary, padding, now);
+    }
+
+    fn output_meter(&mut self) -> &mut crate::remote_feedback::RemoteFeedbackMeter {
         let capacity = self.rtx_cache.capacity();
         let meter = self.remote_feedback.get_or_insert_with(|| {
             crate::remote_feedback::RemoteFeedbackMeter::new(self.midrid.mid(), capacity)
@@ -524,12 +533,16 @@ impl StreamTx {
         meter.stats.generation = self.remote_feedback_generation;
         meter.stats.ssrc = *self.ssrc;
         meter.stats.rtx_ssrc = self.rtx.map(|ssrc| *ssrc);
-        let position = if primary && !padding {
-            self.rtx_cache.media_position(seq).unwrap_or(seq)
-        } else {
-            seq
-        };
-        meter.sent(position, bytes, primary, padding, now);
+        meter
+    }
+
+    pub(crate) fn observe_remote_fec(&mut self, bytes: usize, now: Instant) {
+        // The repair SSRC has an independent sequence space. Never insert
+        // its packets into the media sender's NACK history.
+        let stats = &mut self.output_meter().stats;
+        stats.packets_fec += 1;
+        stats.bytes_fec += bytes as u64;
+        stats.last_output_at = Some(now);
     }
     pub(crate) fn mark_probe_rtx(&mut self, bytes: usize) {
         if let Some(meter) = &mut self.remote_feedback {

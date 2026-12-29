@@ -353,6 +353,7 @@ fn loopback(protect: bool) -> Loopback {
 
     let (mutable_negotiated, declared_ssrc) = {
         let t = engine.transports.get_mut(&sub_tid).unwrap();
+        t.rtc.direct_api().set_remote_feedback_meter(true);
         let exts = t
             .rtc
             .media(sub_mid)
@@ -577,6 +578,13 @@ fn loopback(protect: bool) -> Loopback {
     }
     out.connected = (publisher.is_connected(), subscriber.is_connected());
     out.fec_sent = engine.transports[&sub_tid].fec_counters();
+    let stats = engine.transports.get_mut(&sub_tid).unwrap().rtc
+        .direct_api().remote_feedback_stats();
+    let sender = stats.iter().find(|s| s.ssrc == decl.media).unwrap();
+    assert_eq!(sender.packets_fec, out.repair_frames.len() as u64);
+    let tag = subscriber.receive_srtp_auth_tag_len().unwrap();
+    let rtp_bytes: u64 = out.repair_frames.iter().map(|(_, len)| (len - tag) as u64).sum();
+    assert_eq!(sender.bytes_fec, rtp_bytes);
     let down = engine.downs.get(di).unwrap();
     if std::env::var_os("FLEXFEC_SEND_DEBUG").is_some() {
         eprintln!(

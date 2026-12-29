@@ -22,6 +22,10 @@ pub struct RemoteFeedbackStats {
     pub repeated_nacks: u32,
     /// Actual output primary RTP bytes, including RTP header, excluding SRTP tag.
     pub bytes_primary: u64,
+    /// FlexFEC repair packets on the paired SSRC, outside primary NACK history.
+    pub packets_fec: u64,
+    /// Plain repair RTP bytes including extensions, excluding SRTP protection.
+    pub bytes_fec: u64,
     /// Actual output non-padding RTX RTP bytes, including RTP header/OSN.
     pub bytes_rtx: u64,
     /// Actual output non-padding RTX packet count.
@@ -62,6 +66,8 @@ impl RemoteFeedbackMeter {
                 packets_primary: 0,
                 repeated_nacks: 0,
                 bytes_primary: 0,
+                packets_fec: 0,
+                bytes_fec: 0,
                 bytes_rtx: 0,
                 packets_rtx: 0,
                 packets_probe_rtx: 0,
