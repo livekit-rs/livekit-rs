@@ -978,6 +978,8 @@ pub struct WebhookConfig {
 /// rejects every value including the empty one, exactly like upstream `LimitConfig`.
 #[derive(Clone, Debug, Default)]
 pub struct Limits {
+    /// Programmatic only, matching Go's YAML-excluded TokenRoomConfigLimitsWarnOnly.
+    pub token_room_config_limits_warn_only: bool,
     pub subscribe_pace_shadow_rates: Vec<f64>,
     /// Preserve the signed upstream limit, including negative rejection semantics.
     pub max_data_track_custom_encoding_length: i64,
@@ -1237,6 +1239,7 @@ mod room_policy_tests {
             },
             webhook: WebhookConfig::default(),
             limits: Limits {
+                token_room_config_limits_warn_only: false,
                 subscribe_pace_shadow_rates: Vec::new(),
                 max_data_track_custom_encoding_length: 32,
                 max_data_tracks_per_participant: 20,

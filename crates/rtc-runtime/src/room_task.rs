@@ -1915,6 +1915,7 @@ mod tests {
             },
             webhook: WebhookConfig::default(),
             limits: Limits {
+                token_room_config_limits_warn_only: false,
                 subscribe_pace_shadow_rates: Vec::new(),
                 subscription_limit_video: None,
                 subscription_limit_audio: None,

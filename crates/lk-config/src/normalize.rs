@@ -834,6 +834,7 @@ pub(crate) fn to_server_config(
     // --- limits
     let l = &cfg.limit;
     let limits = Limits {
+        token_room_config_limits_warn_only: false,
         subscribe_pace_shadow_rates: l.subscribe_pace_shadow_rates.clone(),
         subscription_limit_video: if l.subscription_limit_video > 0 {
             Some(l.subscription_limit_video as u32)

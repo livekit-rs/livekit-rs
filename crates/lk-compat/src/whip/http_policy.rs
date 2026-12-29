@@ -176,6 +176,21 @@ pub fn attributes(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
 /// The WHIP handler runs this last inside `CheckConnectLimits`, after the claim-level attribute pools and
 /// before the room gate and the body, so an oversized `roomConfig` answers 400 like the claims above.
 pub fn room_config(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
+    match check_token_room_config(grants, limits) {
+        Err(failure) if limits.token_room_config_limits_warn_only => {
+            tracing::warn!(
+                room = %grants.video.room,
+                participant = %grants.identity,
+                error = %failure.message,
+                "token room configuration exceeds limits"
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn check_token_room_config(grants: &Grants, limits: &Limits) -> Result<(), Failure> {
     let Some(config) = grants.room_config.as_ref() else {
         return Ok(());
     };
@@ -691,6 +706,19 @@ mod signed_limit_order_tests {
     /// The handler calls the four claim gates in Go's order, so a token that overflows both its own
     /// metadata and its `roomConfig` is answered with the claim-level text (`utils.go:485`), and the room
     /// layer only speaks once the earlier pools are within limits.
+    #[test]
+    fn warning_policy_only_relaxes_token_room_config() {
+        let mut limits = room_config_limits();
+        let mut grants = token_room_config(Some(&"m".repeat(1025)), vec![]);
+        assert!(room_config(&grants, &limits).is_err());
+        limits.token_room_config_limits_warn_only = true;
+        room_config(&grants, &limits).unwrap();
+        grants.metadata = "m".repeat(1025);
+        assert!(metadata(&grants, &limits).is_err());
+        let invalid = token_room_config(None, vec![dispatch("", &[], "bad", 0)]);
+        room_config(&invalid, &limits).unwrap();
+    }
+
     #[test]
     fn claim_gates_precede_the_room_config_gate() {
         let limits = room_config_limits();
