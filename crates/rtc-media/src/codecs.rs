@@ -249,9 +249,14 @@ pub(crate) fn track_kind(kind: str0m::media::MediaKind) -> TrackKind {
     }
 }
 
-/// Opus silence frame (RFC 6716 TOC 0xf8: CELT FB 20 ms mono, code 0; payload
-/// 0xff 0xfe), the frame upstream injects on mute.
-pub(crate) const OPUS_SILENCE_FRAME: [u8; 3] = [0xf8, 0xff, 0xfe];
+/// Go DownTrack uses a zero-padded 20 ms Opus silence frame on mute.
+pub(crate) const OPUS_SILENCE_FRAME: [u8; 80] = {
+    let mut frame = [0; 80];
+    frame[0] = 0xf8;
+    frame[1] = 0xff;
+    frame[2] = 0xfe;
+    frame
+};
 
 #[cfg(test)]
 mod tests {

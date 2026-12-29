@@ -1405,51 +1405,70 @@ impl MediaEngine {
         }
     }
 
-    /// One opus silence frame (20 ms cadence, ~1 s) after publisher mute (§7.1).
+    /// Flush the subscriber decoder with 20 ms silence packets after publisher mute.
     fn inject_silence(&mut self, di: usize, now: Instant) {
-        let Self {
-            ups,
-            downs,
-            transports,
-            dirty,
-            cfg,
-            ..
-        } = self;
-        let Some(d) = downs.get_mut(di) else { return };
-        if d.silence_left == 0 {
-            d.silence_next = None;
+        use str0m::format::Codec;
+        let Some(d) = self.downs.get_mut(di) else {
+            return;
+        };
+        d.silence_next = None;
+        let (Some(tid), Some(mid), Some((_, pt))) = (d.transport, d.mid, d.last_pt) else {
+            return;
+        };
+        let Some(t) = self.transports.get_mut(&tid) else {
+            return;
+        };
+        if d.silence_left == 0 || !t.usable() || !t.can_send(mid) {
             return;
         }
-        d.silence_left -= 1;
-        d.silence_next = (d.silence_left > 0).then(|| now + SILENCE_INTERVAL);
-        let is_opus = ups
-            .get(d.up)
-            .is_some_and(|u| u.mime.eq_ignore_ascii_case("audio/opus"));
-        let (Some(tid), Some(mid), Some((_, pt)), true) = (d.transport, d.mid, d.last_pt, is_opus)
+        let Some(params) = t
+            .rtc
+            .writer(mid)
+            .and_then(|w| w.payload_params().find(|p| p.pt() == pt).copied())
         else {
+            return;
+        };
+        let mut payload = Vec::new();
+        let mut wire_pt = pt;
+        match params.spec().codec {
+            Codec::PCMU => payload.resize(160, 0xff),
+            Codec::PCMA => payload.resize(160, 0xd5),
+            Codec::Opus => {
+                if !d.red_disabled
+                    && let Some(red) = params.red()
+                    && t.remote_red_pts
+                        .get(&mid)
+                        .is_some_and(|pts| pts.contains(&*red))
+                {
+                    // Primary-only RFC 2198. The normal RED writer would repeat pre-mute speech.
+                    wire_pt = red;
+                    payload.push(*pt);
+                }
+                payload.extend_from_slice(&codecs::OPUS_SILENCE_FRAME);
+            }
+            _ => return,
+        }
+        if d.encrypted && payload.len() + self.cfg.sif_trailer.len() <= 1000 {
+            payload.extend_from_slice(&self.cfg.sif_trailer);
+        }
+        let mut direct = t.rtc.direct_api();
+        let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
             return;
         };
         let Some(rtp_time) = d.synth_time(SILENCE_INTERVAL, now) else {
             return;
         };
-        let mut payload =
-            Vec::with_capacity(codecs::OPUS_SILENCE_FRAME.len() + cfg.sif_trailer.len());
-        payload.extend_from_slice(&codecs::OPUS_SILENCE_FRAME);
-        if d.encrypted {
-            payload.extend_from_slice(&cfg.sif_trailer);
-        }
-        let Some(t) = transports.get_mut(&tid) else {
-            return;
-        };
-        if !t.usable() || !t.can_send(mid) {
-            return;
-        }
-        let Some(w) = t.rtc.writer(mid) else { return };
-        if let Err(e) = w.write(pt, now, rtp_time, payload) {
-            tracing::debug!(transport = %tid, error = %e, "silence write failed");
-        }
-        if !dirty.contains(&tid) {
-            dirty.push(tid);
+        let seq = stream.next_seq_no();
+        stream.write_rtp(
+            // Go sends generated silence directly to the pacer without a retransmit mapping.
+            str0m::rtp::RtpWrite::new(wire_pt, seq, rtp_time.numer() as u32, now, payload)
+                .marker(true)
+                .nackable(false),
+        );
+        d.silence_left -= 1;
+        d.silence_next = (d.silence_left > 0).then(|| now + SILENCE_INTERVAL);
+        if !self.dirty.contains(&tid) {
+            self.dirty.push(tid);
         }
     }
 

@@ -290,6 +290,177 @@ fn published_mid(events: &[MediaEvent]) -> Mid {
 }
 
 #[test]
+fn mute_wire_pcmu() {
+    check_mute_wire("audio/PCMU", 0, &[0xff; 160]);
+}
+#[test]
+fn mute_wire_pcma() {
+    check_mute_wire("audio/PCMA", 8, &[0xd5; 160]);
+}
+#[test]
+fn mute_wire_red() {
+    let mut expected = [0; 81];
+    expected[..4].copy_from_slice(&[111, 0xf8, 0xff, 0xfe]);
+    check_mute_wire("audio/red", 63, &expected);
+}
+#[test]
+fn mute_wire_opus() {
+    let mut expected = [0; 80];
+    expected[..3].copy_from_slice(&[0xf8, 0xff, 0xfe]);
+    check_mute_wire("audio/opus", 111, &expected);
+}
+
+fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
+    use crate::net::Datagram;
+    use rtc_core::media_api::DownTrackSpec;
+    use rtc_core::model::TrackSettings;
+    use str0m::media::{Frequency, MediaTime};
+    use str0m::net::{Protocol, Receive};
+    use str0m::{Candidate, Event, Input, Output};
+
+    let start = Instant::now();
+    let mut engine = engine(start);
+
+    let red = output == 63;
+    engine.cfg.audio.active_red_encoding = red;
+    if !red {
+        engine.cfg.enabled_codecs.clear();
+    }
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: mime.into(),
+        fmtp_line: String::new(),
+    });
+    let packets = PacketQueue::default();
+    engine.out = Box::new(packets.clone());
+    let tid = transport(&mut engine, PcRole::Single, start);
+    let server_addr: std::net::SocketAddr = "127.0.0.1:9011".parse().unwrap();
+    let client_addr: std::net::SocketAddr = "127.0.0.1:9012".parse().unwrap();
+    let t = engine.transports.get_mut(&tid).unwrap();
+    let candidate = t
+        .rtc
+        .add_local_candidate(Candidate::host(server_addr, "udp").unwrap())
+        .unwrap()
+        .clone();
+    t.candidates.push(candidate);
+    let mut client = Rtc::builder()
+        .set_crypto_provider(rtc_crypto::provider().into())
+        .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+        .clear_codecs()
+        .enable_opus(output == 111 || red, red)
+        .enable_pcmu(output == 0, false)
+        .enable_pcma(output == 8, false)
+        .enable_raw_packets(true)
+        .build(start);
+    client.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
+    let tx_mid = published_mid(&offer(&mut engine, &mut client, tid, start, |change| {
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    }));
+
+    client.direct_api().set_red_send(tx_mid, false);
+    let track = TrackSid::from("TR_red");
+    engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);
+    engine.subscribe(
+        DownTrackSpec {
+            subscriber: ParticipantSid::from("PA_test"),
+            publisher: ParticipantSid::from("PA_test"),
+            track_sid: track.clone(),
+            stream_id: "PA_test|TR_red".into(),
+            settings: TrackSettings::default(),
+            adaptive_stream: false,
+        },
+        start,
+    );
+
+    offer(&mut engine, &mut client, tid, start, |change| {
+        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    });
+    let mut sent = 0;
+    let mut muted = false;
+    let mut timestamps = vec![];
+    let step = if output < 10 { 160 } else { 960 };
+    for tick in 0..400u64 {
+        let now = start + Duration::from_millis(tick * 10);
+        client.handle_input(Input::Timeout(now)).unwrap();
+        if client.is_connected() && !muted && tick % 2 == 0 {
+            let writer = client.writer(tx_mid).unwrap();
+            let pt = writer.payload_params().next().unwrap().pt();
+            let payload = if output < 10 {
+                vec![17u8; 160]
+            } else {
+                opus_frame(17).to_vec()
+            };
+            writer
+                .write(
+                    pt,
+                    now,
+                    MediaTime::new(
+                        tick * step / 2,
+                        if output < 10 {
+                            Frequency::EIGHT_KHZ
+                        } else {
+                            Frequency::FORTY_EIGHT_KHZ
+                        },
+                    ),
+                    payload,
+                )
+                .unwrap();
+        }
+        loop {
+            match client.poll_output().unwrap() {
+                Output::Transmit(p) => {
+                    engine.handle_datagram(Datagram {
+                        transport: tid,
+                        proto: Proto::Udp,
+                        source: client_addr,
+                        destination: server_addr,
+                        data: &p.contents,
+                        received_at: now,
+                    });
+                }
+
+                Output::Event(Event::RawPacket(packet)) => {
+                    if let str0m::rtp::RawPacket::RtpRx(header, payload) = &*packet {
+                        assert_eq!(*header.payload_type, output);
+                        if payload.last() != Some(&17) {
+                            assert!(header.marker);
+                            assert_eq!(payload.as_slice(), silence);
+                            timestamps.push(header.timestamp);
+                        } else {
+                            sent += 1;
+                        }
+                    }
+                }
+                Output::Timeout(_) => break,
+                _ => {}
+            }
+        }
+
+        if sent >= 4 && !muted {
+            engine.set_publisher_muted(&track, true, now);
+            muted = true;
+        }
+        engine.handle_timeout(now);
+        let mut engine_events = vec![];
+        engine.drain_events(&mut engine_events);
+        for bytes in packets.0.lock().unwrap().drain(..).collect::<Vec<_>>() {
+            client
+                .handle_input(Input::Receive(
+                    now,
+                    Receive::new(Protocol::Udp, server_addr, client_addr, &bytes).unwrap(),
+                ))
+                .unwrap();
+        }
+    }
+    assert!(muted);
+    assert_eq!(timestamps.len(), 50);
+    assert!(
+        timestamps
+            .windows(2)
+            .all(|pair| pair[1].wrapping_sub(pair[0]) == step as u32)
+    );
+}
+
+#[test]
 fn publication_reoffer_retires_removed_simulcast_rid() {
     use str0m::media::{Simulcast, SimulcastLayer};
     let now = Instant::now();
