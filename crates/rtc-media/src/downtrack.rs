@@ -939,14 +939,17 @@ impl DownTrack {
         }
     }
 
+    fn descriptor_temporal(&self, up: &UpTrack) -> Option<u8> {
+        self.one_dd.current_temporal().filter(|_| {
+            !up.mime.eq_ignore_ascii_case("video/vp8") || up.one_dd.engaged(self.current as usize)
+        })
+    }
+
     fn current_temporal(&self, up: &UpTrack) -> Option<u8> {
-        let vp8 = up.mime.eq_ignore_ascii_case("video/vp8");
-        if let Some(temporal) = self.one_dd.current_temporal()
-            && (!vp8 || up.one_dd.engaged(self.current as usize))
-        {
+        if let Some(temporal) = self.descriptor_temporal(up) {
             return Some(temporal);
         }
-        if vp8 {
+        if up.mime.eq_ignore_ascii_case("video/vp8") {
             Some(self.vp8_temporal)
         } else if up.svc || up.mime.eq_ignore_ascii_case("video/av1") {
             Some(self.svc_temporal)
@@ -971,12 +974,14 @@ impl DownTrack {
         }
         // Whole-layer rates are stored in the last temporal column even
         // when the publisher has not signalled temporal layering.
-        if up.max_seen_temporal.is_none() {
-            return true;
-        }
-        let Some(current) = self.current_temporal(up) else {
-            return true;
+        // An active descriptor selector knows its layer even before the
+        // first bitrate report. Wait for a pending marker-based switch.
+        let current = if up.max_seen_temporal.is_none() {
+            self.descriptor_temporal(up)
+        } else {
+            self.current_temporal(up)
         };
+        let Some(current) = current else { return true };
         // GetNextHigherTransition waits for the selector to reach the
         // target. The receiver's last temporal sample can lag a switch.
         i32::from(current) == grant.temporal
