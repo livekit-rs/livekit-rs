@@ -447,6 +447,11 @@ impl UpTrack {
         if self.kind != TrackKind::Video || self.sdp_rids.is_empty() || ssrc == 0 {
             return None;
         }
+        // Go checks codecPriority before binding layer SSRCs. Still let the
+        // caller report the packet so the room can release an invalid AddTrack.
+        if crate::codecs::receiver_priority(&self.spec.codecs, mime).is_none() {
+            return None;
+        }
         if self.mime.eq_ignore_ascii_case(mime) {
             self.observe_layer_ssrc(self.spatial_for_rid(Some(rid)), ssrc, repair_ssrc);
             return Some(self.layers.clone());
@@ -1972,6 +1977,15 @@ mod svc_tests {
                 }
                 let before_mime = up.mime.clone();
                 let before_layers = up.layers.clone();
+                // An undeclared codec must not reserve the first SSRC
+                // for a receiver added by a later codec update.
+                let cached = up.receiver_layers.clone();
+                assert!(
+                    up.publication_receiver_layers("video/H265", Some((Rid::from("q"), 7, 8)))
+                        .is_none()
+                );
+                assert_eq!(up.receiver_layers, cached);
+                assert_eq!(up.layers, before_layers);
                 let before_cost = up.cost_generation;
                 let mut expected = input;
                 for layer in &mut expected {
