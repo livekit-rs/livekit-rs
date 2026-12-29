@@ -4235,6 +4235,39 @@ fn check_paused_media_probe(hide: bool) {
 }
 
 #[test]
+fn cooperative_downgrade_only_spends_real_headroom_on_other_tracks() {
+    for (new_base, peer_temporal) in [(500_000, 1), (200_000, 2)] {
+        let now = Instant::now();
+        let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);
+        let b = add_managed_track(&mut e, &mut peer, tid, now, "TR_other".into(), 600_000);
+        let first = now + Duration::from_secs(1);
+        for (di, count) in [(a, 2), (b, 3)] {
+            let up = e.ups.get_mut(e.downs.get(di).unwrap().up).unwrap();
+            up.configure_bitrate_reports(Default::default());
+            for temporal in 0..count {
+                up.record_bitrate_bytes(0, temporal, 25_000, now);
+            }
+            up.advance_bitrate_reports(first);
+            for temporal in 0..if di == a { 1 } else { count } {
+                let bytes = if di == a { new_base / 8 } else { 25_000 };
+                up.record_bitrate_bytes(0, temporal, bytes, first);
+            }
+        }
+        let t = e.transports.get_mut(&tid).unwrap();
+        t.spec.allow_pause = true;
+        t.allocator_deficient = true;
+        t.committed_channel_capacity_bps = 800_000;
+        e.allocate_transport(tid, first);
+        for di in [a, b] {
+            assert_eq!(e.downs.get(di).unwrap().last_grant.temporal, 1);
+        }
+        e.bitrate_report_timers(first + Duration::from_secs(1));
+        assert_eq!(e.downs.get(a).unwrap().last_grant.temporal, 0);
+        assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, peer_temporal);
+    }
+}
+
+#[test]
 fn allocation_refresh_masks_stopped_tracker_until_same_epoch_resume() {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);

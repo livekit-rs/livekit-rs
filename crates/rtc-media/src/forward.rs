@@ -50,7 +50,8 @@ fn allocator_interval(deficient: bool) -> std::time::Duration {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AllocationPass {
+enum AllocationPass<'a> {
+    Downgrade(&'a HashMap<usize, allocator::LayerGrant>),
     Rebuild,
     Retain,
     CatchUp,
@@ -2117,18 +2118,23 @@ impl MediaEngine {
                         .min(crate::layers::MAX_TEMPORAL),
                 };
                 let (highest, needed) = allocator::optimal_at(&rates, cap);
-                let preserve = !d.sub_muted
-                    && !d.pub_muted
-                    && !up.unmanaged_screenshare()
-                    && needed > 0
-                    && grant.valid()
-                    && grant.affordable(highest)
-                    && rates[grant.spatial as usize][grant.temporal as usize] != 0;
-                // A simultaneous loss of another subscriber target still needs allocation.
-                *changed.entry(tid).or_insert(true) &= preserve;
+                // A transport may receive several layer events together.
+                // None means at least one track needs a fresh allocation.
+                let changes = changed.entry(tid).or_insert_with(|| Some(HashMap::new()));
+                if d.sub_muted || d.pub_muted || up.unmanaged_screenshare()
+                    || needed == 0 || !grant.valid()
+                {
+                    *changes = None;
+                } else if grant.above(highest) {
+                    if let Some(list) = changes {
+                        list.insert(di, highest);
+                    }
+                } else if rates[grant.spatial as usize][grant.temporal as usize] == 0 {
+                    *changes = None;
+                }
             }
         }
-        for (tid, preserve) in changed {
+        for (tid, changes) in changed {
             let Some(t) = self.transports.get_mut(&tid) else { continue };
             if !t.sends_media() || !t.usable() {
                 continue;
@@ -2146,10 +2152,15 @@ impl MediaEngine {
                 t.rtc.bwe().cancel_validation(now);
                 t.prober_deadline = None;
             }
-            let pass = if preserve && t.has_bwe && t.allocator_deficient && t.bw_override_bps == 0 {
-                AllocationPass::Retain
-            } else {
-                AllocationPass::Rebuild
+            let pass = match changes.as_ref() {
+                Some(list) if t.has_bwe && t.allocator_deficient && t.bw_override_bps == 0 => {
+                    if list.is_empty() {
+                        AllocationPass::Retain
+                    } else {
+                        AllocationPass::Downgrade(list)
+                    }
+                }
+                _ => AllocationPass::Rebuild,
             };
             self.update_transport_allocation(tid, now, pass);
         }
@@ -2647,10 +2658,10 @@ impl MediaEngine {
         &mut self,
         tid: TransportId,
         now: Instant,
-        pass: AllocationPass,
+        pass: AllocationPass<'_>,
     ) {
         let retain_grants = pass == AllocationPass::Retain;
-        let catch_up = pass == AllocationPass::CatchUp;
+        let catch_up = matches!(pass, AllocationPass::CatchUp | AllocationPass::Downgrade(_));
         let media_probe = pass == AllocationPass::MediaProbe;
         let use_current = retain_grants || catch_up || media_probe;
         let disable_unmanaged_estimation = self
@@ -2747,7 +2758,12 @@ impl MediaEngine {
                 let available = u.available(now);
                 let mut charge_temporal = temporal_cap;
                 if use_current || hold {
-                    let grant = if use_current {
+                    // Go allocateTrack commits the down move before boosting peers.
+                    // A lower layer can cost more after a rate change, so price
+                    // the resulting grants before calculating spare capacity.
+                    let grant = if let AllocationPass::Downgrade(changes) = pass {
+                        changes.get(&di).copied().unwrap_or(d.last_grant)
+                    } else if use_current {
                         d.last_grant
                     } else {
                         allocator::warning_hold(
