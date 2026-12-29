@@ -352,10 +352,31 @@ fn real_srtcp_remb_drives_remote_policy_while_media_is_abs_without_outgoing_twcc
         started,
         "source regulator eventually authorizes actual exploration"
     );
-    assert!(
-        !seen.padding.is_empty(),
-        "source uniform scheduler emits actual SRTP padding"
-    );
+    // Go Track.WriteProbePackets requests cached RTX first. With fresh
+    // video and no packet loss, every RTX here must be a probe, not a NACK.
+    let stats = a.direct_api().remote_feedback_stats();
+    let sender = stats.iter().find(|s| s.mid == mid).unwrap();
+    let rtx = sender.rtx_ssrc.expect("negotiated video RTX");
+    assert!(sender.packets_probe_rtx > 0 && sender.bytes_probe_rtx > 0);
+    assert_eq!(sender.packets_rtx, sender.packets_probe_rtx);
+    let sent: Vec<_> = seen
+        .wire_headers
+        .iter()
+        .filter(|h| h.ssrc == rtx && !h.padding)
+        .map(|h| h.sequence)
+        .collect();
+    let received: Vec<_> = reverse
+        .incoming_headers
+        .iter()
+        .filter(|h| *h.ssrc == rtx && !h.has_padding)
+        .map(|h| {
+            assert!(h.ext_vals.abs_send_time.is_some());
+            assert!(h.ext_vals.transport_cc.is_none());
+            h.sequence_number
+        })
+        .collect();
+    assert_eq!(sent.len() as u64, sender.packets_probe_rtx);
+    assert_eq!(received, sent, "the receiver authenticated every probe");
     assert!(
         a.bwe().snapshot().is_none(),
         "runtime exploration never enables native GCC"

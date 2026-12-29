@@ -1998,6 +1998,7 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
     let mut subscriber = Rtc::builder()
         .set_crypto_provider(rtc_crypto::provider().into())
         .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+        .enable_raw_packets(true)
         .set_extension(6, str0m::rtp::Extension::PlayoutDelay)
         .build(start);
     subscriber.add_local_candidate(Candidate::host(sub_addr, "udp").unwrap());
@@ -2021,6 +2022,7 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
     let mut queued = 0usize;
     let mut tokens = 0u64;
     let mut delay_changes = Vec::new();
+    let mut primary = None;
     let mut frames_before = 0;
     let mut frames_recovered = 0;
     let mut paused = false;
@@ -2065,14 +2067,26 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
                         data: &p.contents,
                         received_at: now,
                     }),
-                    Output::Event(Event::MediaData(data)) if receiving => {
-                        // Assert actual decrypted/parsed forwarded RTP metadata,
-                        // rather than treating the engine config getter as wire proof.
-                        let min = data.ext_vals.play_delay_min;
-                        assert_eq!(data.ext_vals.play_delay_max, min.map(|_| MediaTime::from_millis(90)));
-                        if delay_changes.last() != Some(&min) {
-                            delay_changes.push(min);
+                    Output::Event(Event::RawPacket(packet)) if receiving => {
+                        // Receiver reports acknowledge RTP even when a missing
+                        // fragment prevents delivery of the complete frame.
+                        if let str0m::rtp::RawPacket::RtpRx(header, _) = *packet {
+                            let min = header.ext_vals.play_delay_min;
+                            if !header.has_padding && primary.is_none() {
+                                primary.get_or_insert(header.ssrc);
+                            }
+                            if primary == Some(header.ssrc) && !header.has_padding {
+                                assert_eq!(
+                                    header.ext_vals.play_delay_max,
+                                    min.map(|_| MediaTime::from_millis(90))
+                                );
+                                if delay_changes.last() != Some(&min) {
+                                    delay_changes.push(min);
+                                }
+                            }
                         }
+                    }
+                    Output::Event(Event::MediaData(_)) if receiving => {
                         if tick < 5000 {
                             frames_before += 1;
                         }
