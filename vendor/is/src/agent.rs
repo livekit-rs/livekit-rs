@@ -1765,12 +1765,20 @@ impl IceAgent {
             self.candidate_pairs.sort();
         }
 
-        let pair = self
+        let pair_idx = self
             .candidate_pairs
-            .iter_mut()
-            .find(|p| p.local_idx() == local_idx && p.remote_idx() == remote_idx)
+            .iter()
+            .position(|p| p.local_idx() == local_idx && p.remote_idx() == remote_idx)
             // unwrap is fine since we have inserted a pair if it was missing.
             .unwrap();
+
+        let pair = &mut self.candidate_pairs[pair_idx];
+        // Match Pion controlledSelector: reply first, then trigger a reverse
+        // check while establishing connectivity. Never echo consent probes
+        // on an established pair or originate checks in ICE-lite mode.
+        let trigger_check = !self.controlling
+            && !self.ice_lite
+            && (pair.state() != CheckState::Succeeded || self.nominated_send.is_none());
 
         let local = pair.local_candidate(&self.local_candidates);
         let proto = local.proto();
@@ -1849,6 +1857,9 @@ impl IceAgent {
         };
 
         self.transmit.push_back(trans);
+        if trigger_check {
+            self.stun_client_binding_request(now, pair_idx);
+        }
     }
 
     fn send_role_conflict_reply(&mut self, req: &StunRequest) {

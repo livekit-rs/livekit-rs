@@ -41,7 +41,7 @@
     "src/hmac_provider.rs": "d9b7628dd65467193cdcdda8f22375adc872933bb700d7d20ba3b048a78b396d",
     "src/parse.rs": "8c736e5402f5b6f04a50034435272e17ca3781fd462825281fd3dccfadd89141",
     "src/candidate.rs": "217088d847c953211d590b857d0165377897161cca69de28bcdcf3ca6cdfb7f8",
-    "src/agent.rs": "3703b86fc95e8fe276e8b3917bfaab3469452b8743d96155d70ce6206c1835e2",
+    "src/agent.rs": "2f59cbeeb126db929e88a59025d86d96efb787729bf0cc6c7de143651b27d580",
     "src/sped.rs": "62ae82b860421e5db788cd8e085817fb8296730ef81cce5de84bda156b1239a1",
     "src/agent_acceptance_tests.rs": "d9e3428e52e8fa3627fdc51f4c77983ce5aba15bb367be7e0de06a7ee5da7b85",
     "src/agent_transport_fallback_tests.rs": "331ed1820d3cc05eee794e427d3dc67b9fe4f8f083779e39fff08c6a5dc1dcfb",
@@ -58,7 +58,8 @@
     "actual-transport-fallback-observations.patch",
     "selected-ice-last-received-observation.patch",
     "selected-ice-receive-lifetime-and-restart-epochs.patch",
-    "server-reflexive-socket-base.patch"
+    "server-reflexive-socket-base.patch",
+    "controlled-triggered-check.patch"
   ],
   "metadata_sha256": {
     "PATCHES.md": "a1671bc0546b8256bfced33f70321523421a4a6ab1111a6cddc76261bc002664",
@@ -70,7 +71,8 @@
     "actual-transport-fallback-observations.patch": "85aeea6cf22fda4edbfb5a71f952d9f61d22d08138ea3bda3b99331056a38116",
     "selected-ice-last-received-observation.patch": "487e4cf270b62aae74e51ed3f2957b706e05594ef7cb6186bbbdbf227955de9d",
     "selected-ice-receive-lifetime-and-restart-epochs.patch": "3c672b2fd082513f8fad18e581f8928278e0d982255798f7339bd1f6c39083f4",
-    "server-reflexive-socket-base.patch": "57ed4bede2418a208204bea4b06913b443883bd18dd1e28454891dcef01717f0"
+    "server-reflexive-socket-base.patch": "57ed4bede2418a208204bea4b06913b443883bd18dd1e28454891dcef01717f0",
+    "controlled-triggered-check.patch": "c6f206be94e717dc8da91e6252bf8fa0294fbd75d895868d95a8792acd746199"
   },
   "execution": "NOT_COMPILED_NOT_RUN",
   "sequential_patches": [
@@ -80,7 +82,8 @@
     "actual-transport-fallback-observations.patch",
     "selected-ice-last-received-observation.patch",
     "selected-ice-receive-lifetime-and-restart-epochs.patch",
-    "server-reflexive-socket-base.patch"
+    "server-reflexive-socket-base.patch",
+    "controlled-triggered-check.patch"
   ],
   "modified_native_files": [
     "src/agent.rs",

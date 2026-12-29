@@ -1,0 +1,36 @@
+--- a/src/agent.rs
++++ b/src/agent.rs
+@@ -1766,10 +1766,18 @@
+         }
+-
++
+-        let pair = self
++        let pair_idx = self
+             .candidate_pairs
+-            .iter_mut()
+-            .find(|p| p.local_idx() == local_idx && p.remote_idx() == remote_idx)
++            .iter()
++            .position(|p| p.local_idx() == local_idx && p.remote_idx() == remote_idx)
+             // unwrap is fine since we have inserted a pair if it was missing.
+             .unwrap();
++
++        let pair = &mut self.candidate_pairs[pair_idx];
++        // Match Pion controlledSelector: reply first, then trigger a reverse
++        // check while establishing connectivity. Never echo consent probes
++        // on an established pair or originate checks in ICE-lite mode.
++        let trigger_check = !self.controlling
++            && !self.ice_lite
++            && (pair.state() != CheckState::Succeeded || self.nominated_send.is_none());
+-
++
+         let local = pair.local_candidate(&self.local_candidates);
+@@ -1850,4 +1858,7 @@
+-
++
+         self.transmit.push_back(trans);
++        if trigger_check {
++            self.stun_client_binding_request(now, pair_idx);
++        }
+     }
+-
++
