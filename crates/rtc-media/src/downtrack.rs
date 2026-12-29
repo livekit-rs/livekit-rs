@@ -598,6 +598,12 @@ impl DownTrack {
                 && !(0..3).any(|i| configured[i] && available[i] && (!svc || i as i32 <= max))
             {
                 self.current
+            } else if svc {
+                // VP9 and dependency-descriptor selectors forbid overshoot.
+                // If only enhancement layers are active, request an in-range
+                // configured layer instead of adopting a higher stream.
+                let eligible = std::array::from_fn(|i| configured[i] && i as i32 <= max);
+                select_target(max, available, eligible)
             } else {
                 select_target(max, available, configured)
             }
@@ -2736,6 +2742,22 @@ mod tests {
         assert!(d.refresh_target([false; 3], [true; 3]));
         assert_eq!(d.target, 0);
         assert!(d.wants_keyframe());
+    }
+
+    #[test]
+    fn svc_acquisition_respects_subscriber_and_bandwidth_caps() {
+        for (preference, allocation) in [(0, 2), (2, 1)] {
+            let mut d = video(Instant::now());
+            d.max_spatial = preference;
+            d.alloc_cap = allocation;
+            let active = [false, false, true];
+            assert!(d.refresh_source_target(active, [true; 3], true));
+            assert_eq!(d.target, preference.min(allocation));
+            assert!(d.wants_keyframe());
+            // Simulcast can latch onto the only available RID.
+            assert!(d.refresh_source_target(active, [true; 3], false));
+            assert_eq!(d.target, 2);
+        }
     }
 
     #[test]
