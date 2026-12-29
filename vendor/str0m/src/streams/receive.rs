@@ -386,6 +386,11 @@ impl StreamRx {
             *self.ssrc,
             self.receive_traffic.registry.clone(),
         );
+        // A publication can reuse the native stream and SSRC. Until its
+        // first media packet, neither queued nor incoming sender reports
+        // belong to an initialized receiver clock.
+        self.sender_info = None;
+        self.media_clock_ready = false;
         self.receive_traffic = tracker;
     }
     pub(crate) fn new(
@@ -1379,8 +1384,6 @@ impl StreamRx {
         self.highest_red_seq = None;
         self.last_time = None;
         self.last_clock_rate = None;
-        self.media_clock_ready = false;
-        self.sender_info = None;
         self.last_receiver_report = already_happened();
         self.fir_seq_no = 0;
         self.pending_request_keyframe = None;
@@ -1524,7 +1527,7 @@ mod tests {
             sender_packet_count: 1,
             sender_octet_count: 100,
         };
-        for _ in 0..2 {
+        for epoch in 0..3 {
             stream.set_sender_info(now, report(30, 40000));
             assert!(stream.sender_info.is_none());
             for (seq, data) in [(9u64, &[][..]), (10, &[1u8][..])] {
@@ -1558,7 +1561,11 @@ mod tests {
                 stream.poll_sender_info().unwrap().0.rtp_time.numer(),
                 4_500_000_100
             );
-            stream.reset_detected_source();
+            if epoch == 0 {
+                stream.restart_receive_traffic();
+            } else {
+                stream.reset_detected_source();
+            }
         }
     }
 
