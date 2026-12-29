@@ -348,14 +348,30 @@ impl StreamRx {
             return;
         };
 
-        // Extend the incoming time given our knowledge of last time.
-        let extended = {
-            let prev = self
-                .sender_info
-                .as_ref()
-                .map(|last| last.info.rtp_time.numer());
-            let r_u32 = info.rtp_time.numer() as u32;
-            extend_u32(prev, r_u32)
+        let raw = info.rtp_time.numer() as u32;
+        let extended = if let Some(last) = &self.sender_info {
+            let Ok(elapsed) = info.ntp_time.duration_since(last.info.ntp_time) else {
+                return;
+            };
+            let previous = last.info.rtp_time.numer();
+            // As in Go's getExtendedSenderReport, use NTP to disambiguate
+            // whole RTP cycles when reports resume after a long silence.
+            let rate = u128::from(clock_rate.get());
+            let ticks = elapsed.as_nanos() * rate / 1_000_000_000;
+            let expected = previous.wrapping_add(ticks as u64);
+            let error = raw.wrapping_sub(expected as u32) as i32;
+            if u128::from(error.unsigned_abs()) <= 60 * rate {
+                expected.wrapping_add_signed(i64::from(error))
+            } else {
+                // Some senders run at a different rate than advertised.
+                // Fall back to sequence order without inventing a negative cycle.
+                let delta = raw.wrapping_sub(previous as u32) as i32;
+                previous
+                    .checked_add_signed(i64::from(delta))
+                    .unwrap_or(u64::from(raw))
+            }
+        } else {
+            u64::from(raw)
         };
 
         // Clock rate is that of the last received packet.
@@ -1253,6 +1269,12 @@ mod tests {
             assert_eq!(
                 stream.poll_sender_info().unwrap().0.rtp_time,
                 MediaTime::new(100, Frequency::NINETY_KHZ)
+            );
+            // 50,000 seconds at 90 kHz spans a complete timestamp cycle.
+            stream.set_sender_info(now, report(50_020, 205_032_804));
+            assert_eq!(
+                stream.poll_sender_info().unwrap().0.rtp_time.numer(),
+                4_500_000_100
             );
             stream.reset_detected_source();
         }
