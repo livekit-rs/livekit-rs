@@ -435,27 +435,31 @@ impl Session {
     fn independent_padding_source(&mut self) -> Option<MidRid> {
         let bound = self.remote_padding.bound_mid();
         let burst = self.remote_padding.is_burst();
-        if let Some(batch) = &self.remote_padding.replay {
-            let source = batch.source;
-            return self.select_padding_source_where(None, burst, |ssrc| ssrc == source);
-        }
-        self.select_padding_source(bound, burst)
-    }
-
-    // Go handleSignalSendProbe passes only the unsent RTP bytes to each
-    // subsequent downtrack. Recheck eligibility when crossing tracks.
-    fn advance_receiver_probe(&mut self) -> bool {
-        if !self.remote_padding.replaying() {
-            return true;
+        let Some(batch) = &self.remote_padding.replay else {
+            return self.select_padding_source(bound, burst);
+        };
+        // Recheck the selected sender at emission time. An exemption or
+        // renegotiation can remove its timing extensions after selection.
+        let source = batch.source;
+        let eligible = self.select_padding_source_where(None, burst, |ssrc| ssrc == source);
+        if eligible.is_some() && !self.remote_padding.replaying() {
+            return eligible;
         }
         // A receiver restart or cache eviction can invalidate a selection
         // before the pacer polls it. Skip lost packets just like ReadRTP
         // misses in DownTrack.WriteProbePackets, without spending any bytes.
         let pending = self.remote_padding.replay.as_mut().unwrap();
-        if let Some(stream) = self.streams.stream_tx(&pending.source.into()) {
+        if let Some(owner) = eligible
+            && let Some(stream) = self.streams.stream_tx(&pending.source.into())
+        {
             while let Some(&seq) = pending.sequences.front() {
-                if stream.can_replay_probe(seq) {
-                    return true;
+                if stream.can_replay_probe(seq)
+                    && stream.rtx().is_some()
+                    && stream.padding_pt().is_some_and(|pt| {
+                        self.medias.iter().any(|m| m.mid() == owner.mid() && m.remote_rtx.contains(&pt))
+                    })
+                {
+                    return Some(owner);
                 }
                 pending.sequences.pop_front();
             }
@@ -465,21 +469,26 @@ impl Session {
                 let packets = pending.remaining.div_ceil(275);
                 let sent = self.remote_padding.observation().unwrap().sent_packets;
                 self.remote_padding.packet_limit = Some(sent + packets);
-                return true;
+                return Some(owner);
             }
         }
+        // Go handleSignalSendProbe passes only unsent bytes to the next
+        // eligible downtrack. Never revisit a sender in the same batch.
         let mut batch = self.remote_padding.replay.take().unwrap();
         batch.exhausted.push(batch.source);
         let Some(owner) = self.select_padding_source_where(None, true, |ssrc| {
             !batch.exhausted.contains(&ssrc)
         }) else {
-            self.remote_padding.stop(crate::PaddingStatus::Completed);
-            return false;
+            let sent = self.remote_padding.observation()?.sent_packets;
+            self.remote_padding.stop(if sent == 0 {
+                crate::PaddingStatus::SourceUnavailable
+            } else {
+                crate::PaddingStatus::Completed
+            });
+            return None;
         };
-        let Some(stream) = self.streams.stream_tx_by_midrid(owner) else {
-            self.remote_padding.stop(crate::PaddingStatus::SourceUnavailable);
-            return false;
-        };
+        let stream = self.streams.stream_tx_by_midrid(owner)?;
+        self.remote_padding.packet_limit = None;
         batch.source = *stream.ssrc();
         batch.sent_on_source = false;
         batch.sequences.clear();
@@ -494,7 +503,7 @@ impl Session {
             self.remote_padding.packet_limit = Some(sent + batch.remaining.div_ceil(275));
         }
         self.remote_padding.replay = Some(batch);
-        true
+        Some(owner)
     }
 
     pub(crate) fn request_padding(
@@ -598,12 +607,13 @@ impl Session {
     }
 
     fn poll_remote_padding(&mut self, now: Instant) -> Option<DatagramSend> {
-        if !self.remote_padding.due(now) || !self.advance_receiver_probe() {
+        if !self.remote_padding.due(now) {
             return None;
         }
         let Some(source) = self.independent_padding_source() else {
-            self.remote_padding
-                .stop(crate::PaddingStatus::SourceUnavailable);
+            if self.remote_padding.observation()?.status == crate::PaddingStatus::Active {
+                self.remote_padding.stop(crate::PaddingStatus::SourceUnavailable);
+            }
             return None;
         };
         let result = self.poll_packet_on(now, source, None, true);
@@ -2359,14 +2369,12 @@ impl Session {
             );
         }
 
-        if replay {
-            if self.remote_feedback_enabled {
-                stream.mark_probe_rtx(plain_size);
-            }
-            if let Some(batch) = self.remote_padding.replay.as_mut() {
-                batch.sent_on_source = true;
-                batch.remaining = batch.remaining.saturating_sub(plain_size as u64);
-            }
+        if replay && self.remote_feedback_enabled {
+            stream.mark_probe_rtx(plain_size);
+        }
+        if independent_padding && let Some(batch) = self.remote_padding.replay.as_mut() {
+            batch.sent_on_source = true;
+            batch.remaining = batch.remaining.saturating_sub(plain_size as u64);
         }
 
         // Validation budgets and measures the same actually protected datagram

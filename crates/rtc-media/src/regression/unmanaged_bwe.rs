@@ -209,6 +209,7 @@ fn controlled_consumer(native: bool, probe: bool) {
         let mut sent = false;
         let mut received = Vec::new();
         let mut probing = false;
+        let mut owner_disabled = false;
         if probe {
             engine.transports.get_mut(&tid).unwrap().bw_override_bps = 1_000_000;
             engine.allocate_transport(tid, start);
@@ -299,7 +300,21 @@ fn controlled_consumer(native: bool, probe: bool) {
                 } else if probing {
                     let status = rtc.direct_api().padding_status().unwrap();
                     if status.status == str0m::PaddingStatus::Completed {
-                        break;
+                        if owner_disabled {
+                            break;
+                        }
+                        assert_eq!(status.sent_packets, 2);
+                        // A policy change after selection must not strand the
+                        // probe or allow another repair on the exempt share.
+                        rtc.direct_api()
+                            .request_receiver_probe(1, Duration::from_millis(100), now, Some(share_mid))
+                            .unwrap();
+                        rtc.direct_api()
+                            .stream_tx_by_mid(share_mid, None)
+                            .unwrap()
+                            .set_bwe_participating(false);
+                        owner_disabled = true;
+                        engine.dirty.push(tid);
                     }
                 }
                 continue;
@@ -318,11 +333,13 @@ fn controlled_consumer(native: bool, probe: bool) {
             let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
             let status = rtc.direct_api().padding_status().unwrap();
             assert_eq!(status.status, str0m::PaddingStatus::Completed);
-            assert_eq!(status.sent_packets, 2);
+            assert!(owner_disabled);
+            assert_eq!(status.sent_packets, 1);
+            assert_eq!(status.mid, Some(camera_mid));
             let stats = rtc.direct_api().remote_feedback_stats();
             for mid in [share_mid, camera_mid] {
                 let track = stats.iter().find(|s| s.mid == mid).unwrap();
-                assert_eq!(track.packets_probe_rtx, 1);
+                assert_eq!(track.packets_probe_rtx, if mid == camera_mid { 2 } else { 1 });
                 assert_eq!(track.packets_padding, 0);
             }
         }
