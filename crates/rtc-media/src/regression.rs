@@ -4848,6 +4848,15 @@ fn check_cooperative_bind(congested: bool) {
 
 #[test]
 fn cooperative_unmute_does_not_displace_an_active_subscription() {
+    check_cooperative_unmute(true);
+}
+
+#[test]
+fn cooperative_unmute_before_the_first_sample_preserves_peer_grants() {
+    check_cooperative_unmute(false);
+}
+
+fn check_cooperative_unmute(sampled: bool) {
     for publisher in [false, true] {
         let now = Instant::now();
         let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);
@@ -4867,6 +4876,9 @@ fn cooperative_unmute_does_not_displace_an_active_subscription() {
             let up = e.ups.get_mut(e.downs.get(di).unwrap().up).unwrap();
             up.configure_bitrate_reports(Default::default());
             if di == a {
+                if !sampled {
+                    continue;
+                }
                 up.record_bitrate_bytes(0, 0, 62_500, now);
             } else {
                 for temporal in 0..4 {
@@ -4885,6 +4897,28 @@ fn cooperative_unmute_does_not_displace_an_active_subscription() {
         e.events.clear();
         mute(&mut e, false, first);
         assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, 2, "publisher={publisher}");
+        // StreamTracker.SetPaused(false) clears publisher measurements.
+        // Subscriber mute alone leaves a completed window available.
+        if !sampled || publisher {
+            let cold = e.downs.get(a).unwrap();
+            assert_eq!(cold.last_requested_bps, 0);
+            assert!(!cold.last_grant.valid());
+            assert!(!cold.bw_paused);
+            assert!(cold.awaiting_initial_rate);
+            assert!(!e.events.iter().any(|event| matches!(event,
+                MediaEvent::StreamState { track_sid, state: rtc_core::model::StreamState::Paused, .. }
+                    if track_sid == &sid
+            )));
+            let up = e.ups.get_mut(cold.up).unwrap();
+            up.record_bitrate_bytes(0, 0, 62_500, first);
+            let active = e.ups.get_mut(e.downs.get(b).unwrap().up).unwrap();
+            for temporal in 0..4 {
+                active.record_bitrate_bytes(0, temporal, 25_000, first);
+            }
+            e.bitrate_report_timers(first + Duration::from_secs(1));
+            assert!(!e.downs.get(a).unwrap().awaiting_initial_rate);
+            assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, 2);
+        }
         assert!(e.events.iter().any(|event| matches!(
             event,
             MediaEvent::StreamState {

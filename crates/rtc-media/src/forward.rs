@@ -2339,8 +2339,11 @@ impl MediaEngine {
             // With no measured layer and no existing target, Go's
             // cooperative transition stays invalid. A declared rate alone
             // must not redistribute the grants of already streaming peers.
-            // Unmuting an existing track can also reset its sample window.
-            if (binding || d.awaiting_initial_rate) && !grant.valid() && d.current < 0
+            // An unmute or layer event can also arrive before the first
+            // window. Go has no minimum transition to fund in that case.
+            let cold = !d.sub_muted && !d.pub_muted && !obs.has_report_at(now);
+            if (binding || d.awaiting_initial_rate || cold)
+                && !grant.valid() && d.current < 0
                 && needed == 0 && up.max_seen_temporal.is_none()
             {
                 let Some(list) = &mut changes else { break };
