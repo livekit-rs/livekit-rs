@@ -72,7 +72,6 @@ impl Playout {
     }
 
     pub(crate) fn report(&mut self, seq: u16, jitter: u32, now: Instant) {
-        let Some(at) = self.sent_at else { return };
         if self
             .first_seq
             .is_some_and(|first| seq.wrapping_sub(first) < 0x8000)
@@ -93,7 +92,11 @@ impl Playout {
         // LiveKit video uses a 90 kHz RTP clock. Convert to whole ms first.
         let target = u64::from(jitter.wrapping_mul(1000) / 90000) * 10
             + percent.saturating_sub(60).saturating_mul(2);
-        let limit = (now.saturating_duration_since(at).as_secs_f64() * 80.0).min(80.0) as u32;
+        // Before the first extension Go measures from the zero time, so the
+        // first jitter sample gets the full slew limit but cannot acknowledge it.
+        let limit = self.sent_at.map_or(80, |at| {
+            (now.saturating_duration_since(at).as_secs_f64() * 80.0).min(80.0) as u32
+        });
         let next = (target.min(u32::MAX as u64) as u32)
             .clamp(
                 self.current.saturating_sub(limit),
@@ -115,6 +118,18 @@ impl Playout {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn early_report_adjusts_camera_delay_without_acknowledging_the_first_extension() {
+        let now = Instant::now();
+        for (screen, expected) in [(false, 180), (true, 100)] {
+            let mut p = Playout::new((100, 500), screen);
+            p.report(7, 4050, now);
+            assert_eq!(p.extension(8, now), Some((expected, 500)));
+            p.report(8, 4050, now);
+            assert_eq!(p.extension(9, now), None);
+        }
+    }
 
     #[test]
     fn reports_between_frames_keep_adapting_without_acknowledging_unsent_delay() {

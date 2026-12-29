@@ -951,7 +951,6 @@ impl StreamTx {
         remote_rtx: Option<&[Pt]>,
     ) -> Option<PacketReceipt> {
         self.prepare_nacks(now);
-        let adaptive_playout = self.playout.is_some();
         let independent_padding = padding_on_primary.is_some();
         let (primary_padding, full_probe) = padding_on_primary.unwrap_or_default();
         // Polling returns a packet borrowing this stream. Copy the policy
@@ -1158,7 +1157,7 @@ impl StreamTx {
 
         // DownTrack.retransmitPacket rebuilds the repair header without
         // playout delay. A cached value can predate the latest RR adjustment.
-        if adaptive_playout && matches!(next.kind, NextPacketKind::Resend(_)) {
+        if matches!(next.kind, NextPacketKind::Resend(_)) {
             header.ext_vals.play_delay_min = None;
             header.ext_vals.play_delay_max = None;
         }
@@ -3320,6 +3319,12 @@ mod test {
     /// it writes drains it. Padding is neither (`pkg/sfu/downtrack.go:1227`, `:2596`).
     #[test]
     fn repairs_omit_cached_playout_delay_on_primary_rtx_and_probe() {
+        for retire in [false, true] {
+            check_repair_playout(retire);
+        }
+    }
+
+    fn check_repair_playout(retire: bool) {
         let now = Instant::now();
         let mut exts = ExtensionMap::empty();
         exts.set(2, Extension::PlayoutDelay);
@@ -3354,6 +3359,10 @@ mod test {
                 .play_delay_min
                 .is_some()
         );
+        if retire {
+            // The RTCP binding can retire while its cached media still exists.
+            stream.reset_receiver_report_source();
+        }
         let rtx = [Pt::from(96)];
         for (probe, pts) in [(false, &[][..]), (false, &rtx[..]), (true, &rtx[..])] {
             if !probe {
