@@ -333,6 +333,10 @@ impl MediaEngine {
         let Some(&ui) = self.up_by_mid.get(&(tid, data.mid)) else {
             return;
         };
+        let source_window = self.transports.get_mut(&tid).and_then(|t| {
+            t.rtc.direct_api().stream_rx_by_mid(data.mid, data.rid)
+                .map(|stream| stream.video_source_window(self.cfg.rtc.packet_buffer_size_video))
+        });
         let packet = &data.packet;
         let blank = packet.payload.is_empty();
         // With DD still parsed by its Buffer, original VP9.Select receives a
@@ -552,6 +556,9 @@ impl MediaEngine {
                 match slot {
                     crate::av1::PacketSlot::Media(sequence) if selected => {
                         let mut extensions = packet.header.ext_vals.clone();
+                        if let Some(window) = &source_window {
+                            extensions.user_values.set(window.clone());
+                        }
                         extensions.rtx_source_spatial = if up.svc {
                             dd_layer.map_or(info.spatial, |layer| layer.0)
                         } else {

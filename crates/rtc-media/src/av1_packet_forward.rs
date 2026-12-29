@@ -131,6 +131,10 @@ impl MediaEngine {
             data.packet.seq_no = sequence.into();
             data.packet.header.sequence_number = sequence as u16;
         }
+        let source_window = self.transports.get_mut(&tid).and_then(|t| {
+            t.rtc.direct_api().stream_rx_by_mid(data.mid, data.rid)
+                .map(|stream| stream.video_source_window(self.cfg.rtc.packet_buffer_size_video))
+        });
         let packet = &data.packet;
         let (parsed, input) = {
             let Some(up) = self.ups.get_mut(ui) else {
@@ -367,6 +371,9 @@ impl MediaEngine {
                 match (slot, selection) {
                     (PacketSlot::Media(sequence), Some(selection)) => {
                         let mut exts = packet.header.ext_vals.clone();
+                        if let Some(window) = &source_window {
+                            exts.user_values.set(window.clone());
+                        }
                         // Cache the packet's layer, not the selected decode target:
                         // a high target also forwards packets from lower layers.
                         exts.rtx_source_spatial = if up.svc {

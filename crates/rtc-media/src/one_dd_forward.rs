@@ -243,6 +243,10 @@ impl MediaEngine {
             negotiated: configured,
         } = pipeline;
         let dequeued = Instant::now();
+        let source_window = self.transports.get_mut(&tid).and_then(|t| {
+            t.rtc.direct_api().stream_rx_by_mid(data.mid, data.rid)
+                .map(|stream| stream.video_source_window(self.cfg.rtc.packet_buffer_size_video))
+        });
         let packet = &data.packet;
         let blank = packet.payload.is_empty();
         let key = match codec {
@@ -507,6 +511,9 @@ impl MediaEngine {
                         continue;
                     };
                     let mut extensions = packet.header.ext_vals.clone();
+                    if let Some(window) = &source_window {
+                        extensions.user_values.set(window.clone());
+                    }
                     extensions.rtx_source_spatial = layer as u8;
                     extensions.mid = None;
                     extensions.rid = None;

@@ -250,6 +250,13 @@ fn controlled_consumer(native: bool, probe: bool) {
                         .find(|p| p.spec().codec == str0m::format::Codec::Vp8)
                         .unwrap()
                         .pt();
+                    let mut exts = str0m::rtp::ExtensionValues::default();
+                    if probe && mid == camera_mid {
+                        let window = t.rtc.direct_api()
+                            .expect_stream_rx(901234.into(), None, mid, None)
+                            .video_source_window(500);
+                        exts.user_values.set(window);
+                    }
                     t.rtc
                         .direct_api()
                         .stream_tx_by_mid(mid, None)
@@ -262,6 +269,7 @@ fn controlled_consumer(native: bool, probe: bool) {
                                 now,
                                 vec![0x10, 0, 0, 0x9d, 1, 0x2a],
                             )
+                            .ext_vals(exts)
                             .nackable(probe)
                             .marker(probe),
                         );
@@ -389,6 +397,25 @@ fn controlled_consumer(native: bool, probe: bool) {
                 assert_eq!(track.packets_probe_rtx, if mid == camera_mid { 2 } else { 1 });
                 assert_eq!(track.packets_padding, 0);
             }
+            // Invalidate the publisher after selecting its still-cached RTX
+            // packet. The subscriber survives and emits blank padding instead.
+            let probe_at = status.last_output_at.unwrap() + Duration::from_millis(1);
+            rtc.direct_api()
+                .request_receiver_probe(826, Duration::from_millis(100), probe_at, Some(camera_mid))
+                .unwrap();
+            assert!(rtc.direct_api().remove_stream_rx(901234.into()));
+            for step in 0..5 {
+                engine.dirty.push(tid);
+                engine.handle_timeout(probe_at + Duration::from_millis(step));
+            }
+            let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
+            let status = rtc.direct_api().padding_status().unwrap();
+            assert_eq!(status.status, str0m::PaddingStatus::Completed);
+            assert_eq!(status.sent_packets, 4);
+            let stats = rtc.direct_api().remote_feedback_stats();
+            let after = stats.iter().find(|s| s.mid == camera_mid).unwrap();
+            assert_eq!(after.packets_probe_rtx, 2);
+            assert_eq!(after.packets_padding, 4);
             // The share is exempt. Rebinding the camera must not authorize
             // another probe using the previous subscription's RR.
             rtc.direct_api()

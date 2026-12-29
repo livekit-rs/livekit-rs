@@ -828,12 +828,16 @@ impl MediaEngine {
             };
             // Bind the observed RTP SSRC to its layer (first-SSRC-wins) so the
             // RoomService TrackInfo projection carries it like upstream Go.
+            let mut source_window = None;
             let observed_ssrc = if is_video {
                 transports.get_mut(&tid).and_then(|t| {
                     t.rtc
                         .direct_api()
                         .stream_rx_by_mid(data.mid, data.rid)
-                        .map(|s| (*s.ssrc(), s.rtx().map(|r| *r).unwrap_or(0)))
+                        .map(|s| {
+                            source_window = Some(s.video_source_window(cfg.rtc.packet_buffer_size_video));
+                            (*s.ssrc(), s.rtx().map(|r| *r).unwrap_or(0))
+                        })
                 })
             } else {
                 None
@@ -1320,6 +1324,9 @@ impl MediaEngine {
                 }
                 let rtp_time = d.out_time(data.time, data.network_time);
                 let mut w = writer;
+                if let Some(window) = &source_window {
+                    w = w.user_extension_value(window.clone());
+                }
                 if is_video && !up.svc {
                     w = w.rtx_source_spatial(spatial.max(0) as u8);
                 }

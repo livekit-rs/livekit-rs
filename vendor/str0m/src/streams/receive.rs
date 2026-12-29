@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config_mod::RtcpReportIntervals;
@@ -31,6 +32,7 @@ const RED_RECENT_PACKETS: usize = 32;
 /// This is RTP level API. For frame level API see [`Rtc::writer`][crate::Rtc::writer].
 #[derive(Debug)]
 pub struct StreamRx {
+    media_arrivals: Arc<AtomicU64>,
     /// Unique idenfier of the remote stream.
     ///
     /// If the remote changes the SSRC, we will create a new stream, not change this id.
@@ -165,6 +167,20 @@ pub(crate) struct StreamRxStats {
     loss: Option<f32>,
 }
 
+// Outgoing caches can stay frozen during a bandwidth pause while the
+// publisher keeps filling its packet buffer. Never extend the source lifetime.
+#[derive(Clone)]
+pub(super) struct SourceWindow {
+    arrivals: std::sync::Weak<AtomicU64>,
+    expires: u64,
+}
+
+impl SourceWindow {
+    pub(super) fn readable(&self) -> bool {
+        self.arrivals.upgrade().is_some_and(|head| head.load(Ordering::Relaxed) < self.expires)
+    }
+}
+
 impl StreamRx {
     pub(crate) fn with_receive_traffic(
         mut self,
@@ -190,6 +206,7 @@ impl StreamRx {
         debug!("Create StreamRx for SSRC: {}", ssrc);
 
         StreamRx {
+            media_arrivals: Arc::default(),
             receive_traffic: crate::receive_traffic::Tracker::new(
                 midrid.0,
                 *ssrc,
@@ -298,6 +315,17 @@ impl StreamRx {
     /// counted on arrival whether or not the frame they belong to is complete.
     pub fn media_packets_received(&self) -> u64 {
         self.stats.media_packets
+    }
+
+    /// Local-only cache metadata for forwarded video. Go grows the source
+    /// bucket in 300-packet steps. Use its largest possible size so a pause
+    /// cannot evict a packet early merely because wall time has passed.
+    pub fn video_source_window(&self, max_packets: usize) -> impl Clone + Send + Sync + 'static + use<> {
+        let slots = max_packets.max(1).div_ceil(300).saturating_mul(300);
+        SourceWindow {
+            arrivals: Arc::downgrade(&self.media_arrivals),
+            expires: self.media_arrivals.load(Ordering::Relaxed).saturating_add(slots as u64),
+        }
     }
 
     /// Suppress NACK sending.
@@ -746,6 +774,7 @@ impl StreamRx {
         if !packet.payload.is_empty() {
             self.media_clock_ready = true;
             self.stats.media_packets += 1;
+            self.media_arrivals.fetch_add(1, Ordering::Relaxed);
         }
 
         packet
@@ -1094,6 +1123,7 @@ impl StreamRx {
     }
 
     pub(crate) fn reset_detected_source(&mut self) {
+        self.media_arrivals = Arc::default();
         // Keep an empty register object: constructing it from the crypto ROC
         // watermark would mark the very restart packet already received.
         if let Some(queue) = &mut self.publisher_nack {

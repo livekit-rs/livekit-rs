@@ -427,6 +427,11 @@ impl RtpWrite {
     }
 }
 
+fn source_readable(packet: &RtpPacket) -> bool {
+    packet.header.ext_vals.user_values.get::<super::receive::SourceWindow>()
+        .is_none_or(|window| window.readable())
+}
+
 impl StreamTx {
     pub(crate) fn new(
         ssrc: Ssrc,
@@ -928,6 +933,7 @@ impl StreamTx {
             .get_cached_packet_by_seq_no(seq.into())
             .is_some_and(|pkt| {
                 Some(pkt.header.payload_type) == pt
+                    && source_readable(pkt)
                     && !pkt.header.has_padding
                     && !pkt.payload.is_empty()
             })
@@ -990,7 +996,8 @@ impl StreamTx {
         let mut first_repair = false;
         let (mut next, is_padding) = if let Some(original) = probe_original {
             let pkt = self.rtx_cache.get_cached_packet_by_seq_no(original)?;
-            if Some(pkt.header.payload_type) != self.pt_for_padding
+            if !source_readable(pkt)
+                || Some(pkt.header.payload_type) != self.pt_for_padding
                 || !remote_rtx?.contains(&pkt.header.payload_type)
                 || ssrc_rtx.is_none()
             {
@@ -1473,6 +1480,9 @@ impl StreamTx {
                 }
             }
 
+            if !source_readable(pkt) {
+                continue;
+            }
             if resend.repeated {
                 if let Some(meter) = &mut self.remote_feedback {
                     meter.record_repeat();
@@ -1562,6 +1572,9 @@ impl StreamTx {
                     break 'outer;
                 };
 
+                if !source_readable(pkt) {
+                    break 'outer;
+                }
                 let orig_seq_no = pkt.seq_no;
                 let seq_no = self.seq_no_rtx.inc();
 
