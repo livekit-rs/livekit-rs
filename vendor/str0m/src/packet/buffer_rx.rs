@@ -2552,6 +2552,12 @@ mod keyframe_skip_boundaries {
             .user_values
             .get::<crate::media::Vp8Forwarding>()
             .unwrap();
+        let CodecExtra::Vp8(picture) = frame.codec_extra else {
+            panic!("missing VP8 metadata");
+        };
+        assert_eq!(picture.picture_id, Some(7));
+        assert_eq!(picture.tl0_picture_id, Some(9));
+        assert_eq!(picture.discardable, hint.discardable);
         assert!(hint.discardable);
         assert_eq!(hint.picture_id, Some(7));
         assert_eq!(hint.tl0, Some(9));

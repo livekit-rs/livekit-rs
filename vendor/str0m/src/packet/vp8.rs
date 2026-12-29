@@ -846,30 +846,24 @@ impl Depacketizer for Vp8Depacketizer {
         if self.i == 1 {
             self.extended_pid = Some(self.extend_picture(wide));
         }
-        let is_keyframe = if let CodecExtra::Vp8(e) = extra {
-            e.is_keyframe | (self.p == 0)
+        // The buffer initializes extra once per picture. Continuations can
+        // omit the IDs used for loss recovery and temporal layer selection.
+        if let CodecExtra::Vp8(head) = extra {
+            head.is_keyframe |= self.p == 0;
         } else {
-            self.p == 0
-        };
-
-        // The frame buffer initializes extra once per picture. Only the
-        // partition-zero start can authorize a VP8 temporal up-switch.
-        let (layer_index, sync) = match extra {
-            CodecExtra::Vp8(head) => (head.layer_index, head.sync),
-            _ => (self.tid, self.s == 1 && self.pid == 0 && self.y == 1),
-        };
-        *extra = CodecExtra::Vp8(Vp8CodecExtra {
-            discardable: self.n == 1,
-            sync,
-            layer_index,
-            picture_id: if self.i == 1 { self.extended_pid } else { None },
-            tl0_picture_id: if self.l == 1 {
-                self.extended_tl0_pic_idx
-            } else {
-                None
-            },
-            is_keyframe,
-        });
+            *extra = CodecExtra::Vp8(Vp8CodecExtra {
+                discardable: self.n == 1,
+                sync: self.s == 1 && self.pid == 0 && self.y == 1,
+                layer_index: self.tid,
+                picture_id: if self.i == 1 { self.extended_pid } else { None },
+                tl0_picture_id: if self.l == 1 {
+                    self.extended_tl0_pic_idx
+                } else {
+                    None
+                },
+                is_keyframe: self.p == 0,
+            });
+        }
 
         let _ = payload_index;
 
