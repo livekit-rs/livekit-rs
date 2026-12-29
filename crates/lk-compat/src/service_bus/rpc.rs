@@ -768,8 +768,9 @@ impl RpcClient {
                     bytes=async{match local_responses.as_mut(){Some(receiver)=>receiver.recv().await.ok_or(TransportError::Disconnected),None=>subscriptions.responses.as_mut().expect("response registered").recv().await}}=>{
                         let response=received_response_for_bus(&self.bus,&bytes?)?;
                         if response.message.request_id!=id {continue;}
-                        // Even a queue RPC can receive an error before a valid bid.
-                        if response.message.error.is_empty() || response.message.code == "psrpc.unanswered" {return Ok(response);}
+                        // PSRPC selectServerUntil holds every early error for a better bid.
+                        // The broker's unanswered notification has an empty error field.
+                        if response.message.error.is_empty() {return Ok(response);}
                         state.remote_error=Some(RpcError::remote_received(response));
                     }
                 }

@@ -751,6 +751,13 @@ async fn per_request_reply_routes_bids_and_results_and_skips_only_queue_claims()
 
 #[tokio::test]
 async fn queue_selection_waits_past_early_error_for_success() {
+    for code in ["internal", "psrpc.unanswered"] {
+        early_reply_then_success(code, "early failure").await;
+    }
+    early_reply_then_success("psrpc.unanswered", "").await;
+}
+
+async fn early_reply_then_success(code: &str, error: &str) {
     let local = local();
     let bus = RpcBus::from(local.clone());
     let spec = spec();
@@ -769,8 +776,8 @@ async fn queue_selection_waits_past_early_error_for_success() {
         for reply in [
             pb::Response {
                 request_id: req.request_id.clone(),
-                code: "internal".into(),
-                error: "early failure".into(),
+                code: code.into(),
+                error: error.into(),
                 ..Default::default()
             },
             pb::Response {
@@ -786,7 +793,11 @@ async fn queue_selection_waits_past_early_error_for_success() {
         client.unary::<_, lk_protocol::livekit::AgentDispatch>(&spec, &body, options),
         worker
     );
-    assert_eq!(result.unwrap(), body);
+    if error.is_empty() {
+        assert!(result.unwrap_err().is_no_subscriber());
+    } else {
+        assert_eq!(result.unwrap(), body);
+    }
     requests.unsubscribe(&spec.request_channel()).await.unwrap();
     client.close_and_wait().await;
 }
