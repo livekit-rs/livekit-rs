@@ -11,14 +11,14 @@ use crate::session::{AddTrack, RequestOutcome};
 
 impl Room {
     pub(super) fn add_track(&mut self, sid: &ParticipantSid, req: AddTrack, now: Instant) {
-        self.add_track_counted(sid, req, now, true);
+        self.add_track_with_reserved_sid(sid, req, now, None);
     }
-    fn add_track_counted(
+    fn add_track_with_reserved_sid(
         &mut self,
         sid: &ParticipantSid,
         mut req: AddTrack,
         now: Instant,
-        count_attempt: bool,
+        reserved_sid: Option<TrackSid>,
     ) {
         let supports_rr = match self.participants.get(sid) {
             Some(p) => p.capabilities.request_response,
@@ -141,7 +141,7 @@ impl Room {
         // `reconnect_on_publication_error` to false, so without the reclaim a participant that reaches
         // the cap is locked out of publishing for the rest of the peer connection.
         // Promotion consumes the slot already reserved by the queued CID.
-        if count_attempt {
+        if reserved_sid.is_none() {
             let pending_count = self.reclaim_at_pending_cap(sid, now);
             if pending_count >= MAX_PENDING_TRACKS {
                 return reject(
@@ -154,22 +154,22 @@ impl Room {
             }
         }
 
-        let (pending_for_cid, cid_busy, queued_for_cid) = {
-            let p = self.participants.get(sid).expect("checked");
-            let owned = p.pending.iter().any(|t| t.request.cid == req.cid)
-                || p.deferred_publications
+        let p = &self.participants[sid];
+        let pending = p
+            .pending
+            .iter()
+            .chain(
+                p.deferred_publications
                     .iter()
-                    .any(|d| d.needs_rtp && d.pending.request.cid == req.cid);
-            (
-                owned,
-                owned || p.info.tracks.iter().any(|t| track_has_cid(t, &req.cid)),
-                p.queued.get(&req.cid).map_or(0, |q| q.len()),
+                    .filter(|d| d.needs_rtp)
+                    .map(|d| &d.pending),
             )
-        };
-        if cid_busy {
+            .find(|t| t.request.cid == req.cid);
+        if pending.is_some() || p.info.tracks.iter().any(|t| track_has_cid(t, &req.cid)) {
+            let queue = p.queued.get(&req.cid);
             // Go keeps up to three pending trackInfos per CID. An open
             // publication is no longer pending, but its replacements are.
-            let group = queued_for_cid + usize::from(pending_for_cid);
+            let group = queue.map_or(0, |q| q.len()) + usize::from(pending.is_some());
             if group >= MAX_QUEUED_PER_CID {
                 return reject(
                     self,
@@ -179,15 +179,22 @@ impl Room {
                     ),
                 );
             }
-            if count_attempt {
+            if reserved_sid.is_none() {
                 self.lifecycle.publish_outcome(req.kind, "attempt", 1);
             }
-            if let Some(p) = self.participants.get_mut(sid) {
-                p.queued
-                    .entry(req.cid.clone())
-                    .or_default()
-                    .push_back(req.clone());
-            }
+            // ParticipantImpl.setTrackID shares a SID across a pending
+            // group. A published track alone starts a fresh replacement group.
+            let track_sid = reserved_sid
+                .or_else(|| pending.map(|t| t.info.sid.clone()))
+                .or_else(|| queue?.front().map(|(_, id)| id.clone()))
+                .unwrap_or_else(|| self.track_sid_for(&req));
+            self.participants
+                .get_mut(sid)
+                .expect("checked")
+                .queued
+                .entry(req.cid.clone())
+                .or_default()
+                .push_back((req, track_sid));
             return reject(self, RequestOutcome::Queued, String::new());
         }
 
@@ -202,7 +209,7 @@ impl Room {
                         .any(|codec| group.contains(&codec.cid))
             });
         }
-        if count_attempt {
+        if reserved_sid.is_none() {
             self.lifecycle.publish_outcome(req.kind, "attempt", 1);
         }
         let incomplete_sr = self
@@ -211,7 +218,12 @@ impl Room {
             .expect("checked")
             .capabilities
             .incomplete_rtcp_sender_reports;
-        let info = self.build_track_info(&req, incomplete_sr, self.participants[sid].codec_restrictions);
+        let info = self.build_track_info(
+            &req,
+            reserved_sid,
+            incomplete_sr,
+            self.participants[sid].codec_restrictions,
+        );
         let spec = published_spec(&info, &req.cid);
         let transport = {
             let p = self.participants.get_mut(sid).expect("checked");
@@ -247,6 +259,7 @@ impl Room {
     fn build_track_info(
         &self,
         req: &AddTrack,
+        reserved_sid: Option<TrackSid>,
         incomplete_sr: bool,
         rules: crate::client_codecs::CodecRestrictions,
     ) -> TrackInfo {
@@ -353,7 +366,7 @@ impl Room {
         };
 
         TrackInfo {
-            sid: self.track_sid_for(req),
+            sid: reserved_sid.unwrap_or_else(|| self.track_sid_for(req)),
             kind: req.kind,
             name: req.name.clone(),
             muted: req.muted,
@@ -896,8 +909,8 @@ impl Room {
                 .get_mut(&pending.request.cid)
                 .and_then(|q| q.pop_front())
         });
-        if let Some(next) = next {
-            self.add_track_counted(sid, next, now, false);
+        if let Some((next, reserved_sid)) = next {
+            self.add_track_with_reserved_sid(sid, next, now, Some(reserved_sid));
         }
     }
 
@@ -1135,7 +1148,10 @@ impl Room {
         if let Some(p) = self.participants.get_mut(sid) {
             p.queued.retain(|cid, queue| {
                 if track_has_cid(&track, cid)
-                    && !participant.tracks.iter().any(|open| track_has_cid(open, cid))
+                    && !participant
+                        .tracks
+                        .iter()
+                        .any(|open| track_has_cid(open, cid))
                     && let Some(next) = queue.pop_front()
                 {
                     replacements.push(next);
@@ -1149,8 +1165,8 @@ impl Room {
             track,
         });
 
-        for next in replacements {
-            self.add_track_counted(sid, next, now, false);
+        for (next, reserved_sid) in replacements {
+            self.add_track_with_reserved_sid(sid, next, now, Some(reserved_sid));
         }
     }
 

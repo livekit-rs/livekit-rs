@@ -267,7 +267,7 @@ impl Room {
                 // unpublish can release the next queued AddTrack for that cid.
                 let revoked_pending = if let Some(p) = self.participants.get_mut(&sid) {
                     p.queued.retain(|_, queued| {
-                        queued.retain(|request| new_perm.can_publish_source(request.source));
+                        queued.retain(|(request, _)| new_perm.can_publish_source(request.source));
                         !queued.is_empty()
                     });
                     let (allowed, revoked): (Vec<_>, Vec<_>) = std::mem::take(&mut p.pending)

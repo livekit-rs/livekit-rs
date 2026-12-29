@@ -195,7 +195,7 @@ pub(crate) struct Participant {
 
     pub pending: Vec<PendingTrack>,
     /// AddTracks waiting for an earlier publication with the same cid.
-    pub queued: HashMap<String, VecDeque<AddTrack>>,
+    pub queued: HashMap<String, VecDeque<(AddTrack, TrackSid)>>,
     pub released_cids: VecDeque<Vec<String>>,
     /// Remote media not yet matched to an AddTrack.
     pub parked_media: Vec<crate::media_api::RemoteMedia>,

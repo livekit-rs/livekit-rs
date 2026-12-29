@@ -244,3 +244,45 @@ fn published_cid_replacements_share_one_pending_slot_and_promote_at_capacity() {
         assert_eq!(accepted(&signals_to(&room.take_effects(), &sid)), [cid]);
     }
 }
+
+#[test]
+fn queued_republish_reuses_only_the_pending_groups_sid() {
+    for queued_before_media in [true, false] {
+        let (mut room, sid, generation) = connected_publisher();
+        let now = Instant::now();
+        declare(&mut room, &sid, generation, "camera", now);
+        if queued_before_media {
+            declare(&mut room, &sid, generation, "camera", now);
+        }
+        let mut published = Vec::new();
+        for mid in ["1", "2", "3"] {
+            room.media_arrives(
+                RemoteMedia {
+                    receiver_ssrc: None,
+                    registration: crate::media_api::PublicationRegistration::Pending,
+                    participant: sid.clone(),
+                    transport: room.participants[&sid].primary,
+                    mid: mid.into(),
+                    kind: TrackKind::Video,
+                    msid_track_id: "camera".into(),
+                    rids: vec![],
+                    mime_type: "video/VP8".into(),
+                },
+                now,
+            );
+            room.take_effects();
+            let track = room.participants[&sid].info.tracks[0].sid.clone();
+            published.push(track.clone());
+            if mid == "1" {
+                if !queued_before_media {
+                    declare(&mut room, &sid, generation, "camera", now);
+                }
+                declare(&mut room, &sid, generation, "camera", now);
+            }
+            room.unpublish_track(&sid, &track, false, TrackClose::Announce, now);
+            room.take_effects();
+        }
+        assert_eq!(published[0] == published[1], queued_before_media);
+        assert_eq!(published[1], published[2]);
+    }
+}

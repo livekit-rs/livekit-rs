@@ -748,7 +748,7 @@ impl Room {
                     .clone()
                     .find(|t| t.request.cid == *cid)
                     .map(|t| t.info.kind)
-                    .or_else(|| queue.front().map(|request| request.kind));
+                    .or_else(|| queue.front().map(|(request, _)| request.kind));
                 if let Some(kind) = kind
                     && !queue.is_empty()
                 {
