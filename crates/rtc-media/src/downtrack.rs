@@ -1012,6 +1012,17 @@ impl DownTrack {
         self.next_pli_at = Some(now + pli_interval(self.rr_rtt));
     }
 
+    // Go DownTrack.WriteRTP wakes the requester after a forwarded switch.
+    // Restart its timer even if the receiver throttles the resulting PLI.
+    pub(crate) fn on_forwarded_switch(&mut self, now: Instant, requests: &mut [bool; 3]) {
+        self.next_pli_at = None;
+        if self.take_layer_pli(now) {
+            requests[self.target.clamp(0, MAX_SPATIAL) as usize] = true;
+        } else {
+            self.update_dd_lock_timer(now);
+        }
+    }
+
     // Packet paths share the requester deadline. Rejected packets must
     // neither flood the receiver with PLIs nor postpone the next retry.
     pub(crate) fn take_layer_pli(&mut self, now: Instant) -> bool {
@@ -2819,6 +2830,30 @@ mod tests {
         assert_eq!(d.on_vp9_packet(1, 0, false, 0, 0x4c, false), (true, true));
         assert_eq!(d.current, 0);
         assert_eq!(d.on_vp9_packet(0, 0, false, 0, 0x4c, false), (true, true));
+    }
+
+    #[test]
+    fn intermediate_layer_switch_restarts_lock_check_before_old_deadline() {
+        let start = Instant::now();
+        let mut d = video(start);
+        d.negotiated = true;
+        d.max_spatial = 2;
+        d.target = 2;
+        d.current = 0;
+        d.observe_report_rtt(1, 500);
+        d.arm_layer_lock(start);
+        let now = start + Duration::from_millis(300);
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
+        let mut requests = [false; 3];
+        d.on_forwarded_switch(now, &mut requests);
+        assert_eq!(requests, [false, false, true]);
+        assert_eq!(d.layer_lock_deadline(), Some(now + Duration::from_secs(1)));
+        assert!(!d.take_layer_pli(start + Duration::from_secs(1)));
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: false });
+        requests.fill(false);
+        d.on_forwarded_switch(now, &mut requests);
+        assert_eq!(requests, [false; 3]);
+        assert_eq!(d.layer_lock_deadline(), None);
     }
 
     #[test]

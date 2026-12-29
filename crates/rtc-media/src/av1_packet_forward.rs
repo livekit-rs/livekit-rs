@@ -454,7 +454,11 @@ impl MediaEngine {
                             selection.temporal,
                             max_temporal,
                         );
-                        d.update_dd_lock_timer(now);
+                        if before != (d.current, d.forwarded_temporal_cap()) {
+                            d.on_forwarded_switch(now, &mut want_pli);
+                        } else {
+                            d.update_dd_lock_timer(now);
+                        }
                         stream.set_rtx_max_spatial(d.rtx_max_spatial());
                         changed |= before != (d.current, d.forwarded_temporal_cap());
                         admissions.accepted(

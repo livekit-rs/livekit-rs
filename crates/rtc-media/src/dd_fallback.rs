@@ -621,6 +621,9 @@ impl MediaEngine {
                             }
                             stream.set_nack_throttled(false);
                         }
+                        if before != (d.current, d.forwarded_temporal_cap()) {
+                            d.on_forwarded_switch(now, &mut want_pli);
+                        }
                         let layer = dd_layer.unwrap_or((info.spatial, info.temporal));
                         d.observe_reference_layer(layer.0);
                         admissions.accepted(layer.0, layer.1, layer.0);

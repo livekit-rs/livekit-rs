@@ -1142,6 +1142,7 @@ impl MediaEngine {
                 };
                 let target_changed = d.refresh_source_target(available, configured_layers, up.svc);
                 let before = d.current;
+                let previous_temporal = d.forwarded_temporal_cap();
                 let mut vp9_output = None;
                 let verdict = if let Some(picture) = &av1 {
                     let temporal_limit = d.forwarded_temporal_limit(up);
@@ -1521,6 +1522,11 @@ impl MediaEngine {
                     },
                 };
                 if written {
+                    if is_video && (before != d.current
+                        || previous_temporal != d.forwarded_temporal_cap())
+                    {
+                        d.on_forwarded_switch(now, &mut want_pli);
+                    }
                     d.media_sent(data.pt, pt);
                     // The send-side encoder reads the frame flag off the packet, which Go gets from
                     // the forwarding layer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence

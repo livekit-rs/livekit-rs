@@ -576,6 +576,9 @@ impl MediaEngine {
                     let previous = (down.current, down.forwarded_temporal_cap());
                     down.observe_reference_layer(spatial);
                     down.commit_one_dd_selection(spatial, cap, now);
+                    if previous.0 != down.current {
+                        down.on_forwarded_switch(now, &mut want_pli);
+                    }
                     stream.set_rtx_max_spatial(down.rtx_max_spatial());
                     changed |= previous != (down.current, down.forwarded_temporal_cap());
                     admissions.accepted(spatial, temporal, spatial);
