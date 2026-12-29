@@ -621,7 +621,19 @@ impl Transport {
             // Go replaces, it does not take a minimum with the committed capacity.
             return Some(self.bw_override_bps);
         }
-        let estimate = if self.has_bwe {
+        let estimate = self.recovery_capacity();
+        match (estimate, self.bw_override_bps) {
+            (Some(e), 0) => Some(e),
+            (Some(e), o) => Some(e.min(o)),
+            (None, 0) => None,
+            (None, o) => Some(o),
+        }
+    }
+
+    /// Go maybeBoostDeficientTracks reads getAvailableHeadroom(false).
+    /// An override blocks new probes but cannot price a finishing cluster.
+    pub(crate) fn recovery_capacity(&self) -> Option<u64> {
+        if self.has_bwe {
             if let Some(remote) = &self.remote_feedback {
                 Some(remote.capacity())
             } else {
@@ -638,12 +650,6 @@ impl Transport {
             }
         } else {
             self.estimate_bps
-        };
-        match (estimate, self.bw_override_bps) {
-            (Some(e), 0) => Some(e),
-            (Some(e), o) => Some(e.min(o)),
-            (None, 0) => None,
-            (None, o) => Some(o),
         }
     }
 

@@ -2021,7 +2021,6 @@ impl MediaEngine {
                 }
                 if remote.allocator_ping(&mut t.rtc, now)
                     && t.allocator_deficient
-                    && t.bw_override_bps == 0
                 {
                     // handleSignalPeriodicPing spends headroom before maybeProbe.
                     // The start-based interval can expire during the previous
@@ -2089,7 +2088,7 @@ impl MediaEngine {
             if let Some(commit) = ping.commit_bps {
                 t.committed_channel_capacity_bps = commit;
             }
-            if ping.reallocate && inputs.deficient && !inputs.override_active {
+            if ping.reallocate && inputs.deficient {
                 self.update_transport_allocation(tid, now, AllocationPass::CatchUp);
             }
             let Some(t) = self.transports.get_mut(&tid) else {
@@ -2678,7 +2677,7 @@ impl MediaEngine {
         } else {
             None
         };
-        if catch_up && let Some(budget) = capacity {
+        if catch_up && let Some(budget) = t.recovery_capacity() {
             allocator::catch_up(&tracks, &mut fixed_grants, budget);
         }
         let mut plan = if use_current || hold {

@@ -3705,6 +3705,7 @@ fn probe_ping_refreshes_the_upgrade_after_spatial_lock_without_regranting() {
     up.layers.push(high);
     let t = e.transports.get_mut(&tid).unwrap();
     t.bw_override_bps = 550_000;
+    assert_eq!(t.recovery_capacity(), Some(0));
     e.allocate_transport(tid, now);
     e.transports.get_mut(&tid).unwrap().bw_override_bps = 0;
     let t = &e.transports[&tid];
@@ -3980,6 +3981,7 @@ fn simulated_bandwidth_replaces_native_allocation_without_rewriting_the_estimate
         Some(5_000_000),
         "a receiver estimate cannot displace an active override"
     );
+    assert_eq!(t.recovery_capacity(), Some(71_111));
     assert_eq!(
         t.committed_channel_capacity_bps, 71_111,
         "nor rewrite the committed capacity underneath it"
