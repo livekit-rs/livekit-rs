@@ -48,6 +48,11 @@ fn actual_room_filters_report_transport_subscription_and_participant_generation(
         room.rpc_participant(&Identity("receiver".into())).unwrap(),
         (joined.sid.clone(), 21)
     );
+    let updates = room.take_effects().into_iter().filter_map(|effect| match effect {
+        Effect::Media(MediaCommand::SetPublisherRtt { publisher, rtt_ms }) => Some((publisher, rtt_ms)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(updates, [(joined.sid.clone(), 21)]);
     let mut resume = params("receiver", 16, false);
     resume.reconnect = true;
     let resumed = room.join(resume, at).unwrap();

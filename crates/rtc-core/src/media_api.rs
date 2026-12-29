@@ -209,6 +209,11 @@ pub enum MediaCommand {
     UnpublishTrack {
         track_sid: TrackSid,
     },
+    /// Accepted participant media RTT for published tracks without an XR measurement.
+    SetPublisherRtt {
+        publisher: ParticipantSid,
+        rtt_ms: u32,
+    },
     SetPublisherMuted {
         track_sid: TrackSid,
         muted: bool,

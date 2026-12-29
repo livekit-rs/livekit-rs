@@ -52,6 +52,8 @@ impl Room {
             .is_some_and(|s| s.bound && !s.closing);
         if bound && participant.media_rtt.observe(rtt, received_at) {
             participant.fallback.media_rtt(rtt);
+            let publisher = participant.sid().clone();
+            self.media(MediaCommand::SetPublisherRtt { publisher, rtt_ms: rtt });
         }
     }
     /// One actor turn binds both the response destination SID and media budget.

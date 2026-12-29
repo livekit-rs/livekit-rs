@@ -76,11 +76,25 @@ impl Queue {
                 if ms == 0 {
                     return None;
                 }
-                self.rtt_ms = ((3 * ms + u64::from(self.rtt_ms)) / 4) as u32;
+                self.smooth(ms);
                 return Some(Duration::from_millis(ms));
             }
         }
         None
+    }
+
+    pub fn has_xr(&self) -> bool {
+        self.last_rr != 0
+    }
+
+    pub fn participant_rtt(&mut self, ms: u32) {
+        if ms != 0 && !self.has_xr() {
+            self.smooth(ms.into());
+        }
+    }
+
+    fn smooth(&mut self, ms: u64) {
+        self.rtt_ms = ((3 * ms + u64::from(self.rtt_ms)) / 4) as u32;
     }
 
     fn due(m: &Missing, rtt: u32) -> Instant {

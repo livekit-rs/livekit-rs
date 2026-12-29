@@ -1466,6 +1466,21 @@ impl Rtc {
         }
     }
 
+    /// Whether a publisher stream on this MID has reported its own RTT via XR.
+    pub fn has_publisher_xr(&self, mid: Mid) -> bool {
+        self.session.streams.has_publisher_xr(mid)
+    }
+
+    /// Seed current and future receive layers with the participant media RTT.
+    pub fn set_publisher_rtt(&mut self, mid: Mid, ms: u32) {
+        self.session.streams.set_publisher_rtt(mid, ms);
+    }
+
+    /// Retire the published track's loss and RTT state before MID reuse.
+    pub fn clear_publisher_rtt(&mut self, mid: Mid) {
+        self.session.streams.clear_publisher_rtt(mid);
+    }
+
     /// Use per-packet publisher NACK deadlines and XR RTT on newly declared streams.
     pub fn enable_publisher_nack_timing(&mut self) {
         self.session.streams.publisher_nack = true;

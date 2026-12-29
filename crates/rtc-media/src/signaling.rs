@@ -1973,6 +1973,9 @@ impl MediaEngine {
                 }
                 if old_key != (tid, mid) && self.up_by_mid.get(&old_key) == Some(&ui) {
                     self.up_by_mid.remove(&old_key);
+                    if let Some(old) = self.transports.get_mut(&old_key.0) {
+                        old.rtc.clear_publisher_rtt(old_key.1);
+                    }
                 }
                 ui
             }

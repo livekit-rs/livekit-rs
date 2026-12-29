@@ -911,7 +911,17 @@ impl StreamRx {
         self
     }
 
-    fn reset_publisher_nack(&mut self) {
+    pub(crate) fn has_publisher_xr(&self) -> bool {
+        self.publisher_nack.as_ref().is_some_and(|queue| queue.has_xr())
+    }
+
+    pub(crate) fn participant_rtt(&mut self, ms: u32) {
+        if let Some(queue) = &mut self.publisher_nack {
+            queue.participant_rtt(ms);
+        }
+    }
+
+    pub(crate) fn reset_publisher_nack(&mut self) {
         if let Some(queue) = &mut self.publisher_nack {
             *queue = Default::default();
         }

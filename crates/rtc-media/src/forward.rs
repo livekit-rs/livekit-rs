@@ -290,6 +290,7 @@ impl MediaEngine {
             if let Some(up) = self.ups.remove(ui) {
                 self.up_by_mid.retain(|_, index| *index != ui);
                 if let Some(transport) = self.transports.get_mut(&up.transport) {
+                    transport.rtc.clear_publisher_rtt(up.mid);
                     transport.remote_mids.remove(&up.mid);
                     transport.remote_info.remove(&up.mid);
                     transport.publication_rtp.remove(&up.mid);

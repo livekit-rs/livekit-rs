@@ -746,6 +746,23 @@ impl MediaEngine {
             } => self.bind_track(transport, &mid, track_sid, now),
             MediaCommand::UpdatePublishedTrack { track } => self.update_published(track, now),
             MediaCommand::UnpublishTrack { track_sid } => self.unpublish(&track_sid, now),
+            MediaCommand::SetPublisherRtt { publisher, rtt_ms } => {
+                // XR takes precedence for the entire logical publication, including
+                // its other simulcast layers and backup codec receivers.
+                let mut measured = std::collections::HashSet::new();
+                for (_, up) in self.ups.iter().filter(|(_, up)| up.publisher == publisher) {
+                    if self.transports.get(&up.transport).is_some_and(|t| t.rtc.has_publisher_xr(up.mid)) {
+                        measured.insert(up.sid.clone());
+                    }
+                }
+                for (_, up) in self.ups.iter().filter(|(_, up)| up.publisher == publisher) {
+                    if !measured.contains(&up.sid)
+                        && let Some(t) = self.transports.get_mut(&up.transport)
+                    {
+                        t.rtc.set_publisher_rtt(up.mid, rtt_ms);
+                    }
+                }
+            }
             MediaCommand::SetPublisherMuted { track_sid, muted } => {
                 self.set_publisher_muted(&track_sid, muted, now)
             }

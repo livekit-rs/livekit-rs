@@ -170,6 +170,9 @@ pub(crate) struct Streams {
     /// Whether nack reports are enabled. This is an optimization to avoid too frequent
     /// Session::nack_at() when we don't need to send nacks.
     pub(crate) publisher_nack: bool,
+    publisher_rtt: HashMap<Mid, u32>,
+    // MediaTrack keeps XR precedence across layer and SSRC replacement.
+    publisher_xr: std::collections::HashSet<Mid>,
     any_nack_active: Option<bool>,
 
     /// Whether periodic statistics reports are expected to be generated. This informs us on
@@ -224,6 +227,8 @@ impl Streams {
             default_ssrc_tx: 0.into(), // this will be changed
             mids_to_report: Vec::with_capacity(10),
             publisher_nack: false,
+            publisher_rtt: HashMap::new(),
+            publisher_xr: Default::default(),
             any_nack_active: None,
             enable_stats,
             mtu_warn,
@@ -357,9 +362,13 @@ impl Streams {
 
         let registry = self.receive_traffic.clone();
         let stream = self.streams_rx.entry(ssrc).or_insert_with(|| {
-            StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold)
+            let mut stream = StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold)
                 .with_publisher_nack(self.publisher_nack)
-                .with_receive_traffic(registry)
+                .with_receive_traffic(registry);
+            if let Some(&ms) = self.publisher_rtt.get(&stream.mid()) {
+                stream.participant_rtt(ms);
+            }
+            stream
         });
 
         if let Some(rtx) = rtx {
@@ -761,7 +770,35 @@ impl Streams {
         self.streams_rx.values_mut().find(|s| s.is_midrid(midrid))
     }
 
+    pub(crate) fn has_publisher_xr(&self, mid: Mid) -> bool {
+        self.publisher_xr.contains(&mid)
+    }
+
+    pub(crate) fn mark_publisher_xr(&mut self, mid: Mid) {
+        self.publisher_xr.insert(mid);
+    }
+
+    pub(crate) fn set_publisher_rtt(&mut self, mid: Mid, ms: u32) {
+        if ms == 0 || self.publisher_rtt.get(&mid) == Some(&ms) || self.has_publisher_xr(mid) {
+            return;
+        }
+        self.publisher_rtt.insert(mid, ms);
+        for stream in self.streams_rx_by_mid(mid) {
+            stream.participant_rtt(ms);
+        }
+    }
+
+    pub(crate) fn clear_publisher_rtt(&mut self, mid: Mid) {
+        self.publisher_rtt.remove(&mid);
+        self.publisher_xr.remove(&mid);
+        for stream in self.streams_rx_by_mid(mid) {
+            stream.reset_publisher_nack();
+        }
+    }
+
     pub(crate) fn remove_streams_by_mid(&mut self, mid: Mid) {
+        self.publisher_rtt.remove(&mid);
+        self.publisher_xr.remove(&mid);
         self.streams_tx.retain(|_, s| s.mid() != mid);
         self.streams_rx.retain(|_, s| s.mid() != mid);
         self.rx_lookup.retain(|_, v| v.mid != mid);

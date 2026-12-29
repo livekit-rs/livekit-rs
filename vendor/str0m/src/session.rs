@@ -1671,6 +1671,10 @@ impl Session {
                     && let Some(stream) = self.streams.stream_rx(&xr.ssrc)
                 {
                     stream.publisher_xr(now, &xr.blocks);
+                    if stream.has_publisher_xr() {
+                        let mid = stream.mid();
+                        self.streams.mark_publisher_xr(mid);
+                    }
                 }
             }
         }
@@ -4486,6 +4490,41 @@ mod tests {
         bytes.extend_from_slice(&ntp.wrapping_sub(stamp).wrapping_sub(8192).to_be_bytes());
         session.handle_rtcp_receive(first, &peer.protect_rtcp(&bytes));
         assert_eq!(session.nack_at(), Some(first + Duration::from_millis(111)));
+        let mid = Mid::from("v");
+        assert!(session.streams.has_publisher_xr(mid));
+        session.streams.set_publisher_rtt(mid, 350);
+        assert_eq!(session.nack_at(), Some(first + Duration::from_millis(111)));
+        session.streams.remove_stream_rx(101.into());
+        assert!(session.streams.has_publisher_xr(mid));
+        session.streams.clear_publisher_rtt(mid);
+        assert!(!session.streams.has_publisher_xr(mid));
+        assert_eq!(session.nack_at(), None);
+    }
+
+    #[test]
+    fn publisher_nack_uses_participant_rtt_for_existing_and_late_layers() {
+        let now = Instant::now();
+        let first = now + Duration::from_millis(20);
+        let mut session = Session::new(&RtcConfig::default());
+        session.streams.publisher_nack = true;
+        let mid = Mid::from("v");
+        for (ssrc, rid) in [(101u32, "q"), (102, "h")] {
+            let stream = session.streams.expect_stream_rx(
+                ssrc.into(), None, MidRid(mid, Some(rid.into())), false,
+            );
+            stream.ensure_media_register(false);
+            for seq in [100u64, 102] {
+                stream.update_register(
+                    now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+                );
+            }
+            stream.maybe_create_nack(first, 999.into(), &mut session.feedback_tx);
+            session.streams.set_publisher_rtt(mid, 150);
+            session.streams.set_publisher_rtt(mid, 150);
+            session.streams.set_publisher_rtt(mid, 0);
+            let layer = session.streams.stream_rx(&ssrc.into()).unwrap();
+            assert_eq!(layer.publisher_nack_at(), Some(first + Duration::from_millis(130)));
+        }
     }
 
     #[test]
