@@ -885,18 +885,24 @@ impl MediaEngine {
             // later depayloaded picture cannot duplicate media or telemetry.
             return;
         }
-        let packet_cost_owned = data.logical_rtp_bytes().is_some()
-            && !self.dependency_descriptor_negotiated(tid, data.mid)
-            && (data.rid.is_some()
-                || matches!(data.codec_extra, str0m::format::CodecExtra::Vp9(extra) if extra.tid.is_none()))
-            && self.ups.get(ui).is_some_and(|up| {
-                (up.ordinary_vp9_bitrate_layer(data.rid).is_some()
-                    || (data.rid.is_none() && up.vp9_spatial_packets()))
-                    && !up.dd_source.engaged()
-                    && !up
-                        .one_dd_layer(&up.mime, data.rid)
-                        .is_some_and(|layer| up.one_dd.engaged(layer))
-            });
+        let packet_cost_owned = if data.params.spec().codec == str0m::format::Codec::Vp8 {
+            self.ups.get(ui).is_some_and(|up| {
+                up.one_dd.vp8_packet_cost_owned(up.tracker_spatial(data.rid) as usize)
+            })
+        } else {
+            data.logical_rtp_bytes().is_some()
+                && !self.dependency_descriptor_negotiated(tid, data.mid)
+                && (data.rid.is_some()
+                    || matches!(data.codec_extra, str0m::format::CodecExtra::Vp9(extra) if extra.tid.is_none()))
+                && self.ups.get(ui).is_some_and(|up| {
+                    (up.ordinary_vp9_bitrate_layer(data.rid).is_some()
+                        || (data.rid.is_none() && up.vp9_spatial_packets()))
+                        && !up.dd_source.engaged()
+                        && !up
+                            .one_dd_layer(&up.mime, data.rid)
+                            .is_some_and(|layer| up.one_dd.engaged(layer))
+                })
+        };
         if !self.codec_receiver_started(ui, codecs::mime_of(data.params.spec().codec), now)
             || self.codec_receiver_unavailable(ui)
         {

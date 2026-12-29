@@ -11,19 +11,32 @@ use str0m::{format::Codec, media::MediaPacket};
 /// FrameRateCalculatorVP8 consumes the wire PictureID, including on continuation
 /// packets. Reject a truncated descriptor or missing media byte like codec.VP8.
 fn vp8_header(payload: &[u8]) -> Option<(u16, usize)> {
+    let (picture, temporal) = vp8_packet_layer(payload)?;
+    Some((picture?, temporal))
+}
+
+// Bitrate tracking also accepts encodings without a PictureID.
+pub(crate) fn vp8_packet_layer(payload: &[u8]) -> Option<(Option<u16>, usize)> {
     let (&first, rest) = payload.split_first()?;
-    let (&flags, rest) = rest.split_first()?;
-    if first & 0x80 == 0 || flags & 0x80 == 0 || flags & 0x60 == 0x40 {
+    if first & 0x80 == 0 {
+        return (!rest.is_empty()).then_some((None, 0));
+    }
+    let (&flags, mut rest) = rest.split_first()?;
+    if flags & 0x60 == 0x40 {
         return None;
     }
-    let (&pid, mut rest) = rest.split_first()?;
-    let picture = if pid & 0x80 != 0 {
-        let (&low, tail) = rest.split_first()?;
+    let mut picture = None;
+    if flags & 0x80 != 0 {
+        let (&pid, tail) = rest.split_first()?;
         rest = tail;
-        u16::from_be_bytes([pid & 0x7f, low])
-    } else {
-        u16::from(pid)
-    };
+        picture = Some(if pid & 0x80 != 0 {
+            let (&low, tail) = rest.split_first()?;
+            rest = tail;
+            u16::from_be_bytes([pid & 0x7f, low])
+        } else {
+            u16::from(pid)
+        });
+    }
     if flags & 0x40 != 0 {
         rest = rest.get(1..)?;
     }

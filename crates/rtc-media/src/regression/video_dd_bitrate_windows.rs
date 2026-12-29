@@ -17,6 +17,8 @@ enum ReportProfile {
     AssembledVp9,
     LayeredVp9,
     UnassembledVp9,
+    UnassembledVp8,
+    AssembledVp8,
     MissingDd,
     PauseResume,
     MixedRepair,
@@ -30,11 +32,12 @@ fn report_after(
     profile: ReportProfile,
 ) -> [Option<Duration>; 3] {
     let layered = profile == ReportProfile::LayeredVp9;
-    let unassembled = profile == ReportProfile::UnassembledVp9;
-    let assembled = unassembled || profile == ReportProfile::AssembledVp9;
+    let unassembled = matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::UnassembledVp8);
+    let assembled = unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
     let missing_dd = profile == ReportProfile::MissingDd;
     let two_fragments = assembled || missing_dd;
-    let vp8 = matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd);
+    let vp8 = matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd
+        | ReportProfile::UnassembledVp8 | ReportProfile::AssembledVp8);
     let mime = if vp8 { "video/VP8" } else { "video/VP9" };
     let one = assembled || profile == ReportProfile::OneEncoding || vp8;
     let pause_resume = profile == ReportProfile::PauseResume;
@@ -239,9 +242,13 @@ fn report_after(
             } else if two_fragments {
                 let mut api = peer.direct_api();
                 let writer = api.stream_tx_by_mid(mid, None).unwrap();
-                let mut start_payload = vec![0x08, 0x82];
+                let mut start_payload = if vp8 {
+                    vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
+                } else {
+                    vec![0x08, 0x82]
+                };
                 start_payload.resize(90, 0);
-                let mut end_payload = vec![0x04];
+                let mut end_payload = vec![if vp8 { 0 } else { 0x04 }];
                 end_payload.resize(90, 0);
                 writer.write_rtp(RtpWrite::new(pt, 1.into(), 3000, now, start_payload));
                 if !unassembled {
@@ -747,4 +754,16 @@ fn actual_vp9_svc_without_dd_charges_all_required_rtp_layers() {
         report_after(engine, TrackSource::Camera, now, ReportProfile::LayeredVp9),
         [interval, interval, None],
     );
+}
+
+#[test]
+fn vp8_packet_cost_does_not_depend_on_frame_completion() {
+    for profile in [ReportProfile::UnassembledVp8, ReportProfile::AssembledVp8] {
+        let now = Instant::now();
+        let mut engine = engine(now);
+        let interval = Some(Duration::from_millis(125));
+        engine.cfg.video.bitrate_report.video = [interval, None, None];
+        let expected = if profile == ReportProfile::AssembledVp8 { interval } else { None };
+        assert_eq!(report_after(engine, TrackSource::Camera, now, profile), [expected, None, None]);
+    }
 }

@@ -38,6 +38,10 @@ fn update_report(slot: &mut Option<SenderInfo>, report: SenderInfo) {
 }
 
 impl Sources {
+    pub(crate) fn vp8_packet_cost_owned(&self, layer: usize) -> bool {
+        self.vp8_frame_source[layer].is_some()
+    }
+
     pub(crate) fn restart_frame_source(&mut self, ssrc: u32) {
         // H26x frame events carry no source generation. Invalidate the
         // matching clock before dispatching frames that reuse the same SSRC.
@@ -175,6 +179,7 @@ impl MediaEngine {
             return;
         };
         let negotiated = self.dependency_descriptor_negotiated(tid, data.mid);
+        let available = !self.codec_receiver_unavailable(ui);
         let Some(up) = self.ups.get_mut(ui) else {
             return;
         };
@@ -196,6 +201,17 @@ impl MediaEngine {
                     .is_none()
                 || up.one_dd.vp8_frame_source[layer] == Some(data.source_id)
             {
+                // Count received fragments even when reassembly never completes.
+                if available
+                    && let Some((_, temporal)) = crate::temporal_packet::vp8_packet_layer(payload)
+                {
+                    up.record_bitrate_bytes(
+                        layer as i32,
+                        temporal,
+                        data.logical_rtp_bytes,
+                        data.packet.timestamp,
+                    );
+                }
                 // Ordinary VP8 frames still require per-RID sender clocks.
                 if up.one_dd.vp8_frame_source[layer] != Some(data.source_id) {
                     up.one_dd.frame_reports[layer] = None;
