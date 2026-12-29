@@ -183,6 +183,7 @@ pub struct StreamTx {
     playout: Option<crate::playout::Playout>,
     rr_rtt: crate::receiver_report_rtt::Tracker,
     // Go RTPStatsSender keeps separate counters for each SSRC.
+    publisher_clock_required: bool,
     publisher_clock: Option<(u32, u32, Frequency, u32)>,
     publisher_report: Option<(SenderInfo, Instant, u32)>,
     sr_packets: u32,
@@ -467,6 +468,7 @@ impl StreamTx {
             debug_primary: Default::default(),
             playout: None,
             rr_rtt: Default::default(),
+            publisher_clock_required: false,
             publisher_clock: None,
             publisher_report: None,
             sr_packets: 0,
@@ -602,6 +604,7 @@ impl StreamTx {
     /// Does not reset SRTP, sequence numbers, retransmission caches or BWE.
     pub fn reset_receiver_report_source(&mut self) -> u64 {
         self.rr_rtt = Default::default();
+        self.publisher_clock_required = false;
         self.publisher_clock = None;
         self.publisher_report = None;
         self.sr_packets = 0;
@@ -1672,6 +1675,7 @@ impl StreamTx {
                 self.publisher_report = None;
             }
         }
+        self.publisher_clock_required = true;
         self.publisher_clock = Some((ssrc, offset, output.frequency(), input.numer() as u32));
         if let Some((sr, at)) = report {
             self.update_publisher_report(sr, at);
@@ -1693,7 +1697,7 @@ impl StreamTx {
 
     pub(super) fn reportable(&self, require_primary: bool) -> bool {
         !require_primary || (self.rr_rtt.has_primary()
-            && (self.publisher_clock.is_none() || self.publisher_report.is_some()))
+            && (!self.publisher_clock_required || self.publisher_report.is_some()))
     }
 
     pub(crate) fn sender_report_at(&self, intervals: RtcpReportIntervals) -> Instant {
@@ -2162,6 +2166,8 @@ impl StreamTx {
     /// Flush old receiver retransmission history without resetting this
     /// subscriber's outgoing RTP sequence, clock, crypto or logical binding.
     pub fn flush_receiver_restart_history(&mut self) {
+        // Keep the publisher clock requirement across a receiver restart.
+        // The subscriber SSRC is still active, but has no valid mapping yet.
         self.publisher_clock = None;
         self.publisher_report = None;
         // Even without a padding burst, old sequence holes no longer belong
@@ -2233,6 +2239,7 @@ impl StreamTx {
         self.last_sent_seq_no = 0.into();
         self.debug_primary = Default::default();
         self.rr_rtt = Default::default();
+        self.publisher_clock_required = false;
         self.publisher_clock = None;
         self.publisher_report = None;
         self.sr_packets = 0;
@@ -3426,6 +3433,15 @@ mod test {
         let next = SenderInfo { ssrc: 9.into(), rtp_time: MediaTime::from_90khz(1500), ..sr };
         stream.update_publisher_report(next, at);
         assert_eq!(stream.sender_info(at).rtp_time, MediaTime::from_90khz(400));
+        stream.flush_receiver_restart_history();
+        stream.update_publisher_report(next, at);
+        assert!(!stream.reportable(true));
+        stream.set_publisher_clock(9, MediaTime::from_90khz(10), MediaTime::from_90khz(410), None);
+        assert!(!stream.reportable(true));
+        let fresh = SenderInfo { rtp_time: MediaTime::from_90khz(20), ..next };
+        stream.update_publisher_report(fresh, at);
+        assert!(stream.reportable(true));
+        assert_eq!(stream.sender_info(at).rtp_time, MediaTime::from_90khz(420));
     }
 
     #[test]

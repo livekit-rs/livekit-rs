@@ -519,6 +519,8 @@ impl UpTrack {
             self.reset_video_source();
         }
         if new_receiver || self.sdp_rids != rids {
+            // Sender clocks belong to a receiver and its RID mapping, not the SID.
+            self.publisher_reports = [None; 3];
             self.seeders = Default::default();
             self.one_dd = Default::default();
             self.media_sizes = Default::default();
@@ -548,6 +550,7 @@ impl UpTrack {
 
     pub(crate) fn set_mime(&mut self, mime: &str, now: Instant) {
         if self.mime != mime {
+            self.publisher_reports = [None; 3];
             self.seeders = Default::default();
             self.reset_cost_measurements(now);
             self.mime = mime.to_string();
@@ -2176,6 +2179,14 @@ mod svc_tests {
         };
         up.observe_layer_count(0, 1, now);
         assert!(up.pli_allowed(0, &throttle, now).is_some());
+        let sr = str0m::rtp::rtcp::SenderInfo {
+            ssrc: 42.into(),
+            ntp_time: std::time::UNIX_EPOCH + Duration::from_secs(10),
+            rtp_time: str0m::media::MediaTime::from_90khz(9000),
+            sender_packet_count: 1,
+            sender_octet_count: 100,
+        };
+        up.publisher_reports[0] = Some((sr, now));
         for (tid, retained) in [(up.transport, true), (TransportId::next(), false)] {
             up.rebind_source(
                 tid,
@@ -2185,6 +2196,7 @@ mod svc_tests {
                 up.spec.clone(),
                 now,
             );
+            assert_eq!(up.publisher_report(42).is_some(), retained);
             assert_eq!(up.layer_available(0, now), retained);
             assert_eq!(up.pli_allowed(0, &throttle, now).is_none(), retained);
         }
