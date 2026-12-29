@@ -1494,6 +1494,12 @@ impl Rtc {
         self.session.downtrack_dlrr = enabled;
     }
 
+    /// Suppress SR and SDES until the current subscription sends primary media.
+    /// Leading padding and packets from a retired subscription do not qualify.
+    pub fn set_require_primary_for_sender_reports(&mut self, enabled: bool) {
+        self.session.streams.require_primary_for_sr = enabled;
+    }
+
     /// Override outgoing audio and video SR cadence without changing receiver reports.
     pub fn set_sender_report_interval(&mut self, interval: std::time::Duration) {
         assert!(!interval.is_zero());

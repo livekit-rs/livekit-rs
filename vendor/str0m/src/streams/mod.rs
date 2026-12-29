@@ -182,6 +182,7 @@ pub(crate) struct Streams {
     /// Threshold above which an outgoing RTP packet triggers an MTU warning. Used as a
     /// hard cap when selecting RTX cache entries for spurious padding.
     mtu_warn: usize,
+    pub(crate) require_primary_for_sr: bool,
     pub(crate) sender_intervals: Option<RtcpReportIntervals>,
     pause_threshold: Duration,
 }
@@ -233,6 +234,7 @@ impl Streams {
             any_nack_active: None,
             enable_stats,
             mtu_warn,
+            require_primary_for_sr: false,
             sender_intervals: None,
             pause_threshold,
         }
@@ -490,7 +492,9 @@ impl Streams {
             .filter(|s| !s.ssrc().is_probe())
             .map(|s| s.receiver_report_at(i));
         let tx = self.sender_intervals.unwrap_or(i);
-        let s = self.streams_tx.values().map(|s| s.sender_report_at(tx));
+        let s = self.streams_tx.values()
+            .filter(|s| s.reportable(self.require_primary_for_sr))
+            .map(|s| s.sender_report_at(tx));
         r.chain(s).min()
     }
 
@@ -548,7 +552,9 @@ impl Streams {
 
         self.mids_to_report.clear(); // start over for StreamTx.
         for stream in self.streams_tx.values() {
-            if stream.need_sr(now, self.sender_intervals.unwrap_or(intervals)) {
+            if stream.reportable(self.require_primary_for_sr)
+                && stream.need_sr(now, self.sender_intervals.unwrap_or(intervals))
+            {
                 self.mids_to_report.push(stream.mid());
             }
         }
@@ -557,7 +563,8 @@ impl Streams {
             let mid = stream.mid();
 
             // All StreamTx belonging to the same Mid are reported together.
-            if self.mids_to_report.contains(&mid) {
+            // A sibling RID on this MID can be due before this sender starts.
+            if self.mids_to_report.contains(&mid) && stream.reportable(self.require_primary_for_sr) {
                 stream.create_sr_and_update(now, feedback);
             }
 

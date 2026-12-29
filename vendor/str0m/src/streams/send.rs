@@ -1632,6 +1632,10 @@ impl StreamTx {
         self.kind.is_some_and(|kind| kind.is_audio())
     }
 
+    pub(super) fn reportable(&self, require_primary: bool) -> bool {
+        !require_primary || self.rr_rtt.has_primary()
+    }
+
     pub(crate) fn sender_report_at(&self, intervals: RtcpReportIntervals) -> Instant {
         if self.kind.is_none() {
             // First handle_timeout sets the kind. No sender report until then.

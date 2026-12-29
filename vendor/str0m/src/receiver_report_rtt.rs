@@ -67,6 +67,10 @@ impl Default for Tracker {
     }
 }
 impl Tracker {
+    pub(crate) fn has_primary(&self) -> bool {
+        self.first.is_some()
+    }
+
     /// A valid primary acknowledgement is sufficient even without an RTT sample.
     pub(crate) fn has_receiver_report(&self) -> bool {
         self.last_reported.is_some()

@@ -1,0 +1,59 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1494,2 +1494,8 @@
+         self.session.downtrack_dlrr = enabled;
++    }
++
++    /// Suppress SR and SDES until the current subscription sends primary media.
++    /// Leading padding and packets from a retired subscription do not qualify.
++    pub fn set_require_primary_for_sender_reports(&mut self, enabled: bool) {
++        self.session.streams.require_primary_for_sr = enabled;
+     }
+--- a/src/streams/mod.rs
++++ b/src/streams/mod.rs
+@@ -184,2 +184,3 @@
+     mtu_warn: usize,
++    pub(crate) require_primary_for_sr: bool,
+     pub(crate) sender_intervals: Option<RtcpReportIntervals>,
+@@ -235,2 +236,3 @@
+             mtu_warn,
++            require_primary_for_sr: false,
+             sender_intervals: None,
+@@ -492,3 +494,5 @@
+         let tx = self.sender_intervals.unwrap_or(i);
+-        let s = self.streams_tx.values().map(|s| s.sender_report_at(tx));
++        let s = self.streams_tx.values()
++            .filter(|s| s.reportable(self.require_primary_for_sr))
++            .map(|s| s.sender_report_at(tx));
+         r.chain(s).min()
+@@ -550,3 +554,5 @@
+         for stream in self.streams_tx.values() {
+-            if stream.need_sr(now, self.sender_intervals.unwrap_or(intervals)) {
++            if stream.reportable(self.require_primary_for_sr)
++                && stream.need_sr(now, self.sender_intervals.unwrap_or(intervals))
++            {
+                 self.mids_to_report.push(stream.mid());
+@@ -559,3 +565,4 @@
+             // All StreamTx belonging to the same Mid are reported together.
+-            if self.mids_to_report.contains(&mid) {
++            // A sibling RID on this MID can be due before this sender starts.
++            if self.mids_to_report.contains(&mid) && stream.reportable(self.require_primary_for_sr) {
+                 stream.create_sr_and_update(now, feedback);
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -1632,2 +1632,6 @@
+         self.kind.is_some_and(|kind| kind.is_audio())
++    }
++
++    pub(super) fn reportable(&self, require_primary: bool) -> bool {
++        !require_primary || self.rr_rtt.has_primary()
+     }
+--- a/src/receiver_report_rtt.rs
++++ b/src/receiver_report_rtt.rs
+@@ -69,2 +69,6 @@
+ impl Tracker {
++    pub(crate) fn has_primary(&self) -> bool {
++        self.first.is_some()
++    }
++
+     /// A valid primary acknowledgement is sufficient even without an RTT sample.
