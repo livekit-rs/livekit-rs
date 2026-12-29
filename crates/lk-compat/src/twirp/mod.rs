@@ -132,6 +132,9 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
         }
     };
     if !trace.guard_rejected {
+        if let Some(id) = trace.egress_id.as_deref() {
+            tracing::info!(egressID = id, method = trace.method().unwrap_or_default(), status, code = %code, "Twirp egress start");
+        }
         state.twirp_stats.record(
             service.metric_name(),
             trace.method(),
@@ -165,15 +168,47 @@ async fn read_body(
 struct Trace {
     /// Set once routing reached the per-method Content-Type switch.
     routed_method: Option<String>,
+    egress_id: Option<String>,
     /// Set for a body the decode-budget preflight refused: no Twirp interceptor ran, so the request is
     /// absent from the twirp metrics.
     guard_rejected: bool,
 }
 
 impl Trace {
+    fn routed(&mut self, method: &str) {
+        self.routed_method = Some(method.to_owned());
+        self.egress_id = (method.starts_with("Start") && method.ends_with("Egress"))
+            .then(|| rtc_core::ids::new_sid("EG_"));
+    }
+
     fn method(&self) -> Option<&str> {
         self.routed_method.as_deref()
     }
+}
+
+#[tokio::test]
+async fn egress_id_survives_decode_failure_only_for_start_methods() {
+    let (state, net) = crate::test_support::state().await;
+    for method in Service::Egress.methods() {
+        let mut trace = Trace::default();
+        let path = format!("/twirp/livekit.Egress/{method}");
+        let request = axum::http::Request::post(&path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from("{"))
+            .unwrap();
+        assert!(
+            serve(&state, Service::Egress, &path, request, &mut trace)
+                .await
+                .is_err()
+        );
+        assert_eq!(trace.method(), Some(*method));
+        if method.starts_with("Start") {
+            assert!(trace.egress_id.as_deref().unwrap().starts_with("EG_"));
+        } else {
+            assert!(trace.egress_id.is_none());
+        }
+    }
+    net.shutdown();
 }
 
 async fn serve(
@@ -259,7 +294,7 @@ async fn serve(
         Err(err) => {
             // Go hands a read failure back to Twirp through an error reader, so the handler and its
             // hooks still run for it; only a budget rejection bypasses them.
-            trace.routed_method = Some(rpc.clone());
+            trace.routed(&rpc);
             return Err(err);
         }
     };
@@ -274,7 +309,7 @@ async fn serve(
         trace.guard_rejected = true;
         return Err(err);
     }
-    trace.routed_method = Some(rpc.clone());
+    trace.routed(&rpc);
 
     let call = async {
         match service {
@@ -299,8 +334,9 @@ async fn serve(
                 .await
             }
             Service::Egress => {
-                Box::pin(other_services::egress_with_deadline(
+                Box::pin(other_services::routed_egress(
                     state,
+                    trace.egress_id.as_deref(),
                     auth.as_deref(),
                     &rpc,
                     codec,

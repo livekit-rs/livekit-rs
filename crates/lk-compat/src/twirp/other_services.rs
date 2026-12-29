@@ -109,9 +109,21 @@ pub async fn egress_with_deadline(
     body: &[u8],
     deadline: Option<std::time::Instant>,
 ) -> Result<Response, TwirpError> {
+    routed_egress(state, None, auth, method, codec, body, deadline).await
+}
+
+pub(super) async fn routed_egress(
+    state: &crate::state::AppState,
+    egress_id: Option<&str>,
+    auth: Auth<'_>,
+    method: &str,
+    codec: Codec,
+    body: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<Response, TwirpError> {
     decode_egress(method, codec, body)?;
     ensure_record(auth)?;
-    egress::call(state, auth, method, codec, body, deadline).await
+    egress::call(state, egress_id, auth, method, codec, body, deadline).await
 }
 
 #[cfg(test)]

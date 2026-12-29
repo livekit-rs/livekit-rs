@@ -17,6 +17,7 @@ use axum::response::Response;
 use lk_protocol::{livekit as pb, rpc};
 pub async fn call(
     state: &AppState,
+    egress_id: Option<&str>,
     auth: Option<&VerifiedToken>,
     method: &str,
     codec: Codec,
@@ -30,11 +31,11 @@ pub async fn call(
     let mut options = services.call_options();
     options.deadline = deadline;
     options.expiry_ns = deadline.map(crate::service_bus::rpc::capture_expiry_ns);
-    let id = || rtc_core::ids::new_sid("EG_");
     macro_rules! start {
         ($ty:ty, $wrap:path) => {{
             let request: WireValue<$ty> = input(codec, bytes)?;
-            let internal: WireValue<rpc::StartEgressRequest> = $wrap(request, id());
+            let internal: WireValue<rpc::StartEgressRequest> =
+                $wrap(request, egress_id.unwrap_or_default().to_owned());
             let result = services
                 .egress
                 .start_wire(auth, internal, options)
