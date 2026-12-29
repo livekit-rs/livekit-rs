@@ -9,6 +9,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(join(here, '..', 'package.json'));
 const sdk = await readFile(require.resolve('livekit-client'));
 const url = process.env.LIVEKIT_URL, token = process.env.LIVEKIT_TOKEN;
+const media = process.env.PUBLISH_MEDIA || 'both';
+if (!['audio', 'video', 'both'].includes(media)) throw new Error('Invalid PUBLISH_MEDIA');
 const duration = Number(process.env.PUBLISH_SECONDS || '12');
 const html = '<!doctype html><meta charset="utf-8"><script src="/lk.js"></script>';
 const server = createServer((req, res) => {
@@ -53,10 +55,32 @@ try {
     room.on('localTrackPublished', ({ track }) => log.push({ e: 'published', sid: track.sid, kind: track.kind }));
     room.on('participantConnected', () => log.push({ e: 'connected' }));
     room.on('error', (err) => log.push({ e: 'error', message: String((err && err.message) || err) }));
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true,
-      video: { width: 640, height: 360, frameRate: 30 } });
+    let stream;
+    if (a.media === 'video') {
+      // A moving source also works on headless hosts where the fake camera
+      // negotiates a track but never produces an encoded frame.
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      let frame = 0;
+      setInterval(() => {
+        ctx.fillStyle = '#172944';
+        ctx.fillRect(0, 0, 640, 360);
+        ctx.fillStyle = '#44ddaa';
+        ctx.fillRect((frame++ * 5) % 560, 90, 80, 180);
+      }, 1000 / 30);
+      stream = canvas.captureStream(30);
+    } else {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true,
+        video: a.media === 'both' && { width: 640, height: 360, frameRate: 30 } });
+    }
     await room.connect(a.url, a.token);
-    for (const track of stream.getTracks()) await room.localParticipant.publishTrack(track);
+    for (const track of stream.getTracks()) {
+      const options = a.singleLayer && track.kind === 'video'
+        ? { simulcast: false, videoCodec: 'vp8' } : undefined;
+      await room.localParticipant.publishTrack(track, options);
+    }
     await new Promise((r) => setTimeout(r, a.wait));
     const reports = [];
     const negotiations = [];
@@ -93,9 +117,11 @@ try {
       .map((p) => ({ kind: p.kind, sid: p.sid, muted: p.isMuted }));
     return { log, local, reports, sid: room.localParticipant.sid, negotiation: negotiations[0],
       identity: room.localParticipant.identity, engine: room.connectionState };
-  }, { url, token, wait: duration * 1000 });
+  }, { url, token, media, singleLayer: process.env.SINGLE_LAYER === '1', wait: duration * 1000 });
   emit({ phase: 'published', ...result });
   status = result.log.some((x) => x.e === 'published') ? 'PUBLISHED' : 'NO_PUBLISH';
+  if (media === 'video' && !result.reports.some((r) =>
+    r.kind === 'video' && r.framesSent > 0 && r.bytesSent > 0)) status = 'NO_VIDEO_FRAMES';
   await page.close();
 } finally {
   await browser.close().catch(() => {});
