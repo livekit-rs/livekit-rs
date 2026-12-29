@@ -971,13 +971,15 @@ impl DownTrack {
         }
         // Whole-layer rates are stored in the last temporal column even
         // when the publisher has not signalled temporal layering.
-        let Some(highest) = up.max_seen_temporal else {
+        if up.max_seen_temporal.is_none() {
             return true;
-        };
+        }
         let Some(current) = self.current_temporal(up) else {
             return true;
         };
-        i32::from(current).min(highest) == grant.temporal.min(highest)
+        // GetNextHigherTransition waits for the selector to reach the
+        // target. The receiver's last temporal sample can lag a switch.
+        i32::from(current) == grant.temporal
     }
 
     /// Go FlagPauseOnDowngrade holds the old layer only for a bandwidth

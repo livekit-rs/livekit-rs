@@ -2279,7 +2279,12 @@ impl MediaEngine {
             let (highest, needed) = allocator::optimal_at(&rates, cap);
             // A transport may receive several layer events together.
             // None means at least one track needs a fresh allocation.
-            if up.unmanaged_screenshare() || !d.is_video() || up.max_seen_temporal.is_none() {
+            // A live bitrate can arrive before the receiver's first temporal
+            // sample. Go can already negotiate a cooperative transition then.
+            if up.unmanaged_screenshare()
+                || !d.is_video()
+                || (up.max_seen_temporal.is_none() && needed == 0)
+            {
                 changes = None;
                 break;
             }

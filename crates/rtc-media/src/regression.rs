@@ -4070,8 +4070,13 @@ fn one_dd_probe_lock_uses_the_next_temporal_layer_after_the_marker() {
             assert_eq!(output, 2, "finish the packet at the old temporal layer");
             d.commit_one_dd_selection(0, cap, now);
             assert_eq!(d.current_layer(up), expected, "{mime} marker={marker}");
-            assert_eq!(d.grant_locked(low, up), marker);
-            assert_eq!(d.grant_locked(high, up), !marker);
+            // A fresh DD target can precede the next one-second ceiling
+            // sample. The old T0 sample must not make T0 and T2 equivalent.
+            for sampled in [0, 2] {
+                up.max_seen_temporal = Some(sampled);
+                assert_eq!(d.grant_locked(low, up), marker);
+                assert_eq!(d.grant_locked(high, up), !marker);
+            }
         }
     }
 }
