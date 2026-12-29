@@ -711,7 +711,14 @@ impl MediaEngine {
                             s.rids.clone()
                         },
                     };
-                    if t.remote_mids.insert(s.mid) {
+                    // A different CID may take over the cancelled section
+                    // while the old CID is still in the room's release list.
+                    let replaces_cancelled = t.remote_info.get(&s.mid).is_some_and(|old| {
+                        old.msid_track_id != info.msid_track_id
+                            && t.released_track_cids.contains(&old.msid_track_id)
+                            && !self.up_by_mid.contains_key(&(tid, s.mid))
+                    });
+                    if t.remote_mids.insert(s.mid) || replaces_cancelled {
                         let mime_type = preferred_mime
                             .unwrap_or_else(|| mime_of_media(&t.rtc, m))
                             .to_string();

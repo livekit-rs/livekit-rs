@@ -778,7 +778,22 @@ impl MediaEngine {
             }
             MediaCommand::SetReleasedTrackCids { transport, cids } => {
                 if let Some(t) = self.transports.get_mut(&transport) {
-                    t.released_track_cids = cids.into_iter().collect();
+                    let released = cids.into_iter().collect::<std::collections::HashSet<_>>();
+                    // A cancelled offer can be observed before or after cancellation.
+                    // The room discards it, so a new lifecycle must rediscover the
+                    // receiver even when the client reuses both MID and CID.
+                    t.remote_info.retain(|mid, info| {
+                        let cid = &info.msid_track_id;
+                        if released.contains(cid) != t.released_track_cids.contains(cid)
+                            && !self.up_by_mid.contains_key(&(transport, *mid))
+                        {
+                            t.remote_mids.remove(mid);
+                            t.publication_rtp.remove(mid);
+                            return false;
+                        }
+                        true
+                    });
+                    t.released_track_cids = released;
                 }
             }
             MediaCommand::ExpectTrack { transport, track } => {

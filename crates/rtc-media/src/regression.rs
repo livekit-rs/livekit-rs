@@ -7404,6 +7404,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
     use rtc_core::model::{TrackCodec, TrackKind, TrackSource};
 
     for (one_shot, entry, disable_red, pcmu_red, declared, want) in [
+        (false, "released-replace", false, false, "audio/PCMU", "audio/opus"),
         (false, "released-cid", false, false, "audio/PCMU", "audio/opus"),
         (true, "whip-no-msid", false, false, "", "audio/opus"),
         (false, "signal-ssrc-only", false, false, "audio/PCMU", "audio/opus"),
@@ -7453,7 +7454,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             },
             now,
         );
-        if entry == "released-cid" {
+        if entry.starts_with("released-") {
             engine.handle_command(
                 MediaCommand::SetReleasedTrackCids {
                     transport: tid,
@@ -7485,7 +7486,10 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
                 );
             },
             |sdp| match entry {
-                "released-cid" => sdp.replace("c63-audio", "cancelled"),
+                "released-cid" | "released-replace" => {
+                    replacement = sdp.replace("c63-audio", "cancelled");
+                    replacement.clone()
+                }
                 "whip-no-msid" | "signal-ssrc-only" => sdp
                     .split_inclusive('\n')
                     .filter(|line| !line.starts_with("a=msid:"))
@@ -7559,8 +7563,40 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
         };
         assert_eq!(first_pt, pt, "{entry}: {advertised:?}");
         assert_eq!(encoding, codec, "{entry}: {advertised:?}");
-        if entry == "released-cid" {
+        if entry.starts_with("released-") {
             assert_eq!(engine.transports[&tid].expected[0].cid, "c63-audio");
+            // The room discarded the first event while the CID was cancelled.
+            let expected_cid = if entry == "released-replace" {
+                replacement = replacement.replace("cancelled", "c63-audio");
+                "c63-audio"
+            } else {
+                engine.handle_command(
+                    MediaCommand::SetReleasedTrackCids { transport: tid, cids: vec![] },
+                    now,
+                );
+                let mut retry = engine.transports[&tid].expected[0].clone();
+                retry.sid = TrackSid::from("TR_retry");
+                retry.cid = "cancelled".into();
+                retry.codecs[0].cid = retry.cid.clone();
+                engine.handle_command(
+                    MediaCommand::ExpectTrack { transport: tid, track: retry },
+                    now,
+                );
+                "cancelled"
+            };
+            for (id, count) in [(2, 1), (3, 0)] {
+                engine.on_remote_description(tid, SdpType::Offer, replacement.clone(), id, now);
+                let mut events = vec![];
+                engine.drain_events(&mut events);
+                assert_eq!(
+                    events.iter().filter(|event| matches!(
+                        event, MediaEvent::RemoteMediaAdded(m)
+                            if m.mid == media.mid && m.msid_track_id == expected_cid
+                    )).count(),
+                    count,
+                    "{entry}: offer {id} after MID reuse"
+                );
+            }
             continue;
         }
         let sid = TrackSid::from("TR_whip_audio");
