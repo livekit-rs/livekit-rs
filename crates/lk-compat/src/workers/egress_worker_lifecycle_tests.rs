@@ -2623,12 +2623,17 @@ async fn live_recording_during_sweep_does_not_wait_for_cleanup() {
     store.update_egress(&old).await.unwrap();
     // Suspend the sweeper at its first Redis round trip. Independent RPCs
     // must still progress without relying on wall-clock timing of the sweep.
-    let mut sweep = Box::pin(store.clean_ended_egress(DAY_NS + 2));
+    let clock = std::sync::atomic::AtomicI64::new(DAY_NS + old.ended_at);
+    let mut sweep = Box::pin(store.clean_ended_egress_with_clock(|| {
+        clock.load(std::sync::atomic::Ordering::Relaxed)
+    }));
     tokio::select! {
         biased;
         result = &mut sweep => panic!("sweep did not suspend: {result:?}"),
         _ = std::future::ready(()) => {}
     }
+    // The old job crosses the strict 24-hour boundary during HGETALL.
+    clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let live = pb::EgressInfo {
         egress_id: "EG_live".into(),
         room_name: "live".into(),

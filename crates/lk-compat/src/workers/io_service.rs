@@ -464,7 +464,7 @@ impl IoInfo {
                     tokio::select! {
                         _ = shutdown.changed() => break,
                         _ = tick.tick() => {
-                            if let Err(error) = store.clean_ended_egress(rtc_core::util::unix_ns()).await {
+                            if let Err(error) = store.clean_ended_egress_with_clock(rtc_core::util::unix_ns).await {
                                 tracing::warn!(code = error.code, "egress cleanup failed");
                             }
                         }

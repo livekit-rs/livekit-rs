@@ -246,15 +246,24 @@ impl IoStore {
         }
         Ok(())
     }
-    /// Caller-owned 30min ticker invokes this with actual wall-clock Unix ns.
+    /// Sweep at an explicit Unix timestamp for replay and maintenance.
     pub async fn clean_ended_egress(&self, now_ns: i64) -> Result<(), IoError> {
+        self.clean_ended_egress_with_clock(|| now_ns).await
+    }
+
+    pub(super) async fn clean_ended_egress_with_clock(
+        &self,
+        now_ns: impl FnOnce() -> i64,
+    ) -> Result<(), IoError> {
         let mut c = self.connection.begin();
         let values: Vec<(Vec<u8>, Vec<u8>)> = redis::cmd("HGETALL")
             .arg(ENDED)
             .query_async(&mut c)
             .await
             .map_err(|error| self.store_error(error))?;
-        let expiry = now_ns.saturating_sub(24 * 60 * 60 * 1_000_000_000);
+        // Like RedisStore.CleanEndedEgress, sample once after HGETALL so
+        // entries that expired during the read do not wait another 30 minutes.
+        let expiry = now_ns().saturating_sub(24 * 60 * 60 * 1_000_000_000);
         for (id, value) in values {
             let (room, ended) = parse_ended(&value)?;
             if ended < expiry {
