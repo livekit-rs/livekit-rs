@@ -38,6 +38,18 @@ fn update_report(slot: &mut Option<SenderInfo>, report: SenderInfo) {
 }
 
 impl Sources {
+    pub(crate) fn restart_frame_source(&mut self, ssrc: u32) {
+        // H26x frame events carry no source generation. Invalidate the
+        // matching clock before dispatching frames that reuse the same SSRC.
+        for (layer, source) in self.frame_ssrc.iter_mut().enumerate() {
+            if *source == Some(ssrc) {
+                *source = None;
+                self.frame_reports[layer] = None;
+                self.vp8_frame_source[layer] = None;
+            }
+        }
+    }
+
     pub fn engaged(&self, layer: usize) -> bool {
         self.encodings.get(layer).is_some_and(Option::is_some)
     }

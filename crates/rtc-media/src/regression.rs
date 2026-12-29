@@ -10517,12 +10517,12 @@ fn zero_ntp_cannot_unlock_a_simulcast_switch() {
 
 #[test]
 fn h264_rid_switch_waits_for_sender_reports() {
-    three_layer_srtp_quality_and_padding(str0m::format::Codec::H264, false, true, false, false);
+    three_layer_srtp_quality_and_padding(str0m::format::Codec::H264, false, true, true, false);
 }
 
 #[test]
 fn h265_rid_switch_waits_for_sender_reports() {
-    three_layer_srtp_quality_and_padding(str0m::format::Codec::H265, false, true, false, false);
+    three_layer_srtp_quality_and_padding(str0m::format::Codec::H265, false, true, true, false);
 }
 
 fn three_layer_srtp_quality_and_padding(
@@ -11313,7 +11313,11 @@ fn three_layer_srtp_quality_and_padding(
                                 sequence,
                                 index * 1000,
                                 now,
-                                vec![0x10, 0, 0, 0x9d, 1, 0x2a],
+                                if codec == str0m::format::Codec::Vp8 {
+                                    vec![0x10, 0, 0, 0x9d, 1, 0x2a]
+                                } else {
+                                    rid_frame(0, false)
+                                },
                             )
                             .marker(true),
                         );
@@ -11375,6 +11379,15 @@ fn three_layer_srtp_quality_and_padding(
                                         assert_eq!(down.reference_state(), (None, [false; 3]));
                                         assert_eq!((down.current, down.target), (-1, -1));
                                         assert!(down.last_pt.is_none());
+                                        let sources = &engine.ups.get(original_up).unwrap().one_dd;
+                                        assert!(
+                                            sources.get_report(0).is_none(),
+                                            "restarted LOW retained its clock"
+                                        );
+                                        assert!(
+                                            sources.get_report(2).is_some(),
+                                            "unaffected HIGH lost its clock"
+                                        );
                                         restarted = true;
                                     }
                                 }

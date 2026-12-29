@@ -110,6 +110,7 @@ impl MediaEngine {
                 {
                     let subscribers = {
                         let up = self.ups.get_mut(ui).unwrap();
+                        up.one_dd.restart_frame_source(snapshot.ssrc);
                         up.detected_source_restart(&self.audio_params, now);
                         up.subscribers.clone()
                     };
