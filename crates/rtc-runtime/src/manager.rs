@@ -1642,8 +1642,8 @@ impl RoomManager {
             .process_stats
             .record_rtc_canceled(count, sdk, warp);
     }
-    pub fn record_signal_connected(&self) {
-        self.inner.process_stats.record_signal_connected();
+    pub fn record_signal_connected(&self, protocol: Option<i32>, ms: u64) {
+        self.inner.process_stats.record_signal_connected(protocol, ms);
     }
     pub fn record_signal_validation_failed(&self, server_error: bool) {
         self.inner

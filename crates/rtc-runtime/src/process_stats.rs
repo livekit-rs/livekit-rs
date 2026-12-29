@@ -25,12 +25,10 @@ impl ProcessStats {
             .entry((sdk, warp))
             .or_default() += count;
     }
-    pub(crate) fn record_signal_connected(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .lifecycle
-            .participant_signal_connected += 1;
+    pub(crate) fn record_signal_connected(&self, protocol: Option<i32>, ms: u64) {
+        let mut stats = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        stats.lifecycle.participant_signal_connected += 1;
+        stats.join_latency.entry(protocol).or_default().observe(ms);
     }
     pub(crate) fn record_signal_validation_failed(&self, server_error: bool) {
         let mut stats = self.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -187,8 +185,8 @@ mod nack_direction_tests {
     #[test]
     fn signal_join_counts_are_independent_and_survive_room_reporters() {
         let process = ProcessStats::default();
-        process.record_signal_connected();
-        process.record_signal_connected();
+        process.record_signal_connected(Some(17), 10);
+        process.record_signal_connected(Some(17), 10);
         process.record_signal_validation_failed(false);
         process.record_signal_validation_failed(true);
         process.record_signal_failed();
@@ -212,7 +210,7 @@ mod nack_direction_tests {
                 let process = process.clone();
                 std::thread::spawn(move || {
                     for _ in 0..100 {
-                        process.record_signal_connected();
+                        process.record_signal_connected(Some(17), 10);
                         process.record_signal_validation_failed(false);
                         process.record_signal_validation_failed(true);
                         process.record_signal_failed();

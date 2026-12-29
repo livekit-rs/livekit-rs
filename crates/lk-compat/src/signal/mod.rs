@@ -277,6 +277,36 @@ pub(crate) fn check_owner_profile_sizes(
     Err(message)
 }
 
+struct JoinTimer {
+    started: std::time::Instant,
+    protocol: Option<i32>,
+}
+
+impl JoinTimer {
+    fn new(started: std::time::Instant, protocol: i32) -> Self {
+        Self {
+            started,
+            protocol: (0..lk_protocol::CURRENT_PROTOCOL + 32)
+                .contains(&protocol)
+                .then_some(protocol),
+        }
+    }
+
+    fn finish(self, manager: &rtc_runtime::RoomManager) {
+        manager.record_signal_connected(self.protocol, self.started.elapsed().as_millis() as u64);
+    }
+}
+
+#[test]
+fn join_latency_bounds_client_protocol_labels() {
+    let label = |v| JoinTimer::new(std::time::Instant::now(), v).protocol;
+    assert_eq!(label(-1), None);
+    assert_eq!(label(0), Some(0));
+    assert_eq!(label(51), Some(51));
+    assert_eq!(label(52), None);
+    assert_eq!(label(i32::MAX), None);
+}
+
 async fn connect(
     state: AppState,
     remote: SocketAddr,
@@ -285,6 +315,7 @@ async fn connect(
     ws: Ws,
     v1: bool,
 ) -> Response {
+    let started_at = std::time::Instant::now();
     let received_ms = rtc_core::util::unix_ms();
     // rtcservice.go serve: non-WebSocket requests get a bare 404 before any
     // token or join parameter is inspected.
@@ -327,6 +358,7 @@ async fn connect(
         .livekit_rtc_reserved_bits();
 
     let client = params.client.clone();
+    let timer = JoinTimer::new(started_at, client.protocol);
     let grants = params.grants.clone();
     let started = start::retry_start(state.signal_connect_attempts, |_, budget| {
         start::attempt(&state, params.clone(), &wire, budget)
@@ -337,20 +369,20 @@ async fn connect(
     }
     let (handle, first) = match started {
         Ok(None) => {
-            return ws.on_upgrade(move |socket| send_empty_initial(socket, state.manager.clone()));
+            return ws.on_upgrade(move |socket| send_empty_initial(socket, state.manager.clone(), timer));
         }
         Ok(Some(start::Started::Remote(remote, first))) => {
             return ws.on_upgrade(move |socket| {
                 remote::run(
                     socket, remote, first, client, state.manager.clone(),
-                    state.config.limits.signal_message_size_limit,
+                    state.config.limits.signal_message_size_limit, timer,
                 )
             });
         }
         Ok(Some(start::Started::Local(handle, first))) => (handle, *first),
         Ok(Some(start::Started::StateMismatch)) => {
             return ws
-                .on_upgrade(move |socket| send_only_leave(socket, client, state.manager.clone()));
+                .on_upgrade(move |socket| send_only_leave(socket, client, state.manager.clone(), timer));
         }
         // Upstream never sees the media node's cap verdict as an error: the signal
         // client returns a nil error whatever the node decides
@@ -392,7 +424,7 @@ async fn connect(
         client: handle.client.clone(),
         cache,
     };
-    ws.on_upgrade(move |socket| session::run(socket, handle, first, ctx))
+    ws.on_upgrade(move |socket| session::run(socket, handle, first, ctx, timer))
 }
 
 /// Fixed nonpositive StartSession loop has no initial response or session.
@@ -401,12 +433,13 @@ async fn connect(
 async fn send_empty_initial(
     mut socket: axum::extract::ws::WebSocket,
     manager: rtc_runtime::RoomManager,
+    timer: JoinTimer,
 ) {
     if session::send(&manager, &mut socket, Message::Binary(Vec::new().into()))
         .await
         .is_ok()
     {
-        manager.record_signal_connected();
+        timer.finish(&manager);
     }
     if session::send(
         &manager,
@@ -437,6 +470,7 @@ async fn send_only_leave(
     mut socket: axum::extract::ws::WebSocket,
     client: ClientMeta,
     manager: rtc_runtime::RoomManager,
+    timer: JoinTimer,
 ) {
     let mut cache = RequestCache::default();
     let ev = SignalEvent::Leave {
@@ -452,7 +486,7 @@ async fn send_only_leave(
         .await
         .is_ok()
     {
-        manager.record_signal_connected();
+        timer.finish(&manager);
     }
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
@@ -747,6 +781,7 @@ mod signal_http_integration_tests {
         let stats = state.manager.node_stats();
         assert_eq!(stats.participant_signal_failed, 1);
         assert_eq!(stats.lifecycle.participant_signal_connected, 1);
+        assert_eq!(stats.join_latency[&Some(15)].count, 1);
         assert_eq!(stats.lifecycle.participant_rtc_init, 4);
         assert_eq!(stats.participant_signal_validation_failed, 0);
         assert_eq!(stats.participant_signal_validation_server_failed, 0);

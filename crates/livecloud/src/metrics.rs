@@ -200,6 +200,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_subscribe_outcomes(&mut out, &st.node_id, &s.lifecycle);
     append_packet_trailer(&mut out, &st.node_id, &s);
     append_participant_join(&mut out, &st.node_id, &s);
+    append_join_latency(&mut out, &st.node_id, &s);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
     append_twirp(&mut out, &st.node_id, &st.twirp.snapshot());
     (
@@ -233,6 +234,50 @@ fn append_room_included(out: &mut String, node_id: &str, included: u32) {
     out.push_str(&format!(
         "# HELP livekit_room_included_total Number of active rooms whose name does not match prometheus.room_exclude_regex\n# TYPE livekit_room_included_total gauge\nlivekit_room_included_total{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {included}\n# EOF\n"
     ));
+}
+
+fn append_join_latency(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {
+    if s.join_latency.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let name = "livekit_session_join_latency_ms";
+    out.push_str(&format!("# HELP {name} \n# TYPE {name} histogram\n"));
+    let node_id = escape(node_id);
+    for (version, h) in &s.join_latency {
+        let protocol = version.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+        let labels = format!(
+            "node_id=\"{node_id}\",node_type=\"SERVER\",protocol_version=\"{protocol}\""
+        );
+        for (bound, count) in rtc_runtime::api::JOIN_LATENCY_MS.iter().zip(h.buckets) {
+            out.push_str(&format!("{name}_bucket{{{labels},le=\"{bound}\"}} {count}\n"));
+        }
+        out.push_str(&format!(
+            "{name}_bucket{{{labels},le=\"+Inf\"}} {}\n{name}_sum{{{labels}}} {}\n{name}_count{{{labels}}} {}\n",
+            h.count, h.sum_ms, h.count
+        ));
+    }
+    out.push_str("# EOF\n");
+}
+
+#[test]
+fn join_latency_is_lazy_cumulative_and_includes_overflow() {
+    let mut stats = rtc_runtime::api::NodeStats::default();
+    let mut out = String::from("# EOF\n");
+    append_join_latency(&mut out, "node", &stats);
+    assert_eq!(out, "# EOF\n");
+    let h = stats.join_latency.entry(None).or_default();
+    for ms in [10, 16, 10001] {
+        h.observe(ms);
+    }
+    append_join_latency(&mut out, "node", &stats);
+    assert!(out.contains("protocol_version=\"unknown\",le=\"10\"} 1\n"));
+    assert!(out.contains("le=\"16.37893706954064\"} 2\n"));
+    assert!(out.contains("le=\"+Inf\"} 3\n"));
+    assert!(out.contains("} 10027\n"));
+    assert_eq!(out.matches("# EOF").count(), 1);
 }
 
 fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {

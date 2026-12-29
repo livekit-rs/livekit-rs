@@ -15,6 +15,7 @@ pub(super) async fn run(
     client: rtc_core::session::ClientMeta,
     manager: rtc_runtime::RoomManager,
     limit: Option<usize>,
+    timer: super::JoinTimer,
 ) {
     let (mut tx, mut rx) = socket.split();
     let mut json = false;
@@ -30,7 +31,7 @@ pub(super) async fn run(
     ) {
         return;
     }
-    manager.record_signal_connected();
+    timer.finish(&manager);
     loop {
         tokio::select! {
             output=session.incoming.recv()=>{

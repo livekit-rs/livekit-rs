@@ -303,11 +303,12 @@ impl SessionCtx {
 
 /// Drive one upgraded socket until either side ends. `first` is the session's
 /// first output (Join, Reconnect or Leave), already received before upgrading.
-pub async fn run(
+pub(super) async fn run(
     socket: WebSocket,
     mut handle: SessionHandle,
     first: SessionOutput,
     mut ctx: SessionCtx,
+    timer: super::JoinTimer,
 ) {
     let manager = ctx.state.manager.clone();
     let sid = handle.participant_sid.clone();
@@ -351,7 +352,7 @@ pub async fn run(
                 if send(&manager, &mut tx, frame).await.is_err() {
                     return;
                 }
-                manager.record_signal_connected();
+                timer.finish(&manager);
             }
         }
         SessionOutput::Close => closing = true,

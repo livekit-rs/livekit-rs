@@ -173,9 +173,46 @@ pub struct ParticipantUpdate {
     pub permission: Option<ParticipantPermission>,
 }
 
+/// Go prometheus.ExponentialBucketsRange(10, 10000, 15), including wire precision.
+pub const JOIN_LATENCY_MS: [f64; 15] = [
+    10.0,
+    16.37893706954064,
+    26.826957952797258,
+    43.93970560760792,
+    71.96856730011521,
+    117.87686347935875,
+    193.06977288832508,
+    316.227766016838,
+    517.9474679231213,
+    848.3428982440723,
+    1389.4954943731382,
+    2275.8459260747895,
+    3727.5937203149415,
+    6105.402296585331,
+    10000.000000000004,
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct JoinLatency {
+    pub buckets: [u64; JOIN_LATENCY_MS.len()],
+    pub count: u64,
+    pub sum_ms: u64,
+}
+
+impl JoinLatency {
+    pub fn observe(&mut self, ms: u64) {
+        self.count += 1;
+        self.sum_ms += ms;
+        for (count, bound) in self.buckets.iter_mut().zip(JOIN_LATENCY_MS) {
+            *count += u64::from(ms as f64 <= bound);
+        }
+    }
+}
+
 /// Node-level counters for health, `list-nodes` and metrics.
 #[derive(Clone, Debug, Default)]
 pub struct NodeStats {
+    pub join_latency: std::collections::BTreeMap<Option<i32>, JoinLatency>,
     pub forward_stats: rtc_core::forward_stats::ForwardStatsSnapshot,
     pub lifecycle: rtc_core::room::LifecycleCounters,
     pub participant_signal_validation_failed: u64,
