@@ -165,6 +165,7 @@ pub(crate) struct Session {
     enable_twcc_feedback: bool,
     send_transport_cc: bool,
     pub(crate) send_abs_time: bool,
+    pub(crate) twcc_send_clock: Option<fn() -> Instant>,
     pub(crate) abs_send_time_clock: Option<fn() -> Instant>,
     rtp_output_started: bool,
     remote_feedback_enabled: bool,
@@ -250,6 +251,16 @@ fn first_rrtr_stamp(mut blocks: &[u8]) -> Option<u32> {
     None
 }
 
+// Sample once per packet for the send history, probe meters and idle timer.
+// Reuse AST when present so both extensions refer to the same transmission.
+fn bwe_send_time(ext: &ExtensionValues, clock: Option<fn() -> Instant>, now: Instant) -> Instant {
+    match (ext.abs_send_time, ext.transport_cc, clock) {
+        (Some(at), _, _) => at,
+        (_, Some(_), Some(read)) => read(),
+        _ => now,
+    }
+}
+
 impl Session {
     pub fn new(config: &RtcConfig) -> Self {
         let mut id = SessionId::new();
@@ -315,6 +326,7 @@ impl Session {
             enable_twcc_feedback: false,
             send_transport_cc: true,
             send_abs_time: true,
+            twcc_send_clock: None,
             abs_send_time_clock: None,
             rtp_output_started: false,
             remote_feedback_enabled: false,
@@ -2402,12 +2414,12 @@ impl Session {
         self.rtp_output_started = true;
         // The pacer observes the packet at serialization. A queued input
         // can predate this send by an entire probe interval.
-        let sent_at = header.ext_vals.abs_send_time.unwrap_or(now);
+        let sent_at = bwe_send_time(&header.ext_vals, self.twcc_send_clock, now);
         if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
             self.last_bwe_output = Some(sent_at);
         }
         let sent = crate::SendSidePacket {
-            at: now,
+            at: sent_at,
             sequence: header.sequence_number,
             ssrc: *header.ssrc,
             header_bytes: header.header_len,
@@ -2571,13 +2583,13 @@ impl Session {
                 raw_packets.push_back(Box::new(RawPacket::RtpTx(header.clone(), wire.clone())));
             }
             self.rtp_output_started = true;
-            let sent_at = header.ext_vals.abs_send_time.unwrap_or(now);
+            let sent_at = bwe_send_time(&header.ext_vals, self.twcc_send_clock, now);
             if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
                 self.last_bwe_output = Some(sent_at);
             }
             if let Some(observer) = &mut self.send_side_observer {
                 observer.push(crate::SendSideFeedback::Sent(crate::SendSidePacket {
-                    at: now,
+                    at: sent_at,
                     sequence: header.sequence_number,
                     ssrc: *ssrc,
                     header_bytes: header.header_len,

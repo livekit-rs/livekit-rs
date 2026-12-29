@@ -241,7 +241,8 @@ impl MediaEngine {
         self.with_allocator_estimate_clock(clock)
     }
 
-    /// Timestamp each accepted allocator estimate when draining queued packets.
+    /// Timestamp allocator estimates and outgoing TWCC records while draining queued packets.
+    /// Configure before creating transports so their send observers use this clock.
     /// By default the engine uses the supplied event time for deterministic replay.
     pub fn with_allocator_estimate_clock(mut self, clock: fn() -> Instant) -> Self {
         self.allocator_estimate_clock = Some(clock);
@@ -630,6 +631,13 @@ impl MediaEngine {
         // The server's ProbeController owns actual-demand sustained discovery.
         // Keep GCC/TWCC/media pacing, but do not run a second short-train policy.
         rtc.bwe().set_automatic_probing(false);
+        if sending && mode != rtc_core::config::FeedbackMode::ReceiverEstimate {
+            // A single-PC session may negotiate both AST and TWCC. Stamp AST
+            // on the same clock so the observer can reuse that exact sample.
+            let mut api = rtc.direct_api();
+            api.set_abs_send_time_clock(self.allocator_estimate_clock);
+            api.set_twcc_send_clock(self.allocator_estimate_clock);
+        }
         if sending && mode != rtc_core::config::FeedbackMode::NativeSendSide {
             // Single-PC negotiates the union of receive and send extensions.
             // Select one outgoing timing source for the Pion feedback modes.

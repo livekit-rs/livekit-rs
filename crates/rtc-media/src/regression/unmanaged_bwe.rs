@@ -17,6 +17,10 @@ fn fixture(
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
     let mut engine = engine(start);
+    if native && !probe && !disable {
+        // Simulate a room draining old inputs well after their receive timestamps.
+        engine = engine.with_allocator_estimate_clock(|| Instant::now() + Duration::from_secs(5));
+    }
     engine.cfg.rtc.congestion_control.use_send_side_bwe = native;
     engine
         .cfg
@@ -568,6 +572,14 @@ fn controlled_consumer(native: bool, probe: bool) {
             assert!(share.header.ext_vals.transport_cc.is_none());
         } else if native {
             assert!(share.header.ext_vals.transport_cc.is_some());
+            if !probe {
+                let mut api = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+                let last = api.last_bwe_output().unwrap();
+                assert!(last >= start + Duration::from_secs(5));
+                let stats = api.remote_feedback_stats();
+                let share_stats = stats.iter().find(|s| s.mid == share_mid).unwrap();
+                assert_eq!(share_stats.last_output_at, Some(last));
+            }
         } else {
             assert!(share.header.ext_vals.abs_send_time.is_some());
         }

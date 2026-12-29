@@ -59,6 +59,12 @@ impl<'a> DirectApi<'a> {
         self.rtc.session.abs_send_time_clock = clock;
     }
 
+    /// Timestamp outgoing TWCC observations at serialization, independently of
+    /// pacing deadlines and incoming packet times. Defaults to the input clock.
+    pub fn set_twcc_send_clock(&mut self, clock: Option<fn() -> std::time::Instant>) {
+        self.rtc.session.twcc_send_clock = clock;
+    }
+
     /// Suppress outgoing transport sequence insertion only. Receiving TWCC,
     /// generating receiver feedback and negotiated SDP maps are unchanged.
     /// Defaults to true; the native BWE path must retain true.
