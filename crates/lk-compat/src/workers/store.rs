@@ -480,6 +480,9 @@ impl IoStore {
         if id.is_empty() {
             return Err(IoError::ordinary("Missing IngressId"));
         }
+        // Match Go storeIngressState: encode once outside the WATCH window,
+        // including when a concurrent writer forces a transaction retry.
+        let raw = value.encode();
         let key = format!("{INGRESS_STATE}{id}");
         for _ in 0..INGRESS_ATTEMPTS {
             let mut c = self.transaction_connection(&key).await?;
@@ -505,7 +508,7 @@ impl IoStore {
                 .atomic()
                 .cmd("SET")
                 .arg(&key)
-                .arg(value.encode())
+                .arg(&raw)
                 .query_async(&mut c)
                 .await
                 .map_err(|error| self.store_error(error))?;
