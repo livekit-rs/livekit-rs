@@ -456,6 +456,9 @@ fn check_mute_packets(
     let mut muted = false;
     let mut reenabled = false;
     let mut resumed = false;
+    let mut last_audio = None;
+    let audio_end = !video && !startup;
+    let expected_frames = expected_frames + usize::from(!video);
     let mut timestamps = vec![];
     let step = if video { 3000 } else if output < 10 { 160 } else { 960 };
     for tick in 0..620u64 {
@@ -538,6 +541,9 @@ fn check_mute_packets(
                                 assert_eq!(payload[0] & 0x1f, if output == 108 { 0x18 } else { 0x10 });
                             } else {
                                 assert_eq!(payload.as_slice(), silence);
+                                if audio_end && timestamps.is_empty() {
+                                    assert_eq!(Some(header.timestamp), last_audio);
+                                }
                             }
                             timestamps.push(header.timestamp);
                         } else {
@@ -545,6 +551,7 @@ fn check_mute_packets(
                                 timestamps.is_empty() || reenabled,
                                 "audio escaped after the mute took effect"
                             );
+                            last_audio = Some(header.timestamp);
                             resumed |= reenabled;
                             sent += 1;
                         }
@@ -685,13 +692,16 @@ fn check_mute_packets(
     if unsubscribe {
         assert!(!engine.down_by_key.contains_key(&("PA_test".into(), track)));
     }
+    if audio_end {
+        timestamps.remove(0);
+    }
     let gaps: Vec<_> = timestamps.windows(2).map(|p| p[1].wrapping_sub(p[0])).collect();
     if video && fragment.is_none() && expected_frames > 0 {
         // 10 ms polling rounds the 33 ms timer to 40 ms (3600 ticks).
         // The first blank starts 301 ticks ahead of the sender schedule.
         assert_eq!(gaps, [3299, 3600, 3600, 3600, 3600]);
     } else {
-        assert_eq!(gaps, vec![step as u32 + 1; expected_frames.saturating_sub(1)]);
+        assert_eq!(gaps, vec![step as u32 + 1; timestamps.len().saturating_sub(1)]);
     }
 }
 

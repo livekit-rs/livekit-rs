@@ -1850,8 +1850,33 @@ impl MediaEngine {
             payload = blank(true);
         }
         append_trailer(&mut payload);
+        // Go GetSnTsForBlankFrames closes an unmarked audio packet too.
+        // This extra packet shares the old timestamp and does not consume
+        // one of the timed silence frames.
+        if !startup && !d.is_video()
+            && let Some(time) = stream.unfinished_frame_timestamp()
+        {
+            let seq = stream.next_seq_no();
+            stream.write_rtp(
+                str0m::rtp::RtpWrite::new(wire_pt, seq, time, now, payload.clone())
+                    .decoder_flush()
+                    .marker(true),
+            );
+        }
         let rtp_time = match d.synth_time(interval, now, startup) {
             Some(time) => time,
+            None if startup && !d.is_video() => {
+                // maybeStart seeds the munger without a marker. Close that
+                // boundary at the seed timestamp before the first 20 ms step.
+                let seed = d.startup_time(params.spec().clock_rate, now);
+                let seq = stream.next_startup_seq_no();
+                stream.write_rtp(
+                    str0m::rtp::RtpWrite::new(wire_pt, seq, seed.numer() as u32, now, payload.clone())
+                        .startup_silence()
+                        .marker(true),
+                );
+                d.synth_time(interval, now, true).expect("seeded audio clock")
+            }
             None if startup => d.startup_time(params.spec().clock_rate, now),
             None => return,
         };
