@@ -604,6 +604,20 @@ impl DownTrack {
         } else {
             0
         };
+        // Simulcast.Select locks a keyframe at or above the requested
+        // quality. Per-packet tracker refresh must not turn that temporary
+        // overshoot into another upgrade while the locked RID is usable.
+        if !svc
+            && max >= 0
+            && self.current == self.target
+            && self.current > self.max_spatial
+            && self.current <= self.alloc_cap
+            && t > self.current
+            && available[self.current as usize]
+            && configured[self.current as usize]
+        {
+            return false;
+        }
         if t == self.target {
             return false;
         }
@@ -641,7 +655,10 @@ impl DownTrack {
     }
 
     fn commit_simulcast_layer(&mut self, layer: i32) {
-        if self.current > self.max_spatial && layer == self.max_spatial {
+        // A lower request already in flight must keep its PLI destination.
+        if (self.target > layer && layer >= self.max_spatial)
+            || (self.current > self.max_spatial && layer == self.max_spatial)
+        {
             self.target = layer;
         }
         self.current = layer;
@@ -2483,6 +2500,22 @@ mod tests {
             assert_eq!(d.on_frame(2, true, now), Forward::Drop);
             assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: true });
         }
+    }
+
+    #[test]
+    fn simulcast_overshoot_locks_first_usable_rid_until_low_returns() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 0;
+        let active = [false, true, true];
+        d.refresh_target(active, [true; 3]);
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: true });
+        d.refresh_target(active, [true; 3]);
+        assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+        assert_eq!((d.current, d.target), (1, 1));
+        assert!(!d.wants_keyframe());
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
+        assert_eq!((d.current, d.target), (0, 0));
     }
 
     #[test]
