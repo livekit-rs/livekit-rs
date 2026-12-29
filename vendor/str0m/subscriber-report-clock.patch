@@ -1,0 +1,35 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1494,2 +1494,11 @@
+         self.session.downtrack_dlrr = enabled;
++    }
++
++    /// Override outgoing audio and video SR cadence without changing receiver reports.
++    pub fn set_sender_report_interval(&mut self, interval: std::time::Duration) {
++        assert!(!interval.is_zero());
++        self.session.streams.sender_intervals = Some(crate::config_mod::RtcpReportIntervals {
++            audio: interval,
++            video: interval,
++        });
+     }
+--- a/src/streams/mod.rs
++++ b/src/streams/mod.rs
+@@ -184,2 +184,3 @@
+     mtu_warn: usize,
++    pub(crate) sender_intervals: Option<RtcpReportIntervals>,
+     pause_threshold: Duration,
+@@ -234,2 +235,3 @@
+             mtu_warn,
++            sender_intervals: None,
+             pause_threshold,
+@@ -489,3 +491,4 @@
+             .map(|s| s.receiver_report_at(i));
+-        let s = self.streams_tx.values().map(|s| s.sender_report_at(i));
++        let tx = self.sender_intervals.unwrap_or(i);
++        let s = self.streams_tx.values().map(|s| s.sender_report_at(tx));
+         r.chain(s).min()
+@@ -547,3 +550,3 @@
+         for stream in self.streams_tx.values() {
+-            if stream.need_sr(now, intervals) {
++            if stream.need_sr(now, self.sender_intervals.unwrap_or(intervals)) {
+                 self.mids_to_report.push(stream.mid());

@@ -1494,6 +1494,15 @@ impl Rtc {
         self.session.downtrack_dlrr = enabled;
     }
 
+    /// Override outgoing audio and video SR cadence without changing receiver reports.
+    pub fn set_sender_report_interval(&mut self, interval: std::time::Duration) {
+        assert!(!interval.is_zero());
+        self.session.streams.sender_intervals = Some(crate::config_mod::RtcpReportIntervals {
+            audio: interval,
+            video: interval,
+        });
+    }
+
     /// Require the FIR's common media SSRC to match a target in its FCI.
     ///
     /// Disabled by default. Enable this for applications that use LiveKit's
