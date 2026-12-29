@@ -376,19 +376,16 @@ impl DownTrack {
 
     /// Keep subscription intent while retiring all state tied to the old RTP sender.
     pub(crate) fn replace_sender(&mut self, target: usize, up: &UpTrack, now: Instant) {
-        let mut replacement = Self::new(
-            self.spec.clone(),
-            up.kind,
-            target,
-            up.spec.encrypted,
-            &up.mime,
-            now,
-        );
+        // setSubscribedTrack restores the latest request immediately. The
+        // debounce timer belonged to the retired sender.
+        self.apply_pending_settings();
+        let mut spec = self.spec.clone();
+        spec.settings = self.settings.clone();
+        let mut replacement = Self::new(spec, up.kind, target, up.spec.encrypted, &up.mime, now);
         replacement.settings = self.settings.clone();
-        replacement.pending_settings = self.pending_settings.take();
-        // Go keeps the DownTrack across a rebind, so the subscriber's protection
-        // choice (`pkg/sfu/downtrack_fec.go:226-232`) survives it too.
-        replacement.fec_protection = self.fec_protection;
+        if replacement.settings.fec.is_none() {
+            replacement.fec_protection = self.fec_protection;
+        }
         replacement.vp8_ids = self.vp8_ids;
         replacement.pub_muted = up.muted;
         replacement.apply_settings_layers(up);

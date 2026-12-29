@@ -1262,6 +1262,14 @@ impl MediaEngine {
             };
             stream.set_rtx_budget(budget.max_ratio, budget.burst_bytes);
         }
+        // SubscribedTrack.Bound uses the latest video settings, including a
+        // request still in debounce. Adaptive clients need a visible first
+        // frame to trigger their next viewport update.
+        let mut refresh = d.is_video() && d.apply_pending_settings();
+        if d.is_video() && d.spec.adaptive_stream && d.settings.disabled {
+            d.settings.disabled = false;
+            refresh = true;
+        }
         d.bound_emitted = true;
         let up = d.up;
         self.subscribed_kinds.observe(d.kind);
@@ -1272,7 +1280,11 @@ impl MediaEngine {
         });
         self.bind_receiver_report_source(di);
         self.bind_fec_send_track(di);
-        self.update_dynacast(up, now);
+        if refresh {
+            self.on_settings_applied(di, now);
+        } else {
+            self.update_dynacast(up, now);
+        }
     }
 
     /// Go: `bindFEC` for the track's transceiver (`pkg/sfu/downtrack_fec.go:29-52`), which runs on

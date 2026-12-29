@@ -1978,6 +1978,10 @@ fn codec_regression_respects_negotiated_subscriber_switch_capability() {
         down.transport = Some(tid);
         down.mid = Some(mid);
         down.negotiated = true;
+        let mut pending = down.settings.clone();
+        pending.disabled = true;
+        pending.fec = Some(rtc_core::model::FecProtection { mode: 2, level: 3 });
+        assert!(!down.update_settings(pending, now));
         engine.down_by_mid.insert((tid, mid), di);
 
         assert!(engine.codec_receiver_started(target, "video/vp9", now));
@@ -1985,6 +1989,11 @@ fn codec_regression_respects_negotiated_subscriber_switch_capability() {
         assert_eq!(down.up, target);
         assert!(!engine.ups.get(source).unwrap().subscribers.contains(&di));
         assert!(engine.ups.get(target).unwrap().subscribers.contains(&di));
+        assert_eq!(down.sub_muted, renegotiate);
+        assert_eq!(down.settings_deadline().is_none(), renegotiate);
+        if renegotiate {
+            assert_eq!(down.fec_protection.factor, 89);
+        }
         assert_eq!(down.negotiated, !renegotiate);
         assert_eq!(engine.down_by_mid.contains_key(&(tid, mid)), !renegotiate);
         let transport = &engine.transports[&tid];

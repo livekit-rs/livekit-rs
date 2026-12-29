@@ -2857,6 +2857,38 @@ fn video_bind_fixture(
     connected_first: bool,
     after_bind: impl FnOnce(&mut MediaEngine, usize),
 ) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
+    video_bind_with_settings(start, connected_first, |_, _| {}, after_bind)
+}
+
+#[test]
+fn adaptive_video_bind_applies_latest_settings_and_restores_visibility() {
+    let now = Instant::now();
+    video_bind_with_settings(
+        now,
+        false,
+        |engine, di| {
+            let down = engine.downs.get_mut(di).unwrap();
+            down.spec.adaptive_stream = true;
+            let mut settings = down.settings.clone();
+            settings.disabled = true;
+            settings.fps = 15;
+            assert!(!down.update_settings(settings, now));
+        },
+        |engine, di| {
+            let down = engine.downs.get(di).unwrap();
+            assert_eq!(down.settings.fps, 15);
+            assert!(!down.settings.disabled && !down.sub_muted);
+            assert!(down.settings_deadline().is_none());
+        },
+    );
+}
+
+fn video_bind_with_settings(
+    start: Instant,
+    connected_first: bool,
+    before_bind: impl FnOnce(&mut MediaEngine, usize),
+    after_bind: impl FnOnce(&mut MediaEngine, usize),
+) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
     let mut engine = engine(start);
@@ -2914,6 +2946,8 @@ fn video_bind_fixture(
         },
         start,
     );
+    let di = engine.down_by_key[&("PA_test".into(), sid)];
+    before_bind(&mut engine, di);
     if connected_first {
         engine.handle_event(tid, str0m::Event::Connected, start);
         assert_eq!(engine.io.plis, 0);
@@ -2921,7 +2955,6 @@ fn video_bind_fixture(
     offer(&mut engine, &mut peer, tid, start, |change| {
         change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
     });
-    let di = engine.down_by_key[&("PA_test".into(), sid)];
     assert!(
         engine.downs.get(di).unwrap().negotiated,
         "real SDP negotiated downtrack"
