@@ -1475,6 +1475,25 @@ impl UpTrack {
     /// rates it counted, the packet tracker reports each temporal cell accumulated with
     /// the lower ones, and the subscriber ceiling is *not* applied here — Go clamps the
     /// search, not the measurement (`forwarder.go:1137`, `:2524-2545`).
+    // Go getLayeredBitrateLocked reads rates only from active trackers.
+    // Mask a copy so a restarted layer can reuse its last completed window.
+    pub(crate) fn active_bitrates(
+        &self,
+        mut rates: [[u64; 4]; 3],
+        available: [bool; 3],
+    ) -> [[u64; 4]; 3] {
+        // DD reports already apply the decode target mask. Without a tracker
+        // the completed bitrate window is the only source of measured rates.
+        if (self.packet_tracked && self.packet_tracking_eligible()) || self.frame_tracking_eligible() {
+            for (row, active) in rates.iter_mut().zip(available) {
+                if !active {
+                    *row = [0; 4];
+                }
+            }
+        }
+        rates
+    }
+
     pub(crate) fn bitrate_observation(&self) -> crate::allocator::LayerBitrateObservation {
         let dd_active_layers = self
             .tracks_vp9_dd_activity()

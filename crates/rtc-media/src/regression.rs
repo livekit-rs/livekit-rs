@@ -4235,6 +4235,35 @@ fn check_paused_media_probe(hide: bool) {
 }
 
 #[test]
+fn allocation_refresh_masks_stopped_tracker_until_same_epoch_resume() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let ui = e.downs.get(di).unwrap().up;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 62_500, now);
+    let at = now + Duration::from_secs(1);
+    up.advance_bitrate_reports(at);
+    up.observe_layer_count(0, 1, at);
+    assert!(up.layer_available(0, at));
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.bw_override_bps = 700_000;
+    e.allocate_transport(tid, at);
+    assert_eq!(e.transports[&tid].allocated_bps, 500_000);
+
+    let up = e.ups.get_mut(ui).unwrap();
+    up.reset_stream_trackers();
+    assert!(!up.layer_available(0, at));
+    e.allocate_transport(tid, at);
+    assert_eq!(e.transports[&tid].allocated_bps, 0);
+
+    let resume = at + Duration::from_millis(10);
+    e.ups.get_mut(ui).unwrap().observe_layer_count(0, 2, resume);
+    e.allocate_transport(tid, resume);
+    assert_eq!(e.transports[&tid].allocated_bps, 500_000);
+}
+
+#[test]
 fn allocation_refresh_rebuilds_paused_grant_when_capacity_returns() {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);

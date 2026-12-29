@@ -2102,7 +2102,7 @@ impl MediaEngine {
             if !up.advance_bitrate_reports(now) {
                 continue;
             }
-            let rates = up.bitrate_observation().bitrates;
+            let rates = up.active_bitrates(up.bitrate_observation().bitrates, up.available(now));
             for &di in &up.subscribers {
                 let Some(d) = self.downs.get(di) else { continue };
                 let Some(tid) = d.transport else { continue };
@@ -2786,7 +2786,7 @@ impl MediaEngine {
                         u.max_seen_temporal.filter(|_| {
                             obs.completed_at.iter().flatten().any(|at| *at <= now)
                         }),
-                        &obs.bitrates,
+                        &u.active_bitrates(obs.bitrates, available),
                         available,
                     ).map(|mut target| {
                         target.simulcast = u.is_simulcast();
