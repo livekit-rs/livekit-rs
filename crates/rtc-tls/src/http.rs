@@ -620,6 +620,24 @@ impl HttpsClient {
                 if location.bytes().any(|b| b.is_ascii_control()) {
                     return Err(HttpsError::Request("control byte in redirect URL".into()));
                 }
+                // net/url unescapes paths and fragments but preserves RawQuery.
+                // Validate before join can normalize away a malformed segment.
+                // A bad response Location is retryable by go-retryablehttp.
+                let (base, fragment) = location.split_once('#').unwrap_or((location, ""));
+                let path = base.split_once('?').map_or(base, |(path, _)| path);
+                for part in [path, fragment] {
+                    let mut bytes = part.bytes();
+                    while let Some(byte) = bytes.next() {
+                        if byte == b'%'
+                            && !(bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                                && bytes.next().is_some_and(|b| b.is_ascii_hexdigit()))
+                        {
+                            return Err(HttpsError::Transport(
+                                "invalid URL escape in redirect".into(),
+                            ));
+                        }
+                    }
+                }
                 let next = url
                     .join(location)
                     .map_err(|e| HttpsError::Request(e.to_string()))?;
@@ -750,6 +768,44 @@ mod tests {
         assert!(
             matches!(second, Err(HttpsError::Transport(ref detail)) if detail.contains("message head is too large"))
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_redirect_checks_escapes_outside_the_raw_query() {
+        let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+        for (location, valid) in [
+            ("/bad%2", false),
+            ("/ok?x=%zz", true),
+            ("/ok#%zz", false),
+            ("/ok%25", true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                for code in [307, 200] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = Vec::new();
+                    while !buf.ends_with(b"\r\n\r\n") {
+                        buf.push(stream.read_u8().await.unwrap());
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 {code} Test\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let result = client.post(&url, HeaderMap::new(), Bytes::new()).await;
+            if valid {
+                assert_eq!(result.unwrap().0, 200);
+                server.await.unwrap();
+            } else {
+                server.abort();
+                assert!(
+                    matches!(result, Err(HttpsError::Transport(ref msg)) if msg.contains("invalid URL escape")),
+                    "{location}: {result:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
