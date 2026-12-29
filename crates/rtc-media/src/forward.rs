@@ -1307,6 +1307,17 @@ impl MediaEngine {
                     .user_values
                     .get::<str0m::media::Vp8Forwarding>()
                     .map(|hint| d.vp8_forwarding(*hint));
+                // Same-layer and multi-spatial single-stream video already
+                // use the reference RTP clock (Go getRefLayerRTPTimestamp).
+                if resumed && is_video && (data.rid.is_none() || up.svc)
+                    && !up.one_dd_incomplete_sr()
+                {
+                    d.resume_packet_clock(
+                        data.time,
+                        Some(data.time.numer() as u32),
+                        data.network_time,
+                    );
+                }
                 let rtp_time = d.out_time(data.time, data.network_time);
                 let mut w = writer;
                 if is_video && !up.svc {

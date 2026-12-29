@@ -232,6 +232,7 @@ pub(crate) struct DownTrack {
     vp8_ids: Vp8Counters,
     // Input picture IDs are extended by the depacketizer and scoped to one source.
     vp8_source_ssrc: Option<u32>,
+    vp8_restart_pending: bool,
     vp8_dd: Vp8DdHistory,
     vp8_previous_picture: Option<u64>,
     vp8_exempt: std::collections::VecDeque<u64>,
@@ -348,6 +349,7 @@ impl DownTrack {
             vp8_temporal: 0,
             vp8_ids: Vp8Counters::default(),
             vp8_source_ssrc: None,
+            vp8_restart_pending: false,
             vp8_dd: Default::default(),
             vp8_previous_picture: None,
             vp8_exempt: Default::default(),
@@ -1066,6 +1068,9 @@ impl DownTrack {
             self.vp8_temporal = frame.layer_index;
         }
         if self.current != before || self.resync {
+            // A mapped RTP clock can commit before the descriptor is rewritten.
+            // Keep the codec switch pending until we actually translate its IDs.
+            self.vp8_restart_pending = true;
             self.vp8_previous_picture = None;
             self.vp8_exempt.clear();
         }
@@ -1190,7 +1195,7 @@ impl DownTrack {
         &mut self,
         mut hint: str0m::media::Vp8Forwarding,
     ) -> str0m::media::Vp8Forwarding {
-        let restart = self.resync;
+        let restart = std::mem::take(&mut self.vp8_restart_pending) || self.resync;
         let ids = &mut self.vp8_ids;
         if ids.picture.last.is_none() {
             ids.temporal = hint.temporal.is_some();
@@ -1877,6 +1882,45 @@ mod tests {
             );
         }
         assert_eq!(down.vp8_ids.picture.offset, 0);
+    }
+
+    #[test]
+    fn vp8_mapped_switch_keeps_subscriber_counters_continuous() {
+        let now = Instant::now();
+        let mut d = video(now);
+        let mut hint = str0m::media::Vp8Forwarding {
+            picture_id: Some(41),
+            tl0: Some(9),
+            key_index: Some(5),
+            ..Default::default()
+        };
+        d.vp8_forwarding(hint);
+        d.current = 0;
+        d.target = 1;
+        d.resync = false;
+        let frame = str0m::format::Vp8CodecExtra {
+            picture_id: Some(891),
+            tl0_picture_id: Some(88),
+            layer_index: 0,
+            sync: true,
+            discardable: false,
+            is_keyframe: true,
+        };
+        assert_eq!(
+            d.on_vp8_frame(1, frame, Some(12), false, 0, now),
+            Forward::Send { resumed: false }
+        );
+        d.commit_switch_clock(3000);
+        hint.picture_id = Some(891);
+        hint.tl0 = Some(88);
+        hint.key_index = Some(24);
+        let first = d.vp8_forwarding(hint);
+        assert_eq!(
+            (first.picture_id, first.tl0, first.key_index),
+            (Some(42), Some(10), Some(6))
+        );
+        hint.picture_id = Some(894);
+        assert_eq!(d.vp8_forwarding(hint).picture_id, Some(45));
     }
 
     #[test]
