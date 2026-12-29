@@ -164,6 +164,23 @@ fn check_first_rid_packet(duplicate: bool, marker: bool, late_bind: bool) {
 }
 
 fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: bool) {
+    let change = if late_bind { Change::Sibling } else { Change::Layer };
+    run_rid_packet(duplicate, marker, late_bind, padding, change);
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Layer,
+    Sibling,
+    Publication,
+}
+
+#[test]
+fn renaming_track_without_removing_rids_preserves_receiver_frame() {
+    run_rid_packet(false, false, false, false, Change::Publication);
+}
+
+fn run_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: bool, change: Change) {
     let start = Instant::now();
     let mut policy = f93_policy();
     policy.use_ice_lite = true;
@@ -649,18 +666,28 @@ fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: boo
         })
     );
     if !marker && !padding {
-        // Complete the pending f frame after two real SDP changes. Its first
-        // fragment is usable only if f remained negotiated throughout.
-        let changed = if late_bind {
-            offer_sdp.replace("a=rid:q ", "a=rid:h ").replace("send q;f", "send h;f")
-        } else {
-            offer_sdp.replace("a=rid:f ", "a=rid:h ").replace("send q;f", "send q;h")
+        // Pion replaces the receiver if any old RID disappears, but keeps it on an ID change.
+        let (changed, expected) = match change {
+            Change::Sibling => (
+                offer_sdp.replace("a=rid:q ", "a=rid:h ").replace("send q;f", "send h;f"),
+                ["h", "f"],
+            ),
+            Change::Layer => (
+                offer_sdp.replace("a=rid:f ", "a=rid:h ").replace("send q;f", "send q;h"),
+                ["q", "h"],
+            ),
+            Change::Publication => (offer_sdp.replace("c65-video", "replacement"), ["q", "f"]),
         };
         engine.on_remote_description(tid, SdpType::Offer, changed, 2, rebind_at);
-        let expected = if late_bind { ["h", "f"] } else { ["q", "h"] };
-        assert_eq!(engine.transports[&tid].remote_info[&mid].rids, expected);
+        let info = &engine.transports[&tid].remote_info[&mid];
+        assert_eq!(info.rids, expected);
+        if matches!(change, Change::Publication) {
+            assert_eq!(info.msid_track_id, "replacement");
+        }
         engine.on_remote_description(tid, SdpType::Offer, offer_sdp, 3, rebind_at);
-        assert_eq!(engine.transports[&tid].remote_info[&mid].rids, ["q", "f"]);
+        let info = &engine.transports[&tid].remote_info[&mid];
+        assert_eq!(info.rids, ["q", "f"]);
+        assert_eq!(info.msid_track_id, "c65-video");
         peer.direct_api()
             .stream_tx_by_mid(mid, Some("f".into()))
             .unwrap()
@@ -669,7 +696,7 @@ fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: boo
                     .marker(true),
             );
         drive(2300..2400, &mut peer, &mut room, &mut engine, &mut observed);
-        assert_eq!(observed.starts, usize::from(late_bind));
+        assert_eq!(observed.starts, usize::from(matches!(change, Change::Publication)));
     }
     let transports: Vec<_> = engine.transports.keys().copied().collect();
     for transport in transports {

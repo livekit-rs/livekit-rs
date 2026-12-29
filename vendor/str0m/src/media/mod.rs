@@ -791,15 +791,20 @@ impl Media {
     }
 
     pub(crate) fn set_rid_rx(&mut self, rids: Rids) {
-        // Reusing a RID after its removal must not splice a previous
-        // frame into the new encoding. Preserve in-flight sibling frames.
-        self.depayloaders.retain(|(_, rid), _| match rid {
-            Some(rid) => {
-                self.rids_rx.is_specific() && self.rids_rx.contains(*rid)
-                    && rids.is_specific() && rids.contains(*rid)
+        // Pion configureRTPReceivers replaces the entire receiver when
+        // any previous RID is absent, even if other RIDs still match.
+        // A mere track ID change leaves the receiver intact.
+        match (&self.rids_rx, &rids) {
+            (Rids::Specific(old), Rids::Specific(new))
+                if old.iter().all(|rid| new.contains(rid)) =>
+            {
+                self.depayloaders.retain(|(_, rid), _| {
+                    rid.is_some_and(|rid| old.contains(&rid))
+                });
             }
-            None => !self.rids_rx.is_specific() && !rids.is_specific(),
-        });
+            (Rids::Specific(_), _) | (_, Rids::Specific(_)) => self.depayloaders.clear(),
+            _ => self.depayloaders.retain(|(_, rid), _| rid.is_none()),
+        }
         self.rids_rx = rids;
     }
 
