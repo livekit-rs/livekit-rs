@@ -12015,34 +12015,39 @@ fn three_layer_srtp_quality_and_padding(
                         && (primary_padding || payload.resend().is_some())),
                 "subscriber must negotiate the requested VP8 retransmission mode"
             );
-            // The only video stream has RR, but disabling BWE
-            // removes both timing extensions, so it cannot carry a probe.
+            // WriteProbePackets falls back to WritePaddingRTP before
+            // checking timing extensions when RTX was not negotiated.
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             rtc.direct_api()
                 .stream_tx_by_mid(mid, None)
                 .unwrap()
                 .set_bwe_participating(false);
-            assert_eq!(
-                rtc.direct_api().request_padding_burst(
-                    2048,
-                    Duration::from_millis(100),
-                    now,
-                    Some(mid),
-                ),
-                Err(str0m::PaddingRequestError::NoSource)
+            let request = rtc.direct_api().request_receiver_probe(
+                826, Duration::from_millis(100), now, Some(mid),
             );
+            if primary_padding {
+                request.expect("primary padding without timing extensions");
+            } else {
+                assert_eq!(request, Err(str0m::PaddingRequestError::NoSource));
+                rtc.direct_api()
+                    .stream_tx_by_mid(mid, None)
+                    .unwrap()
+                    .set_bwe_participating(true);
+                rtc.direct_api()
+                    .request_padding_burst(2048, Duration::from_millis(100), now, None)
+                    .expect("actual negotiated RTX padding source");
+            }
+        }
+        if primary_padding && tick == 1709 {
+            let mid = engine.downs.get(di).unwrap().mid.unwrap();
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            let burst = rtc.direct_api().padding_status().unwrap();
+            assert_eq!(burst.status, str0m::PaddingStatus::Completed);
+            assert_eq!(burst.sent_packets, 4);
             rtc.direct_api()
                 .stream_tx_by_mid(mid, None)
                 .unwrap()
                 .set_bwe_participating(true);
-            engine
-                .transports
-                .get_mut(&sub_tid)
-                .unwrap()
-                .rtc
-                .direct_api()
-                .request_padding_burst(2048, Duration::from_millis(100), now, None)
-                .expect("actual negotiated RTX padding source");
         }
         if primary_padding && tick == 1719 {
             let mid = engine.downs.get(di).unwrap().mid.unwrap();

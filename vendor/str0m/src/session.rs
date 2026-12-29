@@ -407,16 +407,16 @@ impl Session {
                 continue;
             }
             if burst {
-                // DownTrack.WriteProbePackets requires an active timing
-                // extension. Skip ineligible owners before selecting fallback.
+                // WriteProbePackets delegates to WritePaddingRTP before the
+                // timing-extension check when RTX is not negotiated. Primary
+                // padding still needs a receiver report and a safe boundary.
                 let exts = media.remote_extmap();
                 let stamped = (self.send_abs_time && exts.id_of(Extension::AbsoluteSendTime).is_some())
                     || (self.send_transport_cc
                         && exts.id_of(Extension::TransportSequenceNumber).is_some());
                 if media.kind() == crate::media::MediaKind::Audio
                     || !stream.has_receiver_report(self.receiver_report_rtt_enabled)
-                    || !stream.bwe_participating()
-                    || !stamped
+                    || (rtx.is_some() && (!stream.bwe_participating() || !stamped))
                 {
                     continue;
                 }
