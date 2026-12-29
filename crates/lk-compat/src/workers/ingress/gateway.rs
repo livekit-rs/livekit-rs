@@ -221,7 +221,8 @@ impl IngressGateway {
             &req.participant_metadata,
         )?;
         self.store()?;
-        if req.input_type == 2 {
+        let pull = req.input_type == pb::IngressInput::UrlInput as i32;
+        if pull {
             if req.url.is_empty() {
                 return Err(RpcError::new(
                     "invalid_argument",
@@ -248,9 +249,15 @@ impl IngressGateway {
             url = parsed.normalized;
         }
         let info = pb::IngressInfo {
-            ingress_id: self.ids.deterministic("IN_", request_id)?,
+            // Each URL pull starts a separate session. Allocate once here so
+            // retries of the same StartIngress RPC still share its ID.
+            ingress_id: if pull {
+                self.ids.random("IN_")?
+            } else {
+                self.ids.deterministic("IN_", request_id)?
+            },
             name: req.name.clone(),
-            stream_key: if req.input_type == 2 {
+            stream_key: if pull {
                 String::new()
             } else {
                 self.ids.random("")?
@@ -266,10 +273,10 @@ impl IngressGateway {
             participant_metadata: req.participant_metadata.clone(),
             state: Some(pb::IngressState::default()),
             enabled: req.enabled,
-            reusable: req.input_type != 2,
+            reusable: !pull,
             ..Default::default()
         };
-        if req.input_type == 2 {
+        if pull {
             validate(&info)?;
         } else {
             validate_for_serialization(&info)?;
@@ -281,7 +288,7 @@ impl IngressGateway {
                 .replace_nested(field, request.wire.nested(field).as_ref());
         }
         update_transcoding(&mut info.message);
-        if req.input_type == 2 {
+        if pull {
             let mut start = WireValue::from_message(internal::StartIngressRequest {
                 info: Some(info.message.clone()),
                 ..Default::default()
@@ -1001,6 +1008,56 @@ mod tests {
         node.delete(Some(&admin()), delete_request_for(id), opts()).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(store.load_ingress(id).await.is_err());
+        server.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn repeated_request_id_only_reuses_push_ingresses() {
+        use crate::service_bus::rpc::{RpcServer, ServerLimits};
+        use std::time::Duration;
+
+        let (store, _) = owned_store(9).await;
+        let bus = local_bus();
+        let client = Arc::new(RpcClient::new(bus.clone(), 8).unwrap());
+        let node = node_with(Some(store), Some(client));
+        let server = RpcServer::register::<internal::StartIngressRequest, pb::IngressInfo, _, _>(
+            bus,
+            MethodSpec {
+                service: "IngressInternal".into(),
+                method: "StartIngress".into(),
+                topics: vec![],
+                queue: false,
+                require_claim: true,
+            },
+            ServerLimits {
+                concurrent: 2,
+                max_request_duration: Duration::MAX,
+                allow_skip_claim: false,
+            },
+            |_, request| async move { Ok(request.info.unwrap()) },
+            Some(Arc::new(|_| 1.0)),
+        ).await.unwrap();
+        let auth = admin();
+        for input_type in [0, 1, 2] {
+            let create = || node.create(
+                Some(&auth),
+                WireValue::from_message(pb::CreateIngressRequest {
+                    input_type,
+                    url: "https://example.invalid/stream.m3u8".into(),
+                    room_name: "room".into(),
+                    participant_identity: "ingress".into(),
+                    ..Default::default()
+                }),
+                "req_repeated",
+                CallOptions::new(Duration::from_secs(5)),
+            );
+            let first = create().await.unwrap().message;
+            let second = create().await.unwrap().message;
+            assert!(first.ingress_id.starts_with("IN_"));
+            assert_eq!(first.ingress_id == second.ingress_id, input_type != 2);
+            assert_eq!(first.stream_key.is_empty(), input_type == 2);
+        }
         server.close().await;
     }
 
