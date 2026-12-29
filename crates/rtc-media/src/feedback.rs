@@ -501,10 +501,10 @@ impl Feedback {
                 .previous
                 .insert(
                     (s.mid, s.ssrc, s.generation),
-                    (s.packets_primary, s.repeated_nacks),
+                    (s.packets_seen, s.repeated_nacks),
                 )
                 .unwrap_or((0, 0));
-            packets = packets.wrapping_add(s.packets_primary.wrapping_sub(before.0));
+            packets = packets.wrapping_add(s.packets_seen.wrapping_sub(before.0));
             repeated = repeated.wrapping_add(s.repeated_nacks.wrapping_sub(before.1));
         }
         let change = self.policy.on_remb(
@@ -1326,6 +1326,7 @@ mod counter_tests {
             rtx_ssrc: Some(101),
             generation,
             packets_primary: packets,
+            packets_seen: packets,
             repeated_nacks: 0,
             bytes_primary: bytes,
             packets_fec: 0,
@@ -1340,6 +1341,23 @@ mod counter_tests {
             last_padding_at: None,
         }
     }
+    #[test]
+    fn estimate_uses_unique_packets_but_probe_counts_all_output() {
+        let now = Instant::now();
+        let mid = Mid::new();
+        let mut f = Feedback::new(&CongestionControl::default(), now);
+        f.update_tracks(vec![mid], 0);
+        let mut rtc = Rtc::builder()
+            .set_crypto_provider(rtc_crypto::provider().into())
+            .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+            .build(now);
+        let mut stats = sample(mid, 0, 4, 400);
+        stats.packets_seen = 3;
+        f.estimate(500_000, &[stats], &mut rtc, now);
+        assert_eq!(f.previous[&(mid, stats.ssrc, 0)], (3, 0));
+        assert_eq!(f.counts(&[stats]).primary_packets, 4);
+    }
+
     #[test]
     fn actual_counter_collection_survives_unsubscribe_wrap_and_ssrc_generation_without_fake_bytes()
     {

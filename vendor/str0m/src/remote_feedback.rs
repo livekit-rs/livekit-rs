@@ -18,6 +18,8 @@ pub struct RemoteFeedbackStats {
     pub generation: u64,
     /// Cumulative primary non-padding packets (wrapping like Go uint32).
     pub packets_primary: u32,
+    /// Unique primary media packets for the receiver BWE NACK denominator.
+    pub packets_seen: u32,
     /// Cumulative accepted repeat packet-NACK requests, not RTCP message count.
     pub repeated_nacks: u32,
     /// Actual output primary RTP bytes, including RTP header, excluding SRTP tag.
@@ -48,9 +50,46 @@ struct Entry {
     last_nack: Option<Instant>,
     count: u8,
 }
+// DownTrack's primary RTPStatsSender retains 8192 wire sequence slots,
+// independent of the repair cache and its padding-compressed positions.
+#[derive(Debug, Default)]
+struct PrimaryWindow {
+    head: Option<u64>,
+    bits: Option<Box<[u64; 128]>>,
+}
+
+impl PrimaryWindow {
+    fn observe(&mut self, seq: u64, padding: bool) -> bool {
+        const SIZE: u64 = 8192;
+        if self.head.is_none() && padding {
+            return false;
+        }
+        let head = self.head.get_or_insert(seq);
+        let bits = self.bits.get_or_insert_with(|| Box::new([0; 128]));
+        if seq > *head {
+            if seq - *head >= SIZE {
+                bits.fill(0);
+            } else {
+                for skipped in *head + 1..=seq {
+                    bits[(skipped % SIZE / 64) as usize] &= !(1 << (skipped % 64));
+                }
+            }
+            *head = seq;
+        } else if *head - seq >= SIZE {
+            return false;
+        }
+        let word = &mut bits[(seq % SIZE / 64) as usize];
+        let mask = 1 << (seq % 64);
+        let fresh = *word & mask == 0;
+        *word |= mask;
+        fresh && !padding
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RemoteFeedbackMeter {
     pub stats: RemoteFeedbackStats,
+    primary: PrimaryWindow,
     epoch: Option<Instant>,
     sent: EvictingBuffer<Entry>,
 }
@@ -64,6 +103,7 @@ impl RemoteFeedbackMeter {
                 rtx_ssrc: None,
                 generation: 0,
                 packets_primary: 0,
+                packets_seen: 0,
                 repeated_nacks: 0,
                 bytes_primary: 0,
                 packets_fec: 0,
@@ -77,6 +117,7 @@ impl RemoteFeedbackMeter {
                 last_output_at: None,
                 last_padding_at: None,
             },
+            primary: PrimaryWindow::default(),
             epoch: None,
             sent: EvictingBuffer::new(10, Duration::MAX, capacity.max(1)),
         }
@@ -90,7 +131,23 @@ impl RemoteFeedbackMeter {
         }
     }
 
-    pub fn sent(&mut self, seq: u64, bytes: usize, primary: bool, padding: bool, now: Instant) {
+    #[cfg(test)]
+    fn sent(&mut self, seq: u64, bytes: usize, primary: bool, padding: bool, now: Instant) {
+        self.sent_at_position(seq, seq, bytes, primary, padding, now);
+    }
+
+    pub fn sent_at_position(
+        &mut self,
+        wire_seq: u64,
+        seq: u64,
+        bytes: usize,
+        primary: bool,
+        padding: bool,
+        now: Instant,
+    ) {
+        if primary && self.primary.observe(wire_seq, padding) {
+            self.stats.packets_seen = self.stats.packets_seen.wrapping_add(1);
+        }
         self.stats.last_output_at = Some(now);
         if padding {
             self.stats.last_padding_at = Some(now);
@@ -175,6 +232,25 @@ impl RemoteFeedbackMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nack_denominator_uses_wire_history_independent_of_repair_slots() {
+        let now = Instant::now();
+        let mut m = RemoteFeedbackMeter::new(Mid::new(), 1);
+        for seq in [65535, 65537, 65536, 65535] {
+            m.sent(seq, 100, true, false, now);
+        }
+        assert_eq!(m.stats.packets_seen, 3);
+        assert_eq!(m.stats.packets_primary, 4);
+        assert_eq!(m.stats.bytes_primary, 400);
+        m.sent(65538, 50, true, true, now);
+        m.sent(65538, 100, true, false, now);
+        m.sent(65539, 100, false, false, now);
+        assert_eq!(m.stats.packets_seen, 3);
+        m.sent(65537 + 8192, 100, true, false, now);
+        m.sent(65537, 100, true, false, now);
+        assert_eq!(m.stats.packets_seen, 4);
+    }
+
     #[test]
     fn nack_gate_compares_sequencer_ticks_across_millisecond_and_u32_wrap() {
         let start = Instant::now();

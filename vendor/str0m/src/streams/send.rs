@@ -533,7 +533,8 @@ impl StreamTx {
         } else {
             seq
         };
-        self.output_meter().sent(position, bytes, primary, padding, now);
+        self.output_meter()
+            .sent_at_position(seq, position, bytes, primary, padding, now);
     }
 
     fn output_meter(&mut self) -> &mut crate::remote_feedback::RemoteFeedbackMeter {
