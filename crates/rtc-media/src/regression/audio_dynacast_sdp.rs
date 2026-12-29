@@ -468,15 +468,14 @@ fn update_audio_options_rewrites_bound_opus_on_next_client_offer() {
     }
 }
 
-#[test]
-fn mismatched_sender_is_parked_before_answer_without_waiting_for_rtp() {
+fn pcmu_only_subscription(role: PcRole) -> (SdpAudioPublish, TransportId, Rtc) {
     let mut p = SdpAudioPublish::new(OPUS);
     p.engine.cfg.enabled_codecs.push(CodecSpec {
         mime: "audio/PCMU".into(),
         fmtp_line: String::new(),
     });
-    let tid = transport(&mut p.engine, PcRole::Single, p.start);
-    let mut client = Rtc::builder()
+    let tid = transport(&mut p.engine, role, p.start);
+    let client = Rtc::builder()
         .set_crypto_provider(rtc_crypto::provider().into())
         .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
         .clear_codecs()
@@ -484,22 +483,10 @@ fn mismatched_sender_is_parked_before_answer_without_waiting_for_rtp() {
         .build(p.start);
     p.engine
         .subscribe(p.down_spec(PARTICIPANT, "audio-stream"), p.start);
-    let events = negotiate(&mut p.engine, &mut client, tid, p.start, |change| {
-        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
-    });
-    let answer = events
-        .iter()
-        .find_map(|event| match event {
-            MediaEvent::LocalDescription {
-                sdp,
-                mid_to_track_id,
-                ..
-            } => Some((sdp, mid_to_track_id)),
-            _ => None,
-        })
-        .unwrap();
-    assert!(!answer.0.contains(SDP_SID), "{}", answer.0);
-    assert!(answer.1.is_empty());
+    (p, tid, client)
+}
+
+fn assert_codec_failure(events: &[MediaEvent]) {
     assert!(
         !events
             .iter()
@@ -518,6 +505,45 @@ fn mismatched_sender_is_parked_before_answer_without_waiting_for_rtp() {
             .count(),
         1
     );
+}
+
+#[test]
+fn dual_pc_mismatched_sender_fails_before_first_rtp() {
+    let (mut p, tid, mut client) = pcmu_only_subscription(PcRole::Subscriber);
+    let now = p.start + Duration::from_millis(200);
+    p.engine.handle_timeout(now);
+    answer_server_offer(&mut p.engine, &mut client, tid, now);
+    let mut events = Vec::new();
+    p.engine.drain_events(&mut events);
+    let down = p.engine.downs.iter().next().unwrap().1;
+    let mid = down.mid.unwrap();
+    let media = p.engine.transports[&tid].rtc.media(mid).unwrap();
+    assert!(!media.disabled(), "the client accepted a live PCMU section");
+    assert_eq!(media.remote_pts(), &[str0m::media::Pt::from(0)]);
+    assert_codec_failure(&events);
+    assert!(!down.negotiated);
+}
+
+#[test]
+fn mismatched_sender_is_parked_before_answer_without_waiting_for_rtp() {
+    let (mut p, tid, mut client) = pcmu_only_subscription(PcRole::Single);
+    let events = negotiate(&mut p.engine, &mut client, tid, p.start, |change| {
+        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    });
+    let answer = events
+        .iter()
+        .find_map(|event| match event {
+            MediaEvent::LocalDescription {
+                sdp,
+                mid_to_track_id,
+                ..
+            } => Some((sdp, mid_to_track_id)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!answer.0.contains(SDP_SID), "{}", answer.0);
+    assert!(answer.1.is_empty());
+    assert_codec_failure(&events);
 }
 
 #[test]

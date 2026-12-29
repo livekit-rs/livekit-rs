@@ -30,6 +30,32 @@ use crate::transport::{
 };
 use crate::uptrack::UpTrack;
 
+fn sender_can_bind(t: &Transport, mid: Mid, up: &UpTrack) -> bool {
+    let Some(media) = t.rtc.media(mid) else {
+        return false;
+    };
+    if media.disabled() {
+        return false;
+    }
+    t.rtc.codec_config().params().iter().any(|param| {
+        if !media.remote_pts().contains(&param.pt()) {
+            return false;
+        }
+        let mime = codecs::mime_of(param.spec().codec);
+        if let Some((_, name)) = mime.split_once('/')
+            && sdp_munge::sender_codec_matches(&up.mime, &up.spec, name)
+        {
+            return true;
+        }
+        // str0m folds RED into its protected payload. Verify the peer
+        // actually accepted this RED PT on the same media section.
+        param.red().is_some_and(|red| {
+            t.remote_red_pts.get(&mid).is_some_and(|pts| pts.contains(&*red))
+                && sdp_munge::sender_codec_matches(&up.mime, &up.spec, "red")
+        })
+    })
+}
+
 const MAX_ICE_CANDIDATES: usize = 256;
 
 /// Go validates each description independently of the trickle counter.
@@ -1244,11 +1270,10 @@ impl MediaEngine {
             let Some(&di) = self.down_by_mid.get(&(tid, mid)) else {
                 continue;
             };
-            let ok = self
-                .transports
-                .get(&tid)
-                .and_then(|t| t.rtc.media(mid))
-                .is_some_and(|m| !m.disabled());
+            // DownTrack.Bind matches against this sender's negotiated codecs.
+            // An accepted m-line alone does not imply a compatible receiver.
+            let ok = self.downs.get(di).and_then(|d| self.ups.get(d.up))
+                .is_some_and(|up| sender_can_bind(&self.transports[&tid], mid, up));
             if ok {
                 if let Some(d) = self.downs.get_mut(di) {
                     d.negotiated = true;

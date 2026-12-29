@@ -997,15 +997,6 @@ pub(crate) fn offers_sender_codec(
     mime: &str,
     spec: &rtc_core::media_api::PublishedTrackSpec,
 ) -> bool {
-    let primary = get_mime_codec(mime);
-    if primary == MIME_CODEC_UNKNOWN {
-        return true;
-    }
-    let can_translate = !spec.encrypted
-        && spec
-            .codecs
-            .iter()
-            .all(|c| c.mime_type.is_empty() || get_mime_codec(&c.mime_type) == primary);
     for pt in section
         .lines()
         .next()
@@ -1022,20 +1013,36 @@ pub(crate) fn offers_sender_codec(
                 _ => return true,
             },
         };
-        if name == primary
-            || (name != MIME_CODEC_UNKNOWN
-                && spec
-                    .codecs
-                    .iter()
-                    .any(|c| get_mime_codec(&c.mime_type) == name))
-            || (can_translate
-                && ((primary == "red" && name == "opus")
-                    || (primary == "opus" && name == "red" && !spec.disable_red)))
-        {
+        if sender_codec_matches(mime, spec, name) {
             return true;
         }
     }
     false
+}
+
+/// WrappedReceiver.BindableCodecs includes explicit backup codecs, but
+/// encrypted publications cannot add synthetic Opus/RED alternatives.
+pub(crate) fn sender_codec_matches(
+    mime: &str,
+    spec: &rtc_core::media_api::PublishedTrackSpec,
+    encoding: &str,
+) -> bool {
+    let name = normalize_mime_codec(encoding);
+    let primary = get_mime_codec(mime);
+    if primary == MIME_CODEC_UNKNOWN {
+        return true;
+    }
+    let can_translate = !spec.encrypted
+        && spec
+            .codecs
+            .iter()
+            .all(|c| c.mime_type.is_empty() || get_mime_codec(&c.mime_type) == primary);
+    name == primary
+        || (name != MIME_CODEC_UNKNOWN
+            && spec.codecs.iter().any(|c| get_mime_codec(&c.mime_type) == name))
+        || (can_translate
+            && ((primary == "red" && name == "opus")
+                || (primary == "opus" && name == "red" && !spec.disable_red)))
 }
 
 /// The LiveKit SDK selects its encoder from the server's answer, using the
