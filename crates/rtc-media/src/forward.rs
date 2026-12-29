@@ -475,6 +475,9 @@ impl MediaEngine {
                 }
             }
             d.apply_settings_layers(up);
+            if previous.0 != d.sub_muted {
+                d.update_audio_silence(d.sub_muted, now);
+            }
             d.subscriber_temporal_limit(up);
             // Go's OnSubscribedLayerChanged and mute callbacks invalidate
             // the previous grant even if no new bandwidth sample arrives.

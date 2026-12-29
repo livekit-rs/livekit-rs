@@ -1284,7 +1284,21 @@ impl DownTrack {
         Some(MediaTime::new(numer, last.freq))
     }
 
-    /// Publisher mute changed. Audio starts ~1 s of silence when it was flowing.
+    /// Go DownTrack.handleMute restarts or cancels the decoder flush on
+    /// either side's mute transition, even when the other side is muted.
+    pub(crate) fn update_audio_silence(&mut self, muted: bool, now: Instant) {
+        if self.is_video() {
+            return;
+        }
+        if muted && self.last_out.is_some() {
+            self.silence_left = SILENCE_FRAMES;
+            self.silence_next = Some(now);
+        } else {
+            self.silence_left = 0;
+            self.silence_next = None;
+        }
+    }
+
     pub(crate) fn set_pub_muted(&mut self, muted: bool, now: Instant) {
         if self.pub_muted == muted {
             return;
@@ -1292,19 +1306,12 @@ impl DownTrack {
         self.pub_muted = muted;
         if muted {
             self.stream_state = None;
-            let was_flowing = self.current >= 0;
             self.stop_forwarding();
             if !self.is_video() {
                 self.target = INVALID_SPATIAL;
-                if was_flowing && self.last_out.is_some() {
-                    self.silence_left = SILENCE_FRAMES;
-                    self.silence_next = Some(now);
-                }
             }
-        } else {
-            self.silence_left = 0;
-            self.silence_next = None;
         }
+        self.update_audio_silence(muted, now);
         self.scorer.set_muted(muted || self.sub_muted);
     }
 

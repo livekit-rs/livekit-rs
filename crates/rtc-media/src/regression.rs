@@ -311,6 +311,18 @@ fn mute_wire_opus() {
 }
 
 fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
+    check_audio_mute(mime, output, silence, false, 50);
+    check_audio_mute(mime, output, silence, true, 50);
+    check_audio_mute(mime, output, silence, true, 5);
+}
+
+fn check_audio_mute(
+    mime: &str,
+    output: u8,
+    silence: &[u8],
+    subscriber_mute: bool,
+    expected_frames: usize,
+) {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::TrackSettings;
@@ -376,12 +388,14 @@ fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
     });
     let mut sent = 0;
     let mut muted = false;
+    let mut reenabled = false;
+    let mut resumed = false;
     let mut timestamps = vec![];
     let step = if output < 10 { 160 } else { 960 };
     for tick in 0..400u64 {
         let now = start + Duration::from_millis(tick * 10);
         client.handle_input(Input::Timeout(now)).unwrap();
-        if client.is_connected() && !muted && tick % 2 == 0 {
+        if client.is_connected() && (!muted || subscriber_mute) && tick % 2 == 0 {
             let writer = client.writer(tx_mid).unwrap();
             let pt = writer.payload_params().next().unwrap().pt();
             let payload = if output < 10 {
@@ -426,6 +440,11 @@ fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
                             assert_eq!(payload.as_slice(), silence);
                             timestamps.push(header.timestamp);
                         } else {
+                            assert!(
+                                timestamps.is_empty() || reenabled,
+                                "audio escaped after the mute took effect"
+                            );
+                            resumed |= reenabled;
                             sent += 1;
                         }
                     }
@@ -436,8 +455,33 @@ fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
         }
 
         if sent >= 4 && !muted {
-            engine.set_publisher_muted(&track, true, now);
+            if subscriber_mute {
+                engine.handle_command(
+                    rtc_core::media_api::MediaCommand::UpdateTrackSettings {
+                        subscriber: ParticipantSid::from("PA_test"),
+                        track_sid: track.clone(),
+                        settings: TrackSettings {
+                            disabled: true,
+                            ..Default::default()
+                        },
+                    },
+                    now,
+                );
+            } else {
+                engine.set_publisher_muted(&track, true, now);
+            }
             muted = true;
+        }
+        if expected_frames < 50 && !reenabled && timestamps.len() == expected_frames {
+            engine.handle_command(
+                rtc_core::media_api::MediaCommand::UpdateTrackSettings {
+                    subscriber: ParticipantSid::from("PA_test"),
+                    track_sid: track.clone(),
+                    settings: TrackSettings::default(),
+                },
+                now,
+            );
+            reenabled = true;
         }
         engine.handle_timeout(now);
         let mut engine_events = vec![];
@@ -452,7 +496,8 @@ fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
         }
     }
     assert!(muted);
-    assert_eq!(timestamps.len(), 50);
+    assert_eq!(timestamps.len(), expected_frames);
+    assert_eq!(resumed, expected_frames < 50);
     assert!(
         timestamps
             .windows(2)
