@@ -1403,7 +1403,13 @@ impl StreamTx {
             let sent = header_len + body_len;
             if let Some(budget) = &mut self.rtx_budget {
                 match kind {
-                    NextPacketKind::Regular => budget.on_media_sent(sent),
+                    // Go writeBlankFrameRTP updates RTP statistics but bypasses
+                    // the media credit in DownTrack.WriteRTP.
+                    NextPacketKind::Regular => {
+                        if header.ext_vals.user_values.get::<DecoderFlush>().is_none() {
+                            budget.on_media_sent(sent);
+                        }
+                    }
                     NextPacketKind::Resend(_) => budget.spend(sent),
                     NextPacketKind::Blank(_) => {}
                 }
@@ -3904,6 +3910,36 @@ mod test {
             None
         );
         assert_eq!(audio.rtx_capped(), [1, 0]);
+    }
+
+    #[test]
+    fn decoder_flush_is_primary_but_does_not_refill_the_rtx_budget() {
+        let now = Instant::now();
+        let mut stream = nacked_stream(now, Some(MediaKind::Video));
+        stream.resends.clear();
+        stream.set_rtx_budget(0.5, 1500);
+        stream.rtx_budget.as_mut().unwrap().spend(1500);
+        stream.write_rtp(
+            RtpWrite::new(96.into(), 11.into(), 93_000, now, vec![0x10; 20])
+                .nackable(false)
+                .decoder_flush(),
+        );
+        stream.send_queue.handle_timeout(now);
+        let mut buf = Vec::new();
+        let receipt = stream
+            .poll_packet(
+                now,
+                &ExtensionMap::standard(),
+                None,
+                CodecConfig::new_with_defaults().params(),
+                &mut buf,
+            )
+            .unwrap();
+        assert!(!receipt.is_padding);
+        assert_eq!(receipt.payload_size, 20);
+        assert_ne!(stream.debug_primary_packets(), (None, None));
+        assert!(stream.rtx_cache.get_cached_packet_by_seq_no(11.into()).is_none());
+        assert!(!stream.rtx_budget.as_mut().unwrap().allow());
     }
 
     #[test]
