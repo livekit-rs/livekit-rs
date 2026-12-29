@@ -382,7 +382,7 @@ impl MediaEngine {
         });
         let mut admissions = ForwardingAdmissions::new(observation.as_slice());
         let mut changed = false;
-        let mut want_pli = false;
+        let mut want_pli = [false; 3];
         {
             let Self {
                 ups,
@@ -525,7 +525,9 @@ impl MediaEngine {
                     }
                 };
                 changed |= before != (d.current, d.forwarded_temporal_cap());
-                want_pli |= d.take_layer_pli(now);
+                if d.take_layer_pli(now) {
+                    want_pli[d.target.clamp(0, 2) as usize] = true;
+                }
                 // An inactive DD selector's initial rejection is irrelevant to
                 // RTPMunger. An already live selector marks this genuine drop.
                 if trigger && !was_active {
@@ -640,17 +642,9 @@ impl MediaEngine {
                     dirty.push(target);
                 }
             }
-            if want_pli {
-                crate::forward::request_pli(
-                    transports,
-                    up,
-                    0,
-                    &cfg.rtc.pli_throttle,
-                    io,
-                    dirty,
-                    now,
-                );
-            }
+            crate::forward::request_layer_plis(
+                transports, up, want_pli, &cfg.rtc.pli_throttle, io, dirty, now,
+            );
         }
         self.record_forwarding_cohort(&admissions, Instant::now(), dequeued);
         if changed {

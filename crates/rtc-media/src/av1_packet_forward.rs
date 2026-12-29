@@ -264,7 +264,7 @@ impl MediaEngine {
                 before_active_dd.is_some_and(|before| Some(before) != up.active_vp9_dd_layers());
             let available = up.available(now);
             let configured_layers = up.configured_layers();
-            let mut want_pli = false;
+            let mut want_pli = [false; 3];
             let base_buffer_only = up.base_buffer_only();
             for &di in &up.subscribers {
                 let Some(d) = downs.get_mut(di) else {
@@ -339,7 +339,9 @@ impl MediaEngine {
                 }
                 let resuming = d.current < 0;
                 if selection.is_none() {
-                    want_pli |= d.take_layer_pli(now);
+                    if d.take_layer_pli(now) {
+                        want_pli[d.target.clamp(0, 2) as usize] = true;
+                    }
                     d.update_dd_lock_timer(now);
                 }
                 if selection.is_none() && resuming {
@@ -475,17 +477,9 @@ impl MediaEngine {
                     dirty.push(target);
                 }
             }
-            if want_pli {
-                crate::forward::request_pli(
-                    transports,
-                    up,
-                    0,
-                    &cfg.rtc.pli_throttle,
-                    io,
-                    dirty,
-                    now,
-                );
-            }
+            crate::forward::request_layer_plis(
+                transports, up, want_pli, &cfg.rtc.pli_throttle, io, dirty, now,
+            );
         }
         self.record_forwarding_cohort(&admissions, Instant::now(), dequeued);
         limits.apply(self, ui, now, changed);

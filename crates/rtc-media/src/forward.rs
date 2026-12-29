@@ -79,6 +79,24 @@ fn frame_temporal(data: &MediaData) -> usize {
     }
 }
 
+// Coalesce subscribers by requested layer. Only the receiver knows
+// whether two spatial layers actually share an RTP buffer.
+pub(crate) fn request_layer_plis(
+    transports: &mut HashMap<TransportId, Transport>,
+    up: &mut UpTrack,
+    requested: [bool; 3],
+    throttle: &PliThrottle,
+    io: &mut IoCounters,
+    dirty: &mut Vec<TransportId>,
+    now: Instant,
+) {
+    for (layer, wanted) in requested.into_iter().enumerate() {
+        if wanted {
+            request_pli(transports, up, layer as i32, throttle, io, dirty, now);
+        }
+    }
+}
+
 /// Request a PLI from the publisher for `spatial`, honouring the per-layer throttle.
 pub(crate) fn request_pli(
     transports: &mut HashMap<TransportId, Transport>,
@@ -541,19 +559,7 @@ impl MediaEngine {
             }
         }
         // Unmute: post keyframe requests so the subscribers re-lock (downtrack.go:1451).
-        for (s, want) in want_pli.iter().enumerate() {
-            if *want {
-                request_pli(
-                    transports,
-                    up,
-                    s as i32,
-                    &cfg.rtc.pli_throttle,
-                    io,
-                    dirty,
-                    now,
-                );
-            }
-        }
+        request_layer_plis(transports, up, want_pli, &cfg.rtc.pli_throttle, io, dirty, now);
     }
 
     fn apply_fec(
@@ -1569,19 +1575,7 @@ impl MediaEngine {
                     d.notify_stream_state(StreamState::Active, events);
                 }
             }
-            for (s, want) in want_pli.iter().enumerate() {
-                if *want {
-                    request_pli(
-                        transports,
-                        up,
-                        s as i32,
-                        &cfg.rtc.pli_throttle,
-                        io,
-                        dirty,
-                        now,
-                    );
-                }
-            }
+            request_layer_plis(transports, up, want_pli, &cfg.rtc.pli_throttle, io, dirty, now);
             layer_changed
         };
         // Count each original packet once after the broadcast has at least

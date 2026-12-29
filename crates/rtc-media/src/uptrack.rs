@@ -1581,20 +1581,24 @@ impl UpTrack {
         if spatial > 0 && self.base_buffer_only() {
             return None;
         }
-        let i = if self.svc {
-            0
-        } else {
-            spatial.clamp(0, 2) as usize
+        // ReceiverBase.getBufferLocked follows the negotiated layer mode,
+        // even before the first packet selects a payload forwarding path.
+        use rtc_core::model::VideoLayerMode as Mode;
+        let shared = match self.declared_layer_mode(&self.mime) {
+            Some(Mode::MultipleSpatialLayersPerStream) => true,
+            None | Some(Mode::Unused) => self.svc,
+            _ => false,
         };
+        let i = if shared { 0 } else { usize::try_from(spatial).ok()? };
+        let s = self.stats.get_mut(i)?;
         let limit = throttle.buffer_interval(i);
-        let s = &mut self.stats[i];
         if s.last_pli
             .is_some_and(|t| now.saturating_duration_since(t) < limit)
         {
             return None;
         }
         s.last_pli = Some(now);
-        if self.svc {
+        if shared {
             return Some(None);
         }
         if self.seeders[i].seen {
@@ -2040,6 +2044,36 @@ mod svc_tests {
         for rid in [None, Some("q"), Some("h"), Some("f"), Some("unknown")] {
             assert_eq!(up.reference_report_layer(rid.map(Into::into)), 0);
         }
+    }
+
+    #[test]
+    fn pli_uses_requested_rid_for_unknown_mode_and_shared_buffer_for_multiple() {
+        use rtc_core::model::{TrackCodec, VideoLayerMode};
+
+        let now = Instant::now();
+        let mut up = track(now);
+        up.spec.codecs.push(TrackCodec {
+            mime_type: up.mime.clone(),
+            layer_mode: VideoLayerMode::from_i32(99),
+            ..Default::default()
+        });
+        up.sdp_rids = vec!["q".into(), "h".into(), "f".into()];
+        up.rebuild_layers(now);
+        up.svc = true;
+        let throttle = PliThrottle {
+            low: Duration::from_secs(1),
+            mid: Duration::from_secs(1),
+            high: Duration::from_secs(1),
+        };
+        assert_eq!(up.pli_allowed(2, &throttle, now), Some(Some(Rid::from("f"))));
+        assert_eq!(up.pli_allowed(0, &throttle, now), Some(Some(Rid::from("q"))));
+        assert_eq!(up.pli_allowed(2, &throttle, now), None);
+
+        up.spec.codecs[0].layer_mode = VideoLayerMode::MultipleSpatialLayersPerStream;
+        up.svc = false;
+        let later = now + Duration::from_secs(10);
+        assert_eq!(up.pli_allowed(2, &throttle, later), Some(None));
+        assert_eq!(up.pli_allowed(0, &throttle, later), None);
     }
 
     #[test]

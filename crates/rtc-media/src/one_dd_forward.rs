@@ -599,19 +599,15 @@ impl MediaEngine {
                 self.dirty.push(target);
             }
         }
-        for (layer, wanted) in want_pli.into_iter().enumerate() {
-            if wanted {
-                crate::forward::request_pli(
-                    &mut self.transports,
-                    up,
-                    layer as i32,
-                    &self.cfg.rtc.pli_throttle,
-                    &mut self.io,
-                    &mut self.dirty,
-                    now,
-                );
-            }
-        }
+        crate::forward::request_layer_plis(
+            &mut self.transports,
+            up,
+            want_pli,
+            &self.cfg.rtc.pli_throttle,
+            &mut self.io,
+            &mut self.dirty,
+            now,
+        );
         self.record_forwarding_cohort(&admissions, Instant::now(), dequeued);
         limits.apply(self, ui, now, changed);
     }
