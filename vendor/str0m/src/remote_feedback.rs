@@ -45,6 +45,7 @@ struct Entry {
 #[derive(Debug)]
 pub(crate) struct RemoteFeedbackMeter {
     pub stats: RemoteFeedbackStats,
+    epoch: Option<Instant>,
     sent: EvictingBuffer<Entry>,
 }
 impl RemoteFeedbackMeter {
@@ -67,10 +68,12 @@ impl RemoteFeedbackMeter {
                 last_output_at: None,
                 last_padding_at: None,
             },
+            epoch: None,
             sent: EvictingBuffer::new(10, Duration::MAX, capacity.max(1)),
         }
     }
     pub fn reset_history(&mut self, capacity: usize) {
+        self.epoch = None;
         if self.sent.max_size() == capacity.max(1) {
             self.sent.clear();
         } else {
@@ -85,6 +88,7 @@ impl RemoteFeedbackMeter {
             self.stats.bytes_padding += bytes as u64;
             self.stats.packets_padding += 1;
         } else if primary {
+            self.epoch.get_or_insert(now);
             self.stats.packets_primary = self.stats.packets_primary.wrapping_add(1);
             self.stats.bytes_primary += bytes as u64;
             // Extended sequence identity, not uint16 aliasing across wrap.
@@ -114,9 +118,23 @@ impl RemoteFeedbackMeter {
         now: Instant,
     ) -> Option<bool> {
         let entry = self.sent.get_mut(seq)?;
-        let minimum_ms = 100_u128.min(rtt.as_millis().saturating_mul(2));
-        let elapsed = now.checked_duration_since(entry.last_nack.unwrap_or(source_at))?;
-        if entry.count >= 3 || elapsed.as_millis() <= minimum_ms {
+        let previous = entry.last_nack.unwrap_or(source_at);
+        if entry.count >= 3 || now < previous {
+            return None;
+        }
+        // Go sequencer.getRefTime truncates each timestamp before subtraction.
+        // Anchor the sans-I/O clock at the first primary output of this history.
+        let epoch = self.epoch?;
+        let tick = |at: Instant| {
+            if at >= epoch {
+                (at - epoch).as_millis() as u32
+            } else {
+                // A packet can have been queued before the first output.
+                0u32.wrapping_sub((epoch - at).as_millis() as u32)
+            }
+        };
+        let minimum_ms = 100_u128.min(rtt.as_millis().saturating_mul(2)) as u32;
+        if tick(now).wrapping_sub(tick(previous)) <= minimum_ms {
             return None;
         }
         entry.count += 1;
@@ -148,6 +166,24 @@ impl RemoteFeedbackMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nack_gate_compares_sequencer_ticks_across_millisecond_and_u32_wrap() {
+        let start = Instant::now();
+        let mut m = RemoteFeedbackMeter::new(Mid::new(), 4);
+        m.sent(1, 100, true, false, start);
+        let rtt = Duration::from_millis(70);
+        for (seq, offset) in [(2, 0), (3, u32::MAX as u64 - 50)] {
+            let base = start + Duration::from_millis(offset);
+            let at = |us| base + Duration::from_micros(us);
+            let source = at(900);
+            m.sent(seq, 100, true, false, source);
+            assert_eq!(m.reserve_nack(seq, rtt, source, at(100_999)), None);
+            assert_eq!(m.reserve_nack(seq, rtt, source, at(101_800)), Some(false));
+            assert_eq!(m.reserve_nack(seq, rtt, source, at(201_999)), None);
+            assert_eq!(m.reserve_nack(seq, rtt, source, at(202_100)), Some(true));
+        }
+    }
+
     #[test]
     fn repeated_packet_not_message_counter_strict_boundary_and_bounded_generation() {
         let now = Instant::now();

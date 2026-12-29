@@ -20,7 +20,7 @@ var oracleTimeNS int64
 type rangeMap struct{}
 func(*rangeMap)GetValue(uint64)(uint64,error){return 0,nil}
 type packetMeta struct{targetSeqNo uint16;timestamp uint32;lastNack uint32;nacked uint8;codecBytesSlice,ddBytesSlice,actBytes []byte}
-type extPacketMeta struct{packetMeta;extSequenceNumber uint64;extTimestamp uint64}
+type extPacketMeta struct{slot int;packetMeta;extSequenceNumber uint64;extTimestamp uint64}
 type sequencer struct{sync.Mutex;initialized bool;extHighestSN,extHighestTS,snOffset uint64;size int;meta []packetMeta;snRangeMap *rangeMap;rtt uint32;valid map[int]bool}
 func(s *sequencer)getRefTime(t int64)uint32{return uint32(t/1000000)}
 func(s *sequencer)isInvalidSlot(slot int)bool{return !s.valid[slot]}

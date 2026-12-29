@@ -1,4 +1,15 @@
 //! Exact actual new vendor meter, independently compared to fixed Go sequencer eligibility.
+#[macro_use]
+extern crate tracing;
+#[allow(dead_code)]
+#[path = "../../../vendor/str0m/src/util/time_tricks.rs"]
+mod util;
+#[allow(dead_code)]
+#[path = "../../../vendor/str0m/src/streams/rtx_cache_buf.rs"]
+pub(crate) mod rtx_cache_buf;
+mod streams {
+    pub(crate) use crate::rtx_cache_buf;
+}
 mod rtp_ {
     pub use str0m::media::Mid;
 }
@@ -27,6 +38,7 @@ fn fixed_go_sequencer_eligibility_not_rtcp_message_count() {
             str0m::media::Mid::new(),
             case["Capacity"].as_u64().unwrap() as usize,
         );
+        let mut sources = std::collections::HashMap::new();
         let origin = Instant::now();
         for event in case["Events"].as_array().unwrap() {
             let row = &rows[offset];
@@ -36,14 +48,20 @@ fn fixed_go_sequencer_eligibility_not_rtcp_message_count() {
             let now = origin + Duration::from_millis(event["MS"].as_u64().unwrap());
             let seq = event["Seq"].as_u64().unwrap();
             let accepted = if event["Kind"] == "send" {
+                sources.insert(seq, now);
                 meter.sent(seq, 100, true, false, now);
                 0
             } else {
-                u64::from(meter.nack(
+                let reserved = meter.reserve_nack(
                     seq,
                     Duration::from_millis(case["RTT"].as_u64().unwrap()),
+                    sources.get(&seq).copied().unwrap_or(now),
                     now,
-                ))
+                );
+                if reserved == Some(true) {
+                    meter.record_repeat();
+                }
+                u64::from(reserved.is_some())
             };
             assert_eq!(accepted, row["accepted"].as_u64().unwrap());
             assert_eq!(
