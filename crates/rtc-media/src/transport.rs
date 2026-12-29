@@ -1003,6 +1003,12 @@ impl Transport {
         if mode == rtc_core::config::FeedbackMode::InterceptorEstimate {
             cfg.twcc_ext_id = negotiated_twcc;
         }
+        // The repair SSRC and PT can stay fixed while renegotiation changes
+        // which extension bytes the encoder must zero before computing parity.
+        // Preserve in-flight protection groups only for an identical mapping.
+        if self.fec_send.get(&media).is_some_and(|flow| flow.cfg() == &cfg) {
+            return Some(media);
+        }
         // Go: `bindFEC` closes whatever the previous binding left first, so its sequence state is
         // saved before the new encoder seeds from it (`pkg/sfu/downtrack_fec.go:31`).
         self.close_fec_send(mid);

@@ -1166,9 +1166,8 @@ impl MediaEngine {
                 .assigned
                 .iter()
                 .filter_map(|&(mid, di)| {
-                    let decl = t.fec_send_offers.get(&mid)?;
-                    (self.downs.get(di)?.bound_emitted && !t.fec_send.contains_key(&decl.media))
-                        .then_some(di)
+                    t.fec_send_offers.get(&mid)?;
+                    self.downs.get(di)?.bound_emitted.then_some(di)
                 })
                 .collect();
             for di in rebind {
@@ -1599,8 +1598,7 @@ impl MediaEngine {
         for (&mid, decl) in &t.fec_send_offers {
             if t.fec_send_answered.get(&mid) != Some(&decl.pt) {
                 close.push(mid);
-            } else if !t.fec_send.contains_key(&decl.media)
-                && let Some(&di) = self.down_by_mid.get(&(tid, mid))
+            } else if let Some(&di) = self.down_by_mid.get(&(tid, mid))
                 && self.downs.get(di).is_some_and(|d| d.bound_emitted)
             {
                 // Existing down tracks do not emit another Bound on an ICE restart.

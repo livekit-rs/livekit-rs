@@ -79,6 +79,7 @@ fn answer_accepting_fec(
     tid: TransportId,
     mid: &Mid,
     pt: u8,
+    timing: bool,
     now: Instant,
 ) {
     let mut events = Vec::new();
@@ -110,6 +111,14 @@ fn answer_accepting_fec(
             out
         })
     });
+    let text = if timing {
+        text
+    } else {
+        text.split_inclusive('\n')
+            .filter(|line| !line.starts_with("a=extmap:")
+                || !(line.contains("abs-send-time") || line.contains("transport-wide-cc")))
+            .collect()
+    };
     engine.on_remote_description(tid, SdpType::Answer, text, id, now);
     engine.run(now);
 }
@@ -338,6 +347,7 @@ fn loopback(protect: bool) -> Loopback {
         sub_tid,
         &sub_mid,
         decl.pt,
+        true,
         negotiated,
     );
 
@@ -640,17 +650,34 @@ fn loopback(protect: bool) -> Loopback {
     // Repeat negotiation on the live dual-PC leg. A plain str0m answer
     // omits FlexFEC, then the next answer accepts it again.
     if out.pair_declared {
-        for (seconds, accept) in [(15, false), (16, true)] {
+        for (seconds, accept, timing) in [
+            (15, true, true),
+            (16, true, false),
+            (17, false, false),
+            (18, true, false),
+        ] {
             let at = negotiated + Duration::from_secs(seconds);
             engine.handle_command(MediaCommand::IceRestart { transport: sub_tid }, at);
             engine.run(at);
             assert_eq!(engine.transports[&sub_tid].fec_send_offers[&sub_mid], decl);
             if accept {
-                answer_accepting_fec(&mut engine, &mut subscriber, sub_tid, &sub_mid, decl.pt, at);
+                answer_accepting_fec(&mut engine, &mut subscriber, sub_tid, &sub_mid, decl.pt, timing, at);
             } else {
                 answer_server_offer(&mut engine, &mut subscriber, sub_tid, at);
             }
             let t = &engine.transports[&sub_tid];
+            if accept {
+                let cfg = t.fec_send[&decl.media].cfg();
+                let ids = flow_mutable_ids(cfg);
+                let exts = t.rtc.media(sub_mid).unwrap().remote_extmap();
+                let mut expected = [
+                    str0m::rtp::Extension::AbsoluteSendTime,
+                    str0m::rtp::Extension::TransportSequenceNumber,
+                ].into_iter().filter_map(|ext| exts.id_of(ext)).collect::<Vec<_>>();
+                expected.sort_unstable();
+                assert_eq!(expected.is_empty(), !timing);
+                assert_eq!(ids, expected, "repair timing at {seconds}s");
+            }
             assert_eq!(t.fec_send_answered.contains_key(&sub_mid), accept);
             assert_eq!(t.fec_send.contains_key(&decl.media), accept);
             assert_eq!(t.rtc.fec_send_pair(decl.media.into()).is_some(), accept);
