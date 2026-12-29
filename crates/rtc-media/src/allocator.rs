@@ -106,10 +106,19 @@ impl AllocTrack {
     /// ProvisionalAllocate skips unmeasured cells. BandwidthRequested can
     /// fall back to the last committed price only for a retained target.
     pub(crate) fn price_allocation(&mut self, retained: Option<(LayerGrant, u64)>) {
-        if self.recovery.is_none() {
+        let Some(recovery) = self.recovery else {
             return;
-        }
+        };
         self.bitrates = self.recovery_rates();
+        // Go AllocateOptimal keeps an unmanaged share at its highest seen
+        // temporal layer. A static screen may only have a base-layer price.
+        // Charge that rate at the target without changing the measured mask.
+        if self.exempt && retained.is_none() && self.cap().valid() {
+            self.max_temporal = self.max_temporal.min(recovery.width - 1);
+            let target = self.cap();
+            let price = optimal_at(&self.bitrates, target).1;
+            self.bitrates[target.spatial as usize][target.temporal as usize] = price;
+        }
         if let Some((grant, requested)) = retained
             && grant.valid()
             && self.cost(grant) == 0

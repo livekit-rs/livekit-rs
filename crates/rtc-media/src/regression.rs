@@ -4454,10 +4454,29 @@ fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocat
         up.record_bitrate_bytes(0, temporal, 75_000, first);
     }
     e.bitrate_report_timers(now + Duration::from_secs(4));
-    let share = e.downs.get(share).unwrap();
+    let share_di = share;
+    let share = e.downs.get(share_di).unwrap();
     assert_eq!(share.last_grant, original);
     assert_eq!(e.transports[&tid].allocated_bps, 750_000);
     assert_eq!(share.last_requested_bps, 350_000);
+
+    // A static screen can lose all enhancement samples, then go silent.
+    // Preserve the selected temporal ceiling but reserve only live bytes.
+    let (share_ui, camera_ui) = (share.up, e.downs.get(camera).unwrap().up);
+    let mut at = now + Duration::from_secs(4);
+    e.ups.get_mut(share_ui).unwrap().record_bitrate_bytes(0, 0, 50_000, at);
+    for expected in [100_000, 0] {
+        let up = e.ups.get_mut(camera_ui).unwrap();
+        for temporal in 0..4 {
+            up.record_bitrate_bytes(0, temporal, 100_000, at);
+        }
+        at += Duration::from_secs(4);
+        e.bitrate_report_timers(at);
+        let screen = e.downs.get(share_di).unwrap();
+        assert_eq!(screen.last_grant, original);
+        assert_eq!(screen.last_requested_bps, expected);
+        assert_eq!(e.transports[&tid].allocated_bps, 400_000 + expected);
+    }
 }
 
 #[test]
