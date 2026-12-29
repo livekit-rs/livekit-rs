@@ -222,3 +222,37 @@ fn a_video_down_track_never_reaches_the_audio_manager() {
         "video demand goes to the quality manager, never the audio one"
     );
 }
+
+#[test]
+fn unmute_refreshes_audio_demand_and_unpublish_releases_the_manager() {
+    let mut f = fixture(&[OPUS, RED], &[OPUS]);
+    let now = Instant::now();
+    let sid = TrackSid::from(SID);
+    f.engine.notify_audio_codec_negotiated(f.downs[0]);
+    let expected = drain(&mut f.engine);
+    assert_eq!(expected, vec![vec![(OPUS.to_string(), true)]]);
+    f.engine.set_publisher_muted(&sid, true, now);
+    assert!(drain(&mut f.engine).is_empty());
+    f.engine.set_publisher_muted(&sid, false, now);
+    assert_eq!(drain(&mut f.engine), expected);
+    f.engine.unpublish(&sid, now);
+    assert!(!f.engine.audio_dynacast.contains_key(&sid));
+}
+
+#[test]
+fn restart_reannounces_unchanged_audio_demand_only_for_the_restarting_publisher() {
+    let mut f = fixture(&[OPUS, RED], &[OPUS, RED]);
+    f.engine.notify_audio_codec_negotiated(f.downs[0]);
+    f.engine.notify_audio_codec_negotiated(f.downs[1]);
+    let expected = drain(&mut f.engine).pop().unwrap();
+    assert_eq!(expected.len(), 2);
+    f.engine.restart_publisher_dynacast(&"other".into(), Instant::now());
+    f.engine.notify_audio_codec_negotiated(f.downs[0]);
+    assert!(drain(&mut f.engine).is_empty());
+    f.engine.restart_publisher_dynacast(&"PA_pub".into(), Instant::now());
+    assert!(drain(&mut f.engine).is_empty());
+    f.engine.notify_audio_codec_negotiated(f.downs[0]);
+    assert_eq!(drain(&mut f.engine), vec![expected]);
+    f.engine.notify_audio_codec_negotiated(f.downs[1]);
+    assert!(drain(&mut f.engine).is_empty());
+}

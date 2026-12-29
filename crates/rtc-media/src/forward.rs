@@ -345,6 +345,7 @@ impl MediaEngine {
         // event may resurrect an unpublished track.
         self.up_by_sid.remove(sid);
         self.codec_receivers.remove(sid);
+        self.audio_dynacast.remove(sid);
         let receivers = self
             .ups
             .iter()
@@ -419,6 +420,21 @@ impl MediaEngine {
     }
 
     pub(crate) fn set_publisher_muted(&mut self, sid: &TrackSid, muted: bool, now: Instant) {
+        // MediaTrack.SetMuted forces the current codec demand once per
+        // publication before unmuting, even with multiple receiver rows.
+        if !muted
+            && let Some(manager) = self.audio_dynacast.get_mut(sid)
+            && let Some(up) = self.up_by_sid.get(sid).and_then(|ui| self.ups.get(*ui))
+        {
+            let codecs = manager.force_update();
+            if !codecs.is_empty() {
+                self.events.push(MediaEvent::SubscribedAudioCodec {
+                    publisher: up.publisher.clone(),
+                    track_sid: sid.clone(),
+                    codecs,
+                });
+            }
+        }
         if let Some(spec) = self.published.get_mut(sid) {
             spec.muted = muted;
         }
@@ -1839,6 +1855,9 @@ impl MediaEngine {
     ) {
         let tracks = self.publisher_dynacast_tracks(participant);
         for sid in tracks {
+            if let Some(manager) = self.audio_dynacast.get_mut(&sid) {
+                manager.restart();
+            }
             for (_, up) in self.ups.iter_mut() {
                 if up.sid != sid || &up.publisher != participant {
                     continue;

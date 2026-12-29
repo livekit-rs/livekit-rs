@@ -271,6 +271,19 @@ pub(crate) struct DynacastAudio {
 }
 
 impl DynacastAudio {
+    /// Restart keeps current demand and subscriber membership. The first
+    /// evaluation after ICE recovery must commit even an unchanged value.
+    pub(crate) fn restart(&mut self) {
+        self.committed.clear();
+        for quality in self.qualities.values_mut() {
+            quality.initialized = false;
+        }
+    }
+
+    pub(crate) fn force_update(&mut self) -> Vec<SubscribedAudioCodec> {
+        self.update(true)
+    }
+
     /// Go `NotifySubscription` (:94-103): the quality is created on demand for
     /// an unseen mime, its refcount decides the enablement, and each enablement
     /// the quality reports lands in `subscribedCodecs` before the manager
