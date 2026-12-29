@@ -595,9 +595,7 @@ impl HttpsClient {
                     }
                 })?;
                 let status = response.status().as_u16();
-                if !matches!(status, 301 | 302 | 303 | 307 | 308) || !self.follow_redirects {
-                    // A guarded client stops here: `A redirect is reported as the receiver's
-                    // answer, not followed` (`webhook/resource_url_notifier.go:176-181`).
+                if !matches!(status, 301 | 302 | 303 | 307 | 308) {
                     return Ok((status, response.headers().clone()));
                 }
                 // Like Go net/http, treat an empty Location as absent. Joining
@@ -609,16 +607,13 @@ impl HttpsClient {
                 else {
                     return Ok((status, response.headers().clone()));
                 };
-                if hop == 9 {
-                    return Err(HttpsError::Request("stopped after 10 redirects".into()));
-                }
                 // HeaderValue::to_str rejects raw UTF-8. Let URL resolution
                 // percent-encode non-ASCII paths like Go's net/http, but never
                 // let it silently strip embedded control bytes.
                 let location = std::str::from_utf8(location.as_bytes())
                     .map_err(|e| HttpsError::Request(e.to_string()))?;
                 if location.bytes().any(|b| b.is_ascii_control()) {
-                    return Err(HttpsError::Request("control byte in redirect URL".into()));
+                    return Err(HttpsError::Transport("control byte in redirect URL".into()));
                 }
                 // net/url unescapes paths and fragments but preserves RawQuery.
                 // Validate before join can normalize away a malformed segment.
@@ -640,7 +635,16 @@ impl HttpsClient {
                 }
                 let next = url
                     .join(location)
-                    .map_err(|e| HttpsError::Request(e.to_string()))?;
+                    .map_err(|e| HttpsError::Transport(format!("invalid redirect URL: {e}")))?;
+                // net/http parses Location before calling CheckRedirect. Even
+                // guarded clients retry malformed responses at the original URL,
+                // but must never dial a redirect target.
+                if !self.follow_redirects {
+                    return Ok((status, response.headers().clone()));
+                }
+                if hop == 9 {
+                    return Err(HttpsError::Request("stopped after 10 redirects".into()));
+                }
                 if !matches!(next.scheme(), "http" | "https") {
                     return Err(HttpsError::Request(
                         "redirect must use http or https".into(),
@@ -773,37 +777,50 @@ mod tests {
     #[tokio::test]
     async fn webhook_redirect_checks_escapes_outside_the_raw_query() {
         let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
-        for (location, valid) in [
-            ("/bad%2", false),
-            ("/ok?x=%zz", true),
-            ("/ok#%zz", false),
-            ("/ok%25", true),
-        ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                for code in [307, 200] {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut buf = Vec::new();
-                    while !buf.ends_with(b"\r\n\r\n") {
-                        buf.push(stream.read_u8().await.unwrap());
+        let guarded_client = HttpsClient::with_dial_guard(
+            Duration::from_secs(1),
+            Some(Duration::from_secs(3)),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
+        for (client, guarded) in [(&guarded_client, true), (&client, false)] {
+            for (location, valid) in [
+                ("/bad%2", false),
+                ("/ok?x=%zz", true),
+                ("/ok#%zz", false),
+                ("/ok%25", true),
+                ("http://[bad", false),
+                ("/a\tb", false),
+            ] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move {
+                    for code in [307, 200]
+                        .into_iter()
+                        .take(if guarded || !valid { 1 } else { 2 })
+                    {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut buf = Vec::new();
+                        while !buf.ends_with(b"\r\n\r\n") {
+                            buf.push(stream.read_u8().await.unwrap());
+                        }
+                        let reply = format!(
+                            "HTTP/1.1 {code} Test\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        stream.write_all(reply.as_bytes()).await.unwrap();
                     }
-                    let reply = format!(
-                        "HTTP/1.1 {code} Test\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                });
+                let result = client.post(&url, HeaderMap::new(), Bytes::new()).await;
+                if valid {
+                    assert_eq!(result.unwrap().0, if guarded { 307 } else { 200 });
+                    server.await.unwrap();
+                } else {
+                    server.await.unwrap();
+                    assert!(
+                        matches!(result, Err(HttpsError::Transport(ref msg)) if msg.contains("redirect")),
+                        "{location}: {result:?}"
                     );
-                    stream.write_all(reply.as_bytes()).await.unwrap();
                 }
-            });
-            let result = client.post(&url, HeaderMap::new(), Bytes::new()).await;
-            if valid {
-                assert_eq!(result.unwrap().0, 200);
-                server.await.unwrap();
-            } else {
-                server.abort();
-                assert!(
-                    matches!(result, Err(HttpsError::Transport(ref msg)) if msg.contains("invalid URL escape")),
-                    "{location}: {result:?}"
-                );
             }
         }
     }
