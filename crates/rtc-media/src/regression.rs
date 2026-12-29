@@ -8831,6 +8831,14 @@ struct SourceRedWire {
 /// recorded type (after asserting it was negotiated) is what a peer whose SDP lists only Opus
 /// produces, and the forwarder must then fall back to the primary payload.
 fn single_pc_source_red(active_red: bool, peer_advertises_chain: bool) -> SourceRedWire {
+    source_red_wire(active_red, peer_advertises_chain, false)
+}
+
+fn source_red_wire(
+    active_red: bool,
+    peer_advertises_chain: bool,
+    burst_loss: bool,
+) -> SourceRedWire {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::TrackSettings;
@@ -8927,13 +8935,36 @@ fn single_pc_source_red(active_red: bool, peer_advertises_chain: bool) -> Source
                 .stream_tx_by_mid(tx_mid, None)
                 .expect("the published audio m-line has a sender stream");
             let seq_no = stream.next_seq_no();
-            stream.write_rtp(str0m::rtp::RtpWrite::new(
-                red_pt,
-                seq_no,
-                (tick * 480) as u32,
-                now,
-                published_red_chain(marker),
-            ));
+            let payload = if burst_loss && marker == 6 {
+                // Two missing packets, spaced 240 and 720 ticks from their predecessors.
+                str0m::rtp::RedEncoder::encode(
+                    111,
+                    &opus_frame(marker),
+                    &[
+                        str0m::rtp::RedundantBlock {
+                            pt: 111,
+                            timestamp_offset: 1200,
+                            payload: opus_frame(4),
+                        },
+                        str0m::rtp::RedundantBlock {
+                            pt: 111,
+                            timestamp_offset: 480,
+                            payload: opus_frame(5),
+                        },
+                    ],
+                )
+            } else {
+                published_red_chain(marker)
+            };
+            if !burst_loss || !matches!(marker, 4 | 5) {
+                stream.write_rtp(str0m::rtp::RtpWrite::new(
+                    red_pt,
+                    seq_no,
+                    (tick * 480) as u32,
+                    now,
+                    payload,
+                ));
+            }
             marker = marker.wrapping_add(1);
         }
         loop {
@@ -9072,6 +9103,13 @@ fn red_publication_forwards_the_published_chain_with_active_red_encoding_off() {
             "frame {marker}: the synthesis switch may not strip or re-wrap the published chain"
         );
     }
+}
+
+#[test]
+fn variable_duration_red_burst_recovers_both_missing_opus_packets() {
+    let wire = source_red_wire(false, false, true);
+    let markers: Vec<_> = wire.frames.iter().map(|f| f.2).collect();
+    assert!(markers.windows(4).any(|w| w == [3, 4, 5, 6]), "{markers:?}");
 }
 
 #[test]

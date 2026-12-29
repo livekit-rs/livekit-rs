@@ -581,6 +581,7 @@ impl MediaEngine {
         }
         rtc.set_ice_selected_receive_timeout(Some(Duration::from_secs(15)));
         rtc.set_video_packet_events(true);
+        rtc.set_livekit_red_recovery(true);
         // VP8 publishers can strip PictureID/TID and carry temporal metadata
         // solely in the authenticated dependency descriptor.
         rtc.set_all_video_packet_events(

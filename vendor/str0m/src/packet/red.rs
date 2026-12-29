@@ -194,10 +194,13 @@ impl RedDecoder {
 pub(crate) fn red_same_pt_blocks<'a>(
     redundant: &'a [RedBlock<'a>],
     primary_pt: u8,
-) -> impl Iterator<Item = &'a RedBlock<'a>> {
+) -> impl Iterator<Item = (usize, &'a RedBlock<'a>)> {
+    // Count positions before filtering: a foreign block still occupies a slot.
     redundant
         .iter()
-        .filter(move |b| b.pt == primary_pt && b.timestamp_offset > 0)
+        .enumerate()
+        .filter(move |(_, b)| b.pt == primary_pt && b.timestamp_offset > 0)
+        .map(|(index, b)| (redundant.len() - index, b))
 }
 
 /// Go `maxRedPayload` in livekit-server `pkg/sfu/redreceiver.go`: a primary frame of at least
@@ -1151,7 +1154,7 @@ mod test {
             block(111, 960),
         ];
         let offsets: Vec<u32> = red_same_pt_blocks(&redundant, 111)
-            .map(|b| b.timestamp_offset)
+            .map(|(_, b)| b.timestamp_offset)
             .collect();
         assert_eq!(offsets, vec![1920, 960]);
     }

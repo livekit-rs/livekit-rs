@@ -115,6 +115,7 @@ pub(crate) struct Session {
     reordering_size_video: usize,
     reordering_timeout_audio: Option<Duration>,
     resume_opus_after_outage: bool,
+    pub(crate) livekit_red_recovery: bool,
     reordering_timeout_video: Option<Duration>,
     intervals: RtcpReportIntervals,
     pub send_buffer_audio: usize,
@@ -276,6 +277,7 @@ impl Session {
             reordering_size_video: config.reordering_size_video,
             reordering_timeout_audio: config.reordering_timeout_audio,
             resume_opus_after_outage: config.resume_opus_after_outage,
+            livekit_red_recovery: false,
             reordering_timeout_video: config.reordering_timeout_video,
             intervals: config.intervals,
             send_buffer_audio: config.send_buffer_audio,
@@ -1504,13 +1506,10 @@ impl Session {
             let Some(un) = un_red(&mut header, data, pt) else {
                 return;
             };
-            // Each redundant block carries an earlier frame. Place it at the sequence number it
-            // belongs to (derived from its timestamp and the packets received around it, see
-            // `StreamRx::red_locate_seq`) and, if that is still missing, deliver it as a
-            // recovered packet so a loss is filled without a retransmission. Only same-PT blocks
-            // are considered: RFC 2198 permits a redundant block of another codec, which must
-            // never be fed to this depayloader.
-            for b in red_same_pt_blocks(&un.redundant, *pt) {
+            let depth = self
+                .livekit_red_recovery
+                .then(|| stream.livekit_red_depth(seq_no));
+            for (distance, b) in red_same_pt_blocks(&un.redundant, *pt) {
                 // Skip recovery (rather than inject a bad timestamp) if the offset somehow
                 // exceeds the primary's extended media time.
                 let Some(numer) = receipt_outer
@@ -1520,16 +1519,19 @@ impl Session {
                 else {
                     continue;
                 };
-                // `None` when the block can't be tied to a currently-missing seq no (see
-                // `red_locate_seq` for the exact vs. best-effort cases), or when that seq no
-                // was already received or recovered. Recovery only ever fills a hole.
-                let Some(rec_seq) = stream.red_locate_seq(seq_no, numer) else {
+                // LiveKit uses block order for sequence numbers, leaving
+                // timestamp offsets independent of Opus packet duration.
+                let missing = match depth {
+                    Some(limit) if distance <= limit => stream.red_missing_at(seq_no, distance),
+                    Some(_) => None,
+                    None => stream.red_locate_seq(seq_no, numer),
+                };
+                let Some(rec_seq) = missing else {
                     continue;
                 };
                 // Mark it so the seq is neither NACKed nor recovered again from a later packet.
                 // It is not counted as received (it was lost on the wire), so reception reports
-                // still carry the real loss. `red_locate_seq` now rejects this seq, which also
-                // dedups a malformed packet repeating the same offset.
+                // still carry the real loss.
                 stream.mark_red_recovered(rec_seq, numer);
 
                 let rec_time = MediaTime::new(numer, clock_rate);

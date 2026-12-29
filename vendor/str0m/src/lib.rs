@@ -1511,6 +1511,11 @@ impl Rtc {
         self.session.forwarding_timing_enabled = enabled;
     }
 
+    /// Use the LiveKit publisher convention of consecutive Opus RED blocks.
+    pub fn set_livekit_red_recovery(&mut self, enabled: bool) {
+        self.session.livekit_red_recovery = enabled;
+    }
+
     /// Emit original authenticated video packets alongside normal frame events.
     /// Disabled by default. Drain output after each input to retain every packet.
     pub fn set_video_packet_events(&mut self, enabled: bool) {

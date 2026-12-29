@@ -92,6 +92,7 @@ pub struct StreamRx {
     /// RFC 2198 RED redundant blocks (which carry a timestamp, not a seq no) at the right
     /// sequence number. Bounded by `RED_RECENT_PACKETS`.
     red_recent: VecDeque<(SeqNo, u64)>,
+    highest_red_seq: Option<SeqNo>,
 
     /// Last observed media time in an RTP packet.
     last_time: Option<MediaTime>,
@@ -211,6 +212,7 @@ impl StreamRx {
             register_rtx: None,
             previous_repair: None,
             red_recent: VecDeque::new(),
+            highest_red_seq: None,
             last_time: None,
             pending_request_keyframe: None,
             pending_request_remb: None,
@@ -523,6 +525,21 @@ impl StreamRx {
         while self.red_recent.len() > RED_RECENT_PACKETS {
             self.red_recent.pop_front();
         }
+    }
+
+    /// LiveKit's RED depacketizer starts history at the first carrier and
+    /// only considers the preceding eight sequence slots, even on reordering.
+    pub(crate) fn livekit_red_depth(&mut self, carrier: SeqNo) -> usize {
+        let previous = self.highest_red_seq.replace(carrier);
+        let Some(previous) = previous else { return 0 };
+        let highest = previous.max(carrier);
+        self.highest_red_seq = Some(highest);
+        8u64.saturating_sub(*highest - *carrier).min(2) as usize
+    }
+
+    pub(crate) fn red_missing_at(&self, carrier: SeqNo, distance: usize) -> Option<SeqNo> {
+        let seq = SeqNo::from((*carrier).checked_sub(distance as u64)?);
+        self.register.as_ref()?.accepts(seq).then_some(seq)
     }
 
     /// Work out which (still missing) sequence number a RED redundant block belongs to.
@@ -1086,6 +1103,7 @@ impl StreamRx {
         self.register = Some(ReceiverRegister::new(None));
         self.admitted_timestamp = None;
         self.red_recent.clear();
+        self.highest_red_seq = None;
         self.last_time = None;
         self.last_clock_rate = None;
         self.media_clock_ready = false;
@@ -1135,6 +1153,7 @@ impl StreamRx {
         // Reset all SSRC-specific state
         self.register = None;
         self.red_recent.clear();
+        self.highest_red_seq = None;
         self.last_time = None;
         self.last_clock_rate = None;
         self.media_clock_ready = false;
@@ -1198,6 +1217,7 @@ impl StreamRx {
             old.1 = None;
         }
         self.red_recent.clear();
+        self.highest_red_seq = None;
         self.reset_roc = Some(roc);
     }
 
