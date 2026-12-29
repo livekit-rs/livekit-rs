@@ -2221,17 +2221,29 @@ impl MediaEngine {
         let mut changed = HashMap::new();
         for (_, up) in self.ups.iter_mut() {
             let layers_changed = up.advance_layer_activity(now);
-            if !up.advance_bitrate_reports(now) && !layers_changed {
+            let reallocate = up.advance_bitrate_reports(now) || layers_changed;
+            let reprice = up.take_bitrate_price_change();
+            if !reallocate && !reprice {
                 continue;
             }
             for &di in &up.subscribers {
                 if let Some(tid) = self.downs.get(di).and_then(|d| d.transport) {
-                    changed.entry(tid).or_insert_with(Vec::new).push(di);
+                    let tracks = changed.entry(tid).or_insert_with(Vec::new);
+                    if reallocate {
+                        tracks.push(di);
+                    }
                 }
             }
         }
         for (tid, tracks) in changed {
-            self.allocate_changed_tracks(tid, &tracks, now);
+            if !tracks.is_empty() {
+                self.allocate_changed_tracks(tid, &tracks, now);
+            } else if self.transports.get(&tid).is_some_and(|t| t.has_bwe) {
+                // Go reads live rates in BandwidthRequested and
+                // GetNextHigherTransition. Refresh their cached inputs
+                // without stopping a probe or replacing a committed grant.
+                self.update_transport_allocation(tid, now, AllocationPass::Retain);
+            }
         }
     }
 

@@ -131,6 +131,7 @@ pub(crate) struct UpTrack {
     dd_bitrate_aggregated: bool,
     dd_active_spatial: Option<usize>,
     bitrate_report_pending: bool,
+    bitrate_price_pending: bool,
     layer_change_at: Option<Instant>,
     cost_generation: u64,
     pub(crate) max_seen_temporal: Option<i32>,
@@ -269,6 +270,7 @@ impl UpTrack {
             dd_bitrate_aggregated: false,
             dd_active_spatial: None,
             bitrate_report_pending: false,
+            bitrate_price_pending: false,
             layer_change_at: None,
             cost_generation: next_cost_generation(),
             max_seen_temporal: None,
@@ -462,6 +464,7 @@ impl UpTrack {
         self.bitrate_started_at = [None; 3];
         self.dd_active_spatial = None;
         self.bitrate_report_pending = false;
+        self.bitrate_price_pending = false;
         self.window_start = now;
         for layer in &mut self.stats {
             layer.window_bytes = 0;
@@ -1428,12 +1431,14 @@ impl UpTrack {
         if self.dd_bitrate_aggregated {
             let rates = std::mem::take(&mut stat.dd_window_bytes)
                 .map(|bytes| (bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64);
+            self.bitrate_price_pending |= stat.dd_bitrates != rates;
             self.bitrate_report_pending |= availability_changed(stat.dd_bitrates, rates);
             stat.dd_bitrates = rates;
         } else {
             let rates = std::mem::take(&mut stat.window_bytes_t)
                 .map(|bytes| (bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64);
             let rate = (stat.window_bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
+            self.bitrate_price_pending |= stat.bitrate_bps_t != rates;
             self.bitrate_report_pending |= availability_changed(stat.bitrate_bps_t, rates);
             stat.bitrate_bps = rate;
             stat.bitrate_bps_t = rates;
@@ -1482,7 +1487,7 @@ impl UpTrack {
 
     pub(crate) fn next_bitrate_report(&self) -> Option<Instant> {
         let intervals = self.configured_bitrate_intervals()?;
-        if self.bitrate_report_pending {
+        if self.bitrate_report_pending || self.bitrate_price_pending {
             return self.cost_completed_at.iter().copied().flatten().min();
         }
         self.bitrate_started_at
@@ -1500,6 +1505,10 @@ impl UpTrack {
                 }
             }
         }
+    }
+
+    pub(crate) fn take_bitrate_price_change(&mut self) -> bool {
+        std::mem::take(&mut self.bitrate_price_pending)
     }
 
     pub(crate) fn advance_bitrate_reports(&mut self, now: Instant) -> bool {

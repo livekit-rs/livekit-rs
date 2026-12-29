@@ -4124,7 +4124,11 @@ fn check_receiver_reprobe(keep_base: bool) {
     let mut cfg = e.cfg.rtc.congestion_control.clone();
     cfg.use_send_side_bwe = false;
     cfg.use_send_side_bwe_interceptor = false;
-    // Keep the track deficient even at the initial 100 Mbps estimate.
+    // The cold allocator has no committed estimate. Give the retained
+    // base enough headroom through the configured floor.
+    if keep_base {
+        cfg.stream_allocator.min_channel_capacity = 500_000;
+    }
     let ui = e.downs.get(di).unwrap().up;
     let up = e.ups.get_mut(ui).unwrap();
     if keep_base {
@@ -4140,6 +4144,7 @@ fn check_receiver_reprobe(keep_base: bool) {
         up.record_bitrate_bytes(0, 0, 62_500, now);
         up.record_bitrate_bytes(1, 0, 18_750_000, now);
         up.advance_bitrate_reports(now + Duration::from_secs(1));
+        assert!(up.take_bitrate_price_change());
     } else {
         up.layers[0].bitrate = 150_000_000;
     }
@@ -4154,6 +4159,17 @@ fn check_receiver_reprobe(keep_base: bool) {
         assert_eq!(e.downs.get(di).unwrap().last_requested_bps, 500_000);
     }
     let first = now + Duration::from_secs(4);
+    if keep_base {
+        // A new price without a layer change must reach the next probe
+        // before a periodic stats pass or the previous probe's settlement.
+        let up = e.ups.get_mut(ui).unwrap();
+        let at = now + Duration::from_secs(1);
+        up.record_bitrate_bytes(0, 0, 225_000, at);
+        up.record_bitrate_bytes(1, 0, 56_250_000, at);
+        e.bitrate_report_timers(first);
+        assert_eq!(e.transports[&tid].allocated_bps, 600_000);
+        assert_eq!(e.downs.get(di).unwrap().last_requested_bps, 500_000);
+    }
     e.probe_ping(first);
     let t = e.transports.get_mut(&tid).unwrap();
     assert_eq!(t.probe_counters().0, 1);
@@ -4162,12 +4178,11 @@ fn check_receiver_reprobe(keep_base: bool) {
     t.remote_feedback.as_mut().unwrap().finish(&mut t.rtc, &[], false, end);
     let settled = end + Duration::from_secs(1);
     if keep_base {
-        // Nine seconds since the first sample. The base now costs 700 kbps
+        // Six seconds since the last sample. The base now costs 700 kbps
         // and the upgrade is still above the available capacity.
         let up = e.ups.get_mut(ui).unwrap();
-        let at = now + Duration::from_secs(1);
-        up.record_bitrate_bytes(0, 0, 787_500, at);
-        up.record_bitrate_bytes(1, 0, 168_750_000, at);
+        up.record_bitrate_bytes(0, 0, 525_000, first);
+        up.record_bitrate_bytes(1, 0, 112_500_000, first);
         up.advance_bitrate_reports(settled);
     }
     e.probe_ping(settled);
