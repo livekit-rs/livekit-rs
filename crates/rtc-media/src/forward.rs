@@ -1178,35 +1178,36 @@ impl MediaEngine {
                         }
                     },
                 };
-                // Only a frame actually written to this PT is part of the forwarded
-                // source; an unmatched PT or an awaited backup codec never reached
-                // this down track in Go (a separate receiver/stream).
-                d.observe_source_seq(data.rid, data.pt, seq.0, seq.1, true, resumed);
-                // wrappedreceiver.go forwards a RED publication's packets as received, so
-                // the subscriber gets the publisher's own redundancy. Re-synthesizing it
-                // here would charge the down budget for blocks that were never published.
-                let chain = (!is_video && !d.encrypted)
-                    .then(|| up.red_chain(data.time.numer() as u32, seq.0 as u16, seq.1 as u16))
-                    .flatten();
-                let red_wire: Option<(Pt, std::sync::Arc<[u8]>)> = match chain.zip(
+                // WrappedReceiver sends recovered blocks only to the primary
+                // Opus leg. A RED subscriber receives the original carrier
+                // with the same blocks and the original sequence gap.
+                let red_pt = if !is_video && !d.encrypted {
                     writer
                         .payload_params()
                         .find(|p| p.pt() == pt)
-                        .and_then(|p| p.red()),
-                ) {
-                    // The local codec config must bind a chain type to the frame's PT and the
-                    // peer must have advertised that type. str0m folds a `red` mapping onto the
-                    // codec it protects, so a peer's accepted chain type is only knowable from
-                    // its SDP text (`remote_pts` never names it).
-                    Some((chain, red_pt))
-                        if t.remote_red_pts
-                            .get(&mid)
-                            .is_some_and(|pts| pts.contains(&*red_pt)) =>
-                    {
-                        Some((red_pt, chain.clone()))
-                    }
-                    _ => None,
+                        .and_then(|p| p.red())
+                        .filter(|red| {
+                            t.remote_red_pts
+                                .get(&mid)
+                                .is_some_and(|pts| pts.contains(&**red))
+                        })
+                } else {
+                    None
                 };
+                if red_pt.is_some()
+                    && data
+                        .ext_vals
+                        .user_values
+                        .get::<str0m::media::RedRecovered>()
+                        .is_some()
+                {
+                    continue;
+                }
+                d.observe_source_seq(data.rid, data.pt, seq.0, seq.1, true, resumed);
+                let red_wire = red_pt.and_then(|red| {
+                    up.red_chain(data.time.numer() as u32, seq.0 as u16, seq.1 as u16)
+                        .map(|chain| (red, chain.clone()))
+                });
                 let gap = std::mem::take(&mut d.pending_seq_gap);
                 let writer = if red_wire.is_none() {
                     writer.sequence_gap(gap)

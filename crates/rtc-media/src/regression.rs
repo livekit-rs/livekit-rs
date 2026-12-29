@@ -8908,10 +8908,19 @@ fn source_red_wire(
     let mut frames: Vec<(u8, Vec<u8>, u8)> = vec![];
     let mut delivered = vec![];
     let mut marker: u8 = 0;
+    // The generic peer waits up to 15 packets for reordering after loss.
+    // Check steady-state decoding after that window and inspect the gap on wire.
+    let mut before_gap: Option<u16> = None;
+    let target = SOURCE_RED_WINDOW
+        + if burst_loss && peer_advertises_chain {
+            24
+        } else {
+            2
+        };
     for tick in 0..3000u64 {
         let now = start + Duration::from_millis(tick * 10);
         client.handle_input(Input::Timeout(now)).unwrap();
-        if client.is_connected() && frames.len() < SOURCE_RED_WINDOW + 2 {
+        if client.is_connected() && frames.len() < target {
             let writer = client.writer(tx_mid).unwrap();
             let opus_pt = writer
                 .payload_params()
@@ -9000,6 +9009,16 @@ fn source_red_wire(
                             } else {
                                 opus_frame_marker(payload)
                             };
+                            if burst_loss && peer_advertises_chain {
+                                match marker {
+                                    3 => before_gap = Some(header.sequence_number),
+                                    6 => assert_eq!(
+                                        header.sequence_number,
+                                        before_gap.unwrap().wrapping_add(3)
+                                    ),
+                                    _ => {}
+                                }
+                            }
                             frames.push((pt, payload.to_vec(), marker));
                         }
                     }
@@ -9019,7 +9038,7 @@ fn source_red_wire(
                 ))
                 .unwrap();
         }
-        if frames.len() >= SOURCE_RED_WINDOW + 2 {
+        if frames.len() >= target {
             break;
         }
     }
@@ -9103,6 +9122,23 @@ fn red_publication_forwards_the_published_chain_with_active_red_encoding_off() {
             "frame {marker}: the synthesis switch may not strip or re-wrap the published chain"
         );
     }
+}
+
+#[test]
+fn red_passthrough_does_not_send_recovered_frames_as_extra_opus_packets() {
+    let wire = source_red_wire(false, true, true);
+    let markers: Vec<_> = wire.frames.iter().map(|f| f.2).collect();
+    assert!(markers.windows(2).any(|w| w == [3, 6]), "{markers:?}");
+    assert!(wire.all_pts.iter().all(|pt| *pt == 63));
+    let carrier = wire.frames.iter().find(|f| f.2 == 6).unwrap();
+    let blocks = str0m::rtp::RedDecoder::decode(&carrier.1).unwrap();
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|b| opus_frame_marker(b.payload))
+            .collect::<Vec<_>>(),
+        [4, 5, 6]
+    );
 }
 
 #[test]

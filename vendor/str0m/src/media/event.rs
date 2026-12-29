@@ -494,6 +494,11 @@ pub struct Vp9Forwarding {
     pub keyframe: bool,
 }
 
+/// Local provenance of an audio frame extracted from a redundant block.
+/// This marker is never serialized as an RTP extension.
+#[derive(Clone, Copy, Debug)]
+pub struct RedRecovered;
+
 /// Authenticated original AV1 RTP packet observed before frame assembly.
 /// Applications must drain output after every input as for RTP mode. The
 /// packet is boxed so enabling this path does not enlarge the Event union.

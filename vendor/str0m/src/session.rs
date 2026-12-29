@@ -1544,6 +1544,12 @@ impl Session {
                 // its own (e.g. audio level). Clear the carrier's extensions rather than let the
                 // recovered frame inherit the current packet's metadata.
                 rec_header.ext_vals = ExtensionValues::default();
+                if self.livekit_red_recovery {
+                    rec_header
+                        .ext_vals
+                        .user_values
+                        .set(crate::media::RedRecovered);
+                }
                 red_recovered.push((rec_header, Arc::from(b.payload), rec_seq, rec_time));
             }
             (receipt_outer, un.primary)
