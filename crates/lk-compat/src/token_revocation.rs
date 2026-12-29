@@ -413,7 +413,11 @@ impl TokenRevocation {
 fn unix_seconds(value: SystemTime) -> i64 {
     match value.duration_since(UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_secs() as i64,
-        Err(error) => -(error.duration().as_secs() as i64),
+        // time.Time.Unix returns the containing second, including before 1970.
+        Err(error) => {
+            let before = error.duration();
+            -(before.as_secs() as i128 + i128::from(before.subsec_nanos() != 0)) as i64
+        }
     }
 }
 
@@ -656,6 +660,7 @@ mod tests {
         // Go accepts `time.Unix(-62, 0)` and reports it as revoked; the store truncates seconds
         // with the same sign handling rather than clamping to the epoch.
         assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_secs(62)), -62);
+        assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_nanos(1)), -1);
         assert_eq!(unix_seconds(UNIX_EPOCH), 0);
         let store = LocalRevocationStore::default();
         let past = UNIX_EPOCH - Duration::from_secs(62);

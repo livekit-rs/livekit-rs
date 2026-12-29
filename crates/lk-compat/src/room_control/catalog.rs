@@ -1146,7 +1146,7 @@ impl RoomAllocator {
     pub async fn select_owner(&self, name: &str, explicit: &str) -> Result<String, CatalogError> {
         // A Redis lookup can outlast the remainder of the heartbeat window.
         // Like SelectRoomNode, check freshness only after the lookup completes.
-        match self.registry.get_node_for_room(name).await {
+        let stale = match self.registry.get_node_for_room(name).await {
             Ok(existing) if node_available(&existing.message, now_unix()) => {
                 if self.selector.at_capacity(&existing.message) {
                     return Err(CatalogError::Invalid(
@@ -1155,7 +1155,8 @@ impl RoomAllocator {
                 }
                 return Ok(existing.message.id);
             }
-            Ok(_) | Err(RegistryError::NotFound) => {}
+            Ok(existing) => Some(existing.message.id),
+            Err(RegistryError::NotFound) => None,
             Err(e) => return Err(e.into()),
         };
         let id = if explicit.is_empty() {
@@ -1175,7 +1176,19 @@ impl RoomAllocator {
             // a second lookup or a SERVING check on the explicit target.
             explicit.to_owned()
         };
+        // SelectRoomNode logs the chosen owner before attempting the Redis write.
+        tracing::info!(room = name, selectedNodeID = id.as_str(), "selected node for room");
         self.registry.set_node_for_room(name, &id).await?;
+        if !explicit.is_empty()
+            && let Some(previous) = stale.filter(|previous| previous != &id)
+        {
+            tracing::debug!(
+                room = name,
+                previous = previous.as_str(),
+                pinned = explicit,
+                "explicit create pin overrides an existing stale room assignment"
+            );
+        }
         Ok(id)
     }
 }

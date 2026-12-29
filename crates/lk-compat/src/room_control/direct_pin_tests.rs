@@ -208,7 +208,13 @@ async fn stale_assignment_is_adopted_by_the_pin_with_an_authority_log() {
         "the port must report that it replaced a stale assignment instead of \
          silently re-pinning (the honest-diagnostic half of this verdict): {captured}"
     );
+    assert!(captured.lines().any(|line| {
+        line.contains("selected node for room")
+            && line.contains(r#"room="pin-stale""#)
+            && line.contains(r#"selectedNodeID="ND_pin""#)
+    }));
     // The line must name both authorities, otherwise it is not actionable.
+    assert!(lines[0].contains(r#"previous="ND_stale""#));
     assert!(
         lines[0].contains("pinned=\"ND_pin\""),
         "the diagnostic must carry the pinned node: {}",

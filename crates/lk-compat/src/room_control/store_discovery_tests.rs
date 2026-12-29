@@ -1006,3 +1006,53 @@ async fn participant_precheck_decodes_the_stored_row() {
         "proto: cannot parse invalid wire-format data"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires owned loopback STORE_DISCOVERY_REDIS_URL with a dedicated db index"]
+async fn independent_revocation_clients_keep_the_latest_cutoff_and_longest_expiry() {
+    use crate::redis_endpoint::SharedConnection;
+    use crate::token_revocation::{RedisRevocationStore, TokenRevocationStore};
+    use std::time::UNIX_EPOCH;
+
+    let url = isolated_leg_url(6);
+    let mut probe = raw(&url).await;
+    require_empty_db(&mut probe).await;
+    let a = RedisRevocationStore::new(SharedConnection::from_connection(raw(&url).await));
+    let b = RedisRevocationStore::new(SharedConnection::from_connection(raw(&url).await));
+    let room = "a/b";
+    let identity = "x: y";
+    let key = "token_revocation:room:a%2Fb:participant:x%3A+y";
+    for (writer, reader, offset, ttl, expected) in
+        [(&a, &b, 1, 120, -1), (&b, &a, 62, 10, -1)]
+    {
+        writer
+            .revoke_room_participant(
+                room.into(),
+                identity.into(),
+                UNIX_EPOCH - Duration::from_nanos(offset * 1_000_000_000 - 1),
+                Duration::from_secs(ttl),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reader
+                .is_room_participant_revoked(identity.into(), room.into())
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+        let remaining: i64 = redis::cmd("PTTL")
+            .arg(key)
+            .query_async(&mut probe)
+            .await
+            .unwrap();
+        assert!((10_001..=120_000).contains(&remaining));
+    }
+    redis::cmd("SET")
+        .arg(key)
+        .arg("corrupt")
+        .query_async::<()>(&mut probe)
+        .await
+        .unwrap();
+    assert!(b.is_room_participant_revoked(identity.into(), room.into()).await.is_err());
+}
