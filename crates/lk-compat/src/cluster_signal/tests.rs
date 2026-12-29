@@ -384,6 +384,29 @@ async fn two_node_remote_join_case(
         assert_eq!(after.participant_rtc_connected, before.participant_rtc_connected);
         assert_eq!(after.participant_rtc_canceled, before.participant_rtc_canceled);
         relay.close().await;
+        // Route a delayed start to node 1 after its target moved to node 0.
+        // The old owner must decline it before starting participant admission.
+        let moved = rtc_core::ids::new_sid("moved_");
+        registry.set_node_for_room(&moved, &nodes[0].id()).await.unwrap();
+        let SignalConnection::Remote(mut stale) = signal
+            .connect_attempts(join(&room, &identity), 1, true, |_| {
+                codec::start_session(&join(&moved, &identity), vec![])
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected a remote relay");
+        };
+        let response = tokio::time::timeout(Duration::from_secs(3), stale.incoming.recv())
+            .await
+            .expect("stale owner must close its signal stream");
+        assert!(response.is_none());
+        stale.close().await;
+        let rejected = owner.node_stats().lifecycle;
+        assert_eq!(rejected.participant_rtc_init, after.participant_rtc_init + 1);
+        assert_eq!(rejected.participant_rtc_canceled, after.participant_rtc_canceled);
+        assert!(!owner.room_exists(&join(&moved, &identity).room));
+        registry.clear_room_state(&moved).await.unwrap();
     }
     controls[0]
         .create_room(pb::CreateRoomRequest {

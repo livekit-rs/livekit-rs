@@ -200,22 +200,9 @@ impl ClusterSignal {
             .map(|node| node.id())
             .unwrap_or_else(|| self.state.config.node_id.clone());
         if owner == node {
-            crate::signal::check_owner_profile_sizes(&self.state, &params)
-                .map_err(JoinError::ProfileLimit)?;
-            let session_started_at = tokio::time::Instant::now().into_std();
-            let prepared = control
-                .prepare_signal_room(crate::room_control::signal_create_request(&params))
-                .await
-                .map_err(|error| JoinError::Internal(error.message));
-            if let Err(error) = prepared {
-                self.state.manager.record_rtc_init();
-                self.state.manager.record_rtc_canceled(
-                    1,
-                    params.client.sdk,
-                    self.state.config.rtc.enable_warp && !params.capabilities.one_shot,
-                );
-                return Err(error);
-            }
+            let session_started_at = control
+                .prepare_rtc_session(crate::room_control::signal_create_request(&params), &params)
+                .await?;
             return self
                 .state
                 .manager
@@ -686,12 +673,6 @@ async fn owner_session(
         stop,
     } = relay;
     let room_only = params.identity.0.is_empty();
-    if !room_only
-        && let Err(message) = crate::signal::check_owner_profile_sizes(&state, &params)
-    {
-        finish_without_participant(sender, config, stop, None).await;
-        return Err(RpcError::new("invalid_argument", message));
-    }
     let Some(control) = state.room_control.as_ref() else {
         finish_without_participant(sender, config, stop, None).await;
         return Err(RpcError::new(
@@ -699,7 +680,6 @@ async fn owner_session(
             "room authority missing",
         ));
     };
-    let session_started_at = tokio::time::Instant::now().into_std();
     // Use the same room for owner selection, join and the admission ledger.
     // The legacy StartSession.room_name may be absent or stale.
     let room = params.room.name.0.clone();
@@ -707,24 +687,20 @@ async fn owner_session(
         name: room.clone(),
         ..Default::default()
     });
-    let prepared = control.prepare_signal_room(create).await;
-    // RoomManager.StartSession stops here for an empty identity. Count the
-    // incoming RTC request without creating a participant or a cancellation.
-    if room_only {
-        state.manager.record_rtc_init();
-        finish_without_participant(sender, config, stop, None).await;
-        return prepared;
-    }
-    if let Err(error) = prepared {
-        state.manager.record_rtc_init();
-        state.manager.record_rtc_canceled(
-            1,
-            params.client.sdk,
-            state.config.rtc.enable_warp && !params.capabilities.one_shot,
-        );
-        finish_without_participant(sender, config, stop, None).await;
-        return Err(error);
-    }
+    let session_started_at = match control.prepare_rtc_session(create, &params).await {
+        Ok(_) if room_only => {
+            finish_without_participant(sender, config, stop, None).await;
+            return Ok(());
+        }
+        Ok(started) => started,
+        Err(error) => {
+            finish_without_participant(sender, config, stop, None).await;
+            return Err(match error {
+                JoinError::ProfileLimit(message) => RpcError::new("invalid_argument", message),
+                other => failure(other),
+            });
+        }
+    };
     let mut cache = crate::signal::encode::RequestCache::default();
     for (index, request) in start.add_track_requests.iter().enumerate() {
         cache.store_with(

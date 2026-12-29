@@ -568,6 +568,40 @@ impl RoomControl {
             .await
             .map_err(Into::into)
     }
+    /// Signal.HandleSession verifies ownership before RoomManager.StartSession
+    /// starts timing, checks profile limits or attempts to create the room.
+    pub(crate) async fn prepare_rtc_session(
+        self: &Arc<Self>,
+        request: pb::CreateRoomRequest,
+        params: &rtc_core::session::JoinParams,
+    ) -> Result<std::time::Instant, rtc_core::session::JoinError> {
+        use rtc_core::session::JoinError;
+        let manager = &self.state.manager;
+        if let Err(error) = self.verify_signal_owner(&request.name).await {
+            manager.record_rtc_init();
+            return Err(JoinError::Internal(error.message));
+        }
+        let started = tokio::time::Instant::now().into_std();
+        let room_only = params.identity.0.is_empty();
+        if !room_only {
+            crate::signal::check_owner_profile_sizes(&self.state, params)
+                .map_err(JoinError::ProfileLimit)?;
+        }
+        let result = Box::pin(self.create_owner_with_expiry(request, None, None)).await;
+        // Successful participant starts are counted by join_started.
+        if room_only || result.is_err() {
+            manager.record_rtc_init();
+        }
+        if let Err(error) = result {
+            if !room_only {
+                // No participant exists yet to negotiate Warp.
+                manager.record_rtc_canceled(1, params.client.sdk, false);
+            }
+            return Err(JoinError::Internal(error.message));
+        }
+        Ok(started)
+    }
+
     pub async fn prepare_signal_room(
         self: &Arc<Self>,
         request: pb::CreateRoomRequest,
@@ -587,7 +621,7 @@ impl RoomControl {
         if assigned.message.id != local {
             return Err(RpcError::new(
                 "failed_precondition",
-                "called participant on incorrect node",
+                "current node isn't the RTC node for the room",
             ));
         }
         Ok(())
