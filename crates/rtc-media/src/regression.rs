@@ -7403,13 +7403,15 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
     use rtc_core::media_api::{MediaCommand, PublishedTrackSpec};
     use rtc_core::model::{TrackCodec, TrackKind, TrackSource};
 
-    for (one_shot, entry, disable_red) in [
-        (true, "whip", false),
-        (true, "whip-disabled", true),
-        (false, "signal", false),
-        (false, "signal-disabled", true),
+    for (one_shot, entry, disable_red, pcmu_red) in [
+        (true, "whip", false, false),
+        (true, "whip-disabled", true, false),
+        (false, "signal", false, false),
+        (false, "signal-disabled", true, false),
+        (true, "whip-pcmu-red", false, true),
     ] {
-        let want = if disable_red { "audio/opus" } else { "audio/red" };
+        let prefer_red = !disable_red && !pcmu_red;
+        let want = if prefer_red { "audio/red" } else { "audio/opus" };
         let now = Instant::now();
         let mut engine = engine(now);
         engine.cfg.enabled_codecs.push(CodecSpec {
@@ -7449,7 +7451,8 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
         let mut peer = Rtc::builder()
             .set_crypto_provider(rtc_crypto::provider().into())
             .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
-            .enable_opus(true, true)
+            .enable_opus(true, !pcmu_red)
+            .enable_pcmu(pcmu_red, pcmu_red)
             .build(now);
         let events = offer(&mut engine, &mut peer, tid, now, |change| {
             change.add_media(
@@ -7472,7 +7475,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
         // without it "opus" would also pass for a session that never offered RED.
         assert_eq!(
             engine.transports[&tid].remote_red_pts.get(&mid),
-            Some(&vec![63]),
+            Some(&vec![if pcmu_red { 61 } else { 63 }]),
             "{entry}: the publisher must actually negotiate the RED payload type"
         );
         assert_eq!(
@@ -7511,7 +7514,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             .filter_map(|value| value.split_once(' '))
             .find(|(pt, _)| *pt == first_pt)
             .map_or("", |(_, encoding)| encoding);
-        let (pt, codec) = if disable_red { ("111", "opus") } else { ("63", "red") };
+        let (pt, codec) = if prefer_red { ("63", "red") } else { ("111", "opus") };
         assert_eq!(first_pt, pt, "{entry}: {advertised:?}");
         assert_eq!(encoding, format!("{codec}/48000/2"), "{entry}: {advertised:?}");
         let sid = TrackSid::from("TR_whip_audio");

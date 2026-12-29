@@ -86,6 +86,7 @@ fn remote_sdp_within_limits(sdp: &str) -> bool {
 
 /// One audio/video section of a client offer (text-level info str0m does not expose).
 struct OfferSection {
+    offers_opus_red: bool,
     mid: Mid,
     mid_str: String,
     sdp_registration: bool,
@@ -106,6 +107,7 @@ fn offer_sections(sdp: &str) -> Vec<OfferSection> {
             let mid_str = sdp_munge::section_mid(s)?.to_string();
             let (sources, uses_rids) = sdp_receiver_sources(s);
             Some(OfferSection {
+                offers_opus_red: kind == "audio" && sdp_munge::offers_opus_red(s),
                 mid: Mid::from(mid_str.as_str()),
                 mid_str,
                 sdp_registration: receiver_registration_eligible(&sources, uses_rids),
@@ -665,7 +667,12 @@ impl MediaEngine {
                             )
                             .is_some_and(|spec| {
                                 claimed_audio.push(spec.sid.clone());
-                                red_enabled(spec)
+                                // An explicit codec declaration takes priority.
+                                // Only the automatic fallback requires Opus RED.
+                                match spec.codecs.first().map(|c| c.mime_type.as_str()) {
+                                    None | Some("") => s.offers_opus_red && !spec.disable_red,
+                                    Some(mime) => mime.eq_ignore_ascii_case("audio/red"),
+                                }
                             })
                         };
                     let info = RemoteInfo {

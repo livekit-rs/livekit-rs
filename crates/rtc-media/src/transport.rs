@@ -70,9 +70,8 @@ pub(crate) struct ChannelEntry {
 pub(crate) struct RemoteInfo {
     pub msid_track_id: String,
     pub rids: Vec<String>,
-    /// The publisher's receiver prefers the RFC 2198 chain type, so the published identity is read
-    /// from it rather than from the payload order the offer carried. Never a change to the answer
-    /// text: pion answers in the offer's order however the preferences are set.
+    /// RED promotion applies to both the publisher answer and the codec
+    /// identity announced for this receiving MID.
     pub receiver_prefers_red: bool,
     /// Current non-RID receiver's declared primary sources. Native receive
     /// streams may outlive an inactive m-line and its previous publication.

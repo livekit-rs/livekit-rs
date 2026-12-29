@@ -994,6 +994,44 @@ fn rtpmap_codec<'a>(section: &'a str, pt: &str) -> Option<&'a str> {
     })
 }
 
+/// Go setCodecPreferencesOpusRedForPublisher reads the first Opus PT in
+/// m-line order and searches the RED fmtp text for its decimal spelling.
+/// Other RED chains remain available to the normal codec negotiation.
+pub(crate) fn offers_opus_red(section: &str) -> bool {
+    let mut names = [None; 256];
+    // Pion registers these static payloads even without an rtpmap.
+    for (pt, name) in [(0, "PCMU"), (8, "PCMA"), (9, "G722")] {
+        names[pt] = Some(name);
+    }
+    for (pt, name) in rtpmap_payload_types(section) {
+        names[usize::from(pt)].get_or_insert(name);
+    }
+    let mut opus = None;
+    let mut red = Vec::new();
+    for pt in section.lines().next().unwrap_or_default().split_whitespace().skip(3) {
+        let Ok(pt) = pt.parse::<u8>() else {
+            return false;
+        };
+        let Some(name) = names[usize::from(pt)] else {
+            return false;
+        };
+        if name.eq_ignore_ascii_case("opus") && opus.is_none() {
+            opus = Some(pt);
+        } else if name.eq_ignore_ascii_case("red") && !red.contains(&pt) {
+            red.push(pt);
+        }
+    }
+    let Some(opus) = opus.filter(|&pt| pt != 0) else {
+        return false;
+    };
+    let opus = opus.to_string();
+    red.into_iter().any(|pt| {
+        fmtp_for(section, &pt.to_string())
+            .1
+            .is_some_and(|params| params.contains(&opus))
+    })
+}
+
 /// Go midOffersAnyCodec compares encoding names on this MID, including
 /// backup receivers. A missing mapping is inconclusive, not a rejection.
 pub(crate) fn offers_sender_codec(
@@ -1169,6 +1207,17 @@ fn rewrite_formats(answer: &str, kept: &[String], trim: bool) -> String {
 #[cfg(test)]
 mod codec_order_tests {
     use super::*;
+    #[test]
+    fn red_preference_uses_the_first_offered_opus_on_each_mid() {
+        let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 109 111 63 0 8 9\r\na=mid:a\r\n\
+a=rtpmap:111 opus/48000/2\r\na=rtpmap:109 OPUS/48000/2\r\n\
+a=rtpmap:63 red/48000/2\r\na=fmtp:63 109/109\r\n";
+        assert!(offers_opus_red(audio));
+        assert!(!offers_opus_red(&audio.replace("109 111", "111 109")));
+        assert!(!offers_opus_red(&audio.replace("109/109", "8/8")));
+        assert!(!offers_opus_red(&audio.replace("63 0", "0")));
+    }
+
     #[test]
     fn prefer_negotiated_audio_red_without_changing_its_opus_association() {
         let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 109 112 0\r\na=mid:4\r\na=recvonly\r\na=rtpmap:109 opus/48000/2\r\na=rtpmap:112 red/48000/2\r\na=fmtp:112 109/109\r\n";
