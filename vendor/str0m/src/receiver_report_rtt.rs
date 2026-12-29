@@ -71,6 +71,14 @@ impl Tracker {
         self.first.get_or_insert(seq);
         self.highest = self.highest.max(seq);
     }
+    // RTPStatsSender ignores leading padding, but a dropped slot after
+    // media starts can advance the receiver's highest acknowledged sequence.
+    pub fn padding(&mut self, seq: u64) {
+        if self.first.is_some() {
+            self.highest = self.highest.max(seq);
+        }
+    }
+
     pub fn sender_report(&mut self, ntp: SystemTime, now: Instant) {
         if self.first.is_some() {
             self.marker = Some((ntp.as_ntp_64(), now));
@@ -152,6 +160,17 @@ fn matched_rtt_ms(ntp: u64, sent_at: Instant, lsr: u32, dlsr: u32, now: Instant)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn padding_only_advances_an_established_sender() {
+        let mut tracker = Tracker::default();
+        tracker.padding(9);
+        assert_eq!(tracker.first, None);
+        tracker.primary(10);
+        tracker.padding(12);
+        tracker.padding(11);
+        assert_eq!((tracker.first, tracker.highest), (Some(10), 12));
+    }
+
     #[test]
     fn sender_cycles_and_stale_reports_follow_rtp_stats_sender() {
         let start = Instant::now();

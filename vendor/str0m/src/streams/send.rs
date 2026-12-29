@@ -945,7 +945,9 @@ impl StreamTx {
         } else if let Some(next) = self.poll_packet_resend(now, remote_rtx) {
             (next, false)
         } else if let Some(next) = self.poll_packet_regular(now) {
-            (next, false)
+            // Dropped-slot padding uses the regular send queue for ordering.
+            let padding = next.pkt.header.has_padding;
+            (next, padding)
         } else {
             let next = self.poll_packet_padding(now)?;
             (next, true)
@@ -1014,7 +1016,8 @@ impl StreamTx {
                 let opus_nack = param.spec().codec == crate::format::Codec::Opus
                     && (param.fb_nack() || retained_opus_nack);
                 let video_nack = param.spec().codec.is_video() && param.fb_nack();
-                let can_resend = (use_rtx || video_nack || opus_nack) && !is_red_packet;
+                let can_resend =
+                    !is_padding && (use_rtx || video_nack || opus_nack) && !is_red_packet;
 
                 if use_rtx && can_resend {
                     // Remember PT We want to set these directly on `self` here, but can't
@@ -1203,9 +1206,13 @@ impl StreamTx {
                     .then_some((header.payload_type, header.timestamp));
                 self.last_sent_seq_no = seq_no;
             }
-            self.rr_rtt.primary(*seq_no);
-            self.debug_primary
-                .observe(*seq_no, header.timestamp, header.marker);
+            if is_padding {
+                self.rr_rtt.padding(*seq_no);
+            } else {
+                self.rr_rtt.primary(*seq_no);
+                self.debug_primary
+                    .observe(*seq_no, header.timestamp, header.marker);
+            }
         }
 
         // The budget is fed and drained with the byte counts Go attributes to the send: header plus payload for
@@ -3181,6 +3188,32 @@ mod test {
             None
         );
         assert_eq!(audio.rtx_capped(), [1, 0]);
+    }
+
+    #[test]
+    fn dropped_slot_padding_does_not_reopen_an_exhausted_rtx_budget() {
+        let now = Instant::now();
+        let mut stream = nacked_stream(now, Some(MediaKind::Video));
+        stream.resends.clear();
+        stream.set_rtx_budget(0.5, 1500);
+        stream.rtx_budget.as_mut().unwrap().spend(1500);
+        stream.write_rtp(RtpWrite::padding_only(96.into(), 11.into(), 93_000, now));
+        stream.send_queue.handle_timeout(now);
+        let mut buf = Vec::new();
+        let receipt = stream
+            .poll_packet(
+                now,
+                &ExtensionMap::standard(),
+                None,
+                CodecConfig::new_with_defaults().params(),
+                &mut buf,
+            )
+            .unwrap();
+        assert!(receipt.is_padding);
+        assert_eq!(receipt.payload_size, 1);
+        assert_eq!(stream.debug_primary_packets(), (None, None));
+        assert!(stream.rtx_cache.get_cached_packet_by_seq_no(11.into()).is_none());
+        assert!(!stream.rtx_budget.as_mut().unwrap().allow());
     }
 
     /// Only the primary media a sender produces refills the bucket, and only the retransmission
