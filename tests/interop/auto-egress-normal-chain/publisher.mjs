@@ -51,7 +51,9 @@ try {
         const m = /^a=rtpmap:(\d+)\s([^\s]+)/.exec(l);
         if (m) map[m[1]] = m[2];
       });
-      return { pts: pts.join(' '), order: pts.map((p) => map[p] || '?').join(',') };
+      const opus = pts.find((pt) => /^opus\//i.test(map[pt] || ''));
+      const opusFmtp = rows.filter((l) => opus && l.startsWith('a=fmtp:' + opus + ' '));
+      return { opusFmtp, pts: pts.join(' '), order: pts.map((p) => map[p] || '?').join(',') };
     };
     const log = [];
     room.on('localTrackPublished', ({ track }) => log.push({ e: 'published', sid: track.sid, kind: track.kind }));
@@ -80,7 +82,8 @@ try {
     await room.connect(a.url, a.token);
     for (const track of stream.getTracks()) {
       const options = a.singleLayer && track.kind === 'video'
-        ? { simulcast: false, videoCodec: 'vp8' } : undefined;
+        ? { simulcast: false, videoCodec: 'vp8' }
+        : a.noDtx && track.kind === 'audio' ? { dtx: false } : undefined;
       const publication = await room.localParticipant.publishTrack(track, options);
       if (a.republish) {
         // Reuse the same live capture and SDK connection across both jobs.
@@ -130,7 +133,7 @@ try {
       .map((p) => ({ kind: p.kind, sid: p.sid, muted: p.isMuted }));
     return { log, local, reports, sid: room.localParticipant.sid, negotiation: negotiations[0],
       identity: room.localParticipant.identity, engine: room.connectionState };
-  }, { url, token, media, republish, singleLayer: process.env.SINGLE_LAYER === '1', wait: duration * 1000 });
+  }, { url, token, media, republish, noDtx: process.env.PUBLISH_NO_DTX === '1', singleLayer: process.env.SINGLE_LAYER === '1', wait: duration * 1000 });
   emit({ phase: 'published', ...result });
   status = result.log.some((x) => x.e === 'published') ? 'PUBLISHED' : 'NO_PUBLISH';
   if (media === 'video' && !result.reports.some((r) =>

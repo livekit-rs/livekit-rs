@@ -345,66 +345,39 @@ fn map_lines(section: &str, mut f: impl FnMut(&str) -> Option<String>) -> String
     out
 }
 
-/// Publisher answer opus fmtp munging (participant_sdp.go:325-405, §9.1):
-/// `;usedtx=1` unless DTX is disabled (else removed), `;stereo=1;maxaveragebitrate=510000`
-/// when stereo (else `;stereo=1` removed).
+/// Match participant_sdp.go rewriteOpusFmtp. Only rewrite an existing
+/// Opus attribute. A bare fmtp line is rejected by libwebrtc.
 pub(crate) fn munge_opus_answer(section: &str, stereo: bool, disable_dtx: bool) -> String {
     let pts = payload_types_for(section, "opus");
     if pts.is_empty() {
         return section.to_string();
     }
-    let mut seen = false;
-    let out = map_lines(section, |l| {
-        let Some(v) = l.strip_prefix("a=fmtp:") else {
-            return Some(l.to_string());
+    map_lines(section, |line| {
+        let Some(value) = line.strip_prefix("a=fmtp:") else {
+            return Some(line.to_string());
         };
-        let Some((pt, params)) = v.split_once(' ') else {
-            return Some(l.to_string());
-        };
+        let (pt, params) = value.split_once(' ').unwrap_or((value, ""));
         if !pts.iter().any(|p| p == pt) {
-            return Some(l.to_string());
+            return Some(line.to_string());
         }
-        seen = true;
-        let mut p = params.to_string();
+        let mut kept: Vec<_> = params
+            .split(';')
+            .filter(|param| {
+                let key = param.split_once('=').map_or(*param, |(k, _)| k).trim();
+                !key.is_empty()
+                    && !key.eq_ignore_ascii_case("usedtx")
+                    && !key.eq_ignore_ascii_case("stereo")
+                    && !(stereo && key.eq_ignore_ascii_case("maxaveragebitrate"))
+            })
+            .collect();
         if !disable_dtx {
-            if !has_param(&p, "usedtx", "1") {
-                p.push_str(";usedtx=1");
-            }
-        } else {
-            p = remove_param(&p, "usedtx");
+            kept.push("usedtx=1");
         }
         if stereo {
-            if !has_param(&p, "stereo", "1") {
-                p.push_str(";stereo=1");
-            }
-            if !has_key(&p, "maxaveragebitrate") {
-                p.push_str(";maxaveragebitrate=510000");
-            }
-        } else {
-            p = remove_param(&p, "stereo");
+            kept.extend(["stereo=1", "maxaveragebitrate=510000"]);
         }
-        Some(format!("a=fmtp:{pt} {}", p.trim_start_matches(';')))
-    });
-    if seen {
-        return out;
-    }
-    // No fmtp line for opus: add one after the rtpmap (only if there is something to
-    // say).
-    let mut params = Vec::new();
-    if !disable_dtx {
-        params.push("usedtx=1");
-    }
-    if stereo {
-        params.push("stereo=1;maxaveragebitrate=510000");
-    }
-    if params.is_empty() {
-        return out;
-    }
-    insert_after_rtpmap(
-        &out,
-        &pts[0],
-        &format!("a=fmtp:{} {}", pts[0], params.join(";")),
-    )
+        (!kept.is_empty()).then(|| format!("a=fmtp:{pt} {}", kept.join(";")))
+    })
 }
 
 const VIDEO_BITRATE_HINTS: [&str; 3] = [
@@ -615,17 +588,6 @@ fn has_param(params: &str, key: &str, value: &str) -> bool {
 
 fn has_key(params: &str, key: &str) -> bool {
     split_params(params).any(|(k, _)| k == key)
-}
-
-fn remove_param(params: &str, key: &str) -> String {
-    params
-        .split(';')
-        .filter(|kv| {
-            let kv = kv.trim();
-            !kv.is_empty() && kv.split_once('=').map(|(k, _)| k).unwrap_or(kv) != key
-        })
-        .collect::<Vec<_>>()
-        .join(";")
 }
 
 /// Rewrite the identity of a send section: `a=msid:<stream> <track>` (inserted after
@@ -873,13 +835,17 @@ a=ssrc-group:FID 1234 5678\r\n";
     }
 
     #[test]
-    fn opus_munging_adds_missing_fmtp() {
-        let s = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-fb:111 nack\r\n";
-        let m = munge_opus_answer(s, false, false);
+    fn opus_answer_replaces_conflicting_keys_and_preserves_red() {
+        let head = "m=audio 9 X 11 111\r\na=mid:0\r\na=rtpmap:11 opus/48000/2\r\n";
+        let red = "a=rtpmap:111 red/48000/2\r\na=fmtp:111 11/11\r\n";
+        let input = format!("{head}a=fmtp:11 STEREO=1;maxaveragebitrate=64000; usedtx =0;;useinbandfec=1;stereo=0\r\n{red}");
         assert_eq!(
-            m,
-            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 usedtx=1\r\na=rtcp-fb:111 nack\r\n"
+            munge_opus_answer(&input, true, false),
+            format!("{head}a=fmtp:11 useinbandfec=1;usedtx=1;stereo=1;maxaveragebitrate=510000\r\n{red}")
         );
+        let only_flags = format!("{head}a=fmtp:11 UsedTx=1;stereo=1\r\n{red}");
+        assert_eq!(munge_opus_answer(&only_flags, false, true), format!("{head}{red}"));
+        assert_eq!(munge_opus_answer(head, true, false), head);
     }
 
     #[test]
@@ -939,7 +905,7 @@ a=ssrc-group:FID 1234 5678\r\n";
 
     #[test]
     fn lf_only_input_is_preserved() {
-        let s = "v=0\nm=audio 9 X 111\na=mid:0\na=rtpmap:111 opus/48000/2\n";
+        let s = "v=0\nm=audio 9 X 111\na=mid:0\na=rtpmap:111 opus/48000/2\na=fmtp:111 stereo=0\n";
         let out = map_sections(s, |_, sec| Some(munge_opus_answer(sec, false, false)));
         assert_eq!(
             out,
