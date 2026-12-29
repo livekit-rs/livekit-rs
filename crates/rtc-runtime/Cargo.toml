@@ -12,7 +12,7 @@ rtc-core.workspace = true
 rtc-media.workspace = true
 rtc-turn.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 socket2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
