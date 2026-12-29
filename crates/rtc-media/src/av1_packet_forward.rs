@@ -71,12 +71,19 @@ impl MediaEngine {
             // Ordinary VP9 continues to forward complete frames, while its
             // bitrate follows authenticated packet arrival independently.
             if !blank
-                && (data.rid.is_some() || data.packet.payload[0] & 0x20 == 0)
-                && let Some((_, temporal)) = crate::dd_fallback::vp9_layer(&data.packet.payload)
+                && let Some((spatial, temporal)) = crate::dd_fallback::vp9_layer(&data.packet.payload)
                 && !self.codec_receiver_unavailable(ui)
                 && let Some(up) = self.ups.get_mut(ui)
-                && let Some(layer) = up.ordinary_vp9_bitrate_layer(data.rid)
             {
+                let layer = if data.rid.is_none() && up.vp9_spatial_packets() {
+                    spatial as i32
+                } else if (data.rid.is_some() || data.packet.payload[0] & 0x20 == 0)
+                    && let Some(layer) = up.ordinary_vp9_bitrate_layer(data.rid)
+                {
+                    layer
+                } else {
+                    return;
+                };
                 up.record_bitrate_bytes(
                     layer,
                     temporal,

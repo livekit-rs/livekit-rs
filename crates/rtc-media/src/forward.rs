@@ -890,7 +890,8 @@ impl MediaEngine {
             && (data.rid.is_some()
                 || matches!(data.codec_extra, str0m::format::CodecExtra::Vp9(extra) if extra.tid.is_none()))
             && self.ups.get(ui).is_some_and(|up| {
-                up.ordinary_vp9_bitrate_layer(data.rid).is_some()
+                (up.ordinary_vp9_bitrate_layer(data.rid).is_some()
+                    || (data.rid.is_none() && up.vp9_spatial_packets()))
                     && !up.dd_source.engaged()
                     && !up
                         .one_dd_layer(&up.mime, data.rid)
@@ -2902,6 +2903,7 @@ impl MediaEngine {
                     }
                 };
                 let available = u.available(now);
+                let live_rates = u.active_bitrates(obs.bitrates, available);
                 let mut charge_temporal = temporal_cap;
                 if use_current || hold {
                     // Go allocateTrack commits the down move before boosting peers.
@@ -2952,7 +2954,7 @@ impl MediaEngine {
                         u.max_seen_temporal.filter(|_| {
                             obs.completed_at.iter().flatten().any(|at| *at <= now)
                         }),
-                        &u.active_bitrates(obs.bitrates, available),
+                        &live_rates,
                         available,
                     ).map(|mut target| {
                         target.simulcast = u.is_simulcast();
@@ -2968,6 +2970,18 @@ impl MediaEngine {
                         let mut resolved =
                             t.layer_bitrates
                                 .resolve(&u.sid, obs, declared, charge_temporal, now);
+                        // Independent spatial report clocks can change a
+                        // dependency without changing the upper layer epoch.
+                        // Combine only live cells, before adding repair cost.
+                        if u.vp9_spatial_packets() {
+                            for (row, live) in resolved.iter_mut().zip(live_rates) {
+                                for (cell, rate) in row.iter_mut().zip(live) {
+                                    if rate != 0 {
+                                        *cell = rate;
+                                    }
+                                }
+                            }
+                        }
                         // Go reserves the repair overhead on every allocator input of the track, so
                         // a protected ladder costs more than the encoder's media rate
                         // (`pkg/sfu/downtrack_fec.go:162-180`).

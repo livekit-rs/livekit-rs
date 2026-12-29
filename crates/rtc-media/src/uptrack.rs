@@ -682,6 +682,15 @@ impl UpTrack {
         }
     }
 
+    // The MULTIPLE receiver without a DD tracker has one packet
+    // counter per spatial layer, all sharing a single RTP stream.
+    pub(crate) fn vp9_spatial_packets(&self) -> bool {
+        !self.spec.encrypted && !self.dd_bitrate_aggregated
+            && self.mime.eq_ignore_ascii_case("video/VP9")
+            && matches!(self.declared_layer_mode(&self.mime),
+                Some(rtc_core::model::VideoLayerMode::MultipleSpatialLayersPerStream))
+    }
+
     pub(crate) fn ordinary_vp9_bitrate_layer(&self, rid: Option<Rid>) -> Option<i32> {
         if self.spec.encrypted || self.svc || !self.mime.eq_ignore_ascii_case("video/VP9") {
             return None;
@@ -698,13 +707,18 @@ impl UpTrack {
         time: MediaTime,
         now: Instant,
     ) {
-        if !self.svc {
+        let packet_cost = self.vp9_spatial_packets();
+        if !self.svc && !packet_cost {
             self.reset_cost_measurements(now);
         }
         self.svc = true;
         for (spatial, end) in layers.ends.iter().enumerate() {
             if let Some(end) = end {
-                self.on_frame(spatial as i32, None, layers.temporal as usize, *end, now);
+                if packet_cost {
+                    self.observe_frame(spatial as i32, None, now);
+                } else {
+                    self.on_frame(spatial as i32, None, layers.temporal as usize, *end, now);
+                }
             }
         }
         self.svc_base_rate.observe(layers.temporal, keyframe, time);
@@ -1388,7 +1402,7 @@ impl UpTrack {
         }
         // VP9 payload fallback uses the ordinary per-layer tracker. A legacy
         // frame-assembled SVC source keeps its existing shared cost window.
-        if (self.svc && !self.dd_source.uses_vp9_payload())
+        if (self.svc && !self.dd_source.uses_vp9_payload() && !self.vp9_spatial_packets())
             || (self.mime.eq_ignore_ascii_case("video/av1") && self.uses_av1_original_packets(None))
         {
             None
@@ -1575,6 +1589,20 @@ impl UpTrack {
                 }
             }
         }
+        // StreamTrackerManager.getLayeredBitrateLocked adds dependencies
+        // after masking. Descend so S2 sees the original S1, not S0 twice.
+        if self.vp9_spatial_packets() {
+            for spatial in (1..rates.len()).rev() {
+                let (lower, current) = rates.split_at_mut(spatial);
+                for (temporal, rate) in current[0].iter_mut().enumerate() {
+                    if *rate != 0 {
+                        for row in lower.iter() {
+                            *rate = rate.saturating_add(row[temporal]);
+                        }
+                    }
+                }
+            }
+        }
         rates
     }
 
@@ -1610,7 +1638,7 @@ impl UpTrack {
 
     #[cfg(test)]
     pub(crate) fn bitrates(&self) -> [u64; 3] {
-        crate::allocator::spatial_costs(&self.bitrate_observation().bitrates)
+        crate::allocator::spatial_costs(&self.active_bitrates(self.bitrate_observation().bitrates, [true; 3]))
     }
 
     /// Per-layer upstream PLI throttle (`rtc.pli_throttle`, §8.1). Returns the rid to

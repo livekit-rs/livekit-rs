@@ -15,6 +15,7 @@ enum ReportProfile {
     Vp8Dd,
     Vp8PictureDd,
     AssembledVp9,
+    LayeredVp9,
     UnassembledVp9,
     MissingDd,
     PauseResume,
@@ -28,6 +29,7 @@ fn report_after(
     start: Instant,
     profile: ReportProfile,
 ) -> [Option<Duration>; 3] {
+    let layered = profile == ReportProfile::LayeredVp9;
     let unassembled = profile == ReportProfile::UnassembledVp9;
     let assembled = unassembled || profile == ReportProfile::AssembledVp9;
     let missing_dd = profile == ReportProfile::MissingDd;
@@ -111,7 +113,7 @@ fn report_after(
         .set_rtp_mode(true)
         .enable_vp8(vp8)
         .enable_vp9(!vp8);
-    let mut peer = if assembled {
+    let mut peer = if assembled || layered {
         builder
     } else {
         builder.set_extension(
@@ -221,12 +223,20 @@ fn report_after(
             && if mixed {
                 seq < 4
             } else {
-                (!(one || two_fragments) || seq == 0)
+                (!(one || two_fragments || layered) || seq == 0)
                     && temporal.is_none_or(|send_enhancement| seq < 1 + u16::from(send_enhancement))
             }
         {
             seq += 1;
-            if two_fragments {
+            if layered {
+                let mut api = peer.direct_api();
+                let writer = api.stream_tx_by_mid(mid, None).unwrap();
+                for (id, layer) in [(1u64, 0), (2, 3)] {
+                    let mut payload = vec![0xac, 1, layer, 0, 0x82];
+                    payload.resize(90, 0);
+                    writer.write_rtp(RtpWrite::new(pt, id.into(), 3000, now, payload).marker(id == 2));
+                }
+            } else if two_fragments {
                 let mut api = peer.direct_api();
                 let writer = api.stream_tx_by_mid(mid, None).unwrap();
                 let mut start_payload = vec![0x08, 0x82];
@@ -418,6 +428,9 @@ fn report_after(
                 .collect::<Vec<_>>(),
             [1, 2]
         );
+    } else if layered {
+        assert!(up.svc && !up.dd_source.engaged());
+        assert_eq!(wire_packets.len(), 2);
     } else if one {
         assert!(
             !up.svc && up.one_dd.engaged(0),
@@ -721,5 +734,17 @@ fn actual_vp9_incomplete_picture_counts_at_packet_arrival() {
             ReportProfile::UnassembledVp9
         ),
         [None; 3],
+    );
+}
+
+#[test]
+fn actual_vp9_svc_without_dd_charges_all_required_rtp_layers() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let interval = Some(Duration::from_millis(125));
+    engine.cfg.video.bitrate_report.video = [interval, interval, None];
+    assert_eq!(
+        report_after(engine, TrackSource::Camera, now, ReportProfile::LayeredVp9),
+        [interval, interval, None],
     );
 }
