@@ -156,7 +156,8 @@ pub(crate) struct DownTrack {
     pub negotiated: bool,
     pub bound_emitted: bool,
     pub rr_source_id: Option<u64>,
-    pub rr_report_sequence: u64,
+    rr_report_sequence: u64,
+    rr_rtt: Option<Duration>,
     pub encrypted: bool,
     pub av1: crate::av1::Forwarder,
     pub av1_packet_selector: crate::av1::PacketSelector,
@@ -272,6 +273,7 @@ impl DownTrack {
             bound_emitted: false,
             rr_source_id: None,
             rr_report_sequence: 0,
+            rr_rtt: None,
             encrypted,
             av1: Default::default(),
             av1_packet_selector: Default::default(),
@@ -731,11 +733,32 @@ impl DownTrack {
         })
     }
 
-    pub(crate) fn update_dd_lock_timer(&mut self, now: Instant, rtt: Option<Duration>) {
+    pub(crate) fn reset_report_source(&mut self, source: Option<u64>) {
+        self.rr_source_id = source;
+        self.rr_report_sequence = 0;
+        self.rr_rtt = None;
+    }
+
+    pub(crate) fn observe_report_rtt(&mut self, sequence: u64, millis: u32) -> bool {
+        if sequence <= self.rr_report_sequence {
+            return false;
+        }
+        self.rr_report_sequence = sequence;
+        self.rr_rtt = Some(Duration::from_millis(u64::from(millis)));
+        true
+    }
+
+    /// Go DownTrack.keyFrameRequester uses its own sender's RTCP reports.
+    /// ICE and TWCC estimates belong to the shared transport.
+    pub(crate) fn arm_layer_lock(&mut self, now: Instant) {
+        self.next_pli_at = Some(now + pli_interval(self.rr_rtt));
+    }
+
+    pub(crate) fn update_dd_lock_timer(&mut self, now: Instant) {
         if !self.wants_keyframe() {
             self.next_pli_at = None;
         } else if self.next_pli_at.is_none() {
-            self.next_pli_at = Some(now + pli_interval(rtt));
+            self.arm_layer_lock(now);
         }
     }
 

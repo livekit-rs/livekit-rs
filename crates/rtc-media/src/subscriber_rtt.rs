@@ -19,8 +19,7 @@ impl MediaEngine {
         let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
             return;
         };
-        d.rr_source_id = Some(stream.reset_receiver_report_source());
-        d.rr_report_sequence = 0;
+        d.reset_report_source(Some(stream.reset_receiver_report_source()));
     }
     pub(crate) fn retire_receiver_report_source(&mut self, di: usize) {
         let Some(d) = self.downs.get_mut(di) else {
@@ -34,8 +33,7 @@ impl MediaEngine {
                 stream.reset_receiver_report_source();
             }
         }
-        d.rr_source_id = None;
-        d.rr_report_sequence = 0;
+        d.reset_report_source(None);
     }
     pub(crate) fn poll_subscriber_rtt(&mut self) {
         let pending = self
@@ -96,8 +94,7 @@ impl MediaEngine {
                 continue;
             }
             if d.rr_source_id != Some(sample.source_id) {
-                d.rr_source_id = Some(sample.source_id);
-                d.rr_report_sequence = 0;
+                d.reset_report_source(Some(sample.source_id));
             }
             self.events.push(MediaEvent::ReceiverLoss {
                 recovery_epoch: self.transports.get(&tid).map_or(0, |t| t.recovery_epoch),
@@ -120,13 +117,11 @@ impl MediaEngine {
             if d.rr_source_id != Some(sample.source_id) {
                 // A real native SSRC reset changed its lifetime while the same
                 // subscription remained bound; old queued samples were fenced.
-                d.rr_source_id = Some(sample.source_id);
-                d.rr_report_sequence = 0;
+                d.reset_report_source(Some(sample.source_id));
             }
-            if sample.sequence <= d.rr_report_sequence {
+            if !d.observe_report_rtt(sample.sequence, sample.rtt_ms) {
                 continue;
             }
-            d.rr_report_sequence = sample.sequence;
             self.events.push(MediaEvent::SubscriberRtt {
                 transport: tid,
                 track: d.spec.track_sid.clone(),

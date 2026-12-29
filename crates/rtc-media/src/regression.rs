@@ -2249,6 +2249,27 @@ fn subscriber_pli_follows_requested_layer_during_switch_and_ignores_pause() {
 }
 
 #[test]
+fn layer_lock_retries_ignore_peer_rtt_without_a_track_report() {
+    let start = Instant::now();
+    let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);
+    engine.transports.get_mut(&tid).unwrap().rtt = Some(Duration::from_millis(450));
+    let first = engine.downs.get(di).unwrap().next_pli_at.unwrap();
+    engine.down_timers(first);
+    let second = engine.downs.get(di).unwrap().next_pli_at.unwrap();
+    assert_eq!(second - first, Duration::from_millis(200));
+    let d = engine.downs.get_mut(di).unwrap();
+    assert!(d.observe_report_rtt(2, 310));
+    assert!(!d.observe_report_rtt(1, 450));
+    engine.down_timers(second);
+    let third = engine.downs.get(di).unwrap().next_pli_at.unwrap();
+    assert_eq!(third - second, Duration::from_millis(620));
+    engine.retire_receiver_report_source(di);
+    engine.down_timers(third);
+    let fourth = engine.downs.get(di).unwrap().next_pli_at.unwrap();
+    assert_eq!(fourth - third, Duration::from_millis(200));
+}
+
+#[test]
 fn idle_layer_lock_retries_without_rtp_and_sleeps_after_lock() {
     let start = Instant::now();
     let (mut engine, _, di, _, _) = peer_stats_connected_fixture(start);

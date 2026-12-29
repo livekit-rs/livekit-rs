@@ -18,7 +18,7 @@ use str0m::stats::{MediaEgressStats, MediaIngressStats};
 
 use crate::allocator::{self, AllocTrack, PRIORITY_DEFAULT, PRIORITY_SCREENSHARE};
 use crate::codecs;
-use crate::downtrack::{DownTrack, Forward, SILENCE_INTERVAL, pli_interval};
+use crate::downtrack::{DownTrack, Forward, SILENCE_INTERVAL};
 use crate::dynacast;
 use crate::engine::MediaEngine;
 use crate::layers::{INVALID_SPATIAL, MAX_SPATIAL};
@@ -423,11 +423,7 @@ impl MediaEngine {
             let Some(d) = downs.get_mut(di) else { continue };
             d.refresh_target(available, configured_layers);
             if d.wants_keyframe() {
-                let rtt = d
-                    .transport
-                    .and_then(|t| transports.get(&t))
-                    .and_then(|t| t.rtt);
-                d.next_pli_at = Some(now + pli_interval(rtt));
+                d.arm_layer_lock(now);
                 want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
             }
         }
@@ -556,11 +552,7 @@ impl MediaEngine {
             && d.wants_keyframe()
             && (changed || d.next_pli_at.is_none_or(|t| t <= now))
         {
-            let rtt = d
-                .transport
-                .and_then(|t| transports.get(&t))
-                .and_then(|t| t.rtt);
-            d.next_pli_at = Some(now + pli_interval(rtt));
+            d.arm_layer_lock(now);
             let target = d.target;
             request_pli(
                 transports,
@@ -953,8 +945,7 @@ impl MediaEngine {
                     layer_changed = true;
                 }
                 if d.wants_keyframe() && d.next_pli_at.is_none_or(|t| t <= now) {
-                    let rtt = transports.get(&out_tid).and_then(|t| t.rtt);
-                    d.next_pli_at = Some(now + pli_interval(rtt));
+                    d.arm_layer_lock(now);
                     want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
                 }
                 if d.rtx_deficient

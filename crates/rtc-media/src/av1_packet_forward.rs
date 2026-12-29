@@ -326,13 +326,12 @@ impl MediaEngine {
                 }
                 let resuming = d.current < 0;
                 if selection.is_none() {
-                    d.update_dd_lock_timer(now, t.rtt);
+                    d.update_dd_lock_timer(now);
                 }
                 if selection.is_none() && resuming {
                     want_pli = true;
                     continue;
                 }
-                let rtt = t.rtt;
                 let mut direct = t.rtc.direct_api();
                 let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
                     continue;
@@ -415,7 +414,7 @@ impl MediaEngine {
                             selection.temporal,
                             max_temporal,
                         );
-                        d.update_dd_lock_timer(now, rtt);
+                        d.update_dd_lock_timer(now);
                         stream.set_rtx_max_spatial(d.rtx_max_spatial());
                         changed |= before != (d.current, d.forwarded_temporal_cap());
                         admissions.accepted(

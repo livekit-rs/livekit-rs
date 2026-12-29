@@ -117,7 +117,7 @@ fn dd_layer_lock_requires_a_decodable_target_after_a_known_drop() {
         let packet = rx.parse(&ext, u64::from(frame), now, false).unwrap();
         down.av1_packet_selector
             .select(&packet, 0, 0, true, down.current, u64::from(frame) * 3000);
-        down.update_dd_lock_timer(now, None);
+        down.update_dd_lock_timer(now);
         assert_eq!(down.wants_keyframe(), needs_key, "frame {frame}");
         assert_eq!(down.next_pli_at.is_some(), needs_key, "frame {frame}");
     }

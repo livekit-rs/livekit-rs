@@ -1641,8 +1641,7 @@ impl MediaEngine {
                 d.mid = None;
                 d.negotiated = false;
                 d.bound_emitted = false;
-                d.rr_source_id = None;
-                d.rr_report_sequence = 0;
+                d.reset_report_source(None);
                 d.last_pt = None;
                 d.stop_forwarding();
             }
