@@ -4583,6 +4583,45 @@ mod tests {
     }
 
     #[test]
+    fn late_primary_ssrc_cannot_recreate_a_replaced_receiver() {
+        let now = Instant::now();
+        for rid in [None, Some("q".into())] {
+            let mut session = Session::new(&RtcConfig::default());
+            let params = session
+                .codec_config
+                .params()
+                .iter()
+                .find(|p| p.spec().codec == crate::format::Codec::Vp8 && p.resend().is_some())
+                .copied()
+                .unwrap();
+            let mid = Mid::from("v");
+            add_twcc_video(&mut session, params.pt(), ExtensionMap::empty());
+            let mut header = RtpHeader {
+                payload_type: params.pt(),
+                ssrc: 101.into(),
+                ..Default::default()
+            };
+            header.ext_vals.mid = Some(mid);
+            header.ext_vals.rid = rid;
+            let resolve = |s: &mut Session, h: &RtpHeader| s.mid_and_ssrc_for_header(now, h);
+            assert_eq!(resolve(&mut session, &header), Some((mid, 101.into())));
+            let mut repair = header.clone();
+            repair.ssrc = 201.into();
+            repair.payload_type = params.resend().unwrap();
+            repair.ext_vals.rid = None;
+            repair.ext_vals.rid_repair = rid;
+            assert_eq!(resolve(&mut session, &repair), Some((mid, 101.into())));
+            let mut next = header.clone();
+            next.ssrc = 102.into();
+            assert_eq!(resolve(&mut session, &next), Some((mid, 102.into())));
+            assert_eq!(resolve(&mut session, &header), None);
+            assert!(!session.streams.has_stream_rx(101.into()));
+            assert_eq!(resolve(&mut session, &repair), Some((mid, 102.into())));
+            assert_eq!(resolve(&mut session, &next), Some((mid, 102.into())));
+        }
+    }
+
+    #[test]
     fn publisher_nack_uses_participant_rtt_for_existing_and_late_layers() {
         let now = Instant::now();
         let first = now + Duration::from_millis(20);

@@ -323,13 +323,14 @@ impl Streams {
             // Handle changes in SSRC.
             if ssrc_from != ssrc_main {
                 // We got a change in main SSRC for this stream.
-                let did_change = self.change_stream_rx_ssrc(ssrc_from, ssrc_main);
-
-                // When the SSRC changes, any payload type on this RID can start with
-                // a new sequence number. Reset all depayloaders for the RID.
-                if did_change {
-                    media.reset_depayloaders_for_rid(midrid.rid());
+                if !self.change_stream_rx_ssrc(ssrc_from, ssrc_main) {
+                    // A delayed packet from the previous SSRC must not reach
+                    // expect_stream_rx and recreate a second owner of this RID.
+                    return;
                 }
+
+                // A replacement SSRC can restart any payload's sequence space.
+                media.reset_depayloaders_for_rid(midrid.rid());
             }
 
             // Handle changes in RTX
