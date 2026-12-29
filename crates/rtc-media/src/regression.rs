@@ -1141,6 +1141,9 @@ fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
     let mut recovered_audio = false;
     let mut nack_sent = false;
     let mut authenticated_duplicate = None;
+    let mut upstream_loss = None;
+    let mut upstream_recovered = false;
+    let mut lost_bytes = 0;
     for tick in 0..3000u64 {
         let now = start + Duration::from_millis(tick * 10);
         if nack_loss && let Some(rx) = client.direct_api().stream_rx_by_mid(rx_mid, None) {
@@ -1171,11 +1174,24 @@ fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
         // Every str0m mutation is followed by a complete output drain before
         // the next mutation, matching the production engine's invariant.
         loop {
+            let sent_before = client.media_traffic_stats().bytes_out;
             match client.poll_output().unwrap() {
                 Output::Transmit(p) => {
                     let is_rtp = p.contents.len() >= 22
                         && p.contents[0] >> 6 == 2
                         && p.contents[1] & 0x7f == audio_pt;
+                    if is_rtp && nack_loss && tick >= 25 {
+                        let identity = (
+                            u16::from_be_bytes(p.contents[2..4].try_into().unwrap()),
+                            u32::from_be_bytes(p.contents[8..12].try_into().unwrap()),
+                        );
+                        if upstream_loss.is_none() {
+                            upstream_loss = Some(identity);
+                            lost_bytes = client.media_traffic_stats().bytes_out - sent_before;
+                            continue;
+                        }
+                        upstream_recovered |= upstream_loss.as_ref() == Some(&identity);
+                    }
                     if is_rtp && authenticated_duplicate.is_none() {
                         let before = engine.transports[&tid].rtc.media_traffic_stats();
                         let mut corrupt = p.contents.to_vec();
@@ -1324,17 +1340,24 @@ fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
         if received_audio
             && received_echo
             && got_server_data
-            && (!nack_loss || (dropped_audio.is_some() && nack_sent && recovered_audio))
+            && (!nack_loss
+                || (dropped_audio.is_some() && nack_sent && recovered_audio && upstream_recovered))
         {
             let stats = engine.stats();
             let client_media = client.media_traffic_stats();
             let server_media = engine.transports[&tid].rtc.media_traffic_stats();
             assert_eq!(
                 server_media.bytes_in,
-                client_media.bytes_out + authenticated_duplicate.unwrap(),
+                client_media.bytes_out + authenticated_duplicate.unwrap() - lost_bytes,
                 "RTP logical header+payload totals exclude ICE/DTLS/SRTCP/data and include the one authenticated duplicate"
             );
-            assert_eq!(server_media.packets_in, client_media.packets_out + 1);
+            assert_eq!(
+                server_media.packets_in,
+                client_media.packets_out + 1 - u64::from(nack_loss)
+            );
+            if nack_loss {
+                assert!(server_media.nacks_sent > 0 && client_media.nacks_received > 0);
+            }
             assert!(
                 stats.raw_bytes_in > server_media.bytes_in
                     && stats.raw_packets_in > server_media.packets_in
@@ -1380,7 +1403,7 @@ fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
         }
     }
     panic!(
-        "media path did not converge: connected={}, audio={received_audio}, upstream_data={got_server_data}, downstream_data={received_echo}, dropped={dropped_audio:?}, nack={nack_sent}, recovered={recovered_audio}",
+        "media path did not converge: connected={}, audio={received_audio}, upstream_data={got_server_data}, downstream_data={received_echo}, dropped={dropped_audio:?}, nack={nack_sent}, recovered={recovered_audio}, upstream_recovered={upstream_recovered}",
         client.is_connected()
     );
 }

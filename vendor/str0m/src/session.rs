@@ -1217,6 +1217,7 @@ impl Session {
 
         // mid_and_ssrc_for_header guarantees stream exists.
         // Media may not exist for internal probe streams (SSRC 0).
+        let publisher_nack = self.streams.publisher_nack;
         let stream = self.streams.stream_rx(&ssrc).unwrap();
 
         let maybe_params = if ssrc.is_probe() {
@@ -1440,6 +1441,18 @@ impl Session {
             }
         }
 
+        // LiveKit BufferBase binds audio feedback to the source codec, not
+        // to the existence of an RTX SSRC. Inspect the authenticated outer PT
+        // before RED is unwrapped. Occasional plain Opus on a RED source
+        // must not turn on a second loss recovery mechanism.
+        if publisher_nack
+            && !is_repair
+            && !data.is_empty()
+            && stream.received_pt().is_none()
+            && params.spec().codec.is_audio()
+        {
+            stream.suppress_nack(is_red || !params.fb_nack());
+        }
         stream.ensure_media_register(is_repair);
         if !is_repair {
             if let Some(flow) = admitted_flow {
