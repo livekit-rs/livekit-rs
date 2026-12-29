@@ -1,0 +1,177 @@
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -188,8 +188,9 @@
+     publisher_clock: Option<(u32, u32, Frequency, u32)>,
+     publisher_report: Option<(SenderInfo, Instant, u32)>,
+     publisher_sample: Option<(std::time::SystemTime, u32, Frequency)>,
+     publisher_slow: bool,
++    last_forwarded_sr_rtp: Option<(u32, std::time::SystemTime)>,
+     sr_packets: u32,
+     sr_octets: u32,
+
+     /// Most recent RTP output across primary, retransmission and padding.
+@@ -476,8 +477,9 @@
+             publisher_clock: None,
+             publisher_report: None,
+             publisher_sample: None,
+             publisher_slow: false,
++            last_forwarded_sr_rtp: None,
+             sr_packets: 0,
+             sr_octets: 0,
+             last_emitted: None,
+             rtp_and_wallclock: None,
+@@ -615,8 +617,9 @@
+         self.publisher_clock = None;
+         self.publisher_sample = None;
+         self.publisher_slow = false;
+         self.publisher_report = None;
++        self.last_forwarded_sr_rtp = None;
+         self.sr_packets = 0;
+         self.sr_octets = 0;
+         self.remote_feedback_rtt = Duration::from_millis(70);
+         self.playout = None;
+@@ -1887,8 +1890,23 @@
+     pub(crate) fn need_sr(&self, now: Instant, intervals: RtcpReportIntervals) -> bool {
+         now >= self.sender_report_at(intervals)
+     }
+
++    // As on the receive side, disambiguate long gaps with NTP only
++    // when the RTP clock agrees with the projection to within a minute.
++    fn report_delta(ticks: u32, previous: u32, elapsed: Duration, rate: Frequency) -> i64 {
++        let delta = ticks.wrapping_sub(previous);
++        let rate = i128::from(rate.get());
++        let expected = elapsed.as_nanos() as i128 * rate / 1_000_000_000;
++        if expected >= 1 << 31 {
++            let error = delta.wrapping_sub(expected as u32) as i32;
++            if i128::from(error).abs() <= 60 * rate {
++                return (expected + i128::from(error)).min(i128::from(i64::MAX)) as i64;
++            }
++        }
++        i64::from(delta as i32)
++    }
++
+     // Sample at downtrack report time, using the translated timestamp so
+     // simulcast sources with different RTP origins share one timeline.
+     fn slow_publisher_clock(&mut self) -> bool {
+         let Some(((_, _, rate, _), (sr, _, offset))) =
+@@ -1906,10 +1924,10 @@
+                 return self.publisher_slow;
+             }
+             // Muted RED can advance at 8 kHz instead of 48 kHz. A fast
+             // clock across unmute is valid and should restore reports.
+-            let delta = ticks.wrapping_sub(previous) as i32;
+-            self.publisher_slow = f64::from(delta) / elapsed.as_secs_f64()
++            let delta = Self::report_delta(ticks, previous, elapsed, rate);
++            self.publisher_slow = delta as f64 / elapsed.as_secs_f64()
+                 < f64::from(rate.get()) / 2.0;
+         } else {
+             self.publisher_slow = false;
+         }
+@@ -1922,14 +1940,30 @@
+         now: Instant,
+         feedback: &mut VecDeque<Rtcp>,
+         downtrack_counts: bool,
+     ) {
++        // Skipped reports consume this interval too.
++        self.last_sender_report = now;
+         if self.slow_publisher_clock() {
+-            // Consume the interval without scheduling an immediate retry.
+-            self.last_sender_report = now;
+             return;
+         }
+         let mut sr = self.create_sender_report(now);
++        if self.publisher_clock_required {
++            // A delayed publisher SR can advance its own clock while lagging
++            // behind our last extrapolation. Keep the subscriber timeline
++            // across layer switches and receiver restarts, including RTP wrap.
++            let ticks = sr.sender_info.rtp_time.numer() as u32;
++            let ntp = sr.sender_info.ntp_time;
++            if let Some((previous, sent)) = self.last_forwarded_sr_rtp
++                && Self::report_delta(
++                    ticks, previous, ntp.duration_since(sent).unwrap_or_default(),
++                    sr.sender_info.rtp_time.frequency(),
++                ) < 0
++            {
++                return;
++            }
++            self.last_forwarded_sr_rtp = Some((ticks, ntp));
++        }
+         if downtrack_counts {
+             sr.sender_info.sender_packet_count = self.sr_packets;
+             sr.sender_info.sender_octet_count = self.sr_octets;
+         }
+@@ -1943,11 +1977,8 @@
+
+         if let Some(ds) = self.create_sdes() {
+             feedback.push_back(Rtcp::SourceDescription(ds));
+         }
+-
+-        // Update timestamp to move time when next is created.
+-        self.last_sender_report = now;
+     }
+
+     fn create_sender_report(&self, now: Instant) -> SenderReport {
+         SenderReport {
+@@ -2305,8 +2336,9 @@
+         self.publisher_clock = None;
+         self.publisher_sample = None;
+         self.publisher_slow = false;
+         self.publisher_report = None;
++        self.last_forwarded_sr_rtp = None;
+         self.sr_packets = 0;
+         self.sr_octets = 0;
+         if let Some(p) = &mut self.playout {
+             p.restart();
+@@ -3463,8 +3495,52 @@
+         assert_eq!(snapshot.packet_count, 1);
+     }
+
+     #[test]
++    fn delayed_publisher_report_cannot_rewind_forwarded_rtp() {
++        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
++        let at = Instant::now();
++        let start = MediaTime::from_90khz(u64::from(u32::MAX) - 9999);
++        let mut sr = SenderInfo {
++            ssrc: 7.into(),
++            ntp_time: std::time::UNIX_EPOCH,
++            rtp_time: start,
++            sender_packet_count: 12,
++            sender_octet_count: 900,
++        };
++        stream.set_publisher_clock(7, start, start, Some((sr, at)));
++        let mut feedback = VecDeque::new();
++        let mut check = |stream: &mut StreamTx, ms, expected| {
++            let now = at + Duration::from_millis(ms);
++            feedback.clear();
++            stream.create_sr_and_update(now, &mut feedback, true);
++            let actual = match feedback.front() {
++                Some(Rtcp::SenderReport(report)) => Some(report.sender_info.rtp_time.numer()),
++                None => None,
++                _ => panic!("unexpected feedback"),
++            };
++            assert_eq!(actual, expected);
++            assert_eq!(stream.last_sender_report, now);
++        };
++        check(&mut stream, 0, Some(u64::from(u32::MAX) - 9999));
++        check(&mut stream, 500, Some(35000));
++        // The incoming SR advanced across wrap but trails our extrapolated SR.
++        sr.ntp_time += Duration::from_millis(222);
++        sr.rtp_time = MediaTime::from_90khz((1_u64 << 32) + 10000);
++        stream.update_publisher_report(sr, at + Duration::from_millis(600));
++        check(&mut stream, 600, None);
++        check(&mut stream, 800, None);
++        check(&mut stream, 1000, Some(46000));
++        // Eight hours at 90 kHz exceeds the signed half-cycle.
++        let gap = Duration::from_secs(8 * 3600);
++        stream.flush_receiver_restart_history();
++        sr.ntp_time += gap;
++        sr.rtp_time = MediaTime::from_90khz(sr.rtp_time.numer() + 2_592_000_000);
++        stream.set_publisher_clock(7, sr.rtp_time, sr.rtp_time, Some((sr, at + Duration::from_millis(600) + gap)));
++        check(&mut stream, 28_801_000, Some(2_592_046_000));
++    }
++
++    #[test]
+     fn slow_publisher_clock_suppresses_reports_until_recovery() {
+         let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+         let at = Instant::now();
+         let audio = |ticks| MediaTime::new(ticks, Frequency::FORTY_EIGHT_KHZ);
