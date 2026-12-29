@@ -1544,6 +1544,12 @@ impl StreamTx {
     /// resends are still sent, and the cache keeps filling so the window is short-lived.
     /// Default `false`.
     pub fn set_nack_throttled(&mut self, throttled: bool) {
+        // Go's retransmit worker drains pending NACKs even while throttled.
+        // Discard the unprocessed batch here so a busy pacer cannot carry it
+        // past the next keyframe. Already admitted resends keep their slots.
+        if throttled {
+            self.pending_nacks.clear();
+        }
         self.nack_throttled = throttled;
     }
 
@@ -1585,10 +1591,6 @@ impl StreamTx {
         // Finish the active batch before reserving retry slots for another.
         // Dropped requests must not consume a slot or start the RTT cooldown.
         if self.pending_nacks.is_empty() || !self.resends.is_empty() {
-            return;
-        }
-        if self.nack_throttled {
-            self.pending_nacks.clear();
             return;
         }
         for seq_no in self.pending_nacks.drain(..) {
@@ -2538,6 +2540,8 @@ mod test {
         let nack = |pid| [NackEntry { pid, blp: 0 }].into_iter();
 
         stream.handle_nack(nack(100), now);
+        // A second RTCP batch arrives while the pacer still owns the first.
+        stream.enqueue_nacks(nack(101));
         stream.set_nack_throttled(true);
         let queued = stream
             .poll_packet(now, &exts, None, codecs.params(), &mut buf)
@@ -2547,7 +2551,7 @@ mod test {
             "the gate does not cancel work already on the resend queue"
         );
 
-        stream.handle_nack(nack(101), now);
+        stream.enqueue_nacks(nack(101));
         assert!(
             stream.resends.is_empty(),
             "a NACK arriving while throttled is discarded at the entry, not deferred"
@@ -2561,6 +2565,9 @@ mod test {
             Some(101),
             "clearing the throttle does not retroactively answer the discarded NACK"
         );
+        stream.enqueue_nacks(nack(101));
+        let fresh = stream.poll_packet(now, &exts, None, codecs.params(), &mut buf);
+        assert_eq!(fresh.map(|p| p.header.sequence_number), Some(101));
     }
 
     #[test]
