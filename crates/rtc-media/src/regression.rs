@@ -4276,6 +4276,55 @@ fn cooperative_dry_feed_only_releases_a_pending_target() {
 }
 
 #[test]
+fn cooperative_unmute_does_not_displace_an_active_subscription() {
+    for publisher in [false, true] {
+        let now = Instant::now();
+        let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);
+        let b = add_managed_track(&mut e, &mut peer, tid, now, "TR_active".into(), 800_000);
+        let sid = e.downs.get(a).unwrap().spec.track_sid.clone();
+        let mute = |e: &mut MediaEngine, muted, at| {
+            if publisher {
+                e.set_publisher_muted(&sid, muted, at);
+            } else {
+                e.downs.get_mut(a).unwrap().settings.disabled = muted;
+                e.on_settings_applied(a, at);
+            }
+        };
+        mute(&mut e, true, now);
+        let first = now + Duration::from_secs(1);
+        for di in [a, b] {
+            let up = e.ups.get_mut(e.downs.get(di).unwrap().up).unwrap();
+            up.configure_bitrate_reports(Default::default());
+            if di == a {
+                up.record_bitrate_bytes(0, 0, 62_500, now);
+            } else {
+                for temporal in 0..4 {
+                    up.record_bitrate_bytes(0, temporal, 25_000, now);
+                }
+            }
+            up.advance_bitrate_reports(first);
+        }
+        let t = e.transports.get_mut(&tid).unwrap();
+        t.spec.allow_pause = true;
+        t.allocator_deficient = true;
+        t.committed_channel_capacity_bps = 600_000;
+        e.allocate_transport(tid, first);
+        assert!(e.transports[&tid].allocator_deficient);
+        assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, 2);
+        e.events.clear();
+        mute(&mut e, false, first);
+        assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, 2, "publisher={publisher}");
+        assert!(e.events.iter().any(|event| matches!(
+            event,
+            MediaEvent::StreamState {
+                track_sid, state: rtc_core::model::StreamState::Paused, ..
+            } if track_sid == &sid
+        )));
+        assert!(e.downs.get(a).unwrap().bw_paused);
+    }
+}
+
+#[test]
 fn cooperative_resume_commits_peer_offers_only_when_sufficient() {
     for (requested, expected) in [(500_000, (-1, 2)), (300_000, (0, 0))] {
         let now = Instant::now();

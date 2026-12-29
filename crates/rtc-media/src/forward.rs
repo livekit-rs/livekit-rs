@@ -472,7 +472,7 @@ impl MediaEngine {
             .collect::<Vec<_>>();
         // PubMute calls OnSubscriptionChanged in Go. Apply all codec receiver
         // changes before reallocating each affected subscriber transport once.
-        let mut affected = std::collections::BTreeSet::new();
+        let mut affected = std::collections::BTreeMap::<_, Vec<_>>::new();
         let mut resumed = Vec::new();
         for &ui in &receivers {
             let Some(up) = self.ups.get_mut(ui) else {
@@ -499,15 +499,15 @@ impl MediaEngine {
                     && d.is_video()
                     && let Some(tid) = d.transport
                 {
-                    affected.insert(tid);
+                    affected.entry(tid).or_default().push(di);
                 }
             }
             if !muted {
                 resumed.push(ui);
             }
         }
-        for tid in affected {
-            self.allocate_transport(tid, now);
+        for (tid, tracks) in affected {
+            self.allocate_changed_tracks(tid, &tracks, now);
         }
         for ui in resumed {
             self.resume_receiver(ui, now);
@@ -636,7 +636,11 @@ impl MediaEngine {
             (d.up, allocation_tid)
         };
         if let Some(tid) = allocation_tid {
-            self.allocate_transport(tid, now);
+            if self.downs.get(di).is_some_and(|d| d.negotiated && d.is_video()) {
+                self.allocate_changed_tracks(tid, &[di], now);
+            } else {
+                self.allocate_transport(tid, now);
+            }
         }
         self.refresh_subscription_target(di, now);
         self.update_dynacast(ui, now);
@@ -2110,74 +2114,91 @@ impl MediaEngine {
             if !up.advance_bitrate_reports(now) && !layers_changed {
                 continue;
             }
-            let rates = up.active_bitrates(up.bitrate_observation().bitrates, up.available(now));
             for &di in &up.subscribers {
-                let Some(d) = self.downs.get(di) else { continue };
-                let Some(tid) = d.transport else { continue };
-                let grant = d.last_grant;
-                // Go ProvisionalAllocateGetCooperativeTransition preserves a
-                // measured target at or below the highest subscribed live cell.
-                // A disappearing higher temporal layer alone is not a grant.
-                let cap = allocator::LayerGrant {
-                    spatial: d.max_spatial.min(MAX_SPATIAL),
-                    temporal: i32::from(d.allocation_temporal_limit(up))
-                        .min(crate::layers::MAX_TEMPORAL),
-                };
-                let (highest, needed) = allocator::optimal_at(&rates, cap);
-                // A transport may receive several layer events together.
-                // None means at least one track needs a fresh allocation.
-                let changes = changed.entry(tid).or_insert_with(|| Some(HashMap::new()));
-                if d.sub_muted || d.pub_muted || up.unmanaged_screenshare() {
-                    *changes = None;
-                    continue;
-                }
-                let Some(list) = changes else { continue };
-                if needed > 0 && !grant.valid() {
-                    list.insert(di, LayerChange::Resume);
-                } else if needed > 0 && grant.above(highest) {
-                    list.insert(di, LayerChange::Lower(highest));
-                } else if needed == 0 || rates[grant.spatial as usize][grant.temporal as usize] == 0 {
-                    // Go's cooperative transition falls back to the locked
-                    // layer. Equal targets keep their last requested price.
-                    let current = d.current_layer(up);
-                    if grant.above(current) {
-                        list.insert(di, LayerChange::Lower(current));
-                    } else if current.above(grant) {
-                        *changes = None;
-                    }
+                if let Some(tid) = self.downs.get(di).and_then(|d| d.transport) {
+                    changed.entry(tid).or_insert_with(Vec::new).push(di);
                 }
             }
         }
-        for (tid, changes) in changed {
-            let Some(t) = self.transports.get_mut(&tid) else { continue };
-            if !t.sends_media() || !t.usable() {
+        for (tid, tracks) in changed {
+            self.allocate_changed_tracks(tid, &tracks, now);
+        }
+    }
+
+    // Go posts the same allocateTrack event for subscription, mute, and
+    // source layer changes. Apply a batch once per subscriber transport.
+    fn allocate_changed_tracks(&mut self, tid: TransportId, tracks: &[usize], now: Instant) {
+        let mut changes = Some(HashMap::new());
+        for &di in tracks {
+            let Some(d) = self.downs.get(di) else { continue };
+            let Some(up) = self.ups.get(d.up) else { continue };
+            let rates = up.active_bitrates(up.bitrate_observation().bitrates, up.available(now));
+            let grant = d.last_grant;
+            // Go ProvisionalAllocateGetCooperativeTransition preserves a
+            // measured target at or below the highest subscribed live cell.
+            // A disappearing higher temporal layer alone is not a grant.
+            let cap = allocator::LayerGrant {
+                spatial: d.max_spatial.min(MAX_SPATIAL),
+                temporal: i32::from(d.allocation_temporal_limit(up))
+                    .min(crate::layers::MAX_TEMPORAL),
+            };
+            let (highest, needed) = allocator::optimal_at(&rates, cap);
+            // A transport may receive several layer events together.
+            // None means at least one track needs a fresh allocation.
+            if up.unmanaged_screenshare() || !d.is_video() || up.max_seen_temporal.is_none() {
+                changes = None;
+                break;
+            }
+            let Some(list) = &mut changes else { break };
+            if d.sub_muted || d.pub_muted {
+                if grant.valid() {
+                    list.insert(di, LayerChange::Lower(allocator::LayerGrant::PAUSED));
+                }
                 continue;
             }
-            // allocateTrack stops the current probe even for a no-op transition.
-            if let Some(remote) = &mut t.remote_feedback {
-                if remote.deadline().is_some() {
-                    let stats = t.rtc.direct_api().remote_feedback_stats();
-                    remote.finish(&mut t.rtc, &stats, false, now);
+            if needed > 0 && !grant.valid() {
+                list.insert(di, LayerChange::Resume);
+            } else if needed > 0 && grant.above(highest) {
+                list.insert(di, LayerChange::Lower(highest));
+            } else if needed == 0 || rates[grant.spatial as usize][grant.temporal as usize] == 0 {
+                // Go's cooperative transition falls back to the locked
+                // layer. Equal targets keep their last requested price.
+                let current = d.current_layer(up);
+                if grant.above(current) {
+                    list.insert(di, LayerChange::Lower(current));
+                } else if current.above(grant) {
+                    changes = None;
                 }
-            } else if let Some(send_side) = &mut t.send_side
-                && send_side.stop_probe_cluster(now).is_some()
-            {
-                t.native_padding_id = None;
-                t.rtc.bwe().cancel_validation(now);
-                t.prober_deadline = None;
             }
-            let pass = match changes.as_ref() {
-                Some(list) if t.has_bwe && t.allocator_deficient && t.bw_override_bps == 0 => {
-                    if list.is_empty() {
-                        AllocationPass::Retain
-                    } else {
-                        AllocationPass::Cooperative(list)
-                    }
-                }
-                _ => AllocationPass::Rebuild,
-            };
-            self.update_transport_allocation(tid, now, pass);
         }
+        let Some(t) = self.transports.get_mut(&tid) else { return };
+        if !t.sends_media() || !t.usable() {
+            return;
+        }
+        // allocateTrack stops the current probe even for a no-op transition.
+        if let Some(remote) = &mut t.remote_feedback {
+            if remote.deadline().is_some() {
+                let stats = t.rtc.direct_api().remote_feedback_stats();
+                remote.finish(&mut t.rtc, &stats, false, now);
+            }
+        } else if let Some(send_side) = &mut t.send_side
+            && send_side.stop_probe_cluster(now).is_some()
+        {
+            t.native_padding_id = None;
+            t.rtc.bwe().cancel_validation(now);
+            t.prober_deadline = None;
+        }
+        let pass = match changes.as_ref() {
+            Some(list) if t.has_bwe && t.allocator_deficient && t.bw_override_bps == 0 => {
+                if list.is_empty() {
+                    AllocationPass::Retain
+                } else {
+                    AllocationPass::Cooperative(list)
+                }
+            }
+            _ => AllocationPass::Rebuild,
+        };
+        self.update_transport_allocation(tid, now, pass);
     }
 
     /// Once per second: bitrate windows and allocation on every sending transport.
@@ -2928,10 +2949,14 @@ impl MediaEngine {
         } else {
             None
         };
+        // Unmuting can leave the same invalid grant but change its reason
+        // from muted to bandwidth-paused. Commit that stream state as well.
+        let resuming = |di: usize| matches!(pass, AllocationPass::Cooperative(changes)
+            if matches!(changes.get(&di), Some(LayerChange::Resume)));
         let mut released = Vec::new();
         let committed_deficit = |index: usize, grant| {
             let down = downs.get(*video.get(index)?)?;
-            (use_current && grant == down.last_grant).then_some(down.allocation_deficient)
+            (use_current && !resuming(video[index]) && grant == down.last_grant).then_some(down.allocation_deficient)
         };
         if catch_up && let Some(budget) = t.recovery_capacity() {
             allocator::catch_up_with_state(&tracks, &mut fixed_grants, budget, committed_deficit);
@@ -3113,7 +3138,7 @@ impl MediaEngine {
                 // Go AllocateNextHigher updates lastAllocation only on a
                 // successful transition. Live rates still price the whole
                 // plan, but cannot replace an untouched track's fallback.
-                if use_current && !dry && grant == d.last_grant {
+                if use_current && !dry && !resuming(di) && grant == d.last_grant {
                     continue;
                 }
                 d.last_grant = grant;
