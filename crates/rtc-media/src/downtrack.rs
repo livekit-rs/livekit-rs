@@ -1212,7 +1212,7 @@ impl DownTrack {
             ending,
         );
         if self.target < 0
-            || (previous < 0 && verdict == Forward::Drop)
+            || (previous < 0 && (verdict == Forward::Drop || spatial > self.target))
             || self.hold_for_downgrade(self.current)
         {
             return (false, false);
@@ -1285,10 +1285,12 @@ impl DownTrack {
         }
         let resumed = self.current < 0;
         if resumed {
-            if !keyframe {
+            if !keyframe || !(0..=MAX_SPATIAL).contains(&highest) {
                 return Forward::Drop;
             }
-            self.current = self.target.min(highest);
+            // VP9.Select locks the actual keyframe layer. A lower target
+            // takes effect on a subsequent E bit, not on acquisition.
+            self.current = highest;
             self.svc_temporal = temporal.min(3);
             self.resync = true;
         } else {
@@ -2449,6 +2451,20 @@ mod tests {
         assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
         assert!(!d.wants_keyframe());
         assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+    }
+
+    #[test]
+    fn vp9_relock_above_target_waits_for_component_end_to_downshift() {
+        let mut d = video(Instant::now());
+        d.target = 0;
+        assert_eq!(d.on_vp9_packet(7, 0, true, 0, 0x0c, false), (false, false));
+        assert_eq!(d.current, INVALID_SPATIAL);
+        assert_eq!(d.on_vp9_packet(1, 0, true, 0, 0x0c, false), (false, false));
+        assert_eq!(d.current, 1);
+        assert!(d.wants_keyframe());
+        assert_eq!(d.on_vp9_packet(1, 0, false, 0, 0x4c, false), (true, true));
+        assert_eq!(d.current, 0);
+        assert_eq!(d.on_vp9_packet(0, 0, false, 0, 0x4c, false), (true, true));
     }
 
     #[test]
