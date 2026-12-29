@@ -171,7 +171,7 @@ fn byte(data: &[u8], index: &mut usize) -> Option<u8> {
     *index += 1;
     Some(v)
 }
-// RFC 7741 descriptor length validation; selector decisions remain in the
+// VP9 descriptor length validation; selector decisions remain in the
 // existing fixed-Go spatial-first VP9 consumer. Source bytes are never changed.
 fn vp9(data: &[u8]) -> Option<Payload> {
     let flags = *data.first()?;
@@ -219,7 +219,15 @@ fn vp9(data: &[u8]) -> Option<Payload> {
             }
         }
     }
-    let body = data.get(i..)?;
+    // BufferBase.processVideoPacket rejects empty VP9 bodies and layers
+    // outside the SFU ladder before tracking or selecting the packet.
+    if spatial > crate::layers::MAX_SPATIAL
+        || i32::from(temporal) > crate::layers::MAX_TEMPORAL
+        || i >= data.len()
+    {
+        return None;
+    }
+    let body = &data[i..];
     let beginning = flags & 8 != 0;
     let key = beginning
         && body.first().is_some_and(|b| {
@@ -240,6 +248,10 @@ fn vp9(data: &[u8]) -> Option<Payload> {
 }
 pub(crate) fn vp9_key(data: &[u8]) -> bool {
     vp9(data).is_some_and(|payload| payload.key)
+}
+
+pub(crate) fn vp9_layer(data: &[u8]) -> Option<(usize, usize)> {
+    vp9(data).map(|p| (p.spatial as usize, usize::from(p.temporal)))
 }
 
 pub(crate) fn vp9_valid(data: &[u8]) -> bool {
@@ -699,6 +711,15 @@ mod tests {
             None,
             "discarded old adjustment ranges cannot alias current source offsets"
         );
+    }
+
+    #[test]
+    fn vp9_rejects_empty_frames_and_unsupported_layers() {
+        assert!(vp9_valid(&[0x28, 3 << 5, 0, 1]));
+        assert!(!vp9_valid(&[0x08]));
+        assert!(!vp9_valid(&[0x28, 7 << 5, 0, 1]));
+        assert!(!vp9_valid(&[0x28, 3 << 1, 0, 1]));
+        assert!(!vp9_valid(&[0xbc, 0x81, 1, 0]));
     }
 
     #[test]

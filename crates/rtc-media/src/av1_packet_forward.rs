@@ -72,14 +72,14 @@ impl MediaEngine {
             // bitrate follows authenticated packet arrival independently.
             if !blank
                 && (data.rid.is_some() || data.packet.payload[0] & 0x20 == 0)
-                && crate::dd_fallback::vp9_valid(&data.packet.payload)
+                && let Some((_, temporal)) = crate::dd_fallback::vp9_layer(&data.packet.payload)
                 && !self.codec_receiver_unavailable(ui)
                 && let Some(up) = self.ups.get_mut(ui)
                 && let Some(layer) = up.ordinary_vp9_bitrate_layer(data.rid)
             {
                 up.record_bitrate_bytes(
                     layer,
-                    crate::temporal_packet::vp9_temporal(&data.packet.payload),
+                    temporal,
                     data.logical_rtp_bytes,
                     data.packet.timestamp,
                 );

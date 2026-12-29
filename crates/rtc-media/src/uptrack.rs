@@ -1025,10 +1025,24 @@ impl UpTrack {
         if !self.frame_tracking_eligible() || data.packet.payload.is_empty() {
             return None;
         }
-        if data.params.spec().codec == str0m::format::Codec::Vp9
-            && !self.rate_is_per_encoding(data.rid)
-        {
-            return crate::temporal_packet::vp9_spatial(&data.packet.payload);
+        if data.params.spec().codec == str0m::format::Codec::Vp9 {
+            let per_encoding = self.rate_is_per_encoding(data.rid);
+            // A negotiated DD stream can carry encrypted frame data. Only
+            // require a VP9 payload descriptor for payload-based tracking.
+            if !per_encoding
+                || data
+                    .packet
+                    .header
+                    .ext_vals
+                    .user_values
+                    .get::<crate::av1::RawDescriptor>()
+                    .is_none()
+            {
+                let (spatial, _) = crate::dd_fallback::vp9_layer(&data.packet.payload)?;
+                if !per_encoding {
+                    return Some(spatial);
+                }
+            }
         }
         Some(self.tracker_spatial(data.rid) as usize)
     }

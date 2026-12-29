@@ -8,47 +8,6 @@ use crate::{
 };
 use rtc_core::ids::TransportId;
 use str0m::{format::Codec, media::MediaPacket};
-pub(crate) fn vp9_spatial(payload: &[u8]) -> Option<usize> {
-    let flags = *payload.first()?;
-    if flags & 0x20 == 0 {
-        return Some(0);
-    }
-    let mut index = 1;
-    if flags & 0x80 != 0 {
-        index += if *payload.get(index)? & 0x80 != 0 {
-            2
-        } else {
-            1
-        };
-    }
-    payload
-        .get(index)
-        .map(|layer| usize::from((layer >> 1) & 7))
-}
-
-/// VP9 layer octet `| TID | U | SID | D |`: the temporal id of a packet that
-/// never reaches a frame-level `CodecExtra`. 0 when the descriptor has no layer
-/// information, matching Go's default `ExtPacket.Temporal = 0`
-/// (`buffer_base.go:1362`).
-pub(crate) fn vp9_temporal(payload: &[u8]) -> usize {
-    let Some(&flags) = payload.first() else {
-        return 0;
-    };
-    if flags & 0x20 == 0 {
-        return 0;
-    }
-    let mut index = 1;
-    if flags & 0x80 != 0 {
-        let Some(&picture) = payload.get(index) else {
-            return 0;
-        };
-        index += if picture & 0x80 != 0 { 2 } else { 1 };
-    }
-    payload
-        .get(index)
-        .map_or(0, |&layer| usize::from(layer >> 5))
-}
-
 /// FrameRateCalculatorVP8 consumes the wire PictureID, including on continuation
 /// packets. Reject a truncated descriptor or missing media byte like codec.VP8.
 fn vp8_header(payload: &[u8]) -> Option<(u16, usize)> {
@@ -85,20 +44,12 @@ fn vp9_header(payload: &[u8]) -> Option<(u16, usize, usize)> {
         return None;
     }
     let byte = *payload.get(1)?;
-    let (picture, index) = if byte & 0x80 != 0 {
-        (
-            (u16::from(byte & 0x7f) << 8) | u16::from(*payload.get(2)?),
-            3,
-        )
+    let picture = if byte & 0x80 != 0 {
+        (u16::from(byte & 0x7f) << 8) | u16::from(*payload.get(2)?)
     } else {
-        (u16::from(byte), 2)
+        u16::from(byte)
     };
-    let (spatial, temporal) = if flags & 0x20 != 0 {
-        let layer = *payload.get(index)?;
-        (usize::from((layer >> 1) & 7), usize::from(layer >> 5))
-    } else {
-        (0, 0)
-    };
+    let (spatial, temporal) = crate::dd_fallback::vp9_layer(payload)?;
     Some((picture, spatial, temporal))
 }
 struct Encoding {
@@ -324,8 +275,13 @@ mod tests {
 
     #[test]
     fn original_vp9_header_uses_wire_picture_and_actual_temporal_spatial() {
-        assert_eq!(vp9_header(&[0xa0, 0x81, 0x23, 0x64]), Some((0x123, 2, 3)));
-        assert_eq!(vp9_header(&[0x80, 7]), Some((7, 0, 0)));
+        assert_eq!(
+            vp9_header(&[0xa0, 0x81, 0x23, 0x64, 0, 1]),
+            Some((0x123, 2, 3))
+        );
+        assert_eq!(vp9_header(&[0x80, 7, 1]), Some((7, 0, 0)));
+        assert_eq!(vp9_header(&[0x80, 7]), None);
+        assert_eq!(vp9_header(&[0xa0, 7, 0xe0, 0, 1]), None);
         assert_eq!(vp9_header(&[0xa0, 0x81]), None);
         assert_eq!(vp9_header(&[0x20, 0]), None);
     }

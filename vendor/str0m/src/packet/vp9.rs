@@ -644,6 +644,12 @@ impl Depacketizer for Vp9Depacketizer {
             payload_index = self.parse_ssdata(&mut reader, payload_index)?;
         }
 
+        if payload_index >= packet.len() {
+            return Err(PacketError::ErrShortPacket);
+        }
+        if self.l && self.tid > 3 {
+            return Err(PacketError::ErrVP9CorruptedPacket);
+        }
         self.update_extra(extra, out.len(), packet.len(), payload_index)?;
         // Independently coded higher spatial layers can begin without a base
         // frame; the original Go consumer inspects their actual bitstream.
