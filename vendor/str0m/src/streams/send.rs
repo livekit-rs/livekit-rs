@@ -187,6 +187,8 @@ pub struct StreamTx {
     publisher_paused: bool,
     publisher_clock: Option<(u32, u32, Frequency, u32)>,
     publisher_report: Option<(SenderInfo, Instant, u32)>,
+    // Only simulcast switches allocate storage for the other two layers.
+    inactive_reports: Vec<(SenderInfo, Instant, u32)>,
     publisher_sample: Option<(std::time::SystemTime, u32, Frequency)>,
     publisher_slow: bool,
     last_forwarded_sr_rtp: Option<(u32, std::time::SystemTime)>,
@@ -476,6 +478,7 @@ impl StreamTx {
             publisher_paused: false,
             publisher_clock: None,
             publisher_report: None,
+            inactive_reports: Vec::new(),
             publisher_sample: None,
             publisher_slow: false,
             last_forwarded_sr_rtp: None,
@@ -615,6 +618,7 @@ impl StreamTx {
         self.publisher_clock_required = false;
         self.publisher_paused = false;
         self.publisher_clock = None;
+        self.inactive_reports.clear();
         self.publisher_sample = None;
         self.publisher_slow = false;
         self.publisher_report = None;
@@ -1690,32 +1694,44 @@ impl StreamTx {
                 }
                 // Keep the old SR paired with its original offset until a
                 // post-resume report reaches the new input timestamp.
-            } else {
+            } else if rate != output.frequency() {
+                self.inactive_reports.clear();
                 self.publisher_report = None;
+            } else {
+                // Go retains each layer's original SR/offset pair. A report
+                // cached upstream cannot establish an offset retroactively.
+                let restored = self.inactive_reports.iter()
+                    .position(|(sr, _, _)| *sr.ssrc == ssrc)
+                    .map(|index| self.inactive_reports.remove(index))
+                    .filter(|(sr, at, _)| report == Some((*sr, *at)));
+                if let Some(active) = self.publisher_report.take() {
+                    if self.inactive_reports.len() == 2 {
+                        self.inactive_reports.remove(0);
+                    }
+                    self.inactive_reports.push(active);
+                }
+                self.publisher_report = restored;
             }
         }
         self.publisher_clock_required = true;
         self.publisher_clock = Some((ssrc, offset, output.frequency(), input.numer() as u32));
-        // SetRefSenderReport validates the offset at report arrival. A
-        // cached SR received with no active layer cannot establish a new
-        // mapping, even when its clock is ahead of the first resumed RTP.
-        if !resumed && let Some((sr, at)) = report {
-            self.update_publisher_report(sr, at);
-        }
     }
 
     /// Refresh the clock during a gap in media without switching simulcast layers.
     pub fn update_publisher_report(&mut self, sr: SenderInfo, at: Instant) {
+        if !sr.has_ntp_timestamp() {
+            return;
+        }
+        // SetRefSenderReport replaces the layer entry even while inactive.
+        self.inactive_reports.retain(|(old, _, _)| old.ssrc != sr.ssrc);
         if let Some((ssrc, offset, _, start)) = &mut self.publisher_clock
             && *sr.ssrc == *ssrc
-            && sr.has_ntp_timestamp()
             && self.publisher_report.is_none_or(|(old, _, _)| !sr.is_older_than(&old))
         {
-            if self.publisher_paused {
+            if self.publisher_paused
+                || ((sr.rtp_time.numer() as u32).wrapping_sub(*start) as i32) < 0
+            {
                 self.publisher_report = None;
-                return;
-            }
-            if ((sr.rtp_time.numer() as u32).wrapping_sub(*start) as i32) < 0 {
                 return;
             }
             *start = sr.rtp_time.numer() as u32;
@@ -2259,6 +2275,7 @@ impl StreamTx {
         // Keep the publisher clock requirement across a receiver restart.
         // The subscriber SSRC is still active, but has no valid mapping yet.
         self.publisher_clock = None;
+        self.inactive_reports.clear();
         self.publisher_sample = None;
         self.publisher_slow = false;
         self.publisher_report = None;
@@ -2334,6 +2351,7 @@ impl StreamTx {
         self.publisher_clock_required = false;
         self.publisher_paused = false;
         self.publisher_clock = None;
+        self.inactive_reports.clear();
         self.publisher_sample = None;
         self.publisher_slow = false;
         self.publisher_report = None;
@@ -3496,6 +3514,39 @@ mod test {
     }
 
     #[test]
+    fn inactive_layer_report_cannot_learn_a_new_offset() {
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+        stream.rr_rtt.primary(1);
+        let at = Instant::now();
+        let ts = MediaTime::from_90khz;
+        let low = SenderInfo {
+            ssrc: 7.into(),
+            ntp_time: std::time::UNIX_EPOCH,
+            rtp_time: ts(500),
+            sender_packet_count: 12,
+            sender_octet_count: 900,
+        };
+        let high = SenderInfo { ssrc: 8.into(), ..low };
+        stream.set_publisher_clock(7, ts(100), ts(110), None);
+        stream.update_publisher_report(low, at);
+        stream.update_publisher_report(high, at);
+        stream.set_publisher_clock(8, ts(200), ts(220), Some((high, at)));
+        assert!(!stream.reportable(true));
+        stream.update_publisher_report(high, at);
+        assert_eq!(stream.sender_info(at).rtp_time, ts(520));
+        // No newer low SR. Restore the old offset, not the new one.
+        stream.set_publisher_clock(7, ts(300), ts(330), Some((low, at)));
+        assert!(stream.reportable(true));
+        assert_eq!(stream.sender_info(at).rtp_time, ts(510));
+        let newer = SenderInfo { rtp_time: ts(600), ..high };
+        stream.update_publisher_report(newer, at);
+        stream.set_publisher_clock(8, ts(400), ts(440), Some((newer, at)));
+        assert!(!stream.reportable(true));
+        stream.update_publisher_report(newer, at);
+        assert_eq!(stream.sender_info(at).rtp_time, ts(640));
+    }
+
+    #[test]
     fn delayed_publisher_report_cannot_rewind_forwarded_rtp() {
         let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
         let at = Instant::now();
@@ -3507,7 +3558,8 @@ mod test {
             sender_packet_count: 12,
             sender_octet_count: 900,
         };
-        stream.set_publisher_clock(7, start, start, Some((sr, at)));
+        stream.set_publisher_clock(7, start, start, None);
+        stream.update_publisher_report(sr, at);
         let mut feedback = VecDeque::new();
         let mut check = |stream: &mut StreamTx, ms, expected| {
             let now = at + Duration::from_millis(ms);
@@ -3535,7 +3587,8 @@ mod test {
         stream.flush_receiver_restart_history();
         sr.ntp_time += gap;
         sr.rtp_time = MediaTime::from_90khz(sr.rtp_time.numer() + 2_592_000_000);
-        stream.set_publisher_clock(7, sr.rtp_time, sr.rtp_time, Some((sr, at + Duration::from_millis(600) + gap)));
+        stream.set_publisher_clock(7, sr.rtp_time, sr.rtp_time, None);
+        stream.update_publisher_report(sr, at + Duration::from_millis(600) + gap);
         check(&mut stream, 28_801_000, Some(2_592_046_000));
     }
 
