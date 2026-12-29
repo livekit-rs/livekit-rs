@@ -30,6 +30,21 @@ use crate::transport::{
 };
 use crate::uptrack::UpTrack;
 
+// Go DownTrack.Bind starts connection stats with the subscriber's codec.
+// A RED source can feed an Opus-only leg, and active RED can wrap plain Opus.
+// Update just the loss weight so renegotiation preserves the score history.
+fn configure_audio_sender(t: &Transport, mid: Mid, d: &mut DownTrack, up: &UpTrack) -> bool {
+    let accepts_red = t.any_negotiated_codec(mid, |mime| mime == "audio/red");
+    let wrap = accepts_red && !d.red_disabled;
+    let source_red = up.mime.eq_ignore_ascii_case("audio/red");
+    if source_red || up.mime.eq_ignore_ascii_case("audio/opus") {
+        // Pass-through of an existing chain is independent of synthesis.
+        let red = wrap || (accepts_red && source_red);
+        d.scorer.set_mime(if red { "audio/red" } else { "audio/opus" });
+    }
+    wrap
+}
+
 fn sender_can_bind(t: &Transport, mid: Mid, up: &UpTrack) -> bool {
     t.any_negotiated_codec(mid, |mime| {
         mime.split_once('/').is_some_and(|(_, name)| {
@@ -1412,27 +1427,23 @@ impl MediaEngine {
     /// `regression::red_publication_forwards_the_published_chain_verbatim_instead_of_resynthesizing`.
     pub(crate) fn configure_red(&mut self, di: usize, now: Instant) {
         let active_red = self.cfg.audio.active_red_encoding;
-        let Some(d) = self.downs.get(di) else { return };
-        if d.is_video() || d.red_disabled {
+        let Some(d) = self.downs.get_mut(di) else { return };
+        if d.is_video() {
             return;
         }
-        let publisher_red = self.ups.get(d.up).is_some_and(|up| {
-            red_enabled(&up.spec) && (active_red || up.mime.eq_ignore_ascii_case("audio/red"))
-        });
-        if !d.encrypted && publisher_red {
-            return;
-        }
-        let Some(d) = self.downs.get_mut(di) else {
-            return;
-        };
         let (Some(tid), Some(mid)) = (d.transport, d.mid) else {
             return;
         };
-        d.red_disabled = true;
+        let Some(up) = self.ups.get(d.up) else { return };
+        let publisher_red = red_enabled(&up.spec)
+            && (active_red || up.mime.eq_ignore_ascii_case("audio/red"));
+        d.red_disabled = d.encrypted || !publisher_red;
         if let Some(t) = self.transports.get_mut(&tid) {
-            t.rtc.direct_api().set_red_send(mid, false);
+            let enabled = configure_audio_sender(t, mid, d, up);
+            if t.rtc.direct_api().set_red_send(mid, enabled) {
+                self.drive_now(tid, now);
+            }
         }
-        self.drive_now(tid, now);
     }
 
     /// Record the RFC 2198 chain types the peer advertises on each audio m-line of a
@@ -1457,10 +1468,14 @@ impl MediaEngine {
                 continue;
             }
             let mid = Mid::from(id.as_str());
-            let disabled = self.down_by_mid.get(&(tid, mid))
-                .and_then(|di| self.downs.get(*di))
-                .is_some_and(|d| d.red_disabled);
-            let enabled = !disabled && t.any_negotiated_codec(mid, |mime| mime == "audio/red");
+            let enabled = if let Some(&di) = self.down_by_mid.get(&(tid, mid))
+                && let Some(d) = self.downs.get_mut(di)
+                && let Some(up) = self.ups.get(d.up)
+            {
+                configure_audio_sender(t, mid, d, up)
+            } else {
+                t.any_negotiated_codec(mid, |mime| mime == "audio/red")
+            };
             t.rtc.direct_api().set_red_send(mid, enabled);
         }
     }

@@ -9193,6 +9193,12 @@ fn single_pc_active_red_encoding(active_red: bool, withdraw: bool) -> RedWire {
         assert!(!chains.contains(&(mid, 63)));
         assert!(chains.contains(&(tx_mid.to_string(), 63)));
     }
+    let di = engine.down_by_mid[&(tid, rx_mid)];
+    let scorer = &mut engine.downs.get_mut(di).unwrap().scorer;
+    scorer.add_sample(1000, Some(0.05), start);
+    let expected = if active_red && !withdraw { 89.333333 } else { 78.666667 };
+    assert!((scorer.update(start) - expected).abs() < 0.0001);
+
     let mut all_pts = vec![];
     let mut observed: Vec<RedFrame> = vec![];
     let mut delivered = vec![];

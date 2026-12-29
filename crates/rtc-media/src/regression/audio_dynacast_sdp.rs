@@ -590,5 +590,15 @@ fn translated_red_to_opus_binds_without_requesting_a_new_publisher_codec() {
         assert!(events.iter().any(|e| matches!(e, MediaEvent::SubscriptionBound { .. })));
         assert_eq!(announcements(&events), vec![], "{role:?}");
         assert_eq!(p.subscribe_over_server_offer("PA_red").len(), 1);
+        // Identical loss has twice the weight on the plain Opus leg.
+        for (subscriber, mime) in [(PARTICIPANT, OPUS), ("PA_red", RED)] {
+            let di = p.engine.down_by_key[&(subscriber.into(), SDP_SID.into())];
+            let down = p.engine.downs.get_mut(di).unwrap();
+            let mut reference = crate::quality::Scorer::new(mime);
+            for scorer in [&mut reference, &mut down.scorer] {
+                scorer.add_sample(1000, Some(0.05), p.start);
+            }
+            assert_eq!(down.scorer.update(p.start), reference.update(p.start), "{role:?} {mime}");
+        }
     }
 }
