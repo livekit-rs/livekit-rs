@@ -1466,6 +1466,12 @@ impl Rtc {
         }
     }
 
+    /// Reply to the first XR reference time on the matching downtrack immediately.
+    /// Disabled by default so ordinary peers retain batched DLRR replies.
+    pub fn set_downtrack_dlrr(&mut self, enabled: bool) {
+        self.session.downtrack_dlrr = enabled;
+    }
+
     /// Require the FIR's common media SSRC to match a target in its FCI.
     ///
     /// Disabled by default. Enable this for applications that use LiveKit's

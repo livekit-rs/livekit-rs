@@ -134,6 +134,7 @@ pub(crate) struct Session {
     probe_payload_params: Option<PayloadParams>,
 
     pub(crate) receiver_report_rtt_enabled: bool,
+    pub(crate) downtrack_dlrr: bool,
     pub(crate) require_fir_media_ssrc: bool,
     pub(crate) receiver_report_loss: VecDeque<crate::ReceiverReportLoss>,
     pub(crate) receiver_report_rtt: VecDeque<crate::ReceiverReportRtt>,
@@ -231,6 +232,22 @@ struct LastRrtr {
     received_at: Instant,
 }
 
+// DownTrack echoes the middle 32 bits of the first RRTR verbatim. Going
+// through SystemTime can round the NTP fraction down by one tick.
+fn first_rrtr_stamp(mut blocks: &[u8]) -> Option<u32> {
+    while blocks.len() >= 4 {
+        let words = u16::from_be_bytes([blocks[2], blocks[3]]);
+        let (block, rest) = blocks.split_at_checked(4 + usize::from(words) * 4)?;
+        if block[0] == 4 {
+            let ntp = block.get(4..12)?;
+            let stamp = u32::from_be_bytes(ntp[2..6].try_into().ok()?);
+            return (stamp != 0).then_some(stamp);
+        }
+        blocks = rest;
+    }
+    None
+}
+
 impl Session {
     pub fn new(config: &RtcConfig) -> Self {
         let mut id = SessionId::new();
@@ -272,6 +289,7 @@ impl Session {
             probe_payload_params: None,
 
             receiver_report_rtt_enabled: false,
+            downtrack_dlrr: false,
             require_fir_media_ssrc: false,
             receiver_report_loss: VecDeque::new(),
             receiver_report_rtt: VecDeque::new(),
@@ -1627,7 +1645,24 @@ impl Session {
         if let Some(observer) = &mut self.send_side_observer {
             observer.report(now, &unprotected);
         }
-        Rtcp::read_packet(&unprotected, &mut self.feedback_rx);
+        if self.downtrack_dlrr {
+            Rtcp::read_packet_with_xr(&unprotected, &mut self.feedback_rx, |ssrc, blocks| {
+                let Some(last_rr_time) = first_rrtr_stamp(blocks) else { return };
+                if self.streams.stream_tx(&ssrc).is_none()
+                    || self.feedback_tx.len() >= MAX_PENDING_RRTRS
+                {
+                    return;
+                }
+                self.feedback_tx.push_back(Rtcp::ExtendedReport(ExtendedReport {
+                    ssrc,
+                    blocks: vec![ReportBlock::Dlrr(Dlrr {
+                        items: vec![DlrrItem { ssrc, last_rr_time, last_rr_delay: 0 }],
+                    })],
+                }));
+            });
+        } else {
+            Rtcp::read_packet(&unprotected, &mut self.feedback_rx);
+        }
         let mut need_configure_pacer = false;
 
         if let Some(raw_packets) = &mut self.raw_packets {
@@ -1695,6 +1730,9 @@ impl Session {
             }
 
             if let RtcpFb::Rrtr((rrtr, ssrc)) = fb {
+                if self.downtrack_dlrr {
+                    continue;
+                }
                 // DLRR responder (RFC 3611 §4.5): store the remote's RRTR so we can
                 // reply with a DLRR, letting the remote compute RTT.
                 let lrr = (rrtr.ntp_time.as_ntp_64() >> 16) as u32;
@@ -4398,6 +4436,48 @@ mod tests {
         let started = session.streams.take_receive_traffic().pop().unwrap();
         assert!(started.first_at.is_some());
         assert_eq!(started.packets, 1);
+    }
+
+    #[test]
+    fn actual_srtcp_downtrack_replies_to_first_rrtr_on_matching_sender() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        for (ssrc, mid) in [(101, "a"), (102, "b")] {
+            session.streams.declare_stream_tx(ssrc.into(), None, MidRid(mid.into(), None));
+        }
+        session.downtrack_dlrr = true;
+        let mut deliver = |session: &mut Session, ssrc: u32, first: u32| {
+            let mut bytes = vec![0x80, 207, 0, 7];
+            bytes.extend_from_slice(&ssrc.to_be_bytes());
+            for stamp in [first, 0x23456789] {
+                bytes.extend_from_slice(&[4, 0, 0, 2]);
+                bytes.extend_from_slice(&[0xed, 0x12]);
+                bytes.extend_from_slice(&stamp.to_be_bytes());
+                bytes.extend_from_slice(&[0, 0]);
+            }
+            session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes));
+        };
+        deliver(&mut session, 999, 1);
+        deliver(&mut session, 102, 0);
+        assert!(session.feedback_tx.is_empty());
+        deliver(&mut session, 102, 0x12345678);
+        assert!(session.pending_rrtrs.is_empty());
+        // Exact Pion rtcp.ExtendedReport encoding: sender 102, one DLRR
+        // for 102, first compact NTP unchanged, zero processing delay.
+        let mut wire = [0u8; 128];
+        let n = Rtcp::write_packet(&mut session.feedback_tx, &mut wire, |_| {});
+        assert_eq!(
+            &wire[..n],
+            &[0x80, 207, 0, 5, 0, 0, 0, 102, 5, 0, 0, 3,
+              0, 0, 0, 102, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0]
+        );
+        assert!(session.feedback_tx.is_empty());
     }
 
     #[test]

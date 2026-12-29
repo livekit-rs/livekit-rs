@@ -386,6 +386,7 @@ impl Transport {
     ) -> Self {
         rtc.set_receiver_report_rtt_enabled(true);
         rtc.set_require_fir_media_ssrc(true);
+        rtc.set_downtrack_dlrr(true);
         Self {
             spec,
             recovery_epoch: 0,

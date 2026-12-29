@@ -100,6 +100,14 @@ pub enum Rtcp {
 
 impl Rtcp {
     pub(crate) fn read_packet(buf: &[u8], feedback: &mut VecDeque<Rtcp>) {
+        Self::read_packet_with_xr(buf, feedback, |_, _| {});
+    }
+
+    pub(crate) fn read_packet_with_xr(
+        buf: &[u8],
+        feedback: &mut VecDeque<Rtcp>,
+        mut on_xr: impl FnMut(Ssrc, &[u8]),
+    ) {
         let mut buf = buf;
         loop {
             if buf.is_empty() {
@@ -133,7 +141,12 @@ impl Rtcp {
             };
 
             match (&buf[..unpadded_length]).try_into() {
-                Ok(v) => feedback.push_back(v),
+                Ok(v) => {
+                    if let Rtcp::ExtendedReport(xr) = &v {
+                        on_xr(xr.ssrc, &buf[8..unpadded_length]);
+                    }
+                    feedback.push_back(v);
+                }
                 Err(e) => debug!("{}", e),
             }
 

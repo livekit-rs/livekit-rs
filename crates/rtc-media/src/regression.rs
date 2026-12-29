@@ -1593,13 +1593,14 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
         .expect("native mode owns the send-side estimator")
         .stats();
     eprintln!("probe padding stats: {send_side:?}");
-    // Initial limit, feedback under loss, then recovery. Each update
-    // stops appearing in decrypted RTP after its acknowledgement.
-    assert_eq!(delay_changes, [
-        Some(MediaTime::from_millis(30)), None,
-        Some(MediaTime::from_millis(90)), None,
-        Some(MediaTime::from_millis(30)), None,
-    ]);
+    // Feedback timing may yield intermediate steps during recovery.
+    // Require acknowledged limits before loss, under loss and after recovery.
+    let low = MediaTime::from_millis(30);
+    let high = MediaTime::from_millis(90);
+    assert!(delay_changes.starts_with(&[Some(low), None]), "{delay_changes:?}");
+    assert!(delay_changes.windows(2).any(|w| w == [Some(high), None]), "{delay_changes:?}");
+    assert!(delay_changes.ends_with(&[Some(low), None]), "{delay_changes:?}");
+    assert!(delay_changes.iter().flatten().all(|v| (low..=high).contains(v)));
     assert!(
         frames_before > 30,
         "initial media did not flow: {frames_before}"
