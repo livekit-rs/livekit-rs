@@ -1,5 +1,35 @@
 //! Signed fixed protocol/rpc/typed_api.go + psrpc middleware retry policy.
-use crate::service_bus::rpc::RpcError;
+use crate::service_bus::rpc::{CallOptions, RpcError};
+use std::time::Duration;
+
+pub(super) const NO_SUBSCRIBER_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const NO_SUBSCRIBER_INTERVAL: Duration = Duration::from_secs(1);
+
+/// PSRPC retry.go checks the caller context after deciding to retry,
+/// including when there is no backoff. Expiry here cancels the retry;
+/// a terminal error from the worker itself is returned unchanged.
+pub(super) async fn wait_for_retry(options: &CallOptions, delay: Duration) -> Result<(), RpcError> {
+    if options.cancel.is_cancelled()
+        || options.deadline.is_some_and(|end| end <= std::time::Instant::now())
+    {
+        return Err(RpcError::canceled());
+    }
+    if delay.is_zero() {
+        return Ok(());
+    }
+    let expiry = async {
+        match options.deadline {
+            Some(end) => tokio::time::sleep_until(end.into()).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = options.cancel.cancelled() => Err(RpcError::canceled()),
+        _ = expiry => Err(RpcError::canceled()),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
 use rtc_core::config::PolicyDuration;
 #[derive(Clone, Copy, Debug)]
 pub struct RpcPolicy {

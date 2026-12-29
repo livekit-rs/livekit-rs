@@ -4,7 +4,7 @@
 use super::{
     io_service::IoInfo,
     preserved::WireValue,
-    retry::{GenericRetry, RpcPolicy, egress_recoverable},
+    retry::{GenericRetry, RpcPolicy, egress_recoverable, wait_for_retry, NO_SUBSCRIBER_TIMEOUT, NO_SUBSCRIBER_INTERVAL},
 };
 use crate::{
     auth::{VerifiedToken, permissions::ensure_record},
@@ -15,32 +15,6 @@ use crate::{
 use futures_util::future::BoxFuture;
 use lk_protocol::{livekit as pb, rpc as internal};
 use std::{sync::Arc, time::Duration};
-
-/// PSRPC retry.go checks the caller context after deciding to retry,
-/// including when there is no backoff. Expiry here cancels the retry;
-/// a terminal error from the worker itself is returned unchanged.
-async fn wait_for_retry(options: &CallOptions, delay: Duration) -> Result<(), RpcError> {
-    if options.cancel.is_cancelled()
-        || options.deadline.is_some_and(|end| end <= std::time::Instant::now())
-    {
-        return Err(RpcError::canceled());
-    }
-    if delay.is_zero() {
-        return Ok(());
-    }
-    let expiry = async {
-        match options.deadline {
-            Some(end) => tokio::time::sleep_until(end.into()).await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = options.cancel.cancelled() => Err(RpcError::canceled()),
-        _ = expiry => Err(RpcError::canceled()),
-        _ = tokio::time::sleep(delay) => Ok(()),
-    }
-}
 
 pub trait EgressRooms: Send + Sync {
     fn room_sid(&self, room: &str) -> BoxFuture<'_, Result<String, RpcError>>;
@@ -367,7 +341,7 @@ impl EgressGateway {
             require_claim: true,
             queue: true,
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + NO_SUBSCRIBER_TIMEOUT;
         loop {
             let error = match self.handler_call(&spec, request.clone(), options.clone()).await {
                 Ok(info) => return Ok(info),
@@ -383,7 +357,7 @@ impl EgressGateway {
             }
             if !error.is_no_subscriber()
                 || std::time::Instant::now() > deadline
-                || wait_for_retry(&options, Duration::from_secs(1)).await.is_err()
+                || wait_for_retry(&options, NO_SUBSCRIBER_INTERVAL).await.is_err()
             {
                 return Err(error);
             }

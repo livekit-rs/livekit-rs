@@ -10,7 +10,7 @@ use crate::{
     workers::{
         io_service::IoInfo,
         preserved::WireValue,
-        retry::{GenericRetry, RpcPolicy},
+        retry::{GenericRetry, RpcPolicy, wait_for_retry, NO_SUBSCRIBER_TIMEOUT, NO_SUBSCRIBER_INTERVAL},
         store::IoStore,
     },
 };
@@ -148,7 +148,11 @@ impl IngressGateway {
             match client.unary_raw_request::<_, Resp>(&spec, &raw, call).await {
                 Ok(response) => return WireValue::decode(&response.raw).map_err(Into::into),
                 Err(error) => {
-                    if !retry.next(&error) {
+                    // Active ingress handlers recheck persisted state before
+                    // retrying the broker's explicit no-subscriber signal.
+                    if (service == "IngressHandler" && error.is_no_subscriber())
+                        || !retry.next(&error)
+                    {
                         return Err(error);
                     }
                     // Fixed PSRPC checks its caller context after deciding
@@ -164,6 +168,42 @@ impl IngressGateway {
             }
         }
     }
+    async fn call_active<Req>(
+        &self,
+        method: &str,
+        id: &str,
+        request: &WireValue<Req>,
+        options: CallOptions,
+    ) -> Result<(), RpcError>
+    where
+        Req: prost::Message + prost::Name + Default + PartialEq + Clone,
+    {
+        let deadline = std::time::Instant::now() + NO_SUBSCRIBER_TIMEOUT;
+        let store = self.store()?;
+        loop {
+            let error = match self.call::<_, pb::IngressState>(
+                "IngressHandler",
+                method,
+                vec![id.to_owned()],
+                true,
+                request.clone(),
+                options.clone(),
+            ).await {
+                Ok(_) => return Ok(()),
+                Err(error) => error,
+            };
+            if !error.is_no_subscriber() || std::time::Instant::now() > deadline {
+                return Err(error);
+            }
+            let active = store.load_ingress(id).await.ok()
+                .and_then(|info| info.state)
+                .is_some_and(|state| matches!(state.status, 1 | 2));
+            if !active || wait_for_retry(&options, NO_SUBSCRIBER_INTERVAL).await.is_err() {
+                return Err(error);
+            }
+        }
+    }
+
     pub async fn create(
         &self,
         auth: Option<&VerifiedToken>,
@@ -366,14 +406,7 @@ impl IngressGateway {
             1 | 2 => {
                 patch(&request.message, &mut info.message)?;
                 if let Err(error) = self
-                    .call::<_, pb::IngressState>(
-                        "IngressHandler",
-                        "UpdateIngress",
-                        vec![request.message.ingress_id.clone()],
-                        true,
-                        request.clone(),
-                        options,
-                    )
+                    .call_active("UpdateIngress", &request.message.ingress_id, &request, options)
                     .await
                 {
                     tracing::warn!(code = error.code, "could not update active ingress");
@@ -410,14 +443,7 @@ impl IngressGateway {
             .status;
         if matches!(status, 1 | 2)
             && let Err(error) = self
-                .call::<_, pb::IngressState>(
-                    "IngressHandler",
-                    "DeleteIngress",
-                    vec![request.message.ingress_id.clone()],
-                    true,
-                    request,
-                    options,
-                )
+                .call_active("DeleteIngress", &request.message.ingress_id, &request, options)
                 .await
         {
             tracing::warn!(code = error.code, "could not stop active ingress");
@@ -790,9 +816,13 @@ mod tests {
         );
         let url = {
             let raw = std::env::var("WORKERS_REDIS_URL").expect("WORKERS_REDIS_URL");
-            let scheme = raw.find("://").map(|i| i + 3).unwrap_or(0);
-            let authority = raw[scheme..].split('/').next().unwrap();
-            format!("{}{}/{}", &raw[..scheme], authority, db)
+            if raw.starts_with("redis+unix://") {
+                format!("{raw}?db={db}")
+            } else {
+                let scheme = raw.find("://").map(|i| i + 3).unwrap_or(0);
+                let authority = raw[scheme..].split('/').next().unwrap();
+                format!("{}{}/{}", &raw[..scheme], authority, db)
+            }
         };
         let client = redis::Client::open(url.as_str()).unwrap();
         let mut connection = client.get_multiplexed_async_connection().await.unwrap();
@@ -873,6 +903,10 @@ mod tests {
         );
     }
     fn local_client() -> Arc<RpcClient> {
+        Arc::new(RpcClient::new(local_bus(), 8).unwrap())
+    }
+
+    fn local_bus() -> Arc<crate::service_bus::local_transport::LocalTransport> {
         use crate::service_bus::{
             local_transport::LocalTransport, redis_transport::TransportLimits, wire,
         };
@@ -888,7 +922,7 @@ mod tests {
             io_timeout: std::time::Duration::from_secs(1),
         })
         .unwrap();
-        Arc::new(RpcClient::new(bus, 8).unwrap())
+        bus
     }
 
     fn node_with(store: Option<Arc<IoStore>>, client: Option<Arc<RpcClient>>) -> IngressGateway {
@@ -907,6 +941,75 @@ mod tests {
             },
             RpcPolicy::default(),
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn active_ingress_reloads_before_retrying_an_unanswered_handler() {
+        use crate::service_bus::rpc::{RpcServer, ServerLimits};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let (store, _) = owned_store(13).await;
+        let id = "IN_retry";
+        store.store_ingress(&pb::IngressInfo {
+            ingress_id: id.into(),
+            stream_key: "SK_retry".into(),
+            input_type: 1,
+            reusable: true,
+            room_name: "room".into(),
+            participant_identity: "participant".into(),
+            ..Default::default()
+        }).await.unwrap();
+        store.update_ingress_state(id, &pb::IngressState {
+            status: 2, ..Default::default()
+        }).await.unwrap();
+        let bus = local_bus();
+        let node = node_with(Some(store.clone()), Some(Arc::new(RpcClient::new(bus.clone(), 8).unwrap())));
+        let spec = |method: &str| MethodSpec {
+            service: "IngressHandler".into(), method: method.into(),
+            topics: vec![id.into()], queue: true, require_claim: true,
+        };
+        let limits = || ServerLimits {
+            concurrent: 2, max_request_duration: Duration::MAX, allow_skip_claim: false,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let server = RpcServer::register::<pb::UpdateIngressRequest, pb::IngressState, _, _>(
+            bus.clone(), spec("UpdateIngress"), limits(), move |_, _| {
+                let attempt = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Err(RpcError::new("psrpc.unanswered", "broker signal"))
+                    } else {
+                        Ok(pb::IngressState::default())
+                    }
+                }
+            }, None,
+        ).await.unwrap();
+        let opts = || CallOptions::new(Duration::from_secs(3));
+        let start = std::time::Instant::now();
+        node.update(Some(&admin()), update_request_for(id, "changed"), opts()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(start.elapsed() >= NO_SUBSCRIBER_INTERVAL);
+        assert_eq!(store.load_ingress(id).await.unwrap().room_name, "changed");
+        server.close().await;
+
+        let count = calls.clone();
+        let backend = store.clone();
+        let server = RpcServer::register::<pb::DeleteIngressRequest, pb::IngressState, _, _>(
+            bus, spec("DeleteIngress"), limits(), move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let backend = backend.clone();
+                async move {
+                    backend.update_ingress_state(id, &pb::IngressState::default()).await.unwrap();
+                    Err(RpcError::new("psrpc.unanswered", "broker signal"))
+                }
+            }, None,
+        ).await.unwrap();
+        node.delete(Some(&admin()), delete_request_for(id), opts()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(store.load_ingress(id).await.is_err());
+        server.close().await;
     }
 
     fn update_request_for(id: &str, room: &str) -> WireValue<pb::UpdateIngressRequest> {
