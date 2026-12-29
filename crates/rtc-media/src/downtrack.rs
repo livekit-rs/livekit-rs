@@ -974,12 +974,15 @@ impl DownTrack {
         }
         // Whole-layer rates are stored in the last temporal column even
         // when the publisher has not signalled temporal layering.
-        // An active descriptor selector knows its layer even before the
-        // first bitrate report. Wait for a pending marker-based switch.
-        let current = if up.max_seen_temporal.is_none() {
-            self.descriptor_temporal(up)
-        } else {
+        // Once VP8 has processed a picture, its selector knows the current
+        // layer even before the first bitrate report. An adjacent sync frame
+        // can leave the selector one step short of the requested layer.
+        let vp8_started = up.mime.eq_ignore_ascii_case("video/vp8")
+            && self.vp8_previous_picture.is_some();
+        let current = if up.max_seen_temporal.is_some() || vp8_started {
             self.current_temporal(up)
+        } else {
+            self.descriptor_temporal(up)
         };
         let Some(current) = current else { return true };
         // GetNextHigherTransition waits for the selector to reach the

@@ -4066,6 +4066,35 @@ fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
 }
 
 #[test]
+fn vp8_probe_waits_for_temporal_sync_before_first_rate_sample() {
+    let now = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+    let d = engine.downs.get_mut(di).unwrap();
+    let up = engine.ups.get(d.up).unwrap();
+    assert!(up.mime.eq_ignore_ascii_case("video/vp8"));
+    assert_eq!(up.max_seen_temporal, None);
+    d.target = 0;
+    let high = crate::allocator::LayerGrant { spatial: 0, temporal: 2 };
+    for (id, tid, sync, target, locked) in [
+        (1, 0, false, 0, false),
+        (2, 2, true, 2, false),
+        (3, 1, true, 2, false),
+        (4, 2, true, 2, true),
+    ] {
+        let frame = str0m::format::Vp8CodecExtra {
+            picture_id: Some(id),
+            tl0_picture_id: Some(1),
+            layer_index: tid,
+            sync,
+            discardable: false,
+            is_keyframe: id == 1,
+        };
+        d.on_vp8_frame(0, frame, Some(42), false, target, now);
+        assert_eq!(d.grant_locked(high, up), locked, "picture {id}");
+    }
+}
+
+#[test]
 fn one_dd_probe_lock_uses_the_next_temporal_layer_after_the_marker() {
     use crate::allocator::LayerGrant;
     let now = Instant::now();
