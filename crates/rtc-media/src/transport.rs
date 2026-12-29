@@ -420,6 +420,7 @@ impl Transport {
         // Match ParticipantImpl.subscriberRTCPWorker even on bidirectional transports.
         rtc.set_sender_report_interval(Duration::from_secs(3));
         rtc.set_require_primary_for_sender_reports(true);
+        rtc.set_downtrack_report_counts(true);
         rtc.enable_publisher_nack_timing();
         Self {
             spec,

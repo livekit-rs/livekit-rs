@@ -182,6 +182,9 @@ pub struct StreamTx {
     debug_primary: debug::PrimaryPacketHistory,
     playout: Option<crate::playout::Playout>,
     rr_rtt: crate::receiver_report_rtt::Tracker,
+    // Go RTPStatsSender keeps separate counters for each SSRC.
+    sr_packets: u32,
+    sr_octets: u32,
 
     /// Most recent RTP output across primary, retransmission and padding.
     last_emitted: Option<Instant>,
@@ -462,6 +465,8 @@ impl StreamTx {
             debug_primary: Default::default(),
             playout: None,
             rr_rtt: Default::default(),
+            sr_packets: 0,
+            sr_octets: 0,
             last_emitted: None,
             rtp_and_wallclock: None,
             last_rtp_write_seq: None,
@@ -593,6 +598,8 @@ impl StreamTx {
     /// Does not reset SRTP, sequence numbers, retransmission caches or BWE.
     pub fn reset_receiver_report_source(&mut self) -> u64 {
         self.rr_rtt = Default::default();
+        self.sr_packets = 0;
+        self.sr_octets = 0;
         self.remote_feedback_rtt = Duration::from_millis(70);
         self.playout = None;
         self.stats.repairs = Default::default();
@@ -1342,6 +1349,13 @@ impl StreamTx {
             }
         }
 
+        // Count complete RTP packets, including same-SSRC retransmissions and
+        // padding after startup, but not separate RTX or retired subscriptions.
+        if !retired && header.ssrc == self.ssrc && self.rr_rtt.has_primary() {
+            self.sr_packets = self.sr_packets.wrapping_add(1);
+            self.sr_octets = self.sr_octets.wrapping_add((header_len + body_len) as u32);
+        }
+
         // The budget is fed and drained with the byte counts Go attributes to the send: header plus payload for
         // a media packet, and header plus payload including the RTX sequence prefix for the retransmission that
         // was written. Padding and probe packets never touch it.
@@ -1799,8 +1813,17 @@ impl StreamTx {
         now >= self.sender_report_at(intervals)
     }
 
-    pub(crate) fn create_sr_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
-        let sr = self.create_sender_report(now);
+    pub(crate) fn create_sr_and_update(
+        &mut self,
+        now: Instant,
+        feedback: &mut VecDeque<Rtcp>,
+        downtrack_counts: bool,
+    ) {
+        let mut sr = self.create_sender_report(now);
+        if downtrack_counts {
+            sr.sender_info.sender_packet_count = self.sr_packets;
+            sr.sender_info.sender_octet_count = self.sr_octets;
+        }
         self.rr_rtt.sender_report(sr.sender_info.ntp_time, now);
         if self.debug_primary_packets().0.is_some() {
             self.debug_primary.report = Some(sr.sender_info);
@@ -2149,6 +2172,8 @@ impl StreamTx {
         self.last_sent_seq_no = 0.into();
         self.debug_primary = Default::default();
         self.rr_rtt = Default::default();
+        self.sr_packets = 0;
+        self.sr_octets = 0;
         if let Some(p) = &mut self.playout {
             p.restart();
         }
@@ -3058,9 +3083,11 @@ mod test {
         );
         assert!(stream.debug_sender_report(now).is_none());
         let mut feedback = VecDeque::new();
-        stream.create_sr_and_update(now, &mut feedback);
+        stream.create_sr_and_update(now, &mut feedback, true);
         let report = stream.debug_sender_report(now).unwrap();
         assert_eq!(report.ssrc, 42.into());
+        assert_eq!(report.sender_packet_count, 1);
+        assert_eq!(report.sender_octet_count as usize, buf.len());
         assert_eq!(
             stream.debug_sender_report(now + Duration::from_secs(1)),
             Some(report)

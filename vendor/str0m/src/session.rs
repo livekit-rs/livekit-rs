@@ -5117,7 +5117,7 @@ mod tests {
             let protected = primary_crypto.protect_rtp(&wire, &packet.header, 100);
             assert!(protected.len() > wire.len());
             let mut outgoing = VecDeque::new();
-            stream.create_sr_and_update(start, &mut outgoing);
+            stream.create_sr_and_update(start, &mut outgoing, false);
             let Rtcp::SenderReport(sr) = outgoing.pop_front().unwrap() else {
                 panic!("actual SR producer")
             };

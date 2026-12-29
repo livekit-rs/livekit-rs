@@ -182,6 +182,7 @@ pub(crate) struct Streams {
     /// Threshold above which an outgoing RTP packet triggers an MTU warning. Used as a
     /// hard cap when selecting RTX cache entries for spurious padding.
     mtu_warn: usize,
+    pub(crate) downtrack_counts: bool,
     pub(crate) require_primary_for_sr: bool,
     pub(crate) sender_intervals: Option<RtcpReportIntervals>,
     pause_threshold: Duration,
@@ -234,6 +235,7 @@ impl Streams {
             any_nack_active: None,
             enable_stats,
             mtu_warn,
+            downtrack_counts: false,
             require_primary_for_sr: false,
             sender_intervals: None,
             pause_threshold,
@@ -565,7 +567,7 @@ impl Streams {
             // All StreamTx belonging to the same Mid are reported together.
             // A sibling RID on this MID can be due before this sender starts.
             if self.mids_to_report.contains(&mid) && stream.reportable(self.require_primary_for_sr) {
-                stream.create_sr_and_update(now, feedback);
+                stream.create_sr_and_update(now, feedback, self.downtrack_counts);
             }
 
             // Finding the first (main) PT that also has RTX for the Media is expensive,

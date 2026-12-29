@@ -1,0 +1,162 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1491,8 +1491,13 @@
+     /// Reply to the first XR reference time on the matching downtrack immediately.
+     /// Disabled by default so ordinary peers retain batched DLRR replies.
+     pub fn set_downtrack_dlrr(&mut self, enabled: bool) {
+         self.session.downtrack_dlrr = enabled;
++    }
++
++    /// Use LiveKit downtrack packet and octet totals in RTCP sender reports.
++    pub fn set_downtrack_report_counts(&mut self, enabled: bool) {
++        self.session.streams.downtrack_counts = enabled;
+     }
+
+     /// Suppress SR and SDES until the current subscription sends primary media.
+     /// Leading padding and packets from a retired subscription do not qualify.
+--- a/src/streams/mod.rs
++++ b/src/streams/mod.rs
+@@ -181,8 +181,9 @@
+
+     /// Threshold above which an outgoing RTP packet triggers an MTU warning. Used as a
+     /// hard cap when selecting RTX cache entries for spurious padding.
+     mtu_warn: usize,
++    pub(crate) downtrack_counts: bool,
+     pub(crate) require_primary_for_sr: bool,
+     pub(crate) sender_intervals: Option<RtcpReportIntervals>,
+     pause_threshold: Duration,
+ }
+@@ -233,8 +234,9 @@
+             publisher_xr: Default::default(),
+             any_nack_active: None,
+             enable_stats,
+             mtu_warn,
++            downtrack_counts: false,
+             require_primary_for_sr: false,
+             sender_intervals: None,
+             pause_threshold,
+         }
+@@ -564,9 +566,9 @@
+
+             // All StreamTx belonging to the same Mid are reported together.
+             // A sibling RID on this MID can be due before this sender starts.
+             if self.mids_to_report.contains(&mid) && stream.reportable(self.require_primary_for_sr) {
+-                stream.create_sr_and_update(now, feedback);
++                stream.create_sr_and_update(now, feedback, self.downtrack_counts);
+             }
+
+             // Finding the first (main) PT that also has RTX for the Media is expensive,
+             // this closure is run only when needed.
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -181,8 +181,11 @@
+     primary_gaps: BTreeMap<u64, (u64, u64)>,
+     debug_primary: debug::PrimaryPacketHistory,
+     playout: Option<crate::playout::Playout>,
+     rr_rtt: crate::receiver_report_rtt::Tracker,
++    // Go RTPStatsSender keeps separate counters for each SSRC.
++    sr_packets: u32,
++    sr_octets: u32,
+
+     /// Most recent RTP output across primary, retransmission and padding.
+     last_emitted: Option<Instant>,
+
+@@ -461,8 +464,10 @@
+             primary_gaps: BTreeMap::new(),
+             debug_primary: Default::default(),
+             playout: None,
+             rr_rtt: Default::default(),
++            sr_packets: 0,
++            sr_octets: 0,
+             last_emitted: None,
+             rtp_and_wallclock: None,
+             last_rtp_write_seq: None,
+             unfinished_timestamp: None,
+@@ -592,8 +597,10 @@
+     /// Retire RTT history when a logical subscription reuses this sender.
+     /// Does not reset SRTP, sequence numbers, retransmission caches or BWE.
+     pub fn reset_receiver_report_source(&mut self) -> u64 {
+         self.rr_rtt = Default::default();
++        self.sr_packets = 0;
++        self.sr_octets = 0;
+         self.remote_feedback_rtt = Duration::from_millis(70);
+         self.playout = None;
+         self.stats.repairs = Default::default();
+         self.rr_rtt.source_id
+@@ -1341,8 +1348,15 @@
+                     .observe(*seq_no, header.timestamp, header.marker);
+             }
+         }
+
++        // Count complete RTP packets, including same-SSRC retransmissions and
++        // padding after startup, but not separate RTX or retired subscriptions.
++        if !retired && header.ssrc == self.ssrc && self.rr_rtt.has_primary() {
++            self.sr_packets = self.sr_packets.wrapping_add(1);
++            self.sr_octets = self.sr_octets.wrapping_add((header_len + body_len) as u32);
++        }
++
+         // The budget is fed and drained with the byte counts Go attributes to the send: header plus payload for
+         // a media packet, and header plus payload including the RTX sequence prefix for the retransmission that
+         // was written. Padding and probe packets never touch it.
+         if !retired && !is_padding && !is_probe && probe_original.is_none() {
+@@ -1798,10 +1812,19 @@
+     pub(crate) fn need_sr(&self, now: Instant, intervals: RtcpReportIntervals) -> bool {
+         now >= self.sender_report_at(intervals)
+     }
+
+-    pub(crate) fn create_sr_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
+-        let sr = self.create_sender_report(now);
++    pub(crate) fn create_sr_and_update(
++        &mut self,
++        now: Instant,
++        feedback: &mut VecDeque<Rtcp>,
++        downtrack_counts: bool,
++    ) {
++        let mut sr = self.create_sender_report(now);
++        if downtrack_counts {
++            sr.sender_info.sender_packet_count = self.sr_packets;
++            sr.sender_info.sender_octet_count = self.sr_octets;
++        }
+         self.rr_rtt.sender_report(sr.sender_info.ntp_time, now);
+         if self.debug_primary_packets().0.is_some() {
+             self.debug_primary.report = Some(sr.sender_info);
+         }
+@@ -2148,8 +2171,10 @@
+         self.primary_gaps.clear();
+         self.last_sent_seq_no = 0.into();
+         self.debug_primary = Default::default();
+         self.rr_rtt = Default::default();
++        self.sr_packets = 0;
++        self.sr_octets = 0;
+         if let Some(p) = &mut self.playout {
+             p.restart();
+         }
+
+@@ -3057,11 +3082,13 @@
+             (Some((8, 90_000, false)), None)
+         );
+         assert!(stream.debug_sender_report(now).is_none());
+         let mut feedback = VecDeque::new();
+-        stream.create_sr_and_update(now, &mut feedback);
++        stream.create_sr_and_update(now, &mut feedback, true);
+         let report = stream.debug_sender_report(now).unwrap();
+         assert_eq!(report.ssrc, 42.into());
++        assert_eq!(report.sender_packet_count, 1);
++        assert_eq!(report.sender_octet_count as usize, buf.len());
+         assert_eq!(
+             stream.debug_sender_report(now + Duration::from_secs(1)),
+             Some(report)
+         );
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -5116,9 +5116,9 @@
+             let mut primary_crypto = SrtpContext::new(crypto, profile, &key, false);
+             let protected = primary_crypto.protect_rtp(&wire, &packet.header, 100);
+             assert!(protected.len() > wire.len());
+             let mut outgoing = VecDeque::new();
+-            stream.create_sr_and_update(start, &mut outgoing);
++            stream.create_sr_and_update(start, &mut outgoing, false);
+             let Rtcp::SenderReport(sr) = outgoing.pop_front().unwrap() else {
+                 panic!("actual SR producer")
+             };
+             lsr = (sr.sender_info.ntp_time.as_ntp_64() >> 16) as u32;

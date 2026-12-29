@@ -1494,6 +1494,11 @@ impl Rtc {
         self.session.downtrack_dlrr = enabled;
     }
 
+    /// Use LiveKit downtrack packet and octet totals in RTCP sender reports.
+    pub fn set_downtrack_report_counts(&mut self, enabled: bool) {
+        self.session.streams.downtrack_counts = enabled;
+    }
+
     /// Suppress SR and SDES until the current subscription sends primary media.
     /// Leading padding and packets from a retired subscription do not qualify.
     pub fn set_require_primary_for_sender_reports(&mut self, enabled: bool) {
