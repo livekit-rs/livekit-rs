@@ -2149,6 +2149,10 @@ async fn egress_products_outside_the_pin_survive_the_store_and_both_reads() {
             "{case}: the ended marker is the same for every product shape"
         );
 
+        let all = io.list_egress_wire(pb::ListEgressRequest::default()).await.unwrap();
+        let records = all.wire.repeated("items");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].encode_to_vec(), wire, "{case}: global list");
         let got = io.get_egress_wire("EG_be").await.unwrap();
         assert_eq!(got.encode(), wire, "{case}: the protobuf read-back");
         let list = io

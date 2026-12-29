@@ -167,13 +167,14 @@ impl IoStore {
     ) -> Result<Vec<WireValue<pb::EgressInfo>>, IoError> {
         let mut c = self.connection.lock().await;
         let raw: Vec<Option<Vec<u8>>> = if room.is_empty() {
-            // HVALS preserves the source's unspecified hash iteration order.
-            let values: Vec<Vec<u8>> = redis::cmd("HVALS")
+            // Match RedisStore.ListEgress for deployments granting HGETALL only.
+            // Hash fields are opaque IDs, only the values carry EgressInfo.
+            let values: Vec<(Vec<u8>, Vec<u8>)> = redis::cmd("HGETALL")
                 .arg(EGRESS)
                 .query_async(&mut *c)
                 .await
                 .map_err(|error| self.store_error(error))?;
-            values.into_iter().map(Some).collect()
+            values.into_iter().map(|(_, record)| Some(record)).collect()
         } else {
             let ids: Vec<String> = redis::cmd("SMEMBERS")
                 .arg(format!("{ROOM_EGRESS}{room}"))

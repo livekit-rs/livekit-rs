@@ -1003,9 +1003,9 @@ fn addr_string(addr: &ConnectionAddr) -> String {
     let (host, port) = match addr {
         ConnectionAddr::Tcp(host, port) => (host.as_str(), *port),
         ConnectionAddr::TcpTls { host, port, .. } => (host.as_str(), *port),
-        // `ConnectionAddr` is #[non_exhaustive]; Unix is unreachable here
-        // because Sentinel only ever resolves TCP master addresses.
-        _ => unreachable!("sentinel resolves TCP addresses"),
+        // Simple endpoints also use this formatter before opening the store.
+        ConnectionAddr::Unix(path) => return path.display().to_string(),
+        _ => return addr.to_string(),
     };
     if host.contains(':') {
         format!("[{host}]:{port}")
@@ -2555,6 +2555,13 @@ mod tests {
         let simple =
             RedisEndpoint::simple("redis://127.0.0.1:6379/".into_connection_info().unwrap());
         assert_eq!(simple.dial_address().as_deref(), Some("127.0.0.1:6379"));
+        #[cfg(unix)]
+        {
+            let local = RedisEndpoint::simple(
+                "redis+unix:///tmp/egress.sock".into_connection_info().unwrap(),
+            );
+            assert_eq!(local.dial_address().as_deref(), Some("/tmp/egress.sock"));
+        }
         let cluster = RedisEndpoint::cluster(
             vec![
                 "redis://127.0.0.1:7000/".into_connection_info().unwrap(),
