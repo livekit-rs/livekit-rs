@@ -427,6 +427,13 @@ impl UpTrack {
     pub(crate) fn detected_source_restart(&mut self, audio: &AudioLevelParams, now: Instant) {
         self.publisher_reports = [None; 3];
         self.stats = Default::default();
+        if self.kind == TrackKind::Video {
+            // ReceiverBase.restartInternal removes every layer tracker. Keep
+            // StreamRx cumulative counts so idle RIDs cannot replay old traffic.
+            self.reset_stream_trackers();
+            self.tracker_polled_at = None;
+            self.layer_change_at = Some(now);
+        }
         for (layer, seeder) in self.seeders.iter_mut().enumerate() {
             if seeder.seen && layer as i32 <= self.max_expected {
                 seeder.start(now);

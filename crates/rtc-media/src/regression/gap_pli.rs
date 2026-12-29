@@ -183,3 +183,38 @@ fn non_contiguous_upstream_frame_does_not_request_a_publisher_keyframe() {
         "an upstream sequence gap alone must not trigger a publisher PLI"
     );
 }
+
+#[test]
+fn restart_requires_new_media_before_readvertising_a_simulcast_layer() {
+    let now = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+    let ui = engine.downs.get(di).unwrap().up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.observe_layer_count(0, 10, now);
+    up.observe_layer_count(1, 20, now);
+    assert!(up.advance_layer_activity(now));
+    assert!(up.wants_packet_tracking(now));
+    assert!(up.layer_available(0, now) && up.layer_available(1, now));
+    let restart = now + Duration::from_millis(5);
+    up.detected_source_restart(&engine.audio_params, restart);
+    assert!(!up.layer_available(0, restart) && !up.layer_available(1, restart));
+    assert!(up.advance_layer_activity(restart));
+    assert!(up.wants_packet_tracking(restart));
+    // StreamRx packet counts survive a detected RTP timestamp restart.
+    up.observe_layer_count(0, 11, restart);
+    up.observe_layer_count(1, 20, restart);
+    assert!(up.layer_available(0, restart));
+    assert!(!up.layer_available(1, restart));
+
+    up.configure_stream_trackers(rtc_core::config::VideoStreamTrackers {
+        video: [Some(rtc_core::config::StreamTrackerSpec::Frame { min_fps: 1.0 }); 3],
+        ..Default::default()
+    });
+    up.observe_layer_frame(1, true, 3000, restart);
+    assert!(up.layer_available(1, restart));
+    let next = restart + Duration::from_millis(10);
+    up.detected_source_restart(&engine.audio_params, next);
+    assert!(!up.layer_available(1, next));
+    up.observe_layer_frame(1, true, 3000, next);
+    assert!(up.layer_available(1, next));
+}
