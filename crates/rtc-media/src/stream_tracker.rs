@@ -77,6 +77,19 @@ impl PacketTracker {
         *self = Self::new(self.config);
     }
 
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if self.config.cycle.is_zero() || (!self.active && self.count_since_last == 0) {
+            return None;
+        }
+        self.next_check
+    }
+
+    pub(crate) fn check_activity(&mut self, now: Instant) -> bool {
+        let was_active = self.active;
+        self.advance(now);
+        self.active != was_active
+    }
+
     /// Run the due checks. Only the first interval can contain packets when no
     /// observation occurred between checks. Fold later empty intervals in one
     /// step so a tiny configured cycle cannot stall the room after an outage.
@@ -336,6 +349,19 @@ impl FrameTracker {
         let threshold_ns = (0.98 * eval_ns) as u64;
         let tick_ns = Self::TICK.as_nanos() as u64;
         Duration::from_nanos(threshold_ns.div_ceil(tick_ns) * tick_ns)
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if !self.active && self.frames == 0 {
+            return None;
+        }
+        self.last_check?.checked_add(self.period())
+    }
+
+    pub(crate) fn check_activity(&mut self, now: Instant) -> bool {
+        let was_active = self.active;
+        self.advance(now);
+        self.active != was_active
     }
 
     fn advance(&mut self, now: Instant) {

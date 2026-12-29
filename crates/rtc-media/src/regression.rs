@@ -4243,23 +4243,30 @@ fn allocation_refresh_masks_stopped_tracker_until_same_epoch_resume() {
     up.configure_bitrate_reports(Default::default());
     up.record_bitrate_bytes(0, 0, 62_500, now);
     let at = now + Duration::from_secs(1);
-    up.advance_bitrate_reports(at);
-    up.observe_layer_count(0, 1, at);
+    up.observe_layer_count(0, 1, now + Duration::from_millis(700));
     assert!(up.layer_available(0, at));
     let t = e.transports.get_mut(&tid).unwrap();
     t.bw_override_bps = 700_000;
-    e.allocate_transport(tid, at);
+    e.bitrate_report_timers(at);
     assert_eq!(e.transports[&tid].allocated_bps, 500_000);
 
-    let up = e.ups.get_mut(ui).unwrap();
-    up.reset_stream_trackers();
-    assert!(!up.layer_available(0, at));
-    e.allocate_transport(tid, at);
+    let check = at + Duration::from_millis(200);
+    assert_eq!(e.ups.get(ui).unwrap().next_layer_change(), Some(check));
+    e.bitrate_report_timers(check);
+    let up = e.ups.get(ui).unwrap();
+    // Two packet cycles elapsed, but the second bitrate report is not due.
+    let stop = at + Duration::from_millis(700);
+    assert_eq!(up.next_layer_change(), Some(stop));
+    assert!(!up.layer_available(0, stop));
+    e.bitrate_report_timers(stop);
     assert_eq!(e.transports[&tid].allocated_bps, 0);
 
-    let resume = at + Duration::from_millis(10);
+    assert_eq!(e.ups.get(ui).unwrap().next_layer_change(), None);
+    e.ups.get_mut(ui).unwrap().reset_stream_trackers();
+    let resume = stop + Duration::from_millis(10);
     e.ups.get_mut(ui).unwrap().observe_layer_count(0, 2, resume);
-    e.allocate_transport(tid, resume);
+    assert_eq!(e.ups.get(ui).unwrap().next_layer_change(), Some(resume));
+    e.bitrate_report_timers(resume);
     assert_eq!(e.transports[&tid].allocated_bps, 500_000);
 }
 

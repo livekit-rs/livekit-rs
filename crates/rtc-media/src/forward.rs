@@ -2099,7 +2099,8 @@ impl MediaEngine {
     pub(crate) fn bitrate_report_timers(&mut self, now: Instant) {
         let mut changed = HashMap::new();
         for (_, up) in self.ups.iter_mut() {
-            if !up.advance_bitrate_reports(now) {
+            let layers_changed = up.advance_layer_activity(now);
+            if !up.advance_bitrate_reports(now) && !layers_changed {
                 continue;
             }
             let rates = up.active_bitrates(up.bitrate_observation().bitrates, up.available(now));

@@ -131,6 +131,7 @@ pub(crate) struct UpTrack {
     dd_bitrate_aggregated: bool,
     dd_active_spatial: Option<usize>,
     bitrate_report_pending: bool,
+    layer_change_at: Option<Instant>,
     cost_generation: u64,
     pub(crate) max_seen_temporal: Option<i32>,
     /// Down track slab indices subscribed to this track.
@@ -267,6 +268,7 @@ impl UpTrack {
             dd_bitrate_aggregated: false,
             dd_active_spatial: None,
             bitrate_report_pending: false,
+            layer_change_at: None,
             cost_generation: next_cost_generation(),
             max_seen_temporal: None,
             subscribers: Vec::new(),
@@ -1110,6 +1112,7 @@ impl UpTrack {
         if let Some(Some(tracker)) = self.frame_trackers.get_mut(spatial)
             && tracker.observe(now, marker, timestamp)
         {
+            self.layer_change_at.get_or_insert(now);
             self.update_layer_quality(now);
         }
     }
@@ -1160,6 +1163,7 @@ impl UpTrack {
         let tracker = &mut self.trackers[i];
         tracker.set_config(config.into());
         if tracker.observe(now, delta) {
+            self.layer_change_at.get_or_insert(now);
             self.update_layer_quality(now);
         }
     }
@@ -1403,6 +1407,41 @@ impl UpTrack {
         self.cost_completed_at[layer] = Some(now);
         self.observe_temporal_ceiling();
         self.update_layer_quality(now);
+    }
+
+    // Go posts the same allocation event for layer activity and bitrate
+    // availability. Wake on the first transition, including a silent timeout.
+    pub(crate) fn next_layer_change(&self) -> Option<Instant> {
+        if let Some(at) = self.layer_change_at {
+            return Some(at);
+        }
+        if self.frame_tracking_eligible() {
+            self.frame_trackers.iter().flatten().filter_map(|t| t.deadline()).min()
+        } else if self.packet_tracked && self.packet_tracking_eligible() {
+            self.trackers.iter().filter_map(|t| t.deadline()).min()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn advance_layer_activity(&mut self, now: Instant) -> bool {
+        if self.next_layer_change().is_none_or(|at| at > now) {
+            return false;
+        }
+        let mut changed = self.layer_change_at.take().is_some();
+        if self.frame_tracking_eligible() {
+            for tracker in self.frame_trackers.iter_mut().flatten() {
+                changed |= tracker.check_activity(now);
+            }
+        } else if self.packet_tracked && self.packet_tracking_eligible() {
+            for tracker in &mut self.trackers {
+                changed |= tracker.check_activity(now);
+            }
+        }
+        if changed {
+            self.update_layer_quality(now);
+        }
+        changed
     }
 
     pub(crate) fn next_bitrate_report(&self) -> Option<Instant> {
