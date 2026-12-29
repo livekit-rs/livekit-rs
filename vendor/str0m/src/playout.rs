@@ -7,7 +7,8 @@ pub(crate) struct Playout {
     max: u32,
     current: u32,
     screen: bool,
-    sent: Option<(u16, Instant)>,
+    sent_at: Option<Instant>,
+    first_seq: Option<u16>,
     acked: bool,
     packets: u64,
     nacks: u64,
@@ -25,7 +26,8 @@ impl Playout {
             max,
             current: min,
             screen,
-            sent: None,
+            sent_at: None,
+            first_seq: None,
             acked: false,
             packets: 0,
             nacks: 0,
@@ -37,7 +39,10 @@ impl Playout {
         if self.acked {
             return None;
         }
-        self.sent.get_or_insert((seq, now));
+        if self.first_seq.is_none() {
+            self.first_seq = Some(seq);
+            self.sent_at = Some(now);
+        }
         Some((self.current.min(40950), self.max))
     }
 
@@ -50,8 +55,11 @@ impl Playout {
     }
 
     pub(crate) fn report(&mut self, seq: u16, jitter: u32, now: Instant) {
-        let Some((first, at)) = self.sent else { return };
-        if seq.wrapping_sub(first) < 0x8000 {
+        let Some(at) = self.sent_at else { return };
+        if self
+            .first_seq
+            .is_some_and(|first| seq.wrapping_sub(first) < 0x8000)
+        {
             self.acked = true;
         }
         if self.screen {
@@ -77,7 +85,9 @@ impl Playout {
             .min(self.max);
         if next != self.current {
             self.current = next;
-            self.sent = None;
+            // Go keeps sendingAtTime until the next RTP extension goes out.
+            // Another RR can adjust the delay, but cannot acknowledge it yet.
+            self.first_seq = None;
             self.acked = false;
         }
     }
@@ -87,6 +97,23 @@ impl Playout {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn reports_between_frames_keep_adapting_without_acknowledging_unsent_delay() {
+        let t = Instant::now();
+        let mut p = Playout::new((100, 500), false);
+        assert_eq!(p.extension(7, t), Some((100, 500)));
+        let later = t + Duration::from_millis(1010);
+        p.report(7, 4050, later);
+        p.report(7, 4050, later);
+        assert_eq!(p.extension(8, later), Some((260, 500)));
+        p.report(7, 4050, later);
+        assert_eq!(p.extension(9, later), Some((260, 500)));
+        p.report(8, 4050, later);
+        assert_eq!(p.extension(10, later), None);
+        p.restart();
+        assert_eq!(p.extension(11, later), Some((100, 500)));
+    }
 
     #[test]
     fn playout_ack_wrap_slew_and_screen_share() {
