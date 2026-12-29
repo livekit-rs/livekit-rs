@@ -527,12 +527,38 @@ impl MediaEngine {
         if media.disabled() || !media.direction().is_receiving()
             || t.publisher_codec_preferences.contains_key(&section.mid)
             || t.released_track_cids.contains(id)
-            || t.remote_mids.is_empty()
-            || t.expected.iter().any(|e| e.kind == kind && !self.up_by_sid.contains_key(&e.sid))
+            || t.expected.iter().any(|e| {
+                e.codecs.iter().any(|c| c.cid == id || c.sdp_cid == id)
+            })
         {
             return;
         }
         let Some(names) = sdp_munge::offered_codec_names(section.raw) else { return };
+        // populateSdpCid runs before the first receiver consumes AddTrack.
+        // A browser may rename the primary while a sibling keeps its signal ID.
+        let pending = t.expected.iter().filter(|e| {
+            e.kind == kind && !self.up_by_sid.contains_key(&e.sid)
+        });
+        if let Some(spec) = pending.min_by_key(|e| e.cid != id) {
+            let Some(primary) = spec.codecs.first() else { return };
+            let offered = primary.mime_type.split_once('/').is_some_and(|(_, subtype)| {
+                names.iter().any(|name| subtype.eq_ignore_ascii_case(name))
+            });
+            if !primary.sdp_cid.is_empty() || (!offered && spec.codecs.len() > 1) {
+                return;
+            }
+            self.events.push(MediaEvent::PublisherCodecAlias {
+                participant: t.spec.participant.clone(),
+                transport: tid,
+                track_sid: spec.sid.clone(),
+                cid: primary.cid.clone(),
+                sdp_cid: id.to_owned(),
+            });
+            let mut spec = spec.clone();
+            spec.codecs[0].sdp_cid = id.to_owned();
+            self.update_published(spec, now);
+            return;
+        }
         let mut candidate = None;
         for name in names {
             for mid in &t.remote_mids {

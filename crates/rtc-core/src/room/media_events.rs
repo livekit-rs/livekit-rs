@@ -309,7 +309,9 @@ impl Room {
                     && !p.is_disconnected()
                     && p.publish_transport() == transport
                     && !p.is_released_cid(&sdp_cid)
-                    && let Some(track) = p.published_mut(&track_sid)
+                    && let Some(track) = p.info.tracks.iter_mut()
+                        .chain(p.pending.iter_mut().map(|pending| &mut pending.info))
+                        .find(|track| track.sid == track_sid)
                     && let Some(codec) = track.codecs.iter_mut().find(|c| c.cid == cid)
                     && codec.sdp_cid.is_empty()
                 {

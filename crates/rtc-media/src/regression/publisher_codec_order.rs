@@ -369,3 +369,37 @@ fn backup_offer(known: bool) {
     assert!(!named(videos[1], "vp8").is_empty());
     assert!(named(videos[1], "h264").is_empty());
 }
+
+#[test]
+fn initial_backup_before_renamed_primary_reports_alias_before_either_receiver() {
+    let now = Instant::now();
+    let (mut engine, tid) = publisher(now, true);
+    let mut spec = engine.transports[&tid].expected[0].clone();
+    spec.codecs.push(TrackCodec {
+        cid: "backup".into(),
+        mime_type: "video/vp8".into(),
+        ..Default::default()
+    });
+    engine.update_published(spec, now);
+    let mut peer = client(now);
+    let events = offer(&mut engine, &mut peer, tid, now, |change| {
+        for cid in ["backup", "browser-primary"] {
+            change.add_media(
+                MediaKind::Video,
+                Direction::SendOnly,
+                None,
+                Some(cid.into()),
+                None,
+            );
+        }
+    });
+    let aliases: Vec<_> = events.iter().enumerate().filter_map(|(i, event)| match event {
+        MediaEvent::PublisherCodecAlias { cid, sdp_cid, .. } => Some((i, cid, sdp_cid)),
+        _ => None,
+    }).collect();
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases[0].1, "codec-order");
+    assert_eq!(aliases[0].2, "browser-primary");
+    let first = events.iter().position(|e| matches!(e, MediaEvent::RemoteMediaAdded(_))).unwrap();
+    assert!(aliases[0].0 < first);
+}

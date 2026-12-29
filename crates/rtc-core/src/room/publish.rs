@@ -575,7 +575,7 @@ impl Room {
                             .filter_map(|(key, queue)| queue.front().map(|(_, info)| (key, info))),
                     )
             };
-            let codec_matches = |info: &TrackInfo| info.codecs.iter().any(|c| c.cid == *cid);
+            let codec_matches = |info: &TrackInfo| track_has_cid(info, cid);
             let idx = if signal.is_some() || reserved().any(|(key, _)| key == cid) {
                 signal
             } else {

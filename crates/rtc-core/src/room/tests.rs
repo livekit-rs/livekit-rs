@@ -8620,11 +8620,22 @@ fn check_backup_codec_announcement(announced_mime: &str, backup_first: Option<bo
     };
     if let Some(reverse) = backup_first {
         let mut sections = [
-            ("0", if reverse { "primary-cid" } else { "browser-primary" }, "video/vp9"),
+            ("0", "browser-primary", "video/vp9"),
             ("1", "backup-cid", "video/vp8"),
         ];
         if reverse {
             sections.reverse();
+            let track_sid = room.participants[&owner.sid].pending[0].info.sid.clone();
+            room.handle_media_event(
+                MediaEvent::PublisherCodecAlias {
+                    participant: owner.sid.clone(),
+                    transport,
+                    track_sid,
+                    cid: "primary-cid".into(),
+                    sdp_cid: "browser-primary".into(),
+                },
+                now,
+            );
         }
         for (mid, cid, mime) in sections {
             let mut media = event(mid, cid, mime, transport);
@@ -8637,7 +8648,7 @@ fn check_backup_codec_announcement(announced_mime: &str, backup_first: Option<bo
         assert!(p.info.tracks.is_empty());
         assert_eq!(p.deferred_publications.len(), 1);
         let track = &p.deferred_publications[0].info;
-        assert_eq!(track.codecs[0].sdp_cid, if reverse { "" } else { "browser-primary" });
+        assert_eq!(track.codecs[0].sdp_cid, "browser-primary");
         assert_eq!(track.codecs[1].mid, "1");
         assert!(p.parked_media.is_empty());
         let sid = track.sid.clone();
