@@ -625,7 +625,7 @@ impl Room {
         // Go marshals from the published set (`room.go:1237-1271` -> `ToProtoWithVersion`), carries
         // those sections even when no RTP has gone out, while their `track_published` notices stay
         // below the join. Promote here, announce where the release used to publish.
-        let promoted = self.promote_ready_deferred_publications(sid);
+        let promoted = self.promote_ready_deferred_publications(sid, now);
         self.broadcast_participant(sid, false, true, now);
         let info = match self.participants.get_mut(sid) {
             Some(p) => p.snapshot(),

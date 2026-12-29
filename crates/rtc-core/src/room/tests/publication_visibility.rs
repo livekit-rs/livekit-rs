@@ -1106,14 +1106,31 @@ fn raw_rid_registration_rejects_stale_invalid_and_canceled_publications() {
 }
 
 #[test]
-fn sdp_preference_does_not_replace_declared_codec_identity() {
+fn go_video_sdp_preference_does_not_replace_declared_codec_identity() {
     use crate::media_api::PublicationRegistration::SdpReceiver;
     let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+    room.participants
+        .get_mut(&alice.sid)
+        .unwrap()
+        .capabilities
+        .video_publication_requires_rtp = true;
     connected(&mut room, &alice.sid, transport, now);
     room.take_effects();
     let mut media = video_media(&alice, transport, SdpReceiver);
     media.mime_type = "video/VP9".into();
     room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    assert!(room.participants[&alice.sid].info.tracks.is_empty());
+    room.handle_media_event(
+        MediaEvent::PublicationRtpRegistered {
+            participant: alice.sid.clone(),
+            transport,
+            track_sid: ack.sid.clone(),
+            mime_type: "video/VP8".into(),
+            payload_type: 96,
+            receiver_layers: None,
+        },
+        now,
+    );
     let effects = room.take_effects();
     let published = publication_tracks(&effects);
     assert_eq!(published.len(), 1);
@@ -1489,5 +1506,33 @@ fn go_video_sdp_receiver_waits_for_first_valid_packet() {
             assert_eq!(tracks.len(), usize::from(payload_type != 0));
         }
         assert_eq!(publication_tracks(&room.take_effects()).len(), 1);
+    }
+}
+
+#[test]
+fn undeclared_sdp_video_codec_is_released_at_on_track() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    for connected_first in [false, true] {
+        let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+        if connected_first {
+            connected(&mut room, &alice.sid, transport, now);
+        }
+        let mut media = video_media(&alice, transport, SdpReceiver);
+        media.mime_type = "video/H265".into();
+        media.msid_track_id = "sdp-camera".into();
+        room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+        if !connected_first {
+            assert_eq!(room.participants[&alice.sid].deferred_publications.len(), 1);
+            connected(&mut room, &alice.sid, transport, now);
+        }
+        let p = &room.participants[&alice.sid];
+        assert!(p.info.tracks.is_empty());
+        assert!(p.deferred_publications.is_empty());
+        assert!(p.is_released_cid("sdp-camera"));
+        let effects = room.take_effects();
+        assert!(publication_tracks(&effects).is_empty());
+        assert!(signals_to(&effects, &alice.sid).iter().any(|event| {
+            matches!(event, SignalEvent::TrackUnpublished { track_sid } if track_sid == &ack.sid)
+        }));
     }
 }

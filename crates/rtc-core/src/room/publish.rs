@@ -671,13 +671,6 @@ impl Room {
                     .capabilities
                     .video_publication_requires_rtp);
         let sdp_registered = !needs_rtp && !media.mime_type.is_empty();
-        if !needs_rtp && self.publisher_connected.contains(&sid) {
-            self.publish(&sid, info, &pending.request.cid, now);
-            if sdp_registered {
-                self.publication_observed(&sid, &track_sid, now);
-            }
-            return;
-        }
         if let Some(p) = self.participants.get_mut(&sid) {
             p.deferred_publications
                 .push(crate::room::participant::DeferredPublication {
@@ -688,6 +681,27 @@ impl Room {
                     needs_rtp,
                 });
         }
+        if !needs_rtp && self.publisher_connected.contains(&sid) {
+            self.release_deferred_publications(&sid, Some(&track_sid), now);
+        }
+    }
+
+    /// Validate once the receiver fires, so a replacement queued during negotiation
+    /// can still protect a shared SID. Go video and RID receivers use RTP instead.
+    fn accept_sdp_codec(
+        &mut self,
+        sid: &ParticipantSid,
+        d: crate::room::participant::DeferredPublication,
+        now: Instant,
+    ) -> Option<crate::room::participant::DeferredPublication> {
+        if d.sdp_registered
+            && d.info.kind == TrackKind::Video
+            && self.should_release_codec(sid, &d, &d.info.mime_type)
+        {
+            self.reject_codec(sid, d, now);
+            return None;
+        }
+        Some(d)
     }
 
     /// Make the deferred publications whose fixed Go OnTrack moment has come visible in the
@@ -699,6 +713,7 @@ impl Room {
     pub(super) fn promote_ready_deferred_publications(
         &mut self,
         sid: &ParticipantSid,
+        now: Instant,
     ) -> Vec<crate::room::participant::DeferredPublication> {
         let connected = self.publisher_connected.contains(sid);
         let ready = {
@@ -716,7 +731,11 @@ impl Room {
         };
         ready
             .into_iter()
-            .filter(|d| self.record_publication(sid, &d.info, &d.pending.request.cid, None))
+            .filter_map(|d| {
+                let d = self.accept_sdp_codec(sid, d, now)?;
+                self.record_publication(sid, &d.info, &d.pending.request.cid, None)
+                    .then_some(d)
+            })
             .collect()
     }
 
@@ -764,6 +783,9 @@ impl Room {
             ready
         };
         for d in ready {
+            let Some(d) = self.accept_sdp_codec(sid, d, now) else {
+                continue;
+            };
             let track_sid = d.info.sid.clone();
             self.publish(sid, d.info, &d.pending.request.cid, now);
             if d.sdp_registered {
@@ -878,26 +900,13 @@ impl Room {
         self.participants.get(sid).map_or(0, count)
     }
 
-    /// Only the first authenticated receiver identifies the actual codec.
-    /// SDP ordering can differ from what the sender eventually uses.
-    pub(super) fn release_unknown_codec(
-        &mut self,
+    fn should_release_codec(
+        &self,
         sid: &ParticipantSid,
-        track_sid: &TrackSid,
+        d: &crate::room::participant::DeferredPublication,
         mime: &str,
-        now: Instant,
     ) -> bool {
-        let Some(p) = self.participants.get_mut(sid) else {
-            return false;
-        };
-        let Some(index) = p
-            .deferred_publications
-            .iter()
-            .position(|d| d.needs_rtp && d.info.sid == *track_sid)
-        else {
-            return false;
-        };
-        let d = &p.deferred_publications[index];
+        let p = &self.participants[sid];
         let codecs = &d.pending.info.codecs;
         if codecs.is_empty()
             || (codecs.len() == 1 && codecs[0].mime_type.is_empty())
@@ -910,13 +919,47 @@ impl Room {
         {
             return false;
         }
-        let mut d = p.deferred_publications.remove(index);
+        true
+    }
+
+    pub(super) fn release_unknown_codec(
+        &mut self,
+        sid: &ParticipantSid,
+        track_sid: &TrackSid,
+        mime: &str,
+        now: Instant,
+    ) -> bool {
+        let Some(p) = self.participants.get(sid) else {
+            return false;
+        };
+        let Some(index) = p
+            .deferred_publications
+            .iter()
+            .position(|d| d.needs_rtp && d.info.sid == *track_sid)
+        else {
+            return false;
+        };
+        let d = &p.deferred_publications[index];
+        if !self.should_release_codec(sid, d, mime) {
+            return false;
+        }
+        let p = self.participants.get_mut(sid).unwrap();
+        let d = p.deferred_publications.remove(index);
+        self.reject_codec(sid, d, now);
+        true
+    }
+
+    fn reject_codec(
+        &mut self,
+        sid: &ParticipantSid,
+        mut d: crate::room::participant::DeferredPublication,
+        now: Instant,
+    ) {
         // Include the negotiated WebRTC CID in the release group. Later RIDs
         // must not consume another pending declaration via kind fallback.
         d.pending.info.codecs = d.info.codecs;
         self.lifecycle.publish_outcome(d.info.kind, "failure", 1);
         self.release_pending_track(sid, d.pending, now);
-        true
     }
 
     // Send the bounded room snapshot so alias removal and eviction also
