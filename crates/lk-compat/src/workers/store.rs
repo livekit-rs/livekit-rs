@@ -247,7 +247,7 @@ impl IoStore {
     /// Caller-owned 30min ticker invokes this with actual wall-clock Unix ns.
     pub async fn clean_ended_egress(&self, now_ns: i64) -> Result<(), IoError> {
         let mut c = self.connection.lock().await;
-        let values: Vec<(Vec<u8>, String)> = redis::cmd("HGETALL")
+        let values: Vec<(Vec<u8>, Vec<u8>)> = redis::cmd("HGETALL")
             .arg(ENDED)
             .query_async(&mut *c)
             .await
@@ -258,7 +258,7 @@ impl IoStore {
             if ended < expiry {
                 let mut pipe = redis::pipe();
                 pipe.cmd("SREM")
-                    .arg(format!("{ROOM_EGRESS}{room}"))
+                    .arg([ROOM_EGRESS.as_bytes(), room].concat())
                     .arg(&id);
                 pipe.cmd("HDEL").arg(EGRESS).arg(&id);
                 pipe.cmd("HDEL").arg(ENDED).arg(&id);
@@ -589,11 +589,28 @@ fn state_order(old: &pb::IngressState, new: &pb::IngressState) -> StateOrder {
         StateOrder::Write
     }
 }
-fn parse_ended(value: &str) -> Result<(&str, i64), IoError> {
-    // A room name may itself contain any number of separators.
-    let (room, timestamp) = value
-        .rsplit_once('|')
+fn parse_ended(value: &[u8]) -> Result<(&[u8], i64), IoError> {
+    // Go splits Redis strings at the final separator without decoding the
+    // room index. Only the decimal timestamp needs text interpretation.
+    let separator = value
+        .iter()
+        .rposition(|&b| b == b'|')
         .ok_or_else(|| IoError::ordinary("invalid egressEnded value"))?;
+    let room = &value[..separator];
+    let raw = &value[separator + 1..];
+    let timestamp = std::str::from_utf8(raw).map_err(|_| {
+        let mut quoted = String::new();
+        for chunk in raw.utf8_chunks() {
+            let valid = crate::twirp::error::go_quote(chunk.valid());
+            quoted.push_str(&valid[1..valid.len() - 1]);
+            for byte in chunk.invalid() {
+                quoted.push_str(&format!("\\x{byte:02x}"));
+            }
+        }
+        IoError::ordinary(format!(
+            "strconv.ParseInt: parsing \"{quoted}\": invalid syntax"
+        ))
+    })?;
     let at = timestamp.parse::<i64>().map_err(|error| {
         use std::num::IntErrorKind;
         let reason = match error.kind() {
@@ -672,19 +689,23 @@ mod tests {
             StateOrder::OlderUpdate
         );
         assert_eq!(state_order(&old, &old), StateOrder::Write);
-        assert_eq!(parse_ended("room|123").unwrap(), ("room", 123));
-        assert_eq!(parse_ended("room|a|123").unwrap(), ("room|a", 123));
-        assert_eq!(parse_ended("|123").unwrap(), ("", 123));
-        assert_eq!(parse_ended("a||b||-1").unwrap(), ("a||b|", -1));
+        assert_eq!(parse_ended(b"room|123").unwrap(), (b"room".as_slice(), 123));
+        assert_eq!(parse_ended(b"room|a|123").unwrap(), (b"room|a".as_slice(), 123));
+        assert_eq!(parse_ended(b"|123").unwrap(), (b"".as_slice(), 123));
+        assert_eq!(parse_ended(b"a||b||-1").unwrap(), (b"a||b|".as_slice(), -1));
         assert_eq!(
-            parse_ended("room|a").unwrap_err().message,
+            parse_ended(b"room|a").unwrap_err().message,
             r#"strconv.ParseInt: parsing "a": invalid syntax"#
         );
         assert_eq!(
-            parse_ended("room|9223372036854775808").unwrap_err().message,
+            parse_ended(b"room|9223372036854775808").unwrap_err().message,
             r#"strconv.ParseInt: parsing "9223372036854775808": value out of range"#
         );
-        assert!(parse_ended("").is_err());
+        assert_eq!(
+            parse_ended(b"room|\xff").unwrap_err().message,
+            r#"strconv.ParseInt: parsing "\xff": invalid syntax"#
+        );
+        assert!(parse_ended(b"").is_err());
     }
 
     /// Round c368bi's `store_down` cell: the broker dies while a job is live, so every

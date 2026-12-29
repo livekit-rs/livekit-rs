@@ -1794,8 +1794,24 @@ async fn egress_state_update_persistence_sweeps_separator_names_and_keeps_recent
             .query_async(&mut redis).await.unwrap();
         assert_eq!(marker, format!("{room}|{ended_at}"));
     }
+    // Legacy Redis indices can contain non-UTF-8 room names. A stale
+    // marker must neither block the entire sweep nor target a lossy key.
+    let key = b"egress:room:a|\xff";
+    redis::pipe()
+        .cmd("SADD").arg(key.as_slice()).arg("EG_binary")
+        .cmd("HSET").arg("ended_egress").arg("EG_binary").arg(b"a|\xff|60".as_slice())
+        .cmd("HSET").arg("egress").arg("EG_binary").arg(b"".as_slice())
+        .query_async::<()>(&mut redis).await.unwrap();
     for cutoff in [60, 62] {
         store.clean_ended_egress(DAY_NS + cutoff).await.unwrap();
+        let indexed: bool = redis::cmd("SISMEMBER").arg(key.as_slice()).arg("EG_binary")
+            .query_async(&mut redis).await.unwrap();
+        assert_eq!(indexed, cutoff == 60);
+        for hash in ["egress", "ended_egress"] {
+            let present: bool = redis::cmd("HEXISTS").arg(hash).arg("EG_binary")
+                .query_async(&mut redis).await.unwrap();
+            assert_eq!(present, cutoff == 60);
+        }
         for (id, room, ended_at) in rows {
             let retained = ended_at >= cutoff;
             for key in ["egress", "ended_egress"] {
