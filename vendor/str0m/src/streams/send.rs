@@ -187,6 +187,8 @@ pub struct StreamTx {
     publisher_paused: bool,
     publisher_clock: Option<(u32, u32, Frequency, u32)>,
     publisher_report: Option<(SenderInfo, Instant, u32)>,
+    publisher_sample: Option<(std::time::SystemTime, u32, Frequency)>,
+    publisher_slow: bool,
     sr_packets: u32,
     sr_octets: u32,
 
@@ -473,6 +475,8 @@ impl StreamTx {
             publisher_paused: false,
             publisher_clock: None,
             publisher_report: None,
+            publisher_sample: None,
+            publisher_slow: false,
             sr_packets: 0,
             sr_octets: 0,
             last_emitted: None,
@@ -609,6 +613,8 @@ impl StreamTx {
         self.publisher_clock_required = false;
         self.publisher_paused = false;
         self.publisher_clock = None;
+        self.publisher_sample = None;
+        self.publisher_slow = false;
         self.publisher_report = None;
         self.sr_packets = 0;
         self.sr_octets = 0;
@@ -1882,12 +1888,46 @@ impl StreamTx {
         now >= self.sender_report_at(intervals)
     }
 
+    // Sample at downtrack report time, using the translated timestamp so
+    // simulcast sources with different RTP origins share one timeline.
+    fn slow_publisher_clock(&mut self) -> bool {
+        let Some(((_, _, rate, _), (sr, _, offset))) =
+            self.publisher_clock.zip(self.publisher_report)
+        else {
+            return false;
+        };
+        let ticks = (sr.rtp_time.numer() as u32).wrapping_add(offset);
+        let sample = (sr.ntp_time, ticks, rate);
+        if let Some((ntp, previous, frequency)) = self.publisher_sample
+            && frequency == rate
+            && let Ok(elapsed) = sr.ntp_time.duration_since(ntp)
+        {
+            if elapsed < Duration::from_secs(1) {
+                return self.publisher_slow;
+            }
+            // Muted RED can advance at 8 kHz instead of 48 kHz. A fast
+            // clock across unmute is valid and should restore reports.
+            let delta = ticks.wrapping_sub(previous) as i32;
+            self.publisher_slow = f64::from(delta) / elapsed.as_secs_f64()
+                < f64::from(rate.get()) / 2.0;
+        } else {
+            self.publisher_slow = false;
+        }
+        self.publisher_sample = Some(sample);
+        self.publisher_slow
+    }
+
     pub(crate) fn create_sr_and_update(
         &mut self,
         now: Instant,
         feedback: &mut VecDeque<Rtcp>,
         downtrack_counts: bool,
     ) {
+        if self.slow_publisher_clock() {
+            // Consume the interval without scheduling an immediate retry.
+            self.last_sender_report = now;
+            return;
+        }
         let mut sr = self.create_sender_report(now);
         if downtrack_counts {
             sr.sender_info.sender_packet_count = self.sr_packets;
@@ -2188,6 +2228,8 @@ impl StreamTx {
         // Keep the publisher clock requirement across a receiver restart.
         // The subscriber SSRC is still active, but has no valid mapping yet.
         self.publisher_clock = None;
+        self.publisher_sample = None;
+        self.publisher_slow = false;
         self.publisher_report = None;
         // Even without a padding burst, old sequence holes no longer belong
         // to this receiver. Already paced writes can finish but cannot repopulate RTX.
@@ -2261,6 +2303,8 @@ impl StreamTx {
         self.publisher_clock_required = false;
         self.publisher_paused = false;
         self.publisher_clock = None;
+        self.publisher_sample = None;
+        self.publisher_slow = false;
         self.publisher_report = None;
         self.sr_packets = 0;
         self.sr_octets = 0;
@@ -3417,6 +3461,37 @@ mod test {
 
         assert_eq!(snapshot.byte_size, 240);
         assert_eq!(snapshot.packet_count, 1);
+    }
+
+    #[test]
+    fn slow_publisher_clock_suppresses_reports_until_recovery() {
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+        let at = Instant::now();
+        let audio = |ticks| MediaTime::new(ticks, Frequency::FORTY_EIGHT_KHZ);
+        stream.set_publisher_clock(7, audio(0), audio(50), None);
+        let mut feedback = VecDeque::new();
+        for (ms, ticks, send) in [
+            (0, 0, true),
+            (500, 4000, true),
+            (1000, 8000, false),
+            (1500, 32000, false),
+            (2000, 56000, true),
+            (3000, 80000, true),
+        ] {
+            let elapsed = Duration::from_millis(ms);
+            let sr = SenderInfo {
+                ssrc: 7.into(),
+                ntp_time: std::time::UNIX_EPOCH + elapsed,
+                rtp_time: audio(ticks),
+                sender_packet_count: 12,
+                sender_octet_count: 900,
+            };
+            stream.update_publisher_report(sr, at + elapsed);
+            feedback.clear();
+            stream.create_sr_and_update(at + elapsed, &mut feedback, true);
+            assert_eq!(matches!(feedback.front(), Some(Rtcp::SenderReport(_))), send, "{ms}");
+            assert_eq!(stream.last_sender_report, at + elapsed);
+        }
     }
 
     #[test]
