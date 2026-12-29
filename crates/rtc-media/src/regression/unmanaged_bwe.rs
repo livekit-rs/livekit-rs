@@ -210,6 +210,11 @@ fn controlled_consumer(native: bool, probe: bool) {
         let peer_addr = "127.0.0.1:9402".parse().unwrap();
         let mut sent = false;
         let mut received = Vec::new();
+        let mut feedback = crate::feedback::Feedback::new(
+            &rtc_core::config::CongestionControl::default(),
+            start - Duration::from_secs(4),
+        );
+        feedback.update_tracks(vec![share_mid, camera_mid], 100_000);
         let mut probing = false;
         let mut owner_disabled = false;
         if probe {
@@ -301,6 +306,9 @@ fn controlled_consumer(native: bool, probe: bool) {
                             .request_receiver_probe(1, Duration::from_millis(100), now, Some(share_mid)),
                         Err(str0m::PaddingRequestError::NoSource)
                     );
+                    assert!(feedback.maybe_start(Some(200_000), true, false, rtc, now));
+                    feedback.service(rtc, true, now);
+                    assert!(feedback.deadline().is_some_and(|at| at > now));
                     let mut api = peer.direct_api();
                     for (_, up) in engine.ups.iter() {
                         let ssrc = api.stream_tx_by_mid(up.mid, None).unwrap().ssrc();
@@ -314,9 +322,10 @@ fn controlled_consumer(native: bool, probe: bool) {
                     }
                 }
                 if !probing && tick >= 2600 {
-                    rtc.direct_api()
-                        .request_receiver_probe(1100, Duration::from_millis(100), now, Some(share_mid))
-                        .expect("two negotiated video senders with receiver reports");
+                    // The same cluster can now emit on both video senders.
+                    feedback.service(rtc, true, now);
+                    let burst = rtc.direct_api().padding_status().unwrap();
+                    assert_eq!(burst.status, str0m::PaddingStatus::Active);
                     engine.dirty.push(tid);
                     probing = true;
                 } else if probing {

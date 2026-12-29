@@ -726,11 +726,17 @@ impl Feedback {
                     }
                     return;
                 }
-                Some(s) if s.id == id && s.status == PaddingStatus::Completed => {
+                Some(s)
+                    if s.id == id
+                        && (s.status == PaddingStatus::Completed
+                            || (s.status == PaddingStatus::SourceUnavailable
+                                && !self.video_mids.is_empty())) =>
+                {
+                    // Losing a sender between request and emission leaves
+                    // the outstanding bytes for the next scheduled bucket.
                     active.padding_id = None;
                 }
                 _ => {
-                    // Only a completed chunk authorizes the next bucket.
                     // A missing, replaced or failed burst must settle with
                     // the bytes actually sent. Leave any other owner alone.
                     active.padding_id = None;
@@ -763,6 +769,11 @@ impl Feedback {
                     active.padding_id = Some(id);
                     active.bound = remb_mid;
                     active.emitted_logged = None;
+                }
+                Err(str0m::PaddingRequestError::NoSource) if !self.video_mids.is_empty() => {
+                    // Go handleSignalSendProbe reports ProbesSent(0) while
+                    // waiting for a valid RR. Keep the cluster and poll clock,
+                    // without crediting any bytes or committing capacity.
                 }
                 Err(error) => {
                     tracing::debug!(?error, "remote probe execution unavailable");
