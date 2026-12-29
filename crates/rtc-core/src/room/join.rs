@@ -302,7 +302,7 @@ impl Room {
             let p = self.participants.get_mut(&sid).expect("present");
             p.set_state(ParticipantState::Joined);
             p.ready = true;
-            crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone())
+            crate::session::SignalClaimsSnapshot::new(p.snapshot(), &p.grants)
         };
         self.flush_queued_updates(&sid, now);
         self.broadcast_participant(&sid, false, true, now);
@@ -583,7 +583,7 @@ impl Room {
         }
 
         let claims = self.participants.get_mut(sid).map(|p| {
-            crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone())
+            crate::session::SignalClaimsSnapshot::new(p.snapshot(), &p.grants)
         });
         if let Some(claims) = claims {
             self.signal(sid, SignalEvent::ClaimsChanged(Box::new(claims)));

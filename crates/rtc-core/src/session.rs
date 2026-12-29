@@ -416,11 +416,22 @@ pub struct ReconnectInfo {
 pub struct SignalClaimsSnapshot {
     pub participant: ParticipantInfo,
     pub video: crate::permission::VideoGrant,
+    pub api_key: String,
+    pub expires_at: i64,
+    pub room_preset: String,
+    pub room_config: Option<crate::permission::RoomConfig>,
 }
 
 impl SignalClaimsSnapshot {
-    pub fn new(participant: ParticipantInfo, video: crate::permission::VideoGrant) -> Self {
-        Self { participant, video }
+    pub fn new(participant: ParticipantInfo, grants: &crate::permission::Grants) -> Self {
+        Self {
+            participant,
+            video: grants.video.clone(),
+            api_key: grants.api_key.clone(),
+            expires_at: grants.expires_at,
+            room_preset: grants.room_preset.clone(),
+            room_config: grants.room_config.clone(),
+        }
     }
 }
 

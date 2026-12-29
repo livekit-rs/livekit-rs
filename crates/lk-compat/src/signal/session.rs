@@ -284,7 +284,14 @@ impl SessionCtx {
 
     /// Refresh token with current claims (`roommanager.go:1196-1231`).
     pub(crate) fn refresh_token(&mut self, info: &SignalClaimsSnapshot) -> Option<String> {
-        // Keep the stored grants in sync with server-side changes.
+        // Resume replaces the signal socket while Go refreshToken still reads
+        // the original participant's APIKey, TokenExpiresAt and ClaimGrants.
+        self.grants.api_key.clone_from(&info.api_key);
+        self.grants.expires_at = info.expires_at;
+        self.grants.room_preset.clone_from(&info.room_preset);
+        self.grants.room_config.clone_from(&info.room_config);
+        self.grants.identity.clone_from(&info.identity.0);
+        self.grants.kind = info.kind;
         self.grants.name = info.name.clone();
         self.grants.metadata = info.metadata.clone();
         self.grants.attributes = info.attributes.clone();

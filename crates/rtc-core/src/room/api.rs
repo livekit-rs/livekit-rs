@@ -207,7 +207,7 @@ impl Room {
             self.broadcast_participant(&sid, true, false, now);
             if let Some(p) = self.participants.get_mut(&sid) {
                 let claims =
-                    crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone());
+                    crate::session::SignalClaimsSnapshot::new(p.snapshot(), &p.grants);
                 self.signal(&sid, SignalEvent::ClaimsChanged(Box::new(claims)));
             }
         }
@@ -335,7 +335,7 @@ impl Room {
             self.broadcast_participant(&sid, true, false, now);
             if let Some(p) = self.participants.get_mut(&sid) {
                 let claims =
-                    crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone());
+                    crate::session::SignalClaimsSnapshot::new(p.snapshot(), &p.grants);
                 self.signal(&sid, SignalEvent::ClaimsChanged(Box::new(claims)));
             }
             // `SetPermission` fans out `OnParticipantUpdate`, and the room's listener is what marks the
@@ -358,7 +358,7 @@ impl Room {
             && let Some(p) = self.participants.get_mut(&sid)
         {
             let claims =
-                crate::session::SignalClaimsSnapshot::new(p.snapshot(), p.grants.video.clone());
+                crate::session::SignalClaimsSnapshot::new(p.snapshot(), &p.grants);
             self.signal(&sid, SignalEvent::ClaimsChanged(Box::new(claims)));
         }
     }

@@ -286,3 +286,44 @@ async fn real_owner_pending_permissions_and_old_jwt_resume_keep_authoritative_vi
     state.agents.shutdown().await;
     net.shutdown_and_wait().await;
 }
+
+#[tokio::test]
+async fn resume_refresh_uses_original_signing_key_expiry_and_room_preset() {
+    let mut config = crate::test_support::config();
+    config.keys = vec![
+        ("resume".into(), "a".repeat(40)),
+        ("original".into(), "b".repeat(40)),
+    ];
+    for preset in ["first", "second"] {
+        config.room.presets.insert(preset.into(), Some(Default::default()));
+    }
+    let (state, net) = crate::test_support::state_with_config(config).await;
+    let key = RoomKey::new(ProjectId::local(), "refresh-owner");
+    let mut joined = original(&key.name.0);
+    joined.api_key = "original".into();
+    joined.expires_at = rtc_core::util::unix_s() + 7200;
+    joined.room_preset = "first".into();
+    let mut handle = state.manager.join(params(&key, joined.clone())).await.unwrap();
+    let _ = next_claims(&mut handle).await;
+
+    let mut incoming = joined.clone();
+    incoming.api_key = "resume".into();
+    incoming.expires_at += 3600;
+    incoming.room_preset = "second".into();
+    let mut request = params(&key, incoming.clone());
+    request.reconnect = true;
+    request.participant_sid = Some(handle.participant_sid.clone());
+    let mut resumed = state.manager.join(request).await.unwrap();
+    assert_eq!(resumed.participant_sid, handle.participant_sid);
+    let mut ctx = context(&state, incoming);
+    let event = next_claims(&mut resumed).await;
+    let token = decoded_refresh(&mut ctx, event, &resumed.participant_sid);
+    assert_eq!(token.api_key, joined.api_key);
+    assert_eq!(token.expires_at, joined.expires_at);
+    assert_eq!(token.room_preset, joined.room_preset);
+    drop(handle);
+    drop(resumed);
+    state.manager.close_all().await;
+    state.agents.shutdown().await;
+    net.shutdown_and_wait().await;
+}
