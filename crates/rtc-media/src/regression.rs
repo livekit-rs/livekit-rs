@@ -13082,8 +13082,19 @@ fn authenticated_source_restart_config_discards_only_old_partial_window_and_keep
             });
             let replacement = published_mid(&added);
             assert_ne!(replacement, mid);
+            assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
             engine.bind_track(tid, &replacement.to_string(), sid.clone(), now);
             assert_eq!(engine.up_by_mid[&(tid, replacement)], original_up);
+            assert_eq!(engine.receiver_traffic.test_bound_sources().0, 0);
+            engine.events.clear();
+            engine.bind_track(tid, &mid.to_string(), sid.clone(), now);
+            assert!(
+                !engine.events.iter().any(|event| matches!(
+                    event,
+                    MediaEvent::PublicationRtpRegistered { .. }
+                )),
+                "returning to a MID needs fresh authenticated RTP"
+            );
             assert_eq!(engine.receiver_traffic.test_bound_sources().0, 0);
         }
         engine.unpublish(&sid, start + Duration::from_secs(8));

@@ -2127,6 +2127,10 @@ impl MediaEngine {
                 if old_key != (tid, mid) && self.up_by_mid.get(&old_key) == Some(&ui) {
                     self.up_by_mid.remove(&old_key);
                     if let Some(old) = self.transports.get_mut(&old_key.0) {
+                        // A still-negotiated MID can be bound again. Require
+                        // fresh RTP and count only traffic after this detach.
+                        old.publication_rtp.remove(&old_key.1);
+                        old.rtc.direct_api().restart_receive_traffic(old_key.1);
                         old.rtc.clear_publisher_rtt(old_key.1);
                     }
                 }
