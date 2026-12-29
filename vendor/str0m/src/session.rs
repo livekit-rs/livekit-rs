@@ -1883,6 +1883,14 @@ impl Session {
                 stream.handle_rtcp(now, fb);
             } else {
                 let Some(stream) = self.streams.stream_tx(&fb.ssrc()) else {
+                    // Only reception reports acknowledge the repair SSRC. Never
+                    // redirect a NACK or keyframe request to its primary stream.
+                    if let RtcpFb::ReceptionReport(report) = &fb
+                        && let Some(owner) = self.streams.streams_tx()
+                            .find(|s| s.rtx() == Some(report.ssrc))
+                    {
+                        owner.handle_rtcp(now, fb);
+                    }
                     continue;
                 };
                 if let RtcpFb::Nack(_, reports) = &fb {
@@ -4989,6 +4997,7 @@ mod tests {
             );
             stream.set_adaptive_playout((100, 200), false);
             stream.write_rtp(RtpWrite::new(pt, 100.into(), 3000, start, vec![0x10, 0, 1])
+                .nackable(true)
                 .ext_vals(ExtensionValues {
                     play_delay_min: Some(MediaTime::from_millis(100)),
                     play_delay_max: Some(MediaTime::from_millis(200)),
@@ -5055,7 +5064,20 @@ mod tests {
             "piggybacked SR blocks are not the original downtrack RR callback"
         );
         report(&mut session, &mut peer, at, 101, lsr, 8192, true);
+        let repair_mid = |session: &mut Session| {
+            let stream = session.streams.stream_tx(&101.into()).unwrap();
+            let mut exts = ExtensionMap::empty();
+            exts.set(1, crate::rtp_::Extension::RtpMid);
+            let mut wire = Vec::new();
+            let repair = stream.poll_packet_inner(
+                at, &exts, None, &params, &mut wire, None, Some(100.into()), Some(&[pt]),
+            ).unwrap();
+            assert_eq!(*repair.header.ssrc, 201);
+            RtpHeader::parse(&wire, &exts).unwrap().ext_vals.mid
+        };
+        assert_eq!(repair_mid(&mut session), Some("v".into()));
         report(&mut session, &mut peer, at, 201, lsr, 8192, false);
+        assert_eq!(repair_mid(&mut session), None);
         report(
             &mut session,
             &mut peer,

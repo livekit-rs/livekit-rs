@@ -1025,22 +1025,6 @@ impl StreamTx {
         // TODO: Can we remove this?
         let header_ref = &mut next.pkt.header;
 
-        // <https://webrtc.googlesource.com/src/+/refs/heads/main/modules/rtp_rtcp/source/rtp_sender.cc#537>
-        // BUNDLE requires that the receiver "bind" the received SSRC to the values
-        // in the MID and/or (R)RID header extensions if present. Therefore, the
-        // sender can reduce overhead by omitting these header extensions once it
-        // knows that the receiver has "bound" the SSRC.
-        // <snip>
-        // The algorithm here is fairly simple: Always attach a MID and/or RID (if
-        // configured) to the outgoing packets until an RTCP receiver report comes
-        // back for this SSRC. That feedback indicates the receiver must have
-        // received a packet with the SSRC and header extension(s), so the sender
-        // then stops attaching the MID and RID.
-        if !remote_acked_ssrc {
-            header_ref.ext_vals.mid = Some(mid);
-            header_ref.ext_vals.rid = rid;
-        }
-
         let pt_main = header_ref.payload_type;
 
         // The pt in next.pkt is the "main" pt, or a RED PT folded onto its primary codec.
@@ -1145,15 +1129,19 @@ impl StreamTx {
                 header.sequence_number = *next.seq_no as u16;
 
                 header.ext_vals.rid = None;
-                header.ext_vals.rid_repair = rid;
-
-                if !remote_acked_rtx_ssrc {
-                    header.ext_vals.mid = Some(mid);
-                }
+                header.ext_vals.rid_repair = if remote_acked_rtx_ssrc { None } else { rid };
+                header.ext_vals.mid = (!remote_acked_rtx_ssrc).then_some(mid);
 
                 header
             }
         };
+
+        // Bind BUNDLE identifiers on the outgoing copy only. The cached primary
+        // packet can be retransmitted on a separately acknowledged RTX SSRC.
+        if Some(header.ssrc) != ssrc_rtx && !remote_acked_ssrc {
+            header.ext_vals.mid = Some(mid);
+            header.ext_vals.rid = rid;
+        }
 
         // DownTrack.retransmitPacket rebuilds the repair header without
         // playout delay. A cached value can predate the latest RR adjustment.
@@ -1591,16 +1579,14 @@ impl StreamTx {
         use RtcpFb::*;
         match fb {
             ReceptionReport(r) => {
-                if let Some(rtx_ssrc) = self.rtx {
-                    if rtx_ssrc == r.ssrc {
-                        // Receiver has bound MidRid to RTX SSRC
+                if r.ssrc != self.ssrc {
+                    if self.rtx == Some(r.ssrc) {
                         self.remote_acked_rtx_ssrc = true;
                     }
-                } else if r.ssrc == self.ssrc {
-                    // Receiver has bound MidRid to SSRC
-                    self.remote_acked_ssrc = true;
+                    // RTX sequence numbers and loss do not belong to primary statistics.
+                    return;
                 }
-
+                self.remote_acked_ssrc = true;
                 self.stats.update_with_rr(now, self.last_sent_seq_no, r)
             }
             Nack(_, list) => {
@@ -2070,6 +2056,7 @@ impl StreamTx {
         self.stats = StreamTxStats::new(stats_enabled);
         self.rtx_ratio = (0.0, already_happened());
         self.remote_acked_ssrc = false;
+        self.remote_acked_rtx_ssrc = false;
 
         // Clear all buffers
         self.reset_buffers();
@@ -3317,6 +3304,37 @@ mod test {
 
     /// Only the primary media a sender produces refills the bucket, and only the retransmission
     /// it writes drains it. Padding is neither (`pkg/sfu/downtrack.go:1227`, `:2596`).
+    #[test]
+    fn receiver_reports_bind_primary_and_rtx_mids_independently() {
+        let now = Instant::now();
+        let mut stream = nacked_stream(now, Some(MediaKind::Video));
+        let mut exts = ExtensionMap::empty();
+        exts.set(1, Extension::RtpMid);
+        let codecs = CodecConfig::new_with_defaults();
+        let report = |ssrc: u32| RtcpFb::ReceptionReport(crate::rtp_::ReceptionReport {
+            ssrc: ssrc.into(),
+            fraction_lost: 0,
+            packets_lost: 0,
+            max_seq: 9,
+            jitter: 0,
+            last_sr_time: 0,
+            last_sr_delay: 0,
+        });
+        let mut buf = Vec::new();
+        stream.handle_rtcp(now, report(44));
+        assert!(!stream.remote_acked_ssrc);
+        assert!(!stream.has_receiver_report(false));
+        let repair = stream
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .unwrap();
+        assert_eq!(*repair.header.ssrc, 44);
+        assert_eq!(repair.header.ext_vals.mid, None);
+        stream.handle_rtcp(now, report(42));
+        assert!(stream.remote_acked_ssrc);
+        stream.reset_ssrc(52.into(), Some(54.into()));
+        assert!(!stream.remote_acked_ssrc && !stream.remote_acked_rtx_ssrc);
+    }
+
     #[test]
     fn repairs_omit_cached_playout_delay_on_primary_rtx_and_probe() {
         for retire in [false, true] {
