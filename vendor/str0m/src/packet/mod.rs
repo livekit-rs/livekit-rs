@@ -466,7 +466,9 @@ impl Packetizer for CodecPacketizer {
     fn nackable(&self) -> bool {
         use CodecPacketizer::*;
         match self {
-            G711(v) => v.nackable(),
+            // G.711 and G.722 share a packetizer. Only G.711 participates
+            // in negotiated primary-SSRC audio repair.
+            G711(_) => true,
             G722(v) => v.nackable(),
             H264(v) => v.nackable(),
             H265(v) => v.nackable(),

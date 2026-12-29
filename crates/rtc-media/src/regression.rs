@@ -1009,6 +1009,17 @@ fn single_pc_plain_opus_recovers_dropped_srtp_with_real_audio_nack() {
 }
 
 fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
+    single_pc_audio_and_data(data_track, nack_loss, 111);
+}
+
+#[test]
+fn single_pc_g711_recovers_dropped_srtp_on_primary_ssrc() {
+    for pt in [0, 8] {
+        single_pc_audio_and_data(false, true, pt);
+    }
+}
+
+fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::TrackSettings;
@@ -1018,6 +1029,29 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
 
     let start = Instant::now();
     let mut engine = engine(start);
+    let (codec, frequency, payload) = match audio_pt {
+        0 => (
+            str0m::format::Codec::PCMU,
+            Frequency::EIGHT_KHZ,
+            vec![0xff; 160],
+        ),
+        8 => (
+            str0m::format::Codec::PCMA,
+            Frequency::EIGHT_KHZ,
+            vec![0xd5; 160],
+        ),
+        _ => (
+            str0m::format::Codec::Opus,
+            Frequency::FORTY_EIGHT_KHZ,
+            vec![0xf8, 0xff, 0xfe],
+        ),
+    };
+    if audio_pt != 111 {
+        engine.cfg.enabled_codecs = vec![CodecSpec {
+            mime: format!("audio/{codec}"),
+            fmtp_line: String::new(),
+        }];
+    }
     let packets = PacketQueue::default();
     engine.out = Box::new(packets.clone());
     let tid = transport(&mut engine, PcRole::Single, start);
@@ -1035,8 +1069,14 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
             .set_crypto_provider(rtc_crypto::provider().into())
             .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
             .enable_raw_packets(true);
+        if audio_pt != 111 {
+            config = config
+                .clear_codecs()
+                .enable_pcmu(audio_pt == 0, false)
+                .enable_pcma(audio_pt == 8, false);
+        }
         for param in config.codec_config().iter_mut() {
-            if param.spec().codec == str0m::format::Codec::Opus {
+            if param.spec().codec == codec {
                 param.set_fb_nack(true);
             }
         }
@@ -1088,8 +1128,12 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
     )), "single-PC answer advertises the LiveKit subscription identity");
     let channel_id = channel_id.unwrap();
     let rx_mid = rx_mid.unwrap();
-    let opus = vec![0xf8, 0xff, 0xfe];
-    let mut received_opus = false;
+    if nack_loss {
+        assert!(answer_events.iter().any(|e| matches!(e,
+            MediaEvent::LocalDescription { sdp, .. } if sdp.contains(&format!("a=rtcp-fb:{audio_pt} nack"))
+        )), "missing {codec} NACK");
+    }
+    let mut received_audio = false;
     let mut received_echo = false;
     let mut sent_data = false;
     let mut got_server_data = false;
@@ -1111,15 +1155,15 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
                 let writer = client.writer(tx_mid).unwrap();
                 let pt = writer
                     .payload_params()
-                    .find(|p| p.spec().codec == str0m::format::Codec::Opus)
+                    .find(|p| p.spec().codec == codec)
                     .unwrap()
                     .pt();
                 writer
                     .write(
                         pt,
                         now,
-                        MediaTime::new(tick * 480, Frequency::FORTY_EIGHT_KHZ),
-                        opus.clone(),
+                        MediaTime::new(tick * if audio_pt == 111 { 480 } else { 80 }, frequency),
+                        payload.clone(),
                     )
                     .unwrap();
             }
@@ -1131,7 +1175,7 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
                 Output::Transmit(p) => {
                     let is_rtp = p.contents.len() >= 22
                         && p.contents[0] >> 6 == 2
-                        && p.contents[1] & 0x7f == 111;
+                        && p.contents[1] & 0x7f == audio_pt;
                     if is_rtp && authenticated_duplicate.is_none() {
                         let before = engine.transports[&tid].rtc.media_traffic_stats();
                         let mut corrupt = p.contents.to_vec();
@@ -1195,17 +1239,18 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
                     }
                 }
                 Output::Event(Event::MediaData(d)) if d.mid == rx_mid => {
-                    assert_eq!(d.data.as_ref(), opus.as_slice());
-                    received_opus = true;
+                    assert_eq!(d.data.as_ref(), payload.as_slice());
+                    received_audio = true;
                 }
                 Output::Event(Event::RawPacket(packet)) if nack_loss => match *packet {
                     str0m::rtp::RawPacket::RtcpTx(str0m::rtp::rtcp::Rtcp::Nack(_)) => {
                         nack_sent = true
                     }
-                    str0m::rtp::RawPacket::RtpRx(header, _)
+                    str0m::rtp::RawPacket::RtpRx(header, repaired)
                         if dropped_audio == Some((*header.ssrc, header.sequence_number)) =>
                     {
-                        assert_eq!(header.payload_type, str0m::media::Pt::from(111));
+                        assert_eq!(header.payload_type, str0m::media::Pt::from(audio_pt));
+                        assert_eq!(&repaired[..], payload.as_slice());
                         recovered_audio = true;
                     }
                     _ => {}
@@ -1261,7 +1306,7 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
                 && tick >= 50
                 && bytes.len() >= 12
                 && bytes[0] >> 6 == 2
-                && bytes[1] & 0x7f == 111
+                && bytes[1] & 0x7f == audio_pt
             {
                 dropped_audio = Some((
                     u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
@@ -1276,7 +1321,7 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
                 ))
                 .unwrap();
         }
-        if received_opus
+        if received_audio
             && received_echo
             && got_server_data
             && (!nack_loss || (dropped_audio.is_some() && nack_sent && recovered_audio))
@@ -1303,7 +1348,7 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
             if nack_loss {
                 assert!(
                     stats.retransmit_packets_out > 0 && stats.retransmit_bytes_out > 0,
-                    "actual same-SSRC Opus NACK retry enters the subset, without a fake RTX prefix"
+                    "actual same-SSRC audio NACK retry enters the subset, without a fake RTX prefix"
                 );
                 assert!(server_media.nacks_received > 0);
                 assert_eq!(server_media.nacks_received, client_media.nacks_sent);
@@ -1335,7 +1380,7 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
         }
     }
     panic!(
-        "media path did not converge: connected={}, opus={received_opus}, upstream_data={got_server_data}, downstream_data={received_echo}, dropped={dropped_audio:?}, nack={nack_sent}, recovered={recovered_audio}",
+        "media path did not converge: connected={}, audio={received_audio}, upstream_data={got_server_data}, downstream_data={received_echo}, dropped={dropped_audio:?}, nack={nack_sent}, recovered={recovered_audio}",
         client.is_connected()
     );
 }

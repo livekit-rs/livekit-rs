@@ -1040,11 +1040,14 @@ impl StreamTx {
                 let is_red_packet = param.red() == Some(pt_main);
                 // RFC 4585 audio NACK retransmits the original packet on the
                 // primary SSRC/PT; audio does not require an RFC 4588 RTX PT.
-                let opus_nack = param.spec().codec == crate::format::Codec::Opus
-                    && (param.fb_nack() || retained_opus_nack);
+                let audio_nack = match param.spec().codec {
+                    crate::format::Codec::Opus => param.fb_nack() || retained_opus_nack,
+                    crate::format::Codec::PCMU | crate::format::Codec::PCMA => param.fb_nack(),
+                    _ => false,
+                };
                 let video_nack = param.spec().codec.is_video() && param.fb_nack();
                 let can_resend =
-                    !is_padding && (use_rtx || video_nack || opus_nack) && !is_red_packet;
+                    !is_padding && (use_rtx || video_nack || audio_nack) && !is_red_packet;
 
                 if use_rtx && can_resend {
                     // Remember PT We want to set these directly on `self` here, but can't

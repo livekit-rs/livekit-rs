@@ -174,7 +174,7 @@ pub(crate) fn configure_codecs(
                 p.set_fb_transport_cc(true);
                 p.set_fb_remb(role != PcRole::Publisher && !one_shot);
             } else if codec.is_audio() {
-                if codec == Codec::Opus {
+                if matches!(codec, Codec::Opus | Codec::PCMU | Codec::PCMA) {
                     p.set_fb_nack(true);
                 }
                 p.set_fb_transport_cc(false);
