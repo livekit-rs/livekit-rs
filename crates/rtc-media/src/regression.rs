@@ -715,6 +715,16 @@ fn check_mute_packets(
 
 #[test]
 fn publication_reoffer_retires_removed_simulcast_rid() {
+    check_rid_reoffer(&[("q", 101)]);
+}
+
+#[test]
+fn publication_reoffer_preserves_surviving_simulcast_rid_in_either_order() {
+    check_rid_reoffer(&[("q", 101), ("f", 103)]);
+    check_rid_reoffer(&[("f", 103), ("q", 101)]);
+}
+
+fn check_rid_reoffer(initial: &[(&str, u32)]) {
     use str0m::media::{Simulcast, SimulcastLayer};
     let now = Instant::now();
     let mut engine = engine(now);
@@ -762,7 +772,9 @@ fn publication_reoffer_retires_removed_simulcast_rid() {
             now,
         );
     };
-    receive(&mut engine, "q", 101);
+    for &(rid, ssrc) in initial {
+        receive(&mut engine, rid, ssrc);
+    }
     assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
     offer_with_sdp(
         &mut engine,
@@ -778,6 +790,17 @@ fn publication_reoffer_retires_removed_simulcast_rid() {
         },
     );
     assert_eq!(engine.transports[&tid].remote_info[&mid].rids, ["h", "f"]);
+    if initial.len() == 2 {
+        receive(&mut engine, "q", 101);
+        let proof = &engine.transports[&tid].publication_rtp[&mid];
+        assert_eq!(proof.ssrc, 103);
+        assert_eq!(&*proof.receiver.unwrap().0, "f");
+        assert!(proof.siblings.is_empty());
+        receive(&mut engine, "h", 102);
+        let proof = &engine.transports[&tid].publication_rtp[&mid];
+        assert_eq!(proof.siblings, [("h".into(), 102, 0)]);
+        return;
+    }
     assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
     receive(&mut engine, "q", 101);
     assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));

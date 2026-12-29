@@ -839,13 +839,11 @@ impl MediaEngine {
                     }
                     // A re-offer can replace the receiver without changing either
                     // MID or CID. Never replay its predecessor on a late BindTrack.
-                    if t.publication_rtp.get(&s.mid).is_some_and(|proof| {
-                        proof.cid != info.msid_track_id
-                            || !info.accepts_source(proof.ssrc, proof.receiver.map(|r| r.0))
-                    }) {
+                    if t.publication_rtp
+                        .get_mut(&s.mid)
+                        .is_some_and(|proof| !proof.retain_sources(&info))
+                    {
                         t.publication_rtp.remove(&s.mid);
-                    } else if let Some(proof) = t.publication_rtp.get_mut(&s.mid) {
-                        proof.siblings.retain(|&(rid, ssrc, _)| info.accepts_source(ssrc, Some(rid)));
                     }
                     t.remote_info.insert(s.mid, info);
                 } else {
