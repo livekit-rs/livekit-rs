@@ -22,13 +22,41 @@ const GO: &str = include_str!(concat!(
 fn decode<T: prost::Message + prost::Name + Default>(value: &Value) -> T {
     lk_protocol::json::decode(&serde_json::to_vec(value).unwrap()).unwrap()
 }
-fn safe_claims(jwt: &str) -> Value {
+fn decode_claims(jwt: &str) -> Value {
     let bytes = URL_SAFE_NO_PAD
         .decode(jwt.split('.').nth(1).expect("real signed JWT payload"))
         .unwrap();
-    let mut claims: Value = serde_json::from_slice(&bytes).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn job_attempt_claim(jwt: &str) -> String {
+    decode_claims(jwt)["attributes"]["lk.agent.job_attempt"]
+        .as_str()
+        .unwrap_or_else(|| panic!("worker.go:534 stamps the job attempt on the assignment token"))
+        .to_string()
+}
+
+fn safe_claims(jwt: &str) -> Value {
+    let mut claims = decode_claims(jwt);
     for time in ["exp", "nbf", "iat"] {
         claims.as_object_mut().unwrap().remove(time);
+    }
+    // `lk.agent.job_attempt` carries Go's `time.Now().UnixNano()` (`worker.go:534,64-66,
+    // 69-71`), so its digits are a wall-clock stamp, not behaviour. The key and the job id
+    // stay graded here; the attempt's identity is graded against the assignment's own
+    // `StartedAt` where that comparison is exact.
+    if let Some(attempt) = claims
+        .get_mut("attributes")
+        .and_then(Value::as_object_mut)
+        .and_then(|attrs| attrs.get_mut("lk.agent.job_attempt"))
+    {
+        let stamped = attempt.as_str().and_then(|text| {
+            text.rsplit_once(':')
+                .map(|(job, _)| format!("{job}:<nanos>"))
+        });
+        if let Some(value) = stamped {
+            *attempt = Value::String(value);
+        }
     }
     claims
 }
@@ -145,7 +173,20 @@ async fn actual_registry_registration_assignment_and_token_match_ten_executed_go
                 else {
                     panic!("real assignment")
                 };
-                row["assigned"] = json!(message.job.unwrap().id);
+                let assigned = message.job.unwrap();
+                row["assigned"] = json!(assigned.id);
+                // The claim row normalises the attempt's nanoseconds away, so grade the
+                // attempt's identity where the comparison is exact: `worker.go:534` names the
+                // token after the attempt `worker.go:496-498` stamped on this assignment.
+                assert_eq!(
+                    job_attempt_claim(&message.token),
+                    format!(
+                        "{}:{}",
+                        assigned.id,
+                        assigned.state.unwrap_or_default().started_at
+                    ),
+                    "the assignment token names the attempt it was minted for"
+                );
                 crate::auth::authenticate_token(&keys, Some(&message.token))
                     .unwrap()
                     .unwrap();

@@ -145,6 +145,9 @@ fn non_contiguous_upstream_frame_does_not_request_a_publisher_keyframe() {
     engine.handle_timeout(negotiated);
     let mut subscriber = client(start);
     answer_server_offer(&mut engine, &mut subscriber, subscriber_tid, negotiated);
+    // SDP alone cannot make a subscriber writable. Deliver the connection
+    // event before expecting the first keyframe to lock the layer.
+    engine.handle_event(subscriber_tid, str0m::Event::Connected, negotiated);
     let frame = vp8_frames(&engine, publisher_tid, mid);
     let ui = engine.up_by_sid[&sid];
     // Lock the down track on a keyframe first; layer acquisition may ask for one.

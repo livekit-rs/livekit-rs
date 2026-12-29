@@ -8,6 +8,7 @@ use rtc_runtime::api::ParticipantUpdate;
 
 fn params(key: &RoomKey, grants: Grants) -> JoinParams {
     JoinParams {
+        candidate_protocol: Default::default(),
         room: key.clone(),
         identity: Identity(grants.identity.clone()),
         name: grants.name.clone(),
@@ -24,7 +25,6 @@ fn params(key: &RoomKey, grants: Grants) -> JoinParams {
         subscriber_allow_pause: None,
         reconnect: false,
         reconnect_reason: 0,
-        candidate_protocol: Default::default(),
         last_pong_timestamp: 0,
         participant_sid: None,
         add_tracks: vec![],
@@ -187,24 +187,39 @@ async fn add(
     .await
     .expect("unchanged owner output3s")
 }
+// The three rows below recorded, against the v1.13.10 pin, that raw 99 survived the publication and
+// that a `"99"` grant authorised it. v1.14.1 supersedes both: `AddTrack` bounds the source first
+// (`participant.go:1496-1498`, `MaxTrackSource = EnumBound[TrackSource] = 36`), then matches the
+// *bounded* value against the grant, then publishes it. `GetCanPublishSource` compares
+// `strings.ToLower(source.String())`, so UNKNOWN renders as `"unknown"`: the `"99"` grant now refuses
+// and the `"unknown"` grant now admits, and the wire `TrackInfo.source` is the bounded 0 in every
+// admitted case. The permission-side behaviour (raw 99 in the grant, `can_publish_sources` staying
+// `[99]`) is unchanged — only the request-side bound moved.
 #[tokio::test]
 async fn old_public_owner_addtrack_numeric_source_authorization_and_wire_output() {
     let (state, net) = crate::test_support::state().await;
     for (index, sources, expected) in [
-        (0, vec!["99".into()], true),
-        (1, vec!["unknown".into()], false),
-        (2, vec![], true),
+        (0, vec!["99".into()], None),
+        (1, vec!["unknown".into()], Some(0)),
+        (2, vec![], Some(0)),
     ] {
         let key = RoomKey::new(ProjectId::local(), format!("open-source-{index}"));
-        let initial = grants(&key.name.0, sources);
+        let initial = grants(&key.name.0, sources.clone());
         let mut join = params(&key, initial.clone());
         join.capabilities.request_response = true;
         let mut handle = state.manager.join(join).await.unwrap();
         let mut ctx = context(&state, initial);
         let _ = next_claims(&mut handle).await;
         let (allowed, source) = add(&mut handle, &mut ctx, 99, 70, "open-numeric").await;
-        assert_eq!(allowed, expected);
-        assert_eq!(source, expected.then_some(99));
+        assert_eq!(
+            allowed,
+            expected.is_some(),
+            "{sources:?} versus the source bounded before the grant"
+        );
+        assert_eq!(
+            source, expected,
+            "{sources:?} wire source is the bounded one"
+        );
         drop(handle);
         state.manager.delete_room(&key).await.unwrap();
     }
@@ -252,7 +267,12 @@ async fn old_public_permission_numeric_source_materializes_raw_but_public_projec
     assert_eq!(token.video.can_publish_sources, vec!["99".to_owned()]);
     assert_eq!(
         add(&mut handle, &mut ctx, 99, 71, "after-admin").await,
-        (true, Some(99))
+        // Under the v1.13.10 pin this row was `(true, Some(99))`: the raw request matched the raw
+        // grant. v1.14.1 bounds the request to UNKNOWN *before* the grant check, so a `[99]`
+        // permission authorises nothing on the publish path even though the materialised grant still
+        // reads `["99"]` above. The permission-side behaviour is what this cell's name is about, and
+        // it is unchanged.
+        (false, None)
     );
     let second = state
         .manager
@@ -282,6 +302,8 @@ async fn old_public_permission_numeric_source_materializes_raw_but_public_projec
     state.agents.shutdown().await;
     net.shutdown_and_wait().await;
 }
+// Recorded against the v1.13.10 pin (`retained == allowed.then_some(number)`), so a re-record against
+// v1.14.1 must carry the bounded source instead; left untouched as historical evidence.
 #[tokio::test]
 #[ignore = "requires independent actual Go source12; runtime owner and signed refresh, no RTP claim"]
 async fn actual_go_open_numeric_source12_all_columns() {

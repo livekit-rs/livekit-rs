@@ -501,6 +501,29 @@ mod tests {
         expected.insert("rtc.flexfec".into(), "config.FlexFECConfig".into());
         expected.insert("rtc.flexfec.upstream_enabled".into(), "bool".into());
         expected.insert("rtc.flexfec.downstream_enabled".into(), "bool".into());
+        // SPEC-0079 U1e — the fourteenth verified increment: the sealed v1.14.1 source
+        // (`8a74bad9`) reflects `TokenRevocation TokenRevocationConfig`
+        // (`yaml:"token_revocation,omitempty"`, `pkg/config/config.go:133`) with the bare
+        // `Enabled bool` and `TTL time.Duration` leaves of
+        // `pkg/config/config.go:599-606`, which is what the pinned binary's two help rows
+        // (`help-go1141.txt` rows 203/233) render. The historical go-types.json text remains
+        // byte-for-byte untouched.
+        expected.insert(
+            "token_revocation".into(),
+            "config.TokenRevocationConfig".into(),
+        );
+        expected.insert("token_revocation.enabled".into(), "bool".into());
+        expected.insert("token_revocation.ttl".into(), "time.Duration".into());
+        // LiveKit config.TURNServer, LimitConfig and protocol/webhook.WebHookConfig.
+        expected.insert("rtc.turn_servers[].credentials_file".into(), "string".into());
+        for (path, element) in [
+            ("limit.subscribe_pace_shadow_rates", "float64"),
+            ("webhook.allowed_cidrs", "string"),
+            ("webhook.blocked_cidrs", "string"),
+        ] {
+            expected.insert(path.into(), format!("[]{element}"));
+            expected.insert(format!("{path}[]"), element.into());
+        }
         let mut actual = Out::new();
         actual.insert(String::new(), "config.Config".into());
         <crate::official::Config as TypeTree>::types("", "config.Config", &mut actual);

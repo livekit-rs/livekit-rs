@@ -502,6 +502,31 @@ mod tests {
                 key.to_uppercase().replace('.', "_")
             ));
         }
+        // SPEC-0079 U1e — the row pair the `token_revocation` section brings: the sealed go114
+        // capture (`u2u-u1-help-20261220T215804Z-w4h5fd5i9ja`, rows 203/233) prints
+        // `--token_revocation.ttl duration  generated (default: 0s)` and
+        // `--token_revocation.enabled  generated (default: false)`
+        // (`pkg/config/config.go:133,599-606`). The generator renders the struct's zero values,
+        // not the 11 m 10 s default the revocation *client* carries
+        // (`revoketokenclient.go:26`), and the bare `bool` drops its type token exactly like
+        // `--webhook.block_private_addresses` above. Both left columns are shorter than the
+        // shared one, so reusing `col` keeps every other row byte-identical.
+        for (left, row) in [
+            ("--token_revocation.ttl duration", "0s"),
+            ("--token_revocation.enabled", "false"),
+        ] {
+            let pad = col.saturating_sub(3 + left.chars().count());
+            let env = left[2..]
+                .split(' ')
+                .next()
+                .unwrap()
+                .to_uppercase()
+                .replace('.', "_");
+            expected.push(format!(
+                "   {left}{}generated (default: {row}) [$LIVEKIT_{env}]",
+                " ".repeat(pad)
+            ));
+        }
         expected.sort_unstable();
         // Only upstream's map-dependent generated-row order is normalized.
         // Full row bytes, default values, multiplicity and column padding match. Any

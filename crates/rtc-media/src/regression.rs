@@ -7329,9 +7329,13 @@ mod f93_closed_write {
         use str0m::net::{Protocol, Receive};
         use str0m::{Candidate, Event, Input, Output};
         let start = Instant::now();
+        // This link has only UDP sockets. Advertising a TCP listener would
+        // cause a failed resume to filter out the only available candidate.
+        let mut policy = f93_policy();
+        policy.transport_fallback.node_tcp = false;
         let mut room = Room::new(
             RoomKey::new(ProjectId::local(), "r1"),
-            std::sync::Arc::new(f93_policy()),
+            std::sync::Arc::new(policy),
             std::sync::Arc::new(F93Drop),
             &Default::default(),
             start,
@@ -7431,9 +7435,19 @@ mod f93_closed_write {
                         engine.handle_command(command, now);
                     }
                 }
-                offer(&mut engine, &mut peer, tid, now, |change| {
+                let restart = offer(&mut engine, &mut peer, tid, now, |change| {
                     change.ice_restart(true);
                 });
+                // The restart answer can omit candidates. Deliver the server's
+                // new-generation trickle before withholding STUN on the link.
+                for event in restart {
+                    if let MediaEvent::LocalCandidate { candidate, .. } = event {
+                        peer.add_remote_candidate(
+                            Candidate::from_sdp_string(&candidate.candidate).unwrap(),
+                        );
+                    }
+                }
+                assert!(peer.remote_candidates().any(|c| c.addr() == server_addr));
                 restarted = true;
                 lossy = Some(peer.direct_api().create_data_channel(
                     str0m::channel::ChannelConfig {
