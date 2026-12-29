@@ -9048,7 +9048,7 @@ const RED_WINDOW: usize = 8;
 /// `RedReceiver` (`pkg/sfu/receiver_base.go:1056`) which prepends Go's `maxRedCount = 2` previous
 /// frames (`pkg/sfu/redreceiver.go:176`). The SDP therefore looks identical either way, and the
 /// only observable difference may be the egress payload type and its redundancy chain.
-fn single_pc_active_red_encoding(active_red: bool) -> RedWire {
+fn single_pc_active_red_encoding(active_red: bool, withdraw: bool) -> RedWire {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::TrackSettings;
@@ -9129,6 +9129,32 @@ fn single_pc_active_red_encoding(active_red: bool) -> RedWire {
         "RED must stay negotiated on the subscription m-line for active_red={active_red}: {answer}"
     );
 
+    if withdraw {
+        let mid = rx_mid.to_string();
+        let events = offer_with_sdp(
+            &mut engine,
+            &mut client,
+            tid,
+            start,
+            |change| {
+                change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            },
+            |sdp| crate::sdp_munge::map_sections(&sdp, |id, sec| {
+                if id != Some(mid.as_str()) {
+                    return None;
+                }
+                assert!(sec.contains("a=rtpmap:63 red"));
+                crate::sdp_munge::restrict_audio_red(sec, &[])
+            }),
+        );
+        let answer = events.iter().find_map(|event| match event {
+            MediaEvent::LocalDescription { sdp, .. } => Some(sdp),
+            _ => None,
+        }).unwrap();
+        let chains = crate::sdp_munge::audio_red_pts(answer);
+        assert!(!chains.contains(&(mid, 63)));
+        assert!(chains.contains(&(tx_mid.to_string(), 63)));
+    }
     let mut all_pts = vec![];
     let mut observed: Vec<RedFrame> = vec![];
     let mut delivered = vec![];
@@ -9236,7 +9262,7 @@ fn single_pc_active_red_encoding(active_red: bool) -> RedWire {
 
 #[test]
 fn active_red_encoding_forwards_two_redundant_opus_levels_on_the_red_payload_type() {
-    let wire = single_pc_active_red_encoding(true);
+    let wire = single_pc_active_red_encoding(true, false);
     assert!(
         wire.all_pts.iter().all(|pt| *pt == 63),
         "active encoding must wrap every forwarded audio packet in RED: {:?}",
@@ -9260,8 +9286,14 @@ fn active_red_encoding_forwards_two_redundant_opus_levels_on_the_red_payload_typ
 }
 
 #[test]
+fn red_withdrawal_on_subscriber_mid_stops_wrapping_plain_opus() {
+    let wire = single_pc_active_red_encoding(true, true);
+    assert!(wire.all_pts.iter().all(|pt| *pt == 111), "{:?}", wire.all_pts);
+}
+
+#[test]
 fn inactive_red_encoding_forwards_plain_opus_and_never_wraps() {
-    let wire = single_pc_active_red_encoding(false);
+    let wire = single_pc_active_red_encoding(false, false);
     assert!(
         wire.all_pts.iter().all(|pt| *pt == 111),
         "the disabled gate must forward the original Opus payload type: {:?}",

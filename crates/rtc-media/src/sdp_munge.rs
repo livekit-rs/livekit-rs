@@ -184,7 +184,11 @@ pub(crate) fn audio_red_pts(sdp: &str) -> Vec<(String, u8)> {
         };
         let mut red = Vec::new();
         let mut codecs = Vec::new();
+        let formats = mline_formats(section);
         for (pt, name) in rtpmap_payload_types(section) {
+            if !formats.contains(&pt.to_string()) {
+                continue;
+            }
             if name.eq_ignore_ascii_case("red") {
                 red.push(pt);
             } else {
@@ -248,7 +252,7 @@ fn subscriber_video_formats(section: &str) -> Option<String> {
                 !c.eq_ignore_ascii_case("rtx") && !c.eq_ignore_ascii_case("flexfec-03")
             })
         })
-        .then(|| rewrite_video_formats(section, &kept, true))
+        .then(|| rewrite_formats(section, &kept, true))
 }
 
 /// Go's filterCodecs applies subscriber feedback to assigned single-PC senders.
@@ -1111,10 +1115,24 @@ pub(crate) fn prioritize_publisher_codec(
     if kept == formats {
         return answer.to_string();
     }
-    rewrite_video_formats(answer, &kept, trim)
+    rewrite_formats(answer, &kept, trim)
 }
 
-fn rewrite_video_formats(answer: &str, kept: &[String], trim: bool) -> String {
+/// The engine can retain RED from a sibling m-line. Echo only the
+/// chain payload types offered on this audio section.
+pub(crate) fn restrict_audio_red(section: &str, allowed: &[u8]) -> Option<String> {
+    let red = payload_types_for(section, "red");
+    if red.is_empty() {
+        return None;
+    }
+    let mut formats = mline_formats(section);
+    let count = formats.len();
+    formats.retain(|pt| !red.contains(pt) || pt.parse::<u8>().is_ok_and(|p| allowed.contains(&p)));
+    (!formats.is_empty() && formats.len() != count)
+        .then(|| rewrite_formats(section, &formats, true))
+}
+
+fn rewrite_formats(answer: &str, kept: &[String], trim: bool) -> String {
     let nl = eol(answer);
     let mut out = String::with_capacity(answer.len());
     for (i, line) in answer.split_inclusive('\n').enumerate() {

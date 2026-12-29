@@ -1015,6 +1015,14 @@ impl MediaEngine {
                         });
                     }
                 }
+                if sdp_munge::section_kind(sec) == Some("audio")
+                    && let Some(trimmed) = sdp_munge::restrict_audio_red(
+                        out.as_deref().unwrap_or(sec),
+                        t.remote_red_pts.get(&mid).map_or(&[], Vec::as_slice),
+                    )
+                {
+                    return Some(trimmed);
+                }
                 out
             });
             if role == PcRole::Single {
@@ -1427,7 +1435,7 @@ impl MediaEngine {
     /// remote description that was just applied. A published chain is only forwarded to a
     /// peer that named a type for it, so this is the negotiation half of the pass-through
     /// (the other half is the local codec config binding a RED type to the frame's PT).
-    /// First description per mid wins, matching how str0m latches remote payload types.
+    /// Withdrawal must also stop the writer synthesizing new RED packets.
     fn note_remote_red_pts(&mut self, tid: TransportId, sdp: &str) {
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
@@ -1439,8 +1447,17 @@ impl MediaEngine {
                 .or_default()
                 .push(pt);
         }
-        for (mid, pts) in advertised {
-            t.remote_red_pts.entry(mid).or_insert(pts);
+        t.remote_red_pts = advertised;
+        for (id, kind) in sdp_munge::mids(sdp) {
+            if kind != "audio" {
+                continue;
+            }
+            let mid = Mid::from(id.as_str());
+            let disabled = self.down_by_mid.get(&(tid, mid))
+                .and_then(|di| self.downs.get(*di))
+                .is_some_and(|d| d.red_disabled);
+            let enabled = !disabled && t.any_negotiated_codec(mid, |mime| mime == "audio/red");
+            t.rtc.direct_api().set_red_send(mid, enabled);
         }
     }
 

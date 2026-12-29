@@ -154,8 +154,7 @@ pub(crate) struct Transport {
     pub remote_description_applied: bool,
     /// RFC 2198 payload types the peer advertised per audio m-line. `str0m::media::Media::remote_pts`
     /// folds a `red` mapping onto the codec it protects, so the chain type a peer accepts is
-    /// only knowable from its SDP text. A mid is recorded once, when its first remote
-    /// description is applied (an empty list means that description advertised no chain type).
+    /// only knowable from its SDP text. Replaced on every accepted remote description.
     pub remote_red_pts: std::collections::HashMap<Mid, Vec<u8>>,
     /// FlexFEC-03 repair flows the peer declared as `a=ssrc-group:FEC-FR`, as
     /// `repair ssrc -> protected media ssrc`. Go records these only while the same negotiation
