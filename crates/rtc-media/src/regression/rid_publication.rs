@@ -575,7 +575,7 @@ fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: boo
                 start + Duration::from_secs(2),
                 vec![0x10, 0x01, 0, 0, 0],
             )
-            .marker(true),
+            .marker(marker || padding),
         );
     for tick in 2000..2300 {
         let now = start + Duration::from_millis(tick);
@@ -605,6 +605,10 @@ fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: boo
             ))
             .unwrap();
         }
+    }
+    assert_eq!(observed.registrations, 2, "each RID registers on its first packet");
+    if !marker && !padding {
+        assert_eq!(observed.starts, 0, "neither RID has completed a frame");
     }
     let before_rebind = room.get_participant(&"c65".into()).unwrap().tracks;
     expected.last_mut().unwrap().ssrc = 434343;

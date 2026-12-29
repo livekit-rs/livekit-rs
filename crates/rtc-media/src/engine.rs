@@ -1998,21 +1998,36 @@ impl MediaEngine {
             return;
         }
         let cid = info.msid_track_id.clone();
-        if t.publication_rtp.get(&mid).is_some_and(|old| {
-            old.cid == cid && (old.payload_type != 0 || *header.payload_type == 0)
-        }) {
-            return;
+        if let Some(old) = t.publication_rtp.get_mut(&mid)
+            && old.cid == cid
+            && (old.payload_type != 0 || *header.payload_type == 0)
+        {
+            // Go binds each simulcast receiver at OnTrack, even if its first
+            // packet is only a fragment. Keep the first SSRC for each RID.
+            let (Some(first), Some(layer)) = (old.receiver, receiver) else {
+                return;
+            };
+            if first.0 == layer.0
+                || old.siblings.len() >= 2
+                || old.siblings.iter().any(|r| r.0 == layer.0)
+                || !old.mime.eq_ignore_ascii_case(mime)
+            {
+                return;
+            }
+            old.siblings.push(layer);
+        } else {
+            t.publication_rtp.insert(
+                mid,
+                crate::transport::PublicationRtp {
+                    cid,
+                    ssrc: *header.ssrc,
+                    mime: mime.to_owned(),
+                    payload_type: *header.payload_type,
+                    receiver,
+                    siblings: Vec::new(),
+                },
+            );
         }
-        t.publication_rtp.insert(
-            mid,
-            crate::transport::PublicationRtp {
-                cid,
-                ssrc: *header.ssrc,
-                mime: mime.to_owned(),
-                payload_type: *header.payload_type,
-                receiver,
-            },
-        );
         if let Some(up) = self
             .up_by_mid
             .get(&(tid, mid))

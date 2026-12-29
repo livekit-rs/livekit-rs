@@ -844,6 +844,8 @@ impl MediaEngine {
                             || !info.accepts_source(proof.ssrc, proof.receiver.map(|r| r.0))
                     }) {
                         t.publication_rtp.remove(&s.mid);
+                    } else if let Some(proof) = t.publication_rtp.get_mut(&s.mid) {
+                        proof.siblings.retain(|&(rid, ssrc, _)| info.accepts_source(ssrc, Some(rid)));
                     }
                     t.remote_info.insert(s.mid, info);
                 } else {
@@ -2227,7 +2229,11 @@ impl MediaEngine {
                 .is_some_and(|info| info.msid_track_id == proof.cid)
         {
             let up = self.ups.get_mut(ui).expect("bound publication exists");
-            let receiver_layers = up.publication_receiver_layers(&proof.mime, proof.receiver);
+            // Reconstruct the complete snapshot before the single publish notification.
+            let mut receiver_layers = up.publication_receiver_layers(&proof.mime, proof.receiver);
+            for &layer in &proof.siblings {
+                receiver_layers = up.publication_receiver_layers(&proof.mime, Some(layer));
+            }
             self.events.push(MediaEvent::PublicationRtpRegistered {
                 participant: t.spec.participant.clone(),
                 transport: tid,

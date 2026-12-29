@@ -97,6 +97,8 @@ pub(crate) struct PublicationRtp {
     pub mime: String,
     pub payload_type: u8,
     pub receiver: Option<(str0m::media::Rid, u32, u32)>,
+    // The remaining simulcast layers share the primary receiver's MID and codec.
+    pub siblings: Vec<(str0m::media::Rid, u32, u32)>,
 }
 
 #[derive(Default)]
