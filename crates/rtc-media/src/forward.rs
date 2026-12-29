@@ -72,6 +72,7 @@ fn allocator_interval(deficient: bool) -> std::time::Duration {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayerChange {
+    Optimal,
     Resume,
     Lower(allocator::LayerGrant),
 }
@@ -2281,10 +2282,14 @@ impl MediaEngine {
             // None means at least one track needs a fresh allocation.
             // A live bitrate can arrive before the receiver's first temporal
             // sample. Go can already negotiate a cooperative transition then.
-            if up.unmanaged_screenshare()
-                || !d.is_video()
-                || (up.max_seen_temporal.is_none() && needed == 0)
-            {
+            if up.unmanaged_screenshare() {
+                // Go allocateTrack grants an unmanaged share independently.
+                // Only allocateAllTracks redistributes the channel around it.
+                let Some(list) = &mut changes else { break };
+                list.insert(di, LayerChange::Optimal);
+                continue;
+            }
+            if !d.is_video() || (up.max_seen_temporal.is_none() && needed == 0) {
                 changes = None;
                 break;
             }
@@ -2928,12 +2933,13 @@ impl MediaEngine {
                 let available = u.available(now);
                 let live_rates = u.active_bitrates(obs.bitrates, available);
                 let mut charge_temporal = temporal_cap;
-                if use_current || hold {
+                let fixed_grant = if use_current || hold {
                     // Go allocateTrack commits the down move before boosting peers.
                     // A lower layer can cost more after a rate change, so price
                     // the resulting grants before calculating spare capacity.
                     let grant = if let AllocationPass::Cooperative(changes) = pass {
                         match changes.get(&di) {
+                            Some(LayerChange::Optimal) => allocator::LayerGrant::PAUSED,
                             Some(LayerChange::Lower(layer)) => *layer,
                             _ => d.last_grant,
                         }
@@ -2957,8 +2963,10 @@ impl MediaEngine {
                     if grant.valid() {
                         charge_temporal = grant.temporal;
                     }
-                    fixed_grants.push(grant);
-                }
+                    Some(grant)
+                } else {
+                    None
+                };
                 let mut track = AllocTrack {
                     priority: if u.is_screenshare() {
                         PRIORITY_SCREENSHARE
@@ -3034,7 +3042,19 @@ impl MediaEngine {
                     },
                     exempt,
                 };
-                track.price_allocation(use_current.then_some((d.last_grant, d.last_requested_bps)));
+                if matches!(pass, AllocationPass::Cooperative(changes)
+                    if matches!(changes.get(&di), Some(LayerChange::Optimal)))
+                {
+                    track.price_allocation(None);
+                    fixed_grants.push(if track.cap().valid() {
+                        allocator::optimal(&track).0
+                    } else {
+                        allocator::LayerGrant::PAUSED
+                    });
+                } else {
+                    fixed_grants.extend(fixed_grant);
+                    track.price_allocation(use_current.then_some((d.last_grant, d.last_requested_bps)));
+                }
                 Some(track)
             })
             .collect();

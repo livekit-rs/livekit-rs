@@ -4408,6 +4408,41 @@ fn cooperative_fps_increase_waits_for_a_new_temporal_grant() {
 }
 
 #[test]
+fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocation() {
+    let now = Instant::now();
+    let (mut e, tid, camera, mut peer, _) = peer_stats_connected_fixture(now);
+    let first = now + Duration::from_secs(1);
+    let up = e.ups.get_mut(e.downs.get(camera).unwrap().up).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    for temporal in 0..4 {
+        up.record_bitrate_bytes(0, temporal, 25_000, now);
+    }
+    up.advance_bitrate_reports(first);
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 600_000;
+    e.allocate_transport(tid, first);
+    assert_eq!(e.downs.get(camera).unwrap().last_grant.temporal, 2);
+    let share = add_managed_track_with_source(
+        &mut e, &mut peer, tid, first, "TR_share".into(), 200_000,
+        |up| {
+            up.spec.source = rtc_core::model::TrackSource::ScreenShare;
+            up.configure_bitrate_reports(Default::default());
+            up.record_bitrate_bytes(0, 0, 25_000, now);
+            up.advance_bitrate_reports(first);
+        },
+    );
+    assert!(e.ups.get(e.downs.get(share).unwrap().up).unwrap().unmanaged_screenshare());
+    assert!(e.downs.get(share).unwrap().last_grant.valid());
+    assert_eq!(e.downs.get(camera).unwrap().last_grant.temporal, 2);
+    assert_eq!(e.transports[&tid].allocated_bps, 800_000);
+    e.allocate_transport(tid, first);
+    assert_eq!(e.downs.get(camera).unwrap().last_grant.temporal, 1);
+    assert_eq!(e.transports[&tid].allocated_bps, 600_000);
+}
+
+#[test]
 fn cooperative_bind_uses_weighted_offer_on_connected_transport() {
     check_cooperative_bind(false);
 }
