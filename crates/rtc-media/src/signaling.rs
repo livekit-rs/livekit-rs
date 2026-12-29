@@ -834,6 +834,9 @@ impl MediaEngine {
                     let previous = t.remote_info.get(&s.mid);
                     let replaced = previous.is_some_and(|old| {
                         crate::transport::removes_rid(&old.rids, &info.rids)
+                            || old.primary_ssrcs.iter().flatten().any(|ssrc| {
+                                !info.primary_ssrcs.as_ref().is_some_and(|next| next.contains(ssrc))
+                            })
                     });
                     if replaced || previous.is_none_or(|old| old.msid_track_id != info.msid_track_id) {
                         receive_epoch_resets.push(s.mid);
@@ -845,26 +848,24 @@ impl MediaEngine {
                     {
                         t.publication_rtp.remove(&s.mid);
                     }
-                    if kind == MediaKind::Video
-                        && t.remote_info.get(&s.mid).is_some_and(|old| {
-                            old.msid_track_id == info.msid_track_id && old.rids != info.rids
-                        })
+                    let rid_change = kind == MediaKind::Video
+                        && previous.is_some_and(|old| old.rids != info.rids);
+                    if (replaced || rid_change)
+                        && previous.is_some_and(|old| old.msid_track_id == info.msid_track_id)
                         && let Some(&ui) = self.up_by_mid.get(&(tid, s.mid))
                         && let Some(up) = self.ups.get_mut(ui).filter(|up| !up.stopped_reported)
                     {
-                        // Refresh the existing receiver without synthesizing a frame or
-                        // publishing the track again. Its sender clocks are RID-specific.
-                        up.rebind_source(
-                            tid, s.mid, info.rids.clone(), &up.mime.clone(), up.spec.clone(), now,
-                        );
+                        up.renegotiate_receiver(info.rids.clone(), replaced, now);
                         remapped.push(ui);
-                        self.events.push(MediaEvent::PublisherRidsChanged {
-                            participant: participant.clone(),
-                            transport: tid,
-                            track_sid: up.sid.clone(),
-                            mid: s.mid.to_string(),
-                            rids: info.rids.clone(),
-                        });
+                        if rid_change {
+                            self.events.push(MediaEvent::PublisherRidsChanged {
+                                participant: participant.clone(),
+                                transport: tid,
+                                track_sid: up.sid.clone(),
+                                mid: s.mid.to_string(),
+                                rids: info.rids.clone(),
+                            });
+                        }
                     }
                     t.rtc.direct_api().set_depayload_sources(
                         s.mid,

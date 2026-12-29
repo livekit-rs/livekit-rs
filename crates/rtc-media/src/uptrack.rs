@@ -552,18 +552,15 @@ impl UpTrack {
         self.av1_packet_t0_time = None;
     }
 
-    pub(crate) fn rebind_source(
-        &mut self,
-        transport: TransportId,
-        mid: Mid,
-        rids: Vec<String>,
-        mime: &str,
-        spec: PublishedTrackSpec,
-        now: Instant,
-    ) {
-        let new_receiver = self.transport != transport
-            || self.mid != mid
-            || crate::transport::removes_rid(&self.sdp_rids, &rids);
+    /// A re-offer may replace the RTP receiver without changing its MID.
+    pub(crate) fn renegotiate_receiver(&mut self, rids: Vec<String>, replaced: bool, now: Instant) {
+        self.prepare_receiver(replaced, &rids, now);
+        self.sdp_rids = rids;
+        self.rebuild_layers(now);
+        self.refresh_expected_from_layers(replaced);
+    }
+
+    fn prepare_receiver(&mut self, new_receiver: bool, rids: &[String], now: Instant) {
         if new_receiver {
             // Check the new receiver's first payload against the publication
             // again. The logical track's codec regression decision stays sticky.
@@ -595,6 +592,21 @@ impl UpTrack {
             self.red_chain = Default::default();
             self.reset_cost_measurements(now);
         }
+    }
+
+    pub(crate) fn rebind_source(
+        &mut self,
+        transport: TransportId,
+        mid: Mid,
+        rids: Vec<String>,
+        mime: &str,
+        spec: PublishedTrackSpec,
+        now: Instant,
+    ) {
+        let new_receiver = self.transport != transport
+            || self.mid != mid
+            || crate::transport::removes_rid(&self.sdp_rids, &rids);
+        self.prepare_receiver(new_receiver, &rids, now);
         self.transport = transport;
         self.mid = mid;
         self.sdp_rids = rids;

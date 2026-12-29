@@ -916,6 +916,15 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
 
 #[test]
 fn publication_reoffer_retires_only_replaced_source_before_bind() {
+    check_primary_reoffer(false);
+}
+
+#[test]
+fn publication_reoffer_resets_bound_receiver_only_on_ssrc_replacement() {
+    check_primary_reoffer(true);
+}
+
+fn check_primary_reoffer(bound: bool) {
     let now = Instant::now();
     let mut engine = engine(now);
     engine.cfg.enabled_codecs.push(CodecSpec {
@@ -957,10 +966,29 @@ fn publication_reoffer_retires_only_replaced_source_before_bind() {
     };
     engine.handle_event(tid, packet(old), now);
     assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
+    let throttle = PliThrottle {
+        low: Duration::from_secs(1),
+        mid: Duration::from_secs(1),
+        high: Duration::from_secs(1),
+    };
+    let receiver = bound.then(|| {
+        engine.bind_track(tid, &mid.to_string(), TrackSid::from("TR_source"), now);
+        let ui = engine.up_by_mid[&(tid, mid)];
+        let up = engine.ups.get_mut(ui).unwrap();
+        up.started = true;
+        assert!(up.pli_allowed(0, &throttle, now).is_some());
+        (ui, up.bitrate_observation().generation)
+    });
     offer(&mut engine, &mut peer, tid, now, |api| {
         api.add_channel("unchanged".into());
     });
     assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
+    if let Some((ui, generation)) = receiver {
+        let up = engine.ups.get_mut(ui).unwrap();
+        assert!(up.started);
+        assert!(up.pli_allowed(0, &throttle, now).is_none());
+        assert_eq!(up.bitrate_observation().generation, generation);
+    }
     let new = peer.direct_api().new_ssrc();
     peer.direct_api()
         .reset_stream_tx(mid, None, new, None)
@@ -972,6 +1000,12 @@ fn publication_reoffer_retires_only_replaced_source_before_bind() {
     assert_eq!(info.msid_track_id, "same-cid");
     assert_eq!(info.primary_ssrcs.as_deref(), Some(&[*new][..]));
     assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
+    if let Some((ui, generation)) = receiver {
+        let up = engine.ups.get_mut(ui).unwrap();
+        assert!(!up.started);
+        assert!(up.pli_allowed(0, &throttle, now).is_some());
+        assert_ne!(up.bitrate_observation().generation, generation);
+    }
     engine.handle_event(tid, packet(old), now);
     assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
     engine.handle_event(tid, packet(new), now);
