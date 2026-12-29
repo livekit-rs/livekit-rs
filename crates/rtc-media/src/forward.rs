@@ -2329,7 +2329,7 @@ impl MediaEngine {
             // cooperative transition stays invalid. A declared rate alone
             // must not redistribute the grants of already streaming peers.
             // Unmuting an existing track can also reset its sample window.
-            if binding && !grant.valid() && d.current < 0
+            if (binding || d.awaiting_initial_rate) && !grant.valid() && d.current < 0
                 && needed == 0 && up.max_seen_temporal.is_none()
             {
                 let Some(list) = &mut changes else { break };
@@ -2953,6 +2953,10 @@ impl MediaEngine {
             && t.send_side.as_ref().is_some_and(|bwe| {
                 bwe.congestion_state() == crate::send_side_bwe::CongestionState::EarlyWarning
             });
+        let congested = t.estimator_congested();
+        let constrained = t.bw_override_bps > 0 || t.allocator_deficient || congested;
+        let await_sample = |di: usize| matches!(pass, AllocationPass::Cooperative(changes)
+            if matches!(changes.get(&di), Some(LayerChange::AwaitSample)));
         let mut fixed_grants = Vec::new();
         let mut tracks: Vec<AllocTrack> = video
             .iter()
@@ -3093,9 +3097,12 @@ impl MediaEngine {
                     },
                     exempt,
                 };
-                if matches!(pass, AllocationPass::Cooperative(changes)
-                    if matches!(changes.get(&di), Some(LayerChange::AwaitSample)))
-                {
+                // A rebuild before the first report must not turn a dry
+                // subscription into a bandwidth pause or a probe candidate.
+                if d.awaiting_initial_rate && constrained && live_rates == [[0; 4]; 3] {
+                    track.max_spatial = INVALID_SPATIAL;
+                    track.bitrates = [[0; 4]; 3];
+                } else if await_sample(di) {
                     track.bitrates = [[0; 4]; 3];
                 }
                 if matches!(pass, AllocationPass::Cooperative(changes)
@@ -3166,8 +3173,7 @@ impl MediaEngine {
                 .committed_channel_capacity_bps
                 .max(i64::try_from(bps).unwrap_or(i64::MAX));
         }
-        let congested = t.estimator_congested();
-        let capacity = if t.bw_override_bps > 0 || t.allocator_deficient || congested {
+        let capacity = if constrained {
             t.capacity()
         } else {
             None
@@ -3398,6 +3404,11 @@ impl MediaEngine {
                 // plan, but cannot replace an untouched track's fallback.
                 if use_current && !dry && !recommit(di) && grant == d.last_grant {
                     continue;
+                }
+                if await_sample(di) {
+                    d.awaiting_initial_rate = true;
+                } else if tracks[k].max_spatial >= 0 {
+                    d.awaiting_initial_rate = false;
                 }
                 d.last_grant = grant;
                 let deficient = !optimal_pass && allocator::is_deficient(&tracks[k], d.last_grant);

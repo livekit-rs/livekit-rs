@@ -208,6 +208,7 @@ pub(crate) struct DownTrack {
     // Selector target used for pricing, including packet-path simulcast locks.
     pub(crate) last_grant: crate::allocator::LayerGrant,
     pub(crate) last_requested_bps: u64,
+    pub(crate) awaiting_initial_rate: bool,
     pub(crate) allocation_deficient: bool,
     /// Temporal layer the allocator granted, `MAX_TEMPORAL` when unconstrained.
     /// This is the ladder step that turns a granted `(spatial, temporal)` cost into
@@ -340,6 +341,7 @@ impl DownTrack {
             alloc_cap: MAX_SPATIAL,
             last_grant: crate::allocator::LayerGrant::PAUSED,
             last_requested_bps: 0,
+            awaiting_initial_rate: false,
             allocation_deficient: false,
             alloc_temporal_cap: crate::layers::MAX_TEMPORAL as u8,
             pub_muted: false,

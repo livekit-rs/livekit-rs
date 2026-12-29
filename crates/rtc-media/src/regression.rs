@@ -4654,6 +4654,18 @@ fn cooperative_bind_waits_for_media_before_charging_a_declared_rate() {
     assert_eq!(cold.last_requested_bps, 0);
     assert!(cold.target < 0);
     let ui = cold.up;
+    // A transport-wide allocation between bind and the first sample must
+    // not start charging the announced rate or signal a bandwidth pause.
+    let retry = first + Duration::from_millis(100);
+    e.allocate_transport(tid, retry);
+    let waiting = e.downs.get(added).unwrap();
+    assert!(waiting.awaiting_initial_rate);
+    assert!(!waiting.bw_paused);
+    assert!(!waiting.allocation_deficient);
+    assert!(!waiting.last_grant.valid());
+    assert_eq!(waiting.last_requested_bps, 0);
+    assert!(waiting.target < 0);
+    assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 2);
     let up = e.ups.get_mut(ui).unwrap();
     up.record_bitrate_bytes(0, 0, 25_000, first);
     let second = first + Duration::from_secs(1);
@@ -4662,6 +4674,7 @@ fn cooperative_bind_waits_for_media_before_charging_a_declared_rate() {
         active_up.record_bitrate_bytes(0, temporal, 25_000, first);
     }
     e.bitrate_report_timers(second);
+    assert!(!e.downs.get(added).unwrap().awaiting_initial_rate);
     assert_eq!(e.downs.get(added).unwrap().last_requested_bps, 200_000);
     assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 0);
 }
