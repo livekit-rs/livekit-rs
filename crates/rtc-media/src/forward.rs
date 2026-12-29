@@ -1068,7 +1068,7 @@ impl MediaEngine {
                         && data.rid.is_some()
                         && (h26x || matches!(data.codec_extra, str0m::format::CodecExtra::Vp8(_)))
                     {
-                        d.simulcast_switch_clock(up, spatial, data.time)
+                        d.simulcast_switch_clock(up, spatial, data.time, data.network_time)
                     } else {
                         Ok(None)
                     };

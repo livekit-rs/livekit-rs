@@ -212,6 +212,7 @@ pub(crate) struct DownTrack {
     pub alloc_temporal_cap: u8,
     pub sub_muted: bool,
     pub pub_muted: bool,
+    resume_after_pub_mute: bool,
     pub bw_paused: bool,
     stream_state: Option<StreamState>,
 
@@ -333,6 +334,7 @@ impl DownTrack {
             allocation_deficient: false,
             alloc_temporal_cap: crate::layers::MAX_TEMPORAL as u8,
             pub_muted: false,
+            resume_after_pub_mute: false,
             bw_paused: false,
             stream_state: None,
             allow_opportunistic_start: true,
@@ -713,12 +715,13 @@ impl DownTrack {
     }
 
     /// Validate the clock before frame selection mutates the active RID and picture IDs.
-    /// A resume still needs both reports, but uses the normal resume clock.
+    /// Preserve the sender clock on resume unless it stalled across the pause.
     pub(crate) fn simulcast_switch_clock(
         &self,
         up: &UpTrack,
         spatial: i32,
         input: MediaTime,
+        arrival: Instant,
     ) -> Result<Option<i64>, ()> {
         let (Some(reference), Some(last)) = (self.reference_spatial, self.last_out) else {
             return Ok(None);
@@ -738,9 +741,36 @@ impl DownTrack {
             ))
         };
         if self.current < 0 {
-            return Ok(None);
+            return Ok(mapped.and_then(|ts| self.resume_offset(input, ts, last, arrival)));
         }
         self.switch_offset(input, mapped, last).map(Some).ok_or(())
+    }
+
+    fn resume_offset(
+        &self,
+        input: MediaTime,
+        mapped: u32,
+        last: OutClock,
+        arrival: Instant,
+    ) -> Option<i64> {
+        let offset = self.reference_offset?;
+        if input.frequency() != last.freq {
+            return None;
+        }
+        let rate = i64::from(last.freq.get());
+        let gap = arrival.saturating_duration_since(last.wallclock);
+        let expected = (gap.as_nanos() * rate as u128 / 1_000_000_000) as i64;
+        let delta = mapped.wrapping_add(offset).wrapping_sub(last.numer as u32) as i32;
+        // Go processSourceSwitch allows 200 ms after publisher mute, otherwise 2 s.
+        let tolerance = if self.resume_after_pub_mute {
+            rate / 5
+        } else {
+            rate * 2
+        };
+        if expected - i64::from(delta) > tolerance {
+            return None;
+        }
+        Some(last.numer as i64 + i64::from(delta.max(1)) - input.numer() as i64)
     }
 
     fn switch_offset(&self, input: MediaTime, mapped: Option<u32>, last: OutClock) -> Option<i64> {
@@ -1415,6 +1445,7 @@ impl DownTrack {
     /// Like Go RTPStats.IsActive, real media ends startup for this sender
     /// even when a later source restart invalidates the payload-type cache.
     pub(crate) fn media_started(&mut self) {
+        self.resume_after_pub_mute = false;
         if self.is_video() {
             self.reference_offset.get_or_insert(self.ts_offset as u32);
         }
@@ -1555,6 +1586,7 @@ impl DownTrack {
             return;
         }
         self.pub_muted = muted;
+        self.resume_after_pub_mute |= muted;
         if muted {
             self.stream_state = None;
             self.stop_forwarding();
@@ -2551,6 +2583,27 @@ mod tests {
             d.wants_keyframe(),
             "actual spatial mismatch still requests synchronization"
         );
+    }
+
+    #[test]
+    fn simulcast_resume_preserves_paced_reference_until_mute_threshold() {
+        let t = Instant::now();
+        let mut d = video(t);
+        let time = |v| MediaTime::new(v, Frequency::NINETY_KHZ);
+        d.out_time(time(90_000), t);
+        d.media_started();
+        let last = d.last_out.unwrap();
+        let arrival = t + Duration::from_secs(3);
+        let offset = |d: &DownTrack, ts| d.resume_offset(time(10_000), ts, last, arrival);
+        assert_eq!(offset(&d, 180_000), Some(170_000));
+        assert_eq!(offset(&d, 179_999), None);
+        d.set_pub_muted(true, t);
+        d.set_pub_muted(false, arrival);
+        assert_eq!(offset(&d, 342_000), Some(332_000));
+        assert_eq!(offset(&d, 341_999), None);
+        assert_eq!(offset(&d, 370_000), Some(360_000));
+        d.media_started();
+        assert_eq!(offset(&d, 180_000), Some(170_000));
     }
 
     #[test]
