@@ -139,8 +139,9 @@ impl EgressGateway {
             let mut attempt = 1;
             let mut timeout = self.base_timeout;
             loop {
-                let mut call = options.clone();
-                call.timeout = timeout;
+                // The innermost retry timeout wins only in the absence of
+                // a caller override, including after an outer retry.
+                let call = options.retry_attempt(Some(timeout));
                 let prior_elapsed = outer_start.elapsed();
                 match client
                     .unary_raw_request::<_, pb::EgressInfo>(&spec, &request, call)
@@ -243,10 +244,7 @@ impl EgressGateway {
             raw: Arc::from(request.encode()),
         };
         loop {
-            let mut call = options.clone();
-            if let Some(timeout) = retry.timeout() {
-                call.timeout = timeout;
-            }
+            let call = options.retry_attempt(retry.timeout());
             match client
                 .unary_raw_request::<_, pb::EgressInfo>(spec, &raw, call)
                 .await

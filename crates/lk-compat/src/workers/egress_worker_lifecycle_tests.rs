@@ -226,6 +226,7 @@ struct FakeWorker {
     bus: Arc<LocalTransport>,
     behaviour: Mutex<StartBehaviour>,
     seen: Mutex<Vec<internal::StartEgressRequest>>,
+    budgets_ns: Mutex<Vec<i64>>,
     escape: Mutex<Vec<oneshot::Sender<()>>>,
     server: Mutex<Option<RpcServer>>,
 }
@@ -236,6 +237,7 @@ impl FakeWorker {
             bus,
             behaviour: Mutex::new(StartBehaviour::Accept),
             seen: Mutex::new(Vec::new()),
+            budgets_ns: Mutex::new(Vec::new()),
             escape: Mutex::new(Vec::new()),
             server: Mutex::new(None),
         });
@@ -259,7 +261,8 @@ impl FakeWorker {
                 self.bus.clone(),
                 spec,
                 server_limits(),
-                move |_, request: RawRequest<internal::StartEgressRequest>| {
+                move |ctx, request: RawRequest<internal::StartEgressRequest>| {
+                    owner.budgets_ns.lock().unwrap().push(ctx.expiry_ns - ctx.sent_at_ns);
                     let owner = owner.clone();
                     async move { owner.handle(request.message).await }
                 },
@@ -771,7 +774,7 @@ async fn egress_job_assign_availability_rejects_and_selects_one_worker() {
                 egress_id: "EG_assign_full".into(),
                 ..start_request("full-room")
             },
-            options(Duration::from_secs(12)),
+            options(Duration::from_secs(3)).with_request_timeout(Duration::from_secs(12)),
         )
         .await
         .expect_err("the retry budget is finite");
@@ -786,6 +789,12 @@ async fn egress_job_assign_availability_rejects_and_selects_one_worker() {
     assert!(
         attempts.iter().all(|a| a.egress_id == "EG_assign_full"),
         "retries must reuse the assigned EgressID"
+    );
+    // The first request used the worker default. The explicit timeout on
+    // the second request survives both retry interceptors on all offers.
+    assert_eq!(
+        *harness.worker.budgets_ns.lock().unwrap(),
+        [10_000_000_000, 12_000_000_000, 12_000_000_000, 12_000_000_000]
     );
     assert!(egress_recoverable(&error));
     harness.teardown().await;

@@ -141,10 +141,7 @@ impl IngressGateway {
         };
         let mut retry = GenericRetry::new(self.policy);
         loop {
-            let mut call = options.clone();
-            if let Some(timeout) = retry.timeout() {
-                call.timeout = timeout;
-            }
+            let call = options.retry_attempt(retry.timeout());
             match client.unary_raw_request::<_, Resp>(&spec, &raw, call).await {
                 Ok(response) => return WireValue::decode(&response.raw).map_err(Into::into),
                 Err(error) => {

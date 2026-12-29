@@ -273,6 +273,8 @@ impl SelectionOptions {
 #[derive(Clone, Debug)]
 pub struct CallOptions {
     pub timeout: Duration,
+    /// A nonzero WithRequestTimeout takes precedence over nested retry policies.
+    pub explicit_request_timeout: bool,
     pub deadline: Option<Instant>,
     /// Original absolute PSRPC expiry, when inherited from an accepted request.
     /// It is an upper bound, independent of wall/monotonic conversion rounding.
@@ -286,8 +288,27 @@ pub struct CallOptions {
     pub client: Option<std::sync::Arc<super::stream::ClientStreams>>,
 }
 impl CallOptions {
+    /// Use a caller-specified per-attempt timeout, distinct from the bus default.
+    /// An inherited deadline still limits the entire operation.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.explicit_request_timeout = !timeout.is_zero();
+        if self.explicit_request_timeout {
+            self.timeout = timeout;
+        }
+        self
+    }
+
+    pub(crate) fn retry_attempt(&self, timeout: Option<Duration>) -> Self {
+        let mut call = self.clone();
+        if !self.explicit_request_timeout && let Some(timeout) = timeout {
+            call.timeout = timeout;
+        }
+        call
+    }
+
     pub fn new(timeout: Duration) -> Self {
         Self {
+            explicit_request_timeout: false,
             timeout,
             deadline: None,
             expiry_ns: None,
