@@ -37,6 +37,11 @@ pub(crate) fn loss_weight(mime: &str) -> f64 {
 
 pub(crate) struct Scorer {
     weight: f64,
+    rates: Box<[u32; 250]>,
+    readings: u64,
+    mode: usize,
+    mode_at: Option<Instant>,
+    window_end: Option<Instant>,
     score: f64,
     // current window
     packets: u64,
@@ -55,6 +60,11 @@ impl Scorer {
     pub(crate) fn new(mime: &str) -> Self {
         Self {
             weight: loss_weight(mime),
+            rates: Box::new([0; 250]),
+            readings: 0,
+            mode: 0,
+            mode_at: None,
+            window_end: None,
             score: MAX_SCORE,
             packets: 0,
             lost: 0.0,
@@ -112,12 +122,48 @@ impl Scorer {
         }
     }
 
+    // Go getAdjustedPacketLossWeight: learn the usual active rate without
+    // letting long DTX or static screen-share periods replace it.
+    fn adjusted_weight(&mut self, packets: u64, duration: Duration, now: Instant) -> f64 {
+        if duration.is_zero() {
+            return self.weight;
+        }
+        let pps = packets as f64 / duration.as_secs_f64();
+        let overflow = self.rates.len() - 1;
+        let bin = ((pps / 2.0).round() as usize).min(overflow);
+        self.rates[bin] += 1;
+        self.readings += 1;
+        if self.readings > 10
+            && self
+                .mode_at
+                .is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(120))
+        {
+            let mut best = 0;
+            for (index, count) in self.rates.iter_mut().enumerate() {
+                if index >= 5 && *count > best {
+                    best = *count;
+                    self.mode = index;
+                }
+                *count >>= 1;
+            }
+            self.mode_at = Some(now);
+        }
+        if self.mode == 0 || self.mode == overflow {
+            return self.weight;
+        }
+        self.weight * (pps / (self.mode as f64 * 2.0)).min(1.0).sqrt()
+    }
+
     /// Close the window and update the score.
     pub(crate) fn update(&mut self, now: Instant) -> f64 {
         // No stats event for this window means the transport has no stream to measure, which is not
         // a measurement of silence: fixed Go returns the current score untouched when the delta
         // provider has no streams (connectionstats.go:290-294), and str0m emits nothing for a stream
         // that has never carried a byte. A track whose RTP never arrives must not read as LOST.
+        let duration = self
+            .window_end
+            .replace(now)
+            .map_or(QUALITY_WINDOW, |at| now.saturating_duration_since(at));
         if !self.sampled {
             return self.score;
         }
@@ -133,6 +179,7 @@ impl Scorer {
             self.score = MIN_SCORE;
             return self.score;
         }
+        let weight = self.adjusted_weight(packets, duration, now);
         if packets == 0 {
             // scorer.go:417-424: LOST needs a report that went stale, so the absence of any RTCP
             // sighting is the dry case.
@@ -143,7 +190,7 @@ impl Scorer {
             return self.score;
         }
         let loss_pct = lost * 100.0 / packets as f64;
-        let packet_score = (MAX_SCORE - loss_pct * self.weight).max(0.0);
+        let packet_score = (MAX_SCORE - loss_pct * weight).max(0.0);
         let layer_score = if dist_n > 0 {
             (MAX_SCORE - (dist_sum / dist_n as f64) * DISTANCE_WEIGHT).clamp(0.0, MAX_SCORE)
         } else {
@@ -212,6 +259,30 @@ mod tests {
         s.add_sample(1000, Some(0.0), t0);
         let w = s.update(t0);
         assert!((w - (0.4 * 100.0 + 0.6 * v)).abs() < 1e-6, "{w}");
+    }
+
+    #[test]
+    fn static_share_loss_uses_active_rate_even_after_long_silence() {
+        let mut s = Scorer::new("video/VP8");
+        let t = Instant::now();
+        for i in 0..11 {
+            let now = t + i * QUALITY_WINDOW;
+            s.add_sample(200, Some(0.0), now);
+            s.update(now);
+        }
+        // 10 pps vs 40 pps halves the penalty for 5% loss.
+        let now = t + 11 * QUALITY_WINDOW;
+        s.add_sample(50, Some(0.05), now);
+        assert!((s.update(now) - 80.0).abs() < 0.001);
+        for i in 12..120 {
+            let now = t + i * QUALITY_WINDOW;
+            s.add_sample(0, None, now);
+            s.update(now);
+        }
+        assert_eq!(
+            s.adjusted_weight(50, QUALITY_WINDOW, t + 120 * QUALITY_WINDOW),
+            5.0
+        );
     }
 
     #[test]
