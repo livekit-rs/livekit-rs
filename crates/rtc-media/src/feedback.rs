@@ -683,10 +683,13 @@ impl Feedback {
         }
         if let Some(outcome) = self.policy.finalize(now) {
             tracing::debug!(transport=self.transport.as_deref(), outcome=?outcome,"remote probe receiver policy settled");
-            if outcome.signal == ProbeSignal::Congesting {
-                self.counters.failures += 1;
-            } else {
-                self.counters.successes += 1;
+            // Count only feedback-confirmed probes as successful, as in send-side mode.
+            // Go still lets an inconclusive probe raise allocator capacity after a reset.
+            match outcome.signal {
+                ProbeSignal::NotCongesting => self.counters.successes += 1,
+                ProbeSignal::Inconclusive | ProbeSignal::Congesting => self.counters.failures += 1,
+            }
+            if outcome.signal != ProbeSignal::Congesting {
                 self.committed = self.committed.max(outcome.capacity);
             }
             self.active = None;
@@ -1208,8 +1211,8 @@ mod tests {
                 f.counters.successes,
                 f.counters.failures
             ),
-            (1, 1, 0),
-            "a non-congesting settlement is one success, and only one"
+            (1, 0, 1),
+            "no probe feedback arrived, so the settlement cannot confirm capacity"
         );
         assert_eq!(f.counters.paused_resets, 0);
     }

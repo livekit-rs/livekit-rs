@@ -75,15 +75,19 @@ test('a climb with no paired probe completion fails P1 instead of reading as an 
     wallAtMs: wall, restoreAtMs: restore, deadlines: {}, observed,
     records: { commits, grants, completions: [completion] } });
   // 15s after the rise is outside the pairing window: the gauge moved with no probe to explain it.
-  const out = path({ atMs: restore + 20000, probeId: 7, capacityBps: 60000, client: 0 });
+  const out = path({ atMs: restore + 20000, probeId: 7, capacityBps: 60000, client: 0, signal: 'NotCongesting' });
   assert.equal(out.status, 'FAIL');
   assert.equal(out.breakPoint, STAGES[0]);
   assert.equal(out.reason, 'COMPLETION-NOT-PAIRED-TO-RISE');
   assert.equal(out.stages[STAGES[0]].completionsAfterRestore, 1);
   assert.equal(out.stages[STAGES[0]].postRestoreRises, 1);
   assert.equal(out.stages[STAGES[0]].ok, false);
+  for (const signal of ['Inconclusive', 'Congesting', 'INCONCLUSIVE', 'CONGESTING', undefined]) {
+    const row = path({ atMs: restore + 3000, probeId: 7, capacityBps: 60000, client: 0, signal });
+    assert.equal(row.stages[STAGES[0]].ok, false);
+  }
   // The same rise 2s after a completion that names it closes the stage.
-  assert.equal(path({ atMs: restore + 3000, probeId: 7, capacityBps: 60000, client: 0 }).stages[STAGES[0]].ok, true);
+  assert.equal(path({ atMs: restore + 3000, probeId: 7, capacityBps: 60000, client: 0, signal: 'NotCongesting' }).stages[STAGES[0]].ok, true);
 });
 
 test('a read that begins at the restore instant is not credited with seeing the wall', () => {
@@ -94,7 +98,7 @@ test('a read that begins at the restore instant is not credited with seeing the 
   const out = evaluatePath({ client: 0, baseline: { layerWidths: [318, 635, 960], widthPre: 960 }, wallAtMs: wall,
     restoreAtMs: restore, deadlines: {}, observed: ticks,
     records: { commits: [{ client: 0, atMs: restore + 5000, committedBps: 60000 }], grants: [],
-      completions: [{ atMs: restore + 3000, probeId: 7, capacityBps: 60000, client: 0 }] } });
+      completions: [{ atMs: restore + 3000, probeId: 7, capacityBps: 60000, client: 0, signal: 'NotCongesting' }] } });
   assert.equal(out.status, 'INSUFFICIENT');
   assert.match(out.reason, /allocation-records-unbound-to-this-path/);
   const withGrants = evaluatePath({ client: 0, baseline: { layerWidths: [318, 635, 960], widthPre: 960 },
@@ -102,7 +106,7 @@ test('a read that begins at the restore instant is not credited with seeing the 
     records: { commits: [{ client: 0, atMs: restore + 5000, committedBps: 60000 }],
       grants: [{ client: 0, atMs: wall - 8000, rank: 2, deficient: false, costBps: 1800000 },
         { client: 0, atMs: restore + 5000, rank: 2, deficient: false, capacityBps: 60000 }],
-      completions: [{ atMs: restore + 3000, probeId: 7, capacityBps: 60000, client: 0 }] } });
+      completions: [{ atMs: restore + 3000, probeId: 7, capacityBps: 60000, client: 0, signal: 'NotCongesting' }] } });
   // Nothing was observed while the wire was down, so no stage of this "chain" carries recovery evidence.
   assert.equal(withGrants.stages[STAGES[0]].probative, false);
   assert.equal(withGrants.stages[STAGES[1]].probative, false);
@@ -689,4 +693,6 @@ test('Go publisher probes describe downlink only on the same single-PC RTC sessi
   const records = tracker.ingest([cut, probe('PA_other'), probe('PA_0', 'CONGESTING'), probe()]);
   assert.deepEqual(records.completions.map(row => row.client), [null, null, 0, 0]);
   assert.deepEqual(records.commits.map(row => row.committedBps), [200000, 900000]);
+  tracker.ingest([cut, probe('PA_0', 'INCONCLUSIVE')]);
+  assert.deepEqual(records.commits.slice(-2).map(row => row.committedBps), [200000, 900000]);
 });

@@ -134,8 +134,10 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
           participant: record.participant });
       }
       if (!session || !downlink || client === null || !Number.isSafeInteger(capacity) || capacity < 0) continue;
-      // Mirror Go's allocator. A successful probe can raise an established capacity only.
-      if (message !== GO_CUT && !(record.probeSignal === 'NOT_CONGESTING' && capacity > session.capacity)) continue;
+      // Go can adopt a reset estimate even when the probe was inconclusive.
+      // Record that capacity change without treating it as proof of recovery.
+      if (message !== GO_CUT && !(['NOT_CONGESTING', 'INCONCLUSIVE'].includes(record.probeSignal)
+          && capacity > session.capacity)) continue;
       session.capacity = capacity;
       commits.push({ atMs, engine, client, sessionKey, transport: record.transport, committedBps: capacity });
       continue;
@@ -422,7 +424,8 @@ export function evaluatePath({ client, baseline, measured = null, wallAtMs, rest
     if (row.sessionKey && prev.sessionKey !== row.sessionKey) continue;
     if (row.atMs <= restoreAtMs || !(row.committedBps > prev.committedBps * 1.05)) continue;
     if (floor !== null && !(row.committedBps > floor)) continue;
-    const near = each => (!row.sessionKey || (each.sessionKey === row.sessionKey && each.signal === 'NOT_CONGESTING'))
+    const near = each => (each.signal === 'NotCongesting' || each.signal === 'NOT_CONGESTING')
+      && (!row.sessionKey || each.sessionKey === row.sessionKey)
       && each.atMs <= row.atMs && row.atMs - each.atMs <= 6000
       && (row.transport == null || (row.transport === each.transport && each.capacityBps === row.committedBps));
     const bound = pathDone.find(each => near(each) && uniqueBindingOf(each) !== null);
