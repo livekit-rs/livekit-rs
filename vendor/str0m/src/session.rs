@@ -1653,6 +1653,9 @@ impl Session {
             Vec::new()
         };
 
+        // DownTrack.handleRTCP publishes NACK counts after processing the
+        // entire compound datagram. Keep retransmission scheduling immediate.
+        let mut deferred_nacks = Vec::new();
         for fb in RtcpFb::from_rtcp(self.feedback_rx.drain(..), self.require_fir_media_ssrc) {
             if self.remote_feedback_enabled
                 && let RtcpFb::Remb(report) = fb
@@ -1729,7 +1732,11 @@ impl Session {
                         .iter()
                         .map(|entry| 1 + entry.blp.count_ones() as u64)
                         .sum::<u64>();
-                    stream.playout_nack(count);
+                    if receiver_reports.is_empty() {
+                        stream.playout_nack(count);
+                    } else {
+                        deferred_nacks.push((stream.ssrc(), count));
+                    }
                     self.node_traffic.nacks_received =
                         self.node_traffic.nacks_received.saturating_add(count);
                 }
@@ -1789,6 +1796,12 @@ impl Session {
                 }
             }
             self.receiver_report_loss.extend(report_losses);
+        }
+
+        for (ssrc, count) in deferred_nacks {
+            if let Some(stream) = self.streams.stream_tx(&ssrc) {
+                stream.playout_nack(count);
+            }
         }
 
         // DownTrack.handleRTCP reports at most one final changed RTT per
@@ -4565,27 +4578,50 @@ mod tests {
             (source, 1, 101, 125)
         );
         assert_eq!(first.received_at, at);
-        // The authenticated RR acknowledged sequence 100, even with zero jitter.
-        {
+        let send = |session: &mut Session, seq: u64, now: Instant| {
             let stream = session.streams.stream_tx(&101.into()).unwrap();
-            stream.write_rtp(RtpWrite::new(pt, 101.into(), 6000, at, vec![0x10, 0, 1])
-                .ext_vals(ExtensionValues {
-                    play_delay_min: Some(MediaTime::from_millis(100)),
-                    play_delay_max: Some(MediaTime::from_millis(200)),
-                    ..Default::default()
-                }));
-            stream.handle_timeout(at, || (&media, &codec_config));
+            stream.write_rtp(
+                RtpWrite::new(pt, seq.into(), seq as u32 * 3000, now, vec![0x10, 0, 1])
+                    .ext_vals(ExtensionValues {
+                        play_delay_min: Some(MediaTime::from_millis(100)),
+                        play_delay_max: Some(MediaTime::from_millis(200)),
+                        ..Default::default()
+                    }),
+            );
+            stream.handle_timeout(now, || (&media, &codec_config));
             let mut wire = Vec::new();
-            let packet = stream.poll_packet(at, &ExtensionMap::empty(), None, &params, &mut wire).unwrap();
-            assert!(packet.header.ext_vals.play_delay_min.is_none());
-            assert!(packet.header.ext_vals.play_delay_max.is_none());
-        }
+            let packet = stream
+                .poll_packet(now, &ExtensionMap::empty(), None, &params, &mut wire)
+                .unwrap();
+            let ext = &packet.header.ext_vals;
+            (ext.play_delay_min, ext.play_delay_max)
+        };
+        assert_eq!(send(&mut session, 101, at), (None, None));
+
+        // A compound RR + NACK requests two missing packets (98 and 99).
+        // Go updates the NACK counter only after handling every RR in the datagram.
+        let mut compound = vec![0u8; 48];
+        compound[..4].copy_from_slice(&[0x81, 201, 0, 7]);
+        compound[4..8].copy_from_slice(&999u32.to_be_bytes());
+        compound[8..12].copy_from_slice(&101u32.to_be_bytes());
+        compound[16..20].copy_from_slice(&100u32.to_be_bytes());
+        compound[32..36].copy_from_slice(&[0x81, 205, 0, 3]);
+        compound[36..40].copy_from_slice(&999u32.to_be_bytes());
+        compound[40..44].copy_from_slice(&101u32.to_be_bytes());
+        compound[44..].copy_from_slice(&[0, 98, 0, 1]);
+        let encrypted = peer.protect_rtcp(&compound);
+        session.handle_rtcp_receive(at, &encrypted);
+        assert_eq!(send(&mut session, 102, at), (None, None));
         // DLSR0 is legal in original GetRttMs; neither the old native helper's
         // rejection nor its 70ms NACK fallback may leak into this producer.
         let at = start + Duration::from_millis(500);
         report(&mut session, &mut peer, at, 101, lsr, 0, false);
         let second = session.receiver_report_rtt.pop_front().unwrap();
         assert_eq!((second.sequence, second.rtt_ms), (2, 500));
+        assert_eq!(
+            send(&mut session, 103, at),
+            (Some(MediaTime::from_millis(140)), Some(MediaTime::from_millis(200)))
+        );
         report(&mut session, &mut peer, at, 101, lsr, 0, false);
         assert!(
             session.receiver_report_rtt.is_empty(),
