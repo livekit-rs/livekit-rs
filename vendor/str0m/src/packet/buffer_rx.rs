@@ -726,32 +726,41 @@ impl DepacketizingBuffer {
         let mut meta = Vec::with_capacity(stop - start + 1);
         let mut logical_rtp_bytes = 0usize;
 
+        let mut vp8_head: Option<crate::media::Vp8Forwarding> = None;
         let mut fragments = (start != stop && matches!(self.depack, CodecDepacketizer::Vp8(_)))
             .then(|| Vec::with_capacity(stop - start + 1));
         for entry in self.queue.range_mut(start..=stop) {
             self.depack
                 .depacketize(entry.remaining(), &mut data, &mut codec_extra)?;
-            if let (Some(parts), Some(&descriptor)) = (&mut fragments, entry.remaining().first()) {
-                parts.push((data.len(), descriptor));
-            }
             logical_rtp_bytes = logical_rtp_bytes.saturating_add(entry.logical_rtp_bytes);
             let mut packet_meta = entry.meta.clone();
             // Read the descriptor state just parsed for this packet, before
             // the next packet can replace it or the frame merges layers.
-            if meta.is_empty() {
-                if let CodecDepacketizer::Vp8(vp8) = &self.depack {
-                    packet_meta
-                        .header
-                        .ext_vals
-                        .user_values
-                        .set(crate::media::Vp8Forwarding {
-                            discardable: vp8.n != 0,
-                            picture_id: (vp8.i != 0)
-                                .then_some(vp8.extended_pid.unwrap_or_default() as u16 & 0x7fff),
-                            tl0: (vp8.l != 0).then_some(vp8.tl0_pic_idx),
-                            temporal: (vp8.t != 0).then_some((vp8.tid, vp8.y != 0)),
-                            key_index: (vp8.k != 0).then_some(vp8.key_idx),
-                        });
+            if let CodecDepacketizer::Vp8(vp8) = &self.depack {
+                let hint = crate::media::Vp8Forwarding {
+                    discardable: vp8.n != 0,
+                    picture_id: (vp8.i != 0)
+                        .then_some(vp8.extended_pid.unwrap_or_default() as u16 & 0x7fff),
+                    tl0: (vp8.l != 0).then_some(vp8.tl0_pic_idx),
+                    temporal: (vp8.t != 0).then_some((vp8.tid, vp8.y != 0)),
+                    key_index: (vp8.k != 0).then_some(vp8.key_idx),
+                };
+                // Translate each counter once per picture, even if its first
+                // occurrence is on a later packet. Presence stays per packet.
+                if let Some(head) = &mut vp8_head {
+                    head.picture_id = head.picture_id.or(hint.picture_id);
+                    head.tl0 = head.tl0.or(hint.tl0);
+                    head.key_index = head.key_index.or(hint.key_index);
+                } else {
+                    vp8_head = Some(hint);
+                }
+                if let (Some(parts), Some(&descriptor)) = (&mut fragments, entry.remaining().first()) {
+                    parts.push(crate::media::Vp8Fragment {
+                        end: data.len(),
+                        descriptor,
+                        fields: (vp8.i << 7) | (vp8.l << 6) | (vp8.t << 5) | (vp8.k << 4),
+                        temporal: hint.temporal,
+                    });
                 }
             }
             if let CodecDepacketizer::Vp9(vp9) = &self.depack {
@@ -799,6 +808,9 @@ impl DepacketizingBuffer {
                 }
             }
             meta.push(packet_meta);
+        }
+        if let (Some(head), Some(first)) = (vp8_head, meta.first_mut()) {
+            first.header.ext_vals.user_values.set(head);
         }
         if let (Some(parts), Some(last)) = (fragments, meta.last_mut()) {
             last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into()));
@@ -2598,6 +2610,14 @@ mod keyframe_skip_boundaries {
         assert_eq!(hint.tl0, Some(9));
         assert_eq!(hint.temporal, Some((0, true)));
         assert_eq!(hint.key_index, Some(1));
+        let mut rewritten = *hint;
+        rewritten.picture_id = Some(130);
+        let packets = crate::packet::Vp8Packetizer::default()
+            .packetize_forwarding(1200, &frame.data, rewritten,
+                ext.user_values.get::<crate::media::Vp8Fragments>())
+            .unwrap();
+        assert_eq!(packets[0], [0xb0, 0xf0, 0x80, 130, 9, 0x21, 0, 1]);
+        assert_eq!(packets[1], VP8_CONT);
     }
 
     /// A gap followed by an inter frame waiting for retransmission.

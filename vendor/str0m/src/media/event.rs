@@ -231,7 +231,15 @@ pub struct ForwardingPacket {
 
 /// Original VP8 fragment end offsets and descriptor bytes shared by subscribers.
 #[derive(Clone, Debug)]
-pub struct Vp8Fragments(pub(crate) std::sync::Arc<[(usize, u8)]>);
+pub struct Vp8Fragments(pub(crate) std::sync::Arc<[Vp8Fragment]>);
+
+#[derive(Clone, Debug)]
+pub(crate) struct Vp8Fragment {
+    pub end: usize,
+    pub descriptor: u8,
+    pub fields: u8,
+    pub temporal: Option<(u8, bool)>,
+}
 
 /// VP8 payload descriptor fields carried from the first input packet to
 /// the outgoing frame. Absent extensions stay absent, including TID zero
