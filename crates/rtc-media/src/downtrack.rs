@@ -510,9 +510,11 @@ impl DownTrack {
     pub(crate) fn refresh_target(&mut self, available: [bool; 3], configured: [bool; 3]) -> bool {
         let max = self.effective_max();
         let t = if self.is_video() {
-            // AllocateOptimal keeps the locked layer on a dry feed. A
-            // configured but silent higher RID is not a switch request.
-            if (0..=max).contains(&self.current)
+            // AllocateOptimal keeps the current receiver when no RID is
+            // available, including an overshoot above subscriber preference.
+            // A pause or an explicit bandwidth cap still takes precedence.
+            if max >= 0
+                && (0..=self.alloc_cap.min(MAX_SPATIAL)).contains(&self.current)
                 && configured[self.current as usize]
                 && !(0..3).any(|i| configured[i] && available[i])
             {
@@ -2260,6 +2262,41 @@ mod tests {
             let next = d.out_original_packet_time(low, now, false);
             assert_eq!(next.numer(), 1_003_001);
         }
+    }
+
+    #[test]
+    fn dry_feed_respects_a_bandwidth_downgrade() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 2;
+        d.refresh_target([true; 3], [true; 3]);
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: true });
+        d.alloc_cap = 0;
+        assert!(d.refresh_target([false; 3], [true; 3]));
+        assert_eq!(d.target, 0);
+        assert!(d.wants_keyframe());
+    }
+
+    #[test]
+    fn dry_feed_retains_overshoot_until_lower_rid_returns() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 1;
+        let configured = [true; 3];
+        d.refresh_target([false, false, true], configured);
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: true });
+        assert!(!d.refresh_target([false; 3], configured));
+        assert_eq!((d.current, d.target), (2, 2));
+        assert!(!d.wants_keyframe());
+        assert_eq!(d.on_frame(2, false, now), Forward::Send { resumed: false });
+        assert!(d.refresh_target([false, true, false], configured));
+        assert!(d.wants_keyframe());
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
+        assert_eq!((d.current, d.target), (1, 1));
+        assert!(!d.wants_keyframe());
+        d.alloc_cap = INVALID_SPATIAL;
+        assert!(d.refresh_target([false; 3], configured));
+        assert_eq!(d.current, INVALID_SPATIAL);
     }
 
     #[test]
