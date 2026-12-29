@@ -417,7 +417,7 @@ impl MediaEngine {
             let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
                 continue;
             };
-            if source_changed && down.one_dd.source.is_some() {
+            if (source_changed || resumed) && down.one_dd.source.is_some() {
                 let mapped = if incomplete {
                     None
                 } else {
@@ -438,7 +438,9 @@ impl MediaEngine {
                         ))
                     }
                 };
-                if !down.rebase_one_dd_clock(packet.time, mapped) {
+                if resumed {
+                    down.resume_packet_clock(packet.time, mapped, packet.timestamp);
+                } else if !down.rebase_one_dd_clock(packet.time, mapped) {
                     continue;
                 }
             }

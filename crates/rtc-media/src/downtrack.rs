@@ -694,6 +694,25 @@ impl DownTrack {
         (layer == current).then_some(layer)
     }
 
+    /// A paused receiver can return on the same SSRC or a different RID.
+    /// A stale reference must fall back to elapsed time, never reject the resume.
+    pub(crate) fn resume_packet_clock(
+        &mut self,
+        input: MediaTime,
+        mapped: Option<u32>,
+        arrival: Instant,
+    ) {
+        let offset = self
+            .last_out
+            .zip(mapped)
+            .and_then(|(last, ts)| self.resume_offset(input, ts, last, arrival));
+        if let Some(offset) = offset {
+            self.commit_switch_clock(offset);
+        } else {
+            self.resync = true;
+        }
+    }
+
     pub(crate) fn rebase_one_dd_clock(&mut self, input: MediaTime, mapped: Option<u32>) -> bool {
         // The synthetic clock has no upstream sender report to map yet.
         if self.startup_origin.is_some() {
@@ -2582,6 +2601,31 @@ mod tests {
         assert!(
             d.wants_keyframe(),
             "actual spatial mismatch still requests synchronization"
+        );
+    }
+
+    #[test]
+    fn packet_resume_maps_new_rid_across_wrap_and_recovers_from_stalled_clock() {
+        let now = Instant::now();
+        let mut d = video(now);
+        let time = |ticks| MediaTime::new(ticks, Frequency::NINETY_KHZ);
+        let base = (1u64 << 32) - 9000;
+        d.out_time(time(base), now);
+        d.media_started();
+        d.stop_forwarding();
+        let next = now + Duration::from_millis(300);
+        d.resume_packet_clock(time(500), Some(9000), next);
+        assert_eq!(
+            d.out_original_packet_time(time(500), next, false).numer(),
+            base + 18000
+        );
+        d.media_started();
+        d.stop_forwarding();
+        let later = next + Duration::from_secs(3);
+        d.resume_packet_clock(time(600), Some(9100), later);
+        assert_eq!(
+            d.out_original_packet_time(time(600), later, false).numer(),
+            base + 288000
         );
     }
 

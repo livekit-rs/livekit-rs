@@ -533,6 +533,13 @@ impl MediaEngine {
                     d.av1_packet_sequences
                         .reset(*packet.seq_no, *stream.next_seq_no());
                 }
+                if selected && !was_active && !up.one_dd_incomplete_sr() {
+                    d.resume_packet_clock(
+                        packet.time,
+                        Some(packet.header.timestamp),
+                        packet.timestamp,
+                    );
+                }
                 let late = d.av1_packet_sequences.is_late(*packet.seq_no);
                 let Some(slot) = d.av1_packet_sequences.translate(*packet.seq_no, selected) else {
                     continue;
