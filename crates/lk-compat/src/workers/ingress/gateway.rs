@@ -384,7 +384,8 @@ impl IngressGateway {
                 if status == 3 {
                     info.message.state.as_mut().unwrap().status = 0;
                     let update = internal::UpdateIngressStateRequest {
-                        ingress_id: info.message.ingress_id.clone(),
+                        // Reset the same state key used by LoadIngress.
+                        ingress_id: request.message.ingress_id.clone(),
                         state: info.message.state.clone(),
                     };
                     let mut update = WireValue::from_message(update);
@@ -940,6 +941,47 @@ mod tests {
             },
             RpcPolicy::default(),
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+    async fn error_reset_uses_the_requested_ingress_state_key() {
+        use prost::Message;
+        let (store, mut redis) = owned_store(12).await;
+        let info = pb::IngressInfo {
+            ingress_id: "IN_record".into(),
+            stream_key: "SK_record".into(),
+            reusable: true,
+            input_type: 1,
+            room_name: "room".into(),
+            participant_identity: "participant".into(),
+            ..Default::default()
+        };
+        store.store_ingress(&info).await.unwrap();
+        let id = "IN_lookup";
+        redis::cmd("HSET")
+            .arg("ingress")
+            .arg(id)
+            .arg(info.encode_to_vec())
+            .query_async::<()>(&mut redis)
+            .await
+            .unwrap();
+        for (key, status) in [(id, 3), ("IN_record", 2)] {
+            let state = pb::IngressState { status, ..Default::default() };
+            store.update_ingress_state(key, &state).await.unwrap();
+        }
+        let node = node_with(Some(store.clone()), Some(local_client()));
+        node.update(
+            Some(&admin()),
+            update_request_for(id, "room"),
+            CallOptions::new(std::time::Duration::from_secs(3)),
+        )
+        .await
+        .unwrap();
+        for (key, status) in [(id, 0), ("IN_record", 2)] {
+            let stored = store.load_ingress(key).await.unwrap();
+            assert_eq!(stored.state.unwrap().status, status, "{key}");
+        }
     }
 
     #[tokio::test]
