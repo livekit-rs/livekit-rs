@@ -171,7 +171,8 @@ pub struct WebhookNotifier {
     inner: Arc<Inner>,
 }
 
-/// Only HTTP and verified HTTPS endpoints are accepted.
+/// Optional preflight for a single receiver. The notifier itself checks each
+/// destination at delivery time so one invalid URL cannot block other queues.
 pub fn validate_url(url: &str) -> Result<(), WebhookError> {
     let parsed = reqwest::Url::parse(url).map_err(|e| WebhookError::InvalidUrl {
         url: url.to_string(),
@@ -198,8 +199,8 @@ impl WebhookNotifier {
         )
     }
 
-    /// Fails like upstream startup when URLs are configured without a known
-    /// `api_key`, and for URLs this build cannot reach.
+    /// Check signing and dial policy at startup. Like Go NewDefaultNotifier,
+    /// leave receiver URL errors to the individual delivery attempt.
     pub fn new(
         config: &WebhookConfig,
         keys: Arc<KeyStore>,
@@ -209,9 +210,6 @@ impl WebhookNotifier {
         if !config.urls.is_empty() {
             if config.api_key.is_empty() || keys.secret(&config.api_key).is_none() {
                 return Err(WebhookError::MissingApiKey);
-            }
-            for url in &config.urls {
-                validate_url(url)?;
             }
             runtime =
                 Some(tokio::runtime::Handle::try_current().map_err(|_| WebhookError::NoRuntime)?);
@@ -782,7 +780,7 @@ mod tests {
             Err(WebhookError::MissingApiKey)
         ));
         assert!(WebhookNotifier::new(&cfg(&["https://x/"], "key"), keys(), false).is_ok());
-        assert!(WebhookNotifier::new(&cfg(&["ftp://x/"], "key"), keys(), false).is_err());
+        assert!(validate_url("ftp://x/").is_err());
         assert!(
             WebhookNotifier::new(&cfg(&["http://127.0.0.1:1/hook"], "key"), keys(), false).is_ok()
         );
@@ -975,6 +973,28 @@ mod extra_tests {
             ..Default::default()
         }
     }
+    #[tokio::test]
+    async fn invalid_static_receiver_does_not_block_signed_recording_events_or_drain() {
+        let mut receiver = server().await;
+        let urls = vec![
+            "ftp://127.0.0.1/disabled".into(),
+            "http://[bad".into(),
+            format!("{}/valid", receiver.url),
+        ];
+        let n = WebhookNotifier::new(&config(urls, "key"), keys(), false).unwrap();
+        for name in ["egress_started", "egress_ended"] {
+            n.notify_webhook_with_extras(event(name), &[]).unwrap();
+        }
+        n.stop(true).await;
+        assert_eq!(n.delivered_count(), 2);
+        assert_eq!(n.dropped_count(), 4);
+        for name in ["egress_started", "egress_ended"] {
+            let received = receiver.rx.try_recv().unwrap();
+            assert_eq!(received.path, "/valid");
+            assert_eq!(verify(&received, "key", "secret")["event"], name);
+        }
+    }
+
     fn verify(capture: &Captured, issuer: &str, secret: &str) -> serde_json::Value {
         use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
         let token = capture

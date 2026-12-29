@@ -134,6 +134,11 @@ async fn deliver_impl(
     if let Err(reason) = rtc_tls::http::validate_url_encoding(url) {
         return DeliveryOutcome::Failed(reason.into());
     }
+    // Invalid schemes cannot reach the dialer. In particular a literal host
+    // on an unsupported scheme must not turn into a retryable guard refusal.
+    if let Err(super::WebhookError::InvalidUrl { reason, .. }) = super::validate_url(url) {
+        return DeliveryOutcome::Failed(reason);
+    }
     for attempt in 0..=RETRY_MAX {
         let result: Result<(u16, HeaderMap), (String, bool)> = match guard.refuse_literal(url) {
             // A destination the policy refuses is a failed dial, which is the class of error the
