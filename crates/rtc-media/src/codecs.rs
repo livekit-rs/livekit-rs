@@ -40,22 +40,21 @@ struct Enabled<'a>(&'a [CodecSpec]);
 
 impl Enabled<'_> {
     fn mime(&self, mime: &str) -> bool {
-        self.0
-            .iter()
-            .any(|c| c.mime.eq_ignore_ascii_case(mime) && c.fmtp_line.trim().is_empty())
+        self.matches(mime, "", false)
     }
 
-    /// Strict H264 entries: enabled only when the config lists this exact
-    /// profile-level-id + packetization-mode.
-    fn h264_exact(&self, profile_level_id: u32, packetization_mode: u8) -> bool {
+    fn matches(&self, mime: &str, fmtp: &str, strict: bool) -> bool {
         self.0.iter().any(|c| {
-            if !c.mime.eq_ignore_ascii_case("video/h264") || c.fmtp_line.trim().is_empty() {
-                return false;
-            }
-            let f = FormatParams::parse_line(&c.fmtp_line);
-            f.profile_level_id == Some(profile_level_id)
-                && f.packetization_mode.unwrap_or(0) == packetization_mode
+            c.mime.eq_ignore_ascii_case(mime)
+                && ((!strict && c.fmtp_line.is_empty()) || c.fmtp_line.eq_ignore_ascii_case(fmtp))
         })
+    }
+
+    fn h264(&self, profile: u32, mode: u8, strict: bool) -> bool {
+        let fmtp = format!(
+            "level-asymmetry-allowed=1;packetization-mode={mode};profile-level-id={profile:06x}"
+        );
+        self.matches("video/h264", &fmtp, strict)
     }
 }
 
@@ -78,11 +77,11 @@ pub(crate) fn configure_codecs(
     let mut cfg = cfg.clear_codecs();
 
     // ---- audio ----
-    let opus = en.mime("audio/opus");
+    let opus = en.matches("audio/opus", "minptime=10;useinbandfec=1", false);
     // Source mediaengine.go registers configured RED with Opus for every role.
     // SupportsAudioRED changes per-track Opus NACK in transport.go, not SDP registration.
     // The sticky NACK consumer is applied when attach_down configures a sender.
-    let red = opus && en.mime("audio/red");
+    let red = opus && en.matches("audio/red", "111/111", false);
     if opus {
         // PT 111, fmtp minptime=10;useinbandfec=1, RED PT 63 with fmtp 111/111.
         cfg = cfg.enable_opus(true, red);
@@ -116,24 +115,27 @@ pub(crate) fn configure_codecs(
                 FormatParams::default(),
             );
         }
-        if en.mime("video/vp9") {
-            let p0 = FormatParams {
-                profile_id: Some(0),
-                ..Default::default()
-            };
-            let p1 = FormatParams {
-                profile_id: Some(1),
-                ..Default::default()
-            };
-            cc.add_config(pt(98), r(99), Codec::Vp9, Frequency::NINETY_KHZ, None, p0);
-            cc.add_config(pt(100), r(101), Codec::Vp9, Frequency::NINETY_KHZ, None, p1);
+        for (p, profile, fmtp) in [(98, 0, "profile-id=0"), (100, 1, "profile-id=1")] {
+            if en.matches("video/vp9", fmtp, false) {
+                cc.add_config(
+                    pt(p),
+                    r(p + 1),
+                    Codec::Vp9,
+                    Frequency::NINETY_KHZ,
+                    None,
+                    FormatParams {
+                        profile_id: Some(profile),
+                        ..Default::default()
+                    },
+                );
+            }
         }
-        if en.mime("video/h264") {
-            cc.add_h264(pt(125), r(126), false, 0x42e01f);
-            cc.add_h264(pt(108), r(109), true, 0x42e01f);
-            // H264 High is filtered out on the subscriber PC (transport.go:348-355).
-            if role != PcRole::Subscriber {
-                cc.add_h264(pt(123), r(124), true, 0x640032);
+        for (p, mode, profile) in [(125, 0, 0x42e01f), (108, 1, 0x42e01f), (123, 1, 0x640032)] {
+            if role == PcRole::Subscriber && profile == 0x640032 {
+                continue;
+            }
+            if en.h264(profile, mode, false) {
+                cc.add_h264(pt(p), r(p + 1), mode == 1, profile);
             }
         }
         // Strict-fmtp H264 entries, off unless listed with that exact fmtp.
@@ -143,7 +145,7 @@ pub(crate) fn configure_codecs(
             (39, 40, 0, 0x4d001f),
             (106, 107, 1, 0x4d001f),
         ] {
-            if en.h264_exact(plid, pm) {
+            if en.h264(plid, pm, true) {
                 cc.add_h264(pt(p), r(rp), pm == 1, plid);
             }
         }
@@ -315,6 +317,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_room_fmtp_selects_only_matching_payloads() {
+        let enabled = [
+            spec("audio/opus", "minptime=10;useinbandfec=1"),
+            spec("audio/red", "111/111"),
+            spec("video/VP9", "profile-id=1"),
+            spec(
+                "video/H264",
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42E01F",
+            ),
+            spec("video/H264", "profile-level-id=4d001f;packetization-mode=1"),
+        ];
+        let mut cfg = configure_codecs(
+            str0m::Rtc::builder(),
+            &enabled,
+            PcRole::Publisher,
+            false,
+            true,
+        );
+        let mut pts: Vec<_> = cfg
+            .codec_config()
+            .iter()
+            .flat_map(|p| std::iter::once(p.pt()).chain(p.red()))
+            .collect();
+        pts.sort_unstable();
+        assert_eq!(pts, [pt(63), pt(100), pt(108), pt(111)]);
+    }
+
+    #[test]
     fn mime_and_strict_matching() {
         let list = vec![
             spec("audio/opus", ""),
@@ -323,8 +353,14 @@ mod tests {
         let en = Enabled(&list);
         assert!(en.mime("Audio/Opus"));
         assert!(!en.mime("video/h264"));
-        assert!(en.h264_exact(0x4d001f, 1));
-        assert!(!en.h264_exact(0x4d001f, 0));
+        assert!(!en.h264(0x4d001f, 1, true));
+        let exact = [spec(
+            "video/H264",
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f",
+        )];
+        let en = Enabled(&exact);
+        assert!(en.h264(0x4d001f, 1, true));
+        assert!(!en.h264(0x4d001f, 0, true));
     }
 
     /// Go's per-direction feedback tables (`pkg/rtc/config.go:150-220`): the publisher table has no
