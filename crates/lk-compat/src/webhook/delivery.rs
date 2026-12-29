@@ -129,6 +129,11 @@ async fn deliver_impl(
     body: Bytes,
     guard: DialGuard,
 ) -> DeliveryOutcome {
+    // retryablehttp.NewRequest parses the configured receiver before the
+    // first dial. Only errors in a response Location can retry this URL.
+    if let Err(reason) = rtc_tls::http::validate_url_encoding(url) {
+        return DeliveryOutcome::Failed(reason.into());
+    }
     for attempt in 0..=RETRY_MAX {
         let result: Result<(u16, HeaderMap), (String, bool)> = match guard.refuse_literal(url) {
             // A destination the policy refuses is a failed dial, which is the class of error the
@@ -916,14 +921,54 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&request).to_string());
+                let location = if status == 307 {
+                    "Location: /bad%2\r\n"
+                } else {
+                    ""
+                };
                 let response = format!(
-                    "HTTP/1.1 {status} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} Status\r\n{location}Content-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 let _ = tcp.write_all(response.as_bytes()).await;
                 let _ = tcp.shutdown().await;
             }
         });
         (url, hits, seen)
+    }
+
+    #[tokio::test]
+    async fn receiver_url_errors_precede_dial_and_redirect_errors_retry_the_original() {
+        let guard =
+            DialGuard::configured(true, &["127.0.0.0/8".into()], &["127.0.0.1/32".into()]).unwrap();
+        let (plain, https) =
+            crate::webhook::WebhookNotifier::attempt_clients(guard.clone()).unwrap();
+        let (url, hits, _) = plain_sink(200).await;
+        for suffix in ["/bad%2", "/bad#%zz", "/a\tb"] {
+            let outcome = deliver_with_https(
+                &plain,
+                &https,
+                &format!("{url}{suffix}"),
+                "signed",
+                Bytes::from_static(b"{}"),
+                guard.clone(),
+            )
+            .await;
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "{suffix}: {outcome:?}");
+            assert!(matches!(outcome, DeliveryOutcome::Failed(_)));
+        }
+        let (url, hits, seen) = plain_sink(307).await;
+        let outcome = deliver_with_https(
+            &plain,
+            &https,
+            &format!("{url}%25?x=%zz"),
+            "signed",
+            Bytes::from_static(b"{}"),
+            guard,
+        )
+        .await;
+        assert!(matches!(outcome, DeliveryOutcome::Failed(ref msg) if msg.contains("5 attempt(s)")));
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+        assert!(seen.lock().unwrap().iter().all(|r| r.starts_with("POST /hook%25?x=%zz ")));
     }
 
     /// With `webhook.block_private_addresses` set, a loopback destination is refused at the

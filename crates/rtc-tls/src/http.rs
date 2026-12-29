@@ -144,6 +144,28 @@ pub enum HttpsError {
     Transport(String),
 }
 
+/// Check the raw spelling before URL normalization. Go net/url unescapes
+/// paths and fragments but keeps RawQuery opaque. Never echo credentials.
+pub fn validate_url_encoding(raw: &str) -> Result<(), &'static str> {
+    let (base, fragment) = raw.split_once('#').unwrap_or((raw, ""));
+    if base.bytes().any(|b| b.is_ascii_control()) {
+        return Err("invalid control character in URL");
+    }
+    let path = base.split_once('?').map_or(base, |(path, _)| path);
+    for part in [path, fragment] {
+        let mut bytes = part.bytes();
+        while let Some(byte) = bytes.next() {
+            if byte == b'%'
+                && !(bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                    && bytes.next().is_some_and(|b| b.is_ascii_hexdigit()))
+            {
+                return Err("invalid URL escape");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Any `T` in a hyper failure chain.
 ///
 /// The verifier's verdict arrives two `io::Error` boxes below
@@ -612,27 +634,8 @@ impl HttpsClient {
                 // let it silently strip embedded control bytes.
                 let location = std::str::from_utf8(location.as_bytes())
                     .map_err(|e| HttpsError::Request(e.to_string()))?;
-                if location.bytes().any(|b| b.is_ascii_control()) {
-                    return Err(HttpsError::Transport("control byte in redirect URL".into()));
-                }
-                // net/url unescapes paths and fragments but preserves RawQuery.
-                // Validate before join can normalize away a malformed segment.
-                // A bad response Location is retryable by go-retryablehttp.
-                let (base, fragment) = location.split_once('#').unwrap_or((location, ""));
-                let path = base.split_once('?').map_or(base, |(path, _)| path);
-                for part in [path, fragment] {
-                    let mut bytes = part.bytes();
-                    while let Some(byte) = bytes.next() {
-                        if byte == b'%'
-                            && !(bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
-                                && bytes.next().is_some_and(|b| b.is_ascii_hexdigit()))
-                        {
-                            return Err(HttpsError::Transport(
-                                "invalid URL escape in redirect".into(),
-                            ));
-                        }
-                    }
-                }
+                validate_url_encoding(location)
+                    .map_err(|reason| HttpsError::Transport(format!("{reason} in redirect")))?;
                 let next = url
                     .join(location)
                     .map_err(|e| HttpsError::Transport(format!("invalid redirect URL: {e}")))?;
