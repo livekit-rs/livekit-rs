@@ -835,7 +835,9 @@ impl MediaEngine {
                         .direct_api()
                         .stream_rx_by_mid(data.mid, data.rid)
                         .map(|s| {
-                            source_window = Some(s.video_source_window(cfg.rtc.packet_buffer_size_video));
+                            source_window = Some(s.video_source_window(
+                                cfg.rtc.packet_buffer_size_video, up.source_bitrate(data.rid),
+                            ));
                             (*s.ssrc(), s.rtx().map(|r| *r).unwrap_or(0))
                         })
                 })

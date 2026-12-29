@@ -187,6 +187,12 @@ impl KeyframeSeeder {
 }
 
 impl UpTrack {
+    pub(crate) fn source_bitrate(&self, rid: Option<Rid>) -> u32 {
+        let spatial = self.spatial_for_rid(rid);
+        self.layers.iter().find(|layer| layer.spatial_layer == spatial)
+            .map_or(0, |layer| layer.bitrate)
+    }
+
     pub(crate) fn observe_seed_frame(&mut self, rid: Option<Rid>, key: bool, now: Instant) {
         if self.kind != TrackKind::Video {
             return;

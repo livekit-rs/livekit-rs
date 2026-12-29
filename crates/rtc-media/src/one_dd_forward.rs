@@ -243,9 +243,10 @@ impl MediaEngine {
             negotiated: configured,
         } = pipeline;
         let dequeued = Instant::now();
+        let bitrate = self.ups.get(ui).map_or(0, |up| up.source_bitrate(data.rid));
         let source_window = self.transports.get_mut(&tid).and_then(|t| {
             t.rtc.direct_api().stream_rx_by_mid(data.mid, data.rid)
-                .map(|stream| stream.video_source_window(self.cfg.rtc.packet_buffer_size_video))
+                .map(|stream| stream.video_source_window(self.cfg.rtc.packet_buffer_size_video, bitrate))
         });
         let packet = &data.packet;
         let blank = packet.payload.is_empty();

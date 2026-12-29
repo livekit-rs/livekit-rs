@@ -32,7 +32,7 @@ const RED_RECENT_PACKETS: usize = 32;
 /// This is RTP level API. For frame level API see [`Rtc::writer`][crate::Rtc::writer].
 #[derive(Debug)]
 pub struct StreamRx {
-    media_arrivals: Arc<AtomicU64>,
+    history: SourceHistory,
     /// Unique idenfier of the remote stream.
     ///
     /// If the remote changes the SSRC, we will create a new stream, not change this id.
@@ -171,13 +171,102 @@ pub(crate) struct StreamRxStats {
 // publisher keeps filling its packet buffer. Never extend the source lifetime.
 #[derive(Clone)]
 pub(super) struct SourceWindow {
-    arrivals: std::sync::Weak<AtomicU64>,
-    expires: u64,
+    floor: std::sync::Weak<AtomicU64>,
+    ordinal: u64,
 }
 
 impl SourceWindow {
     pub(super) fn readable(&self) -> bool {
-        self.arrivals.upgrade().is_some_and(|head| head.load(Ordering::Relaxed) < self.expires)
+        self.floor.upgrade().is_some_and(|floor| {
+            floor.load(Ordering::Relaxed) <= self.ordinal
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct SourceHistory {
+    floor: Arc<AtomicU64>,
+    ordinal: u64,
+    slots: u64,
+    limit: u64,
+    sample: Option<(Instant, u64)>,
+}
+
+impl SourceHistory {
+    fn grow(&mut self, pps: u64) {
+        // Go's bucket adds an entire initial allocation even across the limit.
+        let requested = pps.min(self.limit).max(1);
+        self.slots = self.slots.max(requested.div_ceil(300).saturating_mul(300));
+    }
+
+    fn observe(&mut self, now: Instant) {
+        self.ordinal += 1;
+        if self.slots > 0 {
+            // Growing the ring cannot bring overwritten packets back.
+            self.floor.fetch_max(self.ordinal.saturating_sub(self.slots - 1), Ordering::Relaxed);
+            if self.slots >= self.limit {
+                return;
+            }
+        }
+        let (at, count) = *self.sample.get_or_insert((now, self.ordinal));
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed >= Duration::from_secs(1) && self.slots > 0 {
+            let pps = u128::from(self.ordinal - count) * 1_000_000_000 / elapsed.as_nanos();
+            self.grow(pps as u64);
+            self.sample = Some((now, self.ordinal));
+        }
+    }
+
+    fn window(&mut self, max_packets: usize, bitrate: u32) -> SourceWindow {
+        if self.slots == 0 {
+            self.limit = max_packets as u64;
+            self.grow(u64::from(bitrate) / 8 / 1200);
+        }
+        SourceWindow {
+            floor: Arc::downgrade(&self.floor),
+            ordinal: self.ordinal,
+        }
+    }
+}
+
+#[cfg(test)]
+mod source_history_tests {
+    use super::*;
+
+    #[test]
+    fn growth_preserves_survivors_only() {
+        let now = Instant::now();
+        let mut history = SourceHistory::default();
+        history.observe(now);
+        let first = history.window(500, 0);
+        history.observe(now);
+        let second = history.window(500, 0);
+        for _ in 2..300 {
+            history.observe(now);
+        }
+        assert!(first.readable());
+        history.observe(now);
+        assert!(!first.readable());
+        assert!(second.readable());
+        history.observe(now + Duration::from_secs(1));
+        assert_eq!(history.slots, 600);
+        assert!(!second.readable());
+        let recent = history.window(500, 0);
+        for _ in 0..599 {
+            history.observe(now + Duration::from_secs(2));
+        }
+        assert!(recent.readable());
+        history.observe(now + Duration::from_secs(2));
+        assert!(!recent.readable());
+    }
+
+    #[test]
+    fn declared_rate_uses_integer_packets_per_second() {
+        for (pps, slots) in [(300, 300), (301, 600), (901, 600)] {
+            let mut history = SourceHistory::default();
+            history.window(500, pps * 9600);
+            assert_eq!(history.slots, slots);
+        }
     }
 }
 
@@ -206,7 +295,7 @@ impl StreamRx {
         debug!("Create StreamRx for SSRC: {}", ssrc);
 
         StreamRx {
-            media_arrivals: Arc::default(),
+            history: SourceHistory::default(),
             receive_traffic: crate::receive_traffic::Tracker::new(
                 midrid.0,
                 *ssrc,
@@ -317,15 +406,13 @@ impl StreamRx {
         self.stats.media_packets
     }
 
-    /// Local-only cache metadata for forwarded video. Go grows the source
-    /// bucket in 300-packet steps. Use its largest possible size so a pause
-    /// cannot evict a packet early merely because wall time has passed.
-    pub fn video_source_window(&self, max_packets: usize) -> impl Clone + Send + Sync + 'static + use<> {
-        let slots = max_packets.max(1).div_ceil(300).saturating_mul(300);
-        SourceWindow {
-            arrivals: Arc::downgrade(&self.media_arrivals),
-            expires: self.media_arrivals.load(Ordering::Relaxed).saturating_add(slots as u64),
-        }
+    /// Tag forwarded video with the lifetime of its publisher cache entry.
+    pub fn video_source_window(
+        &mut self,
+        max_packets: usize,
+        bitrate: u32,
+    ) -> impl Clone + Send + Sync + 'static + use<> {
+        self.history.window(max_packets, bitrate)
     }
 
     /// Suppress NACK sending.
@@ -774,7 +861,7 @@ impl StreamRx {
         if !packet.payload.is_empty() {
             self.media_clock_ready = true;
             self.stats.media_packets += 1;
-            self.media_arrivals.fetch_add(1, Ordering::Relaxed);
+            self.history.observe(now);
         }
 
         packet
@@ -1123,7 +1210,7 @@ impl StreamRx {
     }
 
     pub(crate) fn reset_detected_source(&mut self) {
-        self.media_arrivals = Arc::default();
+        self.history = SourceHistory::default();
         // Keep an empty register object: constructing it from the crypto ROC
         // watermark would mark the very restart packet already received.
         if let Some(queue) = &mut self.publisher_nack {
