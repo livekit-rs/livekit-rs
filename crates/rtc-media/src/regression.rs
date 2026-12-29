@@ -4626,6 +4626,47 @@ fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocat
 }
 
 #[test]
+fn cooperative_bind_waits_for_media_before_charging_a_declared_rate() {
+    let now = Instant::now();
+    let (mut e, tid, active, mut peer, _) = peer_stats_connected_fixture(now);
+    let first = now + Duration::from_secs(1);
+    let up = e.ups.get_mut(e.downs.get(active).unwrap().up).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    for temporal in 0..4 {
+        up.record_bitrate_bytes(0, temporal, 25_000, now);
+    }
+    up.advance_bitrate_reports(first);
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 600_000;
+    e.allocate_transport(tid, first);
+    assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 2);
+
+    let added = add_managed_track_with_source(
+        &mut e, &mut peer, tid, first, "TR_cold".into(), 200_000,
+        |up| up.configure_bitrate_reports(Default::default()),
+    );
+    assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 2);
+    let cold = e.downs.get(added).unwrap();
+    assert!(!cold.last_grant.valid());
+    assert!(!cold.bw_paused);
+    assert_eq!(cold.last_requested_bps, 0);
+    assert!(cold.target < 0);
+    let ui = cold.up;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.record_bitrate_bytes(0, 0, 25_000, first);
+    let second = first + Duration::from_secs(1);
+    let active_up = e.ups.get_mut(e.downs.get(active).unwrap().up).unwrap();
+    for temporal in 0..4 {
+        active_up.record_bitrate_bytes(0, temporal, 25_000, first);
+    }
+    e.bitrate_report_timers(second);
+    assert_eq!(e.downs.get(added).unwrap().last_requested_bps, 200_000);
+    assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 0);
+}
+
+#[test]
 fn cooperative_bind_uses_weighted_offer_on_connected_transport() {
     check_cooperative_bind(false);
 }

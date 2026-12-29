@@ -100,6 +100,7 @@ fn allocator_interval(deficient: bool) -> std::time::Duration {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayerChange {
+    AwaitSample,
     Optimal,
     Resume,
     Lower(allocator::LayerGrant),
@@ -575,7 +576,7 @@ impl MediaEngine {
             }
         }
         for (tid, tracks) in affected {
-            self.allocate_changed_tracks(tid, &tracks, now);
+            self.allocate_changed_tracks(tid, &tracks, now, false);
         }
         for ui in resumed {
             self.resume_receiver(ui, now);
@@ -664,7 +665,7 @@ impl MediaEngine {
         while let Some((tid, di)) = entries.next() {
             batch.push(di);
             if entries.peek().is_none_or(|(next, _)| *next != tid) {
-                self.allocate_changed_tracks(tid, &batch, now);
+                self.allocate_changed_tracks(tid, &batch, now, false);
                 batch.clear();
             }
         }
@@ -721,7 +722,7 @@ impl MediaEngine {
         };
         if !binding && let Some(tid) = allocation_tid {
             if self.downs.get(di).is_some_and(|d| d.negotiated && d.is_video()) {
-                self.allocate_changed_tracks(tid, &[di], now);
+                self.allocate_changed_tracks(tid, &[di], now, false);
             } else {
                 self.allocate_transport(tid, now);
             }
@@ -769,7 +770,7 @@ impl MediaEngine {
             .filter(|&di| self.downs.get(di).is_some_and(video))
             .collect();
         if !added.is_empty() {
-            self.allocate_changed_tracks(tid, &added, now);
+            self.allocate_changed_tracks(tid, &added, now, true);
         } else if self.downs.iter().any(|(_, d)| video(d)) {
             self.update_transport_allocation(tid, now, AllocationPass::Retain);
         }
@@ -2279,7 +2280,7 @@ impl MediaEngine {
         }
         for (tid, tracks) in changed {
             if !tracks.is_empty() {
-                self.allocate_changed_tracks(tid, &tracks, now);
+                self.allocate_changed_tracks(tid, &tracks, now, false);
             } else if self.transports.get(&tid).is_some_and(|t| t.has_bwe) {
                 // Go reads live rates in BandwidthRequested and
                 // GetNextHigherTransition. Refresh their cached inputs
@@ -2291,7 +2292,13 @@ impl MediaEngine {
 
     // Go posts the same allocateTrack event for subscription, mute, and
     // source layer changes. Apply a batch once per subscriber transport.
-    fn allocate_changed_tracks(&mut self, tid: TransportId, tracks: &[usize], now: Instant) {
+    fn allocate_changed_tracks(
+        &mut self,
+        tid: TransportId,
+        tracks: &[usize],
+        now: Instant,
+        binding: bool,
+    ) {
         let mut changes = Some(HashMap::new());
         for &di in tracks {
             let Some(d) = self.downs.get(di) else { continue };
@@ -2316,6 +2323,17 @@ impl MediaEngine {
                 // Only allocateAllTracks redistributes the channel around it.
                 let Some(list) = &mut changes else { break };
                 list.insert(di, LayerChange::Optimal);
+                continue;
+            }
+            // With no measured layer and no existing target, Go's
+            // cooperative transition stays invalid. A declared rate alone
+            // must not redistribute the grants of already streaming peers.
+            // Unmuting an existing track can also reset its sample window.
+            if binding && !grant.valid() && d.current < 0
+                && needed == 0 && up.max_seen_temporal.is_none()
+            {
+                let Some(list) = &mut changes else { break };
+                list.insert(di, LayerChange::AwaitSample);
                 continue;
             }
             if !d.is_video() || (up.max_seen_temporal.is_none() && needed == 0) {
@@ -3076,6 +3094,11 @@ impl MediaEngine {
                     exempt,
                 };
                 if matches!(pass, AllocationPass::Cooperative(changes)
+                    if matches!(changes.get(&di), Some(LayerChange::AwaitSample)))
+                {
+                    track.bitrates = [[0; 4]; 3];
+                }
+                if matches!(pass, AllocationPass::Cooperative(changes)
                     if matches!(changes.get(&di), Some(LayerChange::Optimal)))
                 {
                     track.price_allocation(None);
@@ -3163,7 +3186,7 @@ impl MediaEngine {
         // from muted to bandwidth-paused. AllocateOptimal also commits a new
         // bandwidth request even when the share stays on the same layer.
         let recommit = |di: usize| matches!(pass, AllocationPass::Cooperative(changes)
-            if matches!(changes.get(&di), Some(LayerChange::Resume | LayerChange::Optimal)));
+            if matches!(changes.get(&di), Some(LayerChange::AwaitSample | LayerChange::Resume | LayerChange::Optimal)));
         let mut released = Vec::new();
         let committed_deficit = |index: usize, grant| {
             // AllocateOptimal never declares a bandwidth deficit just
