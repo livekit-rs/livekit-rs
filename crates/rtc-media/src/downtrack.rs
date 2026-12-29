@@ -175,6 +175,9 @@ pub(crate) struct DownTrack {
     pub spec: DownTrackSpec,
     pub kind: TrackKind,
     pub up: usize,
+    /// Go captures TF_STEREO in AddTrackParams when creating the sender.
+    /// A publisher re-offer must not reconfigure an existing subscription.
+    pub sender_stereo: bool,
     pub transport: Option<TransportId>,
     pub mid: Option<Mid>,
     /// Mid negotiated (dual: answer accepted; single: assigned).
@@ -306,6 +309,7 @@ impl DownTrack {
             spec,
             kind,
             up,
+            sender_stereo: false,
             transport: None,
             mid: None,
             negotiated: false,
@@ -391,6 +395,7 @@ impl DownTrack {
             replacement.fec_protection = self.fec_protection;
         }
         replacement.vp8_ids = self.vp8_ids;
+        replacement.sender_stereo = up.spec.stereo;
         replacement.pub_muted = up.muted;
         replacement.apply_settings_layers(up);
         replacement.subscriber_temporal_limit(up);

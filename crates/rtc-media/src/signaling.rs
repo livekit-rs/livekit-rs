@@ -919,7 +919,7 @@ impl MediaEngine {
                         );
                         let rewritten = if d.is_video() {
                             sdp_munge::subscriber_video_feedback(&rewritten, subscriber_twcc)
-                        } else if ups.get(d.up).is_some_and(|u| u.spec.stereo) {
+                        } else if d.sender_stereo {
                             sdp_munge::add_opus_sprop_stereo(&rewritten)
                         } else {
                             rewritten
@@ -1575,7 +1575,6 @@ impl MediaEngine {
         let Self {
             transports,
             downs,
-            ups,
             down_by_mid,
             events,
             dirty,
@@ -1748,7 +1747,7 @@ impl MediaEngine {
                     return Some(munged);
                 }
             }
-            let stereo = !d.is_video() && ups.get(d.up).is_some_and(|u| u.spec.stereo);
+            let stereo = !d.is_video() && d.sender_stereo;
             stereo.then(|| sdp_munge::add_opus_sprop_stereo(sec))
         });
         for (mid, decl) in fec_declared {

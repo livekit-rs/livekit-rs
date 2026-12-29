@@ -1281,6 +1281,19 @@ fn single_pc_channel_mode(
         },
         start,
     );
+    // Go configures the subscriber sender when added. A later publisher
+    // update must not rewrite this sender during a client re-offer.
+    if audio_pt == 111 {
+        engine.handle_command(
+            rtc_core::media_api::MediaCommand::UpdateOpusOptions {
+                track_sid: track.clone(),
+                stereo: !stereo,
+                disable_dtx: false,
+            },
+            start,
+        );
+        assert_eq!(engine.ups.iter().next().unwrap().1.spec.stereo, !stereo);
+    }
     let mut rx_mid = None;
     let answer_events = offer(&mut engine, &mut client, tid, start, |change| {
         rx_mid = Some(change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
@@ -1701,6 +1714,12 @@ fn dual_pc_publisher_and_subscriber_exchange_opus_and_reliable_data() {
     let mut subscriber = client(start);
     subscriber.add_local_candidate(Candidate::host(sub_addr, "udp").unwrap());
     answer_server_offer(&mut engine, &mut subscriber, sub_tid, start);
+    let options = |stereo| rtc_core::media_api::MediaCommand::UpdateOpusOptions {
+        track_sid: track.clone(),
+        stereo,
+        disable_dtx: false,
+    };
+    engine.handle_command(options(true), start);
     engine.subscribe(
         DownTrackSpec {
             subscriber: ParticipantSid::from("PA_test"),
@@ -1712,8 +1731,11 @@ fn dual_pc_publisher_and_subscriber_exchange_opus_and_reliable_data() {
         },
         start,
     );
+    engine.handle_command(options(false), start);
     let negotiation_at = start + Duration::from_millis(160);
     engine.handle_timeout(negotiation_at);
+    let offer = engine.transports[&sub_tid].last_local_offer_sdp.as_deref().unwrap();
+    assert!(offer.contains("sprop-stereo=1"), "{offer}");
     answer_server_offer(&mut engine, &mut subscriber, sub_tid, negotiation_at);
     let expected_mid = engine.downs.iter().next().unwrap().1.mid.unwrap();
     let opus = vec![0xf8, 0xff, 0xfe];

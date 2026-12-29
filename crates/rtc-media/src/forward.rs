@@ -198,6 +198,7 @@ impl MediaEngine {
         };
         let Some(up) = self.ups.get(ui) else { return };
         let mut d = DownTrack::new(spec, up.kind, ui, up.spec.encrypted, &up.mime, now);
+        d.sender_stereo = up.spec.stereo;
         d.pub_muted = up.muted;
         d.apply_settings_layers(up);
         d.subscriber_temporal_limit(up);
