@@ -258,6 +258,16 @@ impl PaddingExecutor {
         } else {
             None
         };
+        // A fixed padding pass can undershoot its byte estimate on a
+        // primary stream without timing extensions. Return to source selection
+        // with this sender exhausted, just like a partial RTX pass. Explicit
+        // packet-count requests have no replay state and end at their limit.
+        if self.packet_limit == Some(o.sent_packets)
+            && self.replay.as_ref().is_some_and(|r| r.remaining > 0)
+            && o.max_protected_bytes - o.sent_protected_bytes >= MAX_PROBE_RTX as u64
+        {
+            self.packet_limit = None;
+        }
         // Go WritePaddingRTP fixes the packet count before adding RTP
         // extensions. Larger headers must not end a padding pass early.
         if (self.packet_limit.is_none() && self.replay.as_ref().is_some_and(|r| r.remaining == 0))
@@ -290,6 +300,33 @@ impl PaddingExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_primary_padding_pass_leaves_unspent_bytes_for_another_sender() {
+        let now = Instant::now();
+        let mut p = PaddingExecutor::default();
+        p.start_burst(6000, Duration::from_secs(1), now, None).unwrap();
+        // DownTrack estimates 275 bytes per packet, but a primary stream
+        // without timing extensions emits 12 + 255 before SRTP protection.
+        p.packet_limit = Some(4);
+        p.replay = Some(Replay {
+            source: 42,
+            exhausted: Vec::new(),
+            sequences: Default::default(),
+            sent_on_source: true,
+            remaining: 1100,
+        });
+        for _ in 0..4 {
+            p.replay.as_mut().unwrap().remaining -= 267;
+            p.sent(now, 283);
+        }
+        assert!(p.due(now));
+        assert!(p.replaying());
+        assert_eq!(p.replay.as_ref().unwrap().remaining, 32);
+        p.replay.as_mut().unwrap().remaining = 0;
+        p.sent(now, 300);
+        assert_eq!(p.observation().unwrap().status, PaddingStatus::Completed);
+    }
+
     #[test]
     fn bounded_execution_expires_cancels_without_reusing_identity_or_fake_delivery() {
         let now = Instant::now();
