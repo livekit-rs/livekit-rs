@@ -350,7 +350,7 @@ async fn create_room_wire(
         ));
     }
     for agent in &req.agents {
-        if agent.agent_name.len() > super::other_services::agent_dispatch::MAX_AGENT_NAME_BYTES {
+        if agent.agent_name.len() > crate::agent::MAX_IDENTIFIER_BYTES {
             return Err(TwirpError::invalid_argument_arg(
                 "agent_name",
                 "agent name exceeds limit",

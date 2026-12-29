@@ -90,6 +90,15 @@ impl Registration {
         protocol: i64,
         request: &pb::RegisterWorkerRequest,
     ) -> Result<Self, WorkerError> {
+        if request.agent_name.len() > super::MAX_IDENTIFIER_BYTES
+            || request.namespace.as_deref().unwrap_or_default().len() > super::MAX_IDENTIFIER_BYTES
+            || request.version.len() > super::MAX_IDENTIFIER_BYTES
+            || request.instance_id.len() > super::MAX_IDENTIFIER_BYTES
+        {
+            return Err(WorkerError::InvalidRegistration(
+                "worker registration strings exceed limits".into(),
+            ));
+        }
         if !(0..=2).contains(&request.r#type) {
             return Err(WorkerError::UnknownJobType);
         }

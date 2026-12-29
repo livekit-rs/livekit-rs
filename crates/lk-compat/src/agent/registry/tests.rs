@@ -13,6 +13,37 @@ fn job() -> pb::Job {
     }
 }
 #[test]
+fn registration_bounds_identifiers_before_job_type() {
+    let boundary = "é".repeat(128);
+    let valid = pb::RegisterWorkerRequest {
+        agent_name: boundary.clone(),
+        namespace: Some(boundary.clone()),
+        version: boundary.clone(),
+        instance_id: boundary,
+        ..Default::default()
+    };
+    Registration::from_request("w".into(), 1, &valid).unwrap();
+    for field in 0..4 {
+        let mut request = valid.clone();
+        match field {
+            0 => request.agent_name.push('x'),
+            1 => request.namespace.as_mut().unwrap().push('x'),
+            2 => request.version.push('x'),
+            _ => request.instance_id.push('x'),
+        }
+        for kind in [0, 99] {
+            request.r#type = kind;
+            assert_eq!(
+                Registration::from_request("w".into(), 1, &request).unwrap_err(),
+                WorkerError::InvalidRegistration(
+                    "worker registration strings exceed limits".into()
+                )
+            );
+        }
+    }
+}
+
+#[test]
 fn registration_permissions_and_unknown_type_follow_source() {
     let r = registration();
     assert!(r.permissions.can_publish);

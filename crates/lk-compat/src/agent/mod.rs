@@ -1,6 +1,9 @@
 //! Official Agent Worker control-plane compatibility.
 //! Room/job dispatch integration is separate; a registered worker is not a
 //! successful agent job. See SPEC0017 and source-bound registry evidence.
+/// Go pkg/limits.MaxIdentifierLength, measured in UTF-8 bytes.
+pub(crate) const MAX_IDENTIFIER_BYTES: usize = 256;
+
 pub(crate) mod cluster;
 mod codec;
 pub mod endpoint;

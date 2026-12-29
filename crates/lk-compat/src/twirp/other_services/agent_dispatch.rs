@@ -13,9 +13,6 @@ use crate::state::AppState;
 use axum::response::Response;
 use lk_protocol::twirp_json::livekit as tj;
 
-// Go pkg/limits.MaxIdentifierLength applies to both agent creation paths.
-pub(crate) const MAX_AGENT_NAME_BYTES: usize = 256;
-
 struct DispatchLimits {
     room_name: i64,
     metadata: Option<usize>,
@@ -68,7 +65,7 @@ fn prepare_with_limits(
             let req: pb::CreateAgentDispatchRequest = decode(codec, body)?;
             ensure_admin(auth, &req.room)?;
             validate_deployment(&req.deployment)?;
-            if req.agent_name.len() > MAX_AGENT_NAME_BYTES {
+            if req.agent_name.len() > crate::agent::MAX_IDENTIFIER_BYTES {
                 return Err(TwirpError::new(
                     Code::InvalidArgument,
                     "agent name exceeds limit",
