@@ -63,6 +63,7 @@ struct Active {
 /// Source allocator inputs for one currently negotiated managed video track.
 #[derive(Clone, Copy)]
 pub(crate) struct MediaDemand {
+    pub current: crate::allocator::LayerGrant,
     pub mid: Mid,
     /// `Forwarder.vls.GetMax()`: the subscribed layer the boost may not exceed.
     pub desired: crate::allocator::LayerGrant,
@@ -108,13 +109,22 @@ pub(crate) fn media_grants(
         if let Some(target) = targets.get_mut(&d.mid) {
             // Go ProvisionalAllocateGetCooperativeTransition compares whole
             // layers. A spatial downgrade can raise the temporal index.
-            let (maximum, cost) = crate::allocator::optimal(&d.track());
+            let track = d.track();
+            let (maximum, cost) = crate::allocator::optimal(&track);
             if cost == 0 {
                 targets.remove(&d.mid);
                 continue;
             }
             if target.above(maximum) {
                 *target = maximum;
+            } else if track.cost(*target) == 0 {
+                // A probe can lose its target before the switch completes.
+                // Go falls back to the layer still being forwarded.
+                if !d.current.valid() || d.current.above(maximum) || track.cost(d.current) == 0 {
+                    targets.remove(&d.mid);
+                    continue;
+                }
+                *target = d.current;
             }
             // Adopt the whole remembered layer pair, never one axis at a time: a
             // grant mixed from two layers is a cell the source was never probed at.
@@ -932,6 +942,7 @@ mod tests {
         let mut targets = HashMap::from([(mid, old)]);
         let mut demand = MediaDemand {
             mid,
+            current: crate::allocator::LayerGrant::PAUSED,
             desired: LayerGrant { spatial: 1, temporal: 2 },
             priority: 1,
             exempt: false,
@@ -942,6 +953,13 @@ mod tests {
         let (grants, boosted) = media_grants(&mut targets, &[demand], &base, false, false);
         assert_eq!(grants[0], LayerGrant { spatial: 1, temporal: 1 });
         assert!(!boosted);
+        // The probed T1 disappears while T0 is still streaming and T2 is live.
+        demand.current = LayerGrant { spatial: 1, temporal: 0 };
+        demand.rates[1] = [200, 0, 400, 0];
+        let (grants, boosted) = media_grants(&mut targets, &[demand], &base, false, false);
+        assert_eq!(grants, [demand.current]);
+        assert!(!boosted);
+        assert_eq!(targets[&mid], demand.current);
         demand.rates = [[0; 4]; 3];
         media_grants(&mut targets, &[demand], &base, false, false);
         assert!(targets.is_empty());
@@ -961,6 +979,7 @@ mod tests {
         };
         let track = MediaDemand {
             mid: Mid::new(),
+            current: crate::allocator::LayerGrant::PAUSED,
             desired: LayerGrant {
                 spatial: 0,
                 temporal: 2,
@@ -1010,6 +1029,7 @@ mod tests {
         // highest grantable cell, which is the shape the pre-ladder `[u64; 3]` carried.
         let tracks = [MediaDemand {
             mid,
+            current: crate::allocator::LayerGrant::PAUSED,
             desired: crate::allocator::LayerGrant {
                 spatial: 2,
                 temporal: crate::layers::MAX_TEMPORAL,

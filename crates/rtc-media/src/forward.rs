@@ -2701,17 +2701,16 @@ impl MediaEngine {
                 .iter()
                 .zip(&tracks)
                 .filter_map(|(di, track)| {
-                    downs
-                        .get(*di)
-                        .and_then(|d| d.mid)
-                        .map(|mid| crate::feedback::MediaDemand {
-                            mid,
-                            desired: track.cap(),
-                            priority: track.priority,
-                            exempt: track.exempt,
-                            rates: track.recovery_rates(),
-                            recovery: track.recovery,
-                        })
+                    let down = downs.get(*di)?;
+                    Some(crate::feedback::MediaDemand {
+                        mid: down.mid?,
+                        current: down.current_layer(ups.get(down.up)?),
+                        desired: track.cap(),
+                        priority: track.priority,
+                        exempt: track.exempt,
+                        rates: track.recovery_rates(),
+                        recovery: track.recovery,
+                    })
                 })
                 .collect();
             if demands.len() == plan.caps.len() {
