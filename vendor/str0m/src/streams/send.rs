@@ -587,6 +587,7 @@ impl StreamTx {
         self.rr_rtt = Default::default();
         self.remote_feedback_rtt = Duration::from_millis(70);
         self.playout = None;
+        self.stats.repairs = Default::default();
         self.rr_rtt.source_id
     }
 
@@ -601,6 +602,10 @@ impl StreamTx {
         }
     }
 
+    pub(crate) fn observe_repair_report(&mut self, report: crate::rtp_::ReceptionReport) {
+        self.stats.repairs.report(report, true);
+    }
+
     pub(crate) fn observe_receiver_report_rtt(
         &mut self,
         now: Instant,
@@ -608,6 +613,7 @@ impl StreamTx {
     ) {
         let mid = self.mid();
         self.rr_rtt.report(mid, self.ssrc, report, now);
+        self.stats.repairs.report(report, false);
         if let Some(p) = &mut self.playout {
             p.report(report.max_seq as u16, report.jitter, now);
         }
@@ -968,6 +974,7 @@ impl StreamTx {
         let send_abs_time = self.send_abs_time;
         let retained_opus_nack = self.retained_opus_nack;
 
+        let mut first_repair = false;
         let (mut next, is_padding) = if let Some(original) = probe_original {
             let pkt = self.rtx_cache.get_cached_packet_by_seq_no(original)?;
             if Some(pkt.header.payload_type) != self.pt_for_padding
@@ -1001,7 +1008,8 @@ impl StreamTx {
             }, true)
         } else if independent_padding {
             (self.poll_packet_padding_inner(now, false)?, true)
-        } else if let Some(next) = self.poll_packet_resend(now, remote_rtx) {
+        } else if let Some((next, repeated)) = self.poll_packet_resend(now, remote_rtx) {
+            first_repair = !repeated;
             (next, false)
         } else if let Some(next) = self.poll_packet_regular(now) {
             // Dropped-slot padding uses the regular send queue for ordering.
@@ -1258,6 +1266,9 @@ impl StreamTx {
         let seq_no = next.seq_no;
         let kind = next.kind;
         let is_retransmission = matches!(kind, NextPacketKind::Resend(_));
+        if Some(header.ssrc) == ssrc_rtx {
+            self.stats.repairs.sent(*seq_no as u32, first_repair);
+        }
         if (primary_padding || kind == NextPacketKind::Regular)
             && let Some(playout) = &mut self.playout
         {
@@ -1373,7 +1384,11 @@ impl StreamTx {
         ratio
     }
 
-    fn poll_packet_resend(&mut self, now: Instant, remote_rtx: Option<&[Pt]>) -> Option<NextPacket<'_>> {
+    fn poll_packet_resend(
+        &mut self,
+        now: Instant,
+        remote_rtx: Option<&[Pt]>,
+    ) -> Option<(NextPacket<'_>, bool)> {
         if let Some(ratio_cap) = self.rtx_ratio_cap {
             let ratio = self.rtx_ratio_downsampled(now);
 
@@ -1384,7 +1399,7 @@ impl StreamTx {
             }
         }
 
-        let seq_no = loop {
+        let (seq_no, repeated) = loop {
             let resend = self.resends.pop_front()?;
 
             let Some(pkt) = self.rtx_cache.get_cached_packet_by_seq_no(resend.seq_no) else {
@@ -1422,7 +1437,7 @@ impl StreamTx {
                     meter.record_repeat();
                 }
             }
-            break seq_no;
+            break (seq_no, resend.repeated);
         };
 
         // Borrow checker gymnastics.
@@ -1443,11 +1458,12 @@ impl StreamTx {
             self.seq_no_rtx.inc()
         };
 
-        Some(NextPacket {
+        let next = NextPacket {
             kind: NextPacketKind::Resend(orig_seq_no),
             seq_no,
             pkt,
-        })
+        };
+        Some((next, repeated))
     }
 
     fn poll_packet_regular(&mut self, now: Instant) -> Option<NextPacket<'_>> {
@@ -3304,6 +3320,42 @@ mod test {
 
     /// Only the primary media a sender produces refills the bucket, and only the retransmission
     /// it writes drains it. Padding is neither (`pkg/sfu/downtrack.go:1227`, `:2596`).
+    #[test]
+    fn quality_only_credits_repairs_covered_by_the_rtx_report() {
+        let now = Instant::now();
+        let mut stream = nacked_stream(now, Some(MediaKind::Video));
+        let report = |ssrc: u32, max_seq, packets_lost| crate::rtp_::ReceptionReport {
+            ssrc: ssrc.into(),
+            fraction_lost: 0,
+            packets_lost,
+            max_seq,
+            jitter: 0,
+            last_sr_time: 0,
+            last_sr_delay: 0,
+        };
+        stream.observe_receiver_report_rtt(now, report(42, 100, 0));
+        let exts = ExtensionMap::empty();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut buf = Vec::new();
+        let mut sent = Vec::new();
+        stream.resends[1].repeated = true;
+        for _ in 0..3 {
+            let packet = stream
+                .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+                .unwrap();
+            assert_eq!(*packet.header.ssrc, 44);
+            sent.push(*packet.seq_no as u32);
+        }
+        stream.observe_repair_report(report(44, sent[1], 0));
+        stream.observe_receiver_report_rtt(now, report(42, 200, 5));
+        let mut snapshot = StatsSnapshot::new(now);
+        stream.visit_stats(&mut snapshot, now);
+        // The second repair is repeated and the third is still unreported.
+        let stats = snapshot.egress.values().next().unwrap();
+        assert_eq!(stats.repaired_loss, Some(0.04));
+        assert_eq!(stats.loss, None);
+    }
+
     #[test]
     fn receiver_reports_bind_primary_and_rtx_mids_independently() {
         let now = Instant::now();

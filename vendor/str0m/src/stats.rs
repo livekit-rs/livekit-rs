@@ -161,6 +161,8 @@ pub struct MediaEgressStats {
     /// Fraction of packets lost averaged from the RTCP receiver reports received.
     /// `None` if no reports have been received since the last event
     pub loss: Option<f32>,
+    /// Primary loss after reported RTX repairs, when both streams have deltas.
+    pub repaired_loss: Option<f32>,
     /// Timestamp when this event was generated
     pub timestamp: Instant,
     /// Stats provided by the remote peer via ReceiverReports

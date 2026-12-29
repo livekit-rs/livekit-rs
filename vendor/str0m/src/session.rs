@@ -1961,6 +1961,12 @@ impl Session {
                     } else {
                         report_losses.push(sample);
                     }
+                } else if self.receiver_report_rtt_enabled
+                    && let Some(owner) = self.streams.streams_tx()
+                        .find(|s| s.rtx() == Some(report.ssrc))
+                {
+                    // Only actual RR blocks contribute to the downtrack loss window.
+                    owner.observe_repair_report(report);
                 }
             }
             self.receiver_report_loss.extend(report_losses);

@@ -32,6 +32,7 @@ pub(crate) struct StreamTxStats {
     rtt: Option<Duration>,
     /// losses collecter from RR (known packets, lost ratio)
     losses: Losses,
+    pub(crate) repairs: RepairWindow,
     /// The last reception report for the stream, if any.
     ///
     /// The SeqNo is the extended max_seq of the reception report, extended
@@ -57,6 +58,7 @@ impl StreamTxStats {
             nacks: 0,
             rtt: None,
             losses: Losses::new(enable_stats),
+            repairs: RepairWindow::default(),
             last_rr: None,
             bytes_transmitted: Some(Default::default()),
             bytes_retransmitted: Some(Default::default()),
@@ -139,6 +141,7 @@ impl StreamTxStats {
                 nacks: self.nacks,
                 rtt: self.rtt,
                 loss,
+                repaired_loss: self.repairs.finish(),
                 timestamp: now,
                 remote: self
                     .last_rr
@@ -192,5 +195,113 @@ impl Losses {
             return;
         };
         losses.drain(..losses.len().saturating_sub(1));
+    }
+}
+
+// Match Go ReconcileRTPDeltaInfoWithRTX without changing the raw RTCP
+// statistics. Only first repairs covered by an advancing RTX report count.
+#[derive(Debug, Default)]
+pub(crate) struct RepairWindow {
+    primary: Option<(u32, u32)>,
+    rtx: Option<(u32, u32)>,
+    last_sent: Option<u32>,
+    pending: std::collections::VecDeque<u32>,
+    expected: u64,
+    lost: u64,
+    repairs: u64,
+    repair_loss: u64,
+}
+
+impl RepairWindow {
+    pub(crate) fn sent(&mut self, sequence: u32, first_repair: bool) {
+        self.rtx.get_or_insert((sequence.wrapping_sub(1), 0));
+        self.last_sent = Some(sequence);
+        if first_repair {
+            // A delayed or absent RR must never grow the sender indefinitely.
+            if self.pending.len() == 4096 {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(sequence);
+        }
+    }
+
+    pub(crate) fn report(&mut self, r: ReceptionReport, repair: bool) {
+        if repair && self.last_sent.is_none_or(|last| (last.wrapping_sub(r.max_seq) as i32) < 0) {
+            return;
+        }
+        let cursor = if repair { &mut self.rtx } else { &mut self.primary };
+        let Some((seq, lost)) = *cursor else {
+            *cursor = Some((r.max_seq, r.packets_lost));
+            return;
+        };
+        let advance = r.max_seq.wrapping_sub(seq);
+        if advance == 0 || advance > i32::MAX as u32 {
+            return;
+        }
+        *cursor = Some((r.max_seq, r.packets_lost));
+        // Cumulative loss is a signed 24-bit counter. Late arrivals can lower it.
+        let change = r.packets_lost.wrapping_sub(lost) & 0xffffff;
+        let delta = if change >= 0x800000 { 0 } else { u64::from(change.min(advance)) };
+        if repair {
+            while self.pending.front().is_some_and(|s| s.wrapping_sub(seq) <= advance) {
+                self.pending.pop_front();
+                self.repairs += 1;
+            }
+            self.repair_loss += delta;
+        } else {
+            self.expected += u64::from(advance);
+            self.lost += delta;
+        }
+    }
+
+    fn finish(&mut self) -> Option<f32> {
+        let expected = std::mem::take(&mut self.expected);
+        let lost = std::mem::take(&mut self.lost);
+        let repairs = std::mem::take(&mut self.repairs);
+        let repair_loss = std::mem::take(&mut self.repair_loss);
+        if expected == 0 || repairs == 0 {
+            return None;
+        }
+        let recovered = repairs.saturating_sub(repair_loss);
+        Some(lost.saturating_sub(recovered) as f32 / expected as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rr(max_seq: u32, packets_lost: u32) -> ReceptionReport {
+        ReceptionReport {
+            ssrc: 42.into(),
+            fraction_lost: 0,
+            packets_lost,
+            max_seq,
+            jitter: 0,
+            last_sr_time: 0,
+            last_sr_delay: 0,
+        }
+    }
+
+    #[test]
+    fn reported_repairs_discount_only_unique_delivered_media() {
+        // Go ReconcileRTPDeltaInfoWithRTX with one repeat and one padding packet.
+        for (lost, sent, dropped, remaining) in [(6, 5, 1, 3), (1, 5, 1, 0), (6, 2, 2, 6)] {
+            let mut w = RepairWindow::default();
+            w.report(rr(10, 0), false);
+            w.report(rr(110, lost), false);
+            let start = u32::MAX - 1;
+            for i in 0..=sent {
+                w.sent(start.wrapping_add(i), i > 0 && i < sent);
+            }
+            let end = start.wrapping_add(sent);
+            w.report(rr(end.wrapping_add(1), 0), true); // unsent
+            w.report(rr(end, dropped), true);
+            w.report(rr(end, dropped), true);
+            assert_eq!(w.finish(), Some(remaining as f32 / 100.0));
+            w.report(rr(210, lost + 4), false);
+            w.report(rr(start, 0), true); // stale
+            assert_eq!(w.finish(), None);
+        }
     }
 }

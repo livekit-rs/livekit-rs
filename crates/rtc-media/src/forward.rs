@@ -3169,6 +3169,6 @@ impl MediaEngine {
         d.egress_packets = s.packets;
         self.io.nacks += s.nacks.saturating_sub(d.egress_nacks);
         d.egress_nacks = s.nacks;
-        d.scorer.add_sample(delta, s.loss, now);
+        d.scorer.add_sample(delta, s.repaired_loss.or(s.loss), now);
     }
 }
