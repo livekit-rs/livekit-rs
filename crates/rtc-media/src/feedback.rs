@@ -183,7 +183,6 @@ pub(crate) struct Feedback {
     allocator: StreamAllocatorConfig,
     committed: i64,
     active: Option<Active>,
-    pub(crate) next_probe_payload: Option<u64>,
     next_id: u32,
     expected: i64,
     video_mids: Vec<Mid>,
@@ -231,7 +230,6 @@ impl Feedback {
             // optimistic RemoteBWE reset value belongs to the estimator only.
             committed: 0,
             active: None,
-            next_probe_payload: None,
             next_id: 0,
             expected: 0,
             video_mids: vec![],
@@ -463,6 +461,15 @@ impl Feedback {
         }
         // The allocator retains committed capacity across estimator resets.
         self.policy.reset(now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_probe_rate(&self) -> Option<i64> {
+        self.active.as_ref().map(|active| active.goal.desired_bps)
+    }
+
+    pub(crate) fn padding_probe_due(&self, now: Instant) -> bool {
+        self.allocator.probe_mode == "padding" && self.active.is_none() && self.policy.can_probe(now)
     }
 
     pub(crate) fn media_probe_due(&self, now: Instant) -> bool {

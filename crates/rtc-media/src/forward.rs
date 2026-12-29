@@ -112,6 +112,7 @@ enum AllocationPass<'a> {
     Retain,
     CatchUp,
     MediaProbe,
+    PaddingProbe,
 }
 
 /// Go `BufferBase` stamps each packet with the temporal id its payload descriptor
@@ -2468,26 +2469,16 @@ impl MediaEngine {
                 };
                 let connected = t.probe_path_connected();
                 let overridden = t.bw_override_bps > 0;
-                let mut started = false;
                 if t.allocator_deficient && connected && !overridden
-                    && let Some(remote) = &mut t.remote_feedback
+                    && let Some(remote) = &t.remote_feedback
                 {
                     if remote.media_probe_due(now) {
                         reallocate.push((tid, AllocationPass::MediaProbe));
-                    } else {
-                        started = remote.maybe_start(
-                            remote.next_probe_payload,
-                            connected,
-                            overridden,
-                            &mut t.rtc,
-                            now,
-                        );
+                    } else if remote.padding_probe_due(now) {
+                        reallocate.push((tid, AllocationPass::PaddingProbe));
                     }
                 }
                 t.poll_allocator_rtt(now);
-                if started {
-                    self.mark_dirty(tid);
-                }
                 continue;
             }
             // A missing RR or an unavailable sender cannot hold the estimator
@@ -2869,7 +2860,7 @@ impl MediaEngine {
         now: Instant,
         pass: AllocationPass<'_>,
     ) {
-        let retain_grants = pass == AllocationPass::Retain;
+        let retain_grants = matches!(pass, AllocationPass::Retain | AllocationPass::PaddingProbe);
         let catch_up = pass == AllocationPass::CatchUp
             || matches!(pass, AllocationPass::Cooperative(changes) if changes.values().any(|g| matches!(g, LayerChange::Lower(_))));
         let media_probe = pass == AllocationPass::MediaProbe;
@@ -3289,6 +3280,24 @@ impl MediaEngine {
             locked
         });
         let probe = probe.filter(|_| !hold);
+        // Like maybeProbeWithPadding, price both the current usage and the
+        // next transition at the due ping. Never commit a grant on a probe.
+        if pass == AllocationPass::PaddingProbe {
+            if let Some(remote) = &mut t.remote_feedback {
+                let mids = video.iter().filter_map(|di| downs.get(*di)?.mid).collect();
+                remote.update_tracks(mids, plan.video_bps);
+                if remote.maybe_start(
+                    probe.map(|candidate| candidate.payload),
+                    connected,
+                    t.bw_override_bps > 0,
+                    &mut t.rtc,
+                    now,
+                ) && !dirty.contains(&tid) {
+                    dirty.push(tid);
+                }
+            }
+            return;
+        }
         let next_layer_wire_bps = probe.map(|candidate| candidate.wire_budget());
         let payload_demand = allocator::desired_usage(&tracks);
         let desired_wire = payload_demand.saturating_add(payload_demand.div_ceil(9));
@@ -3448,7 +3457,6 @@ impl MediaEngine {
                 .filter_map(|di| downs.get(*di).and_then(|d| d.mid))
                 .collect();
             remote.update_tracks(mids, plan.video_bps);
-            remote.next_probe_payload = probe.map(|candidate| candidate.payload);
             if !connected || t.bw_override_bps > 0 {
                 let stats = t.rtc.direct_api().remote_feedback_stats();
                 remote.finish(&mut t.rtc, &stats, false, now);

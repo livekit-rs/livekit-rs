@@ -4293,20 +4293,39 @@ fn check_receiver_reprobe(keep_base: bool) {
 #[test]
 fn receiver_ping_wakes_idle_padding_only_when_due() {
     let now = Instant::now();
-    let mut e = engine(now);
-    e.cfg.rtc.congestion_control.use_send_side_bwe = false;
-    e.cfg.rtc.congestion_control.use_send_side_bwe_interceptor = false;
-    let tid = transport(&mut e, PcRole::Single, now);
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let mut cfg = e.cfg.rtc.congestion_control.clone();
+    cfg.use_send_side_bwe = false;
+    cfg.use_send_side_bwe_interceptor = false;
+    let ui = e.downs.get(di).unwrap().up;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 125_000, now);
+    let at = now + Duration::from_secs(1);
+    up.advance_bitrate_reports(at);
     let due = now + Duration::from_secs(4);
     let t = e.transports.get_mut(&tid).unwrap();
-    t.connected = true;
+    t.send_side = None;
+    t.remote_feedback = Some(crate::feedback::Feedback::new(&cfg, now));
+    t.spec.allow_pause = true;
     t.allocator_deficient = true;
     t.allocator_ping_at = Some(due);
-    t.remote_feedback.as_mut().unwrap().next_probe_payload = Some(121_277);
+    e.allocate_transport(tid, at);
+    let probe_rate = |e: &MediaEngine| {
+        e.transports[&tid].remote_feedback.as_ref().unwrap().active_probe_rate()
+    };
+    assert_eq!(probe_rate(&e), None);
+    // A complete new window can precede the allocator's price notification.
+    let up = e.ups.get_mut(ui).unwrap();
+    up.record_bitrate_bytes(0, 0, 225_000, at);
+    up.advance_bitrate_reports(due);
     e.dirty.clear();
     e.probe_ping(due - Duration::from_millis(1));
     assert!(e.dirty.is_empty());
+    assert_eq!(probe_rate(&e), None);
     e.probe_ping(due);
+    assert_eq!(probe_rate(&e), Some(720_000)); // 600 kbps plus 20% overage
+    assert!(!e.downs.get(di).unwrap().last_grant.valid());
     assert!(e.dirty.contains(&tid));
     let t = &e.transports[&tid];
     assert_eq!(t.probe_counters().0, 1);
