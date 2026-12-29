@@ -10428,30 +10428,41 @@ fn red_sender_disables_opus_nack_stickily_for_single_and_dual_pc_only() {
 /// known HIGH must still wait for that RID's real VP8 keyframe.
 #[test]
 fn open_quality_settings_reach_three_layer_srtp_forwarding_and_keyframe_resume() {
-    three_layer_srtp_quality_and_padding(false, false, false, false);
+    three_layer_srtp_quality_and_padding(str0m::format::Codec::Vp8, false, false, false, false);
 }
 
 #[test]
 fn node_padding_telemetry_matches_real_remote_feedback_rtx_srtp_output() {
-    three_layer_srtp_quality_and_padding(true, false, false, false);
+    three_layer_srtp_quality_and_padding(str0m::format::Codec::Vp8, true, false, false, false);
 }
 
 #[test]
 fn reference_layer_dynacast_waits_for_real_sender_report_over_three_layer_srtp() {
-    three_layer_srtp_quality_and_padding(false, true, false, false);
+    three_layer_srtp_quality_and_padding(str0m::format::Codec::Vp8, false, true, false, false);
 }
 
 #[test]
 fn authenticated_source_restart_clears_reference_reports_before_new_layer_forwarding() {
-    three_layer_srtp_quality_and_padding(false, true, true, false);
+    three_layer_srtp_quality_and_padding(str0m::format::Codec::Vp8, false, true, true, false);
 }
 
 #[test]
 fn primary_padding_without_rtx_preserves_encrypted_video() {
-    three_layer_srtp_quality_and_padding(true, false, false, true);
+    three_layer_srtp_quality_and_padding(str0m::format::Codec::Vp8, true, false, false, true);
+}
+
+#[test]
+fn h264_rid_switch_waits_for_sender_reports() {
+    three_layer_srtp_quality_and_padding(str0m::format::Codec::H264, false, true, false, false);
+}
+
+#[test]
+fn h265_rid_switch_waits_for_sender_reports() {
+    three_layer_srtp_quality_and_padding(str0m::format::Codec::H265, false, true, false, false);
 }
 
 fn three_layer_srtp_quality_and_padding(
+    codec: str0m::format::Codec,
     independent_padding: bool,
     reference_sr: bool,
     source_restart: bool,
@@ -10463,6 +10474,33 @@ fn three_layer_srtp_quality_and_padding(
     use str0m::media::{Frequency, MediaTime, Simulcast, SimulcastLayer};
     use str0m::net::{Protocol, Receive};
     use str0m::{Candidate, Event, Input, Output};
+    let codec_name = &crate::codecs::dynacast_codec_name(crate::codecs::mime_of(codec));
+    let rid_frame = |layer: usize, delta: bool| {
+        use str0m::format::Codec;
+        let mut frame = vec![0x55; 64];
+        match codec {
+            Codec::Vp8 => {
+                frame.fill(0);
+                frame[..10].copy_from_slice(&[
+                    0x10 | u8::from(delta),
+                    0,
+                    0,
+                    0x9d,
+                    1,
+                    0x2a,
+                    0x80,
+                    2,
+                    0x68,
+                    1,
+                ]);
+            }
+            Codec::H264 => frame[0] = if delta { 0x41 } else { 0x65 },
+            Codec::H265 => frame[..3].copy_from_slice(&[if delta { 2 } else { 38 }, 1, 0x80]),
+            _ => unreachable!(),
+        }
+        frame[63] = layer as u8;
+        frame
+    };
     let start = Instant::now();
     let mut engine = engine(start);
     engine.cfg.rtc.congestion_control.enabled = independent_padding;
@@ -10488,7 +10526,7 @@ fn three_layer_srtp_quality_and_padding(
         });
     }
     engine.cfg.enabled_codecs.push(CodecSpec {
-        mime: "video/vp8".into(),
+        mime: crate::codecs::mime_of(codec).into(),
         fmtp_line: String::new(),
     });
     let packets = RoutedPacketQueue::default();
@@ -10711,7 +10749,7 @@ fn three_layer_srtp_quality_and_padding(
                     .writer(mid)
                     .unwrap()
                     .payload_params()
-                    .any(|payload| payload.spec().codec == str0m::format::Codec::Vp8
+                    .any(|payload| payload.spec().codec == codec
                         && (primary_padding || payload.resend().is_some())),
                 "subscriber must negotiate the requested VP8 retransmission mode"
             );
@@ -10797,15 +10835,10 @@ fn three_layer_srtp_quality_and_padding(
                 let writer = publisher.writer(tx_mid).unwrap().rid((*rid).into());
                 let pt = writer
                     .payload_params()
-                    .find(|p| p.spec().codec == str0m::format::Codec::Vp8)
+                    .find(|p| p.spec().codec == codec)
                     .unwrap()
                     .pt();
-                let mut frame = vec![0u8; 64];
-                frame[..10].copy_from_slice(&[0x10, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]);
-                if index == 2 && (4000..4350).contains(&tick) {
-                    frame[0] |= 1;
-                }
-                frame[63] = index as u8;
+                let frame = rid_frame(index, index == 2 && (4000..4350).contains(&tick));
                 writer
                     .write(
                         pt,
@@ -11097,7 +11130,7 @@ fn three_layer_srtp_quality_and_padding(
                 assert_eq!(
                     committed,
                     crate::dynacast::message(
-                        "vp8",
+                        codec_name,
                         if tick == 5000 {
                             VideoQuality::Off
                         } else if tick == 4600 {
@@ -11109,14 +11142,14 @@ fn three_layer_srtp_quality_and_padding(
                     "commit LOW on the actual layer switch after SR recovery"
                 );
                 let mut expected_events = vec![
-                    crate::dynacast::message("vp8", VideoQuality::Off),
-                    crate::dynacast::message("vp8", VideoQuality::High),
+                    crate::dynacast::message(codec_name, VideoQuality::Off),
+                    crate::dynacast::message(codec_name, VideoQuality::High),
                 ];
                 if tick >= 4600 {
-                    expected_events.push(crate::dynacast::message("vp8", VideoQuality::Low));
+                    expected_events.push(crate::dynacast::message(codec_name, VideoQuality::Low));
                 }
                 if tick == 5000 {
-                    expected_events.push(crate::dynacast::message("vp8", VideoQuality::Off));
+                    expected_events.push(crate::dynacast::message(codec_name, VideoQuality::Off));
                 }
                 assert_eq!(
                     quality_events
@@ -11159,10 +11192,10 @@ fn three_layer_srtp_quality_and_padding(
                 .map(|(_, codecs)| codecs.clone())
                 .collect::<Vec<_>>(),
             vec![
-                crate::dynacast::message("vp8", VideoQuality::Off),
-                crate::dynacast::message("vp8", VideoQuality::High),
-                crate::dynacast::message("vp8", VideoQuality::Low),
-                crate::dynacast::message("vp8", VideoQuality::Off),
+                crate::dynacast::message(codec_name, VideoQuality::Off),
+                crate::dynacast::message(codec_name, VideoQuality::High),
+                crate::dynacast::message(codec_name, VideoQuality::Low),
+                crate::dynacast::message(codec_name, VideoQuality::Off),
             ],
             "preserve every quality event through the final tick"
         );
@@ -11202,7 +11235,7 @@ fn three_layer_srtp_quality_and_padding(
                         .writer(tx_mid)
                         .unwrap()
                         .payload_params()
-                        .find(|p| p.spec().codec == str0m::format::Codec::Vp8)
+                        .find(|p| p.spec().codec == codec)
                         .unwrap()
                         .pt();
                     let mut direct = publisher.direct_api();
@@ -11234,12 +11267,10 @@ fn three_layer_srtp_quality_and_padding(
                         let writer = publisher.writer(tx_mid).unwrap().rid((*rid).into());
                         let pt = writer
                             .payload_params()
-                            .find(|p| p.spec().codec == str0m::format::Codec::Vp8)
+                            .find(|p| p.spec().codec == codec)
                             .unwrap()
                             .pt();
-                        let mut frame = vec![0u8; 64];
-                        frame[..10].copy_from_slice(&[0x10, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]);
-                        frame[63] = index as u8;
+                        let frame = rid_frame(index, false);
                         writer
                             .write(
                                 pt,

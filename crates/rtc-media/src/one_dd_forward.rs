@@ -25,8 +25,9 @@ struct Encoding {
 #[derive(Default)]
 pub(crate) struct Sources {
     encodings: [Option<Box<Encoding>>; 3],
-    vp8_frame_source: [Option<(u64, u32)>; 3],
-    vp8_reports: [Option<SenderInfo>; 3],
+    vp8_frame_source: [Option<u64>; 3],
+    frame_ssrc: [Option<u32>; 3],
+    frame_reports: [Option<SenderInfo>; 3],
 }
 
 impl Sources {
@@ -34,11 +35,24 @@ impl Sources {
         self.encodings.get(layer).is_some_and(Option::is_some)
     }
 
+    pub(crate) fn observe_frame_source(
+        &mut self,
+        layer: usize,
+        ssrc: u32,
+        report: Option<SenderInfo>,
+    ) {
+        if self.frame_ssrc[layer] != Some(ssrc) {
+            self.frame_ssrc[layer] = Some(ssrc);
+            self.frame_reports[layer] = None;
+        }
+        if let Some(sr) = report.filter(|sr| *sr.ssrc == ssrc) {
+            self.frame_reports[layer] = Some(sr);
+        }
+    }
+
     pub fn report(&mut self, layer: usize, report: SenderInfo) {
-        if let Some(Some((_, ssrc))) = self.vp8_frame_source.get(layer)
-            && *ssrc == *report.ssrc
-        {
-            self.vp8_reports[layer] = Some(report);
+        if self.frame_ssrc.get(layer) == Some(&Some(*report.ssrc)) {
+            self.frame_reports[layer] = Some(report);
         }
         if let Some(encoding) = self.encodings.get_mut(layer).and_then(Option::as_mut)
             && encoding.ssrc == *report.ssrc
@@ -51,7 +65,7 @@ impl Sources {
         let layer = usize::try_from(layer).ok()?;
         match self.encodings.get(layer)? {
             Some(encoding) => encoding.report,
-            None => self.vp8_reports[layer],
+            None => self.frame_reports[layer],
         }
     }
 
@@ -159,18 +173,19 @@ impl MediaEngine {
                     .user_values
                     .get::<crate::av1::RawDescriptor>()
                     .is_none()
-                || up.one_dd.vp8_frame_source[layer].is_some_and(|(id, _)| id == data.source_id)
+                || up.one_dd.vp8_frame_source[layer] == Some(data.source_id)
             {
                 // Ordinary VP8 frames still require per-RID sender clocks.
-                let source = (data.source_id, *data.packet.header.ssrc);
-                if up.one_dd.vp8_frame_source[layer] != Some(source) {
-                    up.one_dd.vp8_reports[layer] = None;
-                    up.one_dd.vp8_frame_source[layer] = Some(source);
+                if up.one_dd.vp8_frame_source[layer] != Some(data.source_id) {
+                    up.one_dd.frame_reports[layer] = None;
+                    up.one_dd.vp8_frame_source[layer] = Some(data.source_id);
                 }
                 up.one_dd.encodings[layer] = None;
-                if let Some(sr) = data.packet.last_sender_info {
-                    up.one_dd.report(layer, sr);
-                }
+                up.one_dd.observe_frame_source(
+                    layer,
+                    *data.packet.header.ssrc,
+                    data.packet.last_sender_info,
+                );
                 return;
             }
             self.codec_receiver_started(ui, "video/VP8", now);

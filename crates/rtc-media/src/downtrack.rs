@@ -665,9 +665,9 @@ impl DownTrack {
         self.resync = false;
     }
 
-    /// Validate the clock before VP8 selection mutates the active RID and picture IDs.
+    /// Validate the clock before frame selection mutates the active RID and picture IDs.
     /// A resume still needs both reports, but uses the normal resume clock.
-    pub(crate) fn vp8_switch_clock(
+    pub(crate) fn simulcast_switch_clock(
         &self,
         up: &UpTrack,
         spatial: i32,

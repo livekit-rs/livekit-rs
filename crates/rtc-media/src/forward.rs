@@ -772,6 +772,22 @@ impl MediaEngine {
             } else {
                 None
             };
+            let h26x = matches!(
+                data.params.spec().codec,
+                str0m::format::Codec::H264 | str0m::format::Codec::H265
+            );
+            // H.26x can run without individual packet events. Bind each
+            // sender report to the primary SSRC of the assembled frame.
+            if h26x
+                && data.rid.is_some()
+                && let Some((ssrc, _)) = observed_ssrc
+            {
+                up.one_dd.observe_frame_source(
+                    up.tracker_spatial(data.rid) as usize,
+                    ssrc,
+                    data.last_sender_info,
+                );
+            }
             let ssrc_changed = match observed_ssrc {
                 Some((ssrc, repair)) => up.observe_layer_ssrc(spatial, ssrc, repair),
                 None => false,
@@ -985,38 +1001,43 @@ impl MediaEngine {
                     vp9_output = Some((mask, complete));
                     verdict
                 } else if !is_video || configured_layers[spatial.clamp(0, 2) as usize] {
-                    if let str0m::format::CodecExtra::Vp8(frame) = data.codec_extra {
-                        let limit = d.forwarded_temporal_limit(up);
-                        let source_gap = d.seq_source.is_some_and(|(source, last)| {
-                            let delta = (**data.seq_range.start()).saturating_sub(last);
-                            source == (data.rid, data.pt) && (2..=32768).contains(&delta)
-                        });
-                        let clock = if frame.is_keyframe && data.rid.is_some() {
-                            d.vp8_switch_clock(up, spatial, data.time)
-                        } else {
-                            Ok(None)
-                        };
-                        match clock {
-                            Err(()) => Forward::Drop,
-                            Ok(offset) => {
-                                let decision = d.on_vp8_frame(
+                    let clock = if keyframe
+                        && data.rid.is_some()
+                        && (h26x || matches!(data.codec_extra, str0m::format::CodecExtra::Vp8(_)))
+                    {
+                        d.simulcast_switch_clock(up, spatial, data.time)
+                    } else {
+                        Ok(None)
+                    };
+                    match clock {
+                        Err(()) => Forward::Drop,
+                        Ok(offset) => {
+                            let decision = if let str0m::format::CodecExtra::Vp8(frame) =
+                                data.codec_extra
+                            {
+                                let limit = d.forwarded_temporal_limit(up);
+                                let source_gap = d.seq_source.is_some_and(|(source, last)| {
+                                    let delta = (**data.seq_range.start()).saturating_sub(last);
+                                    source == (data.rid, data.pt) && (2..=32768).contains(&delta)
+                                });
+                                d.on_vp8_frame(
                                     spatial,
                                     frame,
                                     observed_ssrc.map(|(primary, _)| primary),
                                     source_gap,
                                     limit,
                                     now,
-                                );
-                                if let Some(offset) = offset
-                                    && matches!(decision, Forward::Send { .. })
-                                {
-                                    d.commit_switch_clock(offset);
-                                }
-                                decision
+                                )
+                            } else {
+                                d.on_frame(spatial, keyframe, now)
+                            };
+                            if let Some(offset) = offset
+                                && matches!(decision, Forward::Send { .. })
+                            {
+                                d.commit_switch_clock(offset);
                             }
+                            decision
                         }
-                    } else {
-                        d.on_frame(spatial, keyframe, now)
                     }
                 } else {
                     Forward::Drop

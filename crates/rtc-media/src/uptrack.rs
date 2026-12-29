@@ -717,7 +717,10 @@ impl UpTrack {
     }
 
     pub(crate) fn one_dd_layer(&self, mime: &str, rid: Option<Rid>) -> Option<usize> {
-        if mime.eq_ignore_ascii_case("video/vp8") {
+        if mime.eq_ignore_ascii_case("video/vp8")
+            || mime.eq_ignore_ascii_case("video/h264")
+            || mime.eq_ignore_ascii_case("video/h265")
+        {
             return Some(self.tracker_spatial(rid) as usize);
         }
         use rtc_core::model::VideoLayerMode as Mode;
