@@ -975,7 +975,18 @@ async fn terminated_agent_waits_for_actual_signal_closed_after_output_slot_retir
         .await
         .unwrap();
     let identity = Identity("agent-output-receipt".into());
-    let mut handle = join_agent(&manager, &key, &identity.0).await;
+    let initial = join_agent(&manager, &key, &identity.0).await;
+    assert!(
+        initial
+            .apply(SessionRequest::Simulate(Simulate::DisconnectSignalOnResume))
+            .await
+    );
+    let mut resume = agent_join_params(&key, &identity.0);
+    resume.reconnect = true;
+    resume.participant_sid = Some(initial.participant_sid.clone());
+    let mut handle = manager.join(resume).await.unwrap();
+    assert_ne!(initial.generation, handle.generation);
+    drop(initial);
     let mut before = manager
         .agent_participant_scope(&key, room.sid.clone(), &identity)
         .await
@@ -983,16 +994,6 @@ async fn terminated_agent_waits_for_actual_signal_closed_after_output_slot_retir
         .unwrap()
         .session_retirement
         .unwrap();
-
-    // This is an actual room operation that closes the outgoing signal slot
-    // while the handle and its current generation still belong to the client.
-    // (NodeFailure no longer qualifies: like fixed Go it now closes the
-    // participant itself, so its retirement would legitimately change.)
-    assert!(
-        handle
-            .apply(SessionRequest::Simulate(Simulate::DisconnectSignalOnResume))
-            .await
-    );
     let close_seen = tokio::time::timeout(Duration::from_secs(1), async {
         let mut close_seen = false;
         while let Some(output) = handle.output.recv().await {
@@ -1075,6 +1076,24 @@ async fn delete_during_in_flight_launch_terminates_late_job_and_drains() {
     };
     let job = availability.job.unwrap();
     offer.written.send(Ok(())).unwrap();
+    // Each room starts its own launch counter at zero. Interleave the same
+    // dispatch and launch IDs while the first room's worker is still deciding.
+    let other = RoomKey::new(ProjectId::local(), "concurrent-dispatch");
+    manager
+        .create_room(other.clone(), Default::default())
+        .await
+        .unwrap();
+    manager
+        .create_agent_dispatch(
+            &other,
+            AgentDispatchOptions {
+                id: "AD_inflight".into(),
+                agent_name: "unregistered-agent".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     // Delete while the launch is genuinely in flight: no assignment has been written
     // and the worker has not answered availability yet.
     let deleted = manager
@@ -1167,7 +1186,7 @@ async fn delete_during_in_flight_launch_terminates_late_job_and_drains() {
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

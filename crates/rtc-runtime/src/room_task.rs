@@ -816,13 +816,20 @@ impl RoomTask {
                         }
                         // Deliver join effects before the caller starts reading.
                         self.settle(now);
-                        if !resumed
-                            && let Ok(participant) = self.room.get_participant(&handle.identity)
-                        {
+                        if let Ok(participant) = self.room.get_participant(&handle.identity) {
                             if participant.kind == ParticipantKind::Agent {
-                                self.agent_admissions.send_replace(());
+                                // Closing outgoing signal does not retire the client handle.
+                                self.agent_signal_retirements.insert(
+                                    handle.participant_sid.clone(),
+                                    (handle.generation, watch::channel(()).0),
+                                );
+                                if !resumed {
+                                    self.agent_admissions.send_replace(());
+                                }
                             }
-                            self.launch_agent_targets(None, Some(participant), 2);
+                            if !resumed {
+                                self.launch_agent_targets(None, Some(participant), 2);
+                            }
                         }
                         if self.owner_lifecycle.is_some() {
                             self.deferred_joins.push((reply, handle));
@@ -1051,18 +1058,16 @@ impl RoomTask {
                         if p.kind != ParticipantKind::Agent {
                             return None;
                         }
-                        let (generation, connected) = self.room.participant_signal_state(&p.sid)?;
-                        let session_retirement = connected.then(|| {
-                            self.agent_signal_retirements
-                                .entry(p.sid.clone())
-                                .or_insert_with(|| (generation, watch::channel(()).0))
-                                .1
-                                .subscribe()
-                        });
+                        let (generation, _) = self.room.participant_signal_state(&p.sid)?;
+                        let session_retirement = self
+                            .agent_signal_retirements
+                            .get(&p.sid)
+                            .filter(|(current, _)| *current == generation)
+                            .map(|(_, tx)| tx.subscribe());
                         Some(crate::api::AgentParticipantScope {
                             participant_sid: p.sid,
                             signal_generation: generation,
-                            signal_retired: !connected,
+                            signal_retired: session_retirement.is_none(),
                             session_retirement,
                         })
                     });
@@ -1094,6 +1099,7 @@ impl RoomTask {
                     if retired_signal_generation.is_some_and(|generation| {
                         self.room.participant_signal_state(&participant_sid)
                             != Some((generation, false))
+                            || self.agent_signal_retirements.contains_key(&participant_sid)
                     }) {
                         Ok(false)
                     } else {

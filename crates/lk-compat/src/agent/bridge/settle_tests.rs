@@ -4,8 +4,8 @@
 // dispatch un-finished forever (the cap can never evict it) and a duplicate settle
 // would be silently tolerated by the idempotent handler -- neither is observable
 // from actor state alone. These tests therefore count the reports the bridge
-// actually emits (`Bridge::settles` is only ever appended to by `spawn_settle`, and
-// nothing in the run loop drains it, so its length is the settle report count).
+// actually emits. The harness drives the bridge without its run loop, so
+// completed reports remain in the JoinSet until the assertions run.
 //
 // Terminal shapes covered here mirror Go's `jobsLaunching()` pending channel, which
 // closes when the LaunchJob incremental dispatcher finishes regardless of outcome:
@@ -109,7 +109,9 @@ async fn no_worker_group_launch_settles_exactly_once() {
         "an agent with no registered worker fans out to no job"
     );
     assert!(
-        bridge.launch_settle_receipts.contains_key(&11),
+        bridge
+            .launch_settle_receipts
+            .contains_key(&(room.sid.clone(), 11)),
         "the emitted launch is registered before any reap"
     );
     assert_eq!(
@@ -169,7 +171,9 @@ async fn launch_dropped_at_the_bridge_settles_eagerly_exactly_once() {
             "{cancel}: dropped before any job existed, so the settle is emitted inline"
         );
         assert!(
-            !bridge.launch_settle_receipts.contains_key(&21),
+            !bridge
+                .launch_settle_receipts
+                .contains_key(&(room.sid.clone(), 21)),
             "{cancel}: never registered, so no second report can ever fire"
         );
         assert!(bridge.queue.is_empty());
@@ -216,7 +220,11 @@ async fn fanned_out_launch_waits_for_its_job_then_settles_exactly_once() {
         0,
         "a launch whose job is still owned must not settle early"
     );
-    assert!(bridge.launch_settle_receipts.contains_key(&31));
+    assert!(
+        bridge
+            .launch_settle_receipts
+            .contains_key(&(room.sid.clone(), 31))
+    );
     // Releasing the queued job is what a completed/failed/aborted assignment does.
     bridge.queue.clear();
     bridge.reap_tombstones();
@@ -271,9 +279,15 @@ async fn concurrent_launches_on_one_dispatch_settle_independently() {
         1,
         "the retired launch settles; the other stays in flight"
     );
-    assert!(bridge.launch_settle_receipts.contains_key(&42));
     assert!(
-        !bridge.launch_settle_receipts.contains_key(&41),
+        bridge
+            .launch_settle_receipts
+            .contains_key(&(room.sid.clone(), 42))
+    );
+    assert!(
+        !bridge
+            .launch_settle_receipts
+            .contains_key(&(room.sid.clone(), 41)),
         "the settled launch is removed, so it cannot settle twice"
     );
     assert!(

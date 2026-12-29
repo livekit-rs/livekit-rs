@@ -41,7 +41,6 @@ struct Launch {
 struct PendingSettle {
     receipt: Arc<()>,
     key: RoomKey,
-    room_sid: RoomSid,
     dispatch_id: String,
 }
 #[derive(Clone)]
@@ -75,10 +74,9 @@ pub(super) struct Bridge {
     // The bridge retains exactly one base Arc per room-generation/dispatch.
     // Other strong owners are actual accepted discovery/launch/commit work.
     launch_receipts: HashMap<(RoomSid, String), Arc<()>>,
-    // One base Arc per emitted launch id, plus the identifiers needed to report the
-    // settle. A launch settles once its receipt's last job clone drops (or
-    // immediately when no group exists / the launch is dropped here).
-    launch_settle_receipts: HashMap<u64, PendingSettle>,
+    // Each room generation numbers its own launches from one. A shared bridge
+    // must retain both receipts when two rooms emit the same sequence number.
+    launch_settle_receipts: HashMap<(RoomSid, u64), PendingSettle>,
     settles: JoinSet<()>,
     task_jobs: HashMap<tokio::task::Id, String>,
     commit_jobs: HashMap<tokio::task::Id, String>,
@@ -195,6 +193,7 @@ impl Bridge {
                 None=>{},
              }},
              _=self.cleanup.join_next(),if !self.cleanup.is_empty()=>{},
+             _=self.settles.join_next(),if !self.settles.is_empty()=>{},
              else=>break,
             }
             self.reap_tombstones();
@@ -250,11 +249,10 @@ impl Bridge {
                 // count at one and settles on the next reap.
                 let settle_receipt = Arc::new(());
                 self.launch_settle_receipts.insert(
-                    launch_id,
+                    (room.sid.clone(), launch_id),
                     PendingSettle {
                         receipt: settle_receipt.clone(),
                         key: key.clone(),
-                        room_sid: room.sid.clone(),
                         dispatch_id: dispatch.id.clone(),
                     },
                 );
@@ -516,20 +514,10 @@ impl Bridge {
         // case is settled eagerly in `runtime_event`.
         let settled = self
             .launch_settle_receipts
-            .iter()
-            .filter(|(_, pending)| Arc::strong_count(&pending.receipt) <= 1)
-            .map(|(launch_id, pending)| {
-                (
-                    *launch_id,
-                    pending.key.clone(),
-                    pending.room_sid.clone(),
-                    pending.dispatch_id.clone(),
-                )
-            })
+            .extract_if(|_, pending| Arc::strong_count(&pending.receipt) == 1)
             .collect::<Vec<_>>();
-        for (launch_id, key, room_sid, dispatch_id) in settled {
-            self.launch_settle_receipts.remove(&launch_id);
-            self.spawn_settle(key, room_sid, dispatch_id, launch_id);
+        for ((room_sid, launch_id), pending) in settled {
+            self.spawn_settle(pending.key, room_sid, pending.dispatch_id, launch_id);
         }
     }
 }
