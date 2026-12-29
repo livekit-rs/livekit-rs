@@ -27,6 +27,15 @@ use crate::transport::{IoCounters, Transport};
 use crate::uptrack::UpTrack;
 
 impl DownTrack {
+    fn pause_reports(&self, transports: &mut HashMap<TransportId, Transport>) {
+        if let (Some(tid), Some(mid)) = (self.transport, self.mid)
+            && let Some(t) = transports.get_mut(&tid)
+            && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
+        {
+            stream.pause_publisher_clock();
+        }
+    }
+
     // Go FilterRTX reads the live selector for each NACK. Update str0m's
     // cached limit even when a target change drops the triggering packet.
     pub(crate) fn sync_deficient_rtx(&self, transport: &mut Transport, mid: Mid) {
@@ -521,6 +530,9 @@ impl MediaEngine {
                     continue;
                 };
                 d.set_pub_muted(muted, now);
+                if muted {
+                    d.pause_reports(&mut self.transports);
+                }
                 if d.negotiated
                     && d.is_video()
                     && let Some(tid) = d.transport
@@ -648,6 +660,9 @@ impl MediaEngine {
             d.apply_settings_layers(up);
             if previous.0 != d.sub_muted {
                 d.update_audio_silence(d.sub_muted, now);
+                if d.sub_muted {
+                    d.pause_reports(transports);
+                }
             }
             d.subscriber_temporal_limit(up);
             // Go's OnSubscribedLayerChanged and mute callbacks invalidate
@@ -745,6 +760,9 @@ impl MediaEngine {
         let Some(d) = downs.get_mut(di) else { return };
         let Some(up) = ups.get_mut(d.up) else { return };
         let changed = d.refresh_source_target(up.available(now), up.configured_layers(), up.svc);
+        if changed && d.target < 0 {
+            d.pause_reports(transports);
+        }
         if changed
             && d.allocation_deficient
             && let (Some(tid), Some(mid)) = (d.transport, d.mid)
@@ -1283,6 +1301,7 @@ impl MediaEngine {
                         Some(prepared) => Some(prepared),
                         None => {
                             d.stop_forwarding();
+                            d.pause_reports(transports);
                             if let Some(t) = transports.get_mut(&out_tid) {
                                 d.sync_deficient_rtx(t, mid);
                             }
@@ -3286,6 +3305,9 @@ impl MediaEngine {
                 {
                     stream.set_rtx_max_spatial(d.rtx_max_spatial());
                     stream.set_primary_padding_paused(d.primary_padding_paused());
+                    if d.primary_padding_paused() || d.sub_muted {
+                        stream.pause_publisher_clock();
+                    }
                 }
             }
         }

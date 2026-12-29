@@ -1,0 +1,92 @@
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -183,8 +183,9 @@
+     playout: Option<crate::playout::Playout>,
+     rr_rtt: crate::receiver_report_rtt::Tracker,
+     // Go RTPStatsSender keeps separate counters for each SSRC.
+     publisher_clock_required: bool,
++    publisher_paused: bool,
+     publisher_clock: Option<(u32, u32, Frequency, u32)>,
+     publisher_report: Option<(SenderInfo, Instant, u32)>,
+     sr_packets: u32,
+     sr_octets: u32,
+@@ -468,8 +469,9 @@
+             debug_primary: Default::default(),
+             playout: None,
+             rr_rtt: Default::default(),
+             publisher_clock_required: false,
++            publisher_paused: false,
+             publisher_clock: None,
+             publisher_report: None,
+             sr_packets: 0,
+             sr_octets: 0,
+@@ -604,8 +606,9 @@
+     /// Does not reset SRTP, sequence numbers, retransmission caches or BWE.
+     pub fn reset_receiver_report_source(&mut self) -> u64 {
+         self.rr_rtt = Default::default();
+         self.publisher_clock_required = false;
++        self.publisher_paused = false;
+         self.publisher_clock = None;
+         self.publisher_report = None;
+         self.sr_packets = 0;
+         self.sr_octets = 0;
+@@ -1654,16 +1657,23 @@
+     fn is_audio(&self) -> bool {
+         self.kind.is_some_and(|kind| kind.is_audio())
+     }
+
++    /// Forwarder.resyncLocked clears lastSSRC but preserves reference reports.
++    /// Neither padding nor an incoming SR restarts media forwarding.
++    pub fn pause_publisher_clock(&mut self) {
++        self.publisher_paused = true;
++    }
++
+     /// Bind the forwarded RTP timeline to the currently selected publisher SSRC.
+     pub fn set_publisher_clock(
+         &mut self,
+         ssrc: u32,
+         input: MediaTime,
+         output: MediaTime,
+         report: Option<(SenderInfo, Instant)>,
+     ) {
++        self.publisher_paused = false;
+         let offset = (output.numer() as u32).wrapping_sub(input.numer() as u32);
+         if let Some((old, previous, rate, _)) = self.publisher_clock {
+             if old == ssrc && rate == output.frequency() {
+                 if previous == offset {
+@@ -1695,9 +1705,9 @@
+         }
+     }
+
+     pub(super) fn reportable(&self, require_primary: bool) -> bool {
+-        !require_primary || (self.rr_rtt.has_primary()
++        !require_primary || (!self.publisher_paused && self.rr_rtt.has_primary()
+             && (!self.publisher_clock_required || self.publisher_report.is_some()))
+     }
+
+     pub(crate) fn sender_report_at(&self, intervals: RtcpReportIntervals) -> Instant {
+@@ -2239,8 +2249,9 @@
+         self.last_sent_seq_no = 0.into();
+         self.debug_primary = Default::default();
+         self.rr_rtt = Default::default();
+         self.publisher_clock_required = false;
++        self.publisher_paused = false;
+         self.publisher_clock = None;
+         self.publisher_report = None;
+         self.sr_packets = 0;
+         self.sr_octets = 0;
+@@ -3441,8 +3452,14 @@
+         let fresh = SenderInfo { rtp_time: MediaTime::from_90khz(20), ..next };
+         stream.update_publisher_report(fresh, at);
+         assert!(stream.reportable(true));
+         assert_eq!(stream.sender_info(at).rtp_time, MediaTime::from_90khz(420));
++        stream.pause_publisher_clock();
++        stream.rr_rtt.padding(2);
++        stream.update_publisher_report(fresh, at);
++        assert!(!stream.reportable(true));
++        stream.set_publisher_clock(9, MediaTime::from_90khz(30), MediaTime::from_90khz(430), None);
++        assert!(stream.reportable(true));
+     }
+
+     #[test]
+     fn sender_report_uses_supplied_intervals() {
