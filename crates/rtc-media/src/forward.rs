@@ -2038,24 +2038,59 @@ impl MediaEngine {
     }
 
     pub(crate) fn bitrate_report_timers(&mut self, now: Instant) {
-        let mut changed_transports = std::collections::HashSet::new();
-        for (_, track) in self.ups.iter_mut() {
-            if track.advance_bitrate_reports(now) {
-                changed_transports.extend(
-                    track.subscribers.iter().filter_map(|index| {
-                        self.downs.get(*index).and_then(|track| track.transport)
-                    }),
-                );
+        let mut changed = HashMap::new();
+        for (_, up) in self.ups.iter_mut() {
+            if !up.advance_bitrate_reports(now) {
+                continue;
+            }
+            let rates = up.bitrate_observation().bitrates;
+            for &di in &up.subscribers {
+                let Some(d) = self.downs.get(di) else { continue };
+                let Some(tid) = d.transport else { continue };
+                let grant = d.last_grant;
+                // Go ProvisionalAllocateGetCooperativeTransition preserves a
+                // measured target at or below the highest subscribed live cell.
+                // A disappearing higher temporal layer alone is not a grant.
+                let cap = allocator::LayerGrant {
+                    spatial: d.max_spatial.min(MAX_SPATIAL),
+                    temporal: i32::from(d.allocation_temporal_limit(up))
+                        .min(crate::layers::MAX_TEMPORAL),
+                };
+                let (highest, needed) = allocator::optimal_at(&rates, cap);
+                let preserve = !d.sub_muted
+                    && !d.pub_muted
+                    && !up.unmanaged_screenshare()
+                    && needed > 0
+                    && grant.affordable(highest)
+                    && rates[grant.spatial as usize][grant.temporal as usize] != 0;
+                // A simultaneous loss of another subscriber target still needs allocation.
+                *changed.entry(tid).or_insert(true) &= preserve;
             }
         }
-        for transport in changed_transports {
-            if self
-                .transports
-                .get(&transport)
-                .is_some_and(|t| t.sends_media() && t.usable())
-            {
-                self.allocate_transport(transport, now);
+        for (tid, preserve) in changed {
+            let Some(t) = self.transports.get_mut(&tid) else { continue };
+            if !t.sends_media() || !t.usable() {
+                continue;
             }
+            // allocateTrack stops the current probe even for a no-op transition.
+            if let Some(remote) = &mut t.remote_feedback {
+                if remote.deadline().is_some() {
+                    let stats = t.rtc.direct_api().remote_feedback_stats();
+                    remote.finish(&mut t.rtc, &stats, false, now);
+                }
+            } else if let Some(send_side) = &mut t.send_side
+                && send_side.stop_probe_cluster(now).is_some()
+            {
+                t.native_padding_id = None;
+                t.rtc.bwe().cancel_validation(now);
+                t.prober_deadline = None;
+            }
+            let pass = if preserve && t.has_bwe && t.allocator_deficient && t.bw_override_bps == 0 {
+                AllocationPass::Retain
+            } else {
+                AllocationPass::Rebuild
+            };
+            self.update_transport_allocation(tid, now, pass);
         }
     }
 

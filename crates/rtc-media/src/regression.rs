@@ -4095,6 +4095,15 @@ fn check_paused_media_probe(hide: bool) {
 
 #[test]
 fn allocation_refresh_keeps_temporal_deficit_when_top_sample_disappears() {
+    check_temporal_deficit(false);
+}
+
+#[test]
+fn allocation_refresh_keeps_measured_target_on_bitrate_availability_change() {
+    check_temporal_deficit(true);
+}
+
+fn check_temporal_deficit(notify: bool) {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
     let ui = e.downs.get(di).unwrap().up;
@@ -4117,11 +4126,22 @@ fn allocation_refresh_keeps_temporal_deficit_when_top_sample_disappears() {
         up.record_bitrate_bytes(0, temporal, 62_500, first);
     }
     let second = first + Duration::from_secs(1);
-    up.advance_bitrate_reports(second);
-    e.periodic_tick(second);
+    if notify {
+        e.bitrate_report_timers(second);
+    } else {
+        up.advance_bitrate_reports(second);
+        e.periodic_tick(second);
+    }
     assert!(e.transports[&tid].allocator_deficient);
     assert_eq!(e.downs.get(di).unwrap().last_grant.temporal, 1);
-    e.allocate_transport(tid, second);
+    if notify {
+        // Losing the granted cell itself must still force a new allocation.
+        e.ups.get_mut(ui).unwrap().record_bitrate_bytes(0, 0, 62_500, second);
+        e.bitrate_report_timers(second + Duration::from_secs(1));
+        assert_eq!(e.downs.get(di).unwrap().last_grant.temporal, 0);
+    } else {
+        e.allocate_transport(tid, second);
+    }
     assert!(!e.transports[&tid].allocator_deficient);
 }
 

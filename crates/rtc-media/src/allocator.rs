@@ -172,10 +172,13 @@ pub(crate) fn warning_hold(
 /// `getOptimalBandwidthNeeded` (forwarder.go:2524-2545) walks it: spatial first,
 /// temporal within it.
 pub(crate) fn optimal(t: &AllocTrack) -> (LayerGrant, u64) {
-    let cap = t.cap();
+    optimal_at(&t.bitrates, t.cap())
+}
+
+pub(crate) fn optimal_at(rates: &CostMatrix, cap: LayerGrant) -> (LayerGrant, u64) {
     for spatial in (0..=cap.spatial).rev() {
         for temporal in (0..=cap.temporal).rev() {
-            let cost = t.bitrates[spatial as usize][temporal as usize];
+            let cost = rates[spatial as usize][temporal as usize];
             if cost > 0 {
                 return (LayerGrant { spatial, temporal }, cost);
             }
