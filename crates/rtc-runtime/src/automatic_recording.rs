@@ -54,7 +54,9 @@ impl Default for Work {
 #[derive(Default)]
 pub(crate) struct RecordingExecutor {
     work: Mutex<Work>,
-    drain_gate: tokio::sync::Mutex<()>,
+    // Room starts stay in the caller's future so its generation lease spans
+    // the RPC. Readers allow independent rooms to start concurrently.
+    drain_gate: tokio::sync::RwLock<()>,
 }
 impl RecordingExecutor {
     pub(crate) fn install(&self, launcher: Arc<dyn RecordingLauncher>) -> Result<(), String> {
@@ -81,17 +83,17 @@ impl RecordingExecutor {
     }
     pub(crate) fn submit(&self, room: RoomInfo, action: RecordingLaunch) {
         let mut work = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        if work.closing {
+            work.stats.failed += 1;
+            tracing::warn!("automatic recording rejected during server shutdown");
+            return;
+        }
         while let Some(result) = work.tasks.try_join_next() {
             Self::completed(&mut work, result);
         }
         // No arbitrary fixed in-flight cap: source permits all actual accepted
         // publications. Memory is proportional to real pending worker calls,
         // never to historical completed tracks or a detached unbounded queue.
-        if work.closing {
-            work.stats.failed += 1;
-            tracing::warn!("automatic recording rejected during server shutdown");
-            return;
-        }
         let Some(launcher) = work.launcher.clone() else {
             work.stats.failed += 1;
             tracing::error!("automatic recording launcher unavailable");
@@ -104,6 +106,10 @@ impl RecordingExecutor {
         room: RoomInfo,
         leg: rtc_core::auto_egress::RoomRecordingLeg,
     ) -> Result<(), String> {
+        let _room_start = self
+            .drain_gate
+            .try_read()
+            .map_err(|_| "server is shutting down".to_string())?;
         let launcher = {
             let work = self.work.lock().unwrap_or_else(|p| p.into_inner());
             if work.closing {
@@ -119,21 +125,18 @@ impl RecordingExecutor {
         self.work.lock().unwrap_or_else(|p| p.into_inner()).closing = true;
     }
     pub(crate) async fn drain(&self) {
-        // Every concurrent caller waits for the same completed drain, rather
-        // than returning early after another caller takes the JoinSet.
-        let _drain = self.drain_gate.lock().await;
-        let mut tasks = {
+        self.close_admission();
+        let _drain = self.drain_gate.write().await;
+        // Keep the JoinSet in the executor even if this waiter is cancelled.
+        // Only one drain polls it, and the mutex is released on every Pending.
+        std::future::poll_fn(|cx| {
             let mut work = self.work.lock().unwrap_or_else(|p| p.into_inner());
-            work.closing = true;
-
-            std::mem::take(&mut work.tasks)
-        };
-        while let Some(result) = tasks.join_next().await {
-            Self::completed(
-                &mut self.work.lock().unwrap_or_else(|p| p.into_inner()),
-                result,
-            );
-        }
+            while let Some(result) = std::task::ready!(work.tasks.poll_join_next(cx)) {
+                Self::completed(&mut work, result);
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
     }
     #[cfg(test)]
     fn stats(&self) -> RecordingWorkStats {
@@ -156,6 +159,19 @@ mod tests {
             _room: RoomInfo,
             _action: RecordingLaunch,
         ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>> {
+            self.hold()
+        }
+
+        fn launch_room(
+            &self,
+            _room: RoomInfo,
+            _leg: rtc_core::auto_egress::RoomRecordingLeg,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>> {
+            self.hold()
+        }
+    }
+    impl Held {
+        fn hold(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>> {
             let entered = self.entered.clone();
             let release = self.release.lock().unwrap().take().unwrap();
             Box::pin(async move {
@@ -165,19 +181,8 @@ mod tests {
             })
         }
     }
-    // No sleep/worker simulation: this proves tracking/drain, not media support.
-    #[tokio::test]
-    async fn pending_launch_is_tracked_until_real_completion_and_error_collected() {
-        let executor = Arc::new(RecordingExecutor::default());
-        let entered = Arc::new(Notify::new());
-        let (tx, rx) = oneshot::channel();
-        executor
-            .install(Arc::new(Held {
-                entered: entered.clone(),
-                release: Mutex::new(Some(rx)),
-            }))
-            .unwrap();
-        let room = RoomInfo {
+    fn test_room() -> RoomInfo {
+        RoomInfo {
             turn_password: String::new(),
             sid: "RM_owned".into(),
             name: "room".into(),
@@ -195,7 +200,59 @@ mod tests {
                 unix_micro: 0,
                 ticks: 0,
             },
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_admitted_room_launch_and_rejects_new_work() {
+        use rtc_core::auto_egress::RoomRecordingLeg;
+        let executor = Arc::new(RecordingExecutor::default());
+        let entered = Arc::new(Notify::new());
+        let (tx, rx) = oneshot::channel();
+        executor
+            .install(Arc::new(Held {
+                entered: entered.clone(),
+                release: Mutex::new(Some(rx)),
+            }))
+            .unwrap();
+        let owner = executor.clone();
+        let launch = tokio::spawn(async move {
+            owner
+                .launch_room(test_room(), RoomRecordingLeg::StartEgress(vec![]))
+                .await
+        });
+        entered.notified().await;
+        let mut drain = Box::pin(executor.drain());
+        tokio::select! {
+            biased;
+            _ = &mut drain => panic!("room launch still in flight"),
+            _ = std::future::ready(()) => {}
+        }
+        let refused = executor
+            .launch_room(test_room(), RoomRecordingLeg::StartEgress(vec![]))
+            .await;
+        assert_eq!(refused.unwrap_err(), "server is shutting down");
+        tx.send(()).unwrap();
+        drain.await;
+        assert_eq!(
+            launch.await.unwrap().unwrap_err(),
+            "actual-test-launch-failure"
+        );
+    }
+
+    // No sleep/worker simulation: this proves tracking/drain, not media support.
+    #[tokio::test]
+    async fn pending_launch_is_tracked_until_real_completion_and_error_collected() {
+        let executor = Arc::new(RecordingExecutor::default());
+        let entered = Arc::new(Notify::new());
+        let (tx, rx) = oneshot::channel();
+        executor
+            .install(Arc::new(Held {
+                entered: entered.clone(),
+                release: Mutex::new(Some(rx)),
+            }))
+            .unwrap();
+        let room = test_room();
         executor.submit(
             room.clone(),
             RecordingLaunch::Participant {
@@ -206,6 +263,12 @@ mod tests {
             },
         );
         entered.notified().await;
+        // A caller timing out while draining must not abort the worker RPC.
+        tokio::select! {
+            biased;
+            _ = executor.drain() => panic!("worker still in flight"),
+            _ = std::future::ready(()) => {}
+        }
         let owned = executor.clone();
         let draining = tokio::spawn(async move {
             owned.drain().await;
