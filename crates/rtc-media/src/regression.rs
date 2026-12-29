@@ -4094,6 +4094,63 @@ fn check_paused_media_probe(hide: bool) {
 }
 
 #[test]
+fn allocation_refresh_keeps_temporal_deficit_when_top_sample_disappears() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let ui = e.downs.get(di).unwrap().up;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    for temporal in 0..=2 {
+        up.record_bitrate_bytes(0, temporal, 62_500, now);
+    }
+    let first = now + Duration::from_secs(1);
+    up.advance_bitrate_reports(first);
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 1_200_000;
+    e.allocate_transport(tid, first);
+    assert_eq!(e.downs.get(di).unwrap().last_grant.temporal, 1);
+    assert!(e.transports[&tid].allocator_deficient);
+    let up = e.ups.get_mut(ui).unwrap();
+    for temporal in 0..=1 {
+        up.record_bitrate_bytes(0, temporal, 62_500, first);
+    }
+    let second = first + Duration::from_secs(1);
+    up.advance_bitrate_reports(second);
+    e.periodic_tick(second);
+    assert!(e.transports[&tid].allocator_deficient);
+    assert_eq!(e.downs.get(di).unwrap().last_grant.temporal, 1);
+    e.allocate_transport(tid, second);
+    assert!(!e.transports[&tid].allocator_deficient);
+}
+
+#[test]
+fn allocation_refresh_keeps_committed_deficit_until_reallocation() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 100_000;
+    e.allocate_transport(tid, now);
+    let d = e.downs.get(di).unwrap();
+    assert!(d.bw_paused && d.allocation_deficient);
+    // A dry sample changes live demand without changing the committed grant.
+    let up = e.ups.get_mut(d.up).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 62_500, now);
+    up.advance_bitrate_reports(now + Duration::from_secs(1));
+    let dry = now + Duration::from_secs(2);
+    up.advance_bitrate_reports(dry);
+    e.periodic_tick(dry);
+    assert!(e.transports[&tid].allocator_deficient);
+    assert!(e.downs.get(di).unwrap().bw_paused);
+    e.allocate_transport(tid, dry);
+    assert!(!e.transports[&tid].allocator_deficient);
+}
+
+#[test]
 fn removing_video_updates_deficiency_and_usage_without_regranting() {
     let now = Instant::now();
     let (mut engine, tid, large, mut peer, _) = peer_stats_connected_fixture(now);

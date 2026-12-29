@@ -2879,21 +2879,24 @@ impl MediaEngine {
         }
         t.allocated_bps = plan.allocated_bps;
         t.allocation_overshoot_bps = plan.overshoot_bps;
-        t.paused_video_tracks = tracks
-            .iter()
-            .enumerate()
-            .filter(|(k, track)| {
-                !plan.grant(*k).valid() && allocator::is_deficient(track, plan.grant(*k))
-            })
+        // Go adjustState reads Forwarder.lastAllocation.IsDeficient. A rate
+        // refresh or a failed boost can reprice a grant without committing
+        // one. Losing a temporal sample must not reset BWE in that case.
+        let deficient = |k: usize| {
+            let grant = plan.grant(k);
+            if use_current
+                && let Some(d) = video.get(k).and_then(|&di| downs.get(di))
+                && grant == d.last_grant
+            {
+                return d.allocation_deficient;
+            }
+            !hold && allocator::is_deficient(&tracks[k], grant)
+        };
+        t.paused_video_tracks = (0..tracks.len())
+            .filter(|&k| !plan.grant(k).valid() && deficient(k))
             .count();
-        // Go `adjustState` at the end of `allocateAllTracks`: any managed track
-        // still below its desired layer leaves the channel Deficient, and only a
-        // fully served set is Stable. An exempt (unmanaged) track always has its
-        // optimal layer, so it can never make the channel deficient.
-        // A temporary optimal-allocation hold is not channel deficiency.
         let was_deficient = t.allocator_deficient;
-        t.allocator_deficient =
-            !hold && (0..tracks.len()).any(|k| allocator::is_deficient(&tracks[k], plan.grant(k)));
+        t.allocator_deficient = (0..tracks.len()).any(deficient);
         if t.has_bwe && (was_deficient != t.allocator_deficient || t.allocator_ping_at.is_none()) {
             t.allocator_ping_at = Some(now + allocator_interval(t.allocator_deficient));
         }
@@ -2988,8 +2991,9 @@ impl MediaEngine {
             next_probe_wire_bps=?next_layer_wire_bps,
             grants=?tracks.iter().enumerate().map(|(k, track)| {
                 let grant = plan.grant(k);
-                (track.cost(grant), allocator::optimal(track).1,
-                 !hold && allocator::is_deficient(track, grant))
+                let deficient = video.get(k).and_then(|&di| downs.get(di))
+                    .is_some_and(|d| d.allocation_deficient);
+                (track.cost(grant), allocator::optimal(track).1, deficient)
             }).collect::<Vec<_>>(),
             costs=?cost_dbg, ladder=?ladder_dbg, "alloc cost sample");
         if let Some(remote) = &mut t.remote_feedback {
