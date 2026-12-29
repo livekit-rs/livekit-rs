@@ -159,3 +159,42 @@ fn adaptive_video_defaults_low_only_without_cached_settings() {
         )));
     }
 }
+
+#[test]
+fn unpublish_detaches_go_egress_before_video_flush_only() {
+    for (kind, source, mime) in [
+        (TrackKind::Audio, TrackSource::Microphone, "audio/opus"),
+        (TrackKind::Video, TrackSource::Camera, "video/VP8"),
+    ] {
+        let mut f = publication_fixture(kind, source, mime);
+        let sub = f.r.participants.get_mut(&f.b.sid).unwrap();
+        sub.info.kind = ParticipantKind::Egress;
+        sub.capabilities.video_publication_requires_rtp = true;
+        assert_eq!(admitted(&f.sub(true, 1)), vec![false]);
+        let owner = f.r.track_owner[&f.track].clone();
+        f.r.unpublish_track(
+            &owner,
+            &f.track,
+            true,
+            TrackClose::Announce,
+            f.at + Duration::from_secs(2),
+        );
+        let actions: Vec<_> =
+            f.r.take_effects()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Effect::Media(MediaCommand::Unsubscribe {
+                        disable_blank_video: true,
+                        ..
+                    }) => Some("detach"),
+                    Effect::Media(MediaCommand::UnpublishTrack { .. }) => Some("unpublish"),
+                    _ => None,
+                })
+                .collect();
+        if kind == TrackKind::Video {
+            assert_eq!(actions, ["detach", "unpublish"]);
+        } else {
+            assert_eq!(actions, ["unpublish"]);
+        }
+    }
+}

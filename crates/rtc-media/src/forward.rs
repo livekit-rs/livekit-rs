@@ -169,6 +169,12 @@ impl MediaEngine {
 
     pub(crate) fn subscribe(&mut self, spec: DownTrackSpec, now: Instant) {
         let key = (spec.subscriber.clone(), spec.track_sid.clone());
+        // A republished SID must not reuse the retiring sender or its RTP clock.
+        if let Some(&di) = self.down_by_key.get(&key)
+            && self.downs.get(di).is_some_and(|d| d.up == DownTrack::DETACHED)
+        {
+            self.remove_down(di, now);
+        }
         if let Some(&di) = self.down_by_key.get(&key) {
             // Resubscribe: restore settings immediately (subscriptionmanager.go:1508).
             if let Some(d) = self.downs.get_mut(di) {
@@ -276,6 +282,25 @@ impl MediaEngine {
         }
     }
 
+    pub(crate) fn flush_down(&mut self, di: usize, disable_blank_video: bool, now: Instant) -> bool {
+        self.downs.get_mut(di).is_some_and(|d| {
+            if d.close_deadline.is_some() {
+                return true;
+            }
+            if d.is_video() {
+                let supported = self.ups.get(d.up).is_some_and(|up| {
+                    up.mime.eq_ignore_ascii_case("video/vp8")
+                        || up.mime.eq_ignore_ascii_case("video/h264")
+                });
+                if disable_blank_video || !supported {
+                    return false;
+                }
+            }
+            crate::forward::downtrack_writable(d, &self.transports)
+                && d.begin_decoder_flush(now)
+        })
+    }
+
     pub(crate) fn remove_down(&mut self, di: usize, now: Instant) {
         self.retire_receiver_report_source(di);
         self.detach_down(di, now);
@@ -329,7 +354,13 @@ impl MediaEngine {
                 .map(|up| up.subscribers.clone())
                 .unwrap_or_default();
             for di in subscribers {
-                self.remove_down(di, now);
+                if self.flush_down(di, false, now) {
+                    // Slab indices can be reused immediately. The last negotiated
+                    // payload type suffices to finish the sender independently.
+                    self.downs.get_mut(di).unwrap().up = DownTrack::DETACHED;
+                } else {
+                    self.remove_down(di, now);
+                }
             }
             if let Some(up) = self.ups.remove(ui) {
                 self.up_by_mid.retain(|_, index| *index != ui);
@@ -1621,13 +1652,13 @@ impl MediaEngine {
         if !t.usable() || !t.can_send(mid) {
             return;
         }
-        let Some(up) = self.ups.get(d.up) else { return };
         let Some(params) = t.rtc.writer(mid).and_then(|w| {
             w.payload_params()
                 .find(|p| {
                     if let Some((_, pt)) = d.last_pt {
                         return p.pt() == pt;
                     }
+                    let Some(up) = self.ups.get(d.up) else { return false };
                     codecs::mime_of(p.spec().codec).eq_ignore_ascii_case(&up.mime)
                         || (p.spec().codec == Codec::Opus
                             && up.mime.eq_ignore_ascii_case("audio/red"))

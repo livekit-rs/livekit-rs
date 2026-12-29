@@ -789,23 +789,7 @@ impl MediaEngine {
                     .get(&(subscriber.clone(), track_sid.clone()))
                     .copied()
                 {
-                    let flushing = self.downs.get_mut(di).is_some_and(|d| {
-                        if d.close_deadline.is_some() {
-                            return true;
-                        }
-                        if d.is_video() {
-                            let supported = self.ups.get(d.up).is_some_and(|up| {
-                                up.mime.eq_ignore_ascii_case("video/vp8")
-                                    || up.mime.eq_ignore_ascii_case("video/h264")
-                            });
-                            if disable_blank_video || !supported {
-                                return false;
-                            }
-                        }
-                        crate::forward::downtrack_writable(d, &self.transports)
-                            && d.begin_decoder_flush(now)
-                    });
-                    if !flushing {
+                    if !self.flush_down(di, disable_blank_video, now) {
                         self.remove_down(di, now);
                     }
                 } else {

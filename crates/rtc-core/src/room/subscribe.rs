@@ -377,7 +377,7 @@ impl Room {
         }
     }
 
-    fn disable_blank_video(&self, sid: &ParticipantSid) -> bool {
+    pub(super) fn disable_blank_video(&self, sid: &ParticipantSid) -> bool {
         self.participants.get(sid).is_some_and(|p| {
             p.info.kind == ParticipantKind::Egress && p.capabilities.video_publication_requires_rtp
         })

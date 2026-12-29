@@ -272,6 +272,9 @@ pub(crate) struct DownTrack {
 }
 
 impl DownTrack {
+    /// No source remains while the final decoder flush is in flight.
+    pub(crate) const DETACHED: usize = usize::MAX;
+
     pub(crate) fn debug_timestamp_offset(&self) -> u64 {
         0u64.wrapping_sub(self.ts_offset as u64)
     }

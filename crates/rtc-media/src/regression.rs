@@ -311,32 +311,42 @@ fn mute_wire_opus() {
     check_mute_wire("audio/opus", 111, &expected);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CloseAction {
+    None,
+    Unsubscribe,
+    Unpublish,
+}
+
 #[test]
 fn close_wire_vp8() {
-    check_mute_packets("video/VP8", 96, crate::blank::VP8, true, 6, false, true);
+    check_mute_packets("video/VP8", 96, crate::blank::VP8, true, 6, false, CloseAction::Unsubscribe);
+    check_mute_packets("video/VP8", 96, crate::blank::VP8, true, 6, false, CloseAction::Unpublish);
 }
 
 #[test]
 fn close_wire_go_egress_skips_video() {
-    check_mute_packets("video/VP8", 96, &[], true, 0, false, true);
+    check_mute_packets("video/VP8", 96, &[], true, 0, false, CloseAction::Unsubscribe);
 }
 
 #[test]
 fn close_wire_h264() {
-    check_mute_packets("video/H264", 108, crate::blank::H264_STAP_A, true, 6, false, true);
+    check_mute_packets("video/H264", 108, crate::blank::H264_STAP_A, true, 6, false, CloseAction::Unsubscribe);
+    check_mute_packets("video/H264", 108, crate::blank::H264_STAP_A, true, 6, false, CloseAction::Unpublish);
 }
 
 #[test]
 fn go_startup_video_padding_wire() {
-    check_mute_packets("video/VP8", 96, &[], false, 50, true, false);
+    check_mute_packets("video/VP8", 96, &[], false, 50, true, CloseAction::None);
 }
 
 fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
-    check_mute_packets(mime, output, silence, false, 50, false, false);
-    check_mute_packets(mime, output, silence, false, 250, true, false);
-    check_mute_packets(mime, output, silence, true, 50, false, false);
-    check_mute_packets(mime, output, silence, true, 5, false, false);
-    check_mute_packets(mime, output, silence, true, 10, false, true);
+    check_mute_packets(mime, output, silence, false, 50, false, CloseAction::None);
+    check_mute_packets(mime, output, silence, false, 250, true, CloseAction::None);
+    check_mute_packets(mime, output, silence, true, 50, false, CloseAction::None);
+    check_mute_packets(mime, output, silence, true, 5, false, CloseAction::None);
+    check_mute_packets(mime, output, silence, true, 10, false, CloseAction::Unsubscribe);
+    check_mute_packets(mime, output, silence, true, 10, false, CloseAction::Unpublish);
 }
 
 fn check_mute_packets(
@@ -346,7 +356,7 @@ fn check_mute_packets(
     subscriber_mute: bool,
     expected_frames: usize,
     startup: bool,
-    unsubscribe: bool,
+    close: CloseAction,
 ) {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
@@ -355,6 +365,7 @@ fn check_mute_packets(
     use str0m::net::{Protocol, Receive};
     use str0m::{Candidate, Event, Input, Output};
 
+    let unsubscribe = close != CloseAction::None;
     let start = Instant::now();
     let mut engine = engine(start);
 
@@ -531,7 +542,21 @@ fn check_mute_packets(
             assert!(down.startup_next.is_none());
         }
         if sent >= 4 && !muted {
-            if unsubscribe {
+            if close == CloseAction::Unpublish {
+                let old = engine.up_by_sid[&track];
+                engine.handle_command(
+                    rtc_core::media_api::MediaCommand::UnpublishTrack {
+                        track_sid: track.clone(),
+                    },
+                    now,
+                );
+                assert!(!engine.up_by_sid.contains_key(&track));
+                let replacement = TrackSid::from("TR_replacement");
+                engine.bind_track(tid, &tx_mid.to_string(), replacement.clone(), now);
+                assert_eq!(engine.up_by_sid[&replacement], old);
+                let di = engine.down_by_key[&("PA_test".into(), track.clone())];
+                assert_ne!(engine.downs.get(di).unwrap().up, old);
+            } else if unsubscribe {
                 engine.handle_command(
                     rtc_core::media_api::MediaCommand::Unsubscribe {
                         disable_blank_video: video && expected_frames == 0,

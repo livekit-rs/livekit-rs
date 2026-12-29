@@ -1037,9 +1037,6 @@ impl Room {
         self.track_owner.remove(track_sid);
         self.track_kinds.remove(track_sid);
         self.track_features.remove(track_sid);
-        self.media(MediaCommand::UnpublishTrack {
-            track_sid: track_sid.clone(),
-        });
         let mut released = Vec::new();
         for (subscriber, p) in &mut self.participants {
             if let Some(sub) = p.subscriptions.get_mut(track_sid) {
@@ -1064,6 +1061,22 @@ impl Room {
                 sub.prepared = false;
             }
         }
+        // Go egress clients must detach before the receiver flushes the
+        // remaining video subscribers. Audio always drains normally.
+        if track.kind == TrackKind::Video {
+            for subscriber in &released {
+                if self.disable_blank_video(subscriber) {
+                    self.media(MediaCommand::Unsubscribe {
+                        subscriber: subscriber.clone(),
+                        track_sid: track_sid.clone(),
+                        disable_blank_video: true,
+                    });
+                }
+            }
+        }
+        self.media(MediaCommand::UnpublishTrack {
+            track_sid: track_sid.clone(),
+        });
         for subscriber in released {
             self.retry_capacity_waiters(&subscriber, track.kind, now);
         }
