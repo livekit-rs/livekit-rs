@@ -8613,6 +8613,12 @@ fn check_backup_codec_announcement(announced_mime: &str) {
         2,
         "both declared codecs must be truly enabled, not collapsed by fallback registration"
     );
+    if announced_mime == "video/VP8" {
+        // The backup reuses a cancelled publication's alias. The explicit
+        // SID update gives it an open owner without clearing pending history.
+        room.participants.get_mut(&owner.sid).unwrap()
+            .remember_released_cids(vec!["old".into(), "backup-cid".into()]);
+    }
     let mut backup = add_track("backup-cid", TrackKind::Video, TrackSource::Camera);
     backup.sid = Some(track.clone());
     backup.simulcast_codecs = vec![SimulcastCodecRequest {
@@ -8651,6 +8657,10 @@ fn check_backup_codec_announcement(announced_mime: &str) {
             .iter()
             .all(|effect| !matches!(effect, Effect::Media(MediaCommand::BindTrack { .. })))
     );
+    let mut wrong_kind = event("2", "primary-cid", "audio/opus", transport);
+    wrong_kind.kind = TrackKind::Audio;
+    room.media_arrives(wrong_kind, now);
+    assert!(room.participants[&owner.sid].parked_media.is_empty());
     room.media_arrives(event("1", "backup-cid", announced_mime, transport), now);
     let effects = room.take_effects();
     assert!(effects.iter().any(|effect|matches!(effect,Effect::Media(MediaCommand::BindTrack{transport:tid,mid,track_sid}) if *tid==transport && mid=="1" && track_sid==&track)));

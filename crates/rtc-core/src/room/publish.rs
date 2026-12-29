@@ -476,26 +476,23 @@ impl Room {
     /// Match remote media to a pending track (signaling.md §4.1).
     pub(super) fn remote_media_added(&mut self, media: RemoteMedia, now: Instant) {
         let sid = media.participant.clone();
-        // A second codec belongs to the already published logical track. It is
-        // not another pending publication and must never consume the next
-        // same-kind AddTrack as a fallback.
-        let additional = self.participants.get_mut(&sid).and_then(|p| {
-            if p.is_disconnected()
-                || p.publish_transport() != media.transport
-                || p.is_released_cid(&media.msid_track_id)
-            {
-                return None;
+        let Some(p) = self.participants.get_mut(&sid) else {
+            return;
+        };
+        if p.is_disconnected() || p.publish_transport() != media.transport {
+            return;
+        }
+        // Go resolves an open publication before consulting cancelled pending
+        // IDs. A SID-based backup update can explicitly reuse one of those IDs.
+        let cid = &media.msid_track_id;
+        let owner = p.info.tracks.iter_mut().find_map(|track| {
+            let index = track_codec_index(track, cid)?;
+            Some((track, index))
+        });
+        if let Some((track, codec_index)) = owner {
+            if track.kind != media.kind || !p.grants.video.can_publish_source(track.source) {
+                return;
             }
-            let pos = p.info.tracks.iter().position(|track| {
-                track.kind == media.kind && track_has_cid(track, &media.msid_track_id)
-            })?;
-            if !p.grants.video.can_publish_source(p.info.tracks[pos].source) {
-                return None;
-            }
-            let track = &mut p.info.tracks[pos];
-            let codec_index = track.codecs.iter().position(|codec| {
-                codec.cid == media.msid_track_id || codec.sdp_cid == media.msid_track_id
-            })?;
             let codec = &mut track.codecs[codec_index];
             codec.mid = media.mid.clone();
             codec.sdp_cid = media.msid_track_id.clone();
@@ -508,9 +505,6 @@ impl Room {
             track.version.advance();
             let info = track.clone();
             p.mark_dirty();
-            Some(info)
-        });
-        if let Some(info) = additional {
             let primary_cid = info
                 .codecs
                 .first()
@@ -529,34 +523,13 @@ impl Room {
             self.media(MediaCommand::UpdatePublishedTrack { track: spec });
             return;
         }
-        // A known published CID rejected above (for example after permission
-        // revocation) is never eligible to consume another pending track.
-        if self.participants.get(&sid).is_some_and(|participant| {
-            participant
-                .info
-                .tracks
-                .iter()
-                .any(|track| track.kind == media.kind && track_has_cid(track, &media.msid_track_id))
-        }) {
+        if p.is_released_cid(cid) {
             return;
         }
         let matched = {
-            let Some(p) = self.participants.get_mut(&sid) else {
-                return;
-            };
-            // A media event may outlive the transport/publication that produced
-            // it. In particular a released cid must never fall back to a new
-            // pending track merely because both are audio or both are video.
-            if p.is_disconnected()
-                || p.publish_transport() != media.transport
-                || p.is_released_cid(&media.msid_track_id)
-            {
-                return;
-            }
             // Go getPendingTrack resolves the signal CID, then codec CID,
             // before checking kind. Only an unknown ID may fall back by kind.
             // Queued or already bound declarations still reserve their IDs.
-            let cid = &media.msid_track_id;
             let signal = p.pending.iter().position(|t| t.request.cid == *cid);
             let reserved = || {
                 p.deferred_publications
@@ -1576,10 +1549,14 @@ fn clear_server_owned_layers(req: &mut AddTrack) {
 }
 
 fn track_has_cid(track: &TrackInfo, cid: &str) -> bool {
-    track
-        .codecs
-        .iter()
-        .any(|c| c.cid == cid || c.sdp_cid == cid)
+    track_codec_index(track, cid).is_some()
+}
+
+fn track_codec_index(track: &TrackInfo, cid: &str) -> Option<usize> {
+    if cid.is_empty() {
+        return None;
+    }
+    track.codecs.iter().position(|c| c.cid == cid || c.sdp_cid == cid)
 }
 
 fn normalized_codec_name(codec: &str) -> Option<&'static str> {
