@@ -86,6 +86,7 @@ fn remote_sdp_within_limits(sdp: &str) -> bool {
 
 /// One audio/video section of a client offer (text-level info str0m does not expose).
 struct OfferSection {
+    preference_id: Option<String>,
     offers_opus_red: bool,
     mid: Mid,
     mid_str: String,
@@ -107,6 +108,10 @@ fn offer_sections(sdp: &str) -> Vec<OfferSection> {
             let mid_str = sdp_munge::section_mid(s)?.to_string();
             let (sources, uses_rids) = sdp_receiver_sources(s);
             Some(OfferSection {
+                // Go ExtractStreamID requires media-level msid for codec selection.
+                // SSRC msid remains valid for receiver registration below.
+                preference_id: sdp_munge::attr(s, "msid")
+                    .map(|v| v.split(' ').nth(1).unwrap_or(v).to_owned()),
                 offers_opus_red: kind == "audio" && sdp_munge::offers_opus_red(s),
                 mid: Mid::from(mid_str.as_str()),
                 mid_str,
@@ -658,15 +663,15 @@ impl MediaEngine {
                         {
                             previous.preferred_audio_mime
                         } else {
-                            match_expected(
-                                &t.expected,
-                                TrackKind::Audio,
-                                &msid_track_id,
-                                &claimed_audio,
-                            )
-                            .and_then(|spec| {
+                            s.preference_id.as_deref().and_then(|id| {
+                                let spec = match_expected(
+                                    &t.expected,
+                                    TrackKind::Audio,
+                                    id,
+                                    &claimed_audio,
+                                )?;
                                 claimed_audio.push(spec.sid.clone());
-                                publisher_audio_preference(spec, &msid_track_id, s.offers_opus_red)
+                                publisher_audio_preference(spec, id, s.offers_opus_red)
                             })
                         };
                         preferred.and_then(|mime| {
@@ -2035,6 +2040,9 @@ impl MediaEngine {
         let mime = t
             .remote_info
             .get(&mid)
+            // Audio already reflects the receiver order. An SSRC-level CID
+            // must not override that order when binding the track.
+            .filter(|_| kind == TrackKind::Video)
             .and_then(|info| {
                 spec.codecs.iter().find(|codec| {
                     codec.cid == info.msid_track_id || codec.sdp_cid == info.msid_track_id
@@ -2052,8 +2060,6 @@ impl MediaEngine {
                         })
                     })
             })
-            // Keep the receiver's canonical spelling for the same codec.
-            .filter(|codec| kind != TrackKind::Audio || !codec.mime_type.eq_ignore_ascii_case(&mime))
             .map(|codec| codec.mime_type.clone())
             .unwrap_or(mime);
 

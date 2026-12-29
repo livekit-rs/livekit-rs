@@ -7404,6 +7404,8 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
     use rtc_core::model::{TrackCodec, TrackKind, TrackSource};
 
     for (one_shot, entry, disable_red, pcmu_red, declared, want) in [
+        (true, "whip-no-msid", false, false, "", "audio/opus"),
+        (false, "signal-ssrc-only", false, false, "audio/PCMU", "audio/opus"),
         (true, "whip", false, false, "", "audio/red"),
         (true, "whip-disabled", true, false, "", "audio/opus"),
         (false, "signal", false, false, "", "audio/red"),
@@ -7457,15 +7459,32 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             .enable_opus(true, offer_red && !pcmu_red)
             .enable_pcmu(true, pcmu_red)
             .build(now);
-        let events = offer(&mut engine, &mut peer, tid, now, |change| {
-            change.add_media(
-                MediaKind::Audio,
-                Direction::SendOnly,
-                Some("c63-stream".into()),
-                Some("c63-audio".into()),
-                None,
-            );
-        });
+        let events = offer_with_sdp(
+            &mut engine,
+            &mut peer,
+            tid,
+            now,
+            |change| {
+                change.add_media(
+                    MediaKind::Audio,
+                    Direction::SendOnly,
+                    Some("c63-stream".into()),
+                    Some("c63-audio".into()),
+                    None,
+                );
+            },
+            |sdp| match entry {
+                "whip-no-msid" | "signal-ssrc-only" => sdp
+                    .split_inclusive('\n')
+                    .filter(|line| !line.starts_with("a=msid:"))
+                    .filter(|line| {
+                        entry == "signal-ssrc-only"
+                            || !(line.starts_with("a=ssrc:") && line.contains(" msid:"))
+                    })
+                    .collect(),
+                _ => sdp,
+            },
+        );
         let media = events
             .iter()
             .find_map(|event| match event {
