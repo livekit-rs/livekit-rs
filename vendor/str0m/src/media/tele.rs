@@ -78,6 +78,8 @@ impl TelephonePackets {
             wallclock,
             rtp_time,
             not_before: Some(not_before),
+            sequence_gap: 0,
+            dropped_slot: false,
             start_of_talk_spurt: marker,
             data,
             ext_vals: self.ext_vals.clone(),

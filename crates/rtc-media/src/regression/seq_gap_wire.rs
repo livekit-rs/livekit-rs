@@ -17,6 +17,7 @@ enum Fault {
     /// The subscriber disables the track for a while (Go `Forwarder.Mute`:
     /// `shouldDrop` without munging, then a resync through `UpdateSnTsOffsets`).
     SubscriberMute,
+    QueuedDrop,
 }
 
 struct Observed {
@@ -77,6 +78,8 @@ fn run(fault: Fault) -> Observed {
     // Upstream sequence numbers that never reach the SFU, including retransmissions.
     let mut lost_upstream: Option<(u16, u16)> = None;
     let mut first_upstream: Option<u16> = None;
+    let mut queued_drop = false;
+    let mut burst = Vec::new();
     let mut downstream: Vec<u16> = Vec::new();
     let mut downstream_nacks = 0u64;
     let (mut muted_once, mut muted_at) = (false, None::<u64>);
@@ -101,6 +104,15 @@ fn run(fault: Fault) -> Observed {
                     opus.clone(),
                 )
                 .unwrap();
+            if fault == Fault::QueuedDrop && !queued_drop && downstream.len() >= 50 {
+                // Queue all three writes before polling. Only the second write
+                // should skip two sequence numbers and occupy a padding slot.
+                queued_drop = true;
+                let time = MediaTime::new(tick * 480, Frequency::FORTY_EIGHT_KHZ);
+                client.writer(tx_mid).unwrap().sequence_gap(2)
+                    .write_dropped_slot(pt, now, time).unwrap();
+                client.writer(tx_mid).unwrap().write(pt, now, time, opus.clone()).unwrap();
+            }
         }
         loop {
             match client.poll_output().unwrap() {
@@ -110,6 +122,17 @@ fn run(fault: Fault) -> Observed {
                         && p.contents[1] & 0x7f == 111;
                     if rtp {
                         let seq = u16::from_be_bytes([p.contents[2], p.contents[3]]);
+                        if queued_drop && burst.len() < 3 {
+                            burst.push((seq, p.contents[0] & 0x20 != 0));
+                            if burst.len() == 3 {
+                                let first = burst[0].0;
+                                assert_eq!(burst, [
+                                    (first, false),
+                                    (first.wrapping_add(3), true),
+                                    (first.wrapping_add(4), false),
+                                ]);
+                            }
+                        }
                         let first = *first_upstream.get_or_insert(seq);
                         // After 100 packets, ten consecutive sequence numbers are lost for good.
                         if fault == Fault::UpstreamLoss
@@ -188,10 +211,16 @@ fn run(fault: Fault) -> Observed {
         injected: match fault {
             Fault::UpstreamLoss => lost_upstream.is_some(),
             Fault::SubscriberMute => muted_once,
+            Fault::QueuedDrop => burst.len() == 3,
         },
         downstream,
         nacks: downstream_nacks,
     }
+}
+
+#[test]
+fn queued_frame_gap_precedes_only_the_dropped_slot_on_wire() {
+    assert!(run(Fault::QueuedDrop).injected);
 }
 
 #[test]

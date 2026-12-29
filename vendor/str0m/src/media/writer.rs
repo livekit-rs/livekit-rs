@@ -26,10 +26,29 @@ pub struct Writer<'a> {
     rid: Option<Rid>,
     start_of_talkspurt: Option<bool>,
     tele_event: Option<TelephoneEvent>,
+    sequence_gap: u64,
+    dropped_slot: bool,
     ext_vals: ExtensionValues,
 }
 
 impl<'a> Writer<'a> {
+    /// Reserve missing input packets immediately before this frame is packetized.
+    pub fn sequence_gap(mut self, count: u64) -> Self {
+        self.sequence_gap = count;
+        self
+    }
+
+    /// Occupy the filtered packet following a gap without sending codec payload.
+    pub fn write_dropped_slot(
+        mut self,
+        pt: Pt,
+        wallclock: Instant,
+        rtp_time: MediaTime,
+    ) -> Result<(), RtcError> {
+        self.dropped_slot = true;
+        self.write(pt, wallclock, rtp_time, Vec::new())
+    }
+
     /// Label all packets of this frame for local retransmission filtering.
     pub fn rtx_source_spatial(mut self, spatial: u8) -> Self {
         self.ext_vals.rtx_source_spatial = spatial;
@@ -46,6 +65,8 @@ impl<'a> Writer<'a> {
             rid: None,
             start_of_talkspurt: None,
             tele_event: None,
+            sequence_gap: 0,
+            dropped_slot: false,
             ext_vals: ExtensionValues::default(),
         }
     }
@@ -222,8 +243,14 @@ impl<'a> Writer<'a> {
                 pt,
                 rid: self.rid,
                 wallclock,
-                rtp_time,
+                rtp_time: if self.dropped_slot {
+                    rtp_time.rebase(clock_rate)
+                } else {
+                    rtp_time
+                },
                 not_before: None,
+                sequence_gap: self.sequence_gap,
+                dropped_slot: self.dropped_slot,
                 data,
                 start_of_talk_spurt: self.start_of_talkspurt.unwrap_or(false),
                 ext_vals: self.ext_vals.clone(),

@@ -1709,6 +1709,10 @@ impl StreamTx {
         Some(rtp_time.rebase(clock_rate))
     }
 
+    pub(crate) fn skip_sequence_numbers(&mut self, count: u64) {
+        self.seq_no = (*self.seq_no).wrapping_add(count).into();
+    }
+
     /// Reserve the next native outgoing RTP sequence number for an original
     /// packet forwarding path. Subsequent explicit writes share this counter.
     pub fn next_seq_no(&mut self) -> SeqNo {

@@ -958,8 +958,32 @@ impl MediaEngine {
                 }
                 let seq = (**data.seq_range.start(), **data.seq_range.end());
                 let Forward::Send { resumed } = verdict else {
-                    // Go munges, then PacketDropped: the position moves, no gap.
+                    // Contiguous drops compact. After genuine loss, keep the
+                    // missing slots and pad the first filtered packet so the
+                    // subscriber does not NACK a deliberate drop.
+                    let previous_gap = d.pending_seq_gap;
                     d.observe_source_seq(data.rid, data.pt, seq.0, seq.1, false, false);
+                    if is_video
+                        && d.pending_seq_gap > previous_gap
+                        && let Some((input, pt)) = d.last_pt
+                        && input == data.pt
+                        && let Some(t) = transports.get_mut(&out_tid)
+                        && t.usable()
+                        && t.can_send(mid)
+                        && let Some(writer) = t.rtc.writer(mid)
+                    {
+                        let time = d.out_time(data.time, data.network_time);
+                        if writer
+                            .sequence_gap(d.pending_seq_gap)
+                            .write_dropped_slot(pt, data.network_time, time)
+                            .is_ok()
+                        {
+                            d.pending_seq_gap = 0;
+                            if !dirty.contains(&out_tid) {
+                                dirty.push(out_tid);
+                            }
+                        }
+                    }
                     continue;
                 };
 
@@ -1075,17 +1099,8 @@ impl MediaEngine {
                     _ => None,
                 };
                 let gap = std::mem::take(&mut d.pending_seq_gap);
-                let writer = if gap > 0 {
-                    drop(writer);
-                    if let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None) {
-                        for _ in 0..gap {
-                            stream.next_seq_no();
-                        }
-                    }
-                    let Some(writer) = t.rtc.writer(mid) else {
-                        continue;
-                    };
-                    writer
+                let writer = if red_wire.is_none() {
+                    writer.sequence_gap(gap)
                 } else {
                     writer
                 };
@@ -1162,6 +1177,9 @@ impl MediaEngine {
                         let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
                             continue;
                         };
+                        for _ in 0..gap {
+                            stream.next_seq_no();
+                        }
                         let seq_no = stream.next_seq_no();
                         let mut ext_vals = str0m::rtp::ExtensionValues::default();
                         ext_vals.abs_capture_time = data.ext_vals.abs_capture_time;

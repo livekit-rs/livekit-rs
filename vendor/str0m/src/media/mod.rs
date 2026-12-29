@@ -214,6 +214,8 @@ pub(crate) struct ToPayload {
     /// Optional send deadline, acting as an informal pacer. Telephone packets use it to
     /// spread updates over the event duration; regular media has no deadline.
     pub not_before: Option<Instant>,
+    pub sequence_gap: u64,
+    pub dropped_slot: bool,
     pub start_of_talk_spurt: bool,
     pub data: Arc<[u8]>,
     pub ext_vals: ExtensionValues,
@@ -662,6 +664,20 @@ impl Media {
         };
 
         let pt = *pt;
+
+        // Earlier frames may still be queued when a gap is reported. Only
+        // reserve numbers here, after those frames have been packetized.
+        stream.skip_sequence_numbers(to_payload.sequence_gap);
+        if to_payload.dropped_slot {
+            let seq = stream.next_seq_no();
+            stream.write_rtp(crate::streams::RtpWrite::padding_only(
+                pt,
+                seq,
+                to_payload.rtp_time.numer() as u32,
+                to_payload.wallclock,
+            ));
+            return Ok(());
+        }
 
         let rtp_size: usize = mtu - SRTP_OVERHEAD;
         // align to SRTP block size to minimize padding needs
