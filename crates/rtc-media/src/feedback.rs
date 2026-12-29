@@ -520,14 +520,8 @@ impl Feedback {
             repeated,
             now,
         );
-        tracing::debug!(transport=self.transport.as_deref(), mode=?self.mode,receiver_estimate_bps=estimate,expected_usage_bps=self.expected,
-            packets_delta=packets,repeated_packet_nacks_delta=repeated,policy_state=?self.policy.state(),
-            committed_capacity_bps=self.committed,observation=%self.policy.observation(now),
-            remb_owner=?self.remb_mid.map(|m| m.to_string()),remb_ssrc=?self.remb_ssrc,
-            nack_totals=?stats.iter().filter(|s| self.video_mids.contains(&s.mid))
-                .map(|s| (s.ssrc, s.generation, s.packet_nacks, s.throttled_nacks)).collect::<Vec<_>>(),
-            streams=?self.inventory(stats),
-            "remote feedback sample");
+        let previous_capacity = self.committed;
+        let mut applied = false;
         if let Some(change) = change
             && change.to == CongestionState::Congested
         {
@@ -537,12 +531,21 @@ impl Feedback {
                 self.finish(rtc, stats, false, now);
             } else {
                 self.committed = change.capacity;
-                return true;
+                applied = true;
             }
         }
+        tracing::debug!(transport=self.transport.as_deref(), mode=?self.mode,receiver_estimate_bps=estimate,expected_usage_bps=self.expected,
+            packets_delta=packets,repeated_packet_nacks_delta=repeated,policy_state=?self.policy.state(),
+            previous_capacity_bps=previous_capacity,committed_capacity_bps=self.committed,
+            policy_capacity_bps=self.policy.capacity(),capacity_applied=applied,observation=%self.policy.observation(now),
+            remb_owner=?self.remb_mid.map(|m| m.to_string()),remb_ssrc=?self.remb_ssrc,
+            nack_totals=?stats.iter().filter(|s| self.video_mids.contains(&s.mid))
+                .map(|s| (s.ssrc, s.generation, s.packet_nacks, s.throttled_nacks)).collect::<Vec<_>>(),
+            streams=?self.inventory(stats),
+            "remote feedback sample");
         // Go keeps grants on Congested -> None. Recovery spends headroom
         // after probe finalization, including when the probe is already active.
-        false
+        applied
     }
     fn result(
         active: &Active,

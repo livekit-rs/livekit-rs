@@ -256,3 +256,20 @@ fn repeated_nacks_start_window_and_exact_minimum_is_not_triggered() {
     assert_eq!(changed.to, CongestionState::Congested);
     assert_eq!(c.capacity(), 866_666);
 }
+
+#[test]
+fn paused_loss_window_commits_zero_despite_positive_remb() {
+    let start = Instant::now();
+    let mut c = RemoteController::new(RemoteBweConfig::default(), start);
+    assert!(c.on_remb(29_301, 1_876_245, 70, 415, start).is_none());
+    let mature = start + Duration::from_millis(2_001);
+    let initial = c.on_remb(29_301, 1_876_245, 0, 0, mature).unwrap();
+    assert_eq!(initial.capacity, 29_301);
+    // Pausing removes expected usage while the previous NACK window is still live.
+    let paused = mature + Duration::from_millis(650);
+    let update = c.on_remb(29_301, 0, 0, 0, paused).unwrap();
+    assert_eq!(update.from, CongestionState::Congested);
+    assert_eq!(update.to, CongestionState::Congested);
+    assert_eq!(update.capacity, 0);
+    assert_eq!(c.capacity(), 0);
+}
