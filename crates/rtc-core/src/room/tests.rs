@@ -9448,32 +9448,50 @@ mod addtrack_gates {
         );
         room.take_effects();
         let sid = room.participants[&publisher.sid].info.tracks[0].sid.clone();
+        let version = room.participants[&publisher.sid].info.tracks[0].version.clone();
         let mut update = add_track("backup", TrackKind::Video, TrackSource::Camera);
         update.sid = Some(sid.clone());
         update.simulcast_codecs = vec![SimulcastCodecRequest {
             codec: "VP8".into(),
             cid: "backup".into(),
-            layers: vec![layer(VideoQuality::High, 44)],
+            layers: vec![layer(VideoQuality::High, 44), layer(VideoQuality::Low, 11)],
             layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
         }];
+        // UpdateCodecInfo compares the declared short codec name. A full MIME
+        // here must not overwrite the preceding VP8 assignment.
+        update.simulcast_codecs.push(SimulcastCodecRequest {
+            codec: "video/vp8".into(),
+            cid: "wrong".into(),
+            layers: vec![],
+            layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+        });
         room.handle_request(
             &publisher.sid,
             publisher.generation,
             SessionRequest::AddTrack(update),
             now,
         );
-        let updated = published(&signals_to(&room.take_effects(), &publisher.sid));
+        let effects = room.take_effects();
+        let updated = published(&signals_to(&effects, &publisher.sid));
         assert_eq!(updated.sid, sid);
         let codec = updated
             .codecs
             .iter()
             .find(|codec| codec.cid == "backup")
             .expect("the update names its own codec cid");
-        assert_eq!(
-            codec.layers,
-            server_owned_cleared(vec![layer(VideoQuality::High, 44)]),
-            "the client cannot claim an SSRC, RID or spatial index through a codec update"
-        );
+        let mut expected = server_owned_cleared(vec![
+            layer(VideoQuality::High, 44),
+            layer(VideoQuality::Low, 11),
+        ]);
+        expected[0].spatial_layer = 1;
+        expected[0].rid = "h".into();
+        expected[1].rid = "q".into();
+        assert_eq!(codec.layers, expected);
+        assert_eq!(updated.version, version);
+        assert!(effects.iter().any(|effect| matches!(
+            effect, Effect::Media(MediaCommand::UpdatePublishedTrack { track })
+            if track.sid == sid && track.codecs == updated.codecs
+        )));
         assert_eq!(codec.layers[0].quality, VideoQuality::High);
         assert_eq!(codec.layers[0].bitrate, 44_000);
     }

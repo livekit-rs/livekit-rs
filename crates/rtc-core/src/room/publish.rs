@@ -90,19 +90,23 @@ impl Room {
                 match p.published_mut(&existing) {
                     Some(track) => {
                         for c in &req.simulcast_codecs {
-                            let mime = qualify_mime(req.kind, &c.codec);
-                            if let Some(codec) = track
-                                .codecs
-                                .iter_mut()
-                                .find(|codec| codec.mime_type.eq_ignore_ascii_case(&mime))
-                            {
+                            let name = normalized_codec_name(&c.codec);
+                            if let Some(codec) = track.codecs.iter_mut().find(|codec| {
+                                codec.mime_type.split_once('/')
+                                    .and_then(|(_, subtype)| normalized_codec_name(subtype)) == name
+                            }) {
                                 codec.cid.clone_from(&c.cid);
                                 if !c.layers.is_empty() {
                                     codec.layers.clone_from(&c.layers);
+                                    // UpdateCodecInfo derives default RIDs from the
+                                    // qualities present, retaining client layer order.
+                                    apply_sdp_rids(&mut codec.layers, &[]);
+                                    for layer in &mut codec.layers {
+                                        layer.rid = ["q", "h", "f"][layer.spatial_layer as usize].into();
+                                    }
                                 }
                             }
                         }
-                        track.version.advance();
                         let t = track.clone();
                         p.mark_dirty();
                         Some(t)
@@ -117,8 +121,9 @@ impl Room {
                     if let Some(transport) = transport {
                         self.media(MediaCommand::ExpectTrack {
                             transport,
-                            track: spec,
+                            track: spec.clone(),
                         });
+                        self.media(MediaCommand::UpdatePublishedTrack { track: spec });
                     }
                     self.signal(
                         sid,
@@ -1602,16 +1607,6 @@ fn normalized_mime(mime: &str) -> Option<&'static str> {
     prefix
         .eq_ignore_ascii_case(expected_prefix)
         .then_some(codec)
-}
-
-fn qualify_mime(kind: TrackKind, codec: &str) -> String {
-    if codec.contains('/') {
-        return codec.to_string();
-    }
-    match kind {
-        TrackKind::Audio => format!("audio/{codec}"),
-        _ => format!("video/{codec}"),
-    }
 }
 
 fn is_svc(mime: &str) -> bool {
