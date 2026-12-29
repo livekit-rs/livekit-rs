@@ -8,7 +8,7 @@
 //!   queue delivers sequentially.
 //! * `max_depth` (default 200) is enforced at enqueue ("queue is full"),
 //!   `max_age` (default 30 s) at dequeue ("age").
-//! * A queue idle for 5 min is retired by its worker.
+//! * Idle queues are cached for up to 5 min. Excess workers retire on drain.
 //! * Dispatch and queue-depth Prometheus series are incremented at the same
 //!   points as upstream (`stats.rs`).
 //! * Every recorded dispatch outcome also builds a Go-shaped `WEBHOOK` analytics
@@ -60,7 +60,8 @@ pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_DEPTH: usize = 200;
 /// `defaultTimeout`: idle queues are stopped after this long.
 pub const QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-/// Bound on distinct queues per URL (≈ concurrently active rooms).
+/// Maximum number of queues per destination retained for idle reuse.
+/// Active resources are admitted independently, like Go's ResourceURLNotifier.
 pub const MAX_QUEUES_PER_URL: usize = 10_000;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The oracle puts a total over every webhook attempt: `defaultClientTimeout` is assigned to
@@ -93,6 +94,7 @@ pub enum WebhookError {
     Closed,
     #[error("queue is full")]
     QueueFull,
+    /// Kept for API compatibility. Resource count no longer rejects admission.
     #[error("too many queues")]
     TooManyQueues,
     #[error("could not encode webhook event: {0}")]
@@ -452,15 +454,14 @@ impl Inner {
         // A closed channel (idle retirement racing the lookup) is replaced once.
         for _ in 0..2 {
             if !map.contains_key(key) {
-                if map.len() >= MAX_QUEUES_PER_URL {
-                    // This build bounds the queue count; upstream lets the map grow
-                    // without limit, so there is no upstream reason string and the
-                    // drop stays invisible to the dispatch counter.
-                    if let Some(i) = item.take() {
-                        self.note_drop(&i.url, &i.event, "too many queues");
-                    }
-                    return Err(WebhookError::TooManyQueues);
-                }
+                // Do not drop a new room or egress event because unrelated
+                // resources have occupied the idle cache. Overflow workers
+                // retire under the map lock as soon as their FIFO drains.
+                let idle_timeout = if map.len() < MAX_QUEUES_PER_URL {
+                    QUEUE_IDLE_TIMEOUT
+                } else {
+                    Duration::ZERO
+                };
                 let id = self.next_queue_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = mpsc::channel(self.max_depth);
                 let depth = Arc::new(Mutex::new(0usize));
@@ -470,6 +471,7 @@ impl Inner {
                     key.to_string(),
                     id,
                     depth.clone(),
+                    idle_timeout,
                     rx,
                 ));
                 map.insert(
@@ -626,10 +628,11 @@ async fn run_worker(
     key: String,
     id: u64,
     depth: Arc<Mutex<usize>>,
+    idle_timeout: Duration,
     mut rx: mpsc::Receiver<Item>,
 ) {
     loop {
-        let item = match tokio::time::timeout(QUEUE_IDLE_TIMEOUT, rx.recv()).await {
+        let item = match tokio::time::timeout(idle_timeout, rx.recv()).await {
             Ok(Some(item)) => item,
             Ok(None) => return,
             Err(_) => match inner.retire_or_take(&urlq, &key, id, &mut rx) {
@@ -785,6 +788,39 @@ mod tests {
         );
         // no URLs: no key needed, no runtime needed
         assert!(WebhookNotifier::new(&cfg(&[], ""), keys(), false).is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn distinct_egress_queues_do_not_consume_each_others_depth() {
+        use lk_protocol::livekit as pb;
+        let mut c = cfg(&["http://127.0.0.1:1/hook"], "key");
+        c.max_depth = 1;
+        // Expire on dequeue so this exercises admission without any network traffic.
+        c.max_age = PolicyDuration::from_nanos(-1);
+        let n = WebhookNotifier::new(&c, keys(), false).unwrap();
+        let event = |i| pb::WebhookEvent {
+            event: "egress_started".into(),
+            egress_info: Some(pb::EgressInfo {
+                egress_id: format!("EG_{i}"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // No worker can run until this task yields.
+        for i in 0..=10_000 {
+            n.notify_webhook_with_extras(event(i), &[]).unwrap();
+        }
+        assert!(matches!(
+            n.notify_webhook_with_extras(event(10_000), &[]),
+            Err(WebhookError::QueueFull)
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while n.inner.urls[0].queues.lock().unwrap().contains_key("EG_10000") {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        n.stop(true).await;
+        assert_eq!(n.dropped_count(), 10_002);
     }
 
     #[test]
