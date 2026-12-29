@@ -151,7 +151,7 @@ impl WhipRpc {
             options.selection.accept_first = true;
             options.selection.affinity_timeout = Some(Duration::from_secs(1));
             match self.client.unary(spec, request, options).await {
-                Err(error) if retry.next(&error) => {}
+                Err(error) if retry.next(&error) => error.pace_retry().await,
                 result => return result,
             }
         }

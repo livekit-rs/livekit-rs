@@ -180,7 +180,7 @@ impl LocalParticipantRpc {
             // dispatcher does not inline all of its poll state on the stack.
             match Box::pin(self.client.unary(method, request, options)).await {
                 Ok(response) => return Ok(response),
-                Err(error) if retry.next(&error) => {}
+                Err(error) if retry.next(&error) => error.pace_retry().await,
                 Err(error) => return Err(error),
             }
         }

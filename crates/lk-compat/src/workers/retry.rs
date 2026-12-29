@@ -8,7 +8,7 @@ pub(super) const NO_SUBSCRIBER_INTERVAL: Duration = Duration::from_secs(1);
 /// PSRPC retry.go checks the caller context after deciding to retry,
 /// including when there is no backoff. Expiry here cancels the retry;
 /// a terminal error from the worker itself is returned unchanged.
-pub(super) async fn wait_for_retry(options: &CallOptions, delay: Duration) -> Result<(), RpcError> {
+pub(crate) async fn wait_for_retry(options: &CallOptions, delay: Duration) -> Result<(), RpcError> {
     if options.cancel.is_cancelled()
         || options.deadline.is_some_and(|end| end <= std::time::Instant::now())
     {

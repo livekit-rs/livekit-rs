@@ -107,7 +107,7 @@ impl LocalDispatch {
             options.selection.affinity_timeout = Some(Duration::from_secs(1));
             match self.client.unary(&spec, request, options).await {
                 Ok(value) => return Ok(value),
-                Err(error) if retry.next(&error) => {}
+                Err(error) if retry.next(&error) => error.pace_retry().await,
                 Err(error) => return Err(error),
             }
         }

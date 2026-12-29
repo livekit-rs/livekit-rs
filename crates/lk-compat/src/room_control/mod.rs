@@ -515,7 +515,7 @@ impl RoomControl {
             options.selection.affinity_timeout = Some(Duration::from_secs(1));
             match self.client.unary(spec, request, options).await {
                 Ok(value) => return Ok(value),
-                Err(failure) if retry.next(&failure) => {}
+                Err(failure) if retry.next(&failure) => failure.pace_retry().await,
                 Err(failure) => return Err(failure),
             }
         }
@@ -648,17 +648,7 @@ impl RoomControl {
             match result {
                 Ok(room) => return Ok(room),
                 Err(failure) if retry.next(&failure) => {
-                    // Source checks caller Done only after deciding to retry,
-                    // not by sleeping or replacing the original terminal error.
-                    if options.cancel.is_cancelled()
-                        || options
-                            .deadline
-                            .is_some_and(|d| d <= std::time::Instant::now())
-                    {
-                        let mut canceled = RpcError::new("canceled", "request canceled");
-                        canceled.origin = crate::service_bus::rpc::RpcErrorOrigin::Canceled;
-                        return Err(canceled);
-                    }
+                    crate::workers::retry::wait_for_retry(&options, failure.retry_delay()).await?;
                 }
                 Err(failure) => return Err(failure),
             }

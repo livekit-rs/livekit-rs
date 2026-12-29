@@ -40,7 +40,7 @@ pub enum RpcErrorOrigin {
     Application,
     Remote,
     NoResponse,
-    NoSubscriber,
+    NoSubscriber { retry_at: Instant },
     Publish,
     Transport,
     Canceled,
@@ -89,10 +89,25 @@ impl RpcError {
         self
     }
     pub fn is_local_no_response(&self) -> bool {
-        matches!(self.origin, RpcErrorOrigin::NoResponse | RpcErrorOrigin::NoSubscriber)
+        matches!(self.origin, RpcErrorOrigin::NoResponse | RpcErrorOrigin::NoSubscriber { .. })
     }
     pub(crate) fn is_no_subscriber(&self) -> bool {
-        self.origin == RpcErrorOrigin::NoSubscriber
+        matches!(self.origin, RpcErrorOrigin::NoSubscriber { .. })
+    }
+
+    /// PSRPC retry.go waits only for the part of the unanswered request
+    /// budget the broker cut short. Never delay a terminal error.
+    pub(crate) fn retry_delay(&self) -> Duration {
+        match self.origin {
+            RpcErrorOrigin::NoSubscriber { retry_at } => retry_at.saturating_duration_since(Instant::now()),
+            _ => Duration::ZERO,
+        }
+    }
+
+    pub(crate) async fn pace_retry(&self) {
+        if let RpcErrorOrigin::NoSubscriber { retry_at } = self.origin {
+            tokio::time::sleep_until(retry_at.into()).await;
+        }
     }
     pub fn is_transport(&self) -> bool {
         self.origin == RpcErrorOrigin::Transport
@@ -641,8 +656,17 @@ impl RpcClient {
         // Reserved PSRPC broker response. A silent Redis or local channel
         // remains an ordinary timeout, even when PUBLISH returned zero.
         if response.message.code == "psrpc.unanswered" {
+            // Use the original send instant so setup, publish and selection
+            // time are already charged. Only claim RPCs have an affinity cap.
+            let mut budget = Duration::from_nanos(expiry_ns.saturating_sub(sent_at_ns).max(0) as u64);
+            if spec.require_claim
+                && let Some(cap) = options.selection.affinity_timeout.filter(|t| !t.is_zero())
+            {
+                budget = budget.min(cap);
+            }
+            let retry_at = now.checked_add(budget).unwrap_or(deadline).min(deadline);
             return Err(RpcError::new("unavailable", "no response from servers: no server is subscribed")
-                .with_origin(RpcErrorOrigin::NoSubscriber));
+                .with_origin(RpcErrorOrigin::NoSubscriber { retry_at }));
         }
         if !response.message.error.is_empty() {
             return Err(RpcError::remote_received(response));

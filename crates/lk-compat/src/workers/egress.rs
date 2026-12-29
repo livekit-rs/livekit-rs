@@ -147,7 +147,7 @@ impl EgressGateway {
                     Err(error) => {
                         if attempt >= 3 || !egress_recoverable(&error) {
                             if outer.next(&error) {
-                                wait_for_retry(&options, Duration::ZERO).await?;
+                                wait_for_retry(&options, error.retry_delay()).await?;
                                 continue 'outer;
                             }
                             return Err(error);
@@ -162,7 +162,7 @@ impl EgressGateway {
                         );
                         timeout = self.base_timeout.saturating_mul(1u32 << attempt);
                         attempt += 1;
-                        wait_for_retry(&options, wait).await?;
+                        wait_for_retry(&options, wait.max(error.retry_delay())).await?;
                     }
                 }
             }
@@ -251,7 +251,7 @@ impl EgressGateway {
                     {
                         return Err(error);
                     }
-                    wait_for_retry(&options, Duration::ZERO).await?;
+                    wait_for_retry(&options, error.retry_delay()).await?;
                 }
             }
         }

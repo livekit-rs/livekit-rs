@@ -175,7 +175,7 @@ impl LocalRoom {
             options.selection.affinity_timeout = Some(Duration::from_secs(1));
             match Box::pin(self.client.unary(method, request, options)).await {
                 Ok(response) => return Ok(response),
-                Err(error) if retry.next(&error) => {}
+                Err(error) if retry.next(&error) => error.pace_retry().await,
                 Err(error) => return Err(error),
             }
         }

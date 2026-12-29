@@ -155,15 +155,7 @@ impl IngressGateway {
                     {
                         return Err(error);
                     }
-                    // Fixed PSRPC checks its caller context after deciding
-                    // to retry, including a configured unbounded attempt count.
-                    if options.cancel.is_cancelled()
-                        || options
-                            .deadline
-                            .is_some_and(|deadline| deadline <= std::time::Instant::now())
-                    {
-                        return Err(RpcError::new("canceled", "request canceled"));
-                    }
+                    wait_for_retry(&options, error.retry_delay()).await?;
                 }
             }
         }
@@ -1009,6 +1001,66 @@ mod tests {
         node.delete(Some(&admin()), delete_request_for(id), opts()).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(store.load_ingress(id).await.is_err());
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn unanswered_start_ingress_preserves_claim_window_and_respects_cancellation() {
+        use crate::service_bus::rpc::{RpcServer, ServerLimits};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let bus = local_bus();
+        let node = node_with(None, Some(Arc::new(RpcClient::new(bus.clone(), 8).unwrap())));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let server = RpcServer::register::<internal::StartIngressRequest, pb::IngressInfo, _, _>(
+            bus,
+            MethodSpec {
+                service: "IngressInternal".into(),
+                method: "StartIngress".into(),
+                topics: vec![],
+                queue: false,
+                require_claim: true,
+            },
+            ServerLimits {
+                concurrent: 2,
+                max_request_duration: Duration::MAX,
+                allow_skip_claim: false,
+            },
+            move |_, _| {
+                let attempt = count.fetch_add(1, Ordering::SeqCst);
+                sent.send(()).unwrap();
+                async move {
+                    if attempt == 1 {
+                        Ok(pb::IngressInfo::default())
+                    } else {
+                        Err(RpcError::new("psrpc.unanswered", "broker signal"))
+                    }
+                }
+            },
+            Some(Arc::new(|_| 1.0)),
+        ).await.unwrap();
+        let start = |options| node.call::<_, pb::IngressInfo>(
+            "IngressInternal", "StartIngress", vec![], false,
+            WireValue::from_message(internal::StartIngressRequest::default()), options,
+        );
+        let before = Instant::now();
+        start(CallOptions::new(Duration::from_secs(5))).await.unwrap();
+        assert!(before.elapsed() >= Duration::from_secs(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        seen.recv().await.unwrap();
+        seen.recv().await.unwrap();
+        let options = CallOptions::new(Duration::from_secs(5));
+        let cancel = options.cancel.clone();
+        let (result, _) = tokio::join!(start(options), async {
+            seen.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        assert_eq!(result.err().unwrap().code, "canceled");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         server.close().await;
     }
 
