@@ -402,6 +402,24 @@ fn controlled_consumer(native: bool, probe: bool) {
                 Err(str0m::PaddingRequestError::NoSource)
             );
         }
+        if probe {
+            let t = engine.transports.get_mut(&tid).unwrap();
+            let feedback = t.remote_feedback.as_mut().unwrap();
+            let stats = t.rtc.direct_api().remote_feedback_stats();
+            assert!(feedback.accept_remb(&[*camera_ssrc], &stats));
+            t.rtc.direct_api().stream_tx_by_mid(camera_mid, None).unwrap()
+                .set_nack_throttled(true);
+            engine.retire_receiver_report_source(camera);
+            let t = engine.transports.get_mut(&tid).unwrap();
+            let stats = t.rtc.direct_api().remote_feedback_stats();
+            assert!(stats.iter().any(|s| s.mid == share_mid && s.packets_primary > 0));
+            assert!(!stats.iter().any(|s| s.mid == camera_mid));
+            assert_eq!(t.remote_feedback.as_ref().unwrap().remb_mid(), None);
+            let mut api = t.rtc.direct_api();
+            let stream = api.stream_tx_by_mid(camera_mid, None).unwrap();
+            assert_eq!(stream.ssrc(), camera_ssrc);
+            assert!(!stream.nack_throttled());
+        }
         let share = received
             .iter()
             .find(|p| p.header.ssrc == share_ssrc)

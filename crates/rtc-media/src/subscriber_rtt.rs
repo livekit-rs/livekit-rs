@@ -40,9 +40,13 @@ impl MediaEngine {
             if let Some(owner) = &mut t.send_side {
                 owner.unbind_feedback(mid);
             }
+            if let Some(remote) = &mut t.remote_feedback {
+                let stats = t.rtc.direct_api().remote_feedback_stats();
+                remote.retire_track(mid, &stats);
+            }
             let mut direct = t.rtc.direct_api();
             if let Some(stream) = direct.stream_tx_by_mid(mid, None) {
-                stream.reset_receiver_report_source();
+                stream.retire_subscription();
             }
         }
         d.reset_report_source(None);

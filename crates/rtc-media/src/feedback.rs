@@ -346,6 +346,25 @@ impl Feedback {
         }
         self.output_totals
     }
+    pub(crate) fn retire_track(&mut self, mid: Mid, stats: &[RemoteFeedbackStats]) {
+        // Account for output already sent before discarding the stream meter.
+        if self.active.is_some() {
+            self.counts(stats);
+        }
+        self.media_targets.remove(&mid);
+        self.video_mids.retain(|m| *m != mid);
+        // Keep the tracking SSRC until the receiver drops it from REMB.
+        if self.remb_mid == Some(mid) {
+            self.remb_mid = None;
+        }
+        for s in stats.iter().filter(|s| s.mid == mid) {
+            self.reported_ssrcs
+                .retain(|id| *id != s.ssrc && Some(*id) != s.rtx_ssrc);
+        }
+        self.previous.retain(|(m, _, _), _| *m != mid);
+        self.output_previous.retain(|(m, _, _), _| *m != mid);
+        self.padding_previous.retain(|(m, _, _), _| *m != mid);
+    }
     pub fn update_tracks(&mut self, mids: Vec<Mid>, expected: u64) {
         self.video_mids = mids;
         self.expected = expected.min(i64::MAX as u64) as i64;

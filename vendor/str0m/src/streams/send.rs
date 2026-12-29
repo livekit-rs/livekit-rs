@@ -2025,6 +2025,24 @@ impl StreamTx {
         self.padding = 0;
     }
 
+    /// Release the previous downtrack while preserving RTP sequence and SRTP state.
+    pub fn retire_subscription(&mut self) {
+        self.reset_receiver_report_source();
+        self.flush_receiver_restart_history();
+        self.set_nack_throttled(false);
+        self.rtx_max_spatial = None;
+        self.reset_remote_feedback_meter();
+    }
+
+    fn reset_remote_feedback_meter(&mut self) {
+        self.remote_feedback = None;
+        self.remote_feedback_generation = self
+            .remote_feedback_generation
+            .checked_add(1)
+            .expect("sender generation exhausted");
+        self.remote_feedback_rtt = Duration::from_millis(70);
+    }
+
     /// Reset this stream to use a new SSRC and optionally a new RTX SSRC.
     ///
     /// This updates the SSRCs and resets all relevant internal fields.
@@ -2033,12 +2051,7 @@ impl StreamTx {
         self.ssrc = new_ssrc;
         self.rtx = new_rtx;
 
-        self.remote_feedback = None;
-        self.remote_feedback_generation = self
-            .remote_feedback_generation
-            .checked_add(1)
-            .expect("sender generation exhausted");
-        self.remote_feedback_rtt = Duration::from_millis(70);
+        self.reset_remote_feedback_meter();
         // Reset sequence numbers
         self.seq_no = SeqNo::default();
         self.seq_no_rtx = SeqNo::default();
