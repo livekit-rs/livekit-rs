@@ -880,9 +880,12 @@ impl DownTrack {
         gap: bool,
         late: bool,
     ) -> Option<std::sync::Arc<[u8]>> {
-        let raw = u64::from(header.picture_id()?);
+        // PictureID is optional independently of TL0PICIDX and KEYIDX.
+        // Go tracks the absent ID as zero but never writes it into the payload.
+        let has_picture = header.picture_id().is_some();
+        let raw = u64::from(header.picture_id().unwrap_or_default());
         let history = &mut self.vp8_dd;
-        let wide = payload[2] & 0x80 != 0;
+        let wide = has_picture && payload[2] & 0x80 != 0;
         let restart = history.last.is_none();
         let last = history.last.unwrap_or(raw);
         let id = history.extend(raw);
@@ -912,7 +915,7 @@ impl DownTrack {
                 }
             }
             if !admitted && !self.vp8_exempt.contains(&id) {
-                if id != last {
+                if has_picture && id != last {
                     if history.dropped.len() == 20 {
                         history.dropped.pop_front();
                     }
@@ -923,14 +926,20 @@ impl DownTrack {
             }
             ids.picture.translate(id as u16, 0x7fff, restart)
         };
+        if !has_picture && header.tl0_pic_idx().is_none() && header.key_idx().is_none() {
+            return Some(payload.clone());
+        }
         let mut output = Vec::with_capacity(payload.len() + 1);
         output.extend_from_slice(&payload[..2]);
-        if picture > 127 {
-            output.extend_from_slice(&(picture | 0x8000).to_be_bytes());
-        } else {
-            output.push(picture as u8);
+        let mut pos = 2;
+        if has_picture {
+            if picture > 127 {
+                output.extend_from_slice(&(picture | 0x8000).to_be_bytes());
+            } else {
+                output.push(picture as u8);
+            }
+            pos += 1 + usize::from(wide);
         }
-        let mut pos = 3 + usize::from(wide);
         let translate = |counter: &mut Vp8Counter, raw: u8, mask: u8| {
             if late {
                 raw.wrapping_sub(counter.offset as u8) & mask
@@ -1343,6 +1352,23 @@ mod tests {
         }
         // The old hole at 11 must not admit a late fragment of picture 139.
         assert!(send(&mut d, 11, false, true).is_none());
+    }
+
+    #[test]
+    fn vp8_dd_switch_without_picture_id_preserves_base_and_key_counters() {
+        let mut down = video(Instant::now());
+        let send = |d: &mut DownTrack, bytes: &[u8]| {
+            let header = str0m::rtp::Vp8Descriptor::parse(bytes).unwrap();
+            d.vp8_dd_payload(&bytes.into(), &header, true, false, false).unwrap()
+        };
+        let first = [0x90, 0x70, 254, 0x3e, 0x55];
+        assert_eq!(&*send(&mut down, &first), &first);
+        down.reset_vp8_dd();
+        let switched = send(&mut down, &[0x90, 0x70, 7, 0x25, 0x55]);
+        assert_eq!(&*switched, &[0x90, 0x70, 255, 0x3f, 0x55]);
+        let wrapped = send(&mut down, &[0x90, 0x70, 8, 0x26, 0x55]);
+        assert_eq!(&*wrapped, &[0x90, 0x70, 0, 0x20, 0x55]);
+        assert_eq!(&*send(&mut down, &[0x10, 0x55]), &[0x10, 0x55]);
     }
 
     #[test]

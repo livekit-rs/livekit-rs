@@ -247,7 +247,7 @@ impl MediaEngine {
             let Ok(header) = str0m::rtp::Vp8Descriptor::parse(&packet.payload) else {
                 return;
             };
-            header.picture_id().map(|_| header)
+            Some(header)
         } else {
             None
         };
