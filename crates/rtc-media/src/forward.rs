@@ -3028,14 +3028,12 @@ impl MediaEngine {
                             spatial: max_spatial,
                             temporal: temporal_cap,
                         },
-                        // Until the first complete window even a paused
-                        // stream needs a bootstrap price to resume sending.
-                        u.max_seen_temporal.filter(|_| {
-                            obs.completed_at.iter().flatten().any(|at| *at <= now)
-                        }),
+                        u.max_seen_temporal,
                         &live_rates,
                         available,
-                    ).map(|mut target| {
+                    ).filter(|_| {
+                        obs.completed_at.iter().flatten().any(|at| *at <= now)
+                    }).map(|mut target| {
                         target.simulcast = u.is_simulcast();
                         if target.simulcast {
                             // A paused RID remains published until receiver replacement.

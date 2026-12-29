@@ -4521,6 +4521,37 @@ fn unmanaged_share_forwarding_follows_the_sampled_temporal_target() {
 }
 
 #[test]
+fn optimal_early_bitrate_does_not_set_the_temporal_ceiling() {
+    let start = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(start);
+    let ui = e.downs.get(di).unwrap().up;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.spec.source = rtc_core::model::TrackSource::Camera;
+    up.configure_bitrate_reports(rtc_core::config::VideoBitrateReport {
+        video: [Some(Duration::from_millis(250)); 3],
+        ..Default::default()
+    });
+    up.record_bitrate_bytes(0, 0, 12_500, start);
+    let first = start + Duration::from_millis(250);
+    up.advance_bitrate_reports(first);
+    assert_eq!(up.max_seen_temporal, None);
+    e.allocate_transport(tid, first);
+    let d = e.downs.get(di).unwrap();
+    assert_eq!(d.last_requested_bps, 400_000);
+    assert_eq!(d.last_grant.temporal, 3);
+
+    let up = e.ups.get_mut(ui).unwrap();
+    up.record_bitrate_bytes(0, 0, 37_500, first);
+    let sampled = start + Duration::from_secs(1);
+    up.advance_bitrate_reports(sampled);
+    assert_eq!(up.max_seen_temporal, Some(0));
+    e.allocate_transport(tid, sampled);
+    let d = e.downs.get(di).unwrap();
+    assert_eq!(d.last_grant.temporal, 0);
+    assert_eq!(d.last_requested_bps, 400_000);
+}
+
+#[test]
 fn camera_forwarding_follows_the_sampled_temporal_target() {
     check_optimal_temporal_target(rtc_core::model::TrackSource::Camera);
 }

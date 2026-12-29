@@ -129,7 +129,9 @@ impl AllocTrack {
         if !self.cap().valid() {
             return;
         }
-        self.max_temporal = self.cap().temporal.min(recovery.width - 1);
+        if let Some(width) = recovery.width {
+            self.max_temporal = self.cap().temporal.min(width - 1);
+        }
         let (selected, price) = optimal(self);
         // A resumed RID can be requested before its first bitrate window.
         // Charge the best measured rate without exposing it to probing.
@@ -571,7 +573,7 @@ pub(crate) fn next_boost_layer(
 pub(crate) struct RecoveryTarget {
     desired: LayerGrant,
     available: [bool; 3],
-    width: i32,
+    width: Option<i32>,
     measured: [[bool; 4]; 3],
     pub(crate) simulcast: bool,
     pub(crate) highest_published: Option<usize>,
@@ -585,13 +587,19 @@ pub(crate) fn recovery_target(
     rates: &CostMatrix,
     available: [bool; 3],
 ) -> Option<RecoveryTarget> {
-    let highest = highest?;
     if !cap.valid() {
         return None;
     }
     let measured = rates
         .iter()
         .rposition(|row| row.iter().any(|&rate| rate > 0));
+    // A bitrate window can close before the receiver's one-second temporal
+    // sample. Use live prices now, but leave the subscriber ceiling intact.
+    if highest.is_none() && measured.is_none() {
+        return None;
+    }
+    let width = highest.map(|t| t + 1);
+    let highest = highest.unwrap_or(MAX_TEMPORAL);
     let active = available.iter().rposition(|&seen| seen);
     let desired = measured
         .max(active)
@@ -614,7 +622,7 @@ pub(crate) fn recovery_target(
     Some(RecoveryTarget {
         desired,
         available,
-        width: highest + 1,
+        width,
         simulcast: false,
         highest_published: measured.max(active),
         measured: rates.map(|row| row.map(|bps| bps != 0)),
@@ -622,7 +630,7 @@ pub(crate) fn recovery_target(
 }
 
 pub(crate) fn recovery_distance(track: &AllocTrack, grant: LayerGrant) -> f64 {
-    let Some(RecoveryTarget { desired, width, .. }) = track.recovery else {
+    let Some(RecoveryTarget { desired, width: Some(width), .. }) = track.recovery else {
         return 0.0;
     };
     let target = if grant.valid() {
@@ -2109,6 +2117,18 @@ mod tests {
         camera.price_optimal_temporal();
         assert_eq!(optimal(&camera), (LayerGrant { spatial: 2, temporal: 2 }, 100));
         assert_eq!(camera.recovery_rates(), measured);
+    }
+
+    #[test]
+    fn early_rate_excludes_unmeasured_rids_without_inventing_recovery_distance() {
+        let mut camera = track(1, 2, B);
+        let mut rates = [[0; 4]; 3];
+        rates[0][0] = 100_000;
+        camera.bitrates[0] = rates[0];
+        camera.recovery = recovery_target(camera.cap(), None, &rates, [true, false, false]);
+        camera.price_allocation(None);
+        assert_eq!(camera.bitrates, rates);
+        assert_eq!(recovery_distance(&camera, LayerGrant::PAUSED), 0.0);
     }
 
     #[test]
