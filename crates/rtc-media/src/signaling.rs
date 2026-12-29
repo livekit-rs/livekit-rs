@@ -657,9 +657,25 @@ impl MediaEngine {
                         *previous
                     } else {
                         s.preference_id.as_deref().and_then(|id| {
+                            // Go getTrackInfoBySdpCid resolves late codec additions
+                            // on an open publication before pending-track fallback.
+                            let track_kind = codecs::track_kind(kind);
+                            if !id.is_empty()
+                                && let Some(spec) = t.remote_mids.iter().find_map(|mid| {
+                                    let ui = self.up_by_mid.get(&(tid, *mid))?;
+                                    let up = self.ups.get(*ui)?;
+                                    (up.kind == track_kind
+                                        && up.spec.codecs.iter().any(|codec| {
+                                            codec.cid == id || codec.sdp_cid == id
+                                        }))
+                                    .then_some(&up.spec)
+                                })
+                            {
+                                return publisher_codec_preference(spec, id, false);
+                            }
                             let spec = match_expected(
                                 &t.expected,
-                                codecs::track_kind(kind),
+                                track_kind,
                                 id,
                                 if kind == MediaKind::Audio { &claimed_audio } else { &[] },
                             )?;

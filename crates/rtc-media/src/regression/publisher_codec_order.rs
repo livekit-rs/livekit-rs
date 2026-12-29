@@ -291,3 +291,54 @@ fn a_complying_build_keeps_the_whole_list_and_the_offerer_s_repair_slots() {
         );
     }
 }
+
+#[test]
+fn late_backup_mid_uses_the_published_tracks_sdp_cid_before_unrelated_pending_video() {
+    let now = Instant::now();
+    let (mut engine, tid) = publisher(now, true);
+    let mut peer = client(now);
+    let mut spec = engine.transports[&tid].expected[0].clone();
+    let mut primary = None;
+    offer(&mut engine, &mut peer, tid, now, |change| {
+        primary = Some(change.add_media(
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            Some("codec-order".into()),
+            None,
+        ));
+    });
+    engine.bind_track(tid, &primary.unwrap().to_string(), spec.sid.clone(), now);
+    let mut pending = spec.clone();
+    pending.sid = TrackSid::from("TR_other");
+    pending.cid = "other".into();
+    pending.codecs[0].cid = "other".into();
+    engine.handle_command(MediaCommand::ExpectTrack { transport: tid, track: pending }, now);
+    spec.codecs.push(TrackCodec {
+        cid: "backup".into(),
+        sdp_cid: "backup-sdp".into(),
+        mime_type: "video/vp8".into(),
+        ..Default::default()
+    });
+    engine.update_published(spec, now);
+    let events = offer(&mut engine, &mut peer, tid, now, |change| {
+        change.add_media(
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            Some("backup-sdp".into()),
+            None,
+        );
+    });
+    let answer = events.iter().find_map(|event| match event {
+        MediaEvent::LocalDescription { kind: SdpType::Answer, sdp, .. } => Some(sdp),
+        _ => None,
+    }).unwrap();
+    let videos: Vec<_> = split_sections(answer).1.into_iter()
+        .filter(|s| section_kind(s) == Some("video"))
+        .collect();
+    assert_eq!(videos.len(), 2);
+    assert!(!named(videos[0], "h264").is_empty());
+    assert!(!named(videos[1], "vp8").is_empty());
+    assert!(named(videos[1], "h264").is_empty());
+}
