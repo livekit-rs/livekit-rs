@@ -7403,27 +7403,28 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
     use rtc_core::media_api::{MediaCommand, PublishedTrackSpec};
     use rtc_core::model::{TrackCodec, TrackKind, TrackSource};
 
-    for (one_shot, entry, disable_red, pcmu_red) in [
-        (true, "whip", false, false),
-        (true, "whip-disabled", true, false),
-        (false, "signal", false, false),
-        (false, "signal-disabled", true, false),
-        (true, "whip-pcmu-red", false, true),
+    for (one_shot, entry, disable_red, pcmu_red, declared, want) in [
+        (true, "whip", false, false, "", "audio/red"),
+        (true, "whip-disabled", true, false, "", "audio/opus"),
+        (false, "signal", false, false, "", "audio/red"),
+        (false, "signal-disabled", true, false, "", "audio/opus"),
+        (true, "whip-pcmu-red", false, true, "", "audio/opus"),
+        (false, "explicit-pcmu", false, false, "audio/pcmu", "audio/PCMU"),
+        (false, "missing-pcma", false, false, "audio/PCMA", "audio/opus"),
+        (false, "pcmu-no-red", true, false, "audio/PCMU", "audio/PCMU"),
     ] {
-        let prefer_red = !disable_red && !pcmu_red;
-        let want = if prefer_red { "audio/red" } else { "audio/opus" };
         let now = Instant::now();
         let mut engine = engine(now);
         engine.cfg.enabled_codecs.push(CodecSpec {
             mime: "audio/red".into(),
             fmtp_line: String::new(),
         });
+        engine.cfg.enabled_codecs.push(CodecSpec {
+            mime: "audio/PCMU".into(),
+            fmtp_line: String::new(),
+        });
         let tid = transport(&mut engine, PcRole::Publisher, now);
         engine.transports.get_mut(&tid).unwrap().spec.one_shot = one_shot;
-        // The WHIP adapter synthesizes the request from the offer itself
-        // (lk-compat/src/whip/offer.rs), and a livekit-client audio publish declares no codec mime, so
-        // either way the pending spec's first codec is empty and `IsRedEnabled` answers from
-        // `disable_red`.
         engine.handle_command(
             MediaCommand::ExpectTrack {
                 transport: tid,
@@ -7436,6 +7437,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
                     cid: "c63-audio".into(),
                     layers: vec![],
                     codecs: vec![TrackCodec {
+                        mime_type: declared.into(),
                         cid: "c63-audio".into(),
                         ..Default::default()
                     }],
@@ -7448,11 +7450,12 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             },
             now,
         );
+        let offer_red = !(disable_red && !declared.is_empty());
         let mut peer = Rtc::builder()
             .set_crypto_provider(rtc_crypto::provider().into())
             .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
-            .enable_opus(true, !pcmu_red)
-            .enable_pcmu(pcmu_red, pcmu_red)
+            .enable_opus(true, offer_red && !pcmu_red)
+            .enable_pcmu(true, pcmu_red)
             .build(now);
         let events = offer(&mut engine, &mut peer, tid, now, |change| {
             change.add_media(
@@ -7471,12 +7474,11 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             })
             .expect("the accepted audio section announces a publication");
         let mid = Mid::from(media.mid.as_str());
-        // Positive sighting that the chain type really was negotiated on this m-line:
-        // without it "opus" would also pass for a session that never offered RED.
+        let expected_red = if pcmu_red { 61 } else { 63 };
         assert_eq!(
-            engine.transports[&tid].remote_red_pts.get(&mid),
-            Some(&vec![if pcmu_red { 61 } else { 63 }]),
-            "{entry}: the publisher must actually negotiate the RED payload type"
+            engine.transports[&tid].remote_red_pts.get(&mid).cloned(),
+            offer_red.then(|| vec![expected_red]),
+            "{entry}: verify the offered RED mapping independently of preference"
         );
         assert_eq!(
             media.mime_type, want,
@@ -7514,9 +7516,13 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             .filter_map(|value| value.split_once(' '))
             .find(|(pt, _)| *pt == first_pt)
             .map_or("", |(_, encoding)| encoding);
-        let (pt, codec) = if prefer_red { ("63", "red") } else { ("111", "opus") };
+        let (pt, codec) = match want {
+            "audio/PCMU" => ("0", "PCMU/8000"),
+            "audio/red" => ("63", "red/48000/2"),
+            _ => ("111", "opus/48000/2"),
+        };
         assert_eq!(first_pt, pt, "{entry}: {advertised:?}");
-        assert_eq!(encoding, format!("{codec}/48000/2"), "{entry}: {advertised:?}");
+        assert_eq!(encoding, codec, "{entry}: {advertised:?}");
         let sid = TrackSid::from("TR_whip_audio");
         engine.bind_track(tid, &mid.to_string(), sid.clone(), now);
         let bound = engine
@@ -7676,7 +7682,7 @@ fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payloa
             engine.transports[&tid]
                 .remote_info
                 .get(&mid)
-                .map(|info| info.receiver_prefers_red),
+                .map(|info| info.preferred_audio_mime == Some("audio/red")),
             Some(promoted),
             "promoted={promoted}: the figure the identity is read from is the receiver's preference"
         );

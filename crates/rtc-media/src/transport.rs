@@ -70,9 +70,8 @@ pub(crate) struct ChannelEntry {
 pub(crate) struct RemoteInfo {
     pub msid_track_id: String,
     pub rids: Vec<String>,
-    /// RED promotion applies to both the publisher answer and the codec
-    /// identity announced for this receiving MID.
-    pub receiver_prefers_red: bool,
+    /// Negotiated audio preference shared by the answer and published track.
+    pub preferred_audio_mime: Option<&'static str>,
     /// Current non-RID receiver's declared primary sources. Native receive
     /// streams may outlive an inactive m-line and its previous publication.
     /// RID and undeclared-source discovery have no fixed SSRC list.
@@ -411,22 +410,32 @@ impl Transport {
     /// Match this MID's negotiated codecs, including RED which str0m folds
     /// into the payload it protects. A session-wide RED mapping is insufficient.
     pub(crate) fn any_negotiated_codec(&self, mid: Mid, matches: impl Fn(&str) -> bool) -> bool {
-        let Some(media) = self.rtc.media(mid) else {
-            return false;
-        };
-        if media.disabled() {
-            return false;
-        }
-        self.rtc.codec_config().params().iter().any(|param| {
-            media.remote_pts().contains(&param.pt())
-                && (matches(crate::codecs::mime_of(param.spec().codec))
-                    || param.red().is_some_and(|red| {
-                        self.remote_red_pts.get(&mid).is_some_and(|pts| pts.contains(&*red))
-                            && matches("audio/red")
-                    }))
-        })
+        self.find_negotiated_codec(mid, matches).is_some()
     }
 
+    pub(crate) fn find_negotiated_codec(
+        &self,
+        mid: Mid,
+        matches: impl Fn(&str) -> bool,
+    ) -> Option<&'static str> {
+        let media = self.rtc.media(mid).filter(|m| !m.disabled())?;
+        for param in self.rtc.codec_config().params() {
+            if !media.remote_pts().contains(&param.pt()) {
+                continue;
+            }
+            let mime = crate::codecs::mime_of(param.spec().codec);
+            if matches(mime) {
+                return Some(mime);
+            }
+            if let Some(red) = param.red()
+                && self.remote_red_pts.get(&mid).is_some_and(|pts| pts.contains(&*red))
+                && matches("audio/red")
+            {
+                return Some("audio/red");
+            }
+        }
+        None
+    }
 
     pub(crate) fn new(
         spec: TransportSpec,
@@ -645,17 +654,10 @@ impl Transport {
         if !matches!(media.kind(), MediaKind::Audio) {
             return None;
         }
-        Some(
-            if self
-                .remote_info
-                .get(&mid)
-                .is_some_and(|info| info.receiver_prefers_red)
-            {
-                "audio/red"
-            } else {
-                crate::signaling::mime_of_media(&self.rtc, media)
-            },
-        )
+        Some(self.remote_info
+            .get(&mid)
+            .and_then(|info| info.preferred_audio_mime)
+            .unwrap_or_else(|| crate::signaling::mime_of_media(&self.rtc, media)))
     }
 
     /// Effective egress allocation capacity, including an explicit override.

@@ -646,18 +646,17 @@ impl MediaEngine {
                         .msid_track
                         .clone()
                         .unwrap_or_else(|| m.track_id().to_string());
-                    // WHIP synthesizes AddTrack before HandleOffer, so both
-                    // signalling paths can resolve a pending track when Go
-                    // applies setCodecPreferencesOpusRedForPublisher.
-                    let receiver_prefers_red = t.remote_red_pts
-                        .get(&s.mid)
-                        .is_some_and(|pts| !pts.is_empty())
-                        && if let Some(previous) = t
+                    // Go resolves explicit preferences by SDP CID before the
+                    // Opus RED fallback, including synthesized WHIP tracks.
+                    let preferred_audio_mime = if kind != MediaKind::Audio {
+                        None
+                    } else {
+                        let preferred = if let Some(previous) = t
                             .remote_info
                             .get(&s.mid)
                             .filter(|info| info.msid_track_id == msid_track_id)
                         {
-                            previous.receiver_prefers_red
+                            previous.preferred_audio_mime
                         } else {
                             match_expected(
                                 &t.expected,
@@ -665,20 +664,19 @@ impl MediaEngine {
                                 &msid_track_id,
                                 &claimed_audio,
                             )
-                            .is_some_and(|spec| {
+                            .and_then(|spec| {
                                 claimed_audio.push(spec.sid.clone());
-                                // An explicit codec declaration takes priority.
-                                // Only the automatic fallback requires Opus RED.
-                                match spec.codecs.first().map(|c| c.mime_type.as_str()) {
-                                    None | Some("") => s.offers_opus_red && !spec.disable_red,
-                                    Some(mime) => mime.eq_ignore_ascii_case("audio/red"),
-                                }
+                                publisher_audio_preference(spec, &msid_track_id, s.offers_opus_red)
                             })
                         };
+                        preferred.and_then(|mime| {
+                            t.find_negotiated_codec(s.mid, |actual| actual.eq_ignore_ascii_case(mime))
+                        })
+                    };
                     let info = RemoteInfo {
                         primary_ssrcs: s.primary_ssrcs.clone(),
                         msid_track_id,
-                        receiver_prefers_red,
+                        preferred_audio_mime,
                         rids: if s.rids.is_empty() {
                             rids_of(m.rids_rx())
                         } else {
@@ -686,26 +684,9 @@ impl MediaEngine {
                         },
                     };
                     if t.remote_mids.insert(s.mid) {
-                        // The identity announced here is the identity Go stamps, read the same way:
-                        // `ti.MimeType = track.Codec().MimeType` (participant.go:3525, :3528) where the
-                        // track's codec is `rtpReceiver.GetParameters().Codecs[0]` (:2405-2417) handed
-                        // to `sfu.NewTrackRemoteFromSdp` at :2425, and `configureReceiverCodecs(
-                        // transceiver, "audio/red", true)` (participant_sdp.go:317, gated by
-                        // `IsRedEnabled(ti)` at :311) writes into exactly that preference list. What the
-                        // answer text keeps in the publisher's own order is a different question - only
-                        // the receiver moves - so the announced codec is the receiver's first
-                        // preference, which is `audio/red` wherever the promotion ran, and not the
-                        // m-line's primary codec. Go's row enters the published set only after both
-                        // mime fields are written (:3541 -> :3730), so a reader can never see the
-                        // unstamped value; stamping it on RTP registration instead does. The figure is
-                        // the one `Transport::audio_receiver_codec` reports when registration arrives,
-                        // taken from the local preference because `remote_info` for this mid is only
-                        // written below.
-                        let mime_type = if kind == MediaKind::Audio && receiver_prefers_red {
-                            "audio/red".to_string()
-                        } else {
-                            mime_of_media(&t.rtc, m).to_string()
-                        };
+                        let mime_type = preferred_audio_mime
+                            .unwrap_or_else(|| mime_of_media(&t.rtc, m))
+                            .to_string();
                         let receiver_ssrc = if s.sdp_registration {
                             t.rtc
                                 .direct_api()
@@ -884,10 +865,11 @@ impl MediaEngine {
                         out = Some(sdp_munge::munge_opus_answer(sec, stereo, no_dtx));
                     }
                     // Advertise the same codec order as the receiver selected for this MID.
-                    if t.remote_info.get(&mid).is_some_and(|info| info.receiver_prefers_red) {
+                    if let Some(mime) = t.remote_info.get(&mid).and_then(|info| info.preferred_audio_mime)
+                    {
                         out = Some(sdp_munge::prioritize_publisher_codec(
                             out.as_deref().unwrap_or(sec),
-                            "audio/red",
+                            mime,
                             None,
                             false,
                         ));
@@ -1944,7 +1926,7 @@ impl MediaEngine {
             return;
         }
         let info = RemoteInfo {
-            receiver_prefers_red: false,
+            preferred_audio_mime: None,
             primary_ssrcs: None,
             msid_track_id: m.track_id().to_string(),
             rids: rids_of(m.rids_rx()),
@@ -2070,6 +2052,8 @@ impl MediaEngine {
                         })
                     })
             })
+            // Keep the receiver's canonical spelling for the same codec.
+            .filter(|codec| kind != TrackKind::Audio || !codec.mime_type.eq_ignore_ascii_case(&mime))
             .map(|codec| codec.mime_type.clone())
             .unwrap_or(mime);
 
@@ -2553,6 +2537,21 @@ impl MediaEngine {
             Some((*tid, channel.id))
         })
     }
+}
+
+fn publisher_audio_preference<'a>(
+    spec: &'a PublishedTrackSpec,
+    stream_id: &str,
+    offers_opus_red: bool,
+) -> Option<&'a str> {
+    spec.codecs
+        .iter()
+        .find(|c| c.cid == stream_id || c.sdp_cid == stream_id)
+        .filter(|c| !c.mime_type.is_empty())
+        .or_else(|| spec.codecs.first())
+        .map(|c| c.mime_type.as_str())
+        .filter(|mime| !mime.is_empty())
+        .or_else(|| (offers_opus_red && !spec.disable_red).then_some("audio/red"))
 }
 
 /// `IsRedEnabled(ti)` (utils.go:201-207): primary codec is `audio/red`, or RED not
