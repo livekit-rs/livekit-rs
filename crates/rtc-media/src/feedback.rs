@@ -52,6 +52,7 @@ struct Active {
     goal: ProbeGoal,
     started: Instant,
     base: Counts,
+    bytes_until_check: u64,
     done: bool,
     result: ProbeResult,
     padding_id: Option<u64>,
@@ -689,6 +690,7 @@ impl Feedback {
             goal,
             started: now,
             base: baseline,
+            bytes_until_check: goal.desired_bytes.max(0) as u64,
             done: false,
             result: ProbeResult::default(),
             padding_id: None,
@@ -733,10 +735,17 @@ impl Feedback {
     // Go ProbeObserver.RecordPacket ends the cluster on the qualifying packet.
     // The 10 ms prober timer schedules bursts, not completion. Avoid reading
     // the stream meters until a packet can actually satisfy the time goal.
-    pub(crate) fn on_transmit(&mut self, rtc: &mut Rtc, now: Instant) {
-        let Some(active) = self.active.as_ref().filter(|p| !p.done) else {
+    pub(crate) fn on_transmit(&mut self, rtc: &mut Rtc, wire_bytes: usize, now: Instant) {
+        let Some(active) = self.active.as_mut().filter(|p| !p.done) else {
             return;
         };
+        // A protected datagram bounds its plaintext RTP contribution from
+        // above. Skip the all-stream snapshot while even that upper bound
+        // cannot meet the goal. Only the actual meters can complete a probe.
+        active.bytes_until_check = active.bytes_until_check.saturating_sub(wire_bytes as u64);
+        if active.bytes_until_check > 0 {
+            return;
+        }
         let duration = active.goal.duration.nonnegative_to_std().unwrap_or_default();
         if now.saturating_duration_since(active.started) < duration {
             return;
@@ -753,10 +762,11 @@ impl Feedback {
         counts: Counts,
         now: Instant,
     ) {
-        if let Some(active) = self.active.as_ref().filter(|p| !p.done) {
+        if let Some(active) = self.active.as_mut().filter(|p| !p.done) {
             let result = Self::result(active, counts, self.origin, now, false);
             let bytes =
                 result.bytes_probe + result.bytes_non_probe_primary + result.bytes_non_probe_rtx;
+            active.bytes_until_check = active.goal.desired_bytes.saturating_sub(bytes).max(0) as u64;
             let duration = active
                 .goal
                 .duration
@@ -1485,6 +1495,25 @@ mod counter_tests {
     }
 
     #[test]
+    fn receiver_probe_wire_bytes_only_bound_the_next_meter_check() {
+        let start = Instant::now();
+        let mut r = super::tests::rtc(start);
+        let mut f = Feedback::new(&CongestionControl::default(), start);
+        let now = start + Duration::from_secs(4);
+        assert!(f.maybe_start(Some(300_000), true, false, &mut r, now));
+        let goal = f.active.as_ref().unwrap().goal;
+        let due = now + goal.duration.nonnegative_to_std().unwrap();
+        let bytes = goal.desired_bytes as usize;
+        f.on_transmit(&mut r, bytes - 1, due);
+        assert_eq!(f.active.as_ref().unwrap().bytes_until_check, 1);
+        // No media meters advanced. Even enough wire bytes must not credit RTP.
+        f.on_transmit(&mut r, 1, due);
+        let active = f.active.as_ref().unwrap();
+        assert_eq!(active.bytes_until_check, bytes as u64);
+        assert!(!active.done);
+    }
+
+    #[test]
     fn receiver_probe_stops_on_the_first_qualifying_transmit_between_polls() {
         let start = Instant::now();
         let mut r = super::tests::rtc(start);
@@ -1506,7 +1535,7 @@ mod counter_tests {
         media.packets_primary += 1;
         media.bytes_primary += 100;
         f.counts(&[media]);
-        f.on_transmit(&mut r, sent);
+        f.on_transmit(&mut r, 116, sent);
         let active = f.active.as_ref().unwrap();
         assert!(active.done && active.result.is_completed);
         assert_eq!(active.result.bytes_non_probe_primary, goal.desired_bytes + 100);
