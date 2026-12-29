@@ -12,7 +12,6 @@ pub(crate) struct SendQueue {
     // FIFO prefix owned by subscriptions that have already detached.
     retired: usize,
     total: TotalQueue,
-    last_emitted: Option<Instant>,
 }
 
 impl SendQueue {
@@ -21,7 +20,6 @@ impl SendQueue {
             queue: VecDeque::new(),
             retired: 0,
             total: TotalQueue::default(),
-            last_emitted: None,
         }
     }
 
@@ -93,7 +91,6 @@ impl SendQueue {
 
         let queue_time = now - packet.timestamp;
         self.total.decrease(now, packet.payload.len(), queue_time);
-        self.last_emitted = Some(now);
 
         Some(packet)
     }
@@ -114,7 +111,7 @@ impl SendQueue {
             byte_size: self.total.unsent_size,
             packet_count: self.total.unsent_count as u32,
             total_queue_time_origin: self.total.queue_time,
-            last_emitted: self.last_emitted,
+            last_emitted: None,
             first_unsent: self
                 .queue
                 .iter()
@@ -132,7 +129,6 @@ impl SendQueue {
         self.queue.clear();
         self.retired = 0;
         self.total.clear();
-        self.last_emitted = None;
     }
 }
 

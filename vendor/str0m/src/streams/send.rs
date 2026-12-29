@@ -182,8 +182,8 @@ pub struct StreamTx {
     playout: Option<crate::playout::Playout>,
     rr_rtt: crate::receiver_report_rtt::Tracker,
 
-    /// When we last sent something for this encoded stream, packet or RTCP.
-    last_used: Instant,
+    /// Most recent RTP output across primary, retransmission and padding.
+    last_emitted: Option<Instant>,
 
     /// Last written media + wallclock time.
     rtp_and_wallclock: Option<(u32, Instant)>,
@@ -455,7 +455,7 @@ impl StreamTx {
             debug_primary: Default::default(),
             playout: None,
             rr_rtt: Default::default(),
-            last_used: already_happened(),
+            last_emitted: None,
             rtp_and_wallclock: None,
             last_rtp_write_seq: None,
             unfinished_timestamp: None,
@@ -1324,7 +1324,7 @@ impl StreamTx {
             }
         }
 
-        self.last_used = now;
+        self.last_emitted = Some(now);
 
         // Padding comes in two forms, "spurious resends" of sent packets where
         // the remote side didn't ask for a resend. The other variant are blank
@@ -1871,6 +1871,9 @@ impl StreamTx {
             snapshot.merge(&snapshot_padding);
         }
 
+        // The pacer rotates equal-priority tracks by actual output. RTX and
+        // padding bypass the primary FIFO, and discarded packets also pop it.
+        snapshot.last_emitted = self.last_emitted;
         self.queue_info = Some(snapshot);
 
         QueueState {
@@ -1918,7 +1921,6 @@ impl StreamTx {
                 byte_size: self.padding,
                 packet_count: self.padding.div_ceil(MAX_BLANK_PADDING_PAYLOAD_SIZE) as u32,
                 first_unsent: Some(now),
-                last_emitted: (self.last_used != already_happened()).then_some(self.last_used),
                 priority: QueuePriority::Padding,
                 ..Default::default()
             });
@@ -2039,6 +2041,7 @@ impl StreamTx {
         self.unfinished_timestamp = None;
         self.primary_gaps.clear();
         self.send_queue.clear();
+        self.last_emitted = None;
         self.queue_info = None;
         self.clear_retransmissions();
         self.padding = 0;
@@ -2092,7 +2095,7 @@ impl StreamTx {
         }
 
         // Reset timing related fields
-        self.last_used = already_happened();
+        self.last_emitted = None;
         self.rtp_and_wallclock = None;
         self.last_rtp_write_seq = None;
         self.last_sender_report = already_happened();
@@ -2395,6 +2398,7 @@ mod test {
         // An unsent packet must not create a loss in the receiver's TWCC history.
         let mut twcc = 65535;
         assert!(stream.poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf).is_none());
+        assert_eq!(stream.queue_state(now).snapshot.last_emitted, None);
         let next = stream.poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf).unwrap();
         assert_eq!(next.header.ext_vals.transport_cc, Some(65535));
         assert_eq!(twcc, 65536);
@@ -2907,8 +2911,9 @@ mod test {
                 RtpWrite::new(96.into(), seq.into(), 90_000, now, vec![0x10u8; 100]).nackable(true),
             );
         }
-        stream.send_queue.handle_timeout(now);
-        let cached = stream.send_queue.pop(now).unwrap();
+        let earlier = now - Duration::from_millis(10);
+        stream.send_queue.handle_timeout(earlier);
+        let cached = stream.send_queue.pop(earlier).unwrap();
         stream.rtx_cache.cache_sent_packet(cached, now);
         stream.resends.push_back(Resend {
             seq_no: 7.into(),
@@ -2949,6 +2954,8 @@ mod test {
         assert_eq!(resend.header.ssrc, 44.into());
         assert_eq!(*resend.seq_no, 65_535);
         assert!(!resend.is_padding);
+        // The next primary competes with other tracks after this RTX send.
+        assert_eq!(stream.queue_state(now).snapshot.last_emitted, Some(now));
         // An RTX emission must not masquerade as fresh primary media.
         assert_eq!(stream.debug_primary_packets(), (None, None));
         let media = stream
