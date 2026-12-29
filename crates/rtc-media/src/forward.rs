@@ -991,14 +991,30 @@ impl MediaEngine {
                             let delta = (**data.seq_range.start()).saturating_sub(last);
                             source == (data.rid, data.pt) && (2..=32768).contains(&delta)
                         });
-                        d.on_vp8_frame(
-                            spatial,
-                            frame,
-                            observed_ssrc.map(|(primary, _)| primary),
-                            source_gap,
-                            limit,
-                            now,
-                        )
+                        let clock = if frame.is_keyframe && data.rid.is_some() {
+                            d.vp8_switch_clock(up, spatial, data.time)
+                        } else {
+                            Ok(None)
+                        };
+                        match clock {
+                            Err(()) => Forward::Drop,
+                            Ok(offset) => {
+                                let decision = d.on_vp8_frame(
+                                    spatial,
+                                    frame,
+                                    observed_ssrc.map(|(primary, _)| primary),
+                                    source_gap,
+                                    limit,
+                                    now,
+                                );
+                                if let Some(offset) = offset
+                                    && matches!(decision, Forward::Send { .. })
+                                {
+                                    d.commit_switch_clock(offset);
+                                }
+                                decision
+                            }
+                        }
                     } else {
                         d.on_frame(spatial, keyframe, now)
                     }

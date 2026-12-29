@@ -10895,16 +10895,25 @@ fn three_layer_srtp_quality_and_padding(
                                     counts[0] += 1;
                                 }
                                 2250..3000 => counts[1] += 1,
-                                3300..4700 => {
-                                    assert_eq!(layer, 0);
-                                    counts[2] += 1;
+                                3300..3500 => assert_eq!(layer, 2, "only reference RID is usable"),
+                                3500..4700 => {
+                                    if layer == 0 {
+                                        let reports =
+                                            engine.downs.get(di).unwrap().reference_state().1;
+                                        assert!(reports[0] && reports[2]);
+                                        counts[2] += 1;
+                                    } else {
+                                        assert_eq!(counts[2], 0, "must stay LOW after lock");
+                                    }
                                 }
                                 5000..6500 => counts[3] += 1,
                                 _ => {}
                             }
                             continue;
                         }
-                        if (1000..1900).contains(&tick) {
+                        // Allow the first pair of sender reports to arrive before
+                        // expecting the requested HIGH layer on every packet.
+                        if (1400..1900).contains(&tick) {
                             assert_eq!(layer, 2);
                             counts[0] += 1;
                         }
@@ -11032,6 +11041,12 @@ fn three_layer_srtp_quality_and_padding(
                     reports, [false; 3],
                     "tick={tick}: elapsed time and real RTP must not fabricate sender reports"
                 );
+                if tick >= 3200 {
+                    assert_eq!(
+                        down.current, 2,
+                        "resume on reference HIGH until both RID reports at {tick}"
+                    );
+                }
             }
             if tick >= 1800 {
                 assert_eq!(reference, Some(2), "reference survives OFF/LOW at {tick}");
@@ -11062,7 +11077,7 @@ fn three_layer_srtp_quality_and_padding(
                 let expected = match tick {
                     1800 => (2, 2, 2),
                     2250 => (-1, -1, 2),
-                    3300 => (0, 0, 2),
+                    3300 => (2, 0, 2),
                     4600 => (0, 0, 0),
                     5000 => (-1, -1, -1),
                     _ => unreachable!(),
@@ -11085,16 +11100,21 @@ fn three_layer_srtp_quality_and_padding(
                         "vp8",
                         if tick == 5000 {
                             VideoQuality::Off
+                        } else if tick == 4600 {
+                            VideoQuality::Low
                         } else {
                             VideoQuality::High
                         }
                     ),
-                    "SR alone must not recompute committed dynacast demand"
+                    "commit LOW on the actual layer switch after SR recovery"
                 );
                 let mut expected_events = vec![
                     crate::dynacast::message("vp8", VideoQuality::Off),
                     crate::dynacast::message("vp8", VideoQuality::High),
                 ];
+                if tick >= 4600 {
+                    expected_events.push(crate::dynacast::message("vp8", VideoQuality::Low));
+                }
                 if tick == 5000 {
                     expected_events.push(crate::dynacast::message("vp8", VideoQuality::Off));
                 }
@@ -11104,7 +11124,7 @@ fn three_layer_srtp_quality_and_padding(
                         .map(|(_, codecs)| codecs.clone())
                         .collect::<Vec<_>>(),
                     expected_events,
-                    "complete quality sequence includes pre-subscription OFF, without an SR-driven LOW"
+                    "complete quality sequence includes the delayed switch to LOW"
                 );
             }
         }
@@ -11141,6 +11161,7 @@ fn three_layer_srtp_quality_and_padding(
             vec![
                 crate::dynacast::message("vp8", VideoQuality::Off),
                 crate::dynacast::message("vp8", VideoQuality::High),
+                crate::dynacast::message("vp8", VideoQuality::Low),
                 crate::dynacast::message("vp8", VideoQuality::Off),
             ],
             "preserve every quality event through the final tick"

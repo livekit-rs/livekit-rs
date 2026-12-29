@@ -653,6 +653,50 @@ impl DownTrack {
         let Some(last) = self.last_out else {
             return true;
         };
+        let Some(offset) = self.switch_offset(input, mapped, last) else {
+            return false;
+        };
+        self.commit_switch_clock(offset);
+        true
+    }
+
+    pub(crate) fn commit_switch_clock(&mut self, offset: i64) {
+        self.ts_offset = offset;
+        self.resync = false;
+    }
+
+    /// Validate the clock before VP8 selection mutates the active RID and picture IDs.
+    /// A resume still needs both reports, but uses the normal resume clock.
+    pub(crate) fn vp8_switch_clock(
+        &self,
+        up: &UpTrack,
+        spatial: i32,
+        input: MediaTime,
+    ) -> Result<Option<i64>, ()> {
+        let (Some(reference), Some(last)) = (self.reference_spatial, self.last_out) else {
+            return Ok(None);
+        };
+        if self.simulcast_switch(spatial, true).is_none() {
+            return Ok(None);
+        }
+        let mapped = if up.one_dd_incomplete_sr() {
+            None
+        } else if reference as i32 == spatial {
+            Some(input.numer() as u32)
+        } else {
+            Some(crate::one_dd_forward::reference_timestamp(
+                input.numer() as u32,
+                up.one_dd.get_report(reference as i32).ok_or(())?,
+                up.one_dd.get_report(spatial).ok_or(())?,
+            ))
+        };
+        if self.current < 0 {
+            return Ok(None);
+        }
+        self.switch_offset(input, mapped, last).map(Some).ok_or(())
+    }
+
+    fn switch_offset(&self, input: MediaTime, mapped: Option<u32>, last: OutClock) -> Option<i64> {
         // Apply the offset modulo 2^32 before recovering the signed distance
         // from the last output (Go processSourceSwitch). With incomplete SRs
         // the fallback timestamp is already on the outgoing clock.
@@ -662,11 +706,9 @@ impl DownTrack {
                 .wrapping_sub(last.numer as u32) as i32
         });
         if i64::from(delta) < -(i64::from(last.freq.get()) / 20) {
-            return false;
+            return None;
         }
-        self.ts_offset = last.numer as i64 + i64::from(delta.max(1)) - input.numer() as i64;
-        self.resync = false;
-        true
+        Some(last.numer as i64 + i64::from(delta.max(1)) - input.numer() as i64)
     }
 
     /// Commit only after a real original AV1 packet entered the native sender.
