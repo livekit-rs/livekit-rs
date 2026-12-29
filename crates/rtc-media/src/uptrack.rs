@@ -498,6 +498,18 @@ impl UpTrack {
             // The ingress counters and DD structures belong to the old RTP
             // receiver even when the publication SID and codec are unchanged.
             self.ingress_packets.clear();
+            self.last_audio_time = None;
+            if let Some(level) = &mut self.audio_level {
+                level.reset_source();
+            }
+            // A new Go receiver owns fresh buffers (RID and PLI throttle)
+            // and a new tracker manager, even if the RID list is identical.
+            self.stats = Default::default();
+            self.reset_stream_trackers();
+            self.tracker_counts = [None; 3];
+            self.tracker_polled_at = None;
+            self.packet_tracked = false;
+            self.layer_change_at = None;
             self.reset_video_source();
         }
         if new_receiver || self.sdp_rids != rids {
@@ -2121,6 +2133,35 @@ mod svc_tests {
             Some(None)
         );
     }
+    #[test]
+    fn rebind_restarts_layer_activity_and_pli_only_for_a_new_receiver() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.set_mime("video/VP8", now);
+        let throttle = PliThrottle {
+            low: Duration::from_secs(1),
+            mid: Duration::from_secs(1),
+            high: Duration::from_secs(1),
+        };
+        up.observe_layer_count(0, 1, now);
+        assert!(up.pli_allowed(0, &throttle, now).is_some());
+        for (tid, retained) in [(up.transport, true), (TransportId::next(), false)] {
+            up.rebind_source(
+                tid,
+                up.mid,
+                up.sdp_rids.clone(),
+                "video/VP8",
+                up.spec.clone(),
+                now,
+            );
+            assert_eq!(up.layer_available(0, now), retained);
+            assert_eq!(up.pli_allowed(0, &throttle, now).is_none(), retained);
+        }
+        // New stream, same cumulative packet count as the previous one.
+        up.observe_layer_count(0, 1, now);
+        assert!(up.layer_available(0, now));
+    }
+
     #[test]
     fn zero_pli_throttle_keeps_buffer_default_per_encoding() {
         let now = Instant::now();

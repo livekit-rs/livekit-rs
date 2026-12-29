@@ -65,6 +65,14 @@ impl AudioLevel {
         }
     }
 
+    pub(crate) fn reset_source(&mut self) {
+        self.smoothed = 0.0;
+        self.loudest = SILENT_LEVEL;
+        self.active_us = 0;
+        self.observed_us = 0;
+        self.last_observed = None;
+    }
+
     /// One observation of `level` (-dBov) lasting `duration_us` microseconds.
     pub(crate) fn observe(&mut self, level: u8, duration_us: u64, now: Instant) {
         // Fixed upstream Observe returns before all mutations when disabled.
@@ -180,6 +188,8 @@ mod tests {
         assert!(active);
         // 10^(-20/20) = 0.1, smoothed over two intervals: 0.0667 then 0.0889
         assert!((level - 0.0889).abs() < 0.001, "level {level}");
+        a.reset_source();
+        assert_eq!(a.level(t0 + Duration::from_millis(800)), (0.0, false));
     }
 
     #[test]
