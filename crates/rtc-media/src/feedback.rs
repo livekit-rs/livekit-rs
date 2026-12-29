@@ -360,25 +360,36 @@ impl Feedback {
                     self.video_mids.contains(&s.mid) && (s.ssrc == ssrc || s.rtx_ssrc == Some(ssrc))
                 })
         };
-        let selected = self
-            .remb_ssrc
-            .filter(|ssrc| ssrcs.contains(ssrc) && local(*ssrc))
-            .or_else(|| ssrcs.iter().copied().find(|ssrc| local(*ssrc)));
+        // Go OnREMB holds the tracking SSRC while the receiver still lists it.
+        // After unsubscribe no remaining downtrack owns that callback. Ignore
+        // the mixed report until the receiver drops the old primary or RTX.
+        let tracked = self.remb_ssrc.unwrap_or_default();
+        let selected = if ssrcs.contains(&tracked) {
+            if !local(tracked) {
+                self.remb_mid = None;
+                return false;
+            }
+            tracked
+        } else if let Some(owner) = ssrcs.iter().copied().find(|ssrc| local(*ssrc)) {
+            owner
+        } else {
+            // A report addressed only to unknown streams has no callback.
+            return false;
+        };
         for ssrc in ssrcs.iter().copied().filter(|s| local(*s)) {
             if !self.reported_ssrcs.contains(&ssrc) {
                 self.reported_ssrcs.push(ssrc);
             }
         }
-        let mid = selected
-            .and_then(|ssrc| {
-                stats.iter().find(|s| {
-                    self.video_mids.contains(&s.mid) && (s.ssrc == ssrc || s.rtx_ssrc == Some(ssrc))
-                })
+        self.remb_ssrc = Some(selected);
+        self.remb_mid = stats
+            .iter()
+            .find(|s| {
+                self.video_mids.contains(&s.mid)
+                    && (s.ssrc == selected || s.rtx_ssrc == Some(selected))
             })
             .map(|s| s.mid);
-        self.remb_ssrc = selected;
-        self.remb_mid = mid;
-        selected.is_some()
+        true
     }
     /// The m-line whose REMB the estimate currently follows; probe padding binds to it.
     pub fn remb_mid(&self) -> Option<Mid> {
@@ -1410,6 +1421,27 @@ mod counter_tests {
         // Media of the untracked stream still does not count as video primary.
         assert_eq!(after.primary_packets - first.primary_packets, 10);
     }
+    #[test]
+    fn remb_waits_for_the_tracked_ssrc_to_leave_the_report_before_switching() {
+        for tracked in [100, 101] {
+            let old = Mid::new();
+            let new = Mid::new();
+            let mut f = Feedback::new(&CongestionControl::default(), Instant::now());
+            let mut replacement = sample(new, 1, 1, 100);
+            replacement.ssrc = 200;
+            replacement.rtx_ssrc = Some(201);
+            f.update_tracks(vec![old, new], 0);
+            assert!(f.accept_remb(&[tracked], &[sample(old, 0, 1, 100), replacement]));
+            f.update_tracks(vec![new], 0);
+            assert!(!f.accept_remb(&[200, tracked], &[replacement]));
+            assert!(!f.accept_remb(&[999], &[replacement]));
+            assert!(!f.accept_remb(&[tracked, 201], &[replacement]));
+            assert_eq!(f.remb_mid(), None);
+            assert!(f.accept_remb(&[201], &[replacement]));
+            assert_eq!(f.remb_mid(), Some(new));
+        }
+    }
+
     #[test]
     fn actual_report_identity_handles_rtx_subset_and_rejects_unknown_or_unsubscribed_sources() {
         let now = Instant::now();
