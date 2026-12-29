@@ -490,11 +490,28 @@ impl Room {
         // Go resolves an open publication before consulting cancelled pending
         // IDs. A SID-based backup update can explicitly reuse one of those IDs.
         let cid = &media.msid_track_id;
+        let released = p.is_released_cid(cid);
         let owner = p.info.tracks.iter_mut().find_map(|track| {
             let index = track_codec_index(track, cid)?;
-            Some((track, index))
+            Some((track, index, true))
+        }).or_else(|| {
+            // Both m-lines can arrive before DTLS or the first RTP packet.
+            // Attach an explicitly declared sibling to the same SID without
+            // exposing the publication or consuming a different AddTrack.
+            if released || p.pending.iter().any(|pending| pending.request.cid == *cid) {
+                return None;
+            }
+            p.deferred_publications.iter_mut().find_map(|d| {
+                let index = track_codec_index(&d.info, cid)?;
+                if !d.info.codecs[index].mid.is_empty()
+                    || d.info.codecs.iter().any(|c| c.mid == media.mid)
+                {
+                    return None;
+                }
+                Some((&mut d.info, index, false))
+            })
         });
-        if let Some((track, codec_index)) = owner {
+        if let Some((track, codec_index, visible)) = owner {
             if track.kind != media.kind || !p.grants.video.can_publish_source(track.source) {
                 return;
             }
@@ -510,7 +527,9 @@ impl Room {
             apply_sdp_receiver_ssrc(track, codec_index, media.receiver_ssrc);
             // A second receiver belongs to the existing publication version.
             let info = track.clone();
-            p.mark_dirty();
+            if visible {
+                p.mark_dirty();
+            }
             let primary_cid = info
                 .codecs
                 .first()
@@ -529,7 +548,7 @@ impl Room {
             self.media(MediaCommand::UpdatePublishedTrack { track: spec });
             return;
         }
-        if p.is_released_cid(cid) {
+        if released {
             return;
         }
         let matched = {

@@ -8544,11 +8544,16 @@ fn filtered_empty_participant_update_does_not_create_an_empty_signal_frame() {
 #[test]
 fn actual_owner_binds_backup_codec_cid_without_consuming_another_pending_publication() {
     for announced_mime in ["video/VP8", "video/VP9"] {
-        check_backup_codec_announcement(announced_mime);
+        check_backup_codec_announcement(announced_mime, false);
     }
 }
 
-fn check_backup_codec_announcement(announced_mime: &str) {
+#[test]
+fn backup_codec_in_initial_offer_binds_before_primary_rtp() {
+    check_backup_codec_announcement("video/VP8", true);
+}
+
+fn check_backup_codec_announcement(announced_mime: &str, initial: bool) {
     let now = Instant::now();
     let mut policy = test_policy();
     policy.enabled_codecs.push(CodecSpec {
@@ -8587,6 +8592,9 @@ fn check_backup_codec_announcement(announced_mime: &str) {
             layer_mode: Default::default(),
         })
         .collect();
+    if initial {
+        request.simulcast_codecs[1].cid = "backup-cid".into();
+    }
     room.handle_request(
         &owner.sid,
         owner.generation,
@@ -8605,6 +8613,39 @@ fn check_backup_codec_announcement(announced_mime: &str) {
         rids: vec![],
         mime_type: mime.into(),
     };
+    if initial {
+        for (mid, cid, mime) in [
+            ("0", "browser-primary", "video/vp9"),
+            ("1", "backup-cid", "video/vp8"),
+        ] {
+            let mut media = event(mid, cid, mime, transport);
+            media.registration = crate::media_api::PublicationRegistration::Pending;
+            media.receiver_ssrc = None;
+            room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+        }
+        let p = &room.participants[&owner.sid];
+        assert!(p.info.tracks.is_empty());
+        assert_eq!(p.deferred_publications.len(), 1);
+        let track = &p.deferred_publications[0].info;
+        assert_eq!(track.codecs[0].sdp_cid, "browser-primary");
+        assert_eq!(track.codecs[1].mid, "1");
+        assert!(p.parked_media.is_empty());
+        let sid = track.sid.clone();
+        let bound: Vec<_> = room.take_effects().into_iter().filter_map(|effect| match effect {
+            Effect::Media(MediaCommand::BindTrack { track_sid, mid, .. }) if track_sid == sid => Some(mid),
+            _ => None,
+        }).collect();
+        assert_eq!(bound, ["0", "1"]);
+        room.handle_media_event(MediaEvent::TrackMediaStarted {
+            track_sid: sid,
+            mime_type: "video/vp9".into(),
+            layers: vec![],
+        }, now);
+        let tracks = &room.participants[&owner.sid].info.tracks;
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].codecs[1].mid, "1");
+        return;
+    }
     room.media_arrives(event("0", "primary-cid", "video/vp9", transport), now);
     room.take_effects();
     let track = room.participants[&owner.sid].info.tracks[0].sid.clone();
