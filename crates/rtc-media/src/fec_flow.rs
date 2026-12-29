@@ -185,6 +185,11 @@ impl FecFlow {
         } else {
             payload.as_slice()
         };
+        // Buffer skips padding-only repair traffic before decoding. Primary
+        // padding still advances the sequence mapping below.
+        if matches!(input, FecInput::Repair { .. }) && wire[0] & 0x20 != 0 && payload.is_empty() {
+            return Vec::new();
+        }
         if matches!(input, FecInput::Media { .. }) {
             let seq = u16::from_be_bytes([wire[2], wire[3]]);
             // Late padding fills an existing hole without renumbering
@@ -358,7 +363,7 @@ mod tests {
     fn repair_payload_accounting_excludes_padding_and_rejects_invalid_lengths() {
         let mut f = flow();
         let mut totals = FecStats::default();
-        for pad in [3, 0, 20] {
+        for pad in [3, 0, 19, 20] {
             let mut wire = media_packet(12, &[0; 19]);
             wire[0] |= 0x20;
             wire[1] = 119;

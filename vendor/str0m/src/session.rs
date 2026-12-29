@@ -1226,7 +1226,11 @@ impl Session {
         let clock_rate = params.spec().rtp_clock_rate();
         let pt = params.pt();
         let is_red = params.red() == Some(header.payload_type);
-        let is_repair = !is_red && pt != header.payload_type;
+        // A mapped RTX SSRC stays a repair transport even if a packet
+        // incorrectly carries the primary PT. Never admit its outer sequence
+        // number into the media stream.
+        let rtx_payload = !is_red && pt != header.payload_type;
+        let is_repair = stream.owns_rtx(header.ssrc) || rtx_payload;
 
         // Copy the authenticated SSRC nonce watermark rather than retain a
         // map-borrowing closure across the later authenticated commit.
@@ -1302,28 +1306,29 @@ impl Session {
             self.node_traffic.receive_rtp(logical_rtp_bytes);
             // Buffer.writeRTX checks the current codec before the OSN enters
             // media history. Keep acknowledging the outer transport packet.
-            media_admission = if is_repair && !stream.receive_traffic.accepts_rtx_for(pt) {
-                crate::receive_traffic::Admission::Rejected
-            } else {
-                stream.receive_traffic.receive(
-                    logical_rtp_bytes,
-                    params.spec().codec,
-                    params.pt(),
-                    is_repair,
-                    is_red,
-                    *seq_no,
-                    is_repair.then(|| u16::from_be_bytes([data[0], data[1]])),
-                    if is_repair {
-                        data.len() > 2
-                    } else {
-                        !data.is_empty()
-                    },
-                    header.timestamp,
-                    clock_rate.get(),
-                    self.rtp_stream_restart_detection,
-                    now,
-                )
-            };
+            media_admission =
+                if is_repair && (!rtx_payload || !stream.receive_traffic.accepts_rtx_for(pt)) {
+                    crate::receive_traffic::Admission::Rejected
+                } else {
+                    stream.receive_traffic.receive(
+                        logical_rtp_bytes,
+                        params.spec().codec,
+                        params.pt(),
+                        is_repair,
+                        is_red,
+                        *seq_no,
+                        is_repair.then(|| u16::from_be_bytes([data[0], data[1]])),
+                        if is_repair {
+                            data.len() > 2
+                        } else {
+                            !data.is_empty()
+                        },
+                        header.timestamp,
+                        clock_rate.get(),
+                        self.rtp_stream_restart_detection,
+                        now,
+                    )
+                };
         }
         let source_restarted = media_admission.restarted();
         let admitted_flow = media_admission.flow();
@@ -4039,6 +4044,16 @@ mod tests {
             &[0, 101, 0x10, 0, 1],
         );
         assert_eq!(*session.pending_packet.take().unwrap().seq_no, 101);
+        session.streams.take_receive_traffic();
+        // A primary PT on the RTX SSRC is not a primary arrival, even if
+        // its sequence number is exactly the next expected media packet.
+        feed(&mut session, Some(params.pt()), 102, 406, &[0x10, 0, 1]);
+        assert!(session.pending_packet.is_none());
+        assert_eq!(session.twcc_rx_register.max_seq().map(|s| *s), Some(406));
+        assert!(session.streams.take_receive_traffic().is_empty());
+        feed(&mut session, None, 102, 407, &[0x10, 0, 1]);
+        let packet = session.pending_packet.take().unwrap();
+        assert_eq!((*packet.header.ssrc, *packet.seq_no), (101, 102));
     }
 
     #[test]
