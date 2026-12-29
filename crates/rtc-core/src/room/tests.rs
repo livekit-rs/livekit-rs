@@ -2473,6 +2473,12 @@ fn newly_authorized_request_can_reuse_a_cancelled_cid() {
         now,
     );
     assert_eq!(room.published_track_count(), 1);
+    let snapshots: Vec<_> = room.take_effects().into_iter().filter_map(|effect| match effect {
+        Effect::Media(MediaCommand::SetReleasedTrackCids { transport: tid, cids })
+            if tid == transport => Some(cids),
+        _ => None,
+    }).collect();
+    assert_eq!(snapshots, vec![vec!["cid".to_string()], vec![]]);
 }
 
 #[test]

@@ -277,6 +277,7 @@ pub(crate) struct Transport {
     pub publication_rtp: HashMap<Mid, PublicationRtp>,
     /// Announced pending publications (ExpectTrack), not yet bound.
     pub expected: Vec<PublishedTrackSpec>,
+    pub released_track_cids: HashSet<String>,
 
     // ---- single PC ----
     /// Client-offered sections we may send on (offer order).
@@ -543,6 +544,7 @@ impl Transport {
             publisher_bitrate_hints: HashMap::new(),
             publication_rtp: HashMap::new(),
             expected: Vec::new(),
+            released_track_cids: HashSet::new(),
             send_sections: Vec::new(),
             assigned: Vec::new(),
             used_mids: HashSet::new(),

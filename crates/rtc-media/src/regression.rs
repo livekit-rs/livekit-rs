@@ -7404,6 +7404,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
     use rtc_core::model::{TrackCodec, TrackKind, TrackSource};
 
     for (one_shot, entry, disable_red, pcmu_red, declared, want) in [
+        (false, "released-cid", false, false, "audio/PCMU", "audio/opus"),
         (true, "whip-no-msid", false, false, "", "audio/opus"),
         (false, "signal-ssrc-only", false, false, "audio/PCMU", "audio/opus"),
         (true, "whip", false, false, "", "audio/red"),
@@ -7452,6 +7453,15 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             },
             now,
         );
+        if entry == "released-cid" {
+            engine.handle_command(
+                MediaCommand::SetReleasedTrackCids {
+                    transport: tid,
+                    cids: vec!["cancelled".into()],
+                },
+                now,
+            );
+        }
         let offer_red = !(disable_red && !declared.is_empty());
         let mut peer = Rtc::builder()
             .set_crypto_provider(rtc_crypto::provider().into())
@@ -7475,6 +7485,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
                 );
             },
             |sdp| match entry {
+                "released-cid" => sdp.replace("c63-audio", "cancelled"),
                 "whip-no-msid" | "signal-ssrc-only" => sdp
                     .split_inclusive('\n')
                     .filter(|line| !line.starts_with("a=msid:"))
@@ -7548,6 +7559,10 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
         };
         assert_eq!(first_pt, pt, "{entry}: {advertised:?}");
         assert_eq!(encoding, codec, "{entry}: {advertised:?}");
+        if entry == "released-cid" {
+            assert_eq!(engine.transports[&tid].expected[0].cid, "c63-audio");
+            continue;
+        }
         let sid = TrackSid::from("TR_whip_audio");
         engine.bind_track(tid, &mid.to_string(), sid.clone(), now);
         let bound = engine

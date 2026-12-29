@@ -776,6 +776,11 @@ impl MediaEngine {
                     }
                 }
             }
+            MediaCommand::SetReleasedTrackCids { transport, cids } => {
+                if let Some(t) = self.transports.get_mut(&transport) {
+                    t.released_track_cids = cids.into_iter().collect();
+                }
+            }
             MediaCommand::ExpectTrack { transport, track } => {
                 self.published.insert(track.sid.clone(), track.clone());
                 if let Some(t) = self.transports.get_mut(&transport) {

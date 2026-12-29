@@ -194,6 +194,11 @@ pub enum MediaCommand {
     ResendSubscribedQualities {
         participant: ParticipantSid,
     },
+    /// Replace the cancelled publication IDs excluded from SDP fallback matching.
+    SetReleasedTrackCids {
+        transport: TransportId,
+        cids: Vec<String>,
+    },
     /// Announce a pending publication so the next client offer can be matched and
     /// the answer munged (opus fmtp, simulcast rids).
     ExpectTrack {

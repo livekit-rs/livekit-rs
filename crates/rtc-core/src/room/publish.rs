@@ -213,6 +213,7 @@ impl Room {
         // A newly authorized AddTrack starts a fresh publication lifecycle. Its
         // cid may have been remembered when an earlier request was cancelled.
         if let Some(p) = self.participants.get_mut(sid) {
+            let before = p.released_cids.len();
             p.released_cids.retain(|group| {
                 !group.contains(&req.cid)
                     && !req
@@ -220,6 +221,9 @@ impl Room {
                         .iter()
                         .any(|codec| group.contains(&codec.cid))
             });
+            if p.released_cids.len() != before {
+                self.sync_released_track_cids(sid);
+            }
         }
         if new_attempt {
             self.lifecycle.publish_outcome(req.kind, "attempt", 1);
@@ -914,6 +918,17 @@ impl Room {
         true
     }
 
+    // Send the bounded room snapshot so alias removal and eviction also
+    // take effect before the media engine handles the next offer.
+    fn sync_released_track_cids(&mut self, sid: &ParticipantSid) {
+        if let Some(p) = self.participants.get(sid) {
+            self.media(MediaCommand::SetReleasedTrackCids {
+                transport: p.publish_transport(),
+                cids: p.released_cids.iter().flatten().cloned().collect(),
+            });
+        }
+    }
+
     /// Cancel an acknowledged publication whose media has not arrived yet.
     /// There is no TrackUnpublished webhook because it never became published.
     pub(super) fn release_pending_track(
@@ -941,6 +956,7 @@ impl Room {
             }
             None => return,
         };
+        self.sync_released_track_cids(sid);
         self.media(MediaCommand::UnpublishTrack {
             track_sid: pending.info.sid.clone(),
         });

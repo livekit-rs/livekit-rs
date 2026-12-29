@@ -676,6 +676,11 @@ impl MediaEngine {
                             .then_some(&up.spec)
                         });
                         let spec = published.or_else(|| {
+                            // A delayed offer for a cancelled CID must not borrow
+                            // another pending publication's codec or Opus settings.
+                            if t.released_track_cids.contains(id) {
+                                return None;
+                            }
                             match_expected(&t.expected, track_kind, id, &claimed_audio)
                         });
                         if let Some(spec) = spec {
