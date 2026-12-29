@@ -730,6 +730,44 @@ impl Feedback {
         false
     }
 
+    // Go ProbeObserver.RecordPacket ends the cluster on the qualifying packet.
+    // The 10 ms prober timer schedules bursts, not completion. Avoid reading
+    // the stream meters until a packet can actually satisfy the time goal.
+    pub(crate) fn on_transmit(&mut self, rtc: &mut Rtc, now: Instant) {
+        let Some(active) = self.active.as_ref().filter(|p| !p.done) else {
+            return;
+        };
+        let duration = active.goal.duration.nonnegative_to_std().unwrap_or_default();
+        if now.saturating_duration_since(active.started) < duration {
+            return;
+        }
+        let stats = rtc.direct_api().remote_feedback_stats();
+        let counts = self.counts(&stats);
+        self.check_completion(rtc, &stats, counts, now);
+    }
+
+    fn check_completion(
+        &mut self,
+        rtc: &mut Rtc,
+        stats: &[RemoteFeedbackStats],
+        counts: Counts,
+        now: Instant,
+    ) {
+        if let Some(active) = self.active.as_ref().filter(|p| !p.done) {
+            let result = Self::result(active, counts, self.origin, now, false);
+            let bytes =
+                result.bytes_probe + result.bytes_non_probe_primary + result.bytes_non_probe_rtx;
+            let duration = active
+                .goal
+                .duration
+                .nonnegative_to_std()
+                .unwrap_or(Duration::ZERO);
+            if counts.reached(active.started, duration, bytes, active.goal.desired_bytes) {
+                self.finish(rtc, stats, true, now);
+            }
+        }
+    }
+
     /// Drive local output only. Congestion and disconnect still abort immediately.
     pub fn service(&mut self, rtc: &mut Rtc, connected: bool, now: Instant) {
         if self.active.as_ref().is_none_or(|p| p.done) {
@@ -745,19 +783,7 @@ impl Feedback {
         if !connected {
             self.finish(rtc, &stats, false, now);
         }
-        if let Some(active) = self.active.as_ref().filter(|p| !p.done) {
-            let result = Self::result(active, counts, self.origin, now, false);
-            let bytes =
-                result.bytes_probe + result.bytes_non_probe_primary + result.bytes_non_probe_rtx;
-            let duration = active
-                .goal
-                .duration
-                .nonnegative_to_std()
-                .unwrap_or(Duration::ZERO);
-            if counts.reached(active.started, duration, bytes, active.goal.desired_bytes) {
-                self.finish(rtc, &stats, true, now);
-            }
-        }
+        self.check_completion(rtc, &stats, counts, now);
         // Fixed Go sends probe clusters on the video downtracks whose receiver
         // feedback drives the estimate; the REMB-reporting m-line is the owner's
         // binding for that choice. Read before the active probe borrow.
@@ -848,7 +874,7 @@ impl Feedback {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn rtc(now: Instant) -> Rtc {
+    pub(super) fn rtc(now: Instant) -> Rtc {
         Rtc::builder()
             .set_crypto_provider(rtc_crypto::provider().into())
             .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
@@ -1456,6 +1482,36 @@ mod counter_tests {
         let after = f.counts(&[s]);
         assert_eq!((after.primary_packets, after.primary_bytes), (5, 1620));
         assert_eq!((after.padding_bytes, after.rtx_bytes), (0, 0));
+    }
+
+    #[test]
+    fn receiver_probe_stops_on_the_first_qualifying_transmit_between_polls() {
+        let start = Instant::now();
+        let mut r = super::tests::rtc(start);
+        let mut f = Feedback::new(&CongestionControl::default(), start);
+        let mid = Mid::new();
+        f.update_tracks(vec![mid], 0);
+        let now = start + Duration::from_secs(4);
+        assert!(f.maybe_start(Some(300_000), true, false, &mut r, now));
+        let goal = f.active.as_ref().unwrap().goal;
+        let due = now + goal.duration.nonnegative_to_std().unwrap();
+        f.next_poll = Some(due + POLL);
+        let mut media = sample(mid, 0, 1, goal.desired_bytes as u64);
+        media.last_output_at = Some(due - Duration::from_millis(1));
+        let early = f.counts(&[media]);
+        f.check_completion(&mut r, &[media], early, due);
+        assert!(!f.active.as_ref().unwrap().done);
+        let sent = due + Duration::from_millis(1);
+        media.last_output_at = Some(sent);
+        media.packets_primary += 1;
+        media.bytes_primary += 100;
+        f.counts(&[media]);
+        f.on_transmit(&mut r, sent);
+        let active = f.active.as_ref().unwrap();
+        assert!(active.done && active.result.is_completed);
+        assert_eq!(active.result.bytes_non_probe_primary, goal.desired_bytes + 100);
+        assert_eq!(active.result.end_time_ns, sent.duration_since(start).as_nanos() as i64);
+        assert!(f.deadline().is_none());
     }
 
     #[test]

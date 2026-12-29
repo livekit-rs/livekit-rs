@@ -1184,6 +1184,9 @@ impl Transport {
                         }
                         io.bytes_out += t.contents.len() as u64;
                         io.packets_out += 1;
+                        if let Some(remote) = &mut self.remote_feedback {
+                            remote.on_transmit(&mut self.rtc, now);
+                        }
                         // Go protects inside the pacer write, so a group's repairs leave right
                         // behind the media that completed them (`pkg/sfu/pacer/base.go:84-136`).
                         // The repair queue is drained by the next `poll_output` of this same loop.
