@@ -294,3 +294,30 @@ fn detected_restart_preserves_sibling_pli_throttle_and_sender_clock() {
     assert!(!up.seed_due(0, due));
     assert!(up.seed_due(1, due));
 }
+
+#[test]
+fn dd_restart_without_structure_seeds_the_receiving_rid_until_a_keyframe() {
+    let now = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+    let ui = engine.downs.get(di).unwrap().up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    let rid = Some(str0m::media::Rid::from("camera"));
+    up.layers.clear();
+    up.set_expected_at(-1, now);
+    up.observe_seed_frame(rid, false, now);
+    assert_eq!(up.seed_deadline(), Some(now + Duration::from_secs(1)));
+    up.observe_seed_frame(rid, true, now);
+    assert!(up.seed_deadline().is_none());
+    // A DD discontinuity can arrive before a complete frame or while
+    // dynacast still reports OFF. The receiver must reacquire the structure.
+    up.seed_after_dd_restart(rid, now);
+    up.set_expected_at(-1, now + Duration::from_millis(500));
+    assert_eq!(up.seed_deadline(), Some(now + Duration::from_secs(1)));
+    assert_eq!(up.tracker_rid(0), Some(rid));
+    assert!(up.seed_due(0, now + Duration::from_secs(1)));
+    up.observe_seed_frame(rid, true, now + Duration::from_secs(2));
+    assert!(up.seed_deadline().is_none());
+    up.set_expected_at(0, now + Duration::from_secs(3));
+    up.set_expected_at(-1, now + Duration::from_secs(4));
+    assert!(up.seed_deadline().is_none());
+}

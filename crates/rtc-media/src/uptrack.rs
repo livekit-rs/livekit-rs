@@ -205,7 +205,7 @@ impl UpTrack {
         let seeder = &mut self.seeders[layer as usize];
         if key {
             seeder.window = None;
-        } else if !seeder.seen && layer <= self.max_expected {
+        } else if !seeder.seen {
             seeder.start(now);
         }
         seeder.seen = true;
@@ -214,9 +214,12 @@ impl UpTrack {
 
     pub(crate) fn seed_after_dd_restart(&mut self, rid: Option<Rid>, now: Instant) {
         let layer = self.tracker_spatial(rid);
-        if layer <= self.max_expected {
-            self.seeders[layer as usize].start(now);
-        }
+        // BufferBase starts a new seeder whenever a DD restart loses its
+        // structure, even before a complete frame or a dynacast update.
+        let seeder = &mut self.seeders[layer as usize];
+        seeder.rid = rid;
+        seeder.seen = true;
+        seeder.start(now);
     }
 
     pub(crate) fn seed_deadline(&self) -> Option<Instant> {
@@ -469,7 +472,7 @@ impl UpTrack {
             self.layer_change_at = Some(now);
         }
         let seeder = &mut self.seeders[restarted];
-        if seeder.seen && restarted as i32 <= self.max_expected {
+        if seeder.seen {
             seeder.start(now);
         }
         // A restarted publisher can reuse both timestamp and sequence number.
@@ -1288,9 +1291,10 @@ impl UpTrack {
         }
         for (index, seeder) in self.seeders.iter_mut().enumerate() {
             let spatial = index as i32;
-            if spatial > layer {
+            // Only stop buffers that actually left the expected range.
+            if spatial > layer && spatial <= self.max_expected {
                 seeder.window = None;
-            } else if spatial > self.max_expected && seeder.seen {
+            } else if spatial <= layer && spatial > self.max_expected && seeder.seen {
                 seeder.start(now);
             }
         }
