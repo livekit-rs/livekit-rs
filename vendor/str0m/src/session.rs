@@ -4606,6 +4606,29 @@ mod tests {
             let layer = session.streams.stream_rx(&ssrc.into()).unwrap();
             assert_eq!(layer.publisher_nack_at(), Some(first + Duration::from_millis(130)));
         }
+        // Same RID on a new primary SSRC gets a fresh queue and the cached RTT.
+        assert!(
+            session
+                .streams
+                .change_stream_rx_ssrc(101.into(), 103.into())
+        );
+        let layer = session.streams.stream_rx(&103.into()).unwrap();
+        assert!(layer.publisher_nack_at().is_none());
+        layer.ensure_media_register(false);
+        for seq in [200u64, 202] {
+            layer.update_register(
+                now,
+                &RtpHeader::default(),
+                crate::rtp_::Frequency::NINETY_KHZ,
+                false,
+                seq.into(),
+            );
+        }
+        layer.maybe_create_nack(first, 999.into(), &mut session.feedback_tx);
+        assert_eq!(
+            layer.publisher_nack_at(),
+            Some(first + Duration::from_millis(130))
+        );
     }
 
     #[test]

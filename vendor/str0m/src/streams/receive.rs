@@ -1104,6 +1104,7 @@ impl StreamRx {
         // so do we don't go "backwards".
         self.previous_ssrc = Some(self.ssrc);
         self.reset_publisher_nack();
+        self.stats.rtt = None;
         self.ssrc = ssrc;
         self.restart_receive_traffic();
 

@@ -841,6 +841,12 @@ impl Streams {
         let did_change = maybe_change.change_ssrc(ssrc_to);
 
         if did_change {
+            // Go's ReceiverBase.setupBuffer seeds replacement layers with
+            // the same cached RTT as newly added layers.
+            if let Some(&ms) = self.publisher_rtt.get(&maybe_change.mid()) {
+                maybe_change.participant_rtt(ms);
+            }
+
             // Unwrap is OK, see above.
             let to_change = self.streams_rx.remove(&ssrc_from).unwrap();
 
