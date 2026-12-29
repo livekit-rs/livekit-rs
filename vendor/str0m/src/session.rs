@@ -1729,6 +1729,7 @@ impl Session {
                         .iter()
                         .map(|entry| 1 + entry.blp.count_ones() as u64)
                         .sum::<u64>();
+                    stream.playout_nack(count);
                     self.node_traffic.nacks_received =
                         self.node_traffic.nacks_received.saturating_add(count);
                 }
@@ -4474,7 +4475,13 @@ mod tests {
                 Some(201.into()),
                 MidRid("v".into(), None),
             );
-            stream.write_rtp(RtpWrite::new(pt, 100.into(), 3000, start, vec![0x10, 0, 1]));
+            stream.set_adaptive_playout((100, 200), false);
+            stream.write_rtp(RtpWrite::new(pt, 100.into(), 3000, start, vec![0x10, 0, 1])
+                .ext_vals(ExtensionValues {
+                    play_delay_min: Some(MediaTime::from_millis(100)),
+                    play_delay_max: Some(MediaTime::from_millis(200)),
+                    ..Default::default()
+                }));
             // Real send lifecycle: write queues with a future sentinel;
             // production handle_timeout stamps admitted packets before polling.
             stream.handle_timeout(start, || (&media, &codec_config));
@@ -4558,6 +4565,21 @@ mod tests {
             (source, 1, 101, 125)
         );
         assert_eq!(first.received_at, at);
+        // The authenticated RR acknowledged sequence 100, even with zero jitter.
+        {
+            let stream = session.streams.stream_tx(&101.into()).unwrap();
+            stream.write_rtp(RtpWrite::new(pt, 101.into(), 6000, at, vec![0x10, 0, 1])
+                .ext_vals(ExtensionValues {
+                    play_delay_min: Some(MediaTime::from_millis(100)),
+                    play_delay_max: Some(MediaTime::from_millis(200)),
+                    ..Default::default()
+                }));
+            stream.handle_timeout(at, || (&media, &codec_config));
+            let mut wire = Vec::new();
+            let packet = stream.poll_packet(at, &ExtensionMap::empty(), None, &params, &mut wire).unwrap();
+            assert!(packet.header.ext_vals.play_delay_min.is_none());
+            assert!(packet.header.ext_vals.play_delay_max.is_none());
+        }
         // DLSR0 is legal in original GetRttMs; neither the old native helper's
         // rejection nor its 70ms NACK fallback may leak into this producer.
         let at = start + Duration::from_millis(500);

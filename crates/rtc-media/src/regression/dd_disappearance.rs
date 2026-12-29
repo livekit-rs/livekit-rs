@@ -447,9 +447,16 @@ fn case(codec: Codec, timing_enabled: bool, startup_missing: bool, require_origi
                             "contiguous trigger is a real dropped slot, not invented padding"
                         );
                         let expected_delay = !engine.transports[tid].spec.disable_playout_delay;
+                        // The first RR raises the minimum at 80 ms/s. Dropping
+                        // the startup packet shortens the first sending interval.
+                        let min = match (receipts.len(), startup_missing) {
+                            (0..=2, _) => 100,
+                            (_, true) => 140,
+                            (_, false) => 160,
+                        };
                         assert_eq!(
                             p.header.ext_vals.play_delay_min,
-                            expected_delay.then(|| str0m::media::MediaTime::from_millis(100)),
+                            expected_delay.then(|| str0m::media::MediaTime::from_millis(min)),
                             "authenticated raw RTP follows per-PC playout min policy"
                         );
                         assert_eq!(

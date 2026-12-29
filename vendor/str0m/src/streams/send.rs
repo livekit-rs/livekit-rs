@@ -177,6 +177,7 @@ pub struct StreamTx {
     // Logical gap start -> (exclusive end, primary padding offset at the gap).
     primary_gaps: BTreeMap<u64, (u64, u64)>,
     debug_primary: debug::PrimaryPacketHistory,
+    playout: Option<crate::playout::Playout>,
     rr_rtt: crate::receiver_report_rtt::Tracker,
 
     /// When we last sent something for this encoded stream, packet or RTCP.
@@ -419,6 +420,7 @@ impl StreamTx {
             primary_barrier: None,
             primary_gaps: BTreeMap::new(),
             debug_primary: Default::default(),
+            playout: None,
             rr_rtt: Default::default(),
             last_used: already_happened(),
             rtp_and_wallclock: None,
@@ -533,8 +535,21 @@ impl StreamTx {
     /// Does not reset SRTP, sequence numbers, retransmission caches or BWE.
     pub fn reset_receiver_report_source(&mut self) -> u64 {
         self.rr_rtt = Default::default();
+        self.playout = None;
         self.rr_rtt.source_id
     }
+
+    /// Adapt negotiated video playout delay until acknowledged by the subscriber.
+    pub fn set_adaptive_playout(&mut self, limits: (u32, u32), screen: bool) {
+        self.playout = Some(crate::playout::Playout::new(limits, screen));
+    }
+
+    pub(crate) fn playout_nack(&mut self, count: u64) {
+        if let Some(p) = &mut self.playout {
+            p.nack(count);
+        }
+    }
+
     pub(crate) fn observe_receiver_report_rtt(
         &mut self,
         now: Instant,
@@ -542,6 +557,9 @@ impl StreamTx {
     ) {
         let mid = self.mid();
         self.rr_rtt.report(mid, self.ssrc, report, now);
+        if let Some(p) = &mut self.playout {
+            p.report(report.max_seq as u16, report.jitter, now);
+        }
     }
     pub(crate) fn take_receiver_report_rtt(&mut self) -> Option<crate::ReceiverReportRtt> {
         self.rr_rtt.pending.take()
@@ -1355,6 +1373,15 @@ impl StreamTx {
         let pkt = self.send_queue.peek()?;
 
         pkt.timestamp = now;
+        if pkt.header.ext_vals.play_delay_min.is_some()
+            && let Some(p) = &mut self.playout
+        {
+            let delay = p.extension(pkt.header.sequence_number, now);
+            pkt.header.ext_vals.play_delay_min =
+                delay.map(|(min, _)| MediaTime::from_millis(u64::from(min)));
+            pkt.header.ext_vals.play_delay_max =
+                delay.map(|(_, max)| MediaTime::from_millis(u64::from(max)));
+        }
 
         let len = pkt.payload.len() as u64;
         self.stats.update_packet_counts(len, false);
@@ -1895,6 +1922,9 @@ impl StreamTx {
         self.last_sent_seq_no = 0.into();
         self.debug_primary = Default::default();
         self.rr_rtt = Default::default();
+        if let Some(p) = &mut self.playout {
+            p.restart();
+        }
 
         // Reset timing related fields
         self.last_used = already_happened();

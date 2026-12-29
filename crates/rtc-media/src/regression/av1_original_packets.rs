@@ -440,15 +440,23 @@ fn original_packets_case(timing_enabled: bool, dropped_slot: bool) {
                             wire_padding.push(*packet.seq_no);
                             continue;
                         }
-                        let expected_delay = !engine.transports[tid].spec.disable_playout_delay;
+                        // Each feedback interval acknowledges the previous value.
+                        // The dropped slot changes the jitter of the first interval.
+                        let delay = match (frames.len(), dropped_slot) {
+                            (0..=1, _) => Some(100),
+                            (2..=5, false) | (11, true) => None,
+                            (2..=5, true) => Some(170),
+                            (6..=10, false) => Some(180),
+                            _ => Some(200),
+                        }.filter(|_| !engine.transports[tid].spec.disable_playout_delay);
                         assert_eq!(
                             packet.header.ext_vals.play_delay_min,
-                            expected_delay.then(|| str0m::media::MediaTime::from_millis(100)),
+                            delay.map(str0m::media::MediaTime::from_millis),
                             "authenticated raw RTP follows per-PC playout min policy"
                         );
                         assert_eq!(
                             packet.header.ext_vals.play_delay_max,
-                            expected_delay.then(|| str0m::media::MediaTime::from_millis(200)),
+                            delay.map(|_| str0m::media::MediaTime::from_millis(200)),
                             "authenticated raw RTP follows per-PC playout max policy"
                         );
                         let raw = packet

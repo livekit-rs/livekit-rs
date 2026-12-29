@@ -721,6 +721,7 @@ mod fec_repair;
 mod media_telemetry;
 mod receive_policy;
 mod receive_traffic;
+mod playout;
 mod receiver_report_rtt;
 use crate::crypto::dtls::DtlsOutput;
 use crate::crypto::{CryptoProvider, DtlsError, from_feature_flags};

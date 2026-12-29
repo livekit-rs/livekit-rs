@@ -1460,6 +1460,7 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
     let mut queue = VecDeque::<Vec<u8>>::new();
     let mut queued = 0usize;
     let mut tokens = 0u64;
+    let mut delay_changes = Vec::new();
     let mut frames_before = 0;
     let mut frames_recovered = 0;
     let mut paused = false;
@@ -1507,14 +1508,11 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
                     Output::Event(Event::MediaData(data)) if receiving => {
                         // Assert actual decrypted/parsed forwarded RTP metadata,
                         // rather than treating the engine config getter as wire proof.
-                        assert_eq!(
-                            data.ext_vals.play_delay_min,
-                            Some(MediaTime::from_millis(30))
-                        );
-                        assert_eq!(
-                            data.ext_vals.play_delay_max,
-                            Some(MediaTime::from_millis(90))
-                        );
+                        let min = data.ext_vals.play_delay_min;
+                        assert_eq!(data.ext_vals.play_delay_max, min.map(|_| MediaTime::from_millis(90)));
+                        if delay_changes.last() != Some(&min) {
+                            delay_changes.push(min);
+                        }
                         if tick < 5000 {
                             frames_before += 1;
                         }
@@ -1595,6 +1593,13 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
         .expect("native mode owns the send-side estimator")
         .stats();
     eprintln!("probe padding stats: {send_side:?}");
+    // Initial limit, feedback under loss, then recovery. Each update
+    // stops appearing in decrypted RTP after its acknowledgement.
+    assert_eq!(delay_changes, [
+        Some(MediaTime::from_millis(30)), None,
+        Some(MediaTime::from_millis(90)), None,
+        Some(MediaTime::from_millis(30)), None,
+    ]);
     assert!(
         frames_before > 30,
         "initial media did not flow: {frames_before}"

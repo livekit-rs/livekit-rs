@@ -20,6 +20,12 @@ impl MediaEngine {
             return;
         };
         d.reset_report_source(Some(stream.reset_receiver_report_source()));
+        if d.is_video()
+            && let Some(limits) = t.spec.effective_playout_delay(self.cfg.playout_delay)
+            && let Some(up) = self.ups.get(d.up)
+        {
+            stream.set_adaptive_playout(limits, up.is_screenshare());
+        }
     }
     pub(crate) fn retire_receiver_report_source(&mut self, di: usize) {
         let Some(d) = self.downs.get_mut(di) else {
