@@ -467,3 +467,73 @@ fn update_audio_options_rewrites_bound_opus_on_next_client_offer() {
         assert_eq!(first.contains("usedtx=1"), !stereo, "{first}");
     }
 }
+
+#[test]
+fn mismatched_sender_is_parked_before_answer_without_waiting_for_rtp() {
+    let mut p = SdpAudioPublish::new(OPUS);
+    p.engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "audio/PCMU".into(),
+        fmtp_line: String::new(),
+    });
+    let tid = transport(&mut p.engine, PcRole::Single, p.start);
+    let mut client = Rtc::builder()
+        .set_crypto_provider(rtc_crypto::provider().into())
+        .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+        .clear_codecs()
+        .enable_pcmu(true, false)
+        .build(p.start);
+    p.engine
+        .subscribe(p.down_spec(PARTICIPANT, "audio-stream"), p.start);
+    let events = negotiate(&mut p.engine, &mut client, tid, p.start, |change| {
+        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    });
+    let answer = events
+        .iter()
+        .find_map(|event| match event {
+            MediaEvent::LocalDescription {
+                sdp,
+                mid_to_track_id,
+                ..
+            } => Some((sdp, mid_to_track_id)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!answer.0.contains(SDP_SID), "{}", answer.0);
+    assert!(answer.1.is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, MediaEvent::SubscriptionBound { .. }))
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                MediaEvent::SubscriptionFailed {
+                    error: rtc_core::session::SubscriptionError::CodecUnsupported,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn mismatched_sender_allows_declared_backup_but_never_translates_encrypted_red() {
+    use crate::sdp_munge::offers_sender_codec;
+    let opus = "m=audio 9 UDP/TLS/RTP/SAVPF 109\r\na=rtpmap:109 OPUS/48000/2\r\n";
+    let red = "m=audio 9 UDP/TLS/RTP/SAVPF 63\r\na=rtpmap:63 red/48000/2\r\n";
+    let mut spec = audio_spec(RED);
+    spec.encrypted = true;
+    assert!(offers_sender_codec(opus, RED, &spec));
+    spec.codecs.truncate(1);
+    assert!(!offers_sender_codec(opus, RED, &spec));
+    spec.encrypted = false;
+    assert!(offers_sender_codec(opus, RED, &spec));
+    spec.codecs.clear();
+    assert!(offers_sender_codec(red, OPUS, &spec));
+    spec.disable_red = true;
+    assert!(!offers_sender_codec(red, OPUS, &spec));
+}

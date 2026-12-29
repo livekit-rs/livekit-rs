@@ -788,6 +788,40 @@ impl MediaEngine {
         let subscriber_twcc = self.cfg.rtc.congestion_control.effective_feedback_mode()
             != rtc_core::config::FeedbackMode::ReceiverEstimate;
         let offered_sections = sdp_munge::split_sections(sdp).1;
+        // Park incompatible single-PC senders before publishing MSID, MID
+        // mappings or a Bound event, including on subsequent client offers.
+        if role == PcRole::Single {
+            let by_mid: std::collections::HashMap<_, _> = offered_sections
+                .iter()
+                .filter_map(|&sec| Some((Mid::from(sdp_munge::section_mid(sec)?), sec)))
+                .collect();
+            let failed: Vec<_> = self.transports[&tid]
+                .assigned
+                .iter()
+                .filter_map(|&(mid, di)| {
+                    let down = self.downs.get(di)?;
+                    let up = self.ups.get(down.up)?;
+                    (!sdp_munge::offers_sender_codec(by_mid.get(&mid)?, &up.mime, &up.spec))
+                        .then_some(di)
+                })
+                .collect();
+            for di in failed {
+                self.detach_down(di, now);
+                bound_now.retain(|&bound| bound != di);
+                if let Some(d) = self.downs.get_mut(di) {
+                    d.mid = None;
+                    d.negotiated = false;
+                    if !d.codec_failed {
+                        d.codec_failed = true;
+                        self.events.push(MediaEvent::SubscriptionFailed {
+                            subscriber: d.spec.subscriber.clone(),
+                            track_sid: d.spec.track_sid.clone(),
+                            error: SubscriptionError::CodecUnsupported,
+                        });
+                    }
+                }
+            }
+        }
         let flexfec_negotiate = self.flexfec_gate(&self.transports[&tid].spec);
         self.note_fec_pairs(tid, sdp, flexfec_negotiate);
         {
@@ -958,6 +992,13 @@ impl MediaEngine {
                         } else {
                             rewritten
                         });
+                    } else if t.retired.contains(&mid)
+                        && sdp_munge::section_direction(cur) == Some("sendrecv")
+                    {
+                        out = Some(
+                            sdp_munge::unassigned_send_section(cur)
+                                .replace("a=sendrecv", "a=recvonly"),
+                        );
                     } else if sdp_munge::section_direction(cur) == Some("sendonly") {
                         out = Some(if t.retired.contains(&mid) {
                             sdp_munge::make_inactive(cur)

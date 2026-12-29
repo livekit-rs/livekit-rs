@@ -990,6 +990,54 @@ fn rtpmap_codec<'a>(section: &'a str, pt: &str) -> Option<&'a str> {
     })
 }
 
+/// Go midOffersAnyCodec compares encoding names on this MID, including
+/// backup receivers. A missing mapping is inconclusive, not a rejection.
+pub(crate) fn offers_sender_codec(
+    section: &str,
+    mime: &str,
+    spec: &rtc_core::media_api::PublishedTrackSpec,
+) -> bool {
+    let primary = get_mime_codec(mime);
+    if primary == MIME_CODEC_UNKNOWN {
+        return true;
+    }
+    let can_translate = !spec.encrypted
+        && spec
+            .codecs
+            .iter()
+            .all(|c| c.mime_type.is_empty() || get_mime_codec(&c.mime_type) == primary);
+    for pt in section
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip(3)
+    {
+        let name = match rtpmap_codec(section, pt) {
+            Some(name) => normalize_mime_codec(name),
+            None => match pt {
+                "0" => "PCMU",
+                "8" => "PCMA",
+                "9" => "G722",
+                _ => return true,
+            },
+        };
+        if name == primary
+            || (name != MIME_CODEC_UNKNOWN
+                && spec
+                    .codecs
+                    .iter()
+                    .any(|c| get_mime_codec(&c.mime_type) == name))
+            || (can_translate
+                && ((primary == "red" && name == "opus")
+                    || (primary == "opus" && name == "red" && !spec.disable_red)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The LiveKit SDK selects its encoder from the server's answer, using the
 /// primary codec agreed through AddTrack (its offer itself can still list VP8
 /// first). Reorder only negotiated payload types; their attributes stay intact.

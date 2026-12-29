@@ -1144,6 +1144,11 @@ fn single_pc_opus_and_data_channel(data_track: bool, nack_loss: bool) {
 }
 
 #[test]
+fn single_pc_opus_offer_pt_109_survives_answer_forwarding_and_nack() {
+    single_pc_audio_and_data(false, true, 109);
+}
+
+#[test]
 fn single_pc_g711_recovers_dropped_srtp_on_primary_ssrc() {
     for pt in [0, 8] {
         single_pc_audio_and_data(false, true, pt);
@@ -1193,7 +1198,7 @@ fn single_pc_channel_mode(
             vec![0xf8, 0xff, 0xfe],
         ),
     };
-    if audio_pt != 111 {
+    if codec != str0m::format::Codec::Opus {
         engine.cfg.enabled_codecs = vec![CodecSpec {
             mime: format!("audio/{codec}"),
             fmtp_line: String::new(),
@@ -1232,11 +1237,26 @@ fn single_pc_channel_mode(
             .set_crypto_provider(rtc_crypto::provider().into())
             .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
             .enable_raw_packets(true);
-        if audio_pt != 111 {
+        if codec != str0m::format::Codec::Opus {
             config = config
                 .clear_codecs()
                 .enable_pcmu(audio_pt == 0, false)
                 .enable_pcma(audio_pt == 8, false);
+        }
+        if audio_pt == 109 {
+            config = config.clear_codecs();
+            config.codec_config().add_config(
+                audio_pt.into(),
+                None,
+                codec,
+                frequency,
+                Some(2),
+                str0m::format::FormatParams {
+                    min_p_time: Some(10),
+                    use_inband_fec: Some(true),
+                    ..Default::default()
+                },
+            );
         }
         for param in config.codec_config().iter_mut() {
             if param.spec().codec == codec {
@@ -1268,7 +1288,7 @@ fn single_pc_channel_mode(
     let track = TrackSid::from("TR_loopback");
     engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);
     // Exercise both mono and stereo subscriptions on the same single-PC path.
-    let stereo = audio_pt == 111 && !nack_loss;
+    let stereo = codec == str0m::format::Codec::Opus && !nack_loss;
     engine.ups.iter_mut().next().unwrap().1.spec.stereo = stereo;
     engine.subscribe(
         DownTrackSpec {
@@ -1283,7 +1303,7 @@ fn single_pc_channel_mode(
     );
     // Go configures the subscriber sender when added. A later publisher
     // update must not rewrite this sender during a client re-offer.
-    if audio_pt == 111 {
+    if codec == str0m::format::Codec::Opus {
         engine.handle_command(
             rtc_core::media_api::MediaCommand::UpdateOpusOptions {
                 track_sid: track.clone(),
@@ -1351,7 +1371,7 @@ fn single_pc_channel_mode(
                     .write(
                         pt,
                         now,
-                        MediaTime::new(tick * if audio_pt == 111 { 480 } else { 80 }, frequency),
+                        MediaTime::new(tick * if codec == str0m::format::Codec::Opus { 480 } else { 80 }, frequency),
                         payload.clone(),
                     )
                     .unwrap();
