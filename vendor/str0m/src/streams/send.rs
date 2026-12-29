@@ -911,6 +911,7 @@ impl StreamTx {
         remote_rtx: Option<&[Pt]>,
     ) -> Option<PacketReceipt> {
         self.prepare_nacks(now);
+        let adaptive_playout = self.playout.is_some();
         let independent_padding = padding_on_primary.is_some();
         let (primary_padding, full_probe) = padding_on_primary.unwrap_or_default();
         // Polling returns a packet borrowing this stream. Copy the policy
@@ -1111,6 +1112,13 @@ impl StreamTx {
                 header
             }
         };
+
+        // DownTrack.retransmitPacket rebuilds the repair header without
+        // playout delay. A cached value can predate the latest RR adjustment.
+        if adaptive_playout && matches!(next.kind, NextPacketKind::Resend(_)) {
+            header.ext_vals.play_delay_min = None;
+            header.ext_vals.play_delay_max = None;
+        }
 
         // The independent API only selects Blank here. Its receipt/raw metadata
         // must describe the P bit that create_padding_packet writes into the
@@ -3259,6 +3267,68 @@ mod test {
 
     /// Only the primary media a sender produces refills the bucket, and only the retransmission
     /// it writes drains it. Padding is neither (`pkg/sfu/downtrack.go:1227`, `:2596`).
+    #[test]
+    fn repairs_omit_cached_playout_delay_on_primary_rtx_and_probe() {
+        let now = Instant::now();
+        let mut exts = ExtensionMap::empty();
+        exts.set(2, Extension::PlayoutDelay);
+        let codecs = CodecConfig::new_with_defaults();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("vid"), None),
+            false,
+            1200,
+        );
+        stream.rtx_ratio_cap = None;
+        stream.set_adaptive_playout((100, 500), false);
+        stream.write_rtp(
+            RtpWrite::new(96.into(), 7.into(), 90000, now, vec![0x10; 100])
+                .nackable(true)
+                .ext_vals(ExtensionValues {
+                    play_delay_min: Some(MediaTime::from_millis(100)),
+                    play_delay_max: Some(MediaTime::from_millis(500)),
+                    ..Default::default()
+                }),
+        );
+        stream.send_queue.handle_timeout(now);
+        let mut buf = vec![];
+        stream
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .unwrap();
+        assert!(
+            RtpHeader::parse(&buf, &exts)
+                .unwrap()
+                .ext_vals
+                .play_delay_min
+                .is_some()
+        );
+        let rtx = [Pt::from(96)];
+        for (probe, pts) in [(false, &[][..]), (false, &rtx[..]), (true, &rtx[..])] {
+            if !probe {
+                stream.handle_nack([NackEntry { pid: 7, blp: 0 }].into_iter(), now);
+            }
+            buf.clear();
+            let receipt = stream
+                .poll_packet_inner(
+                    now,
+                    &exts,
+                    None,
+                    codecs.params(),
+                    &mut buf,
+                    None,
+                    probe.then_some(7.into()),
+                    Some(pts),
+                )
+                .unwrap();
+            assert!(receipt.is_retransmission);
+            let header = RtpHeader::parse(&buf, &exts).unwrap();
+            assert_eq!(*header.ssrc, if pts.is_empty() { 42 } else { 44 });
+            assert_eq!(header.ext_vals.play_delay_min, None);
+            assert_eq!(header.ext_vals.play_delay_max, None);
+        }
+    }
+
     #[test]
     fn primary_media_refills_and_retransmissions_drain_the_rtx_budget() {
         let now = Instant::now();
