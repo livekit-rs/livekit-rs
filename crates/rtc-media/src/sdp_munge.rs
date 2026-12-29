@@ -210,6 +210,39 @@ pub(crate) fn audio_red_pts(sdp: &str) -> Vec<(String, u8)> {
     out
 }
 
+/// Go's filterCodecs applies subscriber feedback to assigned single-PC senders.
+/// Keep the shared header extensions and repair codecs intact.
+pub(crate) fn subscriber_video_feedback(section: &str, twcc: bool) -> String {
+    let excluded = if twcc { "goog-remb" } else { "transport-cc" };
+    section
+        .split_inclusive('\n')
+        .filter(|line| {
+            let Some((pt, feedback)) = strip_eol(line)
+                .strip_prefix("a=rtcp-fb:")
+                .and_then(|v| v.split_once(' '))
+            else {
+                return true;
+            };
+            feedback.trim() != excluded
+                || rtpmap_codec(section, pt).is_none_or(|codec| {
+                    codec.eq_ignore_ascii_case("rtx") || codec.eq_ignore_ascii_case("flexfec-03")
+                })
+        })
+        .collect()
+}
+
+#[test]
+fn subscriber_video_feedback_preserves_repairs_and_extensions() {
+    let common = "a=rtpmap:96 VP8/90000\r\na=extmap:3 urn:test\r\na=rtcp-fb:96 nack pli\r\n\
+                  a=rtpmap:97 rtx/90000\r\na=rtcp-fb:97 transport-cc\r\n\
+                  a=rtpmap:98 flexfec-03/90000\r\na=rtcp-fb:98 goog-remb\r\n";
+    let remb = "a=rtcp-fb:96 goog-remb\r\n";
+    let twcc = "a=rtcp-fb:96 transport-cc\r\n";
+    let input = format!("{common}{remb}{twcc}");
+    assert_eq!(subscriber_video_feedback(&input, true), format!("{common}{twcc}"));
+    assert_eq!(subscriber_video_feedback(&input, false), format!("{common}{remb}"));
+}
+
 /// Payload types an `a=rtpmap` maps, with the encoding name.
 fn rtpmap_payload_types(section: &str) -> Vec<(u8, &str)> {
     section

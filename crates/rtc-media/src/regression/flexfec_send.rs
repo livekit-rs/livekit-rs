@@ -1008,6 +1008,7 @@ fn a_single_pc_subscriber_gets_repairs_from_the_answer_it_declared() {
         downstream_enabled: true,
     };
     engine.cfg.rtc.congestion_control.enabled = false;
+    engine.cfg.rtc.congestion_control.use_send_side_bwe = false;
     let packets = PacketQueue::default();
     engine.out = Box::new(packets.clone());
 
@@ -1126,6 +1127,17 @@ fn a_single_pc_subscriber_gets_repairs_from_the_answer_it_declared() {
         .expect("the offer assigns the subscription a section");
     let section =
         answer_section(&answer, down_mid).expect("the answer keeps the subscribed section");
+
+    let vp8 = section
+        .lines()
+        .find_map(|line| {
+            let (pt, codec) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+            codec.eq_ignore_ascii_case("VP8/90000").then_some(pt)
+        })
+        .unwrap();
+    assert!(section.contains(&format!("a=rtcp-fb:{vp8} goog-remb")));
+    assert!(!section.contains(&format!("a=rtcp-fb:{vp8} transport-cc")));
+    assert!(section.contains(&format!("a=rtcp-fb:{vp8} nack")));
 
     // ---- the negotiation-level shape ----
     let decl = *engine.transports[&tid]

@@ -785,6 +785,8 @@ impl MediaEngine {
         }
 
         // ---- answer munging ----
+        let subscriber_twcc = self.cfg.rtc.congestion_control.effective_feedback_mode()
+            != rtc_core::config::FeedbackMode::ReceiverEstimate;
         let offered_sections = sdp_munge::split_sections(sdp).1;
         let flexfec_negotiate = self.flexfec_gate(&self.transports[&tid].spec);
         self.note_fec_pairs(tid, sdp, flexfec_negotiate);
@@ -906,6 +908,11 @@ impl MediaEngine {
                             &d.spec.stream_id,
                             d.spec.track_sid.as_str(),
                         );
+                        let rewritten = if d.is_video() {
+                            sdp_munge::subscriber_video_feedback(&rewritten, subscriber_twcc)
+                        } else {
+                            rewritten
+                        };
                         // A single-PC down track is a sender on a send-side peer connection, so
                         // pion allocates it a repair stream and writes the group into the *answer*
                         // (`rtpsender.go:210-212`, `sdp.go:477-487`); `create_offer`, which does the
