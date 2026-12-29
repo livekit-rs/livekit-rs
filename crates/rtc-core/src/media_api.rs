@@ -206,6 +206,12 @@ pub enum MediaCommand {
         mid: String,
         track_sid: TrackSid,
     },
+    /// Refresh only Opus answer options, preserving MID/CID matching and mute state.
+    UpdateOpusOptions {
+        track_sid: TrackSid,
+        stereo: bool,
+        disable_dtx: bool,
+    },
     UpdatePublishedTrack {
         track: PublishedTrackSpec,
     },

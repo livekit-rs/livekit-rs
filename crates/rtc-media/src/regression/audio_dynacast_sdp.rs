@@ -442,3 +442,28 @@ fn the_server_offer_answer_path_announces_the_mime_its_receiver_row_negotiated()
         "a RED-first publication announces audio/red over the same answer path"
     );
 }
+
+#[test]
+fn update_audio_options_rewrites_bound_opus_on_next_client_offer() {
+    let mut p = SdpAudioPublish::new(OPUS);
+    for stereo in [true, false] {
+        p.engine.handle_command(
+            MediaCommand::UpdateOpusOptions {
+                track_sid: TrackSid::from(SDP_SID),
+                stereo,
+                disable_dtx: stereo,
+            },
+            p.start,
+        );
+        let events = negotiate(&mut p.engine, &mut p.client, p.tid, p.start, |change| {
+            change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        });
+        let answer = events.iter().find_map(|e| match e {
+            MediaEvent::LocalDescription { sdp, .. } => Some(sdp),
+            _ => None,
+        }).unwrap();
+        let first = answer.split("m=audio").nth(1).unwrap();
+        assert_eq!(first.contains("stereo=1"), stereo, "{first}");
+        assert_eq!(first.contains("usedtx=1"), !stereo, "{first}");
+    }
+}

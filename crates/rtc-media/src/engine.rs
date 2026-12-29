@@ -756,6 +756,29 @@ impl MediaEngine {
                 mid,
                 track_sid,
             } => self.bind_track(transport, &mid, track_sid, now),
+            MediaCommand::UpdateOpusOptions {
+                track_sid,
+                stereo,
+                disable_dtx,
+            } => {
+                let update = |spec: &mut PublishedTrackSpec| {
+                    if spec.sid == track_sid && spec.kind == rtc_core::model::TrackKind::Audio {
+                        spec.stereo = stereo;
+                        spec.disable_dtx = disable_dtx;
+                    }
+                };
+                if let Some(spec) = self.published.get_mut(&track_sid) {
+                    update(spec);
+                }
+                for transport in self.transports.values_mut() {
+                    for spec in &mut transport.expected {
+                        update(spec);
+                    }
+                }
+                for (_, up) in self.ups.iter_mut() {
+                    update(&mut up.spec);
+                }
+            }
             MediaCommand::UpdatePublishedTrack { track } => self.update_published(track, now),
             MediaCommand::UnpublishTrack { track_sid } => self.unpublish(&track_sid, now),
             MediaCommand::SetPublisherRtt { publisher, rtt_ms } => {

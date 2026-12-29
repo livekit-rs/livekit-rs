@@ -7107,6 +7107,10 @@ fn update_audio_owner_bind(
     );
 }
 
+fn only_opus_options(effects: &[Effect]) -> bool {
+    matches!(effects, [] | [Effect::Media(MediaCommand::UpdateOpusOptions { .. })])
+}
+
 fn update_audio_owner_request(
     room: &mut Room,
     owner: &crate::room::Joined,
@@ -7141,8 +7145,10 @@ fn old_public_update_audio_pending_sorts_flags_matching_kind_without_broadcast()
             continue;
         }
         assert!(
-            room.take_effects().is_empty(),
-            "pending update has no published callback or response"
+            matches!(room.take_effects().as_slice(), [Effect::Media(MediaCommand::UpdateOpusOptions {
+                track_sid, stereo: false, disable_dtx: false,
+            })] if track_sid == &sid),
+            "pending update refreshes only the SDP options"
         );
         update_audio_owner_bind(&mut room, now, &owner, transport, kind);
         let effects = room.take_effects();
@@ -7160,7 +7166,7 @@ fn old_public_update_audio_pending_sorts_flags_matching_kind_without_broadcast()
             track.stereo && !track.disable_dtx,
             "original Go Compact clears duplicate tail to TF_STEREO before the flags loop"
         );
-        assert!(effects.iter().any(|e| matches!(e, Effect::Media(MediaCommand::UpdatePublishedTrack { track }) if track.stereo && !track.disable_dtx)), "actual promotion command consumes original Go compact-tail stereo side effect");
+        assert!(effects.iter().any(|e| matches!(e, Effect::Media(MediaCommand::UpdatePublishedTrack { track }) if !track.stereo && !track.disable_dtx)), "SDP ignores the compact-tail stereo flag on promotion");
     }
 }
 
@@ -7186,6 +7192,12 @@ fn old_public_update_audio_published_sort_noop_preserves_track_version_but_broad
             vec![-1, 0, 1, 99]
         );
         assert!(after.tracks[0].stereo && after.tracks[0].disable_dtx);
+        assert_eq!(
+            effects.iter().any(|e| matches!(e, Effect::Media(MediaCommand::UpdateOpusOptions {
+                track_sid, stereo: true, disable_dtx: true,
+            }) if track_sid == &sid)),
+            before.tracks[0].audio_features != after.tracks[0].audio_features
+        );
         assert_eq!(
             after.tracks[0].version, track_version,
             "source receiver does not advance TrackInfo.Version"
@@ -7299,7 +7311,7 @@ fn old_public_update_audio_actual_go11_owner_output() {
             update_audio_owner_request(&mut room, &owner, &sid, &[99, -1, 4, 99], now);
             let mut effects = room.take_effects();
             if empty {
-                assert!(effects.is_empty(), "first pending operation is silent");
+                assert!(only_opus_options(&effects), "first pending operation is silent");
                 update_audio_owner_request(&mut room, &owner, &sid, &[], now);
                 effects = room.take_effects();
             }
@@ -7309,7 +7321,7 @@ fn old_public_update_audio_actual_go11_owner_output() {
                 .filter(|s| matches!(s, SignalEvent::ParticipantUpdate(_)))
                 .count();
             assert!(
-                effects.is_empty(),
+                only_opus_options(&effects),
                 "pending operation has no published callbacks"
             );
             let delta = after.version.checked_sub(before.version).unwrap();
@@ -7497,7 +7509,7 @@ fn old_public_update_audio_compact_tail_duplicate_unique_empty_controls() {
                     &[1],
                     pending_now,
                 );
-                assert!(pending_room.take_effects().is_empty());
+                assert!(only_opus_options(&pending_room.take_effects()));
                 for raw in vectors.iter().take(wanted + 1) {
                     update_audio_owner_request(
                         &mut pending_room,
@@ -7506,7 +7518,7 @@ fn old_public_update_audio_compact_tail_duplicate_unique_empty_controls() {
                         raw,
                         pending_now,
                     );
-                    assert!(pending_room.take_effects().is_empty());
+                    assert!(only_opus_options(&pending_room.take_effects()));
                 }
                 update_audio_owner_bind(
                     &mut pending_room,
@@ -7528,7 +7540,7 @@ fn old_public_update_audio_compact_tail_duplicate_unique_empty_controls() {
                 );
                 assert_eq!(track.stereo, wanted == 0);
                 assert!(!track.disable_dtx);
-                assert!(effects.iter().any(|effect| matches!(effect, Effect::Media(MediaCommand::UpdatePublishedTrack { track }) if track.stereo == (wanted == 0) && !track.disable_dtx)));
+                assert!(effects.iter().any(|effect| matches!(effect, Effect::Media(MediaCommand::UpdatePublishedTrack { track }) if !track.stereo && !track.disable_dtx)));
             }
         }
     }
@@ -7571,11 +7583,11 @@ fn old_public_update_audio_actual_compact9_owner_output() {
             let transport = transport_of(&room.take_effects(), &owner.sid, PcRole::Single);
             let sid = update_audio_owner_track(&mut room, now, &owner, transport, kind, false);
             update_audio_owner_request(&mut room, &owner, &sid, &[1], now);
-            assert!(room.take_effects().is_empty());
+            assert!(only_opus_options(&room.take_effects()));
             let before = room.get_participant(&"alice".into()).unwrap();
             for raw in vectors.iter().take(index + 1) {
                 update_audio_owner_request(&mut room, &owner, &sid, raw, now);
-                assert!(room.take_effects().is_empty());
+                assert!(only_opus_options(&room.take_effects()));
             }
             let after = room.get_participant(&"alice".into()).unwrap();
             update_audio_owner_bind(&mut room, now, &owner, transport, kind);

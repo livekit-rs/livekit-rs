@@ -1289,7 +1289,10 @@ impl Room {
         let original_len = features.len();
         features.sort_by_key(|feature| feature.as_i32());
         features.dedup();
-        let stereo = features.contains(&AudioFeature::Stereo) || features.len() < original_len;
+        let opus_stereo = features.contains(&AudioFeature::Stereo);
+        let stereo = opus_stereo || features.len() < original_len;
+        let mut audio_changed = false;
+        let published;
         let disable_dtx = features.contains(&AudioFeature::NoDtx);
         {
             let Some(p) = self.participants.get_mut(sid) else {
@@ -1298,6 +1301,7 @@ impl Room {
             let mut matched = false;
             for (_, info) in p.pending_declarations_mut() {
                 if &info.sid == track_sid && info.kind == TrackKind::Audio {
+                    audio_changed |= info.audio_features != features;
                     info.audio_features.clone_from(&features);
                     info.stereo = stereo;
                     info.disable_dtx = disable_dtx;
@@ -1312,15 +1316,29 @@ impl Room {
                         || track.stereo != stereo
                         || track.disable_dtx != disable_dtx)
                 {
+                    audio_changed = true;
                     track.stereo = stereo;
                     track.disable_dtx = disable_dtx;
                     track.audio_features = features;
                     // Source UpdateAudioTrack does not rewrite TrackInfo.Version.
                 }
                 p.mark_dirty();
+                published = true;
+            } else if matched {
+                published = false;
             } else {
-                return matched;
+                return false;
             }
+        }
+        if audio_changed {
+            self.media(MediaCommand::UpdateOpusOptions {
+                track_sid: track_sid.clone(),
+                stereo: opus_stereo,
+                disable_dtx,
+            });
+        }
+        if !published {
+            return true;
         }
         // This callback is unconditional for an existing published track, even
         // when its receiver made no mutation (same fields or non-AUDIO kind).
@@ -1441,7 +1459,9 @@ pub(super) fn published_spec(track: &TrackInfo, cid: &str) -> PublishedTrackSpec
         cid: cid.to_string(),
         layers: track.layers.clone(),
         codecs: track.codecs.clone(),
-        stereo: track.stereo || track.audio_features.contains(&AudioFeature::Stereo),
+        // Go SDP reads AudioFeatures, not the legacy Compact-tail flag.
+        // AddTrack already folds legacy stereo into the feature list.
+        stereo: track.audio_features.contains(&AudioFeature::Stereo),
         disable_dtx: track.disable_dtx || track.audio_features.contains(&AudioFeature::NoDtx),
         disable_red: track.disable_red,
         encrypted: track.encryption != EncryptionType::None,
