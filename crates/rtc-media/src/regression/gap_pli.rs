@@ -66,7 +66,7 @@ fn keyframe_request_keeps_the_packet_rid_before_a_frame_and_across_restart() {
     up.observe_seed_frame(rid, false, now);
     assert_eq!(up.pli_allowed(0, &throttle, now), Some(rid));
     let restart = now + Duration::from_secs(2);
-    up.detected_source_restart(&engine.audio_params, restart);
+    up.detected_source_restart(rid, &engine.audio_params, restart);
     assert_eq!(up.pli_allowed(0, &throttle, restart), Some(rid));
     assert_eq!(up.tracker_rid(0), Some(rid));
 }
@@ -91,7 +91,7 @@ fn receiver_seeds_keyframes_without_a_subscriber_and_stops_on_keyframe() {
     engine.down_timers(start + Duration::from_secs(2));
     assert_eq!(engine.io.plis, initial + 1);
     let restart = start + Duration::from_secs(3);
-    engine.ups.get_mut(ui).unwrap().detected_source_restart(&engine.audio_params, restart);
+    engine.ups.get_mut(ui).unwrap().detected_source_restart(None, &engine.audio_params, restart);
     engine.down_timers(restart + Duration::from_secs(1));
     assert_eq!(engine.io.plis, initial + 2);
 
@@ -196,7 +196,7 @@ fn restart_requires_new_media_before_readvertising_a_simulcast_layer() {
     assert!(up.wants_packet_tracking(now));
     assert!(up.layer_available(0, now) && up.layer_available(1, now));
     let restart = now + Duration::from_millis(5);
-    up.detected_source_restart(&engine.audio_params, restart);
+    up.detected_source_restart(None, &engine.audio_params, restart);
     assert!(!up.layer_available(0, restart) && !up.layer_available(1, restart));
     assert!(up.advance_layer_activity(restart));
     assert!(up.wants_packet_tracking(restart));
@@ -213,7 +213,7 @@ fn restart_requires_new_media_before_readvertising_a_simulcast_layer() {
     up.observe_layer_frame(1, true, 3000, restart);
     assert!(up.layer_available(1, restart));
     let next = restart + Duration::from_millis(10);
-    up.detected_source_restart(&engine.audio_params, next);
+    up.detected_source_restart(None, &engine.audio_params, next);
     assert!(!up.layer_available(1, next));
     up.observe_layer_frame(1, true, 3000, next);
     assert!(up.layer_available(1, next));
@@ -245,7 +245,52 @@ fn track_info_can_lower_expectation_but_restart_restores_the_codec_ceiling() {
     assert_eq!(up.max_expected_spatial(), 0);
     up.set_expected_at(-1, now);
     let restart = now + Duration::from_secs(1);
-    up.detected_source_restart(&engine.audio_params, restart);
+    up.detected_source_restart(None, &engine.audio_params, restart);
     assert_eq!(up.max_expected_spatial(), 1);
     assert_eq!(up.available(restart), [false; 3]);
+}
+
+#[test]
+fn detected_restart_preserves_sibling_pli_throttle_and_sender_clock() {
+    let now = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+    let ui = engine.downs.get(di).unwrap().up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    let mut low = up.layers[0].clone();
+    low.rid = "q".into();
+    low.spatial_layer = 0;
+    let mut high = low.clone();
+    high.rid = "f".into();
+    high.spatial_layer = 1;
+    high.quality = rtc_core::model::VideoQuality::High;
+    up.layers = vec![low, high];
+    let throttle = rtc_core::config::PliThrottle {
+        low: Duration::from_secs(1),
+        mid: Duration::from_secs(1),
+        high: Duration::from_secs(1),
+    };
+    for (i, name) in ["q", "f"].into_iter().enumerate() {
+        let rid = Some(str0m::media::Rid::from(name));
+        up.observe_seed_frame(rid, true, now);
+        up.stats[i].clear_last_pli();
+        assert_eq!(up.pli_allowed(i as i32, &throttle, now), Some(rid));
+        let report = str0m::rtp::rtcp::SenderInfo {
+            ssrc: (42 + i as u32).into(),
+            ntp_time: std::time::UNIX_EPOCH + Duration::from_secs(10),
+            rtp_time: str0m::media::MediaTime::from_90khz(9000),
+            sender_packet_count: 1,
+            sender_octet_count: 100,
+        };
+        up.publisher_reports[i] = Some((report, now));
+    }
+    let restart = now + Duration::from_millis(10);
+    let high = Some(str0m::media::Rid::from("f"));
+    up.detected_source_restart(high, &engine.audio_params, restart);
+    assert!(up.publisher_report(42).is_some());
+    assert!(up.publisher_report(43).is_none());
+    assert_eq!(up.pli_allowed(0, &throttle, restart), None);
+    assert_eq!(up.pli_allowed(1, &throttle, restart), Some(high));
+    let due = restart + Duration::from_secs(1);
+    assert!(!up.seed_due(0, due));
+    assert!(up.seed_due(1, due));
 }

@@ -10243,7 +10243,7 @@ fn red_chain_does_not_cross_an_audio_source_restart() {
     let up = engine.ups.get_mut(engine.up_by_sid[&track]).unwrap();
     up.note_red_chain(4800, 7, &published_red_chain(1));
     assert!(up.red_chain(4800, 7, 7).is_some());
-    up.detected_source_restart(&engine.audio_params, start + Duration::from_secs(1));
+    up.detected_source_restart(None, &engine.audio_params, start + Duration::from_secs(1));
     assert!(up.red_chain(4800, 7, 7).is_none());
     let current = published_red_chain(2);
     up.note_red_chain(4800, 7, &current);

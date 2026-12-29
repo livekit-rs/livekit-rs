@@ -111,7 +111,16 @@ impl MediaEngine {
                     let subscribers = {
                         let up = self.ups.get_mut(ui).unwrap();
                         up.one_dd.restart_frame_source(snapshot.ssrc);
-                        up.detected_source_restart(&self.audio_params, now);
+                        let rid = self.transports.get_mut(&tid).and_then(|transport| {
+                            transport.rtc.direct_api().stream_rx(&snapshot.ssrc.into())
+                                .filter(|stream| stream.mid() == snapshot.mid)
+                                .and_then(|stream| stream.rid())
+                        }).or_else(|| {
+                            up.layers.iter()
+                                .find(|layer| layer.ssrc == snapshot.ssrc && !layer.rid.is_empty())
+                                .map(|layer| str0m::media::Rid::from(layer.rid.as_str()))
+                        });
+                        up.detected_source_restart(rid, &self.audio_params, now);
                         up.subscribers.clone()
                     };
                     for di in subscribers {

@@ -443,9 +443,23 @@ impl UpTrack {
         Some(layers)
     }
 
-    pub(crate) fn detected_source_restart(&mut self, audio: &AudioLevelParams, now: Instant) {
-        self.publisher_reports = [None; 3];
-        self.stats = Default::default();
+    pub(crate) fn detected_source_restart(
+        &mut self,
+        rid: Option<Rid>,
+        audio: &AudioLevelParams,
+        now: Instant,
+    ) {
+        // A detected discontinuity restarts only the detecting BufferBase.
+        // Sibling buffers keep their sender clocks, PLI throttle and seeder.
+        let restarted = self.reference_report_layer(rid).clamp(0, 2) as usize;
+        self.publisher_reports[restarted] = None;
+        for (layer, stat) in self.stats.iter_mut().enumerate() {
+            let last_pli = stat.last_pli;
+            *stat = Default::default();
+            if layer != restarted {
+                stat.last_pli = last_pli;
+            }
+        }
         if self.kind == TrackKind::Video {
             // ReceiverBase.restartInternal removes every layer tracker. Keep
             // StreamRx cumulative counts so idle RIDs cannot replay old traffic.
@@ -454,10 +468,9 @@ impl UpTrack {
             self.tracker_polled_at = None;
             self.layer_change_at = Some(now);
         }
-        for (layer, seeder) in self.seeders.iter_mut().enumerate() {
-            if seeder.seen && layer as i32 <= self.max_expected {
-                seeder.start(now);
-            }
+        let seeder = &mut self.seeders[restarted];
+        if seeder.seen && restarted as i32 <= self.max_expected {
+            seeder.start(now);
         }
         // A restarted publisher can reuse both timestamp and sequence number.
         // Never attribute a previous generation's RED chain to the new frame.
