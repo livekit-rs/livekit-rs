@@ -877,13 +877,10 @@ impl MediaEngine {
                 return;
             }
             let mut layer_changed = false;
-            // The source updates one-shot TrackInfo from real codec/DD sizes.
-            // Ordinary SDK tracks keep their client-provided metadata semantics.
-            let one_shot = is_video && transports.get(&tid).is_some_and(|t| t.spec.one_shot);
-            if is_video
-                && !up.spec.encrypted
-                && (one_shot || up.layers.first().is_none_or(|l| l.height == 0))
-            {
+            // Every receiver needs measured sizes for dimension-based selection,
+            // even when layer heights are declared but TrackInfo.height is zero.
+            // Only one-shot publications write them back to TrackInfo.
+            if is_video && !up.spec.encrypted {
                 let codec = data.params.spec().codec;
                 let observation = if let Some(picture) = &av1 {
                     picture.attached_resolutions().map(|s| s.to_vec())
@@ -899,6 +896,7 @@ impl MediaEngine {
                     None
                 };
                 if let Some(sizes) = observation {
+                    let one_shot = transports.get(&tid).is_some_and(|t| t.spec.one_shot);
                     let multiple =
                         crate::video_dimensions::multiple_spatial_layers(&up.spec.codecs, &up.mime);
                     limits = Self::observe_video_sizes(

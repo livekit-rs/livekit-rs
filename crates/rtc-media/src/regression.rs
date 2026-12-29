@@ -10920,9 +10920,21 @@ fn three_layer_srtp_quality_and_padding(
                 MediaCommand::UpdateTrackSettings {
                     subscriber: "PA_test".into(),
                     track_sid: sid.clone(),
-                    settings: TrackSettings {
-                        quality,
-                        ..Default::default()
+                    settings: if primary_padding && tick == 3000 {
+                        // The publication declares layer heights but no overall
+                        // dimensions. Once media arrives, a small viewport
+                        // must pick LOW even if the explicit quality is HIGH.
+                        TrackSettings {
+                            width: 240,
+                            height: 160,
+                            quality: VideoQuality::High,
+                            ..Default::default()
+                        }
+                    } else {
+                        TrackSettings {
+                            quality,
+                            ..Default::default()
+                        }
                     },
                 },
                 now,
