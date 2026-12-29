@@ -2608,3 +2608,37 @@ async fn owned_store() -> (Arc<IoStore>, redis::aio::MultiplexedConnection) {
     );
     (store, connection)
 }
+
+#[tokio::test]
+#[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis database"]
+async fn live_recording_during_sweep_does_not_wait_for_cleanup() {
+    let (store, _) = owned_store().await;
+    let old = pb::EgressInfo {
+        egress_id: "EG_old".into(),
+        room_name: "archived".into(),
+        ended_at: 1,
+        ..Default::default()
+    };
+    store.store_egress(&old).await.unwrap();
+    store.update_egress(&old).await.unwrap();
+    // Suspend the sweeper at its first Redis round trip. Independent RPCs
+    // must still progress without relying on wall-clock timing of the sweep.
+    let mut sweep = Box::pin(store.clean_ended_egress(DAY_NS + 2));
+    tokio::select! {
+        biased;
+        result = &mut sweep => panic!("sweep did not suspend: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    let live = pb::EgressInfo {
+        egress_id: "EG_live".into(),
+        room_name: "live".into(),
+        ..Default::default()
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        store.store_egress(&live).await.unwrap();
+        assert_eq!(store.load_egress(&live.egress_id).await.unwrap(), live);
+    }).await.expect("cleanup blocked an unrelated recording");
+    sweep.await.unwrap();
+    assert!(store.list_egress("archived", false).await.unwrap().is_empty());
+    assert_eq!(store.list_egress("live", true).await.unwrap(), vec![live]);
+}

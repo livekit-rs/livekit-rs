@@ -284,20 +284,19 @@ async fn actual_cluster_egress_store_update_and_cleanup_route_original_keys() {
     // global source key with an intentionally wrong type.
     let bad_id = rtc_core::ids::new_sid("EG_");
     let bad_room = rtc_core::ids::new_sid("cluster-error-");
-    let mut c = store.connection.lock().await;
+    let mut c = store.connection.begin();
     let exists: bool = redis::cmd("EXISTS")
         .arg(EGRESS)
-        .query_async(&mut *c)
+        .query_async(&mut c)
         .await
         .unwrap();
     assert!(!exists, "dedicated fixture must contain no other egress");
     redis::cmd("SET")
         .arg(EGRESS)
         .arg("fixture-wrong-type")
-        .query_async::<()>(&mut *c)
+        .query_async::<()>(&mut c)
         .await
         .unwrap();
-    drop(c);
     assert!(
         store
             .store_egress(&pb::EgressInfo {
@@ -308,11 +307,11 @@ async fn actual_cluster_egress_store_update_and_cleanup_route_original_keys() {
             .await
             .is_err()
     );
-    let mut c = store.connection.lock().await;
+    let mut c = store.connection.begin();
     let indexed: bool = redis::cmd("SISMEMBER")
         .arg(format!("{ROOM_EGRESS}{bad_room}"))
         .arg(&bad_id)
-        .query_async(&mut *c)
+        .query_async(&mut c)
         .await
         .unwrap();
     assert!(
@@ -322,7 +321,7 @@ async fn actual_cluster_egress_store_update_and_cleanup_route_original_keys() {
     for key in [EGRESS.to_owned(), format!("{ROOM_EGRESS}{bad_room}")] {
         redis::cmd("DEL")
             .arg(key)
-            .query_async::<()>(&mut *c)
+            .query_async::<()>(&mut c)
             .await
             .unwrap();
     }

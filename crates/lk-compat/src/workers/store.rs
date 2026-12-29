@@ -1,5 +1,6 @@
-//! Fixed service/redisstore.go IO state consumer. Dedicated connection:
-//! WATCH may not share its connection with unrelated command users.
+//! Ordinary IO requests multiplex through the shared Redis client. A sweep
+//! or list must not hold unrelated worker RPCs behind its network round trips.
+//! WATCH transactions alone use dedicated connections.
 use super::{error::IoError, preserved::WireValue};
 use crate::redis_endpoint::{RedisEndpoint, SharedConnection, go_dial_error_text};
 use lk_protocol::livekit as pb;
@@ -41,7 +42,7 @@ fn redis_store_error(endpoint: &RedisEndpoint, error: redis::RedisError) -> IoEr
 }
 
 pub struct IoStore {
-    connection: Mutex<SharedConnection>,
+    connection: SharedConnection,
     endpoint: RedisEndpoint,
     timeout: Duration,
     started: Mutex<bool>,
@@ -56,7 +57,7 @@ impl IoStore {
             .await
             .map_err(|error| redis_store_error(&endpoint, error))?;
         Ok(Self {
-            connection: Mutex::new(connection),
+            connection,
             endpoint,
             timeout,
             started: Mutex::new(false),
@@ -71,7 +72,7 @@ impl IoStore {
         timeout: Duration,
     ) -> Self {
         Self {
-            connection: Mutex::new(connection),
+            connection,
             endpoint,
             timeout,
             started: Mutex::new(false),
@@ -104,10 +105,10 @@ impl IoStore {
         }
         // Go marks done before its first Redis read, including error cases.
         *started = true;
-        let mut c = self.connection.lock().await;
+        let mut c = self.connection.begin();
         let existing: Option<String> = redis::cmd("GET")
             .arg("livekit_version")
-            .query_async(&mut *c)
+            .query_async(&mut c)
             .await
             .map_err(|error| self.store_error(error))?;
         if super::version::should_update(existing.as_deref().unwrap_or(""), current_version)
@@ -116,7 +117,7 @@ impl IoStore {
             redis::cmd("SET")
                 .arg("livekit_version")
                 .arg(current_version)
-                .query_async::<()>(&mut *c)
+                .query_async::<()>(&mut c)
                 .await
                 .map_err(|error| self.store_error(error))?;
         }
@@ -131,7 +132,6 @@ impl IoStore {
         value: &WireValue<pb::EgressInfo>,
     ) -> Result<(), IoError> {
         let info = &value.message;
-        let c = self.connection.lock().await;
         // Source uses Pipeline (not MULTI) for this pair.
         let mut pipe = redis::pipe();
         pipe.cmd("HSET")
@@ -141,7 +141,8 @@ impl IoStore {
         pipe.cmd("SADD")
             .arg(format!("{ROOM_EGRESS}{}", info.room_name))
             .arg(&info.egress_id);
-        c.ordinary_pipeline(&pipe)
+        self.connection
+            .ordinary_pipeline(&pipe)
             .await
             .map_err(|e| self.store_error(e).context("could not store egress info"))?;
         Ok(())
@@ -150,11 +151,11 @@ impl IoStore {
         self.load_egress_wire(id).await.map(|v| v.message)
     }
     pub async fn load_egress_wire(&self, id: &str) -> Result<WireValue<pb::EgressInfo>, IoError> {
-        let mut c = self.connection.lock().await;
+        let mut c = self.connection.begin();
         let raw: Option<Vec<u8>> = redis::cmd("HGET")
             .arg(EGRESS)
             .arg(id)
-            .query_async(&mut *c)
+            .query_async(&mut c)
             .await
             .map_err(|error| self.store_error(error))?;
         WireValue::decode(&raw.ok_or_else(IoError::egress_not_found)?)
@@ -173,13 +174,13 @@ impl IoStore {
         room: &str,
         active: bool,
     ) -> Result<Vec<WireValue<pb::EgressInfo>>, IoError> {
-        let mut c = self.connection.lock().await;
+        let mut c = self.connection.begin();
         let raw: Vec<Option<Vec<u8>>> = if room.is_empty() {
             // Match RedisStore.ListEgress for deployments granting HGETALL only.
             // Hash fields are opaque IDs, only the values carry EgressInfo.
             let values: Vec<(Vec<u8>, Vec<u8>)> = redis::cmd("HGETALL")
                 .arg(EGRESS)
-                .query_async(&mut *c)
+                .query_async(&mut c)
                 .await
                 .map_err(|error| self.store_error(error))?;
             values.into_iter().map(|(_, record)| Some(record)).collect()
@@ -187,7 +188,7 @@ impl IoStore {
             // Redis IDs are opaque. A stale binary member must not hide valid recordings.
             let ids: Vec<Vec<u8>> = redis::cmd("SMEMBERS")
                 .arg(format!("{ROOM_EGRESS}{room}"))
-                .query_async(&mut *c)
+                .query_async(&mut c)
                 .await
                 .map_err(|error| self.store_error(error))?;
             if ids.is_empty() {
@@ -197,7 +198,7 @@ impl IoStore {
             redis::cmd("HMGET")
                 .arg(EGRESS)
                 .arg(ids)
-                .query_async(&mut *c)
+                .query_async(&mut c)
                 .await
                 .unwrap_or_default()
         };
@@ -219,7 +220,7 @@ impl IoStore {
         value: &WireValue<pb::EgressInfo>,
     ) -> Result<(), IoError> {
         let info = &value.message;
-        let mut c = self.connection.lock().await;
+        let mut c = self.connection.begin();
         if info.ended_at != 0 {
             let mut pipe = redis::pipe();
             pipe.cmd("HSET")
@@ -230,7 +231,8 @@ impl IoStore {
                 .arg(ENDED)
                 .arg(&info.egress_id)
                 .arg(format!("{}|{}", info.room_name, info.ended_at));
-            c.ordinary_pipeline(&pipe)
+            self.connection
+                .ordinary_pipeline(&pipe)
                 .await
                 .map_err(|e| self.store_error(e).context("could not update egress info"))?;
         } else {
@@ -238,7 +240,7 @@ impl IoStore {
                 .arg(EGRESS)
                 .arg(&info.egress_id)
                 .arg(value.encode())
-                .query_async::<i64>(&mut *c)
+                .query_async::<i64>(&mut c)
                 .await
                 .map_err(|e| self.store_error(e).context("could not update egress info"))?;
         }
@@ -246,10 +248,10 @@ impl IoStore {
     }
     /// Caller-owned 30min ticker invokes this with actual wall-clock Unix ns.
     pub async fn clean_ended_egress(&self, now_ns: i64) -> Result<(), IoError> {
-        let mut c = self.connection.lock().await;
+        let mut c = self.connection.begin();
         let values: Vec<(Vec<u8>, Vec<u8>)> = redis::cmd("HGETALL")
             .arg(ENDED)
-            .query_async(&mut *c)
+            .query_async(&mut c)
             .await
             .map_err(|error| self.store_error(error))?;
         let expiry = now_ns.saturating_sub(24 * 60 * 60 * 1_000_000_000);
@@ -262,7 +264,8 @@ impl IoStore {
                     .arg(&id);
                 pipe.cmd("HDEL").arg(EGRESS).arg(&id);
                 pipe.cmd("HDEL").arg(ENDED).arg(&id);
-                c.ordinary_pipeline(&pipe)
+                self.connection
+                    .ordinary_pipeline(&pipe)
                     .await
                     .map_err(|error| self.store_error(error))?;
             }
@@ -279,18 +282,18 @@ impl IoStore {
     // Redis hash fields and stream-key references are opaque bytes. Only
     // the protobuf record itself requires a UTF-8 ingress_id.
     async fn load_ingress_by_index(&self, id: &[u8]) -> Result<WireValue<pb::IngressInfo>, IoError> {
-        let mut c = self.connection.lock().await;
+        let mut c = self.connection.begin();
         let raw: Option<Vec<u8>> = redis::cmd("HGET")
             .arg(INGRESS)
             .arg(id)
-            .query_async(&mut *c)
+            .query_async(&mut c)
             .await
             .map_err(|error| self.store_error(error))?;
         let mut value =
             WireValue::<pb::IngressInfo>::decode(&raw.ok_or_else(IoError::ingress_not_found)?)?;
         let state: Option<Vec<u8>> = redis::cmd("GET")
             .arg([INGRESS_STATE.as_bytes(), id].concat())
-            .query_async(&mut *c)
+            .query_async(&mut c)
             .await
             .map_err(|error| self.store_error(error))?;
         if let Some(raw) = state {
@@ -314,11 +317,11 @@ impl IoStore {
         key: &str,
     ) -> Result<WireValue<pb::IngressInfo>, IoError> {
         let id: Option<Vec<u8>> = {
-            let mut c = self.connection.lock().await;
+            let mut c = self.connection.begin();
             redis::cmd("HGET")
                 .arg(STREAM_KEY)
                 .arg(key)
-                .query_async(&mut *c)
+                .query_async(&mut c)
                 .await
                 .map_err(|error| self.store_error(error))?
         };
@@ -334,18 +337,18 @@ impl IoStore {
         &self,
         room: &str,
     ) -> Result<Vec<WireValue<pb::IngressInfo>>, IoError> {
-        let mut c = self.connection.lock().await;
+        let mut c = self.connection.begin();
         let raw: Vec<Option<Vec<u8>>> = if room.is_empty() {
             let values: Vec<(Vec<u8>, Vec<u8>)> = redis::cmd("HGETALL")
                 .arg(INGRESS)
-                .query_async(&mut *c)
+                .query_async(&mut c)
                 .await
                 .map_err(|error| self.store_error(error))?;
             values.into_iter().map(|(_, v)| Some(v)).collect()
         } else {
             let ids: Vec<Vec<u8>> = redis::cmd("SMEMBERS")
                 .arg(format!("{ROOM_INGRESS}{room}"))
-                .query_async(&mut *c)
+                .query_async(&mut c)
                 .await
                 .map_err(|error| self.store_error(error))?;
             if ids.is_empty() {
@@ -355,7 +358,7 @@ impl IoStore {
             redis::cmd("HMGET")
                 .arg(INGRESS)
                 .arg(ids)
-                .query_async(&mut *c)
+                .query_async(&mut c)
                 .await
                 .unwrap_or_default()
         };
@@ -364,7 +367,7 @@ impl IoStore {
             let mut value = WireValue::<pb::IngressInfo>::decode(&raw)?;
             let state: Option<Vec<u8>> = redis::cmd("GET")
                 .arg(format!("{INGRESS_STATE}{}", value.message.ingress_id))
-                .query_async(&mut *c)
+                .query_async(&mut c)
                 .await
                 .map_err(|error| self.store_error(error))?;
             if let Some(raw) = state {
@@ -513,7 +516,7 @@ impl IoStore {
         Err(ingress_conflict("ingress state", id))
     }
     pub async fn delete_ingress(&self, info: &pb::IngressInfo) -> Result<(), IoError> {
-        let mut c = self.connection.lock().await;
+        let mut c = self.connection.begin();
         let mut pipe = redis::pipe();
         pipe.atomic()
             .cmd("SREM")
@@ -527,7 +530,7 @@ impl IoStore {
             .arg(&info.ingress_id)
             .cmd("DEL")
             .arg(format!("{INGRESS_STATE}{}", info.ingress_id));
-        pipe.query_async::<Vec<redis::Value>>(&mut *c)
+        pipe.query_async::<Vec<redis::Value>>(&mut c)
             .await
             .map_err(|e| self.store_error(e).context("could not delete ingress info"))?;
         Ok(())
