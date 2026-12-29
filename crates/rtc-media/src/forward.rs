@@ -1632,8 +1632,23 @@ impl MediaEngine {
         let Some(d) = self.downs.get_mut(di) else {
             return;
         };
+        let interval = if d.is_video() {
+            Duration::from_millis(if startup { 100 } else { 33 })
+        } else {
+            SILENCE_INTERVAL
+        };
         if startup {
             d.startup_next = None;
+            // Go's startup loops count attempts. A temporary unbind skips
+            // this packet without cancelling or restarting the five seconds.
+            if d.close_deadline.is_some() || d.codec_failed {
+                return;
+            }
+            let Some(left) = &mut d.startup_left else {
+                return;
+            };
+            *left = left.saturating_sub(1);
+            d.startup_next = (*left > 0).then(|| now + interval);
             if !downtrack_writable(d, &self.transports) {
                 return;
             }
@@ -1723,11 +1738,6 @@ impl MediaEngine {
             payload = blank(true);
         }
         append_trailer(&mut payload);
-        let interval = if d.is_video() {
-            Duration::from_millis(if startup { 100 } else { 33 })
-        } else {
-            SILENCE_INTERVAL
-        };
         let rtp_time = match d.synth_time(interval, now, startup) {
             Some(time) => time,
             None if startup => d.startup_time(params.spec().clock_rate, now),
@@ -1751,12 +1761,7 @@ impl MediaEngine {
                 write.decoder_flush()
             }
         });
-        if startup {
-            if let Some(left) = &mut d.startup_left {
-                *left -= 1;
-                d.startup_next = (*left > 0).then(|| now + interval);
-            }
-        } else {
+        if !startup {
             d.silence_left -= 1;
             d.silence_next = (d.silence_left > 0).then(|| now + interval);
         }

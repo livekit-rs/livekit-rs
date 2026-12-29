@@ -2951,9 +2951,19 @@ fn go_startup_window_belongs_to_the_subscriber_transport() {
     engine.down_timers(first);
     engine.on_downtracks_writable(tid, first);
     assert_eq!(engine.downs.get(di).unwrap().startup_left, Some(49));
+    // A temporary unbind consumes one video padding slot, not the window.
+    let second = first + Duration::from_millis(100);
+    engine.downs.get_mut(di).unwrap().negotiated = false;
+    engine.down_timers(second);
+    let third = second + Duration::from_millis(100);
+    assert_eq!(engine.downs.get(di).unwrap().startup_next, Some(third));
+    engine.downs.get_mut(di).unwrap().negotiated = true;
+    engine.on_downtracks_writable(tid, second);
+    engine.down_timers(third);
+    assert_eq!(engine.downs.get(di).unwrap().startup_left, Some(47));
     engine.handle_command(
         rtc_core::media_api::MediaCommand::CloseTransport(tid),
-        first,
+        third,
     );
     let d = engine.downs.get(di).unwrap();
     assert_eq!(d.startup_next, None);
