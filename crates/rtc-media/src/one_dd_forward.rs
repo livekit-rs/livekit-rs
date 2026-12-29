@@ -288,6 +288,7 @@ impl MediaEngine {
             );
         }
         if up.muted {
+            limits.apply(self, ui, now, false);
             return;
         }
         let available = up.available(now);

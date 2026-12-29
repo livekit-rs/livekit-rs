@@ -98,12 +98,20 @@ pub(crate) fn request_pli(
 #[derive(Default)]
 pub(crate) struct LayerChanges {
     changed: bool,
+    refreshed: Vec<usize>,
     // No hash seeding or allocation on the unchanged packet path.
     transports: std::collections::BTreeSet<TransportId>,
 }
 
 impl LayerChanges {
-    pub(crate) fn apply(self, engine: &mut MediaEngine, ui: usize, now: Instant, refresh: bool) {
+    pub(crate) fn apply(
+        mut self,
+        engine: &mut MediaEngine,
+        ui: usize,
+        now: Instant,
+        refresh: bool,
+    ) {
+        engine.finish_settings_refresh(self.refreshed, &mut self.transports, now);
         if self.changed || refresh {
             engine.update_dynacast(ui, now);
         }
@@ -124,7 +132,7 @@ impl MediaEngine {
             // Resubscribe: restore settings immediately (subscriptionmanager.go:1508).
             if let Some(d) = self.downs.get_mut(di) {
                 d.spec.stream_id = spec.stream_id;
-                d.settings = spec.settings;
+                d.restore_settings(spec.settings);
             }
             self.on_settings_applied(di, now);
             return;
@@ -308,6 +316,7 @@ impl MediaEngine {
         self.published.insert(spec.sid.clone(), spec.clone());
         let primary = self.up_by_sid.get(&spec.sid).copied();
         let mut refresh = Vec::new();
+        let mut refreshed = Vec::new();
         let mut affected = std::collections::BTreeSet::new();
         let mut mute_changed = false;
         // Go UpdateVideoLayers reapplies settings to every subscriber, including
@@ -324,7 +333,9 @@ impl MediaEngine {
                 refresh.push(ui);
             }
             affected.extend(changes.transports);
+            refreshed.extend(changes.refreshed);
         }
+        self.finish_settings_refresh(refreshed, &mut affected, now);
         for ui in refresh {
             self.update_dynacast(ui, now);
         }
@@ -444,6 +455,39 @@ impl MediaEngine {
         }
     }
 
+    fn apply_fec(
+        d: &mut DownTrack,
+        transports: &mut HashMap<TransportId, Transport>,
+    ) -> Option<TransportId> {
+        let fec = d.settings.fec?;
+        let protection = crate::fec_send_flow::protection_from_proto(fec.mode, fec.level);
+        if protection == d.fec_protection {
+            return None;
+        }
+        d.fec_protection = protection;
+        let tid = d.transport?;
+        transports
+            .get_mut(&tid)?
+            .set_fec_protection(d.mid?, protection)
+            .then_some(tid)
+    }
+
+    // Finish transport updates outside the publisher borrow. Batch allocation
+    // until all subscribers have received their new protection and limits.
+    fn finish_settings_refresh(
+        &mut self,
+        refreshed: Vec<usize>,
+        affected: &mut std::collections::BTreeSet<TransportId>,
+        now: Instant,
+    ) {
+        for di in refreshed {
+            if let Some(d) = self.downs.get_mut(di) {
+                affected.extend(Self::apply_fec(d, &mut self.transports));
+                self.refresh_subscription_target(di, now);
+            }
+        }
+    }
+
     /// Settings were applied (immediately or after the debounce).
     pub(crate) fn on_settings_applied(&mut self, di: usize, now: Instant) {
         let (ui, allocation_tid) = {
@@ -456,24 +500,7 @@ impl MediaEngine {
             let Some(d) = downs.get_mut(di) else { return };
             let Some(up) = ups.get_mut(d.up) else { return };
             let previous = (d.sub_muted, d.max_spatial, d.subscriber_temporal_limit);
-            // Go applies the subscriber's protection before the mute/layer changes, and only when
-            // the settings actually carry an FEC message (`pkg/rtc/subscribedtrack.go:411-414`).
-            // A live encoder additionally asks for a re-allocation
-            // (`pkg/sfu/downtrack_fec.go:225-240`).
-            let mut allocation_tid: Option<TransportId> = None;
-            if let Some(fec) = d.settings.fec {
-                let protection = crate::fec_send_flow::protection_from_proto(fec.mode, fec.level);
-                if protection != d.fec_protection {
-                    d.fec_protection = protection;
-                    if let (Some(tid), Some(mid)) = (d.transport, d.mid) {
-                        if let Some(t) = transports.get_mut(&tid) {
-                            if t.set_fec_protection(mid, protection) {
-                                allocation_tid = Some(tid);
-                            }
-                        }
-                    }
-                }
-            }
+            let mut allocation_tid = Self::apply_fec(d, transports);
             d.apply_settings_layers(up);
             if previous.0 != d.sub_muted {
                 d.update_audio_silence(d.sub_muted, now);
@@ -602,10 +629,17 @@ impl MediaEngine {
         let mut changes = LayerChanges::default();
         for &di in &up.subscribers {
             if let Some(d) = downs.get_mut(di) {
-                let previous = (d.max_spatial, d.subscriber_temporal_limit);
+                let previous = (d.sub_muted, d.max_spatial, d.subscriber_temporal_limit);
+                // Go UpdateVideoLayer reads the newest settings even during debounce.
+                if d.is_video() && d.apply_pending_settings() {
+                    changes.refreshed.push(di);
+                }
                 d.apply_settings_layers(up);
                 d.subscriber_temporal_limit(up);
-                if previous != (d.max_spatial, d.subscriber_temporal_limit) {
+                if previous.0 != d.sub_muted {
+                    d.scorer.set_muted(d.sub_muted || d.pub_muted);
+                }
+                if previous != (d.sub_muted, d.max_spatial, d.subscriber_temporal_limit) {
                     changes.changed = true;
                     if d.negotiated
                         && let Some(tid) = d.transport
@@ -854,6 +888,7 @@ impl MediaEngine {
                 up.observe_seed_frame(data.rid, keyframe, now);
             }
             if up.muted || up.subscribers.is_empty() {
+                limits.apply(self, ui, now, false);
                 return;
             }
             let available = up.available(now);

@@ -249,6 +249,7 @@ impl MediaEngine {
                 now,
             );
             if up.muted {
+                limits.apply(self, ui, now, false);
                 return;
             }
             vp9_dd_layers_changed =

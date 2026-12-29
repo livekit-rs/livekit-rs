@@ -2528,6 +2528,45 @@ fn peer_stats_connected_fixture(
 }
 
 #[test]
+fn subscriber_refresh_uses_the_latest_settings_before_debounce() {
+    let now = Instant::now();
+    let (mut engine, _, di, _, _) = peer_stats_connected_fixture(now);
+    let d = engine.downs.get_mut(di).unwrap();
+    let ui = d.up;
+    let mut requested = d.settings.clone();
+    requested.disabled = true;
+    requested.fec = Some(rtc_core::model::FecProtection { mode: 2, level: 2 });
+    assert!(!d.update_settings(requested, now));
+    assert!(!d.sub_muted);
+    engine.refresh_down_layers(ui, now);
+    let d = engine.downs.get(di).unwrap();
+    assert!(d.sub_muted);
+    assert_eq!(
+        d.fec_protection,
+        crate::fec_send_flow::protection_from_proto(2, 2)
+    );
+    assert!(d.settings_deadline().is_none());
+}
+
+#[test]
+fn subscriber_refresh_restore_supersedes_a_pending_disable() {
+    let now = Instant::now();
+    let (mut engine, _, di, _, _) = peer_stats_connected_fixture(now);
+    let d = engine.downs.get_mut(di).unwrap();
+    let mut restored = d.spec.clone();
+    restored.settings = d.settings.clone();
+    let mut hidden = d.settings.clone();
+    hidden.disabled = true;
+    assert!(!d.update_settings(hidden, now));
+    let due = d.settings_deadline().unwrap();
+    engine.subscribe(restored, now);
+    engine.down_timers(due);
+    let d = engine.downs.get(di).unwrap();
+    assert!(!d.sub_muted);
+    assert!(!d.settings.disabled);
+}
+
+#[test]
 fn first_writable_video_requests_a_keyframe_in_either_bind_order() {
     for connected_first in [false, true] {
         let start = Instant::now();

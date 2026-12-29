@@ -472,23 +472,29 @@ impl DownTrack {
         false
     }
 
+    pub(crate) fn restore_settings(&mut self, settings: TrackSettings) {
+        self.pending_settings = None;
+        self.settings = settings;
+    }
+
+    pub(crate) fn apply_pending_settings(&mut self) -> bool {
+        let Some((settings, _)) = self.pending_settings.take() else {
+            return false;
+        };
+        if settings == self.settings {
+            return false;
+        }
+        self.settings = settings;
+        true
+    }
+
     pub(crate) fn settings_deadline(&self) -> Option<Instant> {
         self.pending_settings.as_ref().map(|(_, t)| *t)
     }
 
     /// Apply debounced settings when due. Returns true when applied.
     pub(crate) fn poll_settings(&mut self, now: Instant) -> bool {
-        match &self.pending_settings {
-            Some((_, t)) if *t <= now => {
-                let (s, _) = self.pending_settings.take().expect("checked");
-                if s == self.settings {
-                    return false;
-                }
-                self.settings = s;
-                true
-            }
-            _ => false,
-        }
+        self.settings_deadline().is_some_and(|due| due <= now) && self.apply_pending_settings()
     }
 
     /// Effective max layer: settings ∧ allocator, -1 when muted or paused.
