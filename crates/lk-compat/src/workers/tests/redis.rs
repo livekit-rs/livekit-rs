@@ -426,3 +426,33 @@ async fn opaque_egress_index_does_not_block_listing_or_expiry() {
         .query_async(&mut redis).await.unwrap();
     assert_eq!(members, ["EG_live"]);
 }
+
+#[tokio::test]
+#[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+async fn opaque_ingress_indexes_preserve_lookup_and_list_state_sources() {
+    let (store, mut redis) = connection().await;
+    let index = b"IN_\xff".as_slice();
+    let info = pb::IngressInfo {
+        ingress_id: "IN_live".into(),
+        room_name: "live".into(),
+        ..Default::default()
+    };
+    let state = |started_at| pb::IngressState {
+        started_at,
+        ..Default::default()
+    };
+    redis::pipe()
+        .cmd("HSET").arg("ingress").arg(index).arg(info.encode_to_vec()).ignore()
+        .cmd("SADD").arg("room_{ingress}:live").arg(index).ignore()
+        .cmd("HSET").arg("{ingress}_stream_key").arg("key").arg(index).ignore()
+        .cmd("SET").arg(b"{ingress}_state:IN_\xff".as_slice()).arg(state(1).encode_to_vec()).ignore()
+        .cmd("SET").arg("{ingress}_state:IN_live").arg(state(2).encode_to_vec()).ignore()
+        .query_async::<()>(&mut redis).await.unwrap();
+    let found = store.load_ingress_from_stream_key("key").await.unwrap();
+    assert_eq!(found.state, Some(state(1)));
+    for room in ["", "live"] {
+        let rows = store.list_ingress(room).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, Some(state(2)));
+    }
+}

@@ -273,6 +273,12 @@ impl IoStore {
         self.load_ingress_wire(id).await.map(|v| v.message)
     }
     pub async fn load_ingress_wire(&self, id: &str) -> Result<WireValue<pb::IngressInfo>, IoError> {
+        self.load_ingress_by_index(id.as_bytes()).await
+    }
+
+    // Redis hash fields and stream-key references are opaque bytes. Only
+    // the protobuf record itself requires a UTF-8 ingress_id.
+    async fn load_ingress_by_index(&self, id: &[u8]) -> Result<WireValue<pb::IngressInfo>, IoError> {
         let mut c = self.connection.lock().await;
         let raw: Option<Vec<u8>> = redis::cmd("HGET")
             .arg(INGRESS)
@@ -283,7 +289,7 @@ impl IoStore {
         let mut value =
             WireValue::<pb::IngressInfo>::decode(&raw.ok_or_else(IoError::ingress_not_found)?)?;
         let state: Option<Vec<u8>> = redis::cmd("GET")
-            .arg(format!("{INGRESS_STATE}{id}"))
+            .arg([INGRESS_STATE.as_bytes(), id].concat())
             .query_async(&mut *c)
             .await
             .map_err(|error| self.store_error(error))?;
@@ -307,7 +313,7 @@ impl IoStore {
         &self,
         key: &str,
     ) -> Result<WireValue<pb::IngressInfo>, IoError> {
-        let id: Option<String> = {
+        let id: Option<Vec<u8>> = {
             let mut c = self.connection.lock().await;
             redis::cmd("HGET")
                 .arg(STREAM_KEY)
@@ -316,7 +322,7 @@ impl IoStore {
                 .await
                 .map_err(|error| self.store_error(error))?
         };
-        self.load_ingress_wire(&id.ok_or_else(IoError::ingress_not_found)?)
+        self.load_ingress_by_index(&id.ok_or_else(IoError::ingress_not_found)?)
             .await
     }
     pub async fn list_ingress(&self, room: &str) -> Result<Vec<pb::IngressInfo>, IoError> {
@@ -330,14 +336,14 @@ impl IoStore {
     ) -> Result<Vec<WireValue<pb::IngressInfo>>, IoError> {
         let mut c = self.connection.lock().await;
         let raw: Vec<Option<Vec<u8>>> = if room.is_empty() {
-            let values: Vec<(String, Vec<u8>)> = redis::cmd("HGETALL")
+            let values: Vec<(Vec<u8>, Vec<u8>)> = redis::cmd("HGETALL")
                 .arg(INGRESS)
                 .query_async(&mut *c)
                 .await
                 .map_err(|error| self.store_error(error))?;
             values.into_iter().map(|(_, v)| Some(v)).collect()
         } else {
-            let ids: Vec<String> = redis::cmd("SMEMBERS")
+            let ids: Vec<Vec<u8>> = redis::cmd("SMEMBERS")
                 .arg(format!("{ROOM_INGRESS}{room}"))
                 .query_async(&mut *c)
                 .await
