@@ -12,7 +12,7 @@ use rtc_core::model::{CodecSpec, TrackKind};
 use str0m::RtcConfig;
 use str0m::format::{Codec, FormatParams};
 use str0m::media::{Frequency, Pt};
-use str0m::rtp::Extension;
+use str0m::rtp::{Extension, ExtensionSerializer, ExtensionValues};
 
 /// Go codecPriority reserves the implicit primary for publications with no
 /// codec list or one legacy unnamed entry. A blank backup is not a wildcard.
@@ -192,8 +192,33 @@ const EXT_MID: u8 = 4;
 const EXT_ABS_CAPTURE_TIME: u8 = 5;
 const EXT_PLAYOUT_DELAY: u8 = 6;
 const EXT_FRAME_MARKING: u8 = 7;
+const FRAME_MARKING_URI: &str = "urn:ietf:params:rtp-hdrext:framemarking";
 const EXT_RID: u8 = 10;
 const EXT_REPAIRED_RID: u8 = 11;
+
+// Go registers frame marking on publisher video only. Its downtrack builds
+// fresh headers without this extension, even on a consolidated connection.
+// str0m's built-in FrameMarking uses the incompatible four-byte draft-07 URI.
+#[derive(Debug)]
+struct PublisherFrameMarking;
+
+impl ExtensionSerializer for PublisherFrameMarking {
+    fn is_video(&self) -> bool {
+        true
+    }
+
+    fn is_audio(&self) -> bool {
+        false
+    }
+
+    fn parse_value(&self, input: &[u8], _: &mut ExtensionValues) -> bool {
+        (1..=3).contains(&input.len())
+    }
+
+    fn write_to(&self, _: &mut [u8], _: &ExtensionValues) -> usize {
+        0
+    }
+}
 
 /// Header extensions per §8.4, as far as str0m supports them. Not available in str0m:
 /// dependency-descriptor is supplied by our custom serializer. One map per transport (str0m's map is
@@ -219,7 +244,10 @@ pub(crate) fn configure_extensions(cfg: RtcConfig, role: PcRole, playout_delay: 
             .set_extension(EXT_AUDIO_LEVEL, Extension::AudioLevel)
             .set_extension(EXT_RID, Extension::RtpStreamId)
             .set_extension(EXT_REPAIRED_RID, Extension::RepairedRtpStreamId)
-            .set_extension(EXT_FRAME_MARKING, Extension::FrameMarking);
+            .set_extension(
+                EXT_FRAME_MARKING,
+                Extension::with_serializer(FRAME_MARKING_URI, PublisherFrameMarking),
+            );
     }
     if sends && playout_delay {
         cfg = cfg.set_extension(EXT_PLAYOUT_DELAY, Extension::PlayoutDelay);
@@ -366,13 +394,19 @@ mod tests {
                 .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
         };
         let mut client = builder()
+            .clear_extension_map()
+            .set_extension(12, Extension::FrameMarking)
             .set_extension(EXT_ABS_SEND_TIME, Extension::AbsoluteSendTime)
             .set_extension(EXT_TWCC, Extension::TransportSequenceNumber)
             .build(now);
         let mut change = client.sdp_api();
         change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
         let (offer, _) = change.apply().unwrap();
-        let offer = offer.to_sdp_string();
+        let marking = "urn:ietf:params:rtp-hdrext:framemarking";
+        let offer = offer
+            .to_sdp_string()
+            .replace(Extension::FrameMarking.as_uri(), marking);
+        assert!(offer.contains(&format!("a=extmap:12 {marking}")));
         let abs_send_time = Extension::AbsoluteSendTime.as_uri();
         let twcc = Extension::TransportSequenceNumber.as_uri();
         assert!(offer.contains(abs_send_time));
@@ -386,6 +420,10 @@ mod tests {
                 .unwrap()
                 .to_sdp_string();
             assert!(answer.contains(twcc), "{role:?}");
+            assert!(
+                answer.contains(&format!("a=extmap:12 {marking}")),
+                "{role:?}"
+            );
             assert_eq!(
                 answer.contains(abs_send_time),
                 expected_abs_send_time,
