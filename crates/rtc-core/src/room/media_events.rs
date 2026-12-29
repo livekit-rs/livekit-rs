@@ -248,6 +248,14 @@ impl Room {
                     self.release_unknown_codec(&participant, &track_sid, &mime_type, now);
                     return;
                 }
+                // Only an SDP receiver waiting for its codec can publish without RID metadata.
+                let receiver_layers = receiver_layers.or_else(|| {
+                    (kind == TrackKind::Video
+                        && p.deferred_publications.iter().any(|d| {
+                            d.info.sid == track_sid && d.sdp_receiver && d.needs_rtp
+                        }))
+                    .then(Vec::new)
+                });
                 if let Some(layers) = receiver_layers {
                     let deferred = self.participants.get_mut(&participant).and_then(|p| {
                         p.deferred_publications

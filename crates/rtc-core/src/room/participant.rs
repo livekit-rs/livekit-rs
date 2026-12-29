@@ -88,8 +88,10 @@ pub(crate) struct DeferredPublication {
     pub pending: PendingTrack,
     /// The bound info (mid, mime, rids) to publish.
     pub info: TrackInfo,
+    /// The SDP already identifies the receiver without a RID layer snapshot.
+    pub sdp_receiver: bool,
     pub sdp_registered: bool,
-    /// True when only the first RTP releases it (RID or undeclared SSRC).
+    /// True when only the first RTP releases it (RID, undeclared SSRC or Go video).
     pub needs_rtp: bool,
 }
 

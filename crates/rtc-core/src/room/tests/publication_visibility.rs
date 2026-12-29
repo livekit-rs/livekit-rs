@@ -1453,3 +1453,41 @@ fn inactive_unbound_section_cannot_publish_a_later_microphone() {
     room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
     assert_eq!(room.published_track_count(), 1);
 }
+
+#[test]
+fn go_video_sdp_receiver_waits_for_first_valid_packet() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    for connected_first in [false, true] {
+        let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+        room.participants
+            .get_mut(&alice.sid)
+            .unwrap()
+            .capabilities
+            .video_publication_requires_rtp = true;
+        if connected_first {
+            connected(&mut room, &alice.sid, transport, now);
+        }
+        let media = video_media(&alice, transport, SdpReceiver);
+        room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+        if !connected_first {
+            connected(&mut room, &alice.sid, transport, now);
+        }
+        assert!(room.participants[&alice.sid].info.tracks.is_empty());
+        for payload_type in [0, 96, 96] {
+            room.handle_media_event(
+                MediaEvent::PublicationRtpRegistered {
+                    participant: alice.sid.clone(),
+                    transport,
+                    track_sid: ack.sid.clone(),
+                    mime_type: "video/VP8".into(),
+                    payload_type,
+                    receiver_layers: None,
+                },
+                now,
+            );
+            let tracks = &room.participants[&alice.sid].info.tracks;
+            assert_eq!(tracks.len(), usize::from(payload_type != 0));
+        }
+        assert_eq!(publication_tracks(&room.take_effects()).len(), 1);
+    }
+}

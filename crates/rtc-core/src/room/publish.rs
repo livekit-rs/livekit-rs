@@ -662,18 +662,15 @@ impl Room {
             track: published_spec(&info, &pending.request.cid),
         });
         let track_sid = info.sid.clone();
-        let sdp_registered = media.registration
-            == crate::media_api::PublicationRegistration::SdpReceiver
-            && !media.mime_type.is_empty()
-            && (info.kind != TrackKind::Video
-                || !self.participants[&sid]
+        // Go video clients determine the codec from RTP even for an SDP receiver.
+        let sdp_receiver =
+            media.registration == crate::media_api::PublicationRegistration::SdpReceiver;
+        let needs_rtp = !sdp_receiver
+            || (info.kind == TrackKind::Video
+                && self.participants[&sid]
                     .capabilities
                     .video_publication_requires_rtp);
-        // Fixed Go OnTrack timing (see DeferredPublication): an SDP receiver publishes once the
-        // publisher transport is connected (immediately on a renegotiation); RID or undeclared
-        // sections publish on their first RTP.
-        let needs_rtp =
-            media.registration != crate::media_api::PublicationRegistration::SdpReceiver;
+        let sdp_registered = !needs_rtp && !media.mime_type.is_empty();
         if !needs_rtp && self.publisher_connected.contains(&sid) {
             self.publish(&sid, info, &pending.request.cid, now);
             if sdp_registered {
@@ -686,6 +683,7 @@ impl Room {
                 .push(crate::room::participant::DeferredPublication {
                     pending: original,
                     info,
+                    sdp_receiver,
                     sdp_registered,
                     needs_rtp,
                 });
