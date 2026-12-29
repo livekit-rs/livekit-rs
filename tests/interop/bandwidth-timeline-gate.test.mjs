@@ -189,3 +189,14 @@ test('a finished leg cannot promote the accuracy verdict', () => {
   assert.equal(accuracyVerdict([{ runStatus: 'PASS' }, { runStatus: 'FAIL' }]), 'FAIL');
 });
 
+
+test('a cold allocator is neither a measured budget nor a receiver response', () => {
+  const cold = fr('client-0', 12000, 17862, 0);
+  const records = [fr('client-0', 5000, 2000000, 0), cold];
+  assert.equal(evaluateSeedResponse({ records, ...seedWindow }).status, 'FAIL');
+  records.push(fr('client-0', 14000, 17862, 17862));
+  assert.equal(evaluateSeedResponse({ records, ...seedWindow }).status, 'PASS');
+  const result = evaluateBudgetTimeline({ samples: [sample(6000000, 4000000, 0), ...valid.slice(1)],
+    rateChanges, expectedClients: 2 });
+  assert.equal(result.samples[0].status, 'PRIOR');
+});

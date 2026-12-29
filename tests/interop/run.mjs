@@ -1112,15 +1112,21 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       }
       const recoveredMetrics = await metricsSnapshot();
       if (initialMetrics && constrainedMetrics && recoveredMetrics) {
-        // Judge the wall response against this leg's own baseline, not against the rate the wall
-        // removed: the gauge sums each subscriber connection's committed capacity
-        // (crates/rtc-runtime/src/manager.rs), so an untouched 100,000,000 seed on the second
-        // connection keeps the aggregate above OPEN_BOTTLENECK_BPS x paths no matter how hard the
-        // first one collapses. The 0.7 factor is the same allocator cut ratio gate 1 uses.
+        // A cold allocator has no pre-wall capacity measurement. Require
+        // independent evidence of congestion and withholding before using
+        // its actual pre-wall allocation as the reference for the same cut.
+        const cold = initialMetrics.livekit_estimated_capacity_bps === 0;
+        const reference = cold ? initialMetrics.livekit_allocated_bps : initialMetrics.livekit_estimated_capacity_bps;
+        if (cold) {
+          assert.ok(allocatorLogArm && gaugeWindow?.pausedVideoTracksMax >= 1
+            && gaugeWindow.congestionEvents > (initialMetrics.livekit_congestion_events ?? 0)
+            && gaugeWindow.capacityQualifiedSamples >= 4
+            && gaugeWindow.capacityPositiveSamples === gaugeWindow.capacityQualifiedSamples,
+          'cold BWE needs a measured congestion response and an allocator pause');
+        }
         assert.ok(constrainedMetrics.livekit_estimated_capacity_bps > 0
-          && constrainedMetrics.livekit_estimated_capacity_bps
-            <= initialMetrics.livekit_estimated_capacity_bps * ALLOCATOR_CUT_RATIO,
-          `BWE did not fall under the wall: ${constrainedMetrics.livekit_estimated_capacity_bps}bps is not at or below 70% of this leg's baseline ${initialMetrics.livekit_estimated_capacity_bps}bps (${JSON.stringify(congestedRow.response.gaugeWindow)})`);
+          && constrainedMetrics.livekit_estimated_capacity_bps <= reference * ALLOCATOR_CUT_RATIO,
+          `BWE did not fall under the wall: ${constrainedMetrics.livekit_estimated_capacity_bps}bps above 70% of ${reference}bps (${JSON.stringify(congestedRow.response.gaugeWindow)})`);
         assert.ok(recoveredMetrics.livekit_estimated_capacity_bps > constrainedMetrics.livekit_estimated_capacity_bps, 'BWE did not recover');
       }
       recoveredRow.metrics = recoveredMetrics; recoveredRow.reports = stableAfter;

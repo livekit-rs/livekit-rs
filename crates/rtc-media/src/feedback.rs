@@ -226,7 +226,9 @@ impl Feedback {
                 .then(|| interceptor::Provider::new(now)),
             policy: RemoteController::new(config.remote_bwe.clone(), now),
             allocator: config.stream_allocator.clone(),
-            committed: 100_000_000,
+            // NewStreamAllocator starts with no channel measurement. The
+            // optimistic RemoteBWE reset value belongs to the estimator only.
+            committed: 0,
             active: None,
             next_probe_payload: None,
             next_id: 0,
@@ -969,6 +971,20 @@ mod tests {
     }
 
     #[test]
+    fn cold_receiver_keeps_the_floor_out_of_probe_goals() {
+        let start = Instant::now();
+        let mut rtc = rtc(start);
+        let mut config = CongestionControl::default();
+        config.stream_allocator.min_channel_capacity = 125_000;
+        let mut f = Feedback::new(&config, start);
+        assert_eq!(f.policy.capacity(), 100_000_000);
+        assert_eq!(f.capacity(), 125_000);
+        f.update_tracks(vec![Mid::new()], 0);
+        assert!(f.maybe_start(Some(200_000), true, false, &mut rtc, start + Duration::from_secs(5)));
+        assert_eq!(f.active.unwrap().goal.available_bandwidth_bps, 0);
+    }
+
+    #[test]
     fn a_plan_that_grants_nothing_probes_only_to_the_floor() {
         let start = Instant::now();
         let mut r = rtc(start);
@@ -1538,7 +1554,7 @@ mod interceptor_callback_tests {
         assert!(!feedback.interceptor_estimate_changed(1_000_000));
         assert_eq!(
             feedback.capacity(),
-            100_000_000,
+            0,
             "callback identity does not itself commit allocation"
         );
         let mut receiver = Feedback::new(&CongestionControl::default(), Instant::now());

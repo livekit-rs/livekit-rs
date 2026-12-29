@@ -8,16 +8,10 @@ import { allocationHorizonInvariant } from './bandwidth-accounting.mjs';
 export const ACCURACY_SETTLE_US = 5000000;
 export const ACCURACY_WINDOW_US = 1000000;
 export const PROXY_BURST_BYTES = 4500;
-// Both implementations seed the channel capacity at 100 Mbps per path and move it
-// only on a congested trend or a probe credit (Go remote_bwe.go Reset()/
-// estimateAvailableChannelCapacity, Rust feedback.rs committed seed). An
-// unqualified seed is a prior, not an observation of this path, so it is filed
-// separately instead of scored. Half the seed is the band edge: an aggregate
-// budget at or above it still contains an unobserved path prior.
+// RemoteBWE resets to 100 Mbps. The allocator starts at zero and
+// may later inherit that prior at probe settlement. Neither is a
+// measurement. Keep the historical high-prior band for archived runs.
 export const UNQUALIFIED_PRIOR_BPS_PER_CLIENT = 50000000;
-// Both engines seed a subscriber path at 100 Mbps and move it only on a congested trend or a probe
-// credit, so this is the value a path holds when its receiver never reported congestion
-// (Go remote_bwe.go Reset(), Rust remote_bwe/mod.rs RemoteController::new).
 export const SEED_CAPACITY_BPS = 100000000;
 
 // Roll-up of the per-run accuracy verdicts. A leg that reached its end is not itself a verdict: the
@@ -111,7 +105,7 @@ export function evaluateRecoveryProgress({ records, wallAtMs, restoreAtMs, windo
     // not a response to the wall.
     const rankDipped = floorRank < peakBeforeRank;
     const sfuSignal = rankDipped || span.some(s => s.deficient)
-      || (capacities.length > 0 && Math.min(...capacities) < SEED_CAPACITY_BPS);
+      || capacities.some(value => value > 0 && value < SEED_CAPACITY_BPS);
     const dipped = observed && (rankDipped
       || (floorBps <= peakBeforeBps * cutRatio && sfuSignal));
     const raised = observed && topBps > floorBps && topRank > floorRank;
@@ -188,7 +182,7 @@ export function evaluateSeedResponse({ records, wallAtMs, restoreAtMs, seedBps =
       && Math.min(...estimates) <= Math.max(...preEstimates) * collapseRatio;
     const congestionReported = group.under.some(s => s.congested);
     const obligated = estimateCollapsed || congestionReported;
-    const responded = capacities.length > 0 && Math.min(...capacities) < seedBps;
+    const responded = capacities.some(value => value > 0 && value < seedBps);
     return {
       key: group.key, pathBound: group.pathBound, preRecords: group.pre.length, underRecords: group.under.length,
       afterRecords: group.after.length, capacityRecords: capacities.length,
@@ -252,7 +246,7 @@ export function evaluateBudgetTimeline({ samples, rateChanges, expectedClients, 
       return { sampleIndex, epoch: epoch.index, status: 'INSUFFICIENT', reason: 'original budget gauge or exact active path identity missing', budgetBps: budget };
     }
     const path = pathEvidence[sampleIndex];
-    if (budget >= UNQUALIFIED_PRIOR_BPS_PER_CLIENT * expectedClients) {
+    if (budget === 0 || budget >= UNQUALIFIED_PRIOR_BPS_PER_CLIENT * expectedClients) {
       return { sampleIndex, epoch: epoch.index, phase: sample.phase, status: 'PRIOR', budgetBps: String(budget),
         demonstratedPeakBps: path.demonstratedPeakBps, droppedPackets: path.droppedPackets, metricReadStartedUs: start, metricReadCompletedUs: end,
         reason: 'aggregate budget still contains an unobserved per-path channel-capacity prior' };
