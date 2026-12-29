@@ -99,6 +99,8 @@ impl MediaEngine {
                 }
             }
         }
+        // Datagrams can run before the close timer in the same tick. The
+        // decoder flush must not extend feedback beyond its deadline.
         for (tid, sample) in losses {
             let Some(di) = self.down_by_mid.get(&(tid, sample.mid)).copied() else {
                 continue;
@@ -106,7 +108,11 @@ impl MediaEngine {
             let Some(d) = self.downs.get_mut(di) else {
                 continue;
             };
-            if !d.bound_emitted || d.transport != Some(tid) || d.mid != Some(sample.mid) {
+            if !d.bound_emitted
+                || d.transport != Some(tid)
+                || d.mid != Some(sample.mid)
+                || d.close_deadline.is_some_and(|end| sample.received_at >= end)
+            {
                 continue;
             }
             if d.rr_source_id != Some(sample.source_id) {
@@ -127,7 +133,11 @@ impl MediaEngine {
             let Some(d) = self.downs.get_mut(di) else {
                 continue;
             };
-            if !d.bound_emitted || d.transport != Some(tid) || d.mid != Some(sample.mid) {
+            if !d.bound_emitted
+                || d.transport != Some(tid)
+                || d.mid != Some(sample.mid)
+                || d.close_deadline.is_some_and(|end| sample.received_at >= end)
+            {
                 continue;
             }
             if d.rr_source_id != Some(sample.source_id) {

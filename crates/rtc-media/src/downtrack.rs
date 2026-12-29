@@ -585,6 +585,14 @@ impl DownTrack {
         svc: bool,
     ) -> bool {
         let max = self.effective_max();
+        // Simulcast may overshoot a preference, but never a committed
+        // bandwidth grant. Filter before both active and dry-feed fallback.
+        let ceiling = if !self.allow_opportunistic_start && self.last_grant.valid() {
+            self.alloc_cap.min(self.last_grant.spatial)
+        } else {
+            self.alloc_cap
+        };
+        let configured = std::array::from_fn(|i| configured[i] && i as i32 <= ceiling);
         if self.current < 0 {
             self.start_layers = std::array::from_fn(|i| available[i] && configured[i]);
         }
@@ -2606,6 +2614,27 @@ mod tests {
     }
 
     #[test]
+    fn simulcast_budget_survives_loss_of_the_granted_rid() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 2;
+        d.alloc_cap = 0;
+        d.allow_opportunistic_start = false;
+        d.allocation_deficient = true;
+        let high_only = [false, false, true];
+        d.refresh_target(high_only, [true; 3]);
+        assert_eq!(d.target, 0);
+        assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: true });
+        assert!(!d.refresh_target(high_only, [true; 3]));
+        assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+        d.alloc_cap = 2;
+        d.allocation_deficient = false;
+        assert!(d.refresh_target(high_only, [true; 3]));
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: false });
+    }
+
+    #[test]
     fn simulcast_resume_obeys_congestion_and_layer_configuration() {
         let now = Instant::now();
         for (cap, configured, allow) in [
@@ -2754,7 +2783,8 @@ mod tests {
             assert!(d.refresh_source_target(active, [true; 3], true));
             assert_eq!(d.target, preference.min(allocation));
             assert!(d.wants_keyframe());
-            // Simulcast can latch onto the only available RID.
+            // Unconstrained simulcast can latch onto the only available RID.
+            d.alloc_cap = MAX_SPATIAL;
             assert!(d.refresh_source_target(active, [true; 3], false));
             assert_eq!(d.target, 2);
         }

@@ -661,6 +661,14 @@ fn actual_dual_codec(
     assert!(!engine.codec_receivers.contains_key(&sid));
     assert!(engine.up_by_mid.keys().all(|(tid, _)| *tid != pub_tid));
     assert_eq!(engine.stats().uptracks, 0);
+    // VP8/H264 may finish a decoder flush after the publication disappears.
+    // Only detached senders may survive until CloseWithFlush's one-second limit.
+    let deadline = negotiated + Duration::from_secs(7);
+    for (_, down) in engine.downs.iter() {
+        assert_eq!(down.up, crate::downtrack::DownTrack::DETACHED);
+        assert_eq!(down.close_deadline, Some(deadline));
+    }
+    engine.down_timers(deadline);
     assert_eq!(engine.stats().downtracks, 0);
     assert_eq!(engine.stats().subscribed_tracks, 0);
 }
