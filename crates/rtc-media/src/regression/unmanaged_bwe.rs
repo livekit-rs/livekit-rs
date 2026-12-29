@@ -351,10 +351,19 @@ fn controlled_consumer(native: bool, probe: bool) {
                 }
                 if !probing && tick >= 2600 {
                     // The same cluster can now emit on both video senders.
-                    feedback.service(rtc, true, now);
-                    let burst = rtc.direct_api().padding_status().unwrap();
-                    assert_eq!(burst.status, str0m::PaddingStatus::Active);
-                    engine.dirty.push(tid);
+                    let transport = engine.transports.get_mut(&tid).unwrap();
+                    let owner = transport.remote_feedback.replace(feedback).unwrap();
+                    let due = engine.next_probe_deadline().expect("active receiver probe");
+                    assert!(due <= now);
+                    let room_tick = engine.next_tick_at;
+                    engine.service_due_probes(now);
+                    assert_eq!(engine.next_tick_at, room_tick);
+                    assert!(engine.next_probe_deadline().is_some_and(|next| next > now));
+                    let transport = engine.transports.get_mut(&tid).unwrap();
+                    feedback = transport.remote_feedback.replace(owner).unwrap();
+                    let burst = transport.rtc.direct_api().padding_status().unwrap();
+                    assert_eq!(burst.status, str0m::PaddingStatus::Completed);
+                    assert_eq!(burst.sent_packets, 2);
                     probing = true;
                 } else if probing {
                     let status = rtc.direct_api().padding_status().unwrap();

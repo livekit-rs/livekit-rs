@@ -965,6 +965,38 @@ impl MediaEngine {
         self.run(now);
     }
 
+    /// Earliest pending packet emission for an active bandwidth probe.
+    pub fn next_probe_deadline(&self) -> Option<Instant> {
+        self.transports.values().filter(|t| t.rtc.is_alive()).flat_map(|t| {
+            [t.prober_deadline, t.remote_feedback.as_ref().and_then(|f| f.deadline())]
+        }).flatten().min()
+    }
+
+    /// A burst must not delay the allocator that can settle or cancel it.
+    pub fn allocator_ping_due(&self, now: Instant) -> bool {
+        self.transports.values().any(|t| {
+            t.has_bwe && t.sends_media() && t.usable()
+                && t.allocator_ping_at.is_some_and(|at| at <= now)
+        })
+    }
+
+    /// Keep probe output moving during long inbound batches without running
+    /// room-wide allocation, statistics, or signalling timers per packet.
+    pub fn service_due_probes(&mut self, now: Instant) {
+        self.prober_clock(now);
+        for t in self.transports.values() {
+            if t.rtc.is_alive()
+                && t.remote_feedback.as_ref().and_then(|f| f.deadline()).is_some_and(|at| at <= now)
+                && !self.dirty.contains(&t.id())
+            {
+                self.dirty.push(t.id());
+            }
+        }
+        if !self.dirty.is_empty() {
+            self.run(now);
+        }
+    }
+
     pub fn handle_timeout(&mut self, now: Instant) {
         self.bitrate_report_timers(now);
         self.poll_stream_trackers(now);

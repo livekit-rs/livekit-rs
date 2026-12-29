@@ -4351,7 +4351,10 @@ fn receiver_ping_wakes_idle_padding_only_when_due() {
     e.probe_ping(due - Duration::from_millis(1));
     assert!(e.dirty.is_empty());
     assert_eq!(probe_rate(&e), None);
+    assert!(!e.allocator_ping_due(due - Duration::from_millis(1)));
+    assert!(e.allocator_ping_due(due));
     e.probe_ping(due);
+    assert!(!e.allocator_ping_due(due));
     assert_eq!(probe_rate(&e), Some(720_000)); // 600 kbps plus 20% overage
     assert!(!e.downs.get(di).unwrap().last_grant.valid());
     assert!(e.dirty.contains(&tid));
