@@ -147,21 +147,31 @@ impl AllocTrack {
         if !self.cap().valid() {
             return LayerGrant::PAUSED;
         }
-        let Some(recovery) = self.recovery.filter(|_| current >= 0) else {
+        let Some(recovery) = self.recovery else {
             return optimal(self).0;
         };
-        let active = recovery.available[..=self.cap().spatial as usize]
-            .iter()
-            .rposition(|&seen| seen)
-            .or_else(|| {
-                if recovery.simulcast {
-                    recovery.available.iter().rposition(|&seen| seen)
-                } else {
-                    None
-                }
-            });
+        let spatial = if current < 0 {
+            // Go opportunisticAlloc can latch onto any published RID.
+            // The keyframe request still follows the subscriber preference.
+            let Some(highest) = recovery.highest_published.filter(|_| recovery.simulcast) else {
+                return optimal(self).0;
+            };
+            highest as i32
+        } else {
+            let active = recovery.available[..=self.cap().spatial as usize]
+                .iter()
+                .rposition(|&seen| seen)
+                .or_else(|| {
+                    if recovery.simulcast {
+                        recovery.available.iter().rposition(|&seen| seen)
+                    } else {
+                        None
+                    }
+                });
+            active.map_or(current, |layer| layer as i32)
+        };
         let target = LayerGrant {
-            spatial: active.map_or(current, |layer| layer as i32),
+            spatial,
             temporal: self.cap().temporal,
         };
         let price = optimal_at(&self.recovery_rates(), target).1;
@@ -564,6 +574,7 @@ pub(crate) struct RecoveryTarget {
     width: i32,
     measured: [[bool; 4]; 3],
     pub(crate) simulcast: bool,
+    pub(crate) highest_published: Option<usize>,
 }
 
 /// Forwarder.getDistanceToDesired uses tracker activity before the first
@@ -605,6 +616,7 @@ pub(crate) fn recovery_target(
         available,
         width: highest + 1,
         simulcast: false,
+        highest_published: measured.max(active),
         measured: rates.map(|row| row.map(|bps| bps != 0)),
     })
 }
@@ -1924,6 +1936,24 @@ mod tests {
             result.commit_dry_target(0, &camera, LayerGrant::PAUSED);
             assert_eq!(result.grant(0), expected);
             assert_eq!(result.video_bps, cost);
+        }
+    }
+
+    #[test]
+    fn optimal_first_simulcast_grant_prices_highest_published_rid_before_lock() {
+        for low in [0, 100] {
+            let mut camera = track(1, 0, B);
+            camera.bitrates = [[low, 0, 0, 0], [0; 4], [400, 500, 0, 0]];
+            let active = [low != 0, false, true];
+            camera.recovery = recovery_target(camera.cap(), Some(2), &camera.bitrates, active);
+            camera.recovery.as_mut().unwrap().simulcast = true;
+            camera.price_optimal_temporal();
+            let first = camera.optimal_grant(-1);
+            assert_eq!(first, LayerGrant { spatial: 2, temporal: 2 });
+            assert_eq!(camera.cost(first), 500);
+            assert_eq!(camera.recovery_rates()[2][2], 0);
+            let locked = camera.optimal_grant(2);
+            assert_eq!(locked.spatial, if low == 0 { 2 } else { 0 });
         }
     }
 

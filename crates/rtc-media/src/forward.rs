@@ -2989,6 +2989,13 @@ impl MediaEngine {
                         available,
                     ).map(|mut target| {
                         target.simulcast = u.is_simulcast();
+                        if target.simulcast {
+                            // A paused RID remains published until receiver replacement.
+                            let seen = u.stats.iter().enumerate().rposition(|(i, stat)| {
+                                stat.rid.is_some() && u.layer_tracker_configured(i)
+                            });
+                            target.highest_published = target.highest_published.max(seen);
+                        }
                         target
                     }),
                     bitrates: {
