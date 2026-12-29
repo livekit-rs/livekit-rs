@@ -95,6 +95,7 @@ pub(crate) struct UpTrack {
     /// `StreamTrackerManager.maxExpectedLayer`: raising it resets the newly
     /// expected trackers so their next packet makes them available at once.
     max_expected: i32,
+    quality_polled_at: Option<Instant>,
     /// Set once the packet trackers are fed (non-DD simulcast/single-stream video).
     /// Descriptor-driven sources keep their own availability path: fixed Go uses
     /// StreamTrackerDependencyDescriptor for them, not the packet tracker.
@@ -241,6 +242,7 @@ impl UpTrack {
             trackers: crate::stream_tracker::VIDEO.map(crate::stream_tracker::PacketTracker::new),
             frame_trackers: [None; 3],
             max_expected: layers::MAX_SPATIAL,
+            quality_polled_at: None,
             packet_tracked: false,
             tracker_counts: [None; 3],
             tracker_specs: None,
@@ -445,6 +447,7 @@ impl UpTrack {
     fn reset_cost_measurements(&mut self, now: Instant) {
         self.dd_bitrate_aggregated = false;
         self.max_seen_temporal = None;
+        self.update_layer_quality(now);
         self.reset_bitrate_epoch(now);
     }
 
@@ -1178,6 +1181,51 @@ impl UpTrack {
             }
         }
         self.max_expected = layer;
+        self.update_layer_quality(now);
+    }
+
+    // StreamTrackerManager.DistanceToDesired uses the highest active layer,
+    // ignoring stale rates from encodings that have stopped sending.
+    fn publisher_distance(&self, now: Instant) -> f64 {
+        let Some(highest) = self.max_seen_temporal else {
+            return 0.0;
+        };
+        let declared = self.layers.iter().map(|l| l.spatial_layer).max().unwrap_or(-1);
+        let expected = self.max_expected.min(declared);
+        if self.muted || expected < 0 {
+            return 0.0;
+        }
+        let Some(spatial) = (0..=layers::MAX_SPATIAL)
+            .rev()
+            .find(|&s| self.layer_available(s, now))
+        else {
+            // Missing all layers costs one temporal step beyond the base.
+            return f64::from(expected + 1);
+        };
+        // A newly active layer has no closed bitrate window yet.
+        let temporal = self.bitrate_observation().bitrates[spatial as usize]
+            .iter()
+            .rposition(|&rate| rate != 0)
+            .map_or(highest, |t| t as i32);
+        f64::from(expected - spatial) + f64::from(highest - temporal) / f64::from(highest + 1)
+    }
+
+    pub(crate) fn update_layer_quality(&mut self, now: Instant) {
+        if self.kind == TrackKind::Video && self.max_expected >= 0 {
+            self.quality_polled_at = Some(now);
+            self.scorer.add_layer_distance(self.publisher_distance(now), now);
+        }
+    }
+
+    pub(crate) fn poll_layer_quality(&mut self, now: Instant) {
+        // Packet, frame and DD trackers can change between bitrate reports.
+        if self.max_seen_temporal.is_some()
+            && self.quality_polled_at.is_none_or(|at| {
+                now.saturating_duration_since(at) >= Duration::from_millis(50)
+            })
+        {
+            self.update_layer_quality(now);
+        }
     }
 
     pub(crate) fn on_subscribed_codecs(
@@ -1333,6 +1381,7 @@ impl UpTrack {
         self.bitrate_started_at[layer] = Some(now);
         self.cost_completed_at[layer] = Some(now);
         self.observe_temporal_ceiling();
+        self.update_layer_quality(now);
     }
 
     pub(crate) fn next_bitrate_report(&self) -> Option<Instant> {
@@ -1382,6 +1431,7 @@ impl UpTrack {
         self.window_start = now;
         self.cost_completed_at = [Some(now); 3];
         self.observe_temporal_ceiling();
+        self.update_layer_quality(now);
     }
 
     // StreamTrackerManager.updateMaxTemporalLayerSeen uses measured cells,
@@ -1998,6 +2048,37 @@ mod svc_tests {
                 assert_eq!(rates, bytes.map(|n| n * 8));
             }
         }
+    }
+
+    #[test]
+    fn publisher_quality_tracks_active_layers_and_temporal_recovery() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.max_seen_temporal = Some(2);
+        up.observe_frame(0, None, now);
+        assert_eq!(up.publisher_distance(now), 0.0);
+        up.sdp_rids = vec!["q".into(), "h".into(), "f".into()];
+        up.rebuild_layers(now);
+        up.max_seen_temporal = Some(2);
+        up.observe_frame(0, None, now);
+        up.stats[2].bitrate_bps_t = [100, 200, 300, 0];
+        assert_eq!(up.publisher_distance(now), 2.0);
+        up.observe_frame(2, None, now);
+        up.stats[2].bitrate_bps_t = [100, 0, 0, 0];
+        up.update_layer_quality(now);
+        assert_eq!(up.publisher_distance(now), 2.0 / 3.0);
+        let end = now + Duration::from_secs(1);
+        up.scorer.add_sample(100, None, end);
+        assert!((up.scorer.update(end) - (100.0 - 0.8 * 35.0 * 2.0 / 3.0)).abs() < 1e-6);
+        up.stats[2].bitrate_bps_t = [100, 200, 300, 0];
+        up.observe_frame(2, None, end);
+        assert_eq!(up.publisher_distance(end), 0.0);
+        let dry = end + Duration::from_secs(30);
+        assert_eq!(up.publisher_distance(dry), 3.0);
+        up.set_expected_at(0, dry);
+        assert_eq!(up.publisher_distance(dry), 1.0);
+        up.set_expected_at(-1, dry);
+        assert_eq!(up.publisher_distance(dry), 0.0);
     }
 
     #[test]

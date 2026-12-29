@@ -479,6 +479,7 @@ impl MediaEngine {
             up.reset_stream_trackers();
             up.set_dd_bitrate_muted(muted, now);
             up.scorer.set_muted(muted, now);
+            up.update_layer_quality(now);
             if let Some(dynacast) = up.dynacast.as_mut() {
                 dynacast.set_muted(muted);
             }
@@ -1833,6 +1834,7 @@ impl MediaEngine {
             ups, transports, ..
         } = self;
         for (_, up) in ups.iter_mut() {
+            up.poll_layer_quality(now);
             if !up.wants_packet_tracking(now) {
                 continue;
             }
