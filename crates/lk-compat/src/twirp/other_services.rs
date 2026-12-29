@@ -36,18 +36,43 @@ macro_rules! typed_methods {
     };
 }
 
-typed_methods!(EGRESS_METHODS, decode_egress, {
-    "StartEgress" => StartEgressRequest,
-    "UpdateLayout" => UpdateLayoutRequest,
-    "UpdateStream" => UpdateStreamRequest,
-    "ListEgress" => ListEgressRequest,
-    "StopEgress" => StopEgressRequest,
-    "StartRoomCompositeEgress" => RoomCompositeEgressRequest,
-    "StartWebEgress" => WebEgressRequest,
-    "StartParticipantEgress" => ParticipantEgressRequest,
-    "StartTrackCompositeEgress" => TrackCompositeEgressRequest,
-    "StartTrackEgress" => TrackEgressRequest,
-});
+/// Only retain type labels across the worker await. Never retain request
+/// URLs, output credentials or webhook secrets in the response trace.
+#[derive(Default)]
+pub(super) struct EgressTypes {
+    pub source: Option<&'static str>,
+    pub output: Option<&'static str>,
+}
+
+macro_rules! egress_methods {
+    ($($method:literal => $request:ident $(, $classify:ident)?);+ $(;)?) => {
+        pub const EGRESS_METHODS: &[&str] = &[$($method),+];
+        fn decode_egress(method: &str, codec: Codec, body: &[u8]) -> Result<EgressTypes, TwirpError> {
+            match method {
+                $($method => {
+                    let _request: pb::$request = decode(codec, body)?;
+                    Ok(egress_methods!(@types _request $(, $classify)?))
+                }),+
+                _ => Err(TwirpError::new(super::error::Code::BadRoute, "no handler for method")),
+            }
+        }
+    };
+    (@types $req:ident) => { EgressTypes::default() };
+    (@types $req:ident, $name:ident) => { egress::$name(&$req) };
+}
+
+egress_methods! {
+    "StartEgress" => StartEgressRequest, v2_types;
+    "UpdateLayout" => UpdateLayoutRequest;
+    "UpdateStream" => UpdateStreamRequest;
+    "ListEgress" => ListEgressRequest;
+    "StopEgress" => StopEgressRequest;
+    "StartRoomCompositeEgress" => RoomCompositeEgressRequest, room_types;
+    "StartWebEgress" => WebEgressRequest, web_types;
+    "StartParticipantEgress" => ParticipantEgressRequest, participant_types;
+    "StartTrackCompositeEgress" => TrackCompositeEgressRequest, composite_types;
+    "StartTrackEgress" => TrackEgressRequest, track_types;
+}
 
 typed_methods!(INGRESS_METHODS, decode_ingress, {
     "CreateIngress" => CreateIngressRequest,
@@ -109,21 +134,21 @@ pub async fn egress_with_deadline(
     body: &[u8],
     deadline: Option<std::time::Instant>,
 ) -> Result<Response, TwirpError> {
-    routed_egress(state, None, auth, method, codec, body, deadline).await
+    routed_egress(state, &mut super::Trace::default(), auth, method, codec, body, deadline).await
 }
 
 pub(super) async fn routed_egress(
     state: &crate::state::AppState,
-    egress_id: Option<&str>,
+    trace: &mut super::Trace,
     auth: Auth<'_>,
     method: &str,
     codec: Codec,
     body: &[u8],
     deadline: Option<std::time::Instant>,
 ) -> Result<Response, TwirpError> {
-    decode_egress(method, codec, body)?;
+    trace.egress_types = decode_egress(method, codec, body)?;
     ensure_record(auth)?;
-    egress::call(state, egress_id, auth, method, codec, body, deadline).await
+    egress::call(state, trace.egress_id.as_deref(), auth, method, codec, body, deadline).await
 }
 
 #[cfg(test)]
@@ -971,5 +996,22 @@ mod http_integration_tests {
         }
         state.manager().close_all().await;
         net.shutdown();
+    }
+}
+
+#[test]
+fn egress_trace_distinguishes_v2_outputs_from_legacy_categories() {
+    for (method, body, source, output) in [
+        ("StartEgress", r#"{"media":{},"outputs":[{"file":{}},{"file":{}}]}"#, Some("media"), Some("multiple")),
+        ("StartEgress", "{}", Some("unknown"), Some("unknown")),
+        ("StartRoomCompositeEgress", r#"{"stream":{},"fileOutputs":[{},{}]}"#, None, Some("file")),
+        ("StartWebEgress", r#"{"segments":{}}"#, None, Some("segments")),
+        ("StartParticipantEgress", r#"{"segmentOutputs":[{}],"imageOutputs":[{}]}"#, None, Some("multiple")),
+        ("StartTrackEgress", r#"{"websocketUrl":"wss://example.invalid"}"#, None, Some("*livekit.TrackEgressRequest_WebsocketUrl")),
+        ("StartTrackEgress", "{}", None, None),
+        ("ListEgress", "{}", None, None),
+    ] {
+        let fields = decode_egress(method, Codec::Json, body.as_bytes()).unwrap();
+        assert_eq!((fields.source, fields.output), (source, output), "{method}");
     }
 }

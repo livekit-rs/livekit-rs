@@ -133,7 +133,13 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     };
     if !trace.guard_rejected {
         if let Some(id) = trace.egress_id.as_deref() {
-            tracing::info!(egressID = id, method = trace.method().unwrap_or_default(), status, code = %code, "Twirp egress start");
+            tracing::info!(
+                egressID = id,
+                method = trace.method().unwrap_or_default(),
+                sourceType = trace.egress_types.source,
+                outputType = trace.egress_types.output,
+                status, code = %code, "Twirp egress start"
+            );
         }
         state.twirp_stats.record(
             service.metric_name(),
@@ -169,6 +175,7 @@ struct Trace {
     /// Set once routing reached the per-method Content-Type switch.
     routed_method: Option<String>,
     egress_id: Option<String>,
+    egress_types: other_services::EgressTypes,
     /// Set for a body the decode-budget preflight refused: no Twirp interceptor ran, so the request is
     /// absent from the twirp metrics.
     guard_rejected: bool,
@@ -336,7 +343,7 @@ async fn serve(
             Service::Egress => {
                 Box::pin(other_services::routed_egress(
                     state,
-                    trace.egress_id.as_deref(),
+                    trace,
                     auth.as_deref(),
                     &rpc,
                     codec,
