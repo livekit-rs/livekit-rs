@@ -801,8 +801,15 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
                     })
                     .collect();
             }
+            // LiveKit answers with all send RIDs active, including paused
+            // encodings and alternatives. Dynacast restores demand afterward.
+            let layers = match initial.first() {
+                Some(("f", _)) => "send h,f",
+                _ if initial.len() == 2 => "send ~h;~f",
+                _ => "send h;f",
+            };
             sdp.replace("a=rid:q ", "a=rid:h ")
-                .replace("send q;f", "send h;f")
+                .replace("send q;f", layers)
         },
     );
     let answer = events

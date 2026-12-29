@@ -707,6 +707,30 @@ impl MediaLine {
         None
     }
 
+    /// LiveKit's Pion receiver answers each offered send RID in declaration
+    /// order, including alternatives. SetIgnoreRidPauseForRecv leaves pausing
+    /// to the subscribed-quality update that follows the answer.
+    pub(crate) fn publisher_simulcast(&self) -> Option<Simulcast> {
+        let mut send = Vec::new();
+        for attr in &self.attrs {
+            if let MediaAttribute::Rid { id, direction: "send", .. } = attr {
+                send.push(SimulcastLayer {
+                    restriction_id: RestrictionId::new_active(id.0.clone()),
+                    attributes: None,
+                });
+            }
+        }
+        let recv = self.simulcast().map_or_else(|| SimulcastGroups(vec![]), |s| s.recv);
+        if send.is_empty() && recv.is_empty() {
+            return None;
+        }
+        Some(Simulcast {
+            send: SimulcastGroups(send),
+            recv,
+            is_munged: false,
+        })
+    }
+
     pub fn ssrc_info(&self) -> Vec<SsrcInfo> {
         let mut v = vec![];
 

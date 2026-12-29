@@ -1177,6 +1177,7 @@ fn sync_medias<'a>(
                         &session.exts,
                         &mut session.streams,
                         bundle_mids,
+                        is_offer,
                     );
 
                     continue;
@@ -1259,6 +1260,7 @@ fn add_new_lines(
                 &session.exts,
                 &mut session.streams,
                 bundle_mids,
+                is_offer,
             );
 
             session.add_media(media);
@@ -1318,6 +1320,7 @@ fn update_media(
     exts: &ExtensionMap,
     streams: &mut Streams,
     bundle_mids: Option<&[Mid]>,
+    is_offer: bool,
 ) {
     // If the m-line has port=0, it could mean:
     // 1. The m-line is rejected (not in BUNDLE group)
@@ -1448,7 +1451,12 @@ fn update_media(
     // Simulcast configuration. This applies to both directions: every later SDP for the
     // m-line is generated from the Media, and must repeat the negotiated a=rid and
     // a=simulcast lines (RFC 8829 5.2.2, RFC 8853 5.3.4).
-    if let Some(s) = m.simulcast() {
+    let simulcast = if is_offer && media.remote_created() && new_dir.is_receiving() {
+        m.publisher_simulcast()
+    } else {
+        m.simulcast()
+    };
+    if let Some(s) = simulcast {
         if s.is_munged {
             warn!("Not supporting simulcast via munging SDP");
         } else if media.simulcast().is_none() {
