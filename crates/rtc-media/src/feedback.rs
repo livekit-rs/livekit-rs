@@ -72,6 +72,19 @@ pub(crate) struct MediaDemand {
     pub recovery: Option<crate::allocator::RecoveryTarget>,
 }
 
+impl MediaDemand {
+    fn track(&self) -> crate::allocator::AllocTrack {
+        crate::allocator::AllocTrack {
+            priority: self.priority,
+            max_spatial: self.desired.spatial,
+            max_temporal: self.desired.temporal,
+            recovery: self.recovery,
+            bitrates: self.rates,
+            exempt: self.exempt,
+        }
+    }
+}
+
 /// Both BWE owners retain the probed cell until congestion or an override.
 /// Only the winning track advances and only a real advance resets BWE.
 pub(crate) fn media_grants(
@@ -93,12 +106,16 @@ pub(crate) fn media_grants(
             continue;
         }
         if let Some(target) = targets.get_mut(&d.mid) {
-            // The remembered boost target cannot survive a subscriber that asked
-            // for less; `min` is per axis of the layer, not an ordering.
-            *target = crate::allocator::LayerGrant {
-                spatial: target.spatial.min(d.desired.spatial),
-                temporal: target.temporal.min(d.desired.temporal),
-            };
+            // Go ProvisionalAllocateGetCooperativeTransition compares whole
+            // layers. A spatial downgrade can raise the temporal index.
+            let (maximum, cost) = crate::allocator::optimal(&d.track());
+            if cost == 0 {
+                targets.remove(&d.mid);
+                continue;
+            }
+            if target.above(maximum) {
+                *target = maximum;
+            }
             // Adopt the whole remembered layer pair, never one axis at a time: a
             // grant mixed from two layers is a cell the source was never probed at.
             if target.valid()
@@ -117,14 +134,7 @@ pub(crate) fn media_grants(
         .zip(&result)
         .enumerate()
         .filter_map(|(index, (d, grant))| {
-            let track = crate::allocator::AllocTrack {
-                priority: d.priority,
-                max_spatial: d.desired.spatial,
-                max_temporal: d.desired.temporal,
-                recovery: d.recovery,
-                bitrates: d.rates,
-                exempt: d.exempt,
-            };
+            let track = d.track();
             if !crate::allocator::is_deficient(&track, *grant) {
                 return None;
             }
@@ -912,6 +922,29 @@ mod tests {
             "the same formula reaches the top layer in one step once the allocation is non-zero \
              - reproducing the sealed Go goal of 2.04 Mbps, so the fix belongs upstream of here"
         );
+    }
+
+    #[test]
+    fn media_grant_downgrade_uses_highest_measured_pair() {
+        use crate::allocator::LayerGrant;
+        let mid = Mid::new();
+        let old = LayerGrant { spatial: 2, temporal: 0 };
+        let mut targets = HashMap::from([(mid, old)]);
+        let mut demand = MediaDemand {
+            mid,
+            desired: LayerGrant { spatial: 1, temporal: 2 },
+            priority: 1,
+            exempt: false,
+            recovery: None,
+            rates: [[100, 0, 0, 0], [200, 300, 0, 0], [500, 0, 0, 0]],
+        };
+        let base = [LayerGrant { spatial: 0, temporal: 0 }];
+        let (grants, boosted) = media_grants(&mut targets, &[demand], &base, false, false);
+        assert_eq!(grants[0], LayerGrant { spatial: 1, temporal: 1 });
+        assert!(!boosted);
+        demand.rates = [[0; 4]; 3];
+        media_grants(&mut targets, &[demand], &base, false, false);
+        assert!(targets.is_empty());
     }
 
     #[test]

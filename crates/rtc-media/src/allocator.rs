@@ -171,7 +171,7 @@ pub(crate) fn warning_hold(
 /// Bitrate of the highest measured cell within the subscribed layer, as Go's
 /// `getOptimalBandwidthNeeded` (forwarder.go:2524-2545) walks it: spatial first,
 /// temporal within it.
-fn optimal(t: &AllocTrack) -> (LayerGrant, u64) {
+pub(crate) fn optimal(t: &AllocTrack) -> (LayerGrant, u64) {
     let cap = t.cap();
     for spatial in (0..=cap.spatial).rev() {
         for temporal in (0..=cap.temporal).rev() {
