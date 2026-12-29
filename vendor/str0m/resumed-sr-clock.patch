@@ -1,0 +1,80 @@
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -1671,13 +1671,13 @@
+         input: MediaTime,
+         output: MediaTime,
+         report: Option<(SenderInfo, Instant)>,
+     ) {
+-        self.publisher_paused = false;
++        let resumed = std::mem::take(&mut self.publisher_paused);
+         let offset = (output.numer() as u32).wrapping_sub(input.numer() as u32);
+         if let Some((old, previous, rate, _)) = self.publisher_clock {
+             if old == ssrc && rate == output.frequency() {
+-                if previous == offset {
++                if previous == offset && !resumed {
+                     return;
+                 }
+                 // Keep the old SR paired with its original offset until a
+                 // post-resume report reaches the new input timestamp.
+@@ -1686,9 +1686,12 @@
+             }
+         }
+         self.publisher_clock_required = true;
+         self.publisher_clock = Some((ssrc, offset, output.frequency(), input.numer() as u32));
+-        if let Some((sr, at)) = report {
++        // SetRefSenderReport validates the offset at report arrival. A
++        // cached SR received with no active layer cannot establish a new
++        // mapping, even when its clock is ahead of the first resumed RTP.
++        if !resumed && let Some((sr, at)) = report {
+             self.update_publisher_report(sr, at);
+         }
+     }
+
+@@ -1696,11 +1699,17 @@
+     pub fn update_publisher_report(&mut self, sr: SenderInfo, at: Instant) {
+         if let Some((ssrc, offset, _, start)) = &mut self.publisher_clock
+             && *sr.ssrc == *ssrc
+             && sr.has_ntp_timestamp()
+-            && (sr.rtp_time.numer() as u32).wrapping_sub(*start) as i32 >= 0
+             && self.publisher_report.is_none_or(|(old, _, _)| !sr.is_older_than(&old))
+         {
++            if self.publisher_paused {
++                self.publisher_report = None;
++                return;
++            }
++            if ((sr.rtp_time.numer() as u32).wrapping_sub(*start) as i32) < 0 {
++                return;
++            }
+             *start = sr.rtp_time.numer() as u32;
+             self.publisher_report = Some((sr, at, *offset));
+         }
+     }
+@@ -3454,12 +3463,27 @@
+         assert!(stream.reportable(true));
+         assert_eq!(stream.sender_info(at).rtp_time, MediaTime::from_90khz(420));
+         stream.pause_publisher_clock();
+         stream.rr_rtt.padding(2);
+-        stream.update_publisher_report(fresh, at);
+         assert!(!stream.reportable(true));
++        // Without an intervening SR, the previous mapping is still valid.
+         stream.set_publisher_clock(9, MediaTime::from_90khz(30), MediaTime::from_90khz(430), None);
+         assert!(stream.reportable(true));
++
++        stream.pause_publisher_clock();
++        let paused = SenderInfo { rtp_time: MediaTime::from_90khz(50), ..fresh };
++        stream.update_publisher_report(paused, at);
++        stream.set_publisher_clock(
++            9,
++            MediaTime::from_90khz(40),
++            MediaTime::from_90khz(440),
++            Some((paused, at)),
++        );
++        assert!(!stream.reportable(true));
++        let resumed = SenderInfo { rtp_time: MediaTime::from_90khz(60), ..fresh };
++        stream.update_publisher_report(resumed, at);
++        assert!(stream.reportable(true));
++        assert_eq!(stream.sender_info(at).rtp_time, MediaTime::from_90khz(460));
+     }
+
+     #[test]
+     fn sender_report_uses_supplied_intervals() {
