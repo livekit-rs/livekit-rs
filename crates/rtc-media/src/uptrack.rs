@@ -530,6 +530,17 @@ impl UpTrack {
         }
     }
 
+    pub(crate) fn observe_repair(&mut self, primary: u32, repair: u32, rid: &str) -> bool {
+        let Some(layer) = self.layers.iter_mut().find(|l| l.ssrc == primary) else {
+            return false;
+        };
+        if !layer.bind_repair(primary, repair, rid) {
+            return false;
+        }
+        self.remember_receiver_layers();
+        true
+    }
+
     /// Bind the observed RTP SSRC/RTX to its spatial layer, first-SSRC-wins like
     /// upstream `MediaTrackReceiver.SetLayerSsrcsForRid`: a layer already bound to
     /// a nonzero SSRC is never overridden. Returns true when a binding changed so

@@ -456,6 +456,19 @@ pub struct VideoLayer {
     pub repair_ssrc: u32,
 }
 
+impl VideoLayer {
+    /// A late RTX mapping may fill a missing repair SSRC, never rebind a layer.
+    pub fn bind_repair(&mut self, primary: u32, repair: u32, rid: &str) -> bool {
+        if primary == 0 || repair == 0 || rid.is_empty() || self.ssrc != primary
+            || self.repair_ssrc != 0 || (!self.rid.is_empty() && self.rid != rid)
+        {
+            return false;
+        }
+        self.repair_ssrc = repair;
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EncryptionType {
     #[default]

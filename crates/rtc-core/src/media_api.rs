@@ -431,6 +431,13 @@ pub enum MediaEvent {
         mime_type: String,
         layers: Vec<VideoLayer>,
     },
+    /// A receiver learned its repair stream after publication.
+    LayerRepairBound {
+        track_sid: TrackSid,
+        primary: u32,
+        repair: u32,
+        rid: String,
+    },
     /// Remote side stopped a published m-line (client unpublish via SDP).
     RemoteMediaStopped {
         participant: ParticipantSid,

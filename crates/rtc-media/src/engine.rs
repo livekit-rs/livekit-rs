@@ -1720,6 +1720,29 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&tid).filter(|t| t.receives_media()) else {
             return;
         };
+        // Chromium can announce the repair RID on authenticated padding
+        // well after the primary stream was registered.
+        if let (Some(mid), Some(rid)) = (header.ext_vals.mid, header.ext_vals.rid_repair)
+            && header.ext_vals.rid.is_none()
+            && let Some(stream) = t.rtc.direct_api().stream_rx_by_mid(mid, Some(rid))
+            && stream.rtx() == Some(header.ssrc)
+        {
+            let primary = *stream.ssrc();
+            let repair = *header.ssrc;
+            if let Some(up) = self.up_by_mid.get(&(tid, mid))
+                .and_then(|ui| self.ups.get_mut(*ui))
+                .filter(|up| !up.stopped_reported)
+                && up.observe_repair(primary, repair, &rid)
+            {
+                self.events.push(MediaEvent::LayerRepairBound {
+                    track_sid: up.sid.clone(),
+                    primary,
+                    repair,
+                    rid: rid.to_string(),
+                });
+            }
+            return;
+        }
         let receiver = {
             let mut direct = t.rtc.direct_api();
             direct.stream_rx(&header.ssrc).map(|stream| {

@@ -296,6 +296,24 @@ impl Room {
                 self.publication_observed(&participant, &track_sid, now);
             }
             MediaEvent::RemoteMediaAdded(media) => self.remote_media_added(media, now),
+            MediaEvent::LayerRepairBound { track_sid, primary, repair, rid } => {
+                // MediaTrackReceiver.setLayerRtxInfo updates both views internally.
+                // Do not bump the participant version or signal a new publication.
+                if let Some(track) = self.track_owner.get(&track_sid)
+                    .and_then(|owner| self.participants.get_mut(owner))
+                    .and_then(|p| p.published_mut(&track_sid))
+                {
+                    if let Some(layer) = track.codecs.iter_mut()
+                        .flat_map(|codec| &mut codec.layers)
+                        .find(|layer| layer.ssrc == primary)
+                    {
+                        layer.bind_repair(primary, repair, &rid);
+                    }
+                    if let Some(layer) = track.layers.iter_mut().find(|layer| layer.ssrc == primary) {
+                        layer.bind_repair(primary, repair, &rid);
+                    }
+                }
+            }
             MediaEvent::TrackMediaStarted {
                 track_sid,
                 mime_type,
