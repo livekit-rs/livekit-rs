@@ -2854,6 +2854,9 @@ impl MediaEngine {
                 }
                 _ => return,
             };
+            // Go observes REMB when the allocator drains its event queue.
+            // Keep packet arrival time for the underlying RTP/RTCP processing.
+            let now = self.receiver_estimate_clock.map_or(now, |clock| clock());
             let usage = feedback_video_usage(t, &self.downs, &self.ups, now);
             let Some(remote) = &mut t.remote_feedback else { return };
             t.estimate_bps = Some(estimate.as_u64());

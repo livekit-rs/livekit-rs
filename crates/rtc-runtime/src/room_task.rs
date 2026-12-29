@@ -390,7 +390,8 @@ impl RoomTask {
             sif_trailer: room.sif_trailer().to_vec(),
         };
         let engine = MediaEngine::new(engine_cfg, Box::new(NetOut(net.sender())), now)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .with_receiver_estimate_clock(|| tokio::time::Instant::now().into_std());
         let (packet_tx, packets) = mpsc::channel(ROOM_PACKET_QUEUE);
         Ok(RoomTask {
             owner_lifecycle: None,

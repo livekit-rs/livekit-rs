@@ -582,6 +582,33 @@ fn controlled_consumer(native: bool, probe: bool) {
                 assert!(camera.header.ext_vals.abs_send_time.is_some());
             }
         }
+        if !native && !probe && !disable {
+            // Three queued reports arrive outside one observation window but
+            // are dispatched together, forming a single downward trend.
+            let mut config = rtc_core::config::CongestionControl::default();
+            let trend = &mut config.remote_bwe.channel_observer_non_probe.estimate;
+            trend.required_samples = 3;
+            trend.required_samples_min = 3;
+            trend.collapse_threshold = rtc_core::config::PolicyDuration::ZERO;
+            trend.validity_window = rtc_core::config::PolicyDuration::from_secs(1);
+            let mut feedback = crate::feedback::Feedback::new(&config, start);
+            feedback.update_tracks(vec![share_mid], 500_000);
+            engine.transports.get_mut(&tid).unwrap().remote_feedback = Some(feedback);
+            engine = engine.with_receiver_estimate_clock(Instant::now);
+            for (age, value) in [(2400, 300_000), (1200, 200_000), (0, 100_000)] {
+                engine.on_bwe(
+                    tid,
+                    str0m::bwe::BweKind::ReceiverEstimate {
+                        estimate: str0m::bwe::Bitrate::bps(value),
+                        ssrcs: vec![*share_ssrc],
+                    },
+                    start - Duration::from_millis(age),
+                );
+            }
+            let transport = &engine.transports[&tid];
+            assert_eq!(transport.estimate_bps, Some(100_000));
+            assert_eq!(transport.remote_feedback.as_ref().unwrap().capacity(), 100_000);
+        }
         engine.handle_command(
             rtc_core::media_api::MediaCommand::CloseTransport(tid),
             start + Duration::from_secs(2),
