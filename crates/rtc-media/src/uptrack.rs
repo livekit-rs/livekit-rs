@@ -475,6 +475,15 @@ impl UpTrack {
         self.rebuild_layers(now);
     }
 
+    fn reset_video_source(&mut self) {
+        self.svc = false;
+        self.av1 = Default::default();
+        self.svc_base_rate = Default::default();
+        self.av1_packets = Default::default();
+        self.dd_source = Default::default();
+        self.av1_packet_t0_time = None;
+    }
+
     pub(crate) fn rebind_source(
         &mut self,
         transport: TransportId,
@@ -484,7 +493,14 @@ impl UpTrack {
         spec: PublishedTrackSpec,
         now: Instant,
     ) {
-        if self.transport != transport || self.mid != mid || self.sdp_rids != rids {
+        let new_receiver = self.transport != transport || self.mid != mid;
+        if new_receiver {
+            // The ingress counters and DD structures belong to the old RTP
+            // receiver even when the publication SID and codec are unchanged.
+            self.ingress_packets.clear();
+            self.reset_video_source();
+        }
+        if new_receiver || self.sdp_rids != rids {
             self.seeders = Default::default();
             self.one_dd = Default::default();
             self.media_sizes = Default::default();
@@ -518,13 +534,8 @@ impl UpTrack {
             self.reset_cost_measurements(now);
             self.mime = mime.to_string();
             self.media_sizes = Default::default();
-            self.svc = false;
-            self.av1 = Default::default();
-            self.svc_base_rate = Default::default();
-            self.av1_packets = Default::default();
-            self.dd_source = Default::default();
+            self.reset_video_source();
             self.one_dd = Default::default();
-            self.av1_packet_t0_time = None;
             self.source_rates = Default::default();
             self.scorer.set_mime(mime);
             if let Some(d) = &mut self.dynacast {
@@ -2353,6 +2364,8 @@ mod svc_tests {
         );
         assert_eq!(up.sid, sid);
         let before_transport = up.bitrate_observation().generation;
+        up.ingress_delta(None, 900);
+        up.svc = true;
         up.rebind_source(
             TransportId::next(),
             up.mid,
@@ -2362,6 +2375,8 @@ mod svc_tests {
             now + Duration::from_millis(2300),
         );
         assert_ne!(up.bitrate_observation().generation, before_transport);
+        assert_eq!(up.ingress_delta(None, 4), 4);
+        assert!(!up.svc);
     }
 
     /// A retained chain describes the source that sent it, so it may not outlive that source.

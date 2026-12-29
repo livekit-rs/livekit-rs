@@ -2110,6 +2110,10 @@ impl MediaEngine {
                     for di in &u.subscribers {
                         if let Some(down) = self.downs.get_mut(*di) {
                             down.restart_receiver();
+                            down.av1 = Default::default();
+                            down.av1_packet_selector.restart();
+                            down.av1_packet_sequences = Default::default();
+                            down.dd_fallback = Default::default();
                             crate::receiver_traffic::flush_receiver_history(&mut self.transports, down);
                         }
                     }
