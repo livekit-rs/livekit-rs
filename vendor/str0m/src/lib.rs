@@ -1466,6 +1466,11 @@ impl Rtc {
         }
     }
 
+    /// Use per-packet publisher NACK deadlines and XR RTT on newly declared streams.
+    pub fn enable_publisher_nack_timing(&mut self) {
+        self.session.streams.publisher_nack = true;
+    }
+
     /// Reply to the first XR reference time on the matching downtrack immediately.
     /// Disabled by default so ordinary peers retain batched DLRR replies.
     pub fn set_downtrack_dlrr(&mut self, enabled: bool) {

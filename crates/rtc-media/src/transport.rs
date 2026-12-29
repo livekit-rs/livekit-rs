@@ -387,6 +387,7 @@ impl Transport {
         rtc.set_receiver_report_rtt_enabled(true);
         rtc.set_require_fir_media_ssrc(true);
         rtc.set_downtrack_dlrr(true);
+        rtc.enable_publisher_nack_timing();
         Self {
             spec,
             recovery_epoch: 0,

@@ -75,6 +75,7 @@ pub struct StreamRx {
     ///
     /// Set on first ever packet.
     register: Option<ReceiverRegister>,
+    publisher_nack: Option<super::publisher_nack::Queue>,
 
     /// Register of received packets for RTX.
     ///
@@ -199,6 +200,7 @@ impl StreamRx {
             sender_info: None,
             reset_roc: None,
             register: None,
+            publisher_nack: None,
             register_rtx: None,
             red_recent: VecDeque::new(),
             last_time: None,
@@ -569,6 +571,9 @@ impl StreamRx {
     pub(crate) fn mark_red_recovered(&mut self, seq_no: SeqNo, time: u64) {
         if let Some(register) = &mut self.register {
             register.mark_recovered(seq_no);
+            if let Some(queue) = &mut self.publisher_nack {
+                queue.remove(*seq_no as u16);
+            }
         }
         self.remember_recent(seq_no, time);
     }
@@ -610,6 +615,9 @@ impl StreamRx {
 
         let is_new_packet = register.update(seq_no, now, header.timestamp, clock_rate.get());
         let hole_fill = register.filled_hole();
+        if !is_repair && let Some(queue) = &mut self.publisher_nack {
+            queue.received(*seq_no, now);
+        }
 
         // Get the previous time for comparison
         let previous_time = self.last_time.map(|t| t.numer());
@@ -898,8 +906,33 @@ impl StreamRx {
         !self.suppress_nack
     }
 
+    pub(crate) fn with_publisher_nack(mut self, enabled: bool) -> Self {
+        self.publisher_nack = enabled.then(Default::default);
+        self
+    }
+
+    fn reset_publisher_nack(&mut self) {
+        if let Some(queue) = &mut self.publisher_nack {
+            *queue = Default::default();
+        }
+    }
+
+    pub(crate) fn publisher_nack_at(&self) -> Option<Instant> {
+        self.publisher_nack.as_ref()?.deadline()
+    }
+
+    pub(crate) fn publisher_xr(&mut self, now: Instant, blocks: &[ReportBlock]) {
+        let compact = (now.to_system_time().as_ntp_64() >> 16) as u32;
+        if let Some(queue) = &mut self.publisher_nack
+            && let Some(rtt) = queue.report(blocks, compact)
+        {
+            self.stats.rtt = Some(rtt);
+        }
+    }
+
     pub(crate) fn maybe_create_nack(
         &mut self,
+        now: Instant,
         sender_ssrc: Ssrc,
         feedback: &mut VecDeque<Rtcp>,
     ) -> Option<()> {
@@ -907,9 +940,7 @@ impl StreamRx {
             return None;
         }
 
-        let nacks = self.register.as_mut().and_then(|r| r.nack_report())?;
-
-        for mut nack in nacks {
+        let mut emit = |mut nack: crate::rtp_::Nack| {
             nack.sender_ssrc = sender_ssrc;
             nack.ssrc = self.ssrc;
 
@@ -922,6 +953,17 @@ impl StreamRx {
             self.stats.nacks = self.stats.nacks.saturating_add(count);
             self.receive_traffic.nack(count);
             feedback.push_back(Rtcp::Nack(nack));
+        };
+        if let Some(queue) = &mut self.publisher_nack {
+            let pairs = queue.pairs(now);
+            if pairs.is_empty() {
+                return None;
+            }
+            for reports in ReportList::lists_from_iter(pairs) {
+                emit(crate::rtp_::Nack { sender_ssrc, ssrc: self.ssrc, reports });
+            }
+        } else {
+            self.register.as_mut().and_then(|r| r.nack_report())?.for_each(emit);
         }
 
         Some(())
@@ -977,6 +1019,7 @@ impl StreamRx {
     pub(crate) fn reset_detected_source(&mut self) {
         // Keep an empty register object: constructing it from the crypto ROC
         // watermark would mark the very restart packet already received.
+        self.reset_publisher_nack();
         self.register = Some(ReceiverRegister::new(None));
         self.admitted_timestamp = None;
         self.red_recent.clear();
@@ -1014,6 +1057,7 @@ impl StreamRx {
         // Remember which was the previous in case a stray packet turns up
         // so do we don't go "backwards".
         self.previous_ssrc = Some(self.ssrc);
+        self.reset_publisher_nack();
         self.ssrc = ssrc;
         self.restart_receive_traffic();
 
@@ -1067,6 +1111,7 @@ impl StreamRx {
     /// > initial value is provided by out of band signaling such as key
     /// > management).
     pub fn reset_roc(&mut self, roc: u64) {
+        self.reset_publisher_nack();
         self.register = None;
         self.register_rtx = None;
         self.red_recent.clear();

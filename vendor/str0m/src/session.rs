@@ -1663,6 +1663,17 @@ impl Session {
         } else {
             Rtcp::read_packet(&unprotected, &mut self.feedback_rx);
         }
+        // MediaTrack routes DLRR by the publisher's XR sender SSRC.
+        // The inner SSRC identifies the reporter, not the published track.
+        if self.streams.publisher_nack {
+            for packet in &self.feedback_rx {
+                if let Rtcp::ExtendedReport(xr) = packet
+                    && let Some(stream) = self.streams.stream_rx(&xr.ssrc)
+                {
+                    stream.publisher_xr(now, &xr.blocks);
+                }
+            }
+        }
         let mut need_configure_pacer = false;
 
         if let Some(raw_packets) = &mut self.raw_packets {
@@ -1754,6 +1765,9 @@ impl Session {
                 continue;
             }
 
+            if self.streams.publisher_nack && matches!(fb, RtcpFb::DlrrItem(_)) {
+                continue;
+            }
             if fb.is_for_rx() {
                 let Some(stream) = self.streams.stream_rx(&fb.ssrc()) else {
                     continue;
@@ -2501,6 +2515,9 @@ impl Session {
     }
 
     fn nack_at(&mut self) -> Option<Instant> {
+        if self.streams.publisher_nack {
+            return self.streams.publisher_nack_at(&self.medias);
+        }
         if !self.streams.any_nack_enabled() {
             return None;
         }
@@ -4436,6 +4453,39 @@ mod tests {
         let started = session.streams.take_receive_traffic().pop().unwrap();
         assert!(started.first_at.is_some());
         assert_eq!(started.packets, 1);
+    }
+
+    #[test]
+    fn actual_srtcp_publisher_nack_uses_outer_xr_sender() {
+        use crate::util::InstantExt;
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.streams.publisher_nack = true;
+        let stream = session.streams.expect_stream_rx(
+            101.into(), None, MidRid("v".into(), None), false,
+        );
+        stream.ensure_media_register(false);
+        for seq in [100u64, 102] {
+            stream.update_register(
+                now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+            );
+        }
+        let first = now + Duration::from_millis(20);
+        stream.maybe_create_nack(first, 999.into(), &mut session.feedback_tx);
+        assert_eq!(session.nack_at(), Some(first + Duration::from_millis(70)));
+        let mut bytes = vec![0x80, 207, 0, 5, 0, 0, 0, 101, 5, 0, 0, 3, 0, 0, 3, 231];
+        let ntp = (first.to_system_time().as_ntp_64() >> 16) as u32;
+        let stamp = ntp.wrapping_sub(8192).max(1);
+        bytes.extend_from_slice(&stamp.to_be_bytes());
+        bytes.extend_from_slice(&ntp.wrapping_sub(stamp).wrapping_sub(8192).to_be_bytes());
+        session.handle_rtcp_receive(first, &peer.protect_rtcp(&bytes));
+        assert_eq!(session.nack_at(), Some(first + Duration::from_millis(111)));
     }
 
     #[test]

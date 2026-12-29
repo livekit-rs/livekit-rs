@@ -23,6 +23,7 @@ pub use self::send::{RtpWrite, StreamTx, StreamTxQueueInfo};
 
 mod receive;
 pub(crate) mod register;
+pub(crate) mod publisher_nack;
 pub(crate) mod register_nack;
 mod rtx_cache;
 pub(crate) mod rtx_cache_buf;
@@ -168,6 +169,7 @@ pub(crate) struct Streams {
 
     /// Whether nack reports are enabled. This is an optimization to avoid too frequent
     /// Session::nack_at() when we don't need to send nacks.
+    pub(crate) publisher_nack: bool,
     any_nack_active: Option<bool>,
 
     /// Whether periodic statistics reports are expected to be generated. This informs us on
@@ -221,6 +223,7 @@ impl Streams {
             probe_media: None,
             default_ssrc_tx: 0.into(), // this will be changed
             mids_to_report: Vec::with_capacity(10),
+            publisher_nack: false,
             any_nack_active: None,
             enable_stats,
             mtu_warn,
@@ -355,6 +358,7 @@ impl Streams {
         let registry = self.receive_traffic.clone();
         let stream = self.streams_rx.entry(ssrc).or_insert_with(|| {
             StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold)
+                .with_publisher_nack(self.publisher_nack)
                 .with_receive_traffic(registry)
         });
 
@@ -525,14 +529,8 @@ impl Streams {
 
             // One m-line can switch between codecs with different feedback
             // capabilities. Check the received primary PT, not the RTX PT.
-            if do_nack && stream.nack_enabled() && stream.received_pt().is_none_or(|pt| {
-                medias.iter().find(|m| m.mid() == stream.mid()).is_none_or(|m| {
-                    m.kind() != crate::media::MediaKind::Video
-                        || m.remote_pts().is_empty()
-                        || m.video_feedback.iter().any(|f| f.pt == pt && f.nack)
-                })
-            }) {
-                stream.maybe_create_nack(sender_ssrc, feedback);
+            if do_nack && Self::can_nack(stream, medias) {
+                stream.maybe_create_nack(now, sender_ssrc, feedback);
             }
 
             stream.handle_timeout(now);
@@ -850,6 +848,26 @@ impl Streams {
         for stream in self.streams_rx_by_mid(mid) {
             stream.suppress_nack(!enabled);
         }
+    }
+
+    fn can_nack(stream: &StreamRx, medias: &[Media]) -> bool {
+        stream.nack_enabled()
+            && stream.received_pt().is_none_or(|pt| {
+                medias.iter().find(|m| m.mid() == stream.mid()).is_none_or(|m| {
+                    m.kind() != crate::media::MediaKind::Video
+                        || m.remote_pts().is_empty()
+                        || m.video_feedback.iter().any(|f| f.pt == pt && f.nack)
+                })
+            })
+    }
+
+    pub(crate) fn publisher_nack_at(&self, medias: &[Media]) -> Option<Instant> {
+        self.streams_rx.values()
+            .filter_map(|stream| {
+                let deadline = stream.publisher_nack_at()?;
+                Self::can_nack(stream, medias).then_some(deadline)
+            })
+            .min()
     }
 
     pub(crate) fn any_nack_enabled(&mut self) -> bool {
