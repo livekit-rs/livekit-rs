@@ -656,12 +656,10 @@ impl MediaEngine {
                     let preferred_audio_mime = if kind != MediaKind::Audio {
                         None
                     } else {
-                        let preferred = if let Some(previous) = t
-                            .remote_info
-                            .get(&s.mid)
-                            .filter(|info| info.msid_track_id == msid_track_id)
+                        let preferred = if let Some(previous) =
+                            t.publisher_audio_preferences.get(&s.mid)
                         {
-                            previous.preferred_audio_mime
+                            *previous
                         } else {
                             s.preference_id.as_deref().and_then(|id| {
                                 let spec = match_expected(
@@ -674,9 +672,11 @@ impl MediaEngine {
                                 publisher_audio_preference(spec, id, s.offers_opus_red)
                             })
                         };
-                        preferred.and_then(|mime| {
+                        let negotiated = preferred.and_then(|mime| {
                             t.find_negotiated_codec(s.mid, |actual| actual.eq_ignore_ascii_case(mime))
-                        })
+                        });
+                        t.publisher_audio_preferences.entry(s.mid).or_insert(negotiated);
+                        negotiated
                     };
                     let info = RemoteInfo {
                         primary_ssrcs: s.primary_ssrcs.clone(),
@@ -733,6 +733,9 @@ impl MediaEngine {
                     }
                     t.remote_info.insert(s.mid, info);
                 } else {
+                    if kind == MediaKind::Audio {
+                        t.publisher_audio_preferences.entry(s.mid).or_insert(None);
+                    }
                     not_receiving.push(s.mid);
                 }
                 // A native one-shot client can publish and receive on the same

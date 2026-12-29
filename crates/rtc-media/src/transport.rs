@@ -267,6 +267,9 @@ pub(crate) struct Transport {
     /// Remote-offered receive mids already reported (RemoteMediaAdded).
     pub remote_mids: HashSet<Mid>,
     pub remote_info: HashMap<Mid, RemoteInfo>,
+    /// Go selects preferences only for new MIDs (GetUnmatchMediaForOffer).
+    /// A transceiver outlives its publication, including a default codec order.
+    pub publisher_audio_preferences: HashMap<Mid, Option<&'static str>>,
     /// Last negotiated encoder hints for each publisher transceiver, retained
     /// on its own MID if the next answer makes that transceiver inactive.
     pub publisher_bitrate_hints: HashMap<Mid, String>,
@@ -536,6 +539,7 @@ impl Transport {
             ordinary_data_writers: HashMap::new(),
             remote_mids: HashSet::new(),
             remote_info: HashMap::new(),
+            publisher_audio_preferences: HashMap::new(),
             publisher_bitrate_hints: HashMap::new(),
             publication_rtp: HashMap::new(),
             expected: Vec::new(),

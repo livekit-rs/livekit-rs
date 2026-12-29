@@ -7459,6 +7459,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             .enable_opus(true, offer_red && !pcmu_red)
             .enable_pcmu(true, pcmu_red)
             .build(now);
+        let mut replacement = String::new();
         let events = offer_with_sdp(
             &mut engine,
             &mut peer,
@@ -7482,6 +7483,11 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
                             || !(line.starts_with("a=ssrc:") && line.contains(" msid:"))
                     })
                     .collect(),
+                "signal" => {
+                    replacement = sdp.replace("c63-audio", "replacement-audio");
+                    assert_ne!(replacement, sdp);
+                    sdp
+                }
                 _ => sdp,
             },
         );
@@ -7560,6 +7566,15 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             "{entry}: the row is stamped once - whatever RTP registration decides, it renames nothing \
              a reader could have seen in between"
         );
+        if entry == "signal" {
+            // A replacement track on the answered transceiver inherits its
+            // codec order even after the old publication has gone away.
+            engine.report_remote_stopped(tid, mid);
+            engine.on_remote_description(tid, SdpType::Offer, replacement, 2, now);
+            let info = &engine.transports[&tid].remote_info[&mid];
+            assert_eq!(info.msid_track_id, "replacement-audio");
+            assert_eq!(info.preferred_audio_mime, Some("audio/red"));
+        }
         eprintln!(
             "witness audio_identity: entry={entry} one_shot={one_shot} published_mime={} \
              red_pts={:?} answer_first_pt={first_pt} first_encoding={encoding} bound_mime={bound:?}",
