@@ -1373,8 +1373,13 @@ impl MediaEngine {
                 continue;
             };
             if d.layer_lock_deadline().is_some_and(|t| t <= now) {
-                d.next_pli_at = None;
-                self.refresh_subscription_target(di, now);
+                if d.wants_keyframe() {
+                    d.next_pli_at = None;
+                    self.refresh_subscription_target(di, now);
+                } else {
+                    // A locked DD track needs only a sync check, never a PLI.
+                    d.arm_layer_lock(now);
+                }
             }
         }
         for di in silence {
@@ -2631,7 +2636,7 @@ impl MediaEngine {
                     // Keep the locked layer even if a stale tracker still
                     // advertises another RID. No new keyframe is needed.
                     d.target = cap;
-                    d.next_pli_at = None;
+                    d.update_dd_lock_timer(now);
                     continue;
                 }
                 let awaiting_first_frame = t.connected && d.current < 0 && d.next_pli_at.is_none();

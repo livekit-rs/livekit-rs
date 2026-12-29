@@ -103,6 +103,9 @@ fn dd_layer_lock_requires_a_decodable_target_after_a_known_drop() {
     let down = engine.downs.get_mut(di).unwrap();
     down.current = 0;
     down.target = 0;
+    down.next_pli_at = None;
+    down.reset_report_source(None);
+    let first_check = now + Duration::from_millis(200);
     let mut rx = crate::av1::PacketReceiver::default();
     for (frame, template, attached, needs_key) in [
         (1, 0, true, false),
@@ -117,10 +120,19 @@ fn dd_layer_lock_requires_a_decodable_target_after_a_known_drop() {
         let packet = rx.parse(&ext, u64::from(frame), now, false).unwrap();
         down.av1_packet_selector
             .select(&packet, 0, 0, true, down.current, u64::from(frame) * 3000);
-        down.update_dd_lock_timer(now);
+        // The chain breaks just before the scheduled check. Neither that
+        // loss nor the subsequent keyframe should restart the interval.
+        let elapsed = [0, 100, 180, 190][usize::from(frame - 1)];
+        down.update_dd_lock_timer(now + Duration::from_millis(elapsed));
         assert_eq!(down.wants_keyframe(), needs_key, "frame {frame}");
-        assert_eq!(down.next_pli_at.is_some(), needs_key, "frame {frame}");
+        assert_eq!(down.layer_lock_deadline(), Some(first_check), "frame {frame}");
     }
+    engine.down_timers(first_check);
+    let down = engine.downs.get_mut(di).unwrap();
+    assert!(!down.wants_keyframe());
+    assert_eq!(down.layer_lock_deadline(), Some(first_check + Duration::from_millis(200)));
+    down.dd_fallback.disabled = true;
+    assert_eq!(down.layer_lock_deadline(), None);
 }
 
 fn chain_case(timing_enabled: bool) {

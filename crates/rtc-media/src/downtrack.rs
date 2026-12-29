@@ -531,7 +531,7 @@ impl DownTrack {
         self.target = t;
         if t < 0 {
             self.stop_forwarding();
-        } else if !self.wants_keyframe() {
+        } else if !self.needs_layer_lock_check() {
             self.next_pli_at = None;
         }
         true
@@ -755,8 +755,18 @@ impl DownTrack {
         self.next_pli_at = Some(now + pli_interval(self.rr_rtt));
     }
 
+    // Go Forwarder.NeedsPeriodicSyncCheck keeps the DD timer running even
+    // when locked. A broken decode chain can lose sync without a target change.
+    pub(crate) fn needs_layer_lock_check(&self) -> bool {
+        self.is_video()
+            && self.target >= 0
+            && (self.current != self.target
+                || (!self.dd_fallback.disabled
+                    && self.av1_packet_selector.layer_locked(self.target).is_some()))
+    }
+
     pub(crate) fn update_dd_lock_timer(&mut self, now: Instant) {
-        if !self.wants_keyframe() {
+        if !self.needs_layer_lock_check() {
             self.next_pli_at = None;
         } else if self.next_pli_at.is_none() {
             self.arm_layer_lock(now);
@@ -1246,7 +1256,7 @@ impl DownTrack {
     /// Keep Go's layer-lock requester running even if no more RTP arrives.
     pub(crate) fn layer_lock_deadline(&self) -> Option<Instant> {
         self.next_pli_at
-            .filter(|_| self.negotiated && self.effective_max() >= 0 && self.wants_keyframe())
+            .filter(|_| self.negotiated && self.effective_max() >= 0 && self.needs_layer_lock_check())
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
