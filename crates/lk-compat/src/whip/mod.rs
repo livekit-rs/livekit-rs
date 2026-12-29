@@ -223,7 +223,7 @@ fn client(query: Option<&str>, headers: &HeaderMap) -> ClientMeta {
         ..Default::default()
     };
     if client.protocol == 0 {
-        client.protocol = 17;
+        client.protocol = lk_protocol::CURRENT_PROTOCOL;
     }
     crate::signal::params::augment_client_info(&mut client, headers, None);
     client
@@ -718,6 +718,15 @@ impl Drop for WhipService {
 #[cfg(test)]
 mod http_tests {
     use super::*;
+
+    #[test]
+    fn whip_defaults_to_server_protocol_and_preserves_explicit_versions() {
+        let headers = HeaderMap::new();
+        assert_eq!(client(None, &headers).protocol, 20);
+        assert_eq!(client(Some("protocol=0"), &headers).protocol, 20);
+        assert_eq!(client(Some("protocol=17"), &headers).protocol, 17);
+    }
+
     fn request(
         method: &str,
         uri: &str,

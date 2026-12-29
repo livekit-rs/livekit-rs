@@ -32,8 +32,8 @@ pub mod twirp_json {
 
 pub use pbjson_types as well_known;
 
-/// Protocol version implemented by the pinned server (v1.13.10 `CurrentProtocol`).
-pub const CURRENT_PROTOCOL: i32 = 17;
+/// RTC protocol advertised in ServerInfo. Protocol 20 identifies delegated data stream senders.
+pub const CURRENT_PROTOCOL: i32 = 20;
 /// Fixed `pkg/agent/worker.go:98` CurrentProtocol, advertised by both RTC and worker
 /// services (`agenthandler.go:135`, `roommanager.go:162`). Version 2 adds the
 /// `CreateJobToken` worker signal, which this server answers.
