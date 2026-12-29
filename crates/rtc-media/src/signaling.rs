@@ -1651,11 +1651,21 @@ impl MediaEngine {
             return;
         };
         for (fec, base) in sdp_munge::fec_fr_pairs(sdp) {
-            t.fec_pairs.insert(fec, base);
+            // A repair SSRC moving away ends its decoder's recovery window.
+            // Moving back must not resurrect packets from before the move.
+            if let Some(old) = t.fec_pairs.insert(fec, base)
+                && old != base
+                && t.fec_flows.get(&old).is_some_and(|flow| flow.cfg().repair == fec)
+            {
+                t.fec_flows.remove(&old);
+            }
         }
         if t.role() != PcRole::Subscriber {
             let consolidated = t.role() == PcRole::Single;
             for flow in sdp_munge::fec_flows(sdp, consolidated) {
+                if t.fec_pairs.get(&flow.repair) != Some(&flow.media) {
+                    continue;
+                }
                 let cfg = crate::fec_flow::FecFlowCfg {
                     repair: flow.repair,
                     media: flow.media,

@@ -124,6 +124,9 @@ enum Fill {
     /// reference marks `isRTX=true` on its way into the media buffer (`buffer_base.go:1220`).
     Repair,
     OverlappingRepairs,
+    ReassignedRepair,
+    FreshAfterReassign,
+    RestartedMedia,
     /// The packet reaches the SFU late on the media stream itself. Same wire loss, same fill, and
     /// in the reference the only case that clears the loss in the publisher's reception report.
     LateMedia,
@@ -231,6 +234,20 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
         .sdp_api()
         .accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap())
         .unwrap();
+    let reassign = |engine: &mut MediaEngine| {
+        let other = (1u32..).find(|id| *id != media_ssrc && *id != repair_ssrc).unwrap();
+        let moved = text.replace(
+            &format!("FEC-FR {media_ssrc} {repair_ssrc}"),
+            &format!("FEC-FR {other} {repair_ssrc}"),
+        );
+        engine.note_fec_pairs(tid, &moved, gate);
+        assert_eq!(engine.transports[&tid].fec_pairs[&repair_ssrc], other);
+    };
+    if fill == Fill::FreshAfterReassign {
+        reassign(&mut engine);
+        engine.note_fec_pairs(tid, &text, gate);
+        assert_eq!(engine.transports[&tid].fec_flows.len(), 1);
+    }
     let flows_declared = engine.transports[&tid].fec_flows.len();
     let flow = engine.transports[&tid].fec_flows.get(&media_ssrc);
     let mutable_ids: Vec<u8> = flow
@@ -337,8 +354,13 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
         }
 
         if fill != Fill::LateMedia && sent && !repair_sent && media_wire.len() == MEDIA_COUNT {
-            // An unrelated renegotiation repeats the pair after the media arrived
-            // but before its repair. Recovery still needs those earlier packets.
+            // Only an uninterrupted pair may use the earlier media.
+            if fill == Fill::ReassignedRepair {
+                reassign(&mut engine);
+            } else if fill == Fill::RestartedMedia {
+                engine.transports.get_mut(&tid).unwrap().rtc.direct_api()
+                    .restart_receive_traffic(mid_media);
+            }
             engine.note_fec_pairs(tid, &text, gate);
             let mut members: Vec<Vec<u8>> = media_wire
                 .iter()
@@ -420,7 +442,10 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
     let t = &engine.transports[&tid];
     assert!(registered, "the publication must register its RTP");
     match fill {
-        Fill::Repair | Fill::OverlappingRepairs => assert!(repair_sent, "the publisher must have queued its repair"),
+        Fill::Repair | Fill::OverlappingRepairs | Fill::ReassignedRepair
+        | Fill::FreshAfterReassign | Fill::RestartedMedia => {
+            assert!(repair_sent, "the publisher must have queued its repair");
+        }
         Fill::LateMedia => {
             assert!(
                 late_delivered,
@@ -452,6 +477,18 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
         rr_seen,
         rr_final,
     }
+}
+
+#[test]
+fn fec_rebind_does_not_recover_from_retired_media() {
+    for fill in [Fill::RestartedMedia, Fill::ReassignedRepair] {
+        let hit = recovery_case(true, fill);
+        assert_eq!(hit.repairs_fed, 1, "{fill:?}");
+        assert_eq!(hit.recovered, 0, "{fill:?}");
+    }
+    let fresh = recovery_case(true, Fill::FreshAfterReassign);
+    assert_eq!(fresh.repairs_fed, 1);
+    assert_eq!(fresh.recovered, 1);
 }
 
 #[test]
