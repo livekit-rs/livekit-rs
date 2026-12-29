@@ -210,9 +210,52 @@ pub(crate) fn audio_red_pts(sdp: &str) -> Vec<(String, u8)> {
     out
 }
 
+/// A single PC registers High Profile for publishing, but Go's configureSender
+/// excludes it from subscriptions. Drop the paired RTX using the negotiated apt.
+fn subscriber_video_formats(section: &str) -> Option<String> {
+    let high: Vec<_> = payload_types_for(section, "h264")
+        .into_iter()
+        .filter(|pt| {
+            fmtp_for(section, pt).1.is_some_and(|params| {
+                split_params(&params)
+                    .any(|(key, value)| key == "profile-level-id" && value.starts_with("64"))
+            })
+        })
+        .collect();
+    if high.is_empty() {
+        return None;
+    }
+    let kept: Vec<_> = mline_formats(section)
+        .into_iter()
+        .filter(|pt| {
+            if high.contains(pt) {
+                return false;
+            }
+            if !rtpmap_codec(section, pt).is_some_and(|c| c.eq_ignore_ascii_case("rtx")) {
+                return true;
+            }
+            fmtp_for(section, pt).1.is_none_or(|params| {
+                !high
+                    .iter()
+                    .any(|primary| has_param(&params, "apt", primary))
+            })
+        })
+        .collect();
+    // An empty preference list falls back to the engine's negotiated codecs.
+    kept.iter()
+        .any(|pt| {
+            rtpmap_codec(section, pt).is_some_and(|c| {
+                !c.eq_ignore_ascii_case("rtx") && !c.eq_ignore_ascii_case("flexfec-03")
+            })
+        })
+        .then(|| rewrite_video_formats(section, &kept, true))
+}
+
 /// Go's filterCodecs applies subscriber feedback to assigned single-PC senders.
 /// Keep the shared header extensions and repair codecs intact.
 pub(crate) fn subscriber_video_feedback(section: &str, twcc: bool) -> String {
+    let filtered = subscriber_video_formats(section);
+    let section = filtered.as_deref().unwrap_or(section);
     let excluded = if twcc { "goog-remb" } else { "transport-cc" };
     section
         .split_inclusive('\n')
@@ -229,6 +272,20 @@ pub(crate) fn subscriber_video_feedback(section: &str, twcc: bool) -> String {
                 })
         })
         .collect()
+}
+
+#[test]
+fn subscriber_video_drops_only_high_profile_and_its_repair() {
+    let input = "m=video 9 UDP/TLS/RTP/SAVPF 108 109 118 119 96\r\n\
+                 a=rtpmap:108 H264/90000\r\na=fmtp:108 profile-level-id=42e01f\r\n\
+                 a=rtpmap:109 rtx/90000\r\na=fmtp:109 apt=108\r\n\
+                 a=rtpmap:118 H264/90000\r\na=fmtp:118 packetization-mode=1;profile-level-id=640032\r\n\
+                 a=rtcp-fb:118 nack\r\na=rtpmap:119 rtx/90000\r\na=fmtp:119 apt=118\r\n\
+                 a=rtpmap:96 VP8/90000\r\na=rtcp-fb:* nack\r\n";
+    let out = subscriber_video_feedback(input, false);
+    assert!(out.starts_with("m=video 9 UDP/TLS/RTP/SAVPF 108 109 96\r\n"));
+    assert!(!out.contains("118") && !out.contains("119"));
+    assert!(out.contains("apt=108") && out.contains("a=rtcp-fb:* nack"));
 }
 
 #[test]
@@ -1033,6 +1090,10 @@ pub(crate) fn prioritize_publisher_codec(
     if kept == formats {
         return answer.to_string();
     }
+    rewrite_video_formats(answer, &kept, trim)
+}
+
+fn rewrite_video_formats(answer: &str, kept: &[String], trim: bool) -> String {
     let nl = eol(answer);
     let mut out = String::with_capacity(answer.len());
     for (i, line) in answer.split_inclusive('\n').enumerate() {
@@ -1040,7 +1101,7 @@ pub(crate) fn prioritize_publisher_codec(
             let body = strip_eol(line);
             let head: Vec<&str> = body.split_whitespace().take(3).collect();
             out.push_str(&head.join(" "));
-            for pt in &kept {
+            for pt in kept {
                 out.push(' ');
                 out.push_str(pt);
             }
