@@ -1444,6 +1444,14 @@ impl MediaEngine {
                 }
             }
             Event::MediaPacket(data) => {
+                // Native streams can outlive the offer that created them. Reject
+                // retired sources before they seed the layer tracker or selector.
+                if self.transports.get(&tid)
+                    .and_then(|t| t.remote_info.get(&data.mid))
+                    .is_some_and(|info| !info.accepts_source(*data.packet.header.ssrc, data.rid))
+                {
+                    return;
+                }
                 // A missing dependency structure can prevent a complete frame
                 // from ever reaching the frame path. Seed from the packet first.
                 if !data.packet.payload.is_empty()
@@ -1551,7 +1559,16 @@ impl MediaEngine {
                     up.observe_layer_frame(spatial, marker, timestamp, received);
                 }
             }
-            Event::MediaData(data) => self.on_media_data(tid, data, now),
+            Event::MediaData(data) => {
+                // A queued frame has no SSRC, but still carries its original RID.
+                if self.transports.get(&tid)
+                    .and_then(|t| t.remote_info.get(&data.mid))
+                    .is_some_and(|info| !info.accepts_rid(data.rid))
+                {
+                    return;
+                }
+                self.on_media_data(tid, data, now);
+            }
             Event::KeyframeRequest(req) => self.on_keyframe_request(tid, req.mid, now),
             Event::ChannelOpen(id, label) => self.on_channel_open_at(tid, id, label, now),
             Event::ChannelData(d) => self.on_channel_data(tid, d),
@@ -1918,6 +1935,9 @@ impl MediaEngine {
             && stream.rtx() == Some(header.ssrc)
         {
             let primary = *stream.ssrc();
+            if !t.remote_info.get(&mid).is_some_and(|info| info.accepts_source(primary, Some(rid))) {
+                return;
+            }
             let repair = *header.ssrc;
             if let Some(up) = self.up_by_mid.get(&(tid, mid))
                 .and_then(|ui| self.ups.get_mut(*ui))

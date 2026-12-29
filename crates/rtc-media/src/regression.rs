@@ -824,6 +824,43 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
         assert_eq!(&up.sdp_rids, current);
         assert!(up.layers.iter().all(|layer| layer.rid != "q"));
         assert!(!up.started, "a re-offer is not a media frame");
+        use str0m::format::{Codec, CodecExtra, Vp8CodecExtra};
+        use str0m::media::{Frequency, MediaData, MediaTime};
+        let params = engine.transports[&tid]
+            .rtc
+            .codec_config()
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == Codec::Vp8)
+            .copied()
+            .unwrap();
+        let frame = |rid| str0m::Event::MediaData(MediaData {
+            mid,
+            pt: params.pt(),
+            rid,
+            params,
+            time: MediaTime::new(0, Frequency::NINETY_KHZ),
+            network_time: now,
+            seq_range: 1u64.into()..=1u64.into(),
+            contiguous: true,
+            data: vec![0, 0, 0, 0x9d, 1, 0x2a, 192, 3, 28, 2].into(),
+            ext_vals: Default::default(),
+            codec_extra: CodecExtra::Vp8(Vp8CodecExtra {
+                discardable: false,
+                sync: false,
+                layer_index: 0,
+                picture_id: None,
+                tl0_picture_id: None,
+                is_keyframe: true,
+            }),
+            last_sender_info: None,
+            audio_start_of_talk_spurt: false,
+        });
+        let ui = engine.up_by_mid[&(tid, mid)];
+        engine.handle_event(tid, frame(Some("q".into())), now);
+        assert!(!engine.ups.get(ui).unwrap().started, "retired RID started media");
+        engine.handle_event(tid, frame((!single).then(|| "h".into())), now);
+        assert!(engine.ups.get(ui).unwrap().started, "current receiver must recover");
     }
     let answer = events
         .iter()

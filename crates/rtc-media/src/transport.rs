@@ -86,6 +86,10 @@ impl RemoteInfo {
         if let Some(sources) = &self.primary_ssrcs {
             return rid.is_none() && sources.contains(&ssrc);
         }
+        self.accepts_rid(rid)
+    }
+
+    pub(crate) fn accepts_rid(&self, rid: Option<str0m::media::Rid>) -> bool {
         match rid {
             Some(rid) => self.rids.iter().any(|id| id == &*rid),
             None => self.rids.is_empty(),
