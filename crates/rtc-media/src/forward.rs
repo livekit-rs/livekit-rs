@@ -214,7 +214,10 @@ impl MediaEngine {
             up.subscribers.push(di);
         }
         self.attach_down(di, now);
-        self.update_dynacast(ui, now);
+        // Video demand starts at codec negotiation, before applying the viewport.
+        if self.downs.get(di).is_some_and(|d| !d.is_video()) {
+            self.update_dynacast(ui, now);
+        }
     }
 
     /// Go builds `dynacastManagerAudio` once, in `NewMediaTrack`, and only for
@@ -396,7 +399,7 @@ impl MediaEngine {
             mute_changed |= up.muted != spec.muted;
             up.update_spec(spec.clone(), now);
             let changes = Self::refresh_subscriber_limits(up, &mut self.downs, now);
-            if changes.changed || Some(ui) == primary {
+            if changes.changed || (Some(ui) == primary && !up.subscribers.is_empty()) {
                 refresh.push(ui);
             }
             affected.extend(changes.transports);
@@ -740,7 +743,10 @@ impl MediaEngine {
     pub(crate) fn refresh_down_layers(&mut self, ui: usize, now: Instant) {
         let Self { ups, downs, .. } = self;
         let Some(up) = ups.get(ui) else { return };
-        Self::refresh_subscriber_limits(up, downs, now).apply(self, ui, now, true);
+        // A publication refresh with no subscribers is not an OFF request.
+        // The codec's initial timer handles absence of demand.
+        let refresh = !up.subscribers.is_empty();
+        Self::refresh_subscriber_limits(up, downs, now).apply(self, ui, now, refresh);
     }
 
     // ------------------------------------------------------------------

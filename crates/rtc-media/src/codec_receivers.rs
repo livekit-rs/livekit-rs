@@ -363,6 +363,11 @@ impl MediaEngine {
             })
             .map(|receiver| receiver.up)
             .collect::<Vec<_>>();
+        // Merely advertising a backup does not invalidate the primary.
+        // Only an actual transfer should wake or restart the target codec.
+        if old.is_empty() {
+            return;
+        }
         let woken = self.regress_dynacast_to(target, now);
         for old in old {
             if let Some(receiver) = self

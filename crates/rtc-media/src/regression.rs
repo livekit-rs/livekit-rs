@@ -3014,6 +3014,8 @@ fn adaptive_video_bind_applies_latest_settings_and_restores_visibility() {
         false,
         |engine, di| {
             let down = engine.downs.get_mut(di).unwrap();
+            let source = engine.ups.get(down.up).unwrap();
+            assert!(source.dynacast.as_ref().unwrap().committed_message().is_none());
             down.spec.adaptive_stream = true;
             let mut settings = down.settings.clone();
             settings.disabled = true;
@@ -3022,6 +3024,11 @@ fn adaptive_video_bind_applies_latest_settings_and_restores_visibility() {
         },
         |engine, di| {
             let down = engine.downs.get(di).unwrap();
+            let source = engine.ups.get(down.up).unwrap();
+            assert_eq!(
+                source.dynacast.as_ref().unwrap().committed_message(),
+                Some(crate::dynacast::message("vp8", rtc_core::model::VideoQuality::High))
+            );
             assert_eq!(down.settings.fps, 15);
             assert!(!down.settings.disabled && !down.sub_muted);
             assert!(down.settings_deadline().is_none());
@@ -11921,7 +11928,6 @@ fn three_layer_srtp_quality_and_padding(
                     "commit LOW on the actual layer switch after SR recovery"
                 );
                 let mut expected_events = vec![
-                    crate::dynacast::message(codec_name, VideoQuality::Off),
                     crate::dynacast::message(codec_name, VideoQuality::High),
                 ];
                 if tick >= 4600 {
@@ -11971,7 +11977,6 @@ fn three_layer_srtp_quality_and_padding(
                 .map(|(_, codecs)| codecs.clone())
                 .collect::<Vec<_>>(),
             vec![
-                crate::dynacast::message(codec_name, VideoQuality::Off),
                 crate::dynacast::message(codec_name, VideoQuality::High),
                 crate::dynacast::message(codec_name, VideoQuality::Low),
                 crate::dynacast::message(codec_name, VideoQuality::Off),

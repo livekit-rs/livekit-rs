@@ -1298,6 +1298,20 @@ impl MediaEngine {
             track_sid: d.spec.track_sid.clone(),
             mid: mid.to_string(),
         });
+        // SubscribedTrack.OnCodecNegotiated wakes a matching video receiver
+        // at HIGH. Bound then applies the actual subscriber limit, so the
+        // ordinary dynacast pause delay governs any immediate downgrade.
+        if d.is_video()
+            && self.receiver_codec_supported(di, up)
+            && let Some(source) = self.ups.get_mut(up)
+        {
+            let high = rtc_core::model::VideoQuality::High;
+            let spatial = crate::layers::spatial_for_quality(&source.layers, high);
+            let quality = source.quality_for_spatial(spatial);
+            if source.dynacast.as_mut().is_some_and(|dc| dc.set_demand(quality)) {
+                self.commit_dynacast(up, false, now);
+            }
+        }
         self.bind_receiver_report_source(di);
         self.bind_fec_send_track(di);
         if refresh {
