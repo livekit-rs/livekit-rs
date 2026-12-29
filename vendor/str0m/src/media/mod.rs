@@ -559,6 +559,10 @@ impl Media {
         true
     }
 
+    pub(crate) fn clear_simulcast(&mut self) {
+        self.simulcast = None;
+    }
+
     pub(crate) fn set_simulcast(&mut self, s: SdpSimulcast) {
         debug!("Set simulcast: {:?}", s);
         self.simulcast = Some(s);

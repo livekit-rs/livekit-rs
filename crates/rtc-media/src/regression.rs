@@ -781,7 +781,7 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
         receive(&mut engine, rid, ssrc);
     }
     assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
-    offer_with_sdp(
+    let events = offer_with_sdp(
         &mut engine,
         &mut peer,
         tid,
@@ -805,6 +805,22 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
                 .replace("send q;f", "send h;f")
         },
     );
+    let answer = events
+        .iter()
+        .find_map(|event| match event {
+            MediaEvent::LocalDescription { kind: SdpType::Answer, sdp, .. } => Some(sdp),
+            _ => None,
+        })
+        .unwrap();
+    let layers: Vec<_> = answer
+        .lines()
+        .filter(|line| line.starts_with("a=rid:") || line.starts_with("a=simulcast:"))
+        .collect();
+    if single {
+        assert!(layers.is_empty(), "{layers:?}");
+    } else {
+        assert_eq!(layers, ["a=rid:h recv", "a=rid:f recv", "a=simulcast:recv h;f"]);
+    }
     if single {
         let info = &engine.transports[&tid].remote_info[&mid];
         assert!(info.rids.is_empty(), "{info:?}");

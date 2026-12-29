@@ -1163,6 +1163,13 @@ fn sync_medias<'a>(
                         return index_err(m.mid());
                     }
 
+                    // A publisher can change or withdraw its RID list without
+                    // replacing the MID. Rebuild the answer from this offer,
+                    // preserving locally configured senders on remote answers.
+                    if is_offer && media.remote_created() && m.direction().is_sending() {
+                        media.clear_simulcast();
+                    }
+
                     update_media(
                         media,
                         m,
