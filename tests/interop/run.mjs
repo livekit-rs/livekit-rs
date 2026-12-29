@@ -514,11 +514,22 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
     }, competitor ? MAIN_TRACK : undefined, { timeout: 30000 })));
     await sleep(duration);
     const reports = await Promise.all(pages.map(page => page.evaluate(async () => {
-      const transports = [], outboundVideo = [];
+      const transports = [], outboundVideo = [], inboundVideo = [];
       for (const pc of window.interopPeerConnections || []) {
         if (pc.connectionState === 'closed') continue;
         const stats = await pc.getStats();
         for (const stat of stats.values()) {
+          // Use the same stats snapshot as the encoder counters. The video
+          // element callback counts presented frames, not decoder output.
+          if (stat.type === 'inbound-rtp' && stat.kind === 'video') inboundVideo.push({
+            mid: stat.mid, ssrc: stat.ssrc, trackIdentifier: stat.trackIdentifier,
+            mimeType: stats.get(stat.codecId)?.mimeType,
+            frameWidth: stat.frameWidth, frameHeight: stat.frameHeight,
+            framesReceived: stat.framesReceived, framesDecoded: stat.framesDecoded,
+            framesDropped: stat.framesDropped, keyFramesDecoded: stat.keyFramesDecoded,
+            freezeCount: stat.freezeCount, packetsLost: stat.packetsLost,
+            nackCount: stat.nackCount, pliCount: stat.pliCount
+          });
           if (stat.type === 'outbound-rtp' && stat.kind === 'video') outboundVideo.push({
             mimeType: stats.get(stat.codecId)?.mimeType, scalabilityMode: stat.scalabilityMode,
             frameWidth: stat.frameWidth, frameHeight: stat.frameHeight, framesEncoded: stat.framesEncoded,
@@ -540,7 +551,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
             roundTripTime: pair.currentRoundTripTime });
         }
       }
-      return { ...interop.report(), transports, outboundVideo, inbound: (await interop.stats()).map(s => ({
+      return { ...interop.report(), transports, outboundVideo, inboundVideo, inbound: (await interop.stats()).map(s => ({
         kind: s.kind, packetsReceived: s.packetsReceived, bytesReceived: s.bytesReceived,
         totalAudioEnergy: s.totalAudioEnergy, totalSamplesReceived: s.totalSamplesReceived, concealedSamples: s.concealedSamples
       })) };
@@ -555,7 +566,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       if (relay) assert.ok(report.transports.every(t => t.localCandidateType === 'relay'), 'forced relay did not select a relay candidate');
       if (turnTls) assert.ok(report.transports.every(t => t.localCandidateType === 'relay' && t.relayProtocol === 'tls'), 'TURN TLS was not selected');
       if (scalabilityMode) assert.ok(report.outboundVideo.some(t => t.scalabilityMode === scalabilityMode && t.mimeType?.toLowerCase() === `video/${videoCodec}`), 'requested SVC encoder mode was not active');
-      if (video) assert.ok(report.videoFrames >= 30, `client ${i} decoded insufficient video`);
+      if (video) assert.ok(report.videoFrames >= 30, `client ${i} presented ${report.videoFrames} video frames, expected at least 30`);
     }
     const clusterResults = {};
     if (clusterMediaProbe) {

@@ -668,11 +668,10 @@ impl DownTrack {
     }
 
     fn commit_simulcast_layer(&mut self, layer: i32) {
-        // A lower request already in flight must keep its PLI destination.
-        self.overshoot_locked = self.target > layer && layer > self.max_spatial;
-        if layer == self.max_spatial && (self.target > layer || self.current > self.max_spatial) {
-            self.target = layer;
-        }
+        // Simulcast.Select locks the selector at the subscription ceiling,
+        // but Base.CheckSync still uses the allocator's requested RID. Only
+        // the next allocation may change that request or retire its PLI.
+        self.overshoot_locked = layer >= self.max_spatial && self.target != layer;
         self.current = layer;
         if self.current == self.target {
             self.next_pli_at = None;
@@ -2685,9 +2684,28 @@ mod tests {
         assert_eq!(d.one_dd_spatial(0, true, now), Some(0));
         assert_eq!(d.current, 2, "packet selection must wait for sender commit");
         assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
+        assert_eq!((d.current, d.target), (1, 2));
+        assert!(d.wants_keyframe());
+        assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+        assert!(d.refresh_target([false, true, true], [true; 3]));
         assert_eq!((d.current, d.target), (1, 1));
         assert!(!d.wants_keyframe());
-        assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+    }
+
+    #[test]
+    fn simulcast_intermediate_return_keeps_the_lower_pli_request() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 1;
+        d.refresh_target([true, false, true], [true; 3]);
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: true });
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
+        assert_eq!((d.current, d.target), (1, 0));
+        assert!(d.wants_keyframe());
+        assert_eq!(d.on_frame(0, true, now), Forward::Drop);
+        d.refresh_target([true, false, true], [true; 3]);
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
+        assert!(!d.wants_keyframe());
     }
 
     #[test]
