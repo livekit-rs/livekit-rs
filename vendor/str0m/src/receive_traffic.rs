@@ -115,6 +115,9 @@ impl Admission {
 pub(crate) struct Tracker {
     pub registry: Registry,
     value: ReceiveTraffic,
+    // Unlike the first payload type in the traffic snapshot, this follows
+    // in-order codec switches for the current RTX association.
+    active_pt: Option<Pt>,
     highest_primary: Option<u64>,
     start_sequence: Option<u64>,
     seen: BTreeSet<u64>,
@@ -142,6 +145,7 @@ impl Tracker {
                 discarded_on_restart: false,
                 restarted_from: None,
             },
+            active_pt: None,
             highest_primary: None,
             start_sequence: None,
             seen: BTreeSet::new(),
@@ -151,6 +155,10 @@ impl Tracker {
     pub(crate) fn source_id(&self) -> u64 {
         self.value.source_id
     }
+    pub(crate) fn accepts_rtx_for(&self, pt: Pt) -> bool {
+        self.active_pt == Some(pt)
+    }
+
     pub(crate) fn is_started(&self) -> bool {
         self.value.first_at.is_some()
     }
@@ -220,12 +228,14 @@ impl Tracker {
             self.value.codec = Some(codec);
             self.value.red = red;
             self.value.payload_type = Some(pt);
+            self.active_pt = Some(pt);
         } else if !repair
             && has_media
             && codec.is_video()
             && flow.in_order
-            && self.value.payload_type != Some(pt)
+            && self.active_pt != Some(pt)
         {
+            self.active_pt = Some(pt);
             self.value.codec_changed = true;
         }
         let in_history = flow.in_order
@@ -295,6 +305,37 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_in_order_video_media_changes_the_rtx_association() {
+        let mut tracker = Tracker::new(Mid::from("v"), 101, Registry::default());
+        let now = Instant::now();
+        for (seq, pt, media, expected) in [
+            (10, 96, true, 96),
+            (12, 98, true, 98),
+            (11, 96, true, 98),
+            (13, 96, false, 98),
+            (14, 96, true, 96),
+        ] {
+            let codec = if pt == 96 { Codec::Vp8 } else { Codec::Vp9 };
+            let admission = tracker.receive(
+                20,
+                codec,
+                Pt::from(pt),
+                false,
+                false,
+                seq,
+                None,
+                media,
+                3000,
+                90000,
+                false,
+                now,
+            );
+            assert!(!admission.rejected());
+            assert!(tracker.accepts_rtx_for(Pt::from(expected)));
+        }
+    }
+
     #[test]
     fn initial_padding_and_rtx_do_not_start_then_original_sequence_span_and_repairs_account() {
         let registry = Registry::default();

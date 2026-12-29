@@ -1300,24 +1300,30 @@ impl Session {
         let mut media_admission = crate::receive_traffic::Admission::Bypass;
         if !header.ssrc.is_probe() && (!is_repair || data.len() >= 2) {
             self.node_traffic.receive_rtp(logical_rtp_bytes);
-            media_admission = stream.receive_traffic.receive(
-                logical_rtp_bytes,
-                params.spec().codec,
-                params.pt(),
-                is_repair,
-                is_red,
-                *seq_no,
-                is_repair.then(|| u16::from_be_bytes([data[0], data[1]])),
-                if is_repair {
-                    data.len() > 2
-                } else {
-                    !data.is_empty()
-                },
-                header.timestamp,
-                clock_rate.get(),
-                self.rtp_stream_restart_detection,
-                now,
-            );
+            // Buffer.writeRTX checks the current codec before the OSN enters
+            // media history. Keep acknowledging the outer transport packet.
+            media_admission = if is_repair && !stream.receive_traffic.accepts_rtx_for(pt) {
+                crate::receive_traffic::Admission::Rejected
+            } else {
+                stream.receive_traffic.receive(
+                    logical_rtp_bytes,
+                    params.spec().codec,
+                    params.pt(),
+                    is_repair,
+                    is_red,
+                    *seq_no,
+                    is_repair.then(|| u16::from_be_bytes([data[0], data[1]])),
+                    if is_repair {
+                        data.len() > 2
+                    } else {
+                        !data.is_empty()
+                    },
+                    header.timestamp,
+                    clock_rate.get(),
+                    self.rtp_stream_restart_detection,
+                    now,
+                )
+            };
         }
         let source_restarted = media_admission.restarted();
         let admitted_flow = media_admission.flow();
@@ -3943,6 +3949,13 @@ mod tests {
             .find(|p| p.spec().codec == crate::format::Codec::Vp8 && p.resend().is_some())
             .copied()
             .unwrap();
+        let other = session
+            .codec_config
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == crate::format::Codec::Vp9 && p.resend().is_some())
+            .copied()
+            .unwrap();
         session.streams.expect_stream_rx(
             101.into(),
             Some(201.into()),
@@ -3952,15 +3965,16 @@ mod tests {
         let mut exts = ExtensionMap::empty();
         exts.set(3, Extension::TransportSequenceNumber);
         add_twcc_video(&mut session, params.pt(), exts.clone());
+        session.medias[0].set_remote_pts(vec![params.pt(), other.pt()]);
         session.exts = exts.clone();
-        let mut feed = |session: &mut Session, repair: bool, sn: u16, tcc: u16, payload: &[u8]| {
+        let mut feed = |session: &mut Session,
+                        repair_pt: Option<crate::rtp_::Pt>,
+                        sn: u16,
+                        tcc: u16,
+                        payload: &[u8]| {
             let mut bytes = vec![
                 0x90,
-                if repair {
-                    *params.resend().unwrap()
-                } else {
-                    *params.pt()
-                },
+                *repair_pt.unwrap_or(params.pt()),
                 0,
                 0,
                 0,
@@ -3974,14 +3988,16 @@ mod tests {
             ];
             bytes[2..4].copy_from_slice(&sn.to_be_bytes());
             bytes[4..8].copy_from_slice(&3000u32.to_be_bytes());
-            bytes[8..12].copy_from_slice(&(if repair { 201u32 } else { 101u32 }).to_be_bytes());
+            bytes[8..12].copy_from_slice(
+                &(if repair_pt.is_some() { 201u32 } else { 101u32 }).to_be_bytes(),
+            );
             bytes.extend_from_slice(&[0xbe, 0xde, 0, 1, 0x31, (tcc >> 8) as u8, tcc as u8, 0]);
             bytes.extend_from_slice(payload);
             let header = RtpHeader::parse(&bytes, &exts).unwrap();
             let encrypted = tx.protect_rtp(&bytes, &header, u64::from(sn));
             session.handle_rtp_receive(now, &encrypted);
         };
-        feed(&mut session, false, 100, 400, &[0x10, 0, 1]);
+        feed(&mut session, None, 100, 400, &[0x10, 0, 1]);
         assert!(session.pending_packet.take().is_some());
         session.streams.take_receive_traffic();
         for (outer, tcc, payload) in [
@@ -3989,7 +4005,7 @@ mod tests {
             (11, 402, vec![0, 100, 0x10, 0, 1]),
             (11, 403, vec![0, 100, 0x10, 0, 1]),
         ] {
-            feed(&mut session, true, outer, tcc, &payload);
+            feed(&mut session, params.resend(), outer, tcc, &payload);
             assert!(
                 session.pending_packet.is_none(),
                 "duplicate original media must never redeliver"
@@ -4009,6 +4025,20 @@ mod tests {
             (source.packets, source.expected_packets, source.duplicates),
             (4, 1, 3)
         );
+        // A delayed repair for another negotiated codec must not consume
+        // the original sequence number in the active VP8 receiver.
+        feed(&mut session, other.resend(), 12, 404, &[0, 101, 0x10, 0, 1]);
+        assert!(session.pending_packet.is_none());
+        assert_eq!(session.twcc_rx_register.max_seq().map(|s| *s), Some(404));
+        assert!(session.streams.take_receive_traffic().is_empty());
+        feed(
+            &mut session,
+            params.resend(),
+            13,
+            405,
+            &[0, 101, 0x10, 0, 1],
+        );
+        assert_eq!(*session.pending_packet.take().unwrap().seq_no, 101);
     }
 
     #[test]
