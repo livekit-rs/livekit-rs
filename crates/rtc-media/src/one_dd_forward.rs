@@ -30,6 +30,13 @@ pub(crate) struct Sources {
     frame_reports: [Option<SenderInfo>; 3],
 }
 
+// Frame assembly may complete after a newer RTCP event was already processed.
+fn update_report(slot: &mut Option<SenderInfo>, report: SenderInfo) {
+    if slot.as_ref().is_none_or(|last| !report.is_older_than(last)) {
+        *slot = Some(report);
+    }
+}
+
 impl Sources {
     pub fn engaged(&self, layer: usize) -> bool {
         self.encodings.get(layer).is_some_and(Option::is_some)
@@ -46,18 +53,18 @@ impl Sources {
             self.frame_reports[layer] = None;
         }
         if let Some(sr) = report.filter(|sr| *sr.ssrc == ssrc) {
-            self.frame_reports[layer] = Some(sr);
+            update_report(&mut self.frame_reports[layer], sr);
         }
     }
 
     pub fn report(&mut self, layer: usize, report: SenderInfo) {
         if self.frame_ssrc.get(layer) == Some(&Some(*report.ssrc)) {
-            self.frame_reports[layer] = Some(report);
+            update_report(&mut self.frame_reports[layer], report);
         }
         if let Some(encoding) = self.encodings.get_mut(layer).and_then(Option::as_mut)
             && encoding.ssrc == *report.ssrc
         {
-            encoding.report = Some(report);
+            update_report(&mut encoding.report, report);
         }
     }
 
@@ -102,7 +109,7 @@ impl Sources {
             .last_sender_info
             .filter(|report| *report.ssrc == ssrc)
         {
-            encoding.report = Some(report);
+            update_report(&mut encoding.report, report);
         }
         let packet = &data.packet;
         let sequence = encoding.source.normalize_sequence(

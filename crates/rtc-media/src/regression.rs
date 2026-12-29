@@ -10452,6 +10452,33 @@ fn primary_padding_without_rtx_preserves_encrypted_video() {
 }
 
 #[test]
+fn sender_clock_order_rejects_old_feedback_and_stale_frame_snapshots() {
+    use str0m::media::{Frequency, MediaTime};
+    use str0m::rtp::rtcp::SenderInfo;
+    let report = |ssrc: u32, seconds: u64, ticks: u64| SenderInfo {
+        ssrc: ssrc.into(),
+        ntp_time: std::time::UNIX_EPOCH + Duration::from_secs(seconds),
+        rtp_time: MediaTime::new(ticks, Frequency::NINETY_KHZ),
+        sender_packet_count: 1,
+        sender_octet_count: 100,
+    };
+    let mut sources = crate::one_dd_forward::Sources::default();
+    let first = report(42, 20, 0xffff_f000);
+    sources.observe_frame_source(0, 42, Some(first));
+    sources.report(0, report(42, 19, 0xffff_f100));
+    assert_eq!(sources.get_report(0), Some(first));
+    sources.observe_frame_source(0, 42, Some(report(42, 21, 0xffff_e000)));
+    assert_eq!(sources.get_report(0), Some(first));
+    let wrapped = report(42, 22, 0x1_0000_0100);
+    sources.report(0, wrapped);
+    sources.observe_frame_source(0, 42, Some(first));
+    assert_eq!(sources.get_report(0), Some(wrapped));
+    let replacement = report(43, 1, 100);
+    sources.observe_frame_source(0, 43, Some(replacement));
+    assert_eq!(sources.get_report(0), Some(replacement));
+}
+
+#[test]
 fn zero_ntp_cannot_unlock_a_simulcast_switch() {
     use str0m::rtp::rtcp::SenderInfo;
     let report = |ntp: u64| {
@@ -10468,9 +10495,14 @@ fn zero_ntp_cannot_unlock_a_simulcast_switch() {
         sources.report(0, report(ntp));
         assert!(sources.get_report(0).is_some());
         sources.report(0, report(0));
-        assert!(sources.get_report(0).is_none());
+        assert_eq!(
+            sources.get_report(0),
+            Some(report(ntp)),
+            "zero cannot replace a valid clock"
+        );
     }
-    sources.report(0, report(3u64 << 32));
+    sources = crate::one_dd_forward::Sources::default();
+    sources.observe_frame_source(0, 42, Some(report(3u64 << 32)));
     let earlier = report(1u64 << 32);
     assert_eq!(
         sources

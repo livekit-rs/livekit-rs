@@ -64,6 +64,19 @@ impl RtcpPacket for SenderReport {
     }
 }
 impl SenderInfo {
+    /// Compare reports after the receiver has extended the RTP timestamp.
+    /// A late packet from the preceding cycle can underflow the extension,
+    /// so compare the signed distance rather than raw unsigned numbers.
+    pub fn is_older_than(&self, previous: &Self) -> bool {
+        self.ssrc == previous.ssrc
+            && (self.ntp_time < previous.ntp_time
+                || (self
+                    .rtp_time
+                    .numer()
+                    .wrapping_sub(previous.rtp_time.numer()) as i64)
+                    < 0)
+    }
+
     /// A zero NTP timestamp carries no clock for inter-stream alignment.
     pub fn has_ntp_timestamp(&self) -> bool {
         self.ntp_time != SystemTime::from_ntp_64(0)

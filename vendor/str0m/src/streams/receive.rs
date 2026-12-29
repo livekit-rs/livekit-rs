@@ -355,6 +355,15 @@ impl StreamRx {
         // Clock rate is that of the last received packet.
         info.rtp_time = MediaTime::new(extended, clock_rate);
 
+        // Do not rewind the SR used for feedback and subsequent RTP packets.
+        // A detected source restart clears sender_info before the new epoch.
+        if self
+            .sender_info
+            .as_ref()
+            .is_some_and(|last| info.is_older_than(&last.info))
+        {
+            return;
+        }
         self.sender_info = Some(LastSenderInfo {
             received_at: now,
             info,
