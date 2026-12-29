@@ -4919,6 +4919,47 @@ mod tests {
     }
 
     #[test]
+    fn actual_srtcp_profile_extensions_do_not_report_loss_for_other_tracks() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        for (ssrc, mid) in [(101, "a"), (102, "b")] {
+            session
+                .streams
+                .declare_stream_tx(ssrc.into(), None, MidRid(mid.into(), None));
+        }
+
+        session.receiver_report_rtt_enabled = true;
+        let mut bytes = Vec::new();
+        for (kind, words) in [(201, 13), (200, 18)] {
+            // RC=1. The 24-byte profile extension resembles a second block.
+            bytes.extend_from_slice(&[0x81, kind, 0, words]);
+            bytes.extend_from_slice(&999u32.to_be_bytes());
+            if kind == 200 {
+                bytes.extend_from_slice(&[0; 20]);
+            }
+            for (ssrc, loss) in [(101u32, 7), (102, 240)] {
+                bytes.extend_from_slice(&ssrc.to_be_bytes());
+                bytes.push(loss);
+                bytes.extend_from_slice(&[0; 19]);
+            }
+        }
+        session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes));
+        let losses: Vec<_> = session.receiver_report_loss.iter()
+            .map(|r| (r.ssrc, r.fraction_lost)).collect();
+        assert_eq!(losses, [(101, 7)]);
+        let mut packets = VecDeque::new();
+        Rtcp::read_packet(&bytes, &mut packets);
+        assert!(matches!(packets.pop_front(), Some(Rtcp::ReceiverReport(r)) if r.reports.len() == 1));
+        assert!(matches!(packets.pop_front(), Some(Rtcp::SenderReport(r)) if r.reports.len() == 1));
+    }
+
+    #[test]
     fn actual_srtcp_long_nack_and_fir_keep_tail_entries() {
         let now = Instant::now();
         let crypto = crate::crypto::test_default_provider();

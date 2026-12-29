@@ -467,14 +467,17 @@ impl<'a> TryFrom<&'a [u8]> for Rtcp {
     fn try_from(buf: &'a [u8]) -> Result<Self, Self::Error> {
         let header: RtcpHeader = buf.try_into()?;
 
-        // By constraining the length, all subparsing can go
-        // until they exhaust the buffer length. This presupposes
-        // padding is removed from the input.
         let buf = &buf[4..];
+        // SR and RR may carry profile extensions after the declared blocks.
+        // Only RC determines which bytes can update per-stream statistics.
+        let report_body = |prefix: usize| {
+            buf.get(..prefix + 24 * header.count())
+                .ok_or("RTCP report count exceeds packet length")
+        };
 
         Ok(match header.rtcp_type() {
-            RtcpType::SenderReport => Rtcp::SenderReport(buf.try_into()?),
-            RtcpType::ReceiverReport => Rtcp::ReceiverReport(buf.try_into()?),
+            RtcpType::SenderReport => Rtcp::SenderReport(report_body(24)?.try_into()?),
+            RtcpType::ReceiverReport => Rtcp::ReceiverReport(report_body(4)?.try_into()?),
             RtcpType::SourceDescription => Rtcp::SourceDescription(buf.try_into()?),
             RtcpType::Goodbye => Rtcp::Goodbye((header.count(), buf).try_into()?),
             RtcpType::ApplicationDefined => return Err("Ignore RTCP type: ApplicationDefined"),
@@ -541,6 +544,21 @@ mod test {
 
     use super::twcc::{Delta, PacketChunk, PacketStatus};
     use super::*;
+
+    #[test]
+    fn zero_report_count_skips_extensions_and_missing_blocks_are_rejected() {
+        for (kind, len) in [(200, 52), (201, 32)] {
+            let mut wire = vec![0; len];
+            wire[..4].copy_from_slice(&[0x80, kind, 0, (len / 4 - 1) as u8]);
+            match Rtcp::try_from(wire.as_slice()).unwrap() {
+                Rtcp::SenderReport(sr) => assert!(sr.reports.is_empty()),
+                Rtcp::ReceiverReport(rr) => assert!(rr.reports.is_empty()),
+                _ => unreachable!(),
+            }
+            wire[0] = 0x82;
+            assert!(Rtcp::try_from(wire.as_slice()).is_err());
+        }
+    }
 
     #[test]
     fn long_fir_dispatches_common_target_only_once_across_lists() {
