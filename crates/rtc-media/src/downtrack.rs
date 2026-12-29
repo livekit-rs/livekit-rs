@@ -745,7 +745,8 @@ impl DownTrack {
         }
         self.rr_report_sequence = sequence;
         self.rr_rtt = Some(Duration::from_millis(u64::from(millis)));
-        true
+        // Go stores zero in RTPStatsSender but skips the participant callback.
+        millis != 0
     }
 
     /// Go DownTrack.keyFrameRequester uses its own sender's RTCP reports.

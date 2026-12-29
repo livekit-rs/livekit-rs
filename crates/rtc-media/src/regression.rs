@@ -2263,10 +2263,17 @@ fn layer_lock_retries_ignore_peer_rtt_without_a_track_report() {
     engine.down_timers(second);
     let third = engine.downs.get(di).unwrap().next_pli_at.unwrap();
     assert_eq!(third - second, Duration::from_millis(620));
-    engine.retire_receiver_report_source(di);
+    let d = engine.downs.get_mut(di).unwrap();
+    assert!(!d.observe_report_rtt(3, 0));
+    assert!(!d.observe_report_rtt(2, 310));
     engine.down_timers(third);
     let fourth = engine.downs.get(di).unwrap().next_pli_at.unwrap();
     assert_eq!(fourth - third, Duration::from_millis(200));
+    assert!(engine.downs.get_mut(di).unwrap().observe_report_rtt(4, 310));
+    engine.retire_receiver_report_source(di);
+    engine.down_timers(fourth);
+    let fifth = engine.downs.get(di).unwrap().next_pli_at.unwrap();
+    assert_eq!(fifth - fourth, Duration::from_millis(200));
 }
 
 #[test]

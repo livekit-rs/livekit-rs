@@ -9,7 +9,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-/// One changed, nonzero RTT from an authenticated report for a real sender.
+/// One changed RTT from an authenticated report for a real sender.
 #[derive(Clone, Copy, Debug)]
 pub struct ReceiverReportRtt {
     /// Native sender lifetime; changes on SSRC reset or logical rebinding.
@@ -117,10 +117,8 @@ impl Tracker {
             return;
         }
         self.last_rtt_ms = rtt_ms;
-        self.pending = None;
-        if rtt_ms == 0 {
-            return;
-        }
+        // Zero resets the sender's layer retry interval. The subscriber
+        // filters it only after updating the per-track estimate.
         self.sequence = self.sequence.checked_add(1).expect("RR sequence exhausted");
         self.pending = Some(ReceiverReportRtt {
             source_id: self.source_id,
@@ -191,6 +189,9 @@ mod tests {
         assert_eq!(report(&mut tracker, 3158, lsr, 375), Some(375));
         assert_eq!(report(&mut tracker, 3100, lsr, 500), Some(500));
         assert_eq!(report(&mut tracker, 3101, lsr, 625), Some(625));
+        tracker.marker = Some((2 << 32, start + std::time::Duration::from_secs(1)));
+        assert_eq!(report(&mut tracker, 3102, 2 << 16, 1000), Some(0));
+        assert_eq!(report(&mut tracker, 3103, 2 << 16, 1000), None);
     }
 
     #[test]
