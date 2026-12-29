@@ -2294,7 +2294,7 @@ impl MediaEngine {
         } else if let Some(send_side) = &mut t.send_side
             && send_side.stop_probe_cluster(now).is_some()
         {
-            t.native_padding_id = None;
+            Self::cancel_probe_burst(&mut t.rtc, &mut t.native_padding_id, &mut t.native_probe_expiry);
             t.rtc.bwe().cancel_validation(now);
             t.prober_deadline = None;
         }
@@ -2421,20 +2421,12 @@ impl MediaEngine {
                 }
                 continue;
             }
-            // The bounded padding producer can expire before the observer
-            // reaches its byte goal. Close that cluster once, then let the
-            // detector settle real feedback without adopting a vendor verdict.
-            if let Some(id) = t.native_padding_id {
-                use str0m::bwe::BweValidationStatus::{Pending, Running};
-                let live = t.rtc.bwe().snapshot().and_then(|s| s.last_validation)
-                    .is_some_and(|window| {
-                        window.id == id && matches!(window.status, Pending | Running)
-                    });
-                if !live {
-                    t.native_padding_id = None;
-                    if let Some(send_side) = &mut t.send_side {
-                        send_side.stop_probe_cluster(now);
-                    }
+            // A missing RR or an unavailable sender cannot hold the estimator
+            // open forever. Settle the measured traffic without a vendor verdict.
+            if t.native_probe_expiry.is_some_and(|deadline| now >= deadline) {
+                Self::cancel_probe_burst(&mut t.rtc, &mut t.native_padding_id, &mut t.native_probe_expiry);
+                if let Some(send_side) = &mut t.send_side {
+                    send_side.stop_probe_cluster(now);
                 }
             }
             let inputs = crate::send_side_bwe::ProbeInputs {
@@ -2449,7 +2441,7 @@ impl MediaEngine {
             };
             let mut ping = send_side.periodic_ping(&inputs, now);
             if ping.cancel_probe {
-                t.native_padding_id = None;
+                Self::cancel_probe_burst(&mut t.rtc, &mut t.native_padding_id, &mut t.native_probe_expiry);
                 t.rtc.bwe().cancel_validation(now);
             }
             if let Some(commit) = ping.commit_bps {
@@ -2469,7 +2461,7 @@ impl MediaEngine {
                 };
                 send_side.finish_probe_ping(&refreshed, &mut ping, now);
             }
-            Self::apply_probe_actions(t, &ping.actions, now);
+            let started = Self::apply_probe_actions(t, &ping.actions, now);
             let finalized = ping.probe_finalized;
             if let Some((signal, channel_capacity)) = finalized {
                 // Go logs this pair as `stream allocator: probe result`; the
@@ -2498,6 +2490,9 @@ impl MediaEngine {
                 .as_ref()
                 .and_then(|send_side| send_side.prober_deadline(now));
             t.poll_allocator_rtt(now);
+            if started {
+                self.mark_dirty(tid);
+            }
             if ping.media_boost {
                 reallocate.push((tid, AllocationPass::MediaProbe));
             }
@@ -2526,76 +2521,69 @@ impl MediaEngine {
                 };
                 send_side.process_prober(now)
             };
-            Self::apply_probe_actions(t, &actions, now);
+            let started = Self::apply_probe_actions(t, &actions, now);
             t.prober_deadline = t
                 .send_side
                 .as_ref()
                 .and_then(|send_side| send_side.prober_deadline(now));
+            if started {
+                self.mark_dirty(tid);
+            }
         }
     }
 
-    /// Resolve what the prober's clock asked the pacer to do. A cluster switch
-    /// opens the vendor pacer's probe window at the cluster's goal rate: that
-    /// window is this port's producer of the padding traffic Go asks for in
-    /// `handleSignalSendProbe`, and the bytes it emits come back through the
-    /// send-side boundary, where they are metered into the same bucket clock and
-    /// counted by the probe observer.
+    fn cancel_probe_burst(
+        rtc: &mut str0m::Rtc,
+        id: &mut Option<u64>,
+        expiry: &mut Option<Instant>,
+    ) {
+        *expiry = None;
+        if let Some(id) = id.take() {
+            rtc.direct_api().cancel_padding(id);
+        }
+    }
+
+    /// Service Go's cumulative byte demand with one bounded burst per
+    /// bucket. Only protected RTP outputs debit the prober, including RTX
+    /// replays. An empty cache falls back to padding on the same sender.
     fn apply_probe_actions(
         t: &mut crate::transport::Transport,
         actions: &[crate::send_side_bwe::ProbeAction],
         now: Instant,
-    ) {
+    ) -> bool {
         use crate::send_side_bwe::ProbeAction;
-        let mut window = None;
+        let mut started = false;
         for action in actions {
-            match action {
-                ProbeAction::StartCluster {
-                    desired_bps,
-                    duration,
-                } => window = Some((*desired_bps, *duration)),
-                // Upstream's `handleSignalSendProbe` asks the pacer for bytes;
-                // the pacer here is the vendor's, and the padding it emits
-                // during the open window comes back through the send-side
-                // boundary, where the prober meters it into the very bucket that
-                // produced this demand. The ask is therefore not a quantity this
-                // port has to carry: it is settled by the metering path, and only
-                // the demand itself is traced so a shortfall stays visible.
-                ProbeAction::SendProbe(bytes) => {
-                    tracing::trace!(transport = %t.id(), probe_bytes_to_send = bytes,
-                        "prober bucket demand is serviced by the open probe window");
+            match *action {
+                ProbeAction::StartCluster { desired_bps, duration } => {
+                    t.native_probes.started += 1;
+                    t.native_probe_expiry = Some(now + duration + Duration::from_secs(2));
+                    tracing::debug!(transport = %t.id(), goal_bps = desired_bps,
+                        goal_duration = ?duration, "allocator probe started");
                 }
+                ProbeAction::SendProbe(bytes) if bytes > 0 && t.native_probe_expiry.is_some_and(|at| now < at) => {
+                    match t.rtc.direct_api().request_allocator_probe(bytes as u64, now) {
+                        Ok(id) => {
+                            t.native_padding_id = Some(id);
+                            started = true;
+                        }
+                        // No RR yet, or the preceding burst still owns the
+                        // sender. The next bucket includes the outstanding debt.
+                        Err(str0m::PaddingRequestError::NoSource | str0m::PaddingRequestError::Busy) => {}
+                        Err(error) => {
+                            t.native_probes.refused_start += 1;
+                            Self::cancel_probe_burst(&mut t.rtc, &mut t.native_padding_id, &mut t.native_probe_expiry);
+                            if let Some(send_side) = &mut t.send_side {
+                                send_side.stop_probe_cluster(now);
+                            }
+                            tracing::debug!(?error, "allocator probe unavailable");
+                        }
+                    }
+                }
+                ProbeAction::SendProbe(_) => {}
             }
         }
-        if let Some((desired_bps, duration)) = window.filter(|(bps, _)| *bps > 0) {
-            t.native_probes.started += 1;
-            let rate = Bitrate::bps(desired_bps as u64);
-            let id = t.rtc.bwe().start_validation_with_pacing(rate, rate, now);
-            t.native_padding_id = id;
-            if id.is_none() {
-                // Upstream cannot reach this state: its pacer owns the probe
-                // traffic, so a cluster always has a producer. Here the padding
-                // source is a vendor window that can refuse, and a cluster whose
-                // window never opened would sit active with no traffic and no
-                // way to reach its goal. Retire it like any other stopped probe,
-                // which lets the next ping finalize it; the regulator's own
-                // earliest-next-probe instant still gates the retry, so a
-                // persistent refusal cannot turn into a per-tick probe loop.
-                t.native_probes.refused_start += 1;
-                if let Some(send_side) = &mut t.send_side {
-                    send_side.stop_probe_cluster(now);
-                }
-                tracing::debug!(transport = %t.id(), goal_bps = desired_bps,
-                    "probe window refused: cluster retired instead of left active");
-            }
-            // The legacy controller is not registered here. Its validation slot
-            // is created only by its own `tick`, which does not run in native
-            // mode, so a binding would either be dropped as a no-op or leave a
-            // request that its ledger can never admit or fail. The native
-            // accounting above and the outcome booked from the next ping's
-            // finalization are the whole record of this cluster.
-            tracing::debug!(transport = %t.id(), probe_cluster = ?id, goal_bps = desired_bps,
-                goal_duration = ?duration, "allocator prober opened the probe window");
-        }
+        started
     }
 
     /// Production router for the vendor's send-side observation stream. The
@@ -2649,7 +2637,7 @@ impl MediaEngine {
                 // `maybeStopProbe`: an unclear channel must not keep a probe
                 // running; the cluster stays active until it finalizes.
                 if send_side.stop_probe_cluster(at).is_some() {
-                    t.native_padding_id = None;
+                    Self::cancel_probe_burst(&mut t.rtc, &mut t.native_padding_id, &mut t.native_probe_expiry);
                     t.rtc.bwe().cancel_validation(at);
                     t.prober_deadline = None;
                 }
@@ -2685,7 +2673,7 @@ impl MediaEngine {
             // estimator finalizes it on the next ping.
             let pci = send_side.end_probe_cluster(completed.id, at);
             if pci.id != crate::send_side_bwe::PROBE_CLUSTER_ID_INVALID {
-                t.native_padding_id = None;
+                Self::cancel_probe_burst(&mut t.rtc, &mut t.native_padding_id, &mut t.native_probe_expiry);
                 t.prober_deadline = None;
                 t.rtc.bwe().cancel_validation(at);
                 tracing::debug!(transport = %tid, cluster = pci.id,
@@ -3216,7 +3204,7 @@ impl MediaEngine {
         if was_deficient && !t.allocator_deficient {
             if let Some(send_side) = &mut t.send_side {
                 send_side.reset_allocator(now);
-                t.native_padding_id = None;
+                Self::cancel_probe_burst(&mut t.rtc, &mut t.native_padding_id, &mut t.native_probe_expiry);
                 t.prober_deadline = None;
                 t.rtc.bwe().cancel_validation(now);
             }

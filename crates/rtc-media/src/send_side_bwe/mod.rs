@@ -630,7 +630,7 @@ impl SendSideBwe {
         // even while an allocator probe is active. Still track its TWCC.
         // StreamAllocator.AddTrack stamps only video downtracks.
         let eligible = !packet.is_audio && !packet.is_dropped_slot();
-        let is_probe = packet.is_padding && eligible;
+        let is_probe = (packet.is_padding || packet.is_probe_rtx) && eligible;
         let stamp = if !eligible {
             PROBE_CLUSTER_ID_INVALID
         } else {
@@ -645,7 +645,7 @@ impl SendSideBwe {
             self.origin,
         );
         let completed = completed.then_some(self.observer.pci);
-        if packet.is_padding {
+        if packet.is_padding || packet.is_probe_rtx {
             // Upstream meters probe traffic inside `handleSignalSendProbe`, from
             // the return value of `WriteProbePackets` — bytes the track really
             // wrote. This boundary is the equivalent place: the vendor has
@@ -1105,6 +1105,7 @@ mod tests {
             is_audio: false,
             is_padding: false,
             is_rtx: false,
+            is_probe_rtx: false,
             twcc_negotiated: true,
             transport_sequence: Some(sequence),
         })
@@ -1182,6 +1183,7 @@ mod tests {
             is_audio: false,
             is_padding: true,
             is_rtx: false,
+            is_probe_rtx: false,
             twcc_negotiated: false,
             transport_sequence: None,
         }))
@@ -1224,6 +1226,7 @@ mod tests {
                 is_audio: false,
                 is_padding: false,
                 is_rtx: false,
+                is_probe_rtx: false,
                 twcc_negotiated: true,
                 transport_sequence: None,
             }))
@@ -1353,6 +1356,7 @@ mod tests {
                 is_audio: false,
                 is_padding: true,
                 is_rtx: false,
+                is_probe_rtx: false,
                 twcc_negotiated: true,
                 transport_sequence: Some(sequence),
             })

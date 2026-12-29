@@ -3496,6 +3496,7 @@ fn send_side_sent(at: Instant, sequence: u16) -> str0m::SendSideFeedback {
         is_audio: false,
         is_padding: false,
         is_rtx: false,
+        is_probe_rtx: false,
         twcc_negotiated: true,
         transport_sequence: Some(sequence),
     })
@@ -5289,7 +5290,6 @@ fn encrypted_probe_fixture(start: Instant) -> (MediaEngine, TransportId, Rtc) {
 
 #[test]
 fn expired_padding_window_releases_the_probe_without_feedback() {
-    use str0m::bwe::BweValidationStatus;
     let start = Instant::now();
     let (mut engine, tid, _peer) = encrypted_probe_fixture(start);
     let due = start + Duration::from_secs(5);
@@ -5303,8 +5303,8 @@ fn expired_padding_window_releases_the_probe_without_feedback() {
     assert_ne!(cluster, crate::send_side_bwe::PROBE_CLUSTER_ID_INVALID);
     let expired = due + Duration::from_secs(3);
     t.rtc.handle_input(str0m::Input::Timeout(expired)).unwrap();
-    let window = t.rtc.bwe().snapshot().unwrap().last_validation.unwrap();
-    assert_eq!(window.status, BweValidationStatus::Failed);
+    assert!(t.native_probe_expiry.unwrap() <= expired);
+    assert!(t.rtc.bwe().snapshot().unwrap().last_validation.is_none());
     engine.probe_ping(expired);
     let t = &engine.transports[&tid];
     assert!(t.prober_deadline.is_none());
@@ -5320,7 +5320,6 @@ fn expired_padding_window_releases_the_probe_without_feedback() {
 
 #[test]
 fn native_warning_cancels_the_active_padding_window_before_finalization() {
-    use str0m::bwe::BweValidationStatus;
     let start = Instant::now();
     let (mut engine, tid, _peer) = encrypted_probe_fixture(start);
     let due = start + Duration::from_secs(5);
@@ -5334,15 +5333,14 @@ fn native_warning_cancels_the_active_padding_window_before_finalization() {
         .note_allocation(0, Some(10_000_000));
     engine.probe_ping(due);
     let t = engine.transports.get_mut(&tid).unwrap();
-    let window = t.rtc.bwe().snapshot().unwrap().last_validation.unwrap();
-    assert_eq!(window.status, BweValidationStatus::Pending);
+    assert!(t.native_probe_expiry.is_some());
+    assert!(t.rtc.bwe().snapshot().unwrap().last_validation.is_none());
     let cluster = t.send_side.as_ref().unwrap().probe_cluster_id();
     assert_ne!(cluster, crate::send_side_bwe::PROBE_CLUSTER_ID_INVALID);
     drive_esmj30x_group(&mut engine, tid, start, 0);
     let t = engine.transports.get_mut(&tid).unwrap();
-    let stopped = t.rtc.bwe().snapshot().unwrap().last_validation.unwrap();
-    assert_eq!(stopped.id, window.id);
-    assert_eq!(stopped.status, BweValidationStatus::Cancelled);
+    assert!(t.native_probe_expiry.is_none());
+    assert!(t.native_padding_id.is_none());
     assert!(t.prober_deadline.is_none());
     assert_eq!(t.send_side.as_ref().unwrap().probe_cluster_id(), cluster);
 }
@@ -9111,6 +9109,7 @@ fn pion_feedback_owner_generation_is_retired_on_transport_failure() {
         is_audio: false,
         is_padding: false,
         is_rtx: false,
+        is_probe_rtx: false,
         twcc_negotiated: true,
         transport_sequence: Some(1),
     };
@@ -9211,6 +9210,7 @@ fn actual_source_owner_dispatches_prefix_before_later_admitted_error() {
                     is_audio: false,
                     is_padding: false,
                     is_rtx: false,
+                    is_probe_rtx: false,
                     twcc_negotiated: true,
                     transport_sequence: Some(step["transport_sequence"].as_u64().unwrap() as u16),
                 })

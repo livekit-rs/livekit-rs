@@ -324,7 +324,9 @@ pub(crate) struct Transport {
     pub min_channel_capacity_bps: i64,
     /// `Prober.run`'s ticker re-arm: when the bucket clock next wants to run.
     pub prober_deadline: Option<Instant>,
-    /// Vendor padding window currently feeding the native probe observer.
+    /// Stop a stranded cluster if no eligible video sender becomes available.
+    pub native_probe_expiry: Option<Instant>,
+    /// Currently authorized bucket, cancelled when the cluster ends.
     pub native_padding_id: Option<u64>,
     pub allocator_ping_at: Option<Instant>,
     /// Lock state used when ranking deficient tracks for padding probes.
@@ -530,6 +532,7 @@ impl Transport {
             min_channel_capacity_bps,
             prober_deadline: None,
             native_padding_id: None,
+            native_probe_expiry: None,
             allocator_ping_at: None,
             probe_locks: Vec::new(),
             native_probes: NativeProbeCounters::default(),

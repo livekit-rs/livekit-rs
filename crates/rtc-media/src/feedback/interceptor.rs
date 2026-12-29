@@ -188,6 +188,7 @@ mod tests {
             is_audio: false,
             is_padding: false,
             is_rtx: false,
+            is_probe_rtx: false,
             twcc_negotiated: true,
             transport_sequence: Some(7),
         };
@@ -242,6 +243,7 @@ mod tests {
             is_audio: false,
             is_padding: false,
             is_rtx: false,
+            is_probe_rtx: false,
             twcc_negotiated: true,
             transport_sequence: Some(1),
         })
@@ -326,6 +328,7 @@ mod sent_source_oracle {
                 is_audio: false,
                 is_padding: false,
                 is_rtx: false,
+                is_probe_rtx: false,
                 twcc_negotiated: case["twcc_negotiated"].as_bool().unwrap(),
                 transport_sequence: case["extension_present"]
                     .as_bool()
@@ -432,6 +435,7 @@ mod prefix_wire_source_oracle {
                         is_audio: false,
                         is_padding: false,
                         is_rtx: false,
+                        is_probe_rtx: false,
                         twcc_negotiated: true,
                         transport_sequence: Some(
                             step["transport_sequence"].as_u64().unwrap() as u16

@@ -539,7 +539,18 @@ impl Session {
         now: Instant,
         mid: Option<Mid>,
     ) -> Result<u64, crate::PaddingRequestError> {
-        if self.bwe.is_some() {
+        self.start_probe_burst(bytes, duration, now, mid, false)
+    }
+
+    pub(crate) fn start_probe_burst(
+        &mut self,
+        bytes: u64,
+        duration: Duration,
+        now: Instant,
+        mid: Option<Mid>,
+        allocator: bool,
+    ) -> Result<u64, crate::PaddingRequestError> {
+        if self.bwe.is_some() && !allocator {
             return Err(crate::PaddingRequestError::NativeBweEnabled);
         }
         if self.rtp_closing || !self.ready_for_srtp() {
@@ -556,8 +567,14 @@ impl Session {
         duration: Duration,
         now: Instant,
         mid: Option<Mid>,
+        allocator: bool,
     ) -> Result<u64, crate::PaddingRequestError> {
         use crate::remote_padding::{MAX_PROBE_RTX, Replay};
+        if allocator && (self.send_side_observer.is_none() || self.bwe.is_none()
+            || self.pacer.active_cluster().is_some())
+        {
+            return Err(crate::PaddingRequestError::NotReady);
+        }
         if bytes == 0 {
             return Err(crate::PaddingRequestError::InvalidLimits);
         }
@@ -578,7 +595,7 @@ impl Session {
             let ceiling = bytes.saturating_mul(3)
                 .saturating_add(MAX_PROBE_RTX as u64)
                 .min(16 * 1024 * 1024);
-            let id = self.request_padding_burst(ceiling, duration, now, Some(owner.mid()))?;
+            let id = self.start_probe_burst(ceiling, duration, now, Some(owner.mid()), allocator)?;
             self.remote_padding.replay = Some(Replay {
                 source,
                 exhausted: Vec::new(),
@@ -587,6 +604,9 @@ impl Session {
                 remaining: bytes,
             });
             return Ok(id);
+        }
+        if allocator {
+            return Err(crate::PaddingRequestError::NoSource);
         }
         self.request_probe_packets(bytes.div_ceil(275).min(32_768), duration, now, mid)
     }
@@ -2390,6 +2410,7 @@ impl Session {
             is_audio: media.kind() == crate::media::MediaKind::Audio,
             is_padding,
             is_rtx: is_retransmission,
+            is_probe_rtx: replay,
             twcc_negotiated: twcc_enabled,
             transport_sequence: header.ext_vals.transport_cc,
         };
@@ -2559,6 +2580,7 @@ impl Session {
                     is_audio: false,
                     is_padding: false,
                     is_rtx: false,
+                    is_probe_rtx: false,
                     twcc_negotiated: transport_seq.is_some(),
                     transport_sequence: header.ext_vals.transport_cc,
                 }));

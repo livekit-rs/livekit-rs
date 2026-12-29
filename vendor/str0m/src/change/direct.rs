@@ -146,7 +146,19 @@ impl<'a> DirectApi<'a> {
         now: std::time::Instant,
         mid: Option<crate::rtp_::Mid>,
     ) -> Result<u64, crate::PaddingRequestError> {
-        self.rtc.session.request_receiver_probe(bytes, duration, now, mid)
+        self.rtc.session.request_receiver_probe(bytes, duration, now, mid, false)
+    }
+
+    /// Service one application-owned TWCC probe bucket using the video
+    /// sender's RTX history or padding. The caller disables automatic probing.
+    pub fn request_allocator_probe(
+        &mut self,
+        bytes: u64,
+        now: std::time::Instant,
+    ) -> Result<u64, crate::PaddingRequestError> {
+        self.rtc.session.request_receiver_probe(
+            bytes, std::time::Duration::from_secs(1), now, None, true,
+        )
     }
 
     /// Send a bounded burst of full 255-byte RTP padding packets. The packet

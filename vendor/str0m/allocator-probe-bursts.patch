@@ -1,0 +1,121 @@
+--- a/src/change/direct.rs
++++ b/src/change/direct.rs
+@@ -145,9 +145,21 @@
+         duration: std::time::Duration,
+         now: std::time::Instant,
+         mid: Option<crate::rtp_::Mid>,
+     ) -> Result<u64, crate::PaddingRequestError> {
+-        self.rtc.session.request_receiver_probe(bytes, duration, now, mid)
++        self.rtc.session.request_receiver_probe(bytes, duration, now, mid, false)
++    }
++
++    /// Service one application-owned TWCC probe bucket using the video
++    /// sender's RTX history or padding. The caller disables automatic probing.
++    pub fn request_allocator_probe(
++        &mut self,
++        bytes: u64,
++        now: std::time::Instant,
++    ) -> Result<u64, crate::PaddingRequestError> {
++        self.rtc.session.request_receiver_probe(
++            bytes, std::time::Duration::from_secs(1), now, None, true,
++        )
+     }
+
+     /// Send a bounded burst of full 255-byte RTP padding packets. The packet
+     /// count is independent of extension lengths and the SRTP authentication tag.
+--- a/src/send_side_feedback.rs
++++ b/src/send_side_feedback.rs
+@@ -24,8 +24,10 @@
+     /// Whether this datagram is padding (blank padding or probe padding).
+     pub is_padding: bool,
+     /// Whether this datagram is an RTX retransmission.
+     pub is_rtx: bool,
++    /// RTX history replay requested by the prober rather than a NACK.
++    pub is_probe_rtx: bool,
+     /// Whether this media negotiated the transport sequence extension.
+     pub twcc_negotiated: bool,
+     /// Transport sequence actually encoded in this packet, when present.
+     pub transport_sequence: Option<u16>,
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -538,9 +538,20 @@
+         duration: Duration,
+         now: Instant,
+         mid: Option<Mid>,
+     ) -> Result<u64, crate::PaddingRequestError> {
+-        if self.bwe.is_some() {
++        self.start_probe_burst(bytes, duration, now, mid, false)
++    }
++
++    pub(crate) fn start_probe_burst(
++        &mut self,
++        bytes: u64,
++        duration: Duration,
++        now: Instant,
++        mid: Option<Mid>,
++        allocator: bool,
++    ) -> Result<u64, crate::PaddingRequestError> {
++        if self.bwe.is_some() && !allocator {
+             return Err(crate::PaddingRequestError::NativeBweEnabled);
+         }
+         if self.rtp_closing || !self.ready_for_srtp() {
+             return Err(crate::PaddingRequestError::NotReady);
+@@ -555,10 +566,16 @@
+         bytes: u64,
+         duration: Duration,
+         now: Instant,
+         mid: Option<Mid>,
++        allocator: bool,
+     ) -> Result<u64, crate::PaddingRequestError> {
+         use crate::remote_padding::{MAX_PROBE_RTX, Replay};
++        if allocator && (self.send_side_observer.is_none() || self.bwe.is_none()
++            || self.pacer.active_cluster().is_some())
++        {
++            return Err(crate::PaddingRequestError::NotReady);
++        }
+         if bytes == 0 {
+             return Err(crate::PaddingRequestError::InvalidLimits);
+         }
+         if let Some(owner) = self.select_padding_source(mid, true)
+@@ -577,17 +594,20 @@
+             // sender becomes exempt, its successor may have RTX history.
+             let ceiling = bytes.saturating_mul(3)
+                 .saturating_add(MAX_PROBE_RTX as u64)
+                 .min(16 * 1024 * 1024);
+-            let id = self.request_padding_burst(ceiling, duration, now, Some(owner.mid()))?;
++            let id = self.start_probe_burst(ceiling, duration, now, Some(owner.mid()), allocator)?;
+             self.remote_padding.replay = Some(Replay {
+                 source,
+                 exhausted: Vec::new(),
+                 sent_on_source: false,
+                 sequences,
+                 remaining: bytes,
+             });
+             return Ok(id);
++        }
++        if allocator {
++            return Err(crate::PaddingRequestError::NoSource);
+         }
+         self.request_probe_packets(bytes.div_ceil(275).min(32_768), duration, now, mid)
+     }
+
+@@ -2389,8 +2409,9 @@
+             packet_bytes: plain_size,
+             is_audio: media.kind() == crate::media::MediaKind::Audio,
+             is_padding,
+             is_rtx: is_retransmission,
++            is_probe_rtx: replay,
+             twcc_negotiated: twcc_enabled,
+             transport_sequence: header.ext_vals.transport_cc,
+         };
+         if let Some(observer) = &mut self.send_side_observer {
+@@ -2558,8 +2579,9 @@
+                     packet_bytes: wire.len(),
+                     is_audio: false,
+                     is_padding: false,
+                     is_rtx: false,
++                    is_probe_rtx: false,
+                     twcc_negotiated: transport_seq.is_some(),
+                     transport_sequence: header.ext_vals.transport_cc,
+                 }));
+             }

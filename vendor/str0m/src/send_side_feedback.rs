@@ -25,6 +25,8 @@ pub struct SendSidePacket {
     pub is_padding: bool,
     /// Whether this datagram is an RTX retransmission.
     pub is_rtx: bool,
+    /// RTX history replay requested by the prober rather than a NACK.
+    pub is_probe_rtx: bool,
     /// Whether this media negotiated the transport sequence extension.
     pub twcc_negotiated: bool,
     /// Transport sequence actually encoded in this packet, when present.

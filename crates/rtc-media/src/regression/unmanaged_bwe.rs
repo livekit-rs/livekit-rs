@@ -318,14 +318,19 @@ fn controlled_consumer(native: bool, probe: bool) {
                 if tick == 1500 {
                     // str0m merges report blocks into SR on duplex peers.
                     // Like DownTrack.handleRTCP, wait for a standalone RR.
-                    assert_eq!(
-                        rtc.direct_api()
-                            .request_receiver_probe(1, Duration::from_millis(100), now, Some(share_mid)),
-                        Err(str0m::PaddingRequestError::NoSource)
-                    );
-                    assert!(feedback.maybe_start(Some(200_000), true, false, rtc, now));
-                    feedback.service(rtc, true, now);
-                    assert!(feedback.deadline().is_some_and(|at| at > now));
+                    if native {
+                        assert_eq!(rtc.direct_api().request_allocator_probe(1, now),
+                            Err(str0m::PaddingRequestError::NoSource));
+                    } else {
+                        assert_eq!(
+                            rtc.direct_api()
+                                .request_receiver_probe(1, Duration::from_millis(100), now, Some(share_mid)),
+                            Err(str0m::PaddingRequestError::NoSource)
+                        );
+                        assert!(feedback.maybe_start(Some(200_000), true, false, rtc, now));
+                        feedback.service(rtc, true, now);
+                        assert!(feedback.deadline().is_some_and(|at| at > now));
+                    }
                     let mut api = peer.direct_api();
                     for (_, up) in engine.ups.iter() {
                         let ssrc = api.stream_tx_by_mid(up.mid, None).unwrap().ssrc();
@@ -337,6 +342,12 @@ fn controlled_consumer(native: bool, probe: bool) {
                             assert!(api.remove_stream_tx(ssrc));
                         }
                     }
+                }
+                if native {
+                    if tick == 2600 {
+                        break;
+                    }
+                    continue;
                 }
                 if !probing && tick >= 2600 {
                     // The same cluster can now emit on both video senders.
@@ -383,6 +394,43 @@ fn controlled_consumer(native: bool, probe: bool) {
             peer.is_connected() && sent,
             "actual ICE/DTLS handshake and RTP write required"
         );
+        if native && probe {
+            let due = start + Duration::from_secs(5);
+            let t = engine.transports.get_mut(&tid).unwrap();
+            if empty_history {
+                for mid in [share_mid, camera_mid] {
+                    t.rtc.direct_api().stream_tx_by_mid(mid, None).unwrap()
+                        .flush_receiver_restart_history();
+                }
+            }
+            // Exclude video startup padding emitted before this cluster.
+            let before = t.rtc.direct_api().remote_feedback_stats();
+            let base_padding = before.iter().map(|s| s.bytes_padding).sum::<u64>();
+            let base_replay = before.iter().map(|s| s.bytes_probe_rtx).sum::<u64>();
+            let base_charge = t.send_side.as_ref().unwrap().stats().probe_bucket_bytes;
+            t.bw_override_bps = 0;
+            t.allocator_deficient = true;
+            t.allocator_ping_at = Some(due);
+            t.send_side.as_mut().unwrap().note_allocation(0, Some(500_000));
+            engine.probe_ping(due);
+            for ms in 0..100 {
+                engine.handle_timeout(due + Duration::from_millis(ms));
+                if engine.transports[&tid].send_side.as_ref().unwrap().stats().probe_bucket_bytes > base_charge {
+                    break;
+                }
+            }
+            let t = engine.transports.get_mut(&tid).unwrap();
+            assert!(t.rtc.bwe().snapshot().unwrap().last_validation.is_none());
+            let stats = t.rtc.direct_api().remote_feedback_stats();
+            let replay = stats.iter().map(|s| s.bytes_probe_rtx).sum::<u64>() - base_replay;
+            let padding = stats.iter().map(|s| s.bytes_padding).sum::<u64>() - base_padding;
+            let charged = t.send_side.as_ref().unwrap().stats().probe_bucket_bytes - base_charge;
+            assert!(charged > 0, "no native bucket emitted: {stats:?}");
+            assert_eq!(charged, replay + padding, "replay={replay}, padding={padding}, before={before:?}, after={stats:?}");
+            assert_eq!(replay == 0, empty_history);
+            assert!(!packets.0.lock().unwrap().is_empty());
+            continue;
+        }
         if probe {
             let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
             let status = rtc.direct_api().padding_status().unwrap();
@@ -527,6 +575,11 @@ fn configured_unmanaged_exemption_drives_native_bwe_real_downtrack_and_srtp_pack
 #[test]
 fn configured_unmanaged_exemption_drives_feedback_owner_real_downtrack_and_srtp_packets() {
     controlled_consumer(false, false);
+}
+
+#[test]
+fn native_probe_buckets_meter_real_rtx_and_empty_history_padding() {
+    controlled_consumer(true, true);
 }
 
 #[test]
