@@ -4440,6 +4440,24 @@ fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocat
     e.allocate_transport(tid, first);
     assert_eq!(e.downs.get(camera).unwrap().last_grant.temporal, 1);
     assert_eq!(e.transports[&tid].allocated_bps, 600_000);
+
+    // The first four-second screen report prices the same T3 target that
+    // was initially charged at the declared whole-encoding rate.
+    let original = e.downs.get(share).unwrap().last_grant;
+    assert_eq!(original.temporal, 3);
+    let up = e.ups.get_mut(e.downs.get(share).unwrap().up).unwrap();
+    for temporal in 1..4 {
+        up.record_bitrate_bytes(0, temporal, 50_000, first);
+    }
+    let up = e.ups.get_mut(e.downs.get(camera).unwrap().up).unwrap();
+    for temporal in 0..4 {
+        up.record_bitrate_bytes(0, temporal, 75_000, first);
+    }
+    e.bitrate_report_timers(now + Duration::from_secs(4));
+    let share = e.downs.get(share).unwrap();
+    assert_eq!(share.last_grant, original);
+    assert_eq!(e.transports[&tid].allocated_bps, 750_000);
+    assert_eq!(share.last_requested_bps, 350_000);
 }
 
 #[test]

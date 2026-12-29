@@ -3108,13 +3108,14 @@ impl MediaEngine {
             None
         };
         // Unmuting can leave the same invalid grant but change its reason
-        // from muted to bandwidth-paused. Commit that stream state as well.
-        let resuming = |di: usize| matches!(pass, AllocationPass::Cooperative(changes)
-            if matches!(changes.get(&di), Some(LayerChange::Resume)));
+        // from muted to bandwidth-paused. AllocateOptimal also commits a new
+        // bandwidth request even when the share stays on the same layer.
+        let recommit = |di: usize| matches!(pass, AllocationPass::Cooperative(changes)
+            if matches!(changes.get(&di), Some(LayerChange::Resume | LayerChange::Optimal)));
         let mut released = Vec::new();
         let committed_deficit = |index: usize, grant| {
             let down = downs.get(*video.get(index)?)?;
-            (use_current && !resuming(video[index]) && grant == down.last_grant).then_some(down.allocation_deficient)
+            (use_current && !recommit(video[index]) && grant == down.last_grant).then_some(down.allocation_deficient)
         };
         if catch_up && let Some(budget) = t.recovery_capacity() {
             allocator::catch_up_with_state(&tracks, &mut fixed_grants, budget, committed_deficit);
@@ -3297,7 +3298,7 @@ impl MediaEngine {
                 // Go AllocateNextHigher updates lastAllocation only on a
                 // successful transition. Live rates still price the whole
                 // plan, but cannot replace an untouched track's fallback.
-                if use_current && !dry && !resuming(di) && grant == d.last_grant {
+                if use_current && !dry && !recommit(di) && grant == d.last_grant {
                     continue;
                 }
                 d.last_grant = grant;
