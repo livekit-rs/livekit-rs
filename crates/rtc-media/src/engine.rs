@@ -1454,6 +1454,7 @@ impl MediaEngine {
                     && let Some(u) = self.ups.get_mut(ui)
                 {
                     u.mark_paused(p.rid);
+                    u.update_layer_quality(now);
                 }
             }
             Event::SenderFeedback(f) => {

@@ -114,9 +114,11 @@ impl PacketTracker {
     }
 
     /// `StreamTracker.Observe` for a packet with payload.
-    pub(crate) fn observe(&mut self, now: Instant, packets: u64) {
+    /// Returns whether this observation changed layer availability.
+    pub(crate) fn observe(&mut self, now: Instant, packets: u64) -> bool {
+        let was_active = self.active;
         if packets == 0 {
-            return;
+            return self.active != was_active;
         }
         self.advance(now);
         if !self.initialized {
@@ -127,6 +129,7 @@ impl PacketTracker {
         self.count_since_last = self
             .count_since_last
             .saturating_add(u32::try_from(packets).unwrap_or(u32::MAX));
+        self.active != was_active
     }
 
     /// Status at `now` without mutating: pending checks are applied to a copy.
@@ -291,7 +294,9 @@ impl FrameTracker {
         *self = Self::new(self.min_fps);
     }
 
-    pub(crate) fn observe(&mut self, now: Instant, marker: bool, ts: u32) {
+    /// Returns whether this observation changed layer availability.
+    pub(crate) fn observe(&mut self, now: Instant, marker: bool, ts: u32) -> bool {
+        let was_active = self.active;
         self.advance(now);
         if self.last_check.is_none() {
             // The first packet activates a layer even without an RTP marker.
@@ -299,7 +304,7 @@ impl FrameTracker {
             self.active = true;
         }
         if !marker {
-            return;
+            return self.active != was_active;
         }
         if self.frames == 0 || ts.wrapping_sub(self.oldest_ts) > (1 << 31) {
             self.oldest_ts = ts;
@@ -308,6 +313,7 @@ impl FrameTracker {
             self.newest_ts = ts;
         }
         self.frames = self.frames.saturating_add(1);
+        self.active != was_active
     }
 
     pub(crate) fn is_active(&self, now: Instant) -> bool {

@@ -599,9 +599,15 @@ impl UpTrack {
 
     pub(crate) fn observe_frame(&mut self, spatial: i32, rid: Option<Rid>, now: Instant) {
         let s = &mut self.stats[spatial.clamp(0, 2) as usize];
+        let resumed = s.last_seen.is_none_or(|last| {
+            now.saturating_duration_since(last) > LAYER_AVAILABLE_WINDOW
+        });
         s.last_seen = Some(now);
         if rid.is_some() {
             s.rid = rid;
+        }
+        if resumed && !self.packet_tracked && !self.frame_tracking_eligible() {
+            self.update_layer_quality(now);
         }
     }
 
@@ -846,7 +852,11 @@ impl UpTrack {
                     packet.active_targets_updated
                 };
                 if tracks_vp9_dd_activity && let Some(spatial) = active_spatial {
-                    self.dd_active_spatial = Some(spatial.min(self.stats.len() - 1));
+                    let ceiling = Some(spatial.min(self.stats.len() - 1));
+                    if self.dd_active_spatial != ceiling {
+                        self.dd_active_spatial = ceiling;
+                        self.update_layer_quality(now);
+                    }
                 }
                 // The source starts a paused worker to drain existing bytes.
                 // After resume, only a fresh target update starts reporting.
@@ -862,10 +872,14 @@ impl UpTrack {
             let intervals = self.configured_bitrate_intervals();
             // Go's DD tracker observes the whole logical RTP packet.
             let mut legacy_counted = [false; 3];
+            let mut resumed = false;
             for (spatial, temporal) in packet.cost_targets() {
                 let Some(layer) = self.stats.get_mut(spatial) else {
                     continue;
                 };
+                resumed |= !tracks_vp9_dd_activity && layer.last_seen.is_none_or(|last| {
+                    now.saturating_duration_since(last) > LAYER_AVAILABLE_WINDOW
+                });
                 layer.last_seen = Some(now);
                 if intervals.is_some_and(|intervals| intervals[spatial].is_none()) {
                     continue;
@@ -883,6 +897,9 @@ impl UpTrack {
                         *bytes = bytes.saturating_add(payload_bytes as u64);
                     }
                 }
+            }
+            if resumed {
+                self.update_layer_quality(now);
             }
         }
         if packet.temporal() == 0 && self.av1_packet_t0_time != Some(time) {
@@ -1090,8 +1107,10 @@ impl UpTrack {
         if self.muted || !self.frame_tracking_eligible() {
             return;
         }
-        if let Some(Some(tracker)) = self.frame_trackers.get_mut(spatial) {
-            tracker.observe(now, marker, timestamp);
+        if let Some(Some(tracker)) = self.frame_trackers.get_mut(spatial)
+            && tracker.observe(now, marker, timestamp)
+        {
+            self.update_layer_quality(now);
         }
     }
 
@@ -1140,7 +1159,9 @@ impl UpTrack {
         };
         let tracker = &mut self.trackers[i];
         tracker.set_config(config.into());
-        tracker.observe(now, delta);
+        if tracker.observe(now, delta) {
+            self.update_layer_quality(now);
+        }
     }
 
     pub(crate) fn reset_stream_trackers(&mut self) {
@@ -1218,7 +1239,7 @@ impl UpTrack {
     }
 
     pub(crate) fn poll_layer_quality(&mut self, now: Instant) {
-        // Packet, frame and DD trackers can change between bitrate reports.
+        // A silent layer can expire without another packet to signal the change.
         if self.max_seen_temporal.is_some()
             && self.quality_polled_at.is_none_or(|at| {
                 now.saturating_duration_since(at) >= Duration::from_millis(50)
@@ -2048,6 +2069,19 @@ mod svc_tests {
                 assert_eq!(rates, bytes.map(|n| n * 8));
             }
         }
+    }
+
+    #[test]
+    fn first_packet_restores_quality_between_tracker_polls() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.max_seen_temporal = Some(0);
+        up.update_layer_quality(now);
+        up.observe_layer_count(0, 1, now + Duration::from_millis(10));
+        let end = now + Duration::from_millis(40);
+        up.scorer.add_sample(100, None, end);
+        // Only the first quarter of the window was missing the base layer.
+        assert!((up.scorer.update(end) - 93.0).abs() < 1e-6);
     }
 
     #[test]
