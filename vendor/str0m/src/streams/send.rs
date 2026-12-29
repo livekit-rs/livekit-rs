@@ -1327,6 +1327,7 @@ impl StreamTx {
             self.clock_rate = set_cr;
         }
 
+        let retired = pop_send_queue && self.send_queue.front_is_retired();
         if pop_send_queue {
             // poll_packet_regular leaves the packet in the head of the send_queue
             let pkt = self
@@ -1340,6 +1341,7 @@ impl StreamTx {
 
         let is_padding = is_padding || header.has_padding;
         Some(PacketReceipt {
+            retired,
             header,
             seq_no,
             is_padding,
@@ -2029,6 +2031,7 @@ impl StreamTx {
     pub fn retire_subscription(&mut self) {
         self.reset_receiver_report_source();
         self.flush_receiver_restart_history();
+        self.send_queue.retire_subscription();
         self.set_nack_throttled(false);
         self.rtx_max_spatial = None;
         self.reset_remote_feedback_meter();

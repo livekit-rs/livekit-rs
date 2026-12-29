@@ -2289,6 +2289,7 @@ impl Session {
         };
 
         let PacketReceipt {
+            retired,
             header,
             seq_no,
             is_padding,
@@ -2314,6 +2315,7 @@ impl Session {
         // Go attaches an encoder only to forwarded media. Decoder flushes
         // remain primary RTP for statistics but do not create repair groups.
         if primary
+            && !retired
             && !is_padding
             && self.fec_egress.protects(header.ssrc)
             && header
@@ -2387,7 +2389,7 @@ impl Session {
             observer.push(crate::SendSideFeedback::Sent(sent));
         }
         // Dropped slots count as wire traffic but carry no probe cluster ID.
-        if self.remote_feedback_enabled && !sent.is_dropped_slot() {
+        if self.remote_feedback_enabled && !retired && !sent.is_dropped_slot() {
             stream.observe_remote_output(
                 *seq_no,
                 plain_size,
@@ -3016,6 +3018,7 @@ impl Session {
 }
 
 pub struct PacketReceipt {
+    pub(crate) retired: bool,
     pub header: RtpHeader,
     pub seq_no: SeqNo,
     pub is_padding: bool,

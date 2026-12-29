@@ -409,6 +409,14 @@ fn controlled_consumer(native: bool, probe: bool) {
             assert!(feedback.accept_remb(&[*camera_ssrc], &stats));
             t.rtc.direct_api().stream_tx_by_mid(camera_mid, None).unwrap()
                 .set_nack_throttled(true);
+            let now = t.rtc.direct_api().padding_status().unwrap().last_output_at.unwrap()
+                + Duration::from_millis(100);
+            let pt = t.rtc.writer(camera_mid).unwrap().payload_params()
+                .find(|p| p.spec().codec == str0m::format::Codec::Vp8).unwrap().pt();
+            let frame = |seq: u64| str0m::rtp::RtpWrite::new(
+                pt, seq.into(), 96_000, now, vec![0x10, 0, 0, 0x9d, 1, 0x2a],
+            ).marker(true);
+            t.rtc.direct_api().stream_tx_by_mid(camera_mid, None).unwrap().write_rtp(frame(3));
             engine.retire_receiver_report_source(camera);
             let t = engine.transports.get_mut(&tid).unwrap();
             let stats = t.rtc.direct_api().remote_feedback_stats();
@@ -419,6 +427,17 @@ fn controlled_consumer(native: bool, probe: bool) {
             let stream = api.stream_tx_by_mid(camera_mid, None).unwrap();
             assert_eq!(stream.ssrc(), camera_ssrc);
             assert!(!stream.nack_throttled());
+            // The old paced frame and the new one share an SSRC, but only the
+            // latter belongs to the replacement subscription's feedback meter.
+            stream.write_rtp(frame(4));
+            for tick in 0..10 {
+                engine.dirty.push(tid);
+                engine.handle_timeout(now + Duration::from_millis(tick * 10));
+            }
+            let t = engine.transports.get_mut(&tid).unwrap();
+            let stats = t.rtc.direct_api().remote_feedback_stats();
+            let camera = stats.iter().find(|s| s.mid == camera_mid).unwrap();
+            assert_eq!(camera.packets_primary, 1);
         }
         let share = received
             .iter()

@@ -9,6 +9,8 @@ use super::RtpPacket;
 #[derive(Debug)]
 pub(crate) struct SendQueue {
     queue: VecDeque<RtpPacket>,
+    // FIFO prefix owned by subscriptions that have already detached.
+    retired: usize,
     total: TotalQueue,
     last_emitted: Option<Instant>,
 }
@@ -17,6 +19,7 @@ impl SendQueue {
     pub fn new() -> Self {
         Self {
             queue: VecDeque::new(),
+            retired: 0,
             total: TotalQueue::default(),
             last_emitted: None,
         }
@@ -28,6 +31,14 @@ impl SendQueue {
         for packet in &mut self.queue {
             packet.nackable = false;
         }
+    }
+
+    pub fn retire_subscription(&mut self) {
+        self.retired = self.queue.len();
+    }
+
+    pub fn front_is_retired(&self) -> bool {
+        self.retired != 0
     }
 
     pub fn push(&mut self, mut packet: RtpPacket) {
@@ -75,6 +86,7 @@ impl SendQueue {
         // Unwrap is OK, because peek() above must have returned a value
         // for us to be here.
         let packet = self.queue.pop_front().unwrap();
+        self.retired = self.retired.saturating_sub(1);
 
         // Must be timestamped
         assert!(packet.timestamp != not_happening());
@@ -118,6 +130,7 @@ impl SendQueue {
 
     pub(crate) fn clear(&mut self) {
         self.queue.clear();
+        self.retired = 0;
         self.total.clear();
         self.last_emitted = None;
     }
