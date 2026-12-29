@@ -1117,8 +1117,10 @@ mod tests {
             state: None,
             ..Default::default()
         };
-        store
-            .update_ingress_wire(&WireValue::from_message(seeded))
+        store.store_ingress(&seeded).await.unwrap();
+        redis::cmd("DEL")
+            .arg(format!("{{ingress}}_state:{}", seeded.ingress_id))
+            .query_async::<()>(&mut redis)
             .await
             .unwrap();
         let before = snapshot(&mut redis).await;
@@ -1171,8 +1173,10 @@ mod tests {
             state: None,
             ..Default::default()
         };
-        store
-            .update_ingress_wire(&WireValue::from_message(seeded))
+        store.store_ingress(&seeded).await.unwrap();
+        redis::cmd("DEL")
+            .arg(format!("{{ingress}}_state:{}", seeded.ingress_id))
+            .query_async::<()>(&mut redis)
             .await
             .unwrap();
         assert_eq!(store.list_ingress_wire("").await.unwrap().len(), 1);
@@ -1217,8 +1221,10 @@ mod tests {
             state: None,
             ..Default::default()
         };
-        store
-            .update_ingress_wire(&WireValue::from_message(seeded))
+        store.store_ingress(&seeded).await.unwrap();
+        redis::cmd("DEL")
+            .arg(format!("{{ingress}}_state:{}", seeded.ingress_id))
+            .query_async::<()>(&mut redis)
             .await
             .unwrap();
         // A state key that exists but does not parse is a store fault, not the absent-key case.

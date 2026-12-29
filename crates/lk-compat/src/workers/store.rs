@@ -11,6 +11,14 @@ use tokio::sync::Mutex;
 const EGRESS: &str = "egress";
 const ENDED: &str = "ended_egress";
 const INGRESS: &str = "ingress";
+const INGRESS_ATTEMPTS: usize = 5;
+
+fn ingress_conflict(kind: &str, id: &str) -> IoError {
+    IoError::typed(
+        "unavailable",
+        format!("could not store {kind} {id} after {INGRESS_ATTEMPTS} attempts: redis: transaction failed"),
+    )
+}
 const STREAM_KEY: &str = "{ingress}_stream_key";
 const INGRESS_STATE: &str = "{ingress}_state:";
 const ROOM_INGRESS: &str = "room_{ingress}:";
@@ -370,7 +378,7 @@ impl IoStore {
         value: &WireValue<pb::IngressInfo>,
     ) -> Result<(), IoError> {
         let info = &value.message;
-        self.update_ingress_wire(value).await?;
+        self.write_ingress_info(value, false).await?;
         self.update_ingress_state(&info.ingress_id, &pb::IngressState::default())
             .await
     }
@@ -382,6 +390,13 @@ impl IoStore {
         &self,
         value: &WireValue<pb::IngressInfo>,
     ) -> Result<(), IoError> {
+        self.write_ingress_info(value, true).await
+    }
+    async fn write_ingress_info(
+        &self,
+        value: &WireValue<pb::IngressInfo>,
+        must_exist: bool,
+    ) -> Result<(), IoError> {
         let info = &value.message;
         if info.ingress_id.is_empty() {
             return Err(IoError::ordinary("Missing IngressId"));
@@ -392,11 +407,13 @@ impl IoStore {
         let mut copy = info.clone();
         copy.state = None;
         let raw = value.wire.overlay(&copy).encode_to_vec();
-        for _ in 0..5 {
+        for _ in 0..INGRESS_ATTEMPTS {
+            // Recheck existence under WATCH on every retry. A concurrent delete
+            // invalidates EXEC and the next read must reject the stale update.
             let mut c = self.transaction_connection(INGRESS).await?;
             let old = match load_info(&self.endpoint, &mut c, &info.ingress_id).await {
                 Ok(v) => v,
-                Err(e) if e.is_ingress_not_found() => pb::IngressInfo::default(),
+                Err(e) if !must_exist && e.is_ingress_not_found() => pb::IngressInfo::default(),
                 Err(e) => {
                     unwatch(&mut c).await;
                     return Err(e);
@@ -434,8 +451,7 @@ impl IoStore {
                 return Ok(());
             }
         }
-        // Fixed Go exhausts optimistic retries with nil (do not claim a write).
-        Ok(())
+        Err(ingress_conflict("ingress", &info.ingress_id))
     }
     pub async fn update_ingress_state(
         &self,
@@ -455,7 +471,7 @@ impl IoStore {
             return Err(IoError::ordinary("Missing IngressId"));
         }
         let key = format!("{INGRESS_STATE}{id}");
-        for _ in 0..5 {
+        for _ in 0..INGRESS_ATTEMPTS {
             let mut c = self.transaction_connection(&key).await?;
             let old = match load_state_optional(&self.endpoint, &mut c, id).await {
                 Ok(v) => v.unwrap_or_default(),
@@ -487,7 +503,7 @@ impl IoStore {
                 return Ok(());
             }
         }
-        Ok(())
+        Err(ingress_conflict("ingress state", id))
     }
     pub async fn delete_ingress(&self, info: &pb::IngressInfo) -> Result<(), IoError> {
         let mut c = self.connection.lock().await;

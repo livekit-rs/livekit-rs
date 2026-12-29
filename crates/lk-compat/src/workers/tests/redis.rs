@@ -179,6 +179,17 @@ async fn real_redis_store_retains_unknowns_generation_order_indexes_and_version_
     );
     store.delete_ingress(&next).await.unwrap();
     assert!(store.load_ingress(&ingress.ingress_id).await.is_err());
+    // A writer holding a pre-delete snapshot must not recreate any index.
+    next.room_name = "stale-room".into();
+    assert!(store.update_ingress(&next).await.unwrap_err().is_ingress_not_found());
+    assert!(store.load_ingress(&next.ingress_id).await.unwrap_err().is_ingress_not_found());
+    assert!(store.list_ingress("stale-room").await.unwrap().is_empty());
+    assert!(!redis::cmd("HEXISTS")
+        .arg("{ingress}_stream_key")
+        .arg(&next.stream_key)
+        .query_async::<bool>(&mut redis)
+        .await
+        .unwrap());
 }
 #[tokio::test]
 #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
