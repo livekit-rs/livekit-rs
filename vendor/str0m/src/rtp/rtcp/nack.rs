@@ -60,6 +60,18 @@ impl WordSized for NackEntry {
     }
 }
 
+impl Nack {
+    pub(super) fn parse_entries(entries: &[u8]) -> ReportList<NackEntry> {
+        let mut reports = ReportList::new();
+        for buf in entries.chunks_exact(4).take(31) {
+            let pid = u16::from_be_bytes([buf[0], buf[1]]);
+            let blp = u16::from_be_bytes([buf[2], buf[3]]);
+            reports.push(NackEntry { pid, blp });
+        }
+        reports
+    }
+}
+
 impl<'a> TryFrom<&'a [u8]> for Nack {
     type Error = &'static str;
 
@@ -71,18 +83,7 @@ impl<'a> TryFrom<&'a [u8]> for Nack {
         let sender_ssrc = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]).into();
         let ssrc = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]).into();
 
-        let mut reports = ReportList::new();
-
-        let mut buf = &buf[8..];
-        let count = buf.len() / 4;
-        let max = count.min(31);
-
-        for _ in 0..max {
-            let pid = u16::from_be_bytes([buf[0], buf[1]]);
-            let blp = u16::from_be_bytes([buf[2], buf[3]]);
-            reports.push(NackEntry { pid, blp });
-            buf = &buf[4..];
-        }
+        let reports = Self::parse_entries(&buf[8..]);
 
         Ok(Nack {
             sender_ssrc,

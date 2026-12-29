@@ -1750,7 +1750,7 @@ impl Session {
             observer.report(now, &unprotected);
         }
         if self.downtrack_dlrr {
-            Rtcp::read_packet_with_xr(&unprotected, &mut self.feedback_rx, |ssrc, blocks| {
+            Rtcp::read_packet_with_xr(&unprotected, &mut self.feedback_rx, self.require_fir_media_ssrc, |ssrc, blocks| {
                 let Some(last_rr_time) = first_rrtr_stamp(blocks) else { return };
                 if self.streams.stream_tx(&ssrc).is_none()
                     || self.feedback_tx.len() >= MAX_PENDING_RRTRS
@@ -1764,6 +1764,8 @@ impl Session {
                     })],
                 }));
             });
+        } else if self.require_fir_media_ssrc {
+            Rtcp::read_packet_with_xr(&unprotected, &mut self.feedback_rx, true, |_, _| {});
         } else {
             Rtcp::read_packet(&unprotected, &mut self.feedback_rx);
         }
@@ -4914,6 +4916,47 @@ mod tests {
               0, 0, 0, 102, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0]
         );
         assert!(session.feedback_tx.is_empty());
+    }
+
+    #[test]
+    fn actual_srtcp_long_nack_and_fir_keep_tail_entries() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        for (ssrc, mid) in [(101, "a"), (102, "b")] {
+            session
+                .streams
+                .declare_stream_tx(ssrc.into(), None, MidRid(mid.into(), None));
+        }
+
+        session.require_fir_media_ssrc = true;
+        // 63 NACK pairs followed by 32 FIR targets in one datagram.
+        let mut bytes = vec![0x81, 205, 0, 65];
+        bytes.extend_from_slice(&999u32.to_be_bytes());
+        bytes.extend_from_slice(&101u32.to_be_bytes());
+        for pid in 0..63u16 {
+            bytes.extend_from_slice(&pid.to_be_bytes());
+            bytes.extend_from_slice(&u16::from(pid == 62).to_be_bytes());
+        }
+        bytes.extend_from_slice(&[0x84, 206, 0, 66]);
+        bytes.extend_from_slice(&999u32.to_be_bytes());
+        bytes.extend_from_slice(&101u32.to_be_bytes());
+        for index in 0..32 {
+            let target = if index == 31 { 101u32 } else { 102u32 };
+            bytes.extend_from_slice(&target.to_be_bytes());
+            bytes.extend_from_slice(&[1, 0, 0, 0]);
+        }
+        session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes));
+        assert_eq!(session.node_traffic.nacks_received, 64);
+        let request = session.streams.poll_keyframe_request().unwrap();
+        assert_eq!(request.mid, Mid::from("a"));
+        assert_eq!(request.kind, KeyframeRequestKind::Fir);
+        assert!(session.streams.poll_keyframe_request().is_none());
     }
 
     #[test]

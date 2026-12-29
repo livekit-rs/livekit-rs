@@ -64,6 +64,18 @@ impl WordSized for FirEntry {
     }
 }
 
+impl Fir {
+    pub(super) fn parse_entries(entries: &[u8]) -> ReportList<FirEntry> {
+        let mut reports = ReportList::new();
+        for buf in entries.chunks_exact(8).take(31) {
+            let ssrc = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]).into();
+            let seq_no = buf[4];
+            reports.push(FirEntry { ssrc, seq_no });
+        }
+        reports
+    }
+}
+
 impl<'a> TryFrom<&'a [u8]> for Fir {
     type Error = &'static str;
 
@@ -75,18 +87,7 @@ impl<'a> TryFrom<&'a [u8]> for Fir {
         let sender_ssrc = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]).into();
         let media_ssrc = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]).into();
 
-        let mut reports = ReportList::new();
-
-        let mut buf = &buf[8..];
-        let count = buf.len() / 8;
-        let max = count.min(31);
-
-        for _ in 0..max {
-            let ssrc = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]).into();
-            let seq_no = buf[4];
-            reports.push(FirEntry { ssrc, seq_no });
-            buf = &buf[8..];
-        }
+        let reports = Self::parse_entries(&buf[8..]);
 
         Ok(Fir {
             sender_ssrc,
