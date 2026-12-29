@@ -404,6 +404,7 @@ fn controlled_consumer(native: bool, probe: bool) {
                 .request_receiver_probe(826, Duration::from_millis(100), probe_at, Some(camera_mid))
                 .unwrap();
             assert!(rtc.direct_api().remove_stream_rx(901234.into()));
+            packets.0.lock().unwrap().clear();
             for step in 0..5 {
                 engine.dirty.push(tid);
                 engine.handle_timeout(probe_at + Duration::from_millis(step));
@@ -416,6 +417,18 @@ fn controlled_consumer(native: bool, probe: bool) {
             let after = stats.iter().find(|s| s.mid == camera_mid).unwrap();
             assert_eq!(after.packets_probe_rtx, 2);
             assert_eq!(after.packets_padding, 4);
+            // Go's blank RTX probe carries only the negotiated timing stamp.
+            // SRTP leaves the RTP extension header visible on the wire.
+            let wire = packets.0.lock().unwrap();
+            let mut blanks = 0;
+            for packet in wire.iter().filter(|p| p.len() >= 20 && p[0] & 0xf0 == 0xb0) {
+                assert_eq!(&packet[4..8], &[0; 4]);
+                assert_eq!(&packet[12..16], &[0xbe, 0xde, 0, 1]);
+                assert_eq!(packet[16], 0x22, "absolute send time only");
+                blanks += 1;
+            }
+            assert_eq!(blanks, 4);
+            drop(wire);
             // The share is exempt. Rebinding the camera must not authorize
             // another probe using the previous subscription's RR.
             rtc.direct_api()

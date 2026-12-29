@@ -1186,6 +1186,13 @@ impl StreamTx {
             header.has_padding = true;
         }
 
+        // DownTrack.WriteProbePackets and WritePaddingRTP build fresh
+        // headers with timing stamps only. BUNDLE identifiers on the first
+        // blank RTX packets would inflate the measured probe byte count.
+        if full_probe && matches!(next.kind, NextPacketKind::Blank(_)) {
+            header.ext_vals = Default::default();
+        }
+
         // These need to match `Extension::is_supported()` so we are sending what we are
         // declaring we support.
 
