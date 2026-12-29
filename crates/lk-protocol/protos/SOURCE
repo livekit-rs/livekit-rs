@@ -1,10 +1,11 @@
 Copied unmodified from github.com/livekit/protocol, Apache-2.0.
 
 Each locked path is pinned individually in schema-lock.json. All paths come from commit
-9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the nine listed
+9bb708cdb81918a6c63dd25e915b4644310b45b6 (LiveKit Server v1.13.10 go.mod) except the paths listed
 under path_commits, which come from commit 74479d5d92bae40496828f67c087c3257312748c - the protocol
 revision LiveKit Server v1.14.1 depends on (go.mod `v1.56.1-0.20261215180639-74479d5d92ba`):
 
+  rpc/sip.proto - worker dialtone fields for create (41) and transfer (7), and provider_info (40).
   livekit_agent.proto, livekit_agent_dispatch.proto - thread fields for dispatch and jobs
   ("Add thread_session_channel to agent dispatch and job", #2054).
   livekit_models.proto, livekit_sip.proto - the SIP sensitive-input surface SPEC-0079 U2 answers

@@ -11,7 +11,8 @@
     "livekit_models.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_room.proto": "74479d5d92bae40496828f67c087c3257312748c",
     "livekit_rtc.proto": "74479d5d92bae40496828f67c087c3257312748c",
-    "livekit_sip.proto": "74479d5d92bae40496828f67c087c3257312748c"
+    "livekit_sip.proto": "74479d5d92bae40496828f67c087c3257312748c",
+    "rpc/sip.proto": "74479d5d92bae40496828f67c087c3257312748c"
   },
   "sha256": {
     "exposure/options.proto": "b35e4bb30b09031beb7b46b918043ee1cafca900c253e1e91e313e87b1ac9c98",
@@ -35,7 +36,7 @@
     "rpc/io.proto": "f647e42b6579b8a7c3491af84d335a52e63779dcaef525b8a7eaec4c6a50bf39",
     "rpc/keepalive.proto": "57b7de5b12cf77971f8c7ea7f31b7b70a22173822a4fa8ae21126dc726b2228c",
     "rpc/signal.proto": "17c996564d64c1c51e147ea936d3d9c1a16341ac4acac0af14b280164a499d30",
-    "rpc/sip.proto": "6886e42073aa2e5be71937444398e732c72699fe291df06c580f82b19ef88681",
+    "rpc/sip.proto": "57ba9bdf8005256b2961d0d7432fefdaf32f31ffa1c231f1c0d13f6dcc258d88",
     "rpc/whip_signal.proto": "1e5d8ab6d52a038697a571248a8dcbd4e5ab38e7c215c51dd28cd30988f3699a"
   }
 }

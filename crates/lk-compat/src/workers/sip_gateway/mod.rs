@@ -146,10 +146,12 @@ impl SipGateway {
                 )
             })?
             .clone();
+        let dialtone = upgrade_dialtone(value.message.dialtone, value.message.play_dialtone);
         let mut request = WireValue::from_message(rpc::InternalTransferSipParticipantRequest {
             sip_call_id: call_id.clone(),
             transfer_to: value.message.transfer_to,
-            play_dialtone: value.message.play_dialtone,
+            dialtone,
+            play_dialtone: dialtone != 0,
             headers: value.message.headers,
             ringing_timeout: value.message.ringing_timeout,
             ..Default::default()
@@ -238,6 +240,15 @@ fn store_error(error: CatalogError) -> RpcError {
         error.compatible_public_message(),
     )
 }
+// Preserve future tone values for newer SIP workers. Legacy flags select ETSI.
+fn upgrade_dialtone(tone: i32, legacy: bool) -> i32 {
+    if tone == 0 && legacy {
+        pb::SipDialtone::Etsi as i32
+    } else {
+        tone
+    }
+}
+
 fn upgrade(req: &mut pb::CreateSipParticipantRequest) {
     let media = req.media.get_or_insert_with(Default::default);
     if media.encryption.is_none() && req.media_encryption != 0 {
@@ -368,7 +379,8 @@ fn map_create_with_hostname(
     out.participant_name = req.participant_name.clone();
     out.participant_metadata = req.participant_metadata.clone();
     out.dtmf = req.dtmf.clone();
-    out.play_dialtone = req.play_dialtone || req.play_ringtone;
+    out.dialtone = upgrade_dialtone(req.dialtone, req.play_dialtone || req.play_ringtone);
+    out.play_dialtone = out.dialtone != 0;
     out.ringing_timeout = req.ringing_timeout;
     out.max_call_duration = req.max_call_duration;
     out.wait_until_answered = req.wait_until_answered;

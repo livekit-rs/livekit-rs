@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "repository": "https://github.com/livekit/psrpc",
-  "tag": "v0.8.2",
-  "commit": "e9701ee1b5a981cfa3c7c69503d4775ddff13729",
+  "tag": "v0.8.3-0.20261130174834-3a5e18b97e27",
+  "commit": "3a5e18b97e27a600bc05a00e66860ab2c9db186d",
   "sha256": {
-    "internal.proto": "839214ad35246c70dec0813904688fc99ff8168259c44e21bf22baf3f778a85e",
+    "internal.proto": "f90ff46372c84d50f1cc71c1c36aca75491670e17512b160dfa7688a8d8b474c",
     "options.proto": "8fa315f0fd52c612ab1f7cdfd7979f14f94ccd480b418425103d34121aa824ca"
   },
   "reference_subdirectory": "internal",

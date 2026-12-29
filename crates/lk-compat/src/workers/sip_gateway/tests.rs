@@ -528,3 +528,23 @@ async fn assembled_sip_client_delivers_burst_independent_of_generic_handler_buff
     );
     assert_eq!(sip.limits().inbox_messages, 100);
 }
+
+#[test]
+fn create_forwards_dialtone_to_current_and_legacy_workers() {
+    for (tone, play, ring, expected) in [
+        (0, false, false, 0),
+        (0, true, false, 1),
+        (0, false, true, 1),
+        (5, true, true, 5),
+        (3, false, false, 3),
+        (99, false, false, 99),
+    ] {
+        let mut req = request();
+        req.message.dialtone = tone;
+        req.message.play_dialtone = play;
+        req.message.play_ringtone = ring;
+        let out = map_create(&req, None, "SCL_fixture".into(), |_| panic!()).unwrap();
+        assert_eq!(out.message.dialtone, expected);
+        assert_eq!(out.message.play_dialtone, expected != 0);
+    }
+}
