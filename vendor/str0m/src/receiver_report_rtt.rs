@@ -46,6 +46,7 @@ pub(crate) struct Tracker {
     pub source_id: u64,
     first: Option<u64>,
     highest: u64,
+    last_reported: Option<u64>,
     marker: Option<(u64, Instant)>,
     pub(crate) last_rtt_ms: u32,
     sequence: u64,
@@ -57,6 +58,7 @@ impl Default for Tracker {
             source_id: NEXT_SOURCE.fetch_add(1, Ordering::Relaxed),
             first: None,
             highest: 0,
+            last_reported: None,
             marker: None,
             last_rtt_ms: 0,
             sequence: 0,
@@ -81,13 +83,29 @@ impl Tracker {
         let Some(first) = self.first else {
             return;
         };
-        // The report sequence number must refer to emitted primary RTP, not
-        // dummy pre-start, future, or repair packets. Extend the 32-bit RR SN
-        // around the actual emitted sender sequence.
-        let report_seq = crate::rtp_::extend_u32(Some(self.highest), rr.max_seq);
-        if report_seq < first || report_seq > self.highest {
+        // RTPStatsSender.UpdateFromReceiverReport distrusts the receiver's
+        // cycle count. Resolve the low word against the last sent packet,
+        // except that a frozen acknowledgement stays in its original cycle.
+        let low = rr.max_seq as u16;
+        let reported = match self.last_reported {
+            Some(previous) if previous as u16 == low => previous,
+            _ => {
+                let behind = (self.highest as u16).wrapping_sub(low);
+                if behind >= 1 << 15 {
+                    return;
+                }
+                let Some(seq) = self.highest.checked_sub(u64::from(behind)) else {
+                    return;
+                };
+                seq
+            }
+        };
+        if reported < first || self.last_reported.is_some_and(|last| reported < last) {
             return;
         }
+        // Even a block without a usable sender-report timestamp establishes
+        // the sequence floor for subsequent out-of-order reports.
+        self.last_reported = Some(reported);
         let Some((ntp, sent_at)) = self.marker else {
             return;
         };
@@ -136,6 +154,45 @@ fn matched_rtt_ms(ntp: u64, sent_at: Instant, lsr: u32, dlsr: u32, now: Instant)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sender_cycles_and_stale_reports_follow_rtp_stats_sender() {
+        let start = Instant::now();
+        let mut tracker = Tracker::default();
+        tracker.primary(1169);
+        tracker.primary(3168);
+        tracker.marker = Some((1 << 32, start));
+        let report = |tracker: &mut Tracker, max_seq: u32, lsr: u32, elapsed: u64| {
+            let rr = ReceptionReport {
+                ssrc: 42.into(),
+                fraction_lost: 0,
+                packets_lost: 0,
+                max_seq,
+                jitter: 0,
+                last_sr_time: lsr,
+                last_sr_delay: 0,
+            };
+            tracker.report(
+                Mid::from("v"),
+                rr.ssrc,
+                rr,
+                start + std::time::Duration::from_millis(elapsed),
+            );
+            tracker.pending.take().map(|sample| sample.rtt_ms)
+        };
+        let lsr = 1 << 16;
+        assert_eq!(report(&mut tracker, 0xffff_0000 | 3000, lsr, 125), Some(125));
+        assert_eq!(report(&mut tracker, 2900, lsr, 250), None);
+        assert_eq!(report(&mut tracker, 3171, lsr, 250), None);
+        // An RR without timing still advances the acknowledged sequence.
+        assert_eq!(report(&mut tracker, 3158, 0, 250), None);
+        assert_eq!(report(&mut tracker, 3100, lsr, 250), None);
+        tracker.primary(73168);
+        // A frozen low word cannot migrate to the next cycle and block 3100.
+        assert_eq!(report(&mut tracker, 3158, lsr, 375), Some(375));
+        assert_eq!(report(&mut tracker, 3100, lsr, 500), Some(500));
+        assert_eq!(report(&mut tracker, 3101, lsr, 625), Some(625));
+    }
+
     #[test]
     fn original_marker_wrap_zero_dlsr_and_round_up_use_no_native_rtt_fallback() {
         let start = Instant::now();
