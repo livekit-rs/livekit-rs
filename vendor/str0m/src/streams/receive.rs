@@ -170,12 +170,21 @@ pub(crate) struct StreamRxStats {
 // Outgoing caches can stay frozen during a bandwidth pause while the
 // publisher keeps filling its packet buffer. Never extend the source lifetime.
 #[derive(Clone)]
-pub(super) struct SourceWindow {
+pub(crate) struct SourceWindow {
     floor: std::sync::Weak<AtomicU64>,
     ordinal: u64,
 }
 
 impl SourceWindow {
+    // A complete VP8 frame carries its last packet's padding-adjusted
+    // ordinal. Each preceding source fragment occupies one older slot.
+    pub(crate) fn earlier(&self, distance: usize) -> Self {
+        Self {
+            floor: self.floor.clone(),
+            ordinal: self.ordinal.saturating_sub(distance as u64),
+        }
+    }
+
     pub(super) fn readable(&self) -> bool {
         self.floor.upgrade().is_some_and(|floor| {
             floor.load(Ordering::Relaxed) <= self.ordinal
@@ -293,6 +302,23 @@ mod source_history_tests {
         assert!(repair.readable());
         history.observe(now, 65837, false);
         assert!(!repair.readable());
+    }
+
+    #[test]
+    fn vp8_source_fragments_expire_independently_across_padding_and_wrap() {
+        let now = Instant::now();
+        let mut history = SourceHistory::default();
+        history.observe(now, 65534, false);
+        history.observe(now, 65535, true);
+        history.observe(now, 65536, false);
+        let tail = history.window(500, 0, 65536);
+        let head = tail.earlier(1);
+        assert!(head.readable());
+        history.observe(now, 65835, false);
+        assert!(!head.readable());
+        assert!(tail.readable());
+        history.observe(now, 65836, false);
+        assert!(!tail.readable());
     }
 
     #[test]

@@ -467,7 +467,7 @@ impl Vp8Packetizer {
         payload: &[u8],
         hint: crate::media::Vp8Forwarding,
         fragments: Option<&crate::media::Vp8Fragments>,
-        arrivals: &mut Vec<std::time::Instant>,
+        sources: &mut Vec<(std::time::Instant, usize)>,
     ) -> Result<Vec<Vec<u8>>, PacketError> {
         // Reuse the source partition boundaries only for an unchanged frame size.
         let fallback = [crate::media::Vp8Fragment {
@@ -486,7 +486,7 @@ impl Vp8Packetizer {
             .unwrap_or(&fallback);
         let mut packets = Vec::with_capacity(parts.len());
         let mut start = 0;
-        for part in parts {
+        for (index_in_frame, part) in parts.iter().enumerate() {
             let end = part.end;
             let descriptor = part.descriptor;
             let mut packet_hint = hint;
@@ -514,7 +514,8 @@ impl Vp8Packetizer {
                 }
                 packet.extend_from_slice(chunk);
                 if let Some(received) = part.received {
-                    arrivals.push(received);
+                    // An MTU split must not advance the publisher's history.
+                    sources.push((received, parts.len() - index_in_frame - 1));
                 }
                 packets.push(packet);
             }

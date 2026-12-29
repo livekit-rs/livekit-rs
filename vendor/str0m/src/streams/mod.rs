@@ -19,6 +19,7 @@ use crate::rtp_::{Rtcp, RtpHeader};
 use crate::util::already_happened;
 
 pub use self::receive::StreamRx;
+pub(crate) use self::receive::SourceWindow;
 pub use self::send::{RtpWrite, StreamTx, StreamTxQueueInfo};
 
 mod receive;

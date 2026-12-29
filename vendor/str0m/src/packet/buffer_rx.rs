@@ -2584,11 +2584,11 @@ mod keyframe_skip_boundaries {
         let mut tx = crate::packet::Vp8Packetizer::default();
         let mut arrivals = Vec::new();
         let packets = tx.packetize_forwarding(1200, &frame.data, hint, parts, &mut arrivals).unwrap();
-        assert_eq!(arrivals, [late, now]);
+        assert_eq!(arrivals, [(late, 1), (now, 0)]);
         arrivals.clear();
         assert_eq!(packets, [VP8_KEY_START.to_vec(), vec![0x11, 0xcc, 0xcc]]);
         let split = tx.packetize_forwarding(2, &frame.data, hint, parts, &mut arrivals).unwrap();
-        assert_eq!(arrivals, [late, late, late, now, now]);
+        assert_eq!(arrivals, [(late, 1), (late, 1), (late, 1), (now, 0), (now, 0)]);
         assert_eq!(split, [[0x10, 0], [0, 0xaa], [0, 0xaa], [0x11, 0xcc], [1, 0xcc]]);
         assert!(buf.pop(now, TIMEOUT).is_none());
     }
