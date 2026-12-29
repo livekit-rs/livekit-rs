@@ -1631,8 +1631,34 @@ fn rust_send_flow_rows_for_the_go_verify_leg() {
         .unwrap();
         rows += 1;
     }
-    out.sync_all().unwrap();
     assert_eq!(rows, FLOW_CASES.len());
+
+    // Also grade actual downlink output. Each small key frame occupies one
+    // protected packet. Pick a group with both packets authenticated by the
+    // subscriber so the decoder never supplies its own expected payload.
+    let hit = loopback(true);
+    let (seq, media, repair) = hit.order.windows(2).find_map(|pair| {
+        let [("media", seq), ("repair", fec)] = pair else { return None };
+        Some((*seq, hit.media_wire.get(seq)?, hit.repair_wire.get(fec)?))
+    }).expect("an authenticated media and repair pair");
+    let mut original = media.clone();
+    zero_extensions(&mut original, &hit.mutable);
+    writeln!(
+        out,
+        "{}",
+        serde_json::json!({
+            "name": "srtp-downlink-single-frame",
+            "media_ssrc": hit.decl.media,
+            "fec_ssrc": hit.decl.repair,
+            "fec_pt": hit.decl.pt,
+            "mutable_ext_ids": [],
+            "media_wire": [tohex(&original)],
+            "drops": [seq],
+            "repair_wire": [tohex(repair)],
+        })
+    )
+    .unwrap();
+    out.sync_all().unwrap();
 }
 
 /// The extension ids the flow protects as zeros for this configuration.
