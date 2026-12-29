@@ -462,10 +462,35 @@ fn next_layer_in_ladder(
     None
 }
 
+/// GetNextHigherTransition and the infinite-capacity media boost try
+/// simulcast overshoot only after exhausting the subscribed ladder.
+/// Ordinary catch-up and SVC selectors never use this fallback.
+pub(crate) fn probe_layer(track: &AllocTrack, from: LayerGrant, padding: bool) -> Option<LayerGrant> {
+    let cap = track.cap();
+    if !cap.valid() {
+        return None;
+    }
+    let current = track.cost(from);
+    next_layer_in_ladder(&track.bitrates, from, cap, current, padding).or_else(|| {
+        if !track.recovery.is_some_and(|target| target.simulcast) {
+            return None;
+        }
+        for spatial in cap.spatial + 1..=MAX_SPATIAL {
+            for temporal in 0..=MAX_TEMPORAL {
+                let layer = LayerGrant { spatial, temporal };
+                let cost = track.cost(layer);
+                if cost > 0 && (!padding || cost >= current) {
+                    return Some(layer);
+                }
+            }
+        }
+        None
+    })
+}
+
 /// One reachable upgrade of a track from its granted layer, with its cost.
 fn next_higher_cell(track: &AllocTrack, grant: LayerGrant) -> Option<(LayerGrant, u64)> {
-    let cap = track.cap();
-    let next = next_layer_in_ladder(&track.bitrates, grant, cap, track.cost(grant), true)?;
+    let next = probe_layer(track, grant, true)?;
     Some((next, track.cost(next)))
 }
 
@@ -486,6 +511,7 @@ pub(crate) struct RecoveryTarget {
     desired: LayerGrant,
     width: i32,
     measured: [[bool; 4]; 3],
+    pub(crate) simulcast: bool,
 }
 
 /// Forwarder.getDistanceToDesired uses tracker activity before the first
@@ -525,6 +551,7 @@ pub(crate) fn recovery_target(
     Some(RecoveryTarget {
         desired,
         width: highest + 1,
+        simulcast: false,
         measured: rates.map(|row| row.map(|bps| bps != 0)),
     })
 }
@@ -1791,6 +1818,29 @@ mod tests {
         camera.recovery = recovery_target(camera.cap(), Some(0), &rates, [false, false, true]);
         assert_eq!(demand(&camera), 880);
         assert!(is_deficient(&camera, base));
+    }
+
+    #[test]
+    fn simulcast_probe_fallback_is_measured_and_excludes_catchup() {
+        let mut track = ladder(1, 0, [[100, 0, 0, 0], [90, 150, 0, 0], [300, 0, 0, 0]]);
+        track.max_temporal = 0;
+        track.recovery = recovery_target(track.cap(), Some(1), &track.bitrates, [true; 3]);
+        let base = LayerGrant { spatial: 0, temporal: 0 };
+        assert_eq!(probe_layer(&track, base, true), None);
+        track.recovery.as_mut().unwrap().simulcast = true;
+        assert_eq!(probe_layer(&track, base, true), Some(LayerGrant { spatial: 1, temporal: 1 }));
+        assert_eq!(probe_layer(&track, base, false), Some(LayerGrant { spatial: 1, temporal: 0 }));
+        assert_eq!(next_boost_layer(&track.bitrates, base, track.cap()), None);
+        let plan = plan_for_grants(Some(100), std::slice::from_ref(&track), 0, &[base]);
+        let probe = |track: &AllocTrack| {
+            probe_with_state(std::slice::from_ref(track), &plan, |_, _| Some(true), |_, _| true)
+                .map(|candidate| candidate.delta)
+        };
+        assert_eq!(probe(&track), Some(50));
+        track.recovery.as_mut().unwrap().measured[1][1] = false;
+        assert_eq!(probe(&track), Some(200));
+        track.max_spatial = -1;
+        assert_eq!(probe(&track), None);
     }
 
     #[test]

@@ -154,7 +154,7 @@ pub(crate) fn media_grants(
             if !crate::allocator::recovery_eligible(&track, *grant, committed) {
                 return None;
             }
-            let layer = crate::allocator::next_boost_layer(&d.rates, *grant, d.desired)?;
+            let layer = crate::allocator::probe_layer(&track, *grant, false)?;
             let distance = crate::allocator::recovery_distance(&track, *grant);
             Some((d.priority, distance, index, layer))
         })

@@ -2756,7 +2756,10 @@ impl MediaEngine {
                         }),
                         &obs.bitrates,
                         available,
-                    ),
+                    ).map(|mut target| {
+                        target.simulcast = u.is_simulcast();
+                        target
+                    }),
                     bitrates: {
                         let mut declared = [0u64; 3];
                         for layer in &u.layers {
