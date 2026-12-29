@@ -1728,14 +1728,30 @@ impl MediaEngine {
         // audio figure is not taken from the payload params at all.
         let mime = match t.audio_receiver_codec(mid) {
             Some(identity) => identity,
-            None => t
-                .rtc
-                .codec_config()
-                .params()
-                .iter()
-                .find(|p| p.pt() == header.payload_type)
-                .map(|p| codecs::mime_of(p.spec().codec))
-                .unwrap_or(""),
+            None => {
+                // BUNDLE shares a codec table across MIDs. Only this receiver's
+                // negotiated primary video PT can establish its publication.
+                let Some(media) = t.rtc.media(mid) else {
+                    return;
+                };
+                if media.kind() != str0m::media::MediaKind::Video
+                    || media.disabled()
+                    || !media.direction().is_receiving()
+                    || !media.remote_pts().contains(&header.payload_type)
+                {
+                    return;
+                }
+                let Some(params) = t
+                    .rtc
+                    .codec_config()
+                    .params()
+                    .iter()
+                    .find(|p| p.pt() == header.payload_type && p.spec().codec.is_video())
+                else {
+                    return;
+                };
+                codecs::mime_of(params.spec().codec)
+            }
         };
         if mime.is_empty() {
             return;

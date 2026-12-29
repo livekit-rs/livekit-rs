@@ -290,6 +290,54 @@ fn published_mid(events: &[MediaEvent]) -> Mid {
 }
 
 #[test]
+fn publication_ignores_foreign_payload_before_first_video_packet() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "video/vp8".into(),
+        fmtp_line: String::new(),
+    });
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    let mut peer = client(now);
+    let events = offer(&mut engine, &mut peer, tid, now, |api| {
+        api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    });
+    let mid = published_mid(&events);
+    let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
+    assert_eq!(rtc.media(mid).unwrap().kind(), MediaKind::Video);
+    let pt = |codec| {
+        rtc.codec_config()
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == codec)
+            .unwrap()
+            .pt()
+    };
+    let opus = pt(str0m::format::Codec::Opus);
+    let vp8 = pt(str0m::format::Codec::Vp8);
+    let ssrc = rtc.direct_api().stream_rx_by_mid(mid, None).unwrap().ssrc();
+    for payload_type in [opus, vp8] {
+        let header = str0m::rtp::RtpHeader {
+            ssrc,
+            payload_type,
+            ..Default::default()
+        };
+        engine.handle_event(
+            tid,
+            str0m::Event::RawPacket(Box::new(str0m::rtp::RawPacket::RtpRx(header, vec![1]))),
+            now,
+        );
+        let cache = &engine.transports[&tid].publication_rtp;
+        if payload_type == opus {
+            assert!(!cache.contains_key(&mid));
+        } else {
+            assert_eq!(cache[&mid].mime, "video/VP8");
+        }
+    }
+}
+
+#[test]
 fn unpublish_then_republish_on_same_mid_is_discovered_and_bound() {
     let now = Instant::now();
     let mut engine = engine(now);
