@@ -24,26 +24,17 @@ pub fn method(room: &str, method: &str) -> MethodSpec {
     }
 }
 
-/// Persist the dispatch records a room generation already holds, mirroring the
-/// per-record `StoreAgentDispatch` that Go's `NewRoom` performs through
-/// `createAgentDispatchesFromRoomAgent` (`room.go:308`, `:1897-1913`).
-///
-/// A write failure is logged and dropped, exactly like the oracle: the room is
-/// created and answers regardless, because the records were inserted in memory
-/// before the store was attempted.
-pub(crate) async fn persist_materialized(store: &RoomCatalog, owner: &RoomOwnerHandle) {
-    let dispatches = match owner.list_agent_dispatches(None).await {
-        Ok(dispatches) => dispatches,
-        Err(error) => {
-            tracing::warn!(?error, "could not read materialized room dispatches");
-            return;
-        }
-    };
-    for dispatch in dispatches {
-        if let Err(error) = store.store_agent_dispatch(&to_proto(dispatch)).await {
-            tracing::warn!(?error, "could not store materialized room dispatch");
-        }
-    }
+/// Bind the catalog to the new generation without calling back into its inbox.
+pub(crate) fn initial_store(store: Arc<RoomCatalog>) -> rtc_runtime::api::InitialDispatchStore {
+    Box::new(move |record| {
+        let store = store.clone();
+        Box::pin(async move {
+            store
+                .store_agent_dispatch(&to_proto(record))
+                .await
+                .map_err(|e| e.to_string())
+        })
+    })
 }
 
 /// Owns exactly one room generation's three actual subscription groups.

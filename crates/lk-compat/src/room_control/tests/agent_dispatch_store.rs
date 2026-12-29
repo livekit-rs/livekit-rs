@@ -1,14 +1,6 @@
 //! The durable `agent_dispatch:<room>` hash.
-//!
-//! Every shape here is read from the pinned oracle: `redisstore.go:853-869`
-//! writes one HSET per dispatch (proto-marshalled, job list stripped, no expiry),
-//! `room.go:308` + `:1897-1913` materialize a room's own dispatch set during
-//! construction, `room.go:884-903` stores an added dispatch, and `room.go:905-914`
-//! deletes only the in-memory map entry — `StoreAgentDispatch`'s counterpart
-//! `DeleteAgentDispatch` (`redisstore.go:872-875`) has no production caller (the
-//! delete API stops at the room method, `roommanager.go:1051`), so a deleted
-//! dispatch keeps its field until the room itself is retired
-//! (`redisstore.go:255`).
+//! Go stores each dispatch before making it visible. DeleteDispatch removes
+//! its field, and DeleteRoom removes the remaining hash.
 
 use super::*;
 use crate::room_control::catalog::{AGENT_DISPATCH_PREFIX, stored_dispatch_value};
@@ -151,6 +143,32 @@ async fn real_owner_generation_writes_and_retires_the_agent_dispatch_hash() {
         .await
         .unwrap();
     let mut probe = probe(&url).await;
+    let failed = rtc_core::ids::new_sid("dispatch-refused-");
+    redis::cmd("SET")
+        .arg(format!("{AGENT_DISPATCH_PREFIX}{failed}"))
+        .arg("wrong type")
+        .query_async::<()>(&mut probe)
+        .await
+        .unwrap();
+    control
+        .create_room(pb::CreateRoomRequest {
+            name: failed.clone(),
+            node_id: node.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let listed = control
+        .list_dispatches(pb::ListAgentDispatchRequest {
+            room: failed.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        listed.agent_dispatches.is_empty(),
+        "failed initial store must not publish a dispatch"
+    );
     let empty = rtc_core::ids::new_sid("dispatch-empty-");
     let created = control
         .create_room(pb::CreateRoomRequest {
@@ -231,8 +249,8 @@ async fn real_owner_generation_writes_and_retires_the_agent_dispatch_hash() {
         .unwrap();
     assert_eq!(
         rows(&mut probe, &key).await.len(),
-        2,
-        "DeleteDispatch retires the in-memory record only; nothing calls HDel"
+        1,
+        "DeleteDispatch must remove the persisted record"
     );
     let listed = control
         .list_dispatches(pb::ListAgentDispatchRequest {
@@ -278,7 +296,7 @@ async fn real_owner_generation_writes_and_retires_the_agent_dispatch_hash() {
     assert_eq!(record.deployment, "prod");
     assert_eq!(record.room, named);
 
-    for room in [empty.clone(), named.clone()] {
+    for room in [failed, empty.clone(), named.clone()] {
         control
             .delete_room(pb::DeleteRoomRequest { room: room.clone() })
             .await

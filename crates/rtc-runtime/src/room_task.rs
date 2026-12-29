@@ -1320,11 +1320,12 @@ impl RoomTask {
     }
 
     /// Initializes the new room's internal dispatch configuration exactly once,
-    /// before its inbox is made visible. Empty internal lists mean automatic
+    /// before its inbox is served. Empty internal lists mean automatic
     /// unnamed dispatch, not disabling agent discovery.
-    pub(crate) fn initialize_agent_dispatches(
+    pub(crate) async fn initialize_agent_dispatches(
         &mut self,
         agents: Option<&[rtc_core::permission::RoomAgentDispatchOptions]>,
+        store: Option<crate::api::InitialDispatchStore>,
     ) {
         debug_assert!(self.agent_dispatches.is_empty());
         let default = [rtc_core::permission::RoomAgentDispatchOptions::default()];
@@ -1354,8 +1355,19 @@ impl RoomTask {
                 thread_id: agent.thread_id.clone(),
                 thread_session_channel: agent.thread_session_channel,
             });
-            self.publish_dispatch(&dispatch);
+            if let Err(error) = self.dispatch_eviction(&dispatch.id) {
+                tracing::warn!(agent_index = index, %error, "skipping room dispatch");
+                continue;
+            }
+            if let Some(save) = &store
+                && let Err(error) = save(dispatch.clone()).await
+            {
+                tracing::warn!(agent_index = index, %error, "could not store room dispatch");
+                continue;
+            }
+            self.agent_dispatches.insert(dispatch.id.clone(), dispatch);
         }
+        self.launch_agent_targets(None, None, 0);
     }
 
     /// Run effects and media events until neither side produces more work.

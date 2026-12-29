@@ -53,6 +53,13 @@ pub struct CreateRoomOptions {
     pub config: RoomConfig,
 }
 
+/// Saves one configured dispatch before the new room starts accepting work.
+pub type InitialDispatchStore = Box<
+    dyn Fn(AgentDispatchRecord) -> crate::RoomOwnerOperation<'static, Result<(), String>>
+        + Send
+        + Sync,
+>;
+
 /// A dispatch retained by one room task. No worker job is implied by creation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentDispatchRecord {

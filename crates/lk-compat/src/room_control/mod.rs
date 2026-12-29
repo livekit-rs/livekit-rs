@@ -738,10 +738,11 @@ impl RoomControl {
         let lease = self
             .state
             .manager
-            .create_room_lease_from_catalog(
+            .create_room_lease_with_dispatch_store(
                 self.state.room_key(&shared.room.message.name),
                 rtc_runtime::CreateRoomOptions { config: policy },
                 adopted,
+                Some(crate::owner_dispatch::initial_store(self.catalog())),
             )
             .await
             .map_err(api)?;
@@ -1015,11 +1016,6 @@ impl RoomControl {
                 Some(&mut group),
             )
             .await?;
-            // Go's NewRoom stores the dispatch set it materialized from the room's
-            // internal record (`room.go:308`, `:1897-1913`) before the generation is
-            // usable, so the durable `agent_dispatch:<room>` hash opens with the
-            // owner topics rather than with any API call.
-            crate::owner_dispatch::persist_materialized(&self.allocator.catalog, &owner).await;
             if let Err(stale) = current() {
                 let _ = agents.retire().await;
                 return Err(stale);

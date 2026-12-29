@@ -740,7 +740,7 @@ impl RoomManager {
         overrides: &rtc_core::permission::RoomConfig,
         preset: &str,
     ) -> Result<RoomCreationLease, ApiError> {
-        self.get_or_create_bootstrapped_generation(key, overrides, preset, None)
+        self.get_or_create_bootstrapped_generation(key, overrides, preset, None, None)
     }
 
     fn get_or_create_bootstrapped_generation(
@@ -749,6 +749,7 @@ impl RoomManager {
         overrides: &rtc_core::permission::RoomConfig,
         preset: &str,
         bootstrap: Option<&RoomInfo>,
+        dispatch_store: Option<crate::api::InitialDispatchStore>,
     ) -> Result<RoomCreationLease, ApiError> {
         if bootstrap.is_some_and(|info| info.sid.0.is_empty() || info.name != key.name) {
             return Err(ApiError::FailedPrecondition(
@@ -894,24 +895,19 @@ impl RoomManager {
             self.inner.recording.clone(),
         );
         task.set_agent_event_sender(self.inner.agent_events.clone());
-        task.initialize_agent_dispatches(overrides.agent_dispatches.as_deref());
+        let agents = overrides.agent_dispatches.clone();
         let owner_lifecycle = self
             .inner
             .owner_lifecycle
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let (owner_ready_tx, owner_ready) = watch::channel(if owner_lifecycle.is_none() {
-            Some(Ok(()))
-        } else {
-            None
-        });
+        let (owner_ready_tx, owner_ready) = watch::channel(None);
         let owner = RoomOwnerHandle {
             key: key.clone(),
             sid: admitted.sid.clone(),
             inbox: tx.clone(),
         };
-        task.set_owner_lifecycle(owner_lifecycle, owner, owner_ready_tx);
         rooms.insert(
             key.clone(),
             RoomEntry {
@@ -928,6 +924,14 @@ impl RoomManager {
         let key = key.clone();
         let inbox = tx.clone();
         tokio::spawn(async move {
+            // Only the winning generation persists its initial agents. Never wait
+            // on storage under the manager lock or inside a cancellable API call.
+            task.initialize_agent_dispatches(agents.as_deref(), dispatch_store)
+                .await;
+            if owner_lifecycle.is_none() {
+                owner_ready_tx.send_replace(Some(Ok(())));
+            }
+            task.set_owner_lifecycle(owner_lifecycle, owner, owner_ready_tx);
             task.run().await;
             // Unregister only if the entry still belongs to this task.
             let mut rooms = manager.rooms();
@@ -1120,8 +1124,25 @@ impl RoomManager {
         opts: CreateRoomOptions,
         info: RoomInfo,
     ) -> Result<RoomCreationLease, ApiError> {
-        let mut lease =
-            self.get_or_create_bootstrapped_generation(&key, &opts.config, "", Some(&info))?;
+        self.create_room_lease_with_dispatch_store(key, opts, info, None)
+            .await
+    }
+
+    /// A shared catalog owner persists its configured dispatches before opening.
+    pub async fn create_room_lease_with_dispatch_store(
+        &self,
+        key: RoomKey,
+        opts: CreateRoomOptions,
+        info: RoomInfo,
+        dispatch_store: Option<crate::api::InitialDispatchStore>,
+    ) -> Result<RoomCreationLease, ApiError> {
+        let mut lease = self.get_or_create_bootstrapped_generation(
+            &key,
+            &opts.config,
+            "",
+            Some(&info),
+            dispatch_store,
+        )?;
         lease.wait_owner_ready().await?;
         Ok(lease)
     }
