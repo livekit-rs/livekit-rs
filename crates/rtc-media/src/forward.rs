@@ -273,6 +273,16 @@ impl MediaEngine {
         else {
             return;
         };
+        // DetermineReceiver can satisfy an Opus subscriber from a RED
+        // receiver without requesting another encoding from the publisher.
+        // Only direct matches set needsPublish in OnCodecNegotiated.
+        if let (Some(tid), Some(mid)) = (down.transport, down.mid)
+            && !self.transports.get(&tid).is_some_and(|t| {
+                t.any_negotiated_codec(mid, |codec| codec.eq_ignore_ascii_case(&mime))
+            })
+        {
+            return;
+        }
         let Some(manager) = self.audio_dynacast.get_mut(&sid) else {
             return;
         };

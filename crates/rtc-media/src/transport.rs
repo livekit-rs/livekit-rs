@@ -387,6 +387,26 @@ pub(crate) struct NativeProbeCounters {
 }
 
 impl Transport {
+    /// Match this MID's negotiated codecs, including RED which str0m folds
+    /// into the payload it protects. A session-wide RED mapping is insufficient.
+    pub(crate) fn any_negotiated_codec(&self, mid: Mid, matches: impl Fn(&str) -> bool) -> bool {
+        let Some(media) = self.rtc.media(mid) else {
+            return false;
+        };
+        if media.disabled() {
+            return false;
+        }
+        self.rtc.codec_config().params().iter().any(|param| {
+            media.remote_pts().contains(&param.pt())
+                && (matches(crate::codecs::mime_of(param.spec().codec))
+                    || param.red().is_some_and(|red| {
+                        self.remote_red_pts.get(&mid).is_some_and(|pts| pts.contains(&*red))
+                            && matches("audio/red")
+                    }))
+        })
+    }
+
+
     pub(crate) fn new(
         spec: TransportSpec,
         mut rtc: Rtc,

@@ -563,3 +563,32 @@ fn mismatched_sender_allows_declared_backup_but_never_translates_encrypted_red()
     spec.disable_red = true;
     assert!(!offers_sender_codec(red, OPUS, &spec));
 }
+
+#[test]
+fn translated_red_to_opus_binds_without_requesting_a_new_publisher_codec() {
+    for role in [PcRole::Single, PcRole::Subscriber] {
+        let mut p = SdpAudioPublish::new(RED);
+        let tid = transport(&mut p.engine, role, p.start);
+        let mut client = Rtc::builder()
+            .set_crypto_provider(rtc_crypto::provider().into())
+            .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+            .clear_codecs()
+            .enable_opus(true, false)
+            .build(p.start);
+        p.engine.events.clear();
+        p.engine.subscribe(p.down_spec(PARTICIPANT, "opus-only"), p.start);
+        let mut events = if role == PcRole::Single {
+            negotiate(&mut p.engine, &mut client, tid, p.start, |change| {
+                change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            })
+        } else {
+            let now = p.start + Duration::from_millis(200);
+            p.engine.handle_timeout(now);
+            answer_server_offer_events(&mut p.engine, &mut client, tid, now)
+        };
+        p.engine.drain_events(&mut events);
+        assert!(events.iter().any(|e| matches!(e, MediaEvent::SubscriptionBound { .. })));
+        assert_eq!(announcements(&events), vec![], "{role:?}");
+        assert_eq!(p.subscribe_over_server_offer("PA_red").len(), 1);
+    }
+}

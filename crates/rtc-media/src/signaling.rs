@@ -31,27 +31,9 @@ use crate::transport::{
 use crate::uptrack::UpTrack;
 
 fn sender_can_bind(t: &Transport, mid: Mid, up: &UpTrack) -> bool {
-    let Some(media) = t.rtc.media(mid) else {
-        return false;
-    };
-    if media.disabled() {
-        return false;
-    }
-    t.rtc.codec_config().params().iter().any(|param| {
-        if !media.remote_pts().contains(&param.pt()) {
-            return false;
-        }
-        let mime = codecs::mime_of(param.spec().codec);
-        if let Some((_, name)) = mime.split_once('/')
-            && sdp_munge::sender_codec_matches(&up.mime, &up.spec, name)
-        {
-            return true;
-        }
-        // str0m folds RED into its protected payload. Verify the peer
-        // actually accepted this RED PT on the same media section.
-        param.red().is_some_and(|red| {
-            t.remote_red_pts.get(&mid).is_some_and(|pts| pts.contains(&*red))
-                && sdp_munge::sender_codec_matches(&up.mime, &up.spec, "red")
+    t.any_negotiated_codec(mid, |mime| {
+        mime.split_once('/').is_some_and(|(_, name)| {
+            sdp_munge::sender_codec_matches(&up.mime, &up.spec, name)
         })
     })
 }
