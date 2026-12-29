@@ -561,7 +561,9 @@ impl UpTrack {
         spec: PublishedTrackSpec,
         now: Instant,
     ) {
-        let new_receiver = self.transport != transport || self.mid != mid;
+        let new_receiver = self.transport != transport
+            || self.mid != mid
+            || crate::transport::removes_rid(&self.sdp_rids, &rids);
         if new_receiver {
             // Check the new receiver's first payload against the publication
             // again. The logical track's codec regression decision stays sticky.

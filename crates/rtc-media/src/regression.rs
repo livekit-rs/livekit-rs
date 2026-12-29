@@ -719,7 +719,7 @@ fn publication_reoffer_retires_removed_simulcast_rid() {
 }
 
 #[test]
-fn publication_reoffer_preserves_surviving_simulcast_rid_in_either_order() {
+fn publication_reoffer_requires_fresh_simulcast_packets_in_either_order() {
     check_rid_reoffer(&[("q", 101), ("f", 103)], false);
     check_rid_reoffer(&[("f", 103), ("q", 101)], false);
 }
@@ -727,6 +727,11 @@ fn publication_reoffer_preserves_surviving_simulcast_rid_in_either_order() {
 #[test]
 fn publication_reoffer_to_single_stream_drops_cached_and_late_rids() {
     check_rid_reoffer(&[("q", 101), ("f", 103)], true);
+}
+
+#[test]
+fn publication_reoffer_cannot_publish_from_a_retired_receiver_before_bind() {
+    check_rid_reoffer(&[("f", 103)], false);
 }
 
 fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
@@ -786,6 +791,7 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
         engine.bind_track(tid, &mid.to_string(), TrackSid::from("TR_sim"), now);
         let up = engine.ups.get(engine.up_by_mid[&(tid, mid)]).unwrap();
         assert_eq!(up.sdp_rids, ["q", "f"]);
+        engine.ups.get_mut(engine.up_by_mid[&(tid, mid)]).unwrap().started = true;
     }
     let events = offer_with_sdp(
         &mut engine,
@@ -890,22 +896,22 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
         return;
     }
     assert_eq!(engine.transports[&tid].remote_info[&mid].rids, ["h", "f"]);
-    if initial.len() == 2 {
-        receive(&mut engine, "q", 101);
-        let proof = &engine.transports[&tid].publication_rtp[&mid];
-        assert_eq!(proof.ssrc, 103);
-        assert_eq!(&*proof.receiver.unwrap().0, "f");
-        assert!(proof.siblings.is_empty());
-        receive(&mut engine, "h", 102);
-        let proof = &engine.transports[&tid].publication_rtp[&mid];
-        assert_eq!(proof.siblings, [("h".into(), 102, 0)]);
-        return;
+    if !bound {
+        engine.bind_track(tid, &mid.to_string(), TrackSid::from("TR_late"), now);
+        let mut replay = vec![];
+        engine.drain_events(&mut replay);
+        assert!(!replay.iter().any(|e| matches!(e, MediaEvent::PublicationRtpRegistered { .. })));
     }
     assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
     receive(&mut engine, "q", 101);
     assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
+    // The unchanged RID can register immediately, but needs a fresh packet.
+    receive(&mut engine, "f", 103);
+    let proof = &engine.transports[&tid].publication_rtp[&mid];
+    assert_eq!(proof.ssrc, 103);
+    assert!(proof.siblings.is_empty());
     receive(&mut engine, "h", 102);
-    assert_eq!(engine.transports[&tid].publication_rtp[&mid].ssrc, 102);
+    assert_eq!(engine.transports[&tid].publication_rtp[&mid].siblings, [("h".into(), 102, 0)]);
 }
 
 #[test]

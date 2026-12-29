@@ -831,18 +831,17 @@ impl MediaEngine {
                             mime_type,
                         });
                     }
-                    if t.remote_info
-                        .get(&s.mid)
-                        .map(|previous| previous.msid_track_id.as_str())
-                        != Some(info.msid_track_id.as_str())
-                    {
+                    let previous = t.remote_info.get(&s.mid);
+                    let replaced = previous.is_some_and(|old| {
+                        crate::transport::removes_rid(&old.rids, &info.rids)
+                    });
+                    if replaced || previous.is_none_or(|old| old.msid_track_id != info.msid_track_id) {
                         receive_epoch_resets.push(s.mid);
                     }
-                    // A re-offer can replace the receiver without changing either
-                    // MID or CID. Never replay its predecessor on a late BindTrack.
-                    if t.publication_rtp
-                        .get_mut(&s.mid)
-                        .is_some_and(|proof| !proof.retain_sources(&info))
+                    // A packet from a surviving RID still belongs to the retired
+                    // receiver, even if the removed layer never sent a packet.
+                    if replaced || t.publication_rtp.get(&s.mid)
+                        .is_some_and(|proof| !proof.matches_receiver(&info))
                     {
                         t.publication_rtp.remove(&s.mid);
                     }

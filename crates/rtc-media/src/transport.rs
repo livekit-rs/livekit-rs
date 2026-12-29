@@ -110,25 +110,17 @@ pub(crate) struct PublicationRtp {
     pub siblings: Vec<(str0m::media::Rid, u32, u32)>,
 }
 
+/// Pion configureRTPReceivers replaces all tracks on the transceiver
+/// if even one of its configured RIDs is missing from the new offer.
+pub(crate) fn removes_rid(old: &[String], new: &[String]) -> bool {
+    old.iter().any(|rid| !new.contains(rid))
+}
+
 impl PublicationRtp {
-    /// Packet arrival order does not determine which simulcast layers survive
-    /// a re-offer. Keep the first remaining authenticated receiver for BindTrack.
-    pub(crate) fn retain_sources(&mut self, info: &RemoteInfo) -> bool {
-        if self.cid != info.msid_track_id {
-            return false;
-        }
-        self.siblings
-            .retain(|&(rid, ssrc, _)| info.accepts_source(ssrc, Some(rid)));
-        if info.accepts_source(self.ssrc, self.receiver.map(|r| r.0)) {
-            return true;
-        }
-        if self.siblings.is_empty() {
-            return false;
-        }
-        let next = self.siblings.remove(0);
-        self.ssrc = next.1;
-        self.receiver = Some(next);
-        true
+    pub(crate) fn matches_receiver(&self, info: &RemoteInfo) -> bool {
+        self.cid == info.msid_track_id
+            && info.accepts_source(self.ssrc, self.receiver.map(|r| r.0))
+            && self.siblings.iter().all(|&(rid, ssrc, _)| info.accepts_source(ssrc, Some(rid)))
     }
 }
 
