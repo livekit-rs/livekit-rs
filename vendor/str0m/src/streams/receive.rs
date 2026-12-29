@@ -62,8 +62,11 @@ pub struct StreamRx {
     /// Timestamp when we got some indication of remote using this stream.
     last_used: Instant,
 
-    /// Last seen pt and clock_rate in
+    /// Last payload type and clock rate, including padding for NACK negotiation.
     last_clock_rate: Option<(Pt, Frequency)>,
+
+    /// Padding alone cannot initialize the sender clock for a new source.
+    media_clock_ready: bool,
 
     /// Last received sender info.
     sender_info: Option<LastSenderInfo>,
@@ -197,6 +200,7 @@ impl StreamRx {
             suppress_nack,
             last_used: already_happened(),
             last_clock_rate: None,
+            media_clock_ready: false,
             sender_info: None,
             reset_roc: None,
             register: None,
@@ -335,6 +339,15 @@ impl StreamRx {
     }
 
     fn set_sender_info(&mut self, now: Instant, mut info: SenderInfo) {
+        // Match Go RTPStatsReceiver initialization. A stale report received
+        // before media must not block the first valid report after a restart.
+        if !self.media_clock_ready {
+            return;
+        }
+        let Some((_, clock_rate)) = self.last_clock_rate else {
+            return;
+        };
+
         // Extend the incoming time given our knowledge of last time.
         let extended = {
             let prev = self
@@ -344,13 +357,6 @@ impl StreamRx {
             let r_u32 = info.rtp_time.numer() as u32;
             extend_u32(prev, r_u32)
         };
-
-        // The MediaTime has a base 1 after being parsed. At this point
-        // we know whether it's audio or video and set the base accordingly.
-        let clock_rate = self
-            .last_clock_rate
-            .map(|(_, r)| r)
-            .unwrap_or(Frequency::SECONDS);
 
         // Clock rate is that of the last received packet.
         info.rtp_time = MediaTime::new(extended, clock_rate);
@@ -687,6 +693,7 @@ impl StreamRx {
         self.stats.bytes += wire_payload_len as u64;
         self.stats.packets += 1;
         if !packet.payload.is_empty() {
+            self.media_clock_ready = true;
             self.stats.media_packets += 1;
         }
 
@@ -710,7 +717,7 @@ impl StreamRx {
         if need_clock_rate {
             self.last_clock_rate = Some((header.payload_type, time.frequency()));
 
-            // If we get an SR before the first packet, we update the potential clock rate.
+            // Keep the current report in the new payload type’s time base.
             if let Some(i) = &mut self.sender_info {
                 i.info.rtp_time = MediaTime::new(i.info.rtp_time.numer(), time.frequency());
             }
@@ -1044,6 +1051,7 @@ impl StreamRx {
         self.red_recent.clear();
         self.last_time = None;
         self.last_clock_rate = None;
+        self.media_clock_ready = false;
         self.sender_info = None;
         self.last_receiver_report = already_happened();
         self.pending_request_keyframe = None;
@@ -1085,6 +1093,7 @@ impl StreamRx {
         self.red_recent.clear();
         self.last_time = None;
         self.last_clock_rate = None;
+        self.media_clock_ready = false;
         self.sender_info = None;
         self.last_receiver_report = already_happened();
         self.fir_seq_no = 0;
@@ -1200,6 +1209,54 @@ pub(crate) struct RegisterUpdateReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_clock_order_waits_for_media_in_each_epoch() {
+        let now = already_happened();
+        let mut stream = StreamRx::new(
+            7.into(),
+            MidRid("mid".into(), None),
+            false,
+            Duration::from_millis(1500),
+        );
+        let report = |seconds, ticks| SenderInfo {
+            ssrc: 7.into(),
+            ntp_time: std::time::UNIX_EPOCH + Duration::from_secs(seconds),
+            rtp_time: MediaTime::new(ticks, Frequency::SECONDS),
+            sender_packet_count: 1,
+            sender_octet_count: 100,
+        };
+        for _ in 0..2 {
+            stream.set_sender_info(now, report(30, 40000));
+            assert!(stream.sender_info.is_none());
+            for (seq, data) in [(9u64, &[][..]), (10, &[1u8][..])] {
+                let header = RtpHeader {
+                    payload_type: Pt::new_with_value(96),
+                    ssrc: 7.into(),
+                    ..Default::default()
+                };
+                let packet = stream.handle_rtp(
+                    now,
+                    header,
+                    data.into(),
+                    seq.into(),
+                    MediaTime::new(seq, Frequency::NINETY_KHZ),
+                    data.len(),
+                );
+                assert!(packet.last_sender_info.is_none());
+                if data.is_empty() {
+                    stream.set_sender_info(now, report(30, 40000));
+                    assert!(stream.sender_info.is_none());
+                }
+            }
+            stream.set_sender_info(now, report(20, 100));
+            assert_eq!(
+                stream.poll_sender_info().unwrap().0.rtp_time,
+                MediaTime::new(100, Frequency::NINETY_KHZ)
+            );
+            stream.reset_detected_source();
+        }
+    }
 
     #[test]
     fn paused_timestamp_repair_moves_time_forward() {
