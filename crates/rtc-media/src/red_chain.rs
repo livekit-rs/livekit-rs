@@ -37,9 +37,23 @@ enum Slot {
 pub(crate) struct RedChains {
     slots: HashMap<u32, Slot>,
     order: VecDeque<u32>,
+    primary_highest: (u64, u64),
 }
 
 impl RedChains {
+    /// RedPrimaryReceiver compares extended values, so an RTP wrap is not
+    /// an inversion. An older packet with an older timestamp is still valid.
+    pub(crate) fn accept_primary(&mut self, seq: u64, time: u64) -> bool {
+        let (last_seq, last_time) = self.primary_highest;
+        if last_time != 0
+            && ((seq > last_seq && time < last_time) || (seq < last_seq && time > last_time))
+        {
+            return false;
+        }
+        self.primary_highest = (last_seq.max(seq), last_time.max(time));
+        true
+    }
+
     /// Record the authenticated block of a RED-wrapped inbound packet, together with the
     /// sequence number that carried it.
     pub(crate) fn note(&mut self, timestamp: u32, seq: u16, chain: &[u8]) {

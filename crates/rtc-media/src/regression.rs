@@ -8831,13 +8831,13 @@ struct SourceRedWire {
 /// recorded type (after asserting it was negotiated) is what a peer whose SDP lists only Opus
 /// produces, and the forwarder must then fall back to the primary payload.
 fn single_pc_source_red(active_red: bool, peer_advertises_chain: bool) -> SourceRedWire {
-    source_red_wire(active_red, peer_advertises_chain, false)
+    source_red_wire(active_red, peer_advertises_chain, None)
 }
 
 fn source_red_wire(
     active_red: bool,
     peer_advertises_chain: bool,
-    burst_loss: bool,
+    oldest_offset: Option<u32>,
 ) -> SourceRedWire {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
@@ -8908,15 +8908,11 @@ fn source_red_wire(
     let mut frames: Vec<(u8, Vec<u8>, u8)> = vec![];
     let mut delivered = vec![];
     let mut marker: u8 = 0;
+    let burst_loss = oldest_offset.is_some();
     // The generic peer waits up to 15 packets for reordering after loss.
     // Check steady-state decoding after that window and inspect the gap on wire.
     let mut before_gap: Option<u16> = None;
-    let target = SOURCE_RED_WINDOW
-        + if burst_loss && peer_advertises_chain {
-            24
-        } else {
-            2
-        };
+    let target = SOURCE_RED_WINDOW + if burst_loss { 24 } else { 2 };
     for tick in 0..3000u64 {
         let now = start + Duration::from_millis(tick * 10);
         client.handle_input(Input::Timeout(now)).unwrap();
@@ -8944,15 +8940,14 @@ fn source_red_wire(
                 .stream_tx_by_mid(tx_mid, None)
                 .expect("the published audio m-line has a sender stream");
             let seq_no = stream.next_seq_no();
-            let payload = if burst_loss && marker == 6 {
-                // Two missing packets, spaced 240 and 720 ticks from their predecessors.
+            let payload = if let Some(offset) = oldest_offset.filter(|_| marker == 6) {
                 str0m::rtp::RedEncoder::encode(
                     111,
                     &opus_frame(marker),
                     &[
                         str0m::rtp::RedundantBlock {
                             pt: 111,
-                            timestamp_offset: 1200,
+                            timestamp_offset: offset,
                             payload: opus_frame(4),
                         },
                         str0m::rtp::RedundantBlock {
@@ -9126,7 +9121,7 @@ fn red_publication_forwards_the_published_chain_with_active_red_encoding_off() {
 
 #[test]
 fn red_passthrough_does_not_send_recovered_frames_as_extra_opus_packets() {
-    let wire = source_red_wire(false, true, true);
+    let wire = source_red_wire(false, true, Some(1200));
     let markers: Vec<_> = wire.frames.iter().map(|f| f.2).collect();
     assert!(markers.windows(2).any(|w| w == [3, 6]), "{markers:?}");
     assert!(wire.all_pts.iter().all(|pt| *pt == 63));
@@ -9142,8 +9137,17 @@ fn red_passthrough_does_not_send_recovered_frames_as_extra_opus_packets() {
 }
 
 #[test]
+fn red_primary_discards_inverted_recovery_without_losing_the_next_block() {
+    // Marker 4 predates marker 3 by 160 ticks despite its higher sequence.
+    let wire = source_red_wire(false, false, Some(1600));
+    let markers: Vec<_> = wire.frames.iter().map(|f| f.2).collect();
+    assert!(markers.windows(3).any(|w| w == [3, 5, 6]), "{markers:?}");
+    assert!(!markers.contains(&4));
+}
+
+#[test]
 fn variable_duration_red_burst_recovers_both_missing_opus_packets() {
-    let wire = source_red_wire(false, false, true);
+    let wire = source_red_wire(false, false, Some(1200));
     let markers: Vec<_> = wire.frames.iter().map(|f| f.2).collect();
     assert!(markers.windows(4).any(|w| w == [3, 4, 5, 6]), "{markers:?}");
 }

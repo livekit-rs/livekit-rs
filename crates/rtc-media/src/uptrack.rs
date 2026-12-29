@@ -151,7 +151,7 @@ pub(crate) struct UpTrack {
     pub(crate) source_rates: crate::temporal_packet::Receivers,
     /// RFC 2198 blocks captured from this publication's raw inbound packets, keyed by
     /// RTP timestamp and the sequence number that carried each, for verbatim forwarding.
-    red_chain: crate::red_chain::RedChains,
+    pub(crate) red_chain: crate::red_chain::RedChains,
 }
 
 #[derive(Default)]

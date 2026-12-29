@@ -965,6 +965,7 @@ impl MediaEngine {
                 }
             }
             let mut svc_payloads: [Option<crate::svc::Vp9Payload>; 8] = Default::default();
+            let mut primary_allowed = None;
 
             for &di in &up.subscribers {
                 let Some(d) = downs.get_mut(di) else { continue };
@@ -1194,12 +1195,32 @@ impl MediaEngine {
                 } else {
                     None
                 };
-                if red_pt.is_some()
+                let recovered = !is_video
                     && data
                         .ext_vals
                         .user_values
                         .get::<str0m::media::RedRecovered>()
-                        .is_some()
+                        .is_some();
+                if red_pt.is_some() {
+                    if recovered {
+                        continue;
+                    }
+                } else if !is_video
+                    && !d.encrypted
+                    && !*primary_allowed.get_or_insert_with(|| {
+                        // The primary transformer is shared by all Opus subscribers.
+                        // Plain Opus packets bypass its RED ordering checks.
+                        let time = data.time.numer();
+                        if !recovered
+                            && up
+                                .red_chain
+                                .get(time as u32, seq.0 as u16, seq.1 as u16)
+                                .is_none()
+                        {
+                            return true;
+                        }
+                        up.red_chain.accept_primary(seq.0, time)
+                    })
                 {
                     continue;
                 }
