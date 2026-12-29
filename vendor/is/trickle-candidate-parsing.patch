@@ -1,0 +1,142 @@
+--- a/src/parse.rs
++++ b/src/parse.rs
+@@ -10,39 +10,58 @@
+ /// Does not parse an `a=` prefix or trailing newline.
+ pub fn parse_candidate(s: &str) -> Result<Candidate, IceError> {
+-    parse_candidate_inner(s).map_err(|e| IceError::BadCandidate(format!("{}: {}", s, e)))
++    parse_candidate_inner(s, false)
++        .and_then(|c| c.ok_or_else(|| "unsupported candidate".to_owned()))
++        .map_err(|e| IceError::BadCandidate(format!("{}: {}", s, e)))
+ }
+-
++
+-fn parse_candidate_inner(s: &str) -> Result<Candidate, String> {
++// Pion checks the wire width as well as the target integer range.
++fn decimal<T: FromStr>(token: &str, width: usize, field: &str) -> Result<T, String> {
++    if token.len() > width || !token.bytes().all(|b| b.is_ascii_digit()) {
++        return Err(format!("invalid {field}"));
++    }
++    token.parse().map_err(|_| format!("invalid {field}"))
++}
++
++pub(crate) fn parse_trickle(s: &str) -> Result<Option<Candidate>, IceError> {
++    parse_candidate_inner(s, true).map_err(IceError::BadCandidate)
++}
++
++fn parse_candidate_inner(s: &str, trickle: bool) -> Result<Option<Candidate>, String> {
+     let s = s
+         .strip_prefix("candidate:")
+         .ok_or("missing 'candidate:' prefix")?;
+-
++
+-    let mut iter = s.split_whitespace();
+-
+-    let foundation = iter.next().ok_or("missing foundation")?.to_string();
+-    let component_id: u16 = iter
+-        .next()
+-        .ok_or("missing component-id")?
+-        .parse()
+-        .map_err(|e| format!("bad component-id: {e}"))?;
++    // Keep an empty foundation in its own slot, as Pion does for legacy peers.
++    let (foundation, rest) = s.split_once(' ').ok_or("missing component-id")?;
++    if foundation.len() > 32
++        || !foundation
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
++    {
++        return Err("invalid foundation".into());
++    }
++    let foundation = foundation.to_owned();
++    let mut iter = rest.split_ascii_whitespace();
++    let component_id: u16 = decimal(
++        iter.next().ok_or("missing component-id")?,
++        5,
++        "component-id",
++    )?;
+     let proto_str = iter.next().ok_or("missing protocol")?;
+-    let proto = proto_str
+-        .try_into()
+-        .map_err(|_| format!("invalid protocol: {proto_str}"))?;
+-    let prio: u32 = iter
+-        .next()
+-        .ok_or("missing priority")?
+-        .parse()
+-        .map_err(|e| format!("bad priority: {e}"))?;
+-    let addr: IpAddr = iter
+-        .next()
+-        .ok_or("missing address")?
+-        .parse()
+-        .map_err(|e| format!("bad address: {e}"))?;
+-    let port: u16 = iter
+-        .next()
+-        .ok_or("missing port")?
+-        .parse()
+-        .map_err(|e| format!("bad port: {e}"))?;
++    let proto = match proto_str.try_into() {
++        Ok(proto) => proto,
++        Err(_) if trickle => return Ok(None),
++        Err(_) => return Err(format!("invalid protocol: {proto_str}")),
++    };
++    let prio: u32 = decimal(iter.next().ok_or("missing priority")?, 10, "priority")?;
++    // Zone identifiers refer to the sender's interfaces, never local ones.
++    let address = iter.next().ok_or("missing address")?;
++    let address = address.split_once('%').map_or(address, |(ip, _)| ip);
++    let addr: IpAddr = match address.parse() {
++        Ok(addr) => addr,
++        Err(_) if trickle => return Ok(None),
++        Err(e) => return Err(format!("bad address: {e}")),
++    };
++    let port: u16 = decimal(iter.next().ok_or("missing port")?, 5, "port")?;
+-
++
+     // expect "typ"
+@@ -58,4 +77,5 @@
+         "srflx" => CandidateKind::ServerReflexive,
+         "relay" => CandidateKind::Relayed,
++        _ if trickle => return Ok(None),
+         other => return Err(format!("unknown candidate type: {other}")),
+     };
+@@ -75,5 +95,5 @@
+             "rport" => {
+                 let v = iter.next().ok_or("missing rport value")?;
+-                rport = Some(v.parse::<u16>().map_err(|e| format!("bad rport: {e}"))?);
++                rport = Some(decimal::<u16>(v, 5, "rport")?);
+             }
+             "tcptype" => {
+@@ -98,5 +118,5 @@
+     };
+-
++
+-    Ok(Candidate::from_parts(
++    Ok(Some(Candidate::from_parts(
+         foundation,
+         component_id,
+@@ -108,4 +128,4 @@
+         tcptype,
+         ufrag,
+-    ))
++    )))
+ }
+--- a/src/candidate.rs
++++ b/src/candidate.rs
+@@ -326,4 +326,10 @@
+     }
+-
++
++    /// Pion ignores unsupported protocols, candidate kinds and unresolvable
++    /// addresses in trickle. Other malformed fields fail negotiation.
++    pub fn from_trickle_string(s: &str) -> Result<Option<Self>, IceError> {
++        crate::parse::parse_trickle(s)
++    }
++
+     /// Creates a peer reflexive ICE candidate.
+     ///
+@@ -558,5 +564,6 @@
+     }
+-
++
+-    pub(crate) fn clear_ufrag(&mut self) {
++    /// Remove the generation hint after validating it against the remote SDP.
++    pub fn clear_ufrag(&mut self) {
+         self.ufrag = None;
+     }

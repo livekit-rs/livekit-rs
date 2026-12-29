@@ -1,0 +1,115 @@
+--- a/src/agent.rs
++++ b/src/agent.rs
+@@ -1779,5 +1779,6 @@
+         let trigger_check = !self.controlling
+             && !self.ice_lite
+-            && (pair.state() != CheckState::Succeeded || self.nominated_send.is_none());
++            && (pair.state() != CheckState::Succeeded
++                || (self.nominated_send.is_none() && !req.use_candidate));
+-
++
+         let local = pair.local_candidate(&self.local_candidates);
+@@ -1819,5 +1820,5 @@
+         }
+-
++
+-        if self.controlling && pair.state() == CheckState::Succeeded {
++        if pair.state() == CheckState::Succeeded && (self.controlling || req.use_candidate) {
+             // See if we can nominate something now.
+             self.evaluate_nomination(now);
+@@ -2119,5 +2120,5 @@
+         pair.record_binding_response(now, trans_id, valid_idx);
+-
++
+-        if self.controlling {
++        if self.controlling || pair.is_nominated() {
+             self.evaluate_nomination(now);
+         }
+@@ -2139,5 +2140,6 @@
+                     p.state() == CheckState::Succeeded
+                 } else {
+-                    p.is_nominated()
++                    // USE-CANDIDATE is pending until the reverse check succeeds.
++                    p.is_nominated() && p.state() == CheckState::Succeeded
+                 }
+             })
+@@ -2314,5 +2316,5 @@
+-
++
+         for p in &self.candidate_pairs {
+-            if p.is_nominated() {
++            if p.is_nominated() && (self.controlling || p.state() == CheckState::Succeeded) {
+                 any_nomination = true;
+             } else if p.is_still_possible(now, &self.timing_config) {
+@@ -3080,4 +3082,69 @@
+-
++
+         assert_eq!(agent.remote_candidates().collect::<Vec<_>>(), vec![host2]);
++    }
++
++    #[test]
++    fn controlled_nomination_waits_for_reverse_check_and_does_not_echo_consent() {
++        let mut agent = new_test_agent();
++        agent.set_controlling(false);
++        let remote = IceCreds::new();
++        agent.set_remote_credentials(remote.clone());
++        agent
++            .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
++            .unwrap();
++        let candidate = Candidate::host(ipv4_3(), "udp").unwrap();
++        let username = format!("{}:{}", agent.local_credentials.ufrag, remote.ufrag);
++        let request = serialize_stun_msg(
++            StunMessage::binding_request(
++                &username,
++                TransId::new(),
++                true,
++                0,
++                candidate.prio(),
++                true,
++            ),
++            &agent.local_credentials.pass,
++        );
++        agent.add_remote_candidate(candidate);
++        let now = Instant::now();
++        let receive = |agent: &mut IceAgent, bytes: &[u8]| {
++            assert!(agent.handle_packet(
++                now,
++                StunPacket {
++                    message: StunMessage::parse(bytes).unwrap(),
++                    source: ipv4_3(),
++                    destination: ipv4_1(),
++                    proto: Protocol::Udp,
++                }
++            ));
++        };
++        receive(&mut agent, &request);
++        let ack = agent.poll_transmit().unwrap();
++        assert!(
++            StunMessage::parse(&ack.contents)
++                .unwrap()
++                .is_successful_binding_response()
++        );
++        let check = agent.poll_transmit().unwrap();
++        let check = StunMessage::parse(&check.contents).unwrap();
++        assert!(check.is_binding_request() && !check.use_candidate());
++        agent.handle_timeout(now);
++        agent.handle_timeout(now);
++        assert!(agent.nominated_send.is_none());
++        assert!(!agent.state().is_connected());
++
++        let reply = make_authenticated_stun_reply(check.trans_id(), ipv4_1(), &remote.pass);
++        receive(&mut agent, &reply);
++        assert!(agent.nominated_send.is_some());
++        assert!(agent.state().is_connected());
++        let consent = make_serialized_binding_request(&agent.local_credentials, &remote, true, 1);
++        receive(&mut agent, &consent);
++        let ack = agent.poll_transmit().unwrap();
++        assert!(
++            StunMessage::parse(&ack.contents)
++                .unwrap()
++                .is_successful_binding_response()
++        );
++        assert!(agent.poll_transmit().is_none());
+     }
+-
++
