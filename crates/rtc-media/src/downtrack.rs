@@ -1046,8 +1046,11 @@ impl DownTrack {
         let last = history.last.unwrap_or(raw);
         let id = history.extend(raw);
         let ids = &mut self.vp8_ids;
-        if restart {
-            ids.temporal = payload[0] & 0x80 != 0 && payload[1] & 0x20 != 0;
+        let temporal = payload[0] & 0x80 != 0 && payload[1] & 0x20 != 0;
+        // Go SetLast fixes the blank-frame descriptor on the first source.
+        // UpdateOffsets rebases counters without renegotiating the T flag.
+        if ids.picture.last.is_none() && !late {
+            ids.temporal = temporal;
         }
         let picture = if late {
             let &(_, offset) = history.missing.iter().rev().find(|(n, _)| *n == id)?;
@@ -1089,7 +1092,11 @@ impl DownTrack {
         };
         let base = translate(&mut ids.base, header.tl0_pic_idx(), 0xff);
         let key = translate(&mut ids.key, header.key_idx(), 0x1f);
-        if !has_picture && header.tl0_pic_idx().is_none() && header.key_idx().is_none() {
+        if !has_picture
+            && header.tl0_pic_idx().is_none()
+            && header.key_idx().is_none()
+            && (!temporal || payload[2] & 0x1f == 0)
+        {
             return Some(payload.clone());
         }
         let mut output = Vec::with_capacity(payload.len() + 1);
@@ -1107,8 +1114,9 @@ impl DownTrack {
             output.push(base);
             pos += 1;
         }
-        if header.key_idx().is_some() {
-            output.push((payload[pos] & 0xe0) | key);
+        if temporal || header.key_idx().is_some() {
+            let layer = if temporal { payload[pos] & 0xe0 } else { 0 };
+            output.push(layer | header.key_idx().map_or(0, |_| key));
             pos += 1;
         }
         output.extend_from_slice(&payload[pos..]);
@@ -1485,7 +1493,7 @@ impl DownTrack {
         }
         if ids.temporal || ids.key.used {
             let key = if ids.key.used { next(&mut ids.key, 0x1f) as u8 } else { 0 };
-            payload.push(0x20 | key);
+            payload.push((flags & 0x20) | key);
         }
         payload.extend_from_slice(crate::blank::VP8);
         payload
@@ -1638,6 +1646,42 @@ mod tests {
         }
         // The old hole at 11 must not admit a late fragment of picture 139.
         assert!(send(&mut d, 11, false, true).is_none());
+    }
+
+    #[test]
+    fn vp8_dd_only_emits_signalled_bits_in_the_shared_temporal_key_byte() {
+        for (flags, expected) in [(0x10, 0x1f), (0x20, 0xe0), (0x30, 0xff)] {
+            let mut down = video(Instant::now());
+            let payload = std::sync::Arc::<[u8]>::from([0x90, flags, 0xff, 0x55]);
+            let header = str0m::rtp::Vp8Descriptor::parse(&payload).unwrap();
+            let sent = down
+                .vp8_dd_payload(&payload, &header, true, false, false)
+                .unwrap();
+            assert_eq!(&*sent, &[0x90, flags, expected, 0x55]);
+            let blank = down.vp8_blank_frame(true);
+            assert_eq!(&blank[..3], &[0x90, flags, flags & 0x20]);
+        }
+    }
+
+    #[test]
+    fn vp8_dd_blank_frames_keep_the_initial_temporal_flag_on_switch() {
+        for initial in [true, false] {
+            let mut down = video(Instant::now());
+            for temporal in [initial, !initial] {
+                down.reset_vp8_dd();
+                let payload: std::sync::Arc<[u8]> = if temporal {
+                    [0x90, 0x20, 0x20, 0x55].into()
+                } else {
+                    [0x10, 0x55].into()
+                };
+                let header = str0m::rtp::Vp8Descriptor::parse(&payload).unwrap();
+                down.vp8_dd_payload(&payload, &header, true, false, false)
+                    .unwrap();
+            }
+            let blank = down.vp8_blank_frame(true);
+            let prefix: &[u8] = if initial { &[0x90, 0x20, 0x20] } else { &[0x10] };
+            assert!(blank.starts_with(prefix));
+        }
     }
 
     #[test]
