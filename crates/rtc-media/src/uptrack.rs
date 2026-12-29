@@ -75,6 +75,17 @@ pub(crate) struct LayerStat {
     last_pli: Option<Instant>,
 }
 
+impl LayerStat {
+    fn reset_bitrate(&mut self) {
+        self.window_bytes = 0;
+        self.window_bytes_t = [0; 4];
+        self.dd_window_bytes = [0; 4];
+        self.dd_bitrates = [0; 4];
+        self.bitrate_bps = 0;
+        self.bitrate_bps_t = [0; 4];
+    }
+}
+
 #[cfg(test)]
 impl LayerStat {
     pub(crate) fn last_pli(&self) -> Option<Instant> {
@@ -510,12 +521,7 @@ impl UpTrack {
         self.bitrate_price_pending = false;
         self.window_start = now;
         for layer in &mut self.stats {
-            layer.window_bytes = 0;
-            layer.window_bytes_t = [0; 4];
-            layer.dd_window_bytes = [0; 4];
-            layer.dd_bitrates = [0; 4];
-            layer.bitrate_bps = 0;
-            layer.bitrate_bps_t = [0; 4];
+            layer.reset_bitrate();
         }
     }
 
@@ -1300,8 +1306,16 @@ impl UpTrack {
         }
         if layer > self.max_expected {
             for l in (self.max_expected + 1).max(0)..=layer {
-                self.trackers[l as usize].reset();
-                if let Some(tracker) = &mut self.frame_trackers[l as usize] {
+                let i = l as usize;
+                // StreamTracker.Reset stops the worker and clears its rates.
+                // The shared dependency descriptor worker ignores layer resets.
+                if !self.dd_bitrate_aggregated && self.bitrate_started_at[i].take().is_some() {
+                    self.cost_completed_at[i] = None;
+                    self.stats[i].reset_bitrate();
+                    self.layer_change_at.get_or_insert(now);
+                }
+                self.trackers[i].reset();
+                if let Some(tracker) = &mut self.frame_trackers[i] {
                     tracker.reset();
                 }
             }
@@ -2318,6 +2332,43 @@ mod svc_tests {
             assert!(up.pli_allowed(layer, &throttle, early).is_none());
             assert!(up.pli_allowed(layer, &throttle, deadline).is_some());
         }
+    }
+
+    #[test]
+    fn dynacast_resume_discards_only_the_restarted_trackers_bitrate_window() {
+        let start = Instant::now();
+        let mut up = track(start);
+        up.svc = false;
+        up.configure_bitrate_reports(Default::default());
+        up.set_expected_at(0, start);
+        for layer in 0..=1 {
+            up.record_bitrate_bytes(layer, 0, 100, start);
+        }
+        let first = start + Duration::from_secs(1);
+        assert!(up.advance_bitrate_reports(first));
+        up.take_bitrate_price_change();
+        up.record_bitrate_bytes(1, 0, 300, first);
+        let resume = first + Duration::from_millis(500);
+        up.set_expected_at(1, resume);
+        assert_eq!(up.stats[0].bitrate_bps, 800);
+        assert_eq!(up.cost_completed_at[0], Some(first));
+        assert_eq!(up.stats[1].bitrate_bps_t, [0; 4]);
+        assert_eq!(up.cost_completed_at[1], None);
+        assert_eq!(up.bitrate_started_at[1], None);
+        up.record_bitrate_bytes(1, 0, 50, resume);
+        up.advance_bitrate_reports(resume + Duration::from_secs(1));
+        assert_eq!(up.stats[1].bitrate_bps, 400);
+
+        // DependencyDescriptorTracker.Reset is a no-op for the shared worker.
+        up.dd_bitrate_aggregated = true;
+        up.stats[1].dd_bitrates[0] = 900;
+        up.stats[1].dd_window_bytes[0] = 70;
+        let before = up.bitrate_started_at;
+        up.set_expected_at(0, resume + Duration::from_secs(2));
+        up.set_expected_at(1, resume + Duration::from_secs(3));
+        assert_eq!(up.stats[1].dd_bitrates[0], 900);
+        assert_eq!(up.stats[1].dd_window_bytes[0], 70);
+        assert_eq!(up.bitrate_started_at, before);
     }
 
     #[test]
