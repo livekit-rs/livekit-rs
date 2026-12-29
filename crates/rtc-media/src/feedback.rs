@@ -485,6 +485,7 @@ impl Feedback {
     pub(crate) fn update_ice_rtt(&mut self, rtt: Duration) {
         self.policy.update_rtt(rtt.as_secs_f64());
     }
+    #[cfg(test)]
     pub fn estimate(
         &mut self,
         estimate: u64,
@@ -492,6 +493,20 @@ impl Feedback {
         rtc: &mut Rtc,
         now: Instant,
     ) -> bool {
+        self.estimate_with_usage(estimate, self.expected as u64, stats, rtc, now)
+    }
+
+    // Keep the probe budget and its allocation snapshot together. REMB
+    // observes live usage without changing the pending probe delta.
+    pub(crate) fn estimate_with_usage(
+        &mut self,
+        estimate: u64,
+        usage: u64,
+        stats: &[RemoteFeedbackStats],
+        rtc: &mut Rtc,
+        now: Instant,
+    ) -> bool {
+        let expected = usage.min(i64::MAX as u64) as i64;
         self.previous.retain(|(mid, ssrc, generation), _| {
             stats.iter().any(|s| {
                 s.mid == *mid
@@ -516,7 +531,7 @@ impl Feedback {
         }
         let change = self.policy.on_remb(
             estimate.min(i64::MAX as u64) as i64,
-            self.expected,
+            expected,
             packets,
             repeated,
             now,
@@ -535,7 +550,7 @@ impl Feedback {
                 applied = true;
             }
         }
-        tracing::debug!(transport=self.transport.as_deref(), mode=?self.mode,receiver_estimate_bps=estimate,expected_usage_bps=self.expected,
+        tracing::debug!(transport=self.transport.as_deref(), mode=?self.mode,receiver_estimate_bps=estimate,expected_usage_bps=expected,
             packets_delta=packets,repeated_packet_nacks_delta=repeated,policy_state=?self.policy.state(),
             previous_capacity_bps=previous_capacity,committed_capacity_bps=self.committed,
             policy_capacity_bps=self.policy.capacity(),capacity_applied=applied,observation=%self.policy.observation(now),

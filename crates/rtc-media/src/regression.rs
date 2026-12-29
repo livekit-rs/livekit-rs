@@ -4894,6 +4894,30 @@ fn allocation_refresh_keeps_temporal_deficit_when_top_sample_disappears() {
 }
 
 #[test]
+fn bitrate_feedback_reprices_the_live_target_between_allocations() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let d = e.downs.get_mut(di).unwrap();
+    d.last_grant = crate::allocator::LayerGrant { spatial: 0, temporal: 1 };
+    d.last_requested_bps = 900_000;
+    let ui = d.up;
+    e.ups.get_mut(ui).unwrap().configure_bitrate_reports(Default::default());
+    for (second, extra, expected) in [(0, 25_000, 700_000), (1, 0, 900_000)] {
+        let start = now + Duration::from_secs(second);
+        let up = e.ups.get_mut(ui).unwrap();
+        up.record_bitrate_bytes(0, 0, 62_500, start);
+        if extra > 0 {
+            up.record_bitrate_bytes(0, 1, extra, start);
+        }
+        let end = start + Duration::from_secs(1);
+        up.advance_bitrate_reports(end);
+        let t = e.transports.get_mut(&tid).unwrap();
+        assert_eq!(crate::forward::feedback_video_usage(t, &e.downs, &e.ups, end), expected);
+        assert_eq!(e.downs.get(di).unwrap().last_requested_bps, 900_000);
+    }
+}
+
+#[test]
 fn allocation_refresh_keeps_measured_target_on_bitrate_availability_change() {
     check_temporal_deficit(true);
 }

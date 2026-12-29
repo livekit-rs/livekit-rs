@@ -26,6 +26,34 @@ use crate::quality;
 use crate::transport::{IoCounters, Transport};
 use crate::uptrack::UpTrack;
 
+/// Go handleSignalEstimate reads BandwidthRequested for each video track.
+/// A selector switch or a new bitrate window can precede the next allocation.
+pub(crate) fn feedback_video_usage(
+    t: &mut Transport,
+    downs: &crate::slab::Slab<DownTrack>,
+    ups: &crate::slab::Slab<UpTrack>,
+    now: Instant,
+) -> u64 {
+    let tid = t.id();
+    downs.iter()
+        .filter(|(_, d)| d.transport == Some(tid) && d.is_video() && d.negotiated)
+        .map(|(_, d)| {
+            let grant = d.last_grant;
+            let Some(up) = ups.get(d.up).filter(|_| grant.valid()) else {
+                return d.last_requested_bps;
+            };
+            let rates = up.active_bitrates(up.bitrate_observation().bitrates, up.available(now));
+            let layer = grant.spatial as usize;
+            let rate = rates[layer][grant.temporal as usize];
+            if rate == 0 {
+                return d.last_requested_bps;
+            }
+            let overhead = d.mid.map_or(0, |mid| t.fec_overhead_percents(mid)[layer]);
+            rate.saturating_add(rate.saturating_mul(u64::from(overhead)) / 100)
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
 impl DownTrack {
     fn pause_reports(&self, transports: &mut HashMap<TransportId, Transport>) {
         if let (Some(tid), Some(mid)) = (self.transport, self.mid)
@@ -2762,12 +2790,17 @@ impl MediaEngine {
             }
         };
         tracing::trace!(target_bps=?remote.interceptor_target(),inputs=?remote.interceptor_stats(),"actual Pion feedback owner inputs");
+        if changes.is_empty() {
+            return;
+        }
+        let usage = feedback_video_usage(t, &self.downs, &self.ups, at);
+        let Some(remote) = &mut t.remote_feedback else { return };
         let stats = t.rtc.direct_api().remote_feedback_stats();
         let mut changed = false;
         for estimate in changes {
             if remote.interceptor_estimate_changed(estimate) {
                 t.estimate_bps = Some(estimate);
-                changed |= remote.estimate(estimate, &stats, &mut t.rtc, at);
+                changed |= remote.estimate_with_usage(estimate, usage, &stats, &mut t.rtc, at);
             }
         }
         if changed {
@@ -2790,8 +2823,10 @@ impl MediaEngine {
                 }
                 _ => return,
             };
+            let usage = feedback_video_usage(t, &self.downs, &self.ups, now);
+            let Some(remote) = &mut t.remote_feedback else { return };
             t.estimate_bps = Some(estimate.as_u64());
-            let changed = remote.estimate(estimate.as_u64(), &stats, &mut t.rtc, now);
+            let changed = remote.estimate_with_usage(estimate.as_u64(), usage, &stats, &mut t.rtc, now);
             if changed {
                 self.allocate_transport(tid, now);
             }
