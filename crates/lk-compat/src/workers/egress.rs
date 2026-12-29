@@ -14,7 +14,10 @@ use crate::{
 };
 use futures_util::future::BoxFuture;
 use lk_protocol::{livekit as pb, rpc as internal};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub trait EgressRooms: Send + Sync {
     fn room_sid(&self, room: &str) -> BoxFuture<'_, Result<String, RpcError>>;
@@ -132,11 +135,13 @@ impl EgressGateway {
         // Source retry attempt starts at1. Same request/EgressID across retries.
         let mut outer = GenericRetry::new(self.policy);
         let info = 'outer: loop {
+            let outer_start = Instant::now();
             let mut attempt = 1;
             let mut timeout = self.base_timeout;
             loop {
                 let mut call = options.clone();
                 call.timeout = timeout;
+                let prior_elapsed = outer_start.elapsed();
                 match client
                     .unary_raw_request::<_, pb::EgressInfo>(&spec, &request, call)
                     .await
@@ -147,7 +152,11 @@ impl EgressGateway {
                     Err(error) => {
                         if attempt >= 3 || !egress_recoverable(&error) {
                             if outer.next(&error) {
-                                wait_for_retry(&options, error.retry_delay()).await?;
+                                // PSRPC charges the whole nested call to the outer
+                                // interceptor. retry_delay already accounts for the
+                                // final send, so also deduct earlier attempts and backoff.
+                                let delay = error.retry_delay().saturating_sub(prior_elapsed);
+                                wait_for_retry(&options, delay).await?;
                                 continue 'outer;
                             }
                             return Err(error);
