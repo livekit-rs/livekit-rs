@@ -1479,10 +1479,20 @@ impl UpTrack {
         let Some(start) = self.bitrate_started_at[layer] else {
             return;
         };
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed < interval {
+        let since_tick = now.saturating_duration_since(start);
+        if since_tick < interval {
             return;
         }
+        // Go's ticker skips missed reports without shifting its phase. Its
+        // bitrate denominator still spans the actual observations, including
+        // a short window after a late wake. A new DD epoch supersedes old costs.
+        let measured_from = self.cost_completed_at[layer].unwrap_or(start).max(start);
+        let elapsed = now.saturating_duration_since(measured_from);
+        let remainder = since_tick.as_nanos() % interval.as_nanos();
+        let late = Duration::new(
+            (remainder / 1_000_000_000) as u64,
+            (remainder % 1_000_000_000) as u32,
+        );
         // Go StreamTracker and DependencyDescriptorTracker publish new
         // prices every window, but only signal a change in layer availability
         // when a raw temporal cell starts or stops carrying traffic.
@@ -1506,7 +1516,7 @@ impl UpTrack {
             stat.bitrate_bps_t = rates;
         }
         stat.window_bytes = 0;
-        self.bitrate_started_at[layer] = Some(now);
+        self.bitrate_started_at[layer] = Some(now - late);
         self.cost_completed_at[layer] = Some(now);
         self.observe_temporal_ceiling();
         self.update_layer_quality(now);
@@ -2307,6 +2317,35 @@ mod svc_tests {
             let early = deadline - Duration::from_nanos(1);
             assert!(up.pli_allowed(layer, &throttle, early).is_none());
             assert!(up.pli_allowed(layer, &throttle, deadline).is_some());
+        }
+    }
+
+    #[test]
+    fn bitrate_ticker_skips_missed_ticks_without_drifting_or_repricing_elapsed_time() {
+        let start = Instant::now();
+        for dd in [false, true] {
+            let mut up = track(start);
+            up.svc = false;
+            up.configure_bitrate_reports(Default::default());
+            up.dd_bitrate_aggregated = dd;
+            up.bitrate_started_at[0] = Some(start);
+            for (ms, bytes, next) in [(2_250, 225, 3), (3_000, 75, 4)] {
+                let stat = &mut up.stats[0];
+                if dd {
+                    stat.dd_window_bytes[0] = bytes;
+                } else {
+                    stat.window_bytes = bytes;
+                    stat.window_bytes_t[0] = bytes;
+                }
+                let at = start + Duration::from_millis(ms);
+                assert_eq!(up.advance_bitrate_reports(at), next == 3);
+                up.take_bitrate_price_change();
+                let stat = &up.stats[0];
+                let rate = if dd { stat.dd_bitrates[0] } else { stat.bitrate_bps_t[0] };
+                assert_eq!(rate, 800);
+                assert_eq!(up.cost_completed_at[0], Some(at));
+                assert_eq!(up.next_bitrate_report(), Some(start + Duration::from_secs(next)));
+            }
         }
     }
 
