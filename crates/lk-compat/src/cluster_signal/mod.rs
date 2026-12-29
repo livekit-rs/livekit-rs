@@ -553,10 +553,10 @@ impl Drop for Completion {
     }
 }
 
-// After RelaySignal hijacks the stream, a rejected session closes the
+// After RelaySignal hijacks the stream, a session without a participant closes the
 // application sink first. Use its normal retry and ACK path even for an
 // empty final batch so the controller observes EOF before transport close.
-async fn finish_rejected_session(
+async fn finish_without_participant(
     sender: StreamSender<rpc::RelaySignalResponse>,
     config: RelayConfig,
     stop: Cancellation,
@@ -685,12 +685,15 @@ async fn owner_session(
         config,
         stop,
     } = relay;
-    if let Err(message) = crate::signal::check_owner_profile_sizes(&state, &params) {
-        finish_rejected_session(sender, config, stop, None).await;
+    let room_only = params.identity.0.is_empty();
+    if !room_only
+        && let Err(message) = crate::signal::check_owner_profile_sizes(&state, &params)
+    {
+        finish_without_participant(sender, config, stop, None).await;
         return Err(RpcError::new("invalid_argument", message));
     }
     let Some(control) = state.room_control.as_ref() else {
-        finish_rejected_session(sender, config, stop, None).await;
+        finish_without_participant(sender, config, stop, None).await;
         return Err(RpcError::new(
             "failed_precondition",
             "room authority missing",
@@ -705,6 +708,13 @@ async fn owner_session(
         ..Default::default()
     });
     let prepared = control.prepare_signal_room(create).await;
+    // RoomManager.StartSession stops here for an empty identity. Count the
+    // incoming RTC request without creating a participant or a cancellation.
+    if room_only {
+        state.manager.record_rtc_init();
+        finish_without_participant(sender, config, stop, None).await;
+        return prepared;
+    }
     if let Err(error) = prepared {
         state.manager.record_rtc_init();
         state.manager.record_rtc_canceled(
@@ -712,7 +722,7 @@ async fn owner_session(
             params.client.sdk,
             state.config.rtc.enable_warp && !params.capabilities.one_shot,
         );
-        finish_rejected_session(sender, config, stop, None).await;
+        finish_without_participant(sender, config, stop, None).await;
         return Err(error);
     }
     let mut cache = crate::signal::encode::RequestCache::default();
@@ -736,11 +746,11 @@ async fn owner_session(
                 action: rtc_core::session::LeaveAction::Reconnect,
             };
             let response = context.compose_wire(event, &rtc_core::ids::ParticipantSid::default());
-            finish_rejected_session(sender, config, stop, response).await;
+            finish_without_participant(sender, config, stop, response).await;
             return Ok(());
         }
         Err(error) => {
-            finish_rejected_session(sender, config, stop, None).await;
+            finish_without_participant(sender, config, stop, None).await;
             return Err(failure(error));
         }
     };

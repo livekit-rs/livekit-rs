@@ -98,6 +98,12 @@ pub(crate) fn join_params(start: &pb::StartSession) -> Result<JoinParams, RpcErr
             failure(error)
         }
     })?;
+    // Go marshals nil grants as null for a room-only StartSession.
+    let value = if value.is_null() && start.identity.is_empty() {
+        Value::Object(Default::default())
+    } else {
+        value
+    };
     let object = value.as_object().ok_or_else(|| {
         let kind = match value {
             Value::Array(_) => "array",

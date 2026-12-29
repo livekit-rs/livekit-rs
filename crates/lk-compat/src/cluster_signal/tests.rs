@@ -352,6 +352,39 @@ async fn two_node_remote_join_case(
     });
     let room = rtc_core::ids::new_sid("remote_");
     let identity = rtc_core::ids::new_sid("EG_");
+    if !fail_initial_store {
+        // RoomManager.StartSession accepts a create-only request on the relay.
+        registry.set_node_for_room(&room, &nodes[1].id()).await.unwrap();
+        let signal = states[0].cluster_signal.as_ref().unwrap();
+        let params = join(&room, &identity);
+        let key = params.room.clone();
+        let owner = &states[1].manager;
+        let before = owner.node_stats().lifecycle;
+        let SignalConnection::Remote(mut relay) = signal
+            .connect_attempts(params, 1, true, |params| {
+                let mut start = codec::start_session(params, vec![])?;
+                start.identity.clear();
+                start.grants_json = "{}".into();
+                Ok(start)
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected remote creation");
+        };
+        let response = tokio::time::timeout(Duration::from_secs(3), relay.incoming.recv())
+            .await
+            .expect("room-only relay must finish");
+        assert!(response.is_none(), "room creation must not send a participant join");
+        assert!(owner.room_exists(&key));
+        assert!(!states[0].manager.room_exists(&key));
+        assert!(owner.list_participants(&key).await.unwrap().is_empty());
+        let after = owner.node_stats().lifecycle;
+        assert_eq!(after.participant_rtc_init, before.participant_rtc_init + 1);
+        assert_eq!(after.participant_rtc_connected, before.participant_rtc_connected);
+        assert_eq!(after.participant_rtc_canceled, before.participant_rtc_canceled);
+        relay.close().await;
+    }
     controls[0]
         .create_room(pb::CreateRoomRequest {
             name: room.clone(),
@@ -836,4 +869,19 @@ fn start_session_uses_legacy_room_only_without_a_create_request() {
     assert_eq!(codec::join_params(&start).unwrap().room.name.0, "");
     start.create_room = None;
     assert_eq!(codec::join_params(&start).unwrap().room.name.0, "legacy");
+}
+
+#[test]
+fn start_session_accepts_nil_grants_for_room_creation_only() {
+    let mut start = pb::StartSession {
+        room_name: "room-only".into(),
+        grants_json: "null".into(),
+        ..Default::default()
+    };
+    let params = codec::join_params(&start).unwrap();
+    assert_eq!(params.room.name.0, "room-only");
+    assert!(params.identity.0.is_empty());
+    assert!(!params.grants.video.room_join);
+    start.identity = "participant".into();
+    assert!(codec::join_params(&start).is_err());
 }
