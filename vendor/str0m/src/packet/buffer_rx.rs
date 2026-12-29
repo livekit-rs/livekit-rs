@@ -726,9 +726,14 @@ impl DepacketizingBuffer {
         let mut meta = Vec::with_capacity(stop - start + 1);
         let mut logical_rtp_bytes = 0usize;
 
+        let mut fragments = (start != stop && matches!(self.depack, CodecDepacketizer::Vp8(_)))
+            .then(|| Vec::with_capacity(stop - start + 1));
         for entry in self.queue.range_mut(start..=stop) {
             self.depack
                 .depacketize(entry.remaining(), &mut data, &mut codec_extra)?;
+            if let (Some(parts), Some(&descriptor)) = (&mut fragments, entry.remaining().first()) {
+                parts.push((data.len(), descriptor));
+            }
             logical_rtp_bytes = logical_rtp_bytes.saturating_add(entry.logical_rtp_bytes);
             let mut packet_meta = entry.meta.clone();
             // Read the descriptor state just parsed for this packet, before
@@ -794,6 +799,9 @@ impl DepacketizingBuffer {
                 }
             }
             meta.push(packet_meta);
+        }
+        if let (Some(parts), Some(last)) = (fragments, meta.last_mut()) {
+            last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into()));
         }
 
         Ok(Depacketized {
@@ -2556,6 +2564,14 @@ mod keyframe_skip_boundaries {
         let frame = buf.pop(now, TIMEOUT).expect("repaired frame").unwrap();
         assert!(is_key(&frame));
         assert_eq!(frame.seq_range(), SeqNo::from(11)..=SeqNo::from(12));
+        let ext = frame.ext_vals();
+        let hint = *ext.user_values.get::<crate::media::Vp8Forwarding>().unwrap();
+        let parts = ext.user_values.get::<crate::media::Vp8Fragments>();
+        let mut tx = crate::packet::Vp8Packetizer::default();
+        let packets = tx.packetize_forwarding(1200, &frame.data, hint, parts).unwrap();
+        assert_eq!(packets, [VP8_KEY_START.to_vec(), vec![0x11, 0xcc, 0xcc]]);
+        let split = tx.packetize_forwarding(2, &frame.data, hint, parts).unwrap();
+        assert_eq!(split, [[0x10, 0], [0, 0xaa], [0, 0xaa], [0x11, 0xcc], [1, 0xcc]]);
         assert!(buf.pop(now, TIMEOUT).is_none());
     }
 

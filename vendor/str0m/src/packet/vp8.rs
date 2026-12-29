@@ -466,6 +466,7 @@ impl Vp8Packetizer {
         mtu: usize,
         payload: &[u8],
         hint: crate::media::Vp8Forwarding,
+        fragments: Option<&crate::media::Vp8Fragments>,
     ) -> Result<Vec<Vec<u8>>, PacketError> {
         let mut header = [0u8; 6];
         let mut len = 2;
@@ -503,19 +504,32 @@ impl Vp8Packetizer {
         if mtu <= len {
             return Ok(Vec::new());
         }
-        Ok(payload
-            .chunks(mtu - len)
-            .enumerate()
-            .map(|(index, chunk)| {
+        // Reuse the source partition boundaries only for an unchanged frame size.
+        let fallback = [(payload.len(), header[0] | 0x10)];
+        let parts = fragments
+            .map(|layout| layout.0.as_ref())
+            .filter(|parts| {
+                parts.last().map(|p| p.0) == Some(payload.len())
+                    && parts.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            })
+            .unwrap_or(&fallback);
+        let mut packets = Vec::with_capacity(parts.len());
+        let mut start = 0;
+        for &(end, descriptor) in parts {
+            for (index, chunk) in payload[start..end].chunks(mtu - len).enumerate() {
                 let mut packet = Vec::with_capacity(len + chunk.len());
                 packet.extend_from_slice(&header[..len]);
-                if index == 0 {
-                    packet[0] |= 0x10;
+                // X follows the rewritten fields. Only the first piece can start a partition.
+                packet[0] = (header[0] & 0x80) | (descriptor & 0x37);
+                if index != 0 {
+                    packet[0] &= !0x10;
                 }
                 packet.extend_from_slice(chunk);
-                packet
-            })
-            .collect())
+                packets.push(packet);
+            }
+            start = end;
+        }
+        Ok(packets)
     }
 }
 

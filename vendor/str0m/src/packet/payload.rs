@@ -89,7 +89,12 @@ impl Payloader {
             &mut self.pack,
             ext_vals.user_values.get::<crate::media::Vp8Forwarding>(),
         ) {
-            packetizer.packetize_forwarding(mtu, data.as_ref(), *hint)?
+            packetizer.packetize_forwarding(
+                mtu,
+                data.as_ref(),
+                *hint,
+                ext_vals.user_values.get::<crate::media::Vp8Fragments>(),
+            )?
         } else {
             self.pack.packetize(mtu, data.as_ref())?
         };

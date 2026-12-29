@@ -1507,6 +1507,9 @@ impl MediaEngine {
                 }
                 if let Some(hint) = vp8 {
                     w = w.user_extension_value(hint);
+                    if let Some(parts) = data.ext_vals.user_values.get::<str0m::media::Vp8Fragments>() {
+                        w = w.user_extension_value(parts.clone());
+                    }
                 }
                 if is_video
                     && let Some((min, max)) = t.spec.effective_playout_delay(cfg.playout_delay)
