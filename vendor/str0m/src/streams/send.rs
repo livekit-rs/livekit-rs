@@ -974,6 +974,7 @@ impl StreamTx {
         let send_abs_time = self.send_abs_time;
         let retained_opus_nack = self.retained_opus_nack;
 
+        let retired_head = self.send_queue.front_is_retired();
         let mut first_repair = false;
         let (mut next, is_padding) = if let Some(original) = probe_original {
             let pkt = self.rtx_cache.get_cached_packet_by_seq_no(original)?;
@@ -1028,6 +1029,7 @@ impl StreamTx {
         };
 
         let pop_send_queue = next.kind == NextPacketKind::Regular;
+        let retired = pop_send_queue && retired_head;
 
         // Need the header for the receipt and modifications
         // TODO: Can we remove this?
@@ -1080,7 +1082,7 @@ impl StreamTx {
                 let can_resend =
                     !is_padding && (use_rtx || video_nack || audio_nack) && !is_red_packet;
 
-                if use_rtx && can_resend {
+                if !retired && use_rtx && can_resend {
                     // Remember PT We want to set these directly on `self` here, but can't
                     // because we already have a mutable borrow. We are using pt_main
                     // since the above loop figuring out param needs to be correct also
@@ -1269,7 +1271,7 @@ impl StreamTx {
         if Some(header.ssrc) == ssrc_rtx {
             self.stats.repairs.sent(*seq_no as u32, first_repair);
         }
-        if (primary_padding || kind == NextPacketKind::Regular)
+        if !retired && (primary_padding || kind == NextPacketKind::Regular)
             && let Some(playout) = &mut self.playout
         {
             playout.sent(*seq_no, primary_padding || is_padding || header.has_padding);
@@ -1283,13 +1285,15 @@ impl StreamTx {
         }
         if kind == NextPacketKind::Regular {
             if seq_no >= self.last_sent_seq_no {
-                self.primary_boundary = (header.marker && !is_padding)
+                self.primary_boundary = (!retired && header.marker && !is_padding)
                     .then_some((header.payload_type, header.timestamp));
                 self.last_sent_seq_no = seq_no;
             }
-            if is_padding {
+            // Wire sequence advances across reuse, but a late acknowledgement
+            // of the old subscription must not authorize a new probe.
+            if !retired && is_padding {
                 self.rr_rtt.padding(*seq_no);
-            } else {
+            } else if !retired {
                 self.rr_rtt.primary(*seq_no);
                 self.debug_primary
                     .observe(*seq_no, header.timestamp, header.marker);
@@ -1299,7 +1303,7 @@ impl StreamTx {
         // The budget is fed and drained with the byte counts Go attributes to the send: header plus payload for
         // a media packet, and header plus payload including the RTX sequence prefix for the retransmission that
         // was written. Padding and probe packets never touch it.
-        if !is_padding && !is_probe && probe_original.is_none() {
+        if !retired && !is_padding && !is_probe && probe_original.is_none() {
             let sent = header_len + body_len;
             if let Some(budget) = &mut self.rtx_budget {
                 match kind {
@@ -1327,7 +1331,6 @@ impl StreamTx {
             self.clock_rate = set_cr;
         }
 
-        let retired = pop_send_queue && self.send_queue.front_is_retired();
         if pop_send_queue {
             // poll_packet_regular leaves the packet in the head of the send_queue
             let pkt = self
@@ -2032,6 +2035,10 @@ impl StreamTx {
         self.reset_receiver_report_source();
         self.flush_receiver_restart_history();
         self.send_queue.retire_subscription();
+        self.clear_pending_padding();
+        self.primary_boundary = None;
+        self.unfinished_timestamp = None;
+        self.debug_primary = Default::default();
         self.set_nack_throttled(false);
         self.rtx_max_spatial = None;
         self.reset_remote_feedback_meter();

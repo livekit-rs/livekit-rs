@@ -416,7 +416,7 @@ fn controlled_consumer(native: bool, probe: bool) {
             let frame = |seq: u64| str0m::rtp::RtpWrite::new(
                 pt, seq.into(), 96_000, now, vec![0x10, 0, 0, 0x9d, 1, 0x2a],
             ).marker(true);
-            t.rtc.direct_api().stream_tx_by_mid(camera_mid, None).unwrap().write_rtp(frame(3));
+            t.rtc.direct_api().stream_tx_by_mid(camera_mid, None).unwrap().write_rtp(frame(3).marker(false));
             engine.retire_receiver_report_source(camera);
             let t = engine.transports.get_mut(&tid).unwrap();
             let stats = t.rtc.direct_api().remote_feedback_stats();
@@ -427,6 +427,7 @@ fn controlled_consumer(native: bool, probe: bool) {
             let stream = api.stream_tx_by_mid(camera_mid, None).unwrap();
             assert_eq!(stream.ssrc(), camera_ssrc);
             assert!(!stream.nack_throttled());
+            assert_eq!(stream.unfinished_frame_timestamp(), None);
             // The old paced frame and the new one share an SSRC, but only the
             // latter belongs to the replacement subscription's feedback meter.
             stream.write_rtp(frame(4));
@@ -438,6 +439,11 @@ fn controlled_consumer(native: bool, probe: bool) {
             let stats = t.rtc.direct_api().remote_feedback_stats();
             let camera = stats.iter().find(|s| s.mid == camera_mid).unwrap();
             assert_eq!(camera.packets_primary, 1);
+            let mut api = t.rtc.direct_api();
+            let stream = api.stream_tx_by_mid(camera_mid, None).unwrap();
+            let (last, previous) = stream.debug_primary_packets();
+            assert_eq!(last.unwrap().1, 96_000);
+            assert_eq!(previous, None);
         }
         let share = received
             .iter()
