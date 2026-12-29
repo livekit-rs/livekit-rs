@@ -8661,7 +8661,22 @@ fn check_backup_codec_announcement(announced_mime: &str) {
     wrong_kind.kind = TrackKind::Audio;
     room.media_arrives(wrong_kind, now);
     assert!(room.participants[&owner.sid].parked_media.is_empty());
-    room.media_arrives(event("1", "backup-cid", announced_mime, transport), now);
+    let backup_id = if announced_mime == "video/VP9" {
+        room.handle_media_event(
+            MediaEvent::PublisherCodecAlias {
+                participant: owner.sid.clone(),
+                transport,
+                track_sid: track.clone(),
+                cid: "backup-cid".into(),
+                sdp_cid: "browser-id".into(),
+            },
+            now,
+        );
+        "browser-id"
+    } else {
+        "backup-cid"
+    };
+    room.media_arrives(event("1", backup_id, announced_mime, transport), now);
     let effects = room.take_effects();
     assert!(effects.iter().any(|effect|matches!(effect,Effect::Media(MediaCommand::BindTrack{transport:tid,mid,track_sid}) if *tid==transport && mid=="1" && track_sid==&track)));
     assert_eq!(room.participants[&owner.sid].pending.len(), 1);

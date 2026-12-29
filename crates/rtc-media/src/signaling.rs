@@ -85,7 +85,8 @@ fn remote_sdp_within_limits(sdp: &str) -> bool {
 }
 
 /// One audio/video section of a client offer (text-level info str0m does not expose).
-struct OfferSection {
+struct OfferSection<'a> {
+    raw: &'a str,
     preference_id: Option<String>,
     offers_opus_red: bool,
     mid: Mid,
@@ -96,7 +97,7 @@ struct OfferSection {
     rids: Vec<String>,
 }
 
-fn offer_sections(sdp: &str) -> Vec<OfferSection> {
+fn offer_sections(sdp: &str) -> Vec<OfferSection<'_>> {
     sdp_munge::split_sections(sdp)
         .1
         .into_iter()
@@ -108,6 +109,7 @@ fn offer_sections(sdp: &str) -> Vec<OfferSection> {
             let mid_str = sdp_munge::section_mid(s)?.to_string();
             let (sources, uses_rids) = sdp_receiver_sources(s);
             Some(OfferSection {
+                raw: s,
                 // Go ExtractStreamID requires media-level msid for codec selection.
                 // SSRC msid remains valid for receiver registration below.
                 preference_id: sdp_munge::attr(s, "msid")
@@ -513,6 +515,58 @@ impl MediaEngine {
         }
     }
 
+    /// Go populateSdpCid scans new sections backwards. An exact signal
+    /// ID wins, otherwise the last offered matching codec gets the alias.
+    fn learn_publisher_alias(&mut self, tid: TransportId, section: &OfferSection<'_>, now: Instant) {
+        let Some(id) = section.preference_id.as_deref().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let t = &self.transports[&tid];
+        let Some(media) = t.rtc.media(section.mid) else { return };
+        let kind = codecs::track_kind(media.kind());
+        if media.disabled() || !media.direction().is_receiving()
+            || t.publisher_codec_preferences.contains_key(&section.mid)
+            || t.released_track_cids.contains(id)
+            || t.remote_mids.is_empty()
+            || t.expected.iter().any(|e| e.kind == kind && !self.up_by_sid.contains_key(&e.sid))
+        {
+            return;
+        }
+        let Some(names) = sdp_munge::offered_codec_names(section.raw) else { return };
+        let mut candidate = None;
+        for name in names {
+            for mid in &t.remote_mids {
+                let Some(up) = self.up_by_mid.get(&(tid, *mid)).and_then(|ui| self.ups.get(*ui))
+                else { continue };
+                if up.kind != kind || up.stopped_reported {
+                    continue;
+                }
+                for (index, codec) in up.spec.codecs.iter().enumerate() {
+                    if codec.cid == id || codec.sdp_cid == id {
+                        return;
+                    }
+                    if !codec.cid.is_empty() && codec.sdp_cid.is_empty()
+                        && codec.mime_type.split_once('/').is_some_and(|(_, sub)| sub.eq_ignore_ascii_case(name))
+                    {
+                        candidate = Some((&up.spec, index));
+                    }
+                }
+            }
+        }
+        if let Some((spec, index)) = candidate {
+            let mut spec = spec.clone();
+            spec.codecs[index].sdp_cid = id.to_owned();
+            self.events.push(MediaEvent::PublisherCodecAlias {
+                participant: t.spec.participant.clone(),
+                transport: tid,
+                track_sid: spec.sid.clone(),
+                cid: spec.codecs[index].cid.clone(),
+                sdp_cid: id.to_owned(),
+            });
+            self.update_published(spec, now);
+        }
+    }
+
     fn handle_offer(&mut self, tid: TransportId, sdp: &str, id: u32, now: Instant) {
         if self
             .transports
@@ -634,6 +688,10 @@ impl MediaEngine {
         self.note_remote_red_pts(tid, sdp);
 
         let role = self.transports[&tid].role();
+
+        for section in sections.iter().rev() {
+            self.learn_publisher_alias(tid, section, now);
+        }
 
         // ---- remote (published) media in this offer ----
         let mut added = Vec::new();

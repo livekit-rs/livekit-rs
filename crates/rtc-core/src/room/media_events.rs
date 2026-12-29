@@ -304,6 +304,18 @@ impl Room {
                     p.parked_media.retain(|m| m.transport != transport || m.mid != mid);
                 }
             }
+            MediaEvent::PublisherCodecAlias { participant, transport, track_sid, cid, sdp_cid } => {
+                if let Some(p) = self.participants.get_mut(&participant)
+                    && !p.is_disconnected()
+                    && p.publish_transport() == transport
+                    && !p.is_released_cid(&sdp_cid)
+                    && let Some(track) = p.published_mut(&track_sid)
+                    && let Some(codec) = track.codecs.iter_mut().find(|c| c.cid == cid)
+                    && codec.sdp_cid.is_empty()
+                {
+                    codec.sdp_cid = sdp_cid;
+                }
+            }
             MediaEvent::RemoteMediaAdded(media) => self.remote_media_added(media, now),
             MediaEvent::LayerRepairBound { track_sid, primary, repair, rid } => {
                 // MediaTrackReceiver.setLayerRtxInfo updates both views internally.

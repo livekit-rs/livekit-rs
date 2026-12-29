@@ -994,10 +994,7 @@ fn rtpmap_codec<'a>(section: &'a str, pt: &str) -> Option<&'a str> {
     })
 }
 
-/// Go setCodecPreferencesOpusRedForPublisher reads the first Opus PT in
-/// m-line order and searches the RED fmtp text for its decimal spelling.
-/// Other RED chains remain available to the normal codec negotiation.
-pub(crate) fn offers_opus_red(section: &str) -> bool {
+fn payload_names(section: &str) -> [Option<&str>; 256] {
     let mut names = [None; 256];
     // Pion registers these static payloads even without an rtpmap.
     for (pt, name) in [(0, "PCMU"), (8, "PCMA"), (9, "G722")] {
@@ -1006,6 +1003,23 @@ pub(crate) fn offers_opus_red(section: &str) -> bool {
     for (pt, name) in rtpmap_payload_types(section) {
         names[usize::from(pt)].get_or_insert(name);
     }
+    names
+}
+
+/// Codec subtypes in offer order for Go populateSdpCid. Do not infer
+/// aliases from an incomplete payload mapping.
+pub(crate) fn offered_codec_names(section: &str) -> Option<Vec<&str>> {
+    let names = payload_names(section);
+    section.lines().next()?.split_whitespace().skip(3)
+        .map(|pt| names[usize::from(pt.parse::<u8>().ok()?)])
+        .collect()
+}
+
+/// Go setCodecPreferencesOpusRedForPublisher reads the first Opus PT in
+/// m-line order and searches the RED fmtp text for its decimal spelling.
+/// Other RED chains remain available to the normal codec negotiation.
+pub(crate) fn offers_opus_red(section: &str) -> bool {
+    let names = payload_names(section);
     let mut opus = None;
     let mut red = Vec::new();
     for pt in section.lines().next().unwrap_or_default().split_whitespace().skip(3) {

@@ -294,6 +294,15 @@ fn a_complying_build_keeps_the_whole_list_and_the_offerer_s_repair_slots() {
 
 #[test]
 fn late_backup_mid_uses_the_published_tracks_sdp_cid_before_unrelated_pending_video() {
+    backup_offer(true);
+}
+
+#[test]
+fn late_backup_mid_learns_a_browser_generated_sdp_cid() {
+    backup_offer(false);
+}
+
+fn backup_offer(known: bool) {
     let now = Instant::now();
     let (mut engine, tid) = publisher(now, true);
     let mut peer = client(now);
@@ -313,13 +322,18 @@ fn late_backup_mid_uses_the_published_tracks_sdp_cid_before_unrelated_pending_vi
     pending.sid = TrackSid::from("TR_other");
     pending.cid = "other".into();
     pending.codecs[0].cid = "other".into();
-    engine.handle_command(MediaCommand::ExpectTrack { transport: tid, track: pending }, now);
+    if known {
+        engine.handle_command(MediaCommand::ExpectTrack { transport: tid, track: pending }, now);
+    } else {
+        spec.codecs[0].sdp_cid = "primary-sdp".into();
+    }
     spec.codecs.push(TrackCodec {
         cid: "backup".into(),
-        sdp_cid: "backup-sdp".into(),
+        sdp_cid: if known { "backup-sdp".into() } else { String::new() },
         mime_type: "video/vp8".into(),
         ..Default::default()
     });
+    let sid = spec.sid.clone();
     engine.update_published(spec, now);
     let events = offer(&mut engine, &mut peer, tid, now, |change| {
         change.add_media(
@@ -330,6 +344,19 @@ fn late_backup_mid_uses_the_published_tracks_sdp_cid_before_unrelated_pending_vi
             None,
         );
     });
+    assert_eq!(engine.published[&sid].codecs[1].sdp_cid, "backup-sdp");
+    let alias = events.iter().position(|e| matches!(
+        e, MediaEvent::PublisherCodecAlias { track_sid, cid, sdp_cid, .. }
+        if *track_sid == sid && cid == "backup" && sdp_cid == "backup-sdp"
+    ));
+    let added = events.iter().position(|e| matches!(
+        e, MediaEvent::RemoteMediaAdded(m) if m.msid_track_id == "backup-sdp"
+    )).unwrap();
+    if known {
+        assert!(alias.is_none());
+    } else {
+        assert!(alias.unwrap() < added);
+    }
     let answer = events.iter().find_map(|event| match event {
         MediaEvent::LocalDescription { kind: SdpType::Answer, sdp, .. } => Some(sdp),
         _ => None,

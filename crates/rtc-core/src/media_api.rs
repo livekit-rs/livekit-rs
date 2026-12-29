@@ -436,6 +436,14 @@ pub enum MediaEvent {
         audios: u32,
         videos: u32,
     },
+    /// Browser-selected ID for a previously declared codec on an open track.
+    PublisherCodecAlias {
+        participant: ParticipantSid,
+        transport: TransportId,
+        track_sid: TrackSid,
+        cid: String,
+        sdp_cid: String,
+    },
     RemoteMediaAdded(RemoteMedia),
     /// An SDP section stopped receiving, possibly before AddTrack assigned a SID.
     RemoteSectionInactive {
