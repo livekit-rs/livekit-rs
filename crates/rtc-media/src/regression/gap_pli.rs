@@ -131,6 +131,7 @@ fn non_contiguous_upstream_frame_does_not_request_a_publisher_keyframe() {
     engine.bind_track(publisher_tid, &mid.to_string(), sid.clone(), start);
     engine.handle_command(
         MediaCommand::Subscribe(DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_pub".into(),
             track_sid: sid.clone(),

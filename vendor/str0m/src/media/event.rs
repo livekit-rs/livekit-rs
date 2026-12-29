@@ -210,6 +210,11 @@ impl Simulcast {
     }
 }
 
+/// Optional sender-local payload adjustment after packetization, before
+/// retransmission caching and repair generation. Never serialized on the wire.
+#[derive(Clone, Copy, Debug)]
+pub struct PayloadFilter(pub fn(&mut Arc<[u8]>, bool));
+
 /// Actual authenticated receive timing of an original RTP packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForwardingPacket {

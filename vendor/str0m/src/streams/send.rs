@@ -826,13 +826,18 @@ impl StreamTx {
             wallclock,
             marker,
             padding_only,
-            ext_vals,
+            mut ext_vals,
             nackable,
-            payload,
+            mut payload,
             csrc_count,
             csrc,
             vp8_patch,
         } = rtp;
+
+        if let Some(filter) = ext_vals.user_values.get::<crate::media::PayloadFilter>() {
+            (filter.0)(&mut payload, marker);
+            ext_vals.user_values.remove::<crate::media::PayloadFilter>();
+        }
 
         if self.seq_no <= seq_no {
             self.seq_no = (*seq_no).saturating_add(1).into();

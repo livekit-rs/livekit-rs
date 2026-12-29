@@ -128,6 +128,7 @@ fn same_room_chrome_firefox_safari_consume_independent_playout_sdp_and_encrypted
             answer_server_offer(&mut engine, &mut peer, tid, now);
             engine.subscribe(
                 DownTrackSpec {
+                    strip_packet_trailer: false,
                     subscriber: participant,
                     publisher: "PA_test".into(),
                     track_sid: track.clone(),

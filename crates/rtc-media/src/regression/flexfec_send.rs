@@ -311,6 +311,7 @@ fn loopback(protect: bool) -> Loopback {
     answer_server_offer(&mut engine, &mut subscriber, sub_tid, start);
     engine.handle_command(
         MediaCommand::Subscribe(DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: sink.clone(),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track.clone(),
@@ -1105,6 +1106,7 @@ fn a_single_pc_subscriber_gets_repairs_from_the_answer_it_declared() {
         .pt();
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: subscriber.clone(),
             publisher: subscriber.clone(),
             track_sid: track.clone(),

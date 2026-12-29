@@ -1749,6 +1749,7 @@ mod tests {
 
     fn spec(adaptive: bool, settings: TrackSettings) -> DownTrackSpec {
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_sub"),
             publisher: ParticipantSid::from("PA_pub"),
             track_sid: TrackSid::from("TR_x"),
@@ -3472,6 +3473,7 @@ mod vp9_temporal_source_tests {
         let now = Instant::now();
         let mut d = DownTrack::new(
             DownTrackSpec {
+                strip_packet_trailer: false,
                 subscriber: "PA_s".into(),
                 publisher: "PA_p".into(),
                 track_sid: "TR_v".into(),
@@ -3533,6 +3535,7 @@ mod vp9_temporal_source_tests {
         let now = Instant::now();
         let mut d = DownTrack::new(
             DownTrackSpec {
+                strip_packet_trailer: false,
                 subscriber: "PA_s".into(),
                 publisher: "PA_p".into(),
                 track_sid: "TR_v".into(),
@@ -3569,6 +3572,7 @@ mod vp9_temporal_source_tests {
         let now = Instant::now();
         let mut d = DownTrack::new(
             DownTrackSpec {
+                strip_packet_trailer: false,
                 subscriber: "PA_s".into(),
                 publisher: "PA_p".into(),
                 track_sid: "TR_v".into(),
@@ -3625,6 +3629,7 @@ mod vp9_temporal_source_tests {
         let now = Instant::now();
         let mut d = DownTrack::new(
             DownTrackSpec {
+                strip_packet_trailer: false,
                 subscriber: "PA_s".into(),
                 publisher: "PA_p".into(),
                 track_sid: "TR_v".into(),

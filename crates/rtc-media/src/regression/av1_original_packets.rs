@@ -27,8 +27,8 @@ fn answer_owned_offer(engine: &mut MediaEngine, client: &mut Rtc, tid: Transport
 #[test]
 fn encrypted_original_dd_fragments_arrive_before_assembly_preserve_frame_ids_and_retire() {
     for enabled in [false, true] {
-        original_packets_case(enabled, false);
-        original_packets_case(enabled, true);
+        original_packets_case(enabled, false, None);
+        original_packets_case(enabled, true, None);
     }
 }
 // Native frame payload receipts, not a pixel-decoder test. Wire serializer is
@@ -106,7 +106,13 @@ fn raw_chain_descriptor(
     }
     bytes
 }
-fn original_packets_case(timing_enabled: bool, dropped_slot: bool) {
+#[test]
+fn packet_trailer_on_authenticated_av1_is_receiver_specific() {
+    original_packets_case(false, false, Some(true));
+    original_packets_case(false, false, Some(false));
+}
+
+fn original_packets_case(timing_enabled: bool, dropped_slot: bool, strip: Option<bool>) {
     let mixed = false;
     let independent_high_only = false;
     let start = Instant::now();
@@ -233,6 +239,7 @@ fn original_packets_case(timing_enabled: bool, dropped_slot: bool) {
         answer_owned_offer(&mut engine, &mut subscriber, tid, start);
         engine.handle_command(
             MediaCommand::Subscribe(DownTrackSpec {
+                strip_packet_trailer: strip.unwrap_or(false),
                 subscriber: participant,
                 publisher: "PA_test".into(),
                 track_sid: sid.clone(),
@@ -352,7 +359,11 @@ fn original_packets_case(timing_enabled: bool, dropped_slot: bool) {
                             if sent.is_multiple_of(2) {
                                 vec![if sent == 0 || sent == 6 { 0x58 } else { 0x50 }, 0x34, 0]
                             } else {
-                                vec![0x90, source_frames[sent / 2] as u8]
+                                let mut bytes = vec![0x90, source_frames[sent / 2] as u8];
+                                if strip.is_some() {
+                                    bytes.extend_from_slice(b"\xfaLKTS");
+                                }
+                                bytes
                             },
                         )
                         .marker(sent % 2 == 1)
@@ -512,7 +523,11 @@ fn original_packets_case(timing_enabled: bool, dropped_slot: bool) {
                     0x34,
                     0
                 ],
-                vec![0x90, frame]
+                if strip == Some(false) {
+                    vec![0x90, frame, 0xfa, b'L', b'K', b'T', b'S']
+                } else {
+                    vec![0x90, frame]
+                }
             ])
             .collect::<Vec<_>>(),
         "actual authenticated subscriber may only receive intact first and reset recovery frames"

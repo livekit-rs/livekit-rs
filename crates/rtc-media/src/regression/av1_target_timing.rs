@@ -189,6 +189,7 @@ fn spatial_case(
         answer_owned_offer(&mut engine, &mut subscriber, tid, start);
         engine.handle_command(
             MediaCommand::Subscribe(DownTrackSpec {
+                strip_packet_trailer: false,
                 subscriber: participant,
                 publisher: "PA_test".into(),
                 track_sid: sid.clone(),

@@ -619,6 +619,9 @@ impl MediaEngine {
                 match slot {
                     crate::av1::PacketSlot::Media(sequence) if selected => {
                         let mut extensions = packet.header.ext_vals.clone();
+                        if d.spec.strip_packet_trailer {
+                            extensions.user_values.set(crate::packet_trailer::filter(codec));
+                        }
                         if let Some(window) = &source_window {
                             extensions.user_values.set(window.clone());
                         }

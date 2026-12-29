@@ -431,6 +431,7 @@ fn check_mute_packets(
     engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_test"),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track.clone(),
@@ -977,6 +978,7 @@ fn check_primary_reoffer(bound: bool) {
         let sid = TrackSid::from("TR_source");
         engine.handle_command(
             MediaCommand::Subscribe(DownTrackSpec {
+                strip_packet_trailer: false,
                 subscriber: "PA_test".into(),
                 publisher: "PA_test".into(),
                 track_sid: sid.clone(),
@@ -1501,6 +1503,7 @@ fn single_pc_channel_mode(
     engine.ups.iter_mut().next().unwrap().1.spec.stereo = stereo;
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_test"),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track.clone(),
@@ -1951,6 +1954,7 @@ fn dual_pc_publisher_and_subscriber_exchange_opus_and_reliable_data() {
     engine.handle_command(options(true), start);
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_test"),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track.clone(),
@@ -2392,6 +2396,7 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
     answer_server_offer(&mut engine, &mut subscriber, sub_tid, start);
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
             track_sid: track,
@@ -2801,6 +2806,7 @@ fn av1_fragmented_dd_metadata_survives_public_webrtc_frame_pipeline() {
     engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
             track_sid: track,
@@ -3341,6 +3347,7 @@ fn video_bind_with_settings(
     }];
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
             track_sid: sid.clone(),
@@ -3950,6 +3957,7 @@ fn add_managed_track_with_source(
     prepare(up);
     engine.subscribe(
         rtc_core::media_api::DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
             track_sid: sid.clone(),
@@ -6844,6 +6852,7 @@ fn one_shot_final_answer_contains_a_real_late_subscription_and_ordinary_offer_is
     );
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_whip"),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track.clone(),
@@ -7373,6 +7382,7 @@ fn one_shot_sendrecv_offer_binds_real_publication_and_subscription_on_same_mid()
     assert!(engine.up_by_mid.contains_key(&(receiver_tid, shared_mid)));
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_whip"),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track.clone(),
@@ -10314,6 +10324,7 @@ fn single_pc_active_red_encoding(active_red: bool, withdraw: bool) -> RedWire {
     engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_test"),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track.clone(),
@@ -10627,6 +10638,7 @@ fn source_red_wire(
     engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_test"),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track.clone(),
@@ -11075,6 +11087,7 @@ fn single_pc_red_attribution(case: AttributionCase) -> AttributionWire {
     engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_test"),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track.clone(),
@@ -11777,6 +11790,7 @@ fn single_pc_wire_red_join() -> WireRedJoin {
         if !joined && published.len() >= WIRE_RED_PRE_ROLL {
             engine.subscribe(
                 DownTrackSpec {
+                    strip_packet_trailer: false,
                     subscriber: ParticipantSid::from("PA_test"),
                     publisher: ParticipantSid::from("PA_test"),
                     track_sid: track.clone(),
@@ -12348,6 +12362,7 @@ fn red_sender_disables_opus_nack_stickily_for_single_and_dual_pc_only() {
             assert!(nack(&engine, sub_tid));
             engine.subscribe(
                 DownTrackSpec {
+                    strip_packet_trailer: false,
                     subscriber: ParticipantSid::from("PA_test"),
                     publisher: ParticipantSid::from("PA_test"),
                     track_sid: track.clone(),
@@ -12706,6 +12721,7 @@ fn three_layer_srtp_quality_and_padding(
     }
     engine.handle_command(
         MediaCommand::Subscribe(DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
             track_sid: sid.clone(),
@@ -13632,6 +13648,7 @@ fn node_subscribed_track_gauge_uses_actual_sdp_bound_lifecycle_not_pending_graph
     let sid = TrackSid::from("TR_actual_subscription_gauge");
     engine.bind_track(publisher_tid, &mid.to_string(), sid.clone(), start);
     let spec = DownTrackSpec {
+        strip_packet_trailer: false,
         subscriber: "PA_test".into(),
         publisher: "PA_test".into(),
         track_sid: sid.clone(),

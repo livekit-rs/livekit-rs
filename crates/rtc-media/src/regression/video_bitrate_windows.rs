@@ -220,6 +220,7 @@ fn frame_tracker_uses_authenticated_vp8_markers_before_depacketization() {
     let ui = engine.up_by_sid[&sid];
     engine.subscribe(
         rtc_core::media_api::DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: rtc_core::ids::ParticipantSid::from("PA_early"),
             publisher: engine.ups.get(ui).unwrap().publisher.clone(),
             track_sid: sid.clone(),

@@ -97,6 +97,7 @@ fn fixture(
     }];
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
             track_sid: sid.clone(),
@@ -147,6 +148,7 @@ fn add_managed_camera(
     }];
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
             track_sid: sid.clone(),

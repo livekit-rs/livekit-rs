@@ -31,6 +31,7 @@ fn reference_state_rebind_distinguishes_same_receiver_from_new_mid() {
     engine.bind_track(tid, &mids[0].to_string(), sid.clone(), now);
     engine.handle_command(
         MediaCommand::Subscribe(DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
             track_sid: sid.clone(),
@@ -379,6 +380,7 @@ fn actual_dual_codec(
     answer_server_offer(&mut engine, &mut subscriber, sub_tid, start);
     engine.handle_command(
         MediaCommand::Subscribe(DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
             track_sid: sid.clone(),

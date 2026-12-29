@@ -145,6 +145,9 @@ impl Receiver {
 }
 
 impl Parsed {
+    pub fn last_packet(&self) -> bool {
+        self.descriptor.last
+    }
     pub fn spatial(&self) -> u8 {
         self.descriptor.dependency.spatial
     }

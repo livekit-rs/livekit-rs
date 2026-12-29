@@ -1499,6 +1499,9 @@ impl MediaEngine {
                 }
                 let rtp_time = d.out_time(data.time, data.network_time);
                 let mut w = writer;
+                if d.spec.strip_packet_trailer {
+                    w = w.user_extension_value(crate::packet_trailer::filter(data.params.spec().codec));
+                }
                 if let Some(window) = &source_window {
                     w = w.user_extension_value(window.clone());
                 }

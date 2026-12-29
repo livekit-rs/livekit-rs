@@ -1621,6 +1621,57 @@ fn duplicate_cid_is_queued() {
 }
 
 #[test]
+fn packet_trailer_policy_is_per_publication_and_subscriber() {
+    for advertised in [false, true] {
+        let (mut room, now) = room();
+        let publisher = room.join(params("publisher", 16, true), now).unwrap();
+        let transport = transport_of(&room.take_effects(), &publisher.sid, PcRole::Single);
+        room.handle_media_event(
+            MediaEvent::TransportConnected {
+                participant: publisher.sid.clone(),
+                transport,
+            },
+            now,
+        );
+        let mut track = add_track("v", TrackKind::Video, TrackSource::Camera);
+        if advertised {
+            track.packet_trailer_features.push(1);
+        }
+        room.handle_request(&publisher.sid, publisher.generation, SessionRequest::AddTrack(track), now);
+        room.media_arrives(
+            RemoteMedia {
+                receiver_ssrc: None,
+                registration: crate::media_api::PublicationRegistration::Pending,
+                participant: publisher.sid.clone(),
+                transport,
+                mid: "1".into(),
+                kind: TrackKind::Video,
+                msid_track_id: "v".into(),
+                rids: vec![],
+                mime_type: "video/VP8".into(),
+            },
+            now,
+        );
+        room.take_effects();
+        for (identity, supported) in [("legacy", false), ("capable", true)] {
+            let mut join = params(identity, 16, true);
+            join.client.packet_trailer = supported;
+            if supported {
+                join.client.capabilities.push(1);
+            }
+            let sink = room.join(join, now).unwrap();
+            let strip = room.take_effects().into_iter().find_map(|e| match e {
+                Effect::Media(MediaCommand::Subscribe(spec)) if spec.subscriber == sink.sid => {
+                    Some(spec.strip_packet_trailer)
+                }
+                _ => None,
+            });
+            assert_eq!(strip, Some(advertised && !supported));
+        }
+    }
+}
+
+#[test]
 fn first_subscription_reports_allowed_and_track_subscribed_once() {
     let (mut room, now) = room();
     let alice = room.join(params("alice", 16, true), now).unwrap();

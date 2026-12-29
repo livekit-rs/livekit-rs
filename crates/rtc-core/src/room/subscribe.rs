@@ -282,6 +282,8 @@ impl Room {
                 }
             });
             DownTrackSpec {
+                strip_packet_trailer: !track.packet_trailer_features.is_empty()
+                    && !p.client.packet_trailer,
                 subscriber: sid.clone(),
                 publisher: publisher.clone(),
                 track_sid: track_sid.clone(),

@@ -265,6 +265,7 @@ impl SdpAudioPublish {
     /// The subscription the room issues for `subscriber` on this publication.
     fn down_spec(&self, subscriber: &str, stream_id: &str) -> DownTrackSpec {
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: subscriber.into(),
             publisher: ParticipantSid::from(PARTICIPANT),
             track_sid: TrackSid::from(SDP_SID),

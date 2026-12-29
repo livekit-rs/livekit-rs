@@ -91,6 +91,7 @@ fn fixture_with_demand(
             .bind(&mime, ui);
         let mut down = crate::downtrack::DownTrack::new(
             DownTrackSpec {
+                strip_packet_trailer: false,
                 subscriber: format!("PA_sub_{index}").into(),
                 publisher: "PA_notify".into(),
                 track_sid: sid.clone(),
@@ -597,6 +598,7 @@ fn codec_regression_wakes_backup_to_high_then_decays_forced() {
     let (ui_vp8, ui_vp9) = (receivers[0], receivers[1]);
     let mut down = crate::downtrack::DownTrack::new(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_sub".into(),
             publisher: "PA_notify".into(),
             track_sid: sid.clone(),

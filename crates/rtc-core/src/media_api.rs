@@ -134,6 +134,8 @@ pub struct PublishedTrackSpec {
 /// Subscriber-side identity of a down track (§10 of sfu-media notes).
 #[derive(Clone, Debug)]
 pub struct DownTrackSpec {
+    /// This publication carries LKTS metadata that this receiver cannot decode.
+    pub strip_packet_trailer: bool,
     pub subscriber: ParticipantSid,
     pub publisher: ParticipantSid,
     pub track_sid: TrackSid,

@@ -83,6 +83,7 @@ mod codec_receivers;
 
 mod receiver_traffic;
 
+mod packet_trailer;
 mod temporal_packet;
 mod temporal_rate;
 

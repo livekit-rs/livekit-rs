@@ -117,6 +117,7 @@ fn encrypted_vp9_dd_mask_change_reallocates_before_the_next_bitrate_report() {
     let participant = ParticipantSid::from("PA_test");
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: participant.clone(),
             publisher: participant.clone(),
             track_sid: sid.clone(),
@@ -465,6 +466,7 @@ fn vp9_dd_original_packets_case(
         answer_owned_offer(&mut engine, &mut subscriber, tid, start);
         engine.handle_command(
             MediaCommand::Subscribe(DownTrackSpec {
+                strip_packet_trailer: false,
                 subscriber: participant,
                 publisher: "PA_test".into(),
                 track_sid: sid.clone(),
@@ -956,6 +958,7 @@ fn encrypted_vp9_dd_zero_fps_retains_subscriber_temporal_cap() {
     answer_owned_offer(&mut engine, &mut subscriber, tid, start);
     engine.handle_command(
         MediaCommand::Subscribe(DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: participant.clone(),
             publisher: "PA_test".into(),
             track_sid: sid.clone(),
@@ -1343,6 +1346,7 @@ fn dd_capacity_between_temporal_cells_grants_a_step_and_stops_enhancement_packet
     answer_owned_offer(&mut engine, &mut subscriber, tid, start);
     engine.handle_command(
         MediaCommand::Subscribe(DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: participant.clone(),
             publisher: "PA_test".into(),
             track_sid: sid.clone(),

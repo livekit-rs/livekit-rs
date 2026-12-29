@@ -60,6 +60,7 @@ fn run(fault: Fault) -> Observed {
     engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);
     engine.subscribe(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: ParticipantSid::from("PA_test"),
             publisher: ParticipantSid::from("PA_test"),
             track_sid: track,

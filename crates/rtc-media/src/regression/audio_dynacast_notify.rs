@@ -89,6 +89,7 @@ fn fixture(publisher_codecs: &[&str], subscriber_mimes: &[&str]) -> Fixture {
                 .unwrap_or(&receivers[0]);
             engine.downs.insert(crate::downtrack::DownTrack::new(
                 DownTrackSpec {
+                    strip_packet_trailer: false,
                     subscriber: format!("PA_sub_{index}").into(),
                     publisher: "PA_pub".into(),
                     track_sid: sid.clone(),
@@ -202,6 +203,7 @@ fn a_video_down_track_never_reaches_the_audio_manager() {
     let mut f = fixture(&[OPUS, RED], &[OPUS]);
     let di = f.engine.downs.insert(crate::downtrack::DownTrack::new(
         DownTrackSpec {
+            strip_packet_trailer: false,
             subscriber: "PA_sub_video".into(),
             publisher: "PA_pub".into(),
             track_sid: TrackSid::from(SID),

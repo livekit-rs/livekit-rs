@@ -394,6 +394,9 @@ impl MediaEngine {
                 match (slot, selection) {
                     (PacketSlot::Media(sequence), Some(selection)) => {
                         let mut exts = packet.header.ext_vals.clone();
+                        if d.spec.strip_packet_trailer {
+                            exts.user_values.set(crate::packet_trailer::layer_filter(parsed.last_packet()));
+                        }
                         if let Some(window) = &source_window {
                             exts.user_values.set(window.clone());
                         }

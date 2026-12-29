@@ -532,6 +532,13 @@ impl MediaEngine {
                         continue;
                     };
                     let mut extensions = packet.header.ext_vals.clone();
+                    if down.spec.strip_packet_trailer {
+                        let filter = match parsed.as_ref() {
+                            Some(dd) => crate::packet_trailer::layer_filter(dd.last_packet()),
+                            None => crate::packet_trailer::filter(codec),
+                        };
+                        extensions.user_values.set(filter);
+                    }
                     if let Some(window) = &source_window {
                         extensions.user_values.set(window.clone());
                     }
