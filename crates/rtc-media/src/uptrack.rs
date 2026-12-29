@@ -962,17 +962,17 @@ impl UpTrack {
                 // AddDependencyDescriptorTrackers registers all spatial slots at once.
                 self.svc_published = Some(self.stats.len() - 1);
             }
-            let tracks_vp9_dd_activity = self.tracks_vp9_dd_activity();
+            let tracks_dd_activity = self.tracks_dd_activity();
             if self.dd_bitrate_aggregated {
                 let active_spatial = packet
                     .active_spatial_ceiling()
                     .filter(|_| !self.muted && payload_bytes != 0);
-                let targets_updated = if tracks_vp9_dd_activity {
+                let targets_updated = if tracks_dd_activity {
                     active_spatial.is_some()
                 } else {
                     packet.active_targets_updated
                 };
-                if tracks_vp9_dd_activity && let Some(spatial) = active_spatial {
+                if tracks_dd_activity && let Some(spatial) = active_spatial {
                     let ceiling = Some(spatial.min(self.stats.len() - 1));
                     if self.dd_active_spatial != ceiling {
                         self.dd_active_spatial = ceiling;
@@ -998,7 +998,7 @@ impl UpTrack {
                 let Some(layer) = self.stats.get_mut(spatial) else {
                     continue;
                 };
-                resumed |= !tracks_vp9_dd_activity && layer.last_seen.is_none_or(|last| {
+                resumed |= !tracks_dd_activity && layer.last_seen.is_none_or(|last| {
                     now.saturating_duration_since(last) > LAYER_AVAILABLE_WINDOW
                 });
                 layer.last_seen = Some(now);
@@ -1007,7 +1007,7 @@ impl UpTrack {
                 }
                 if self.dd_bitrate_aggregated {
                     if !self.muted
-                        && (!tracks_vp9_dd_activity || payload_bytes != 0)
+                        && (!tracks_dd_activity || payload_bytes != 0)
                         && let Some(bytes) = layer.dd_window_bytes.get_mut(temporal)
                     {
                         *bytes = bytes.saturating_add(logical_rtp_bytes as u64);
@@ -1117,21 +1117,21 @@ impl UpTrack {
         std::array::from_fn(|spatial| self.layer_tracker_configured(spatial))
     }
 
-    fn tracks_vp9_dd_activity(&self) -> bool {
+    fn tracks_dd_activity(&self) -> bool {
+        // Go registers shared DD trackers by layer mode for both AV1 and VP9.
         self.dd_bitrate_aggregated
-            && self.mime.eq_ignore_ascii_case("video/VP9")
             && matches!(
                 self.declared_layer_mode(&self.mime),
                 Some(rtc_core::model::VideoLayerMode::MultipleSpatialLayersPerStream)
             )
     }
 
-    pub(crate) fn active_vp9_dd_layers(&self) -> Option<[bool; 3]> {
-        (self.tracks_vp9_dd_activity() && self.dd_active_spatial.is_some())
-            .then(|| std::array::from_fn(|spatial| self.vp9_dd_layer_active(spatial)))
+    pub(crate) fn active_dd_layers(&self) -> Option<[bool; 3]> {
+        (self.tracks_dd_activity() && self.dd_active_spatial.is_some())
+            .then(|| std::array::from_fn(|spatial| self.dd_layer_active(spatial)))
     }
 
-    fn vp9_dd_layer_active(&self, spatial: usize) -> bool {
+    fn dd_layer_active(&self, spatial: usize) -> bool {
         self.dd_active_spatial
             .is_some_and(|ceiling| spatial <= ceiling)
             && self
@@ -1146,8 +1146,8 @@ impl UpTrack {
         if !self.layer_tracker_configured(spatial as usize) {
             return false;
         }
-        if self.tracks_vp9_dd_activity() {
-            return self.vp9_dd_layer_active(spatial as usize);
+        if self.tracks_dd_activity() {
+            return self.dd_layer_active(spatial as usize);
         }
         if self.frame_tracking_eligible() {
             return self.frame_trackers[spatial as usize]
@@ -1718,8 +1718,8 @@ impl UpTrack {
 
     pub(crate) fn bitrate_observation(&self) -> crate::allocator::LayerBitrateObservation {
         let dd_active_layers = self
-            .tracks_vp9_dd_activity()
-            .then(|| std::array::from_fn(|spatial| self.vp9_dd_layer_active(spatial)));
+            .tracks_dd_activity()
+            .then(|| std::array::from_fn(|spatial| self.dd_layer_active(spatial)));
         crate::allocator::LayerBitrateObservation {
             generation: self.cost_generation,
             completed_at: self.cost_completed_at,

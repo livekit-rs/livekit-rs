@@ -25,11 +25,21 @@ fn resolve(
 
 #[test]
 fn active_vp9_dd_mask_controls_layer_availability_and_reported_cost() {
+    check_dd_mask("video/VP9");
+}
+
+#[test]
+fn active_av1_dd_mask_controls_layer_availability_and_reported_cost() {
+    check_dd_mask("video/AV1");
+}
+
+fn check_dd_mask(mime: &str) {
     let start = Instant::now();
     let interval = Duration::from_millis(125);
     let mut up = svc_tests::track(start);
+    up.mime = mime.into();
     up.spec.codecs.push(TrackCodec {
-        mime_type: "video/VP9".into(),
+        mime_type: mime.into(),
         layer_mode: VideoLayerMode::MultipleSpatialLayersPerStream,
         ..Default::default()
     });

@@ -211,7 +211,6 @@ impl MediaEngine {
         let mut admissions = ForwardingAdmissions::new(observation.as_slice());
         let mut limits = crate::forward::LayerChanges::default();
         let mut changed = false;
-        let vp9_dd_layers_changed;
         {
             let Self {
                 ups,
@@ -253,8 +252,8 @@ impl MediaEngine {
                     now,
                 );
             }
-            let before_active_dd = up.active_vp9_dd_layers();
-            let before_vp9_packet = before_active_dd
+            let before_active_dd = up.active_dd_layers();
+            let before_packet = before_active_dd
                 .or_else(|| up.unrecognized_vp9_layer_mode().then(|| up.available(now)));
             up.on_av1_packet(
                 &parsed,
@@ -267,8 +266,7 @@ impl MediaEngine {
                 limits.apply(self, ui, now, false);
                 return;
             }
-            vp9_dd_layers_changed =
-                before_active_dd.is_some_and(|before| Some(before) != up.active_vp9_dd_layers());
+            let dd_layers_changed = before_active_dd != up.active_dd_layers();
             let available = up.available(now);
             let configured_layers = up.configured_layers();
             let mut want_pli = [false; 3];
@@ -277,6 +275,11 @@ impl MediaEngine {
                 let Some(d) = downs.get_mut(di) else {
                     continue;
                 };
+                // Go posts allocateTrack after observing the boundary packet.
+                // Batch with settings changes, preserving unrelated grants.
+                if dd_layers_changed && d.negotiated && let Some(tid) = d.transport {
+                    limits.source_layer_changed(tid, di);
+                }
                 if !crate::forward::downtrack_writable(d, transports) {
                     continue;
                 }
@@ -291,7 +294,7 @@ impl MediaEngine {
                 // Go broadcasts before the per-layer tracker sees this packet.
                 // A live subscription uses the earlier availability, then may
                 // target the newly observed layer for subsequent packets.
-                let selection_availability = before_vp9_packet
+                let selection_availability = before_packet
                     .filter(|previous| d.current >= 0 && previous[d.current as usize])
                     .unwrap_or(available);
                 if d.refresh_source_target(selection_availability, configured_layers, up.svc)
@@ -514,21 +517,5 @@ impl MediaEngine {
             false,
             Some((i32::from(parsed.spatial()), parsed.temporal())),
         );
-        if vp9_dd_layers_changed {
-            // The Go receiver broadcasts the boundary packet before observing
-            // its layer change. Apply the allocation to subsequent packets.
-            let subscribers: std::collections::HashSet<_> = self
-                .ups
-                .get(ui)
-                .into_iter()
-                .flat_map(|up| &up.subscribers)
-                .filter_map(|index| self.downs.get(*index))
-                .filter(|down| down.negotiated)
-                .filter_map(|down| down.transport)
-                .collect();
-            for transport in subscribers {
-                self.allocate_transport(transport, now);
-            }
-        }
     }
 }

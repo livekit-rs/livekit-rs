@@ -196,6 +196,10 @@ pub(crate) struct LayerChanges {
 }
 
 impl LayerChanges {
+    pub(crate) fn source_layer_changed(&mut self, tid: TransportId, di: usize) {
+        self.affected.insert((tid, di));
+    }
+
     pub(crate) fn apply(
         mut self,
         engine: &mut MediaEngine,
