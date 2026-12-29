@@ -362,6 +362,42 @@ fn publisher_whose_transport_never_connects_never_exposes_the_track() {
 }
 
 #[test]
+fn cancelled_deferred_group_releases_browser_and_queued_codec_aliases() {
+    use crate::media_api::PublicationRegistration::Pending;
+    let (mut room, now, alice, transport) = setup();
+    let mut replacement = add_track("cid", TrackKind::Audio, TrackSource::Microphone);
+    replacement.simulcast_codecs.push(SimulcastCodecRequest {
+        codec: "opus".into(),
+        cid: "queued-opus".into(),
+        layers: vec![],
+        layer_mode: Default::default(),
+    });
+    room.add_track(&alice.sid, replacement, now);
+    let mut section = audio(&alice.sid, transport, Pending, vec![]);
+    section.msid_track_id = "browser-id".into();
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(section.clone()), now);
+    let p = &room.participants[&alice.sid];
+    let track_sid = p.deferred_publications[0].info.sid.clone();
+    assert_eq!(p.queued["cid"][0].1.sid, track_sid);
+    room.handle_media_event(
+        MediaEvent::RemoteMediaStopped { participant: alice.sid.clone(), track_sid },
+        now,
+    );
+    let p = &room.participants[&alice.sid];
+    assert!(p.queued.is_empty());
+    assert!(p.is_released_cid("browser-id"));
+    assert!(p.is_released_cid("queued-opus"));
+    room.add_track(&alice.sid, add_track("next", TrackKind::Audio, TrackSource::Microphone), now);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(section), now);
+    assert_eq!(room.participants[&alice.sid].pending[0].request.cid, "next");
+    room.add_track(&alice.sid, add_track("cid", TrackKind::Audio, TrackSource::Microphone), now);
+    let p = &room.participants[&alice.sid];
+    assert!(!p.is_released_cid("browser-id"));
+    assert!(!p.is_released_cid("queued-opus"));
+    assert_eq!(p.pending.len(), 2);
+}
+
+#[test]
 fn section_stopped_before_visibility_is_released_without_a_publication() {
     use crate::media_api::PublicationRegistration::SdpReceiver;
     let (mut room, now, alice, transport) = setup();

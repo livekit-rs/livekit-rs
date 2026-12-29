@@ -794,7 +794,10 @@ impl Room {
             else {
                 return false;
             };
-            p.deferred_publications.remove(pos).pending
+            let mut deferred = p.deferred_publications.remove(pos);
+            // The original declaration predates browser-assigned SDP aliases.
+            deferred.pending.info = deferred.info;
+            deferred.pending
         };
         self.release_pending_track(sid, pending, now);
         true
@@ -858,27 +861,15 @@ impl Room {
                 }
                 // A replacement queued behind an open publication can have
                 // its own SID without an entry in pending or deferred.
-                p.queued.retain(|_, queue| {
-                    let Some((_, first)) = queue.front() else {
-                        return false;
-                    };
-                    if !timed_out.contains(&first.sid) {
-                        return true;
-                    }
-                    // One withdrawal per SID, including every alias so late
-                    // media cannot bind to a different pending declaration.
-                    let mut group = released.iter_mut().find(|t| t.info.sid == first.sid);
-                    if group.is_none() {
+                for queue in p.queued.values_mut() {
+                    if let Some((_, first)) = queue.front()
+                        && timed_out.contains(&first.sid)
+                        && !released.iter().any(|t| t.info.sid == first.sid)
+                    {
                         let (request, info) = queue.pop_front().expect("checked");
                         released.push(PendingTrack { request, info });
-                        group = released.last_mut();
                     }
-                    let pending = group.expect("released group");
-                    for (_, sibling) in queue.drain(..) {
-                        pending.info.codecs.extend(sibling.codecs);
-                    }
-                    false
-                });
+                }
                 released
             }
             None => return 0,
@@ -957,6 +948,22 @@ impl Room {
                     cids.push(codec.cid.clone());
                     cids.push(codec.sdp_cid.clone());
                 }
+                // Like releasePendingTrackLocked, retire all declarations
+                // sharing this SID as one group, including queued codec IDs.
+                p.queued.retain(|cid, queue| {
+                    queue.retain(|(_, info)| {
+                        if info.sid != pending.info.sid {
+                            return true;
+                        }
+                        cids.push(cid.clone());
+                        for codec in &info.codecs {
+                            cids.push(codec.cid.clone());
+                            cids.push(codec.sdp_cid.clone());
+                        }
+                        false
+                    });
+                    !queue.is_empty()
+                });
                 p.remember_released_cids(cids);
                 let released = &p.released_cids;
                 p.parked_media.retain(|m| {
