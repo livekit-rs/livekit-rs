@@ -3045,6 +3045,8 @@ impl MediaEngine {
                                 stat.rid.is_some() && u.layer_tracker_configured(i)
                             });
                             target.highest_published = target.highest_published.max(seen);
+                        } else if u.svc {
+                            target.highest_published = target.highest_published.max(u.svc_published);
                         }
                         target
                     }),

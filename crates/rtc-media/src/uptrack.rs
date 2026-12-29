@@ -147,6 +147,8 @@ pub(crate) struct UpTrack {
     layer_change_at: Option<Instant>,
     cost_generation: u64,
     pub(crate) max_seen_temporal: Option<i32>,
+    /// Highest SVC tracker registered on this source, including idle layers.
+    pub(crate) svc_published: Option<usize>,
     /// Down track slab indices subscribed to this track.
     pub subscribers: Vec<usize>,
     pub audio_level: Option<AudioLevel>,
@@ -290,6 +292,7 @@ impl UpTrack {
             layer_change_at: None,
             cost_generation: next_cost_generation(),
             max_seen_temporal: None,
+            svc_published: None,
             subscribers: Vec::new(),
             audio_level: None,
             last_audio_time: None,
@@ -510,6 +513,7 @@ impl UpTrack {
     fn reset_cost_measurements(&mut self, now: Instant) {
         self.dd_bitrate_aggregated = false;
         self.max_seen_temporal = None;
+        self.svc_published = None;
         self.temporal_sample_at = now;
         self.update_layer_quality(now);
         self.reset_bitrate_epoch(now);
@@ -691,6 +695,9 @@ impl UpTrack {
     }
 
     pub(crate) fn observe_frame(&mut self, spatial: i32, rid: Option<Rid>, now: Instant) {
+        if self.svc && (0..=2).contains(&spatial) && self.layer_tracker_configured(spatial as usize) {
+            self.svc_published = self.svc_published.max(Some(spatial as usize));
+        }
         let s = &mut self.stats[spatial.clamp(0, 2) as usize];
         let resumed = s.last_seen.is_none_or(|last| {
             now.saturating_duration_since(last) > LAYER_AVAILABLE_WINDOW
@@ -952,6 +959,8 @@ impl UpTrack {
         } else {
             if start_dd_bitrate {
                 self.dd_bitrate_aggregated = true;
+                // AddDependencyDescriptorTrackers registers all spatial slots at once.
+                self.svc_published = Some(self.stats.len() - 1);
             }
             let tracks_vp9_dd_activity = self.tracks_vp9_dd_activity();
             if self.dd_bitrate_aggregated {
@@ -2589,6 +2598,19 @@ mod svc_tests {
         assert_eq!(up.available(report), [true, false, false]);
         assert!(up.bitrate_observation().bitrates[1][1] > 0);
         assert_eq!(up.max_seen_temporal, Some(0));
+    }
+
+    #[test]
+    fn svc_published_ceiling_survives_pause_until_source_reset() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.svc = true;
+        up.observe_frame(2, None, now);
+        up.mark_paused(None);
+        up.observe_frame(0, None, now);
+        assert_eq!(up.svc_published, Some(2));
+        up.reset_cost_measurements(now);
+        assert_eq!(up.svc_published, None);
     }
 
     #[test]

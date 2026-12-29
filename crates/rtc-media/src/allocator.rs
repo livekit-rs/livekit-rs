@@ -153,12 +153,16 @@ impl AllocTrack {
             return optimal(self).0;
         };
         let spatial = if current < 0 {
-            // Go opportunisticAlloc can latch onto any published RID.
-            // The keyframe request still follows the subscriber preference.
-            let Some(highest) = recovery.highest_published.filter(|_| recovery.simulcast) else {
+            // Go opportunisticAlloc selects by publication before pricing.
+            // Only simulcast may exceed the subscriber's spatial preference.
+            let Some(highest) = recovery.highest_published else {
                 return optimal(self).0;
             };
-            highest as i32
+            if recovery.simulcast {
+                highest as i32
+            } else {
+                (highest as i32).min(self.cap().spatial)
+            }
         } else {
             let active = recovery.available[..=self.cap().spatial as usize]
                 .iter()
@@ -1948,6 +1952,22 @@ mod tests {
             result.commit_dry_target(0, &camera, LayerGrant::PAUSED);
             assert_eq!(result.grant(0), expected);
             assert_eq!(result.video_bps, cost);
+        }
+    }
+
+    #[test]
+    fn optimal_first_svc_grant_caps_the_published_layer_before_pricing() {
+        for (cap, expected) in [(0, 0), (1, 1), (2, 2)] {
+            let mut camera = track(1, cap, B);
+            camera.bitrates = [[100, 0, 0, 0], [0; 4], [500, 0, 0, 0]];
+            camera.recovery = recovery_target(camera.cap(), Some(2), &camera.bitrates, [true, false, true]);
+            camera.price_optimal_temporal();
+            let first = camera.optimal_grant(-1);
+            assert_eq!(first, LayerGrant { spatial: expected, temporal: 2 });
+            assert_eq!(camera.cost(first), if cap == 2 { 500 } else { 100 });
+            assert_eq!(camera.recovery_rates()[1], [0; 4]);
+            // A locked stream follows active layers within the preference.
+            assert_eq!(camera.optimal_grant(0).spatial, if cap == 2 { 2 } else { 0 });
         }
     }
 
