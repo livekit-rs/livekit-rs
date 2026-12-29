@@ -46,7 +46,7 @@ pub struct RemoteFeedbackStats {
     pub packets_padding: u64,
     /// Last actual local RTP output; None until output exists.
     pub last_output_at: Option<Instant>,
-    /// Last padding emission, independent of unrelated primary or RTX traffic.
+    /// Last padding or probe replay, excluding ordinary media and NACK repairs.
     pub last_padding_at: Option<Instant>,
 }
 #[derive(Debug)]

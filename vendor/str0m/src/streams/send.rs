@@ -613,6 +613,9 @@ impl StreamTx {
     }
     pub(crate) fn mark_probe_rtx(&mut self, bytes: usize) {
         if let Some(meter) = &mut self.remote_feedback {
+            // A replay spends the same probe budget as a blank packet,
+            // even when this sender is outside the tracked video set.
+            meter.stats.last_padding_at = meter.stats.last_output_at;
             meter.stats.packets_probe_rtx += 1;
             meter.stats.bytes_probe_rtx += bytes as u64;
         }

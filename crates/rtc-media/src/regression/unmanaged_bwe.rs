@@ -352,6 +352,12 @@ fn controlled_consumer(native: bool, probe: bool) {
                 if !probing && tick >= 2600 {
                     // The same cluster can now emit on both video senders.
                     let transport = engine.transports.get_mut(&tid).unwrap();
+                    // Separate the receiver's packet clock from serialization.
+                    fn delayed_send() -> Instant {
+                        Instant::now() + Duration::from_secs(5)
+                    }
+                    transport.rtc.direct_api().set_abs_send_time_clock(Some(delayed_send));
+                    let before = delayed_send();
                     let owner = transport.remote_feedback.replace(feedback).unwrap();
                     let due = engine.next_probe_deadline().expect("active receiver probe");
                     assert!(due <= now);
@@ -361,6 +367,16 @@ fn controlled_consumer(native: bool, probe: bool) {
                     assert!(engine.next_probe_deadline().is_some_and(|next| next > now));
                     let transport = engine.transports.get_mut(&tid).unwrap();
                     feedback = transport.remote_feedback.replace(owner).unwrap();
+                    let mut api = transport.rtc.direct_api();
+                    let last = api.last_bwe_output().unwrap();
+                    assert!((before..=delayed_send()).contains(&last));
+                    let stats = api.remote_feedback_stats();
+                    for mid in [share_mid, camera_mid] {
+                        let track = stats.iter().find(|s| s.mid == mid).unwrap();
+                        assert!((before..=last).contains(&track.last_output_at.unwrap()));
+                        assert_eq!(track.last_padding_at, track.last_output_at);
+                    }
+                    api.set_abs_send_time_clock(None);
                     let burst = transport.rtc.direct_api().padding_status().unwrap();
                     assert_eq!(burst.status, str0m::PaddingStatus::Completed);
                     assert_eq!(burst.sent_packets, 2);

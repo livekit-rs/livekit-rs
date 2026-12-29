@@ -770,6 +770,9 @@ impl Feedback {
         if active.bytes_until_check > 0 {
             return;
         }
+        // A queued input may be older than the packet just serialized.
+        // Only the per-stream counters below can confirm a qualifying send.
+        let now = rtc.direct_api().last_bwe_output().map_or(now, |at| now.max(at));
         let duration = active.goal.duration.nonnegative_to_std().unwrap_or_default();
         if now.saturating_duration_since(active.started) < duration {
             return;

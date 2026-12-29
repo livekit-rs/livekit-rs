@@ -2400,8 +2400,11 @@ impl Session {
             );
         }
         self.rtp_output_started = true;
+        // The pacer observes the packet at serialization. A queued input
+        // can predate this send by an entire probe interval.
+        let sent_at = header.ext_vals.abs_send_time.unwrap_or(now);
         if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
-            self.last_bwe_output = Some(now);
+            self.last_bwe_output = Some(sent_at);
         }
         let sent = crate::SendSidePacket {
             at: now,
@@ -2427,12 +2430,11 @@ impl Session {
                 plain_size,
                 primary,
                 is_padding,
-                now,
+                sent_at,
             );
-        }
-
-        if replay && self.remote_feedback_enabled {
-            stream.mark_probe_rtx(plain_size);
+            if replay {
+                stream.mark_probe_rtx(plain_size);
+            }
         }
         if independent_padding && let Some(batch) = self.remote_padding.replay.as_mut() {
             batch.sent_on_source = true;
@@ -2569,8 +2571,9 @@ impl Session {
                 raw_packets.push_back(Box::new(RawPacket::RtpTx(header.clone(), wire.clone())));
             }
             self.rtp_output_started = true;
+            let sent_at = header.ext_vals.abs_send_time.unwrap_or(now);
             if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
-                self.last_bwe_output = Some(now);
+                self.last_bwe_output = Some(sent_at);
             }
             if let Some(observer) = &mut self.send_side_observer {
                 observer.push(crate::SendSideFeedback::Sent(crate::SendSidePacket {
@@ -2592,7 +2595,7 @@ impl Session {
                 && let Some(stream) = self.streams.stream_tx(&pair.media)
                 && stream.ssrc() == pair.media
             {
-                stream.observe_remote_fec(wire.len(), now);
+                stream.observe_remote_fec(wire.len(), sent_at);
             }
             if !ssrc.is_probe() {
                 self.node_traffic.send_rtp(wire.len(), false, false);
