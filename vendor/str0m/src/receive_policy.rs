@@ -1,6 +1,15 @@
 //! Fixed LiveKit RTPStatsReceiver sequence/timestamp admission, after SRTP auth.
-//! Ported from Apache-2.0 LiveKit v1.13.10 and mediatransportutil WrapAround.
-use std::{collections::VecDeque, time::Instant};
+//! Ported from Apache-2.0 LiveKit RTPStatsReceiver and mediatransportutil WrapAround.
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+struct RestartRun {
+    start: Instant,
+    sn: u16,
+    ts: u32,
+    count: u32,
+    declared: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rejected {
     Unconfigured,
@@ -114,7 +123,7 @@ pub(crate) struct Policy {
     sn: Wrap,
     ts: Wrap,
     highest_at: Option<Instant>,
-    restart: VecDeque<(u16, u32)>,
+    restart: Option<RestartRun>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -122,7 +131,7 @@ impl Default for Policy {
             sn: Wrap::new(16),
             ts: Wrap::new(32),
             highest_at: None,
-            restart: VecDeque::new(),
+            restart: None,
         }
     }
 }
@@ -147,7 +156,7 @@ impl Policy {
             let s = self.sn.update(u64::from(sn), None);
             let t = self.ts.update(u64::from(ts), None);
             self.highest_at = Some(now);
-            self.restart.clear();
+            self.restart = None;
             return Ok(Flow {
                 seq: s.value,
                 timestamp: t.value,
@@ -192,7 +201,7 @@ impl Policy {
         if let Some(reason) = rejection {
             self.sn = previous_sn;
             self.ts = previous_ts;
-            return Err(self.rejected(sn, ts, media, reason));
+            return Err(self.rejected(sn, ts, media, now, reason));
         }
         if (gap_sn < 0 || gap_sn > (1 << 15)) && gap_ts > 0 && media {
             let cycles = u64::from(u64::from(sn) < self.sn.highest);
@@ -201,43 +210,106 @@ impl Policy {
         if s.unhandled {
             self.sn = previous_sn;
             self.ts = previous_ts;
-            return Err(self.rejected(sn, ts, media, Rejected::PreStartSequence));
+            return Err(self.rejected(sn, ts, media, now, Rejected::PreStartSequence));
         }
         gap_sn = s.value.wrapping_sub(s.previous) as i64;
         if gap_sn > 0 && ts != t.previous as u32 {
             self.highest_at = Some(now);
         }
-        self.restart.clear();
+        if media {
+            self.restart = None;
+        }
         Ok(Flow {
             seq: s.value,
             timestamp: t.value,
             in_order: gap_sn > 0,
         })
     }
-    fn rejected(&mut self, sn: u16, ts: u32, media: bool, reason: Rejected) -> Rejected {
-        if media {
-            if self.restart.len() == 5 {
-                self.restart.pop_front();
+    fn rejected(
+        &mut self,
+        sn: u16,
+        ts: u32,
+        media: bool,
+        now: Instant,
+        reason: Rejected,
+    ) -> Rejected {
+        // RTPStatsReceiver.maybeRestart: padding can bridge a gap, but only
+        // media counts. A short burst of corrupt timestamps is not a restart.
+        const MAX_GAP: u16 = 16;
+        if !media {
+            if let Some(run) = &mut self.restart {
+                if (1..=MAX_GAP).contains(&sn.wrapping_sub(run.sn)) {
+                    run.sn = sn;
+                }
             }
-            self.restart.push_back((sn, ts));
+            return reason;
         }
-        if self.restart.len() == 5
-            && self
-                .restart
-                .iter()
-                .zip(self.restart.iter().skip(1))
-                .all(|(a, b)| b.0 == a.0.wrapping_add(1) && b.1.wrapping_sub(a.1) <= 1 << 31)
-        {
-            self.restart.clear();
-            Rejected::Restart
-        } else {
-            reason
+        if let Some(run) = &mut self.restart {
+            if run.sn.wrapping_sub(sn) < MAX_GAP {
+                return reason;
+            }
+            if run.declared
+                || (sn.wrapping_sub(run.sn) <= MAX_GAP && ts.wrapping_sub(run.ts) <= 1 << 31)
+            {
+                run.sn = sn;
+                run.ts = ts;
+                run.count = run.count.saturating_add(1);
+                if !run.declared
+                    && run.count >= 5
+                    && now.saturating_duration_since(run.start) >= Duration::from_secs(1)
+                {
+                    run.declared = true;
+                    return Rejected::Restart;
+                }
+                return reason;
+            }
         }
+        self.restart = Some(RestartRun {
+            start: now,
+            sn,
+            ts,
+            count: 1,
+            declared: false,
+        });
+        reason
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restart_needs_sustained_rejections_and_tolerates_holes_and_reordering() {
+        let now = Instant::now();
+        let mut p = Policy::default();
+        p.admit(1000, 90000, true, 90000, now).unwrap();
+        for (sn, ms) in [
+            (1, 10),
+            (2, 20),
+            (3, 30),
+            (4, 40),
+            (5, 50),
+            (4, 1010),
+            (5, 1011),
+        ] {
+            assert_eq!(
+                p.admit(
+                    1000 + sn,
+                    u32::from(sn) * 1000,
+                    true,
+                    90000,
+                    now + Duration::from_millis(ms)
+                )
+                .unwrap_err(),
+                Rejected::PreStartTimestamp
+            );
+        }
+        assert_eq!(
+            p.admit(1021, 21000, true, 90000, now + Duration::from_millis(1012))
+                .unwrap_err(),
+            Rejected::Restart
+        );
+    }
+
     #[test]
     fn rejects_timestamp_and_sequence_without_poisoning_the_next_real_packet() {
         let now = Instant::now();

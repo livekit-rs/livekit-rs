@@ -11302,7 +11302,7 @@ fn three_layer_srtp_quality_and_padding(
                 },
                 negotiated + Duration::from_millis(6500),
             );
-            for tick in 6500..8500u64 {
+            for tick in 6500..9700u64 {
                 let now = negotiated + Duration::from_millis(tick);
                 publisher.handle_input(Input::Timeout(now)).unwrap();
                 subscriber.handle_input(Input::Timeout(now)).unwrap();
@@ -11316,6 +11316,8 @@ fn three_layer_srtp_quality_and_padding(
                     assert!(down.last_pt.is_some(), "LOW was actually forwarded");
                     // Pause admission to observe the real restart before its keyframe rebuilds state.
                     down.negotiated = false;
+                }
+                if tick >= 7000 && tick <= 8200 && (tick - 7000) % 300 == 0 {
                     let pt = publisher
                         .writer(tx_mid)
                         .unwrap()
@@ -11325,8 +11327,9 @@ fn three_layer_srtp_quality_and_padding(
                         .pt();
                     let mut direct = publisher.direct_api();
                     let stream = direct.stream_tx_by_mid(tx_mid, Some("q".into())).unwrap();
-                    // Five backward timestamps must trigger native authenticated restart detection.
-                    for index in 1..=5u32 {
+                    // Spread the five rejected packets over more than one second.
+                    {
+                        let index = ((tick - 7000) / 300 + 1) as u32;
                         let sequence = stream.next_seq_no();
                         stream.write_rtp(
                             str0m::rtp::RtpWrite::new(
@@ -11344,14 +11347,14 @@ fn three_layer_srtp_quality_and_padding(
                         );
                     }
                 }
-                if tick == 7100 {
+                if tick == 8300 {
                     let down = engine.downs.get_mut(di).unwrap();
                     assert!(restarted);
                     assert_eq!(down.reference_state(), (None, [false; 3]));
                     assert!(down.last_pt.is_none());
                     down.negotiated = true;
                 }
-                if tick.is_multiple_of(30) && !(7000..7100).contains(&tick) {
+                if tick.is_multiple_of(30) && !(7000..8300).contains(&tick) {
                     for (index, rid) in ["q", "h", "f"].iter().enumerate() {
                         let writer = publisher.writer(tx_mid).unwrap().rid((*rid).into());
                         let pt = writer
@@ -11394,7 +11397,7 @@ fn three_layer_srtp_quality_and_padding(
                                     data: &packet.contents,
                                     received_at: now,
                                 });
-                                if !receiving && (7000..7100).contains(&tick) {
+                                if !receiving && (7000..8300).contains(&tick) {
                                     let down = engine.downs.get(di).unwrap();
                                     if !restarted && down.reference_state().0.is_none() {
                                         assert_eq!(down.reference_state(), (None, [false; 3]));
@@ -11412,7 +11415,7 @@ fn three_layer_srtp_quality_and_padding(
                                         restarted = true;
                                     }
                                 }
-                                if !receiving && tick >= 7100 {
+                                if !receiving && tick >= 8300 {
                                     let down = engine.downs.get(di).unwrap();
                                     if down.reference_state().0.is_some() {
                                         assert_eq!(down.reference_state(), (Some(0), [false; 3]));
@@ -11422,7 +11425,7 @@ fn three_layer_srtp_quality_and_padding(
                                     }
                                 }
                             }
-                            Output::Event(Event::MediaData(data)) if receiving && tick >= 7200 => {
+                            Output::Event(Event::MediaData(data)) if receiving && tick >= 8400 => {
                                 assert_eq!(data.data.last(), Some(&0));
                                 received_after_restart += 1;
                             }
@@ -11431,7 +11434,7 @@ fn three_layer_srtp_quality_and_padding(
                         }
                     }
                 }
-                if tick == 7099 {
+                if tick == 8299 {
                     assert!(
                         restarted,
                         "paced authenticated RTP must trigger restart before admission resumes"
@@ -11766,7 +11769,7 @@ fn authenticated_source_restart_config_discards_only_old_partial_window_and_keep
             peer.handle_input(Input::Timeout(now)).unwrap();
             if peer.is_connected() {
                 let at = *first.get_or_insert(tick);
-                if sent < 7 && tick >= at + u64::from(sent) * 30 {
+                if sent < 7 && tick >= at + u64::from(sent) * 260 {
                     let ts = if sent == 0 {
                         90000
                     } else if sent == 6 {
@@ -11813,7 +11816,7 @@ fn authenticated_source_restart_config_discards_only_old_partial_window_and_keep
                 ))
                 .unwrap();
             }
-            if tick == 1000 {
+            if tick == 2000 {
                 assert_eq!(sent, 7, "real authenticated sender must emit all packets");
                 assert!(peer.is_connected() && engine.transports[&tid].rtc.is_connected());
                 let (sources, source) = engine.receiver_traffic.test_bound_sources();

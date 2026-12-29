@@ -1396,12 +1396,14 @@ impl Session {
             if let Some(media) = self.medias.iter_mut().find(|media| media.mid() == mid) {
                 media.reset_depayloaders_for_rid(stream.rid());
             }
-            if fec_media.is_some() {
+            // Before un_rtx the header still names the repair SSRC.
+            let primary = stream.ssrc();
+            if self.fec.protects(primary) {
                 // Go drops the decoder and rebuilds it: repair packets retained against the
                 // previous sequence space would recover against the wrong media
                 // (`recreateFECDecoderLocked`, buffer_base.go:1077-1085).
                 self.fec
-                    .push(crate::fec_repair::FecInput::Reset { ssrc: header.ssrc });
+                    .push(crate::fec_repair::FecInput::Reset { ssrc: primary });
             }
         }
 
@@ -3985,7 +3987,7 @@ mod tests {
 
     #[test]
     fn authenticated_timestamp_rejection_and_restart_keep_crypto_and_twcc_alive() {
-        for enabled in [false, true] {
+        for (enabled, rtx) in [(false, false), (true, false), (true, true)] {
             let now = Instant::now();
             let crypto = crate::crypto::test_default_provider();
             let profile = SrtpProfile::AES128_CM_SHA1_80;
@@ -4003,9 +4005,17 @@ mod tests {
                 .copied()
                 .unwrap();
             let mid = Mid::from("v");
-            session
-                .streams
-                .expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+            session.streams.expect_stream_rx(
+                101.into(),
+                Some(201.into()),
+                MidRid(mid, None),
+                false,
+            );
+            session.fec.declare(crate::fec_repair::FecPair {
+                media: 101.into(),
+                repair: 301.into(),
+                payload_type: 119.into(),
+            });
             let mut exts = ExtensionMap::empty();
             exts.set(3, Extension::TransportSequenceNumber);
             add_twcc_video(&mut session, params.pt(), exts.clone());
@@ -4027,6 +4037,11 @@ mod tests {
                     transport as u8,
                     0,
                 ]);
+                if rtx && (1001..=1005).contains(&sn) {
+                    bytes[1] = *params.resend().unwrap();
+                    bytes[8..12].copy_from_slice(&201u32.to_be_bytes());
+                    bytes.extend_from_slice(&sn.to_be_bytes());
+                }
                 bytes.extend_from_slice(&[0x10, 0, 1]);
                 let header = RtpHeader::parse(&bytes, &exts).unwrap();
                 let protected = tx.protect_rtp(&bytes, &header, u64::from(sn));
@@ -4041,7 +4056,7 @@ mod tests {
                     1000 + i,
                     i as u32 * 1000,
                     400 + i,
-                    i as u64 * 10,
+                    i as u64 * 260,
                 );
                 assert_eq!(
                     session.twcc_rx_register.max_seq().map(|s| *s),
@@ -4053,6 +4068,20 @@ mod tests {
                     "fifth rejected packet must replay only when enabled"
                 );
             }
+            let resets: Vec<_> = session
+                .fec
+                .take()
+                .into_iter()
+                .filter_map(|input| match input {
+                    crate::fec_repair::FecInput::Reset { ssrc } => Some(*ssrc),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                resets,
+                if enabled { vec![101] } else { vec![] },
+                "rtx={rtx}"
+            );
             let snapshots = session.streams.take_receive_traffic();
             if enabled {
                 assert!(
@@ -4077,7 +4106,7 @@ mod tests {
                 1006,
                 if enabled { 8000 } else { 93000 },
                 406,
-                60,
+                1350,
             );
             assert!(
                 session.pending_packet.take().is_some(),
