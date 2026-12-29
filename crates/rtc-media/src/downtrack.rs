@@ -116,6 +116,22 @@ struct Vp8Counters {
     key: Vp8Counter,
 }
 
+// VP8.UpdateAndGet keeps the whole picture after a sequence gap, including
+// contiguous fragments above the temporal cap. Both forwarding paths share
+// the same bounded history and clear it on a source change.
+fn vp8_gap_exempt(history: &mut std::collections::VecDeque<u64>, id: u64, gap: bool) -> bool {
+    if history.contains(&id) {
+        return true;
+    }
+    if gap {
+        if history.len() == 20 {
+            history.pop_front();
+        }
+        history.push_back(id);
+    }
+    gap
+}
+
 #[derive(Default)]
 struct Vp8DdHistory {
     last: Option<u64>,
@@ -871,27 +887,17 @@ impl DownTrack {
         }
         let selected =
             self.select_vp8_temporal(frame.layer_index, frame.sync, frame.is_keyframe, target);
-        let previous = std::mem::replace(&mut self.vp8_previous_picture, frame.picture_id);
-        if selected {
+        // Go keys gap exemptions by zero when the VP8 I bit is absent.
+        // The missing ID must not consume a subscriber picture number.
+        let id = frame.picture_id.unwrap_or_default();
+        let previous = self.vp8_previous_picture.replace(id);
+        if selected || vp8_gap_exempt(&mut self.vp8_exempt, id, source_gap) {
             return verdict;
         }
-        // Go's VP8.UpdateAndGet keeps the whole picture after a sequence gap,
-        // even when later fragments arrive contiguously above the temporal cap.
-        if let Some(id) = frame.picture_id {
-            if self.vp8_exempt.contains(&id) {
-                return verdict;
-            }
-            if source_gap {
-                const MAX_EXEMPT_PICTURES: usize = 20;
-                if self.vp8_exempt.len() == MAX_EXEMPT_PICTURES {
-                    self.vp8_exempt.pop_front();
-                }
-                self.vp8_exempt.push_back(id);
-            } else if previous != Some(id) {
-                self.vp8_ids.picture.offset = self.vp8_ids.picture.offset.wrapping_add(1);
-            }
+        if frame.picture_id.is_some() && previous != Some(id) {
+            self.vp8_ids.picture.offset = self.vp8_ids.picture.offset.wrapping_add(1);
         }
-        if source_gap { verdict } else { Forward::Drop }
+        Forward::Drop
     }
 
     pub(crate) fn reset_vp8_dd(&mut self) {
@@ -936,14 +942,8 @@ impl DownTrack {
                         history.missing.push_back((n, ids.picture.offset));
                     }
                 }
-                if !admitted && !self.vp8_exempt.contains(&id) {
-                    if self.vp8_exempt.len() == 20 {
-                        self.vp8_exempt.pop_front();
-                    }
-                    self.vp8_exempt.push_back(id);
-                }
             }
-            if !admitted && !self.vp8_exempt.contains(&id) {
+            if !admitted && !vp8_gap_exempt(&mut self.vp8_exempt, id, gap && !restart) {
                 if has_picture && id != last {
                     if history.dropped.len() == 20 {
                         history.dropped.pop_front();
@@ -1430,6 +1430,35 @@ mod tests {
         down.reset_vp8_dd();
         let switched = send(&mut down, 4, 8, 9, true, false, false).unwrap();
         assert_eq!(&*switched, &[0x90, 0xf0, 0x80, 129, 1, 0xa1, 0x55]);
+    }
+
+    #[test]
+    fn vp8_gap_without_picture_id_keeps_the_exemption_until_source_change() {
+        let now = Instant::now();
+        let mut down = video(now);
+        down.current = 0;
+        down.target = 0;
+        down.resync = false;
+        let frame = str0m::format::Vp8CodecExtra {
+            picture_id: None,
+            tl0_picture_id: None,
+            layer_index: 1,
+            sync: false,
+            discardable: false,
+            is_keyframe: false,
+        };
+        for (source, gap, expected) in [
+            (10, false, Forward::Drop),
+            (10, true, Forward::Send { resumed: false }),
+            (10, false, Forward::Send { resumed: false }),
+            (11, false, Forward::Drop),
+        ] {
+            assert_eq!(
+                down.on_vp8_frame(0, frame, Some(source), gap, 0, now),
+                expected
+            );
+        }
+        assert_eq!(down.vp8_ids.picture.offset, 0);
     }
 
     #[test]
