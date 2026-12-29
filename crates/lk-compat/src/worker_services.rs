@@ -174,12 +174,12 @@ impl WorkerServices {
                     base.endpoint().clone(),
                     timeout,
                 ));
-                store.start("1.13.10").await?;
+                store.start(crate::signal::COMPAT_SERVER_VERSION).await?;
                 Some(store)
             }
             (None, Some(endpoint)) => {
                 let store = Arc::new(IoStore::connect(endpoint.clone(), timeout).await?);
-                store.start("1.13.10").await?;
+                store.start(crate::signal::COMPAT_SERVER_VERSION).await?;
                 Some(store)
             }
             (None, None) => None,

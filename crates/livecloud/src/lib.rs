@@ -34,7 +34,20 @@ use lk_config::{EntryAction, Env, ProgramInfo};
 static PROFILE_ALLOCATOR: rpprof::alloc::AllocProfiler = rpprof::alloc::AllocProfiler::system();
 
 /// Upstream release this build tracks (SPEC-0001 §3.1.1).
-pub const COMPAT_VERSION: &str = "1.13.10";
+pub const COMPAT_VERSION: &str = lk_compat::signal::COMPAT_SERVER_VERSION;
+
+// The CLI and startup log read Cargo metadata. Reject a build that would
+// advertise a different release on Join or in Redis.
+const _: () = {
+    let cli = env!("CARGO_PKG_VERSION").as_bytes();
+    let wire = COMPAT_VERSION.as_bytes();
+    assert!(cli.len() == wire.len());
+    let mut i = 0;
+    while i < cli.len() {
+        assert!(cli[i] == wire[i]);
+        i += 1;
+    }
+};
 
 pub fn run_cli() -> ExitCode {
     // SPEC-0074 C10 (binary-diff defect): this build compiles rustls with

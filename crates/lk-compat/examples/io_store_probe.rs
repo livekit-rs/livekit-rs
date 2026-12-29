@@ -308,7 +308,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             recorder.clone(),
             Arc::new(CatalogSipCallbacks::new(Some(catalog))),
         );
-        store.start("1.13.10").await?;
+        store.start(lk_compat::signal::COMPAT_SERVER_VERSION).await?;
         let running = service
             .register(
                 bus,

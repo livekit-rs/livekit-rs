@@ -18,7 +18,7 @@ use crate::turn_auth::TurnAuth;
 /// `debug_info` stays empty: the Go server never populates it on either the
 /// signal or the agent-worker `ServerInfo` literal (verified against the
 /// v1.13.10 oracle), so the field is always absent on the wire there.
-pub const COMPAT_SERVER_VERSION: &str = "1.13.10";
+pub const COMPAT_SERVER_VERSION: &str = "1.14.1";
 pub const PROTOCOL_VERSION: i32 = lk_protocol::CURRENT_PROTOCOL;
 
 const DEFAULT_STUN: [&str; 3] = [

@@ -3,7 +3,7 @@ name = "livecloud"
 description = "LiveKit-compatible single-binary RTC server (also installed as livekit-server)"
 # CLI parity (SPEC-0074 C31): `--version`/help must print exactly the upstream
 # version this build is compatible with, so the package version mirrors it.
-version = "1.13.10"
+version = "1.14.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
