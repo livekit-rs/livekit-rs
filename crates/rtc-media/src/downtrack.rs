@@ -219,6 +219,9 @@ pub(crate) struct DownTrack {
     // requested by CheckSync. Keep the PLI destination in target.
     pub(crate) allow_opportunistic_start: bool,
     start_layers: [bool; 3],
+    // Simulcast.Select can lock the selected RID without changing
+    // Base.GetRequestSpatial, which still drives CheckSync and RTCP.
+    overshoot_locked: bool,
     pub target: i32,
     pub current: i32,
     reference_spatial: Option<usize>,
@@ -336,6 +339,7 @@ impl DownTrack {
             stream_state: None,
             allow_opportunistic_start: true,
             start_layers: [false; 3],
+            overshoot_locked: false,
             target: INVALID_SPATIAL,
             current: INVALID_SPATIAL,
             reference_spatial: None,
@@ -604,20 +608,14 @@ impl DownTrack {
         } else {
             0
         };
-        // Simulcast.Select locks a keyframe at or above the requested
-        // quality. Per-packet tracker refresh must not turn that temporary
-        // overshoot into another upgrade while the locked RID is usable.
-        if !svc
-            && max >= 0
-            && self.current == self.target
+        self.overshoot_locked = self.overshoot_locked
+            && !svc
+            && t == self.target
             && self.current > self.max_spatial
             && self.current <= self.alloc_cap
             && t > self.current
             && available[self.current as usize]
-            && configured[self.current as usize]
-        {
-            return false;
-        }
+            && configured[self.current as usize];
         if t == self.target {
             return false;
         }
@@ -651,14 +649,16 @@ impl DownTrack {
         {
             return Some(layer);
         }
+        if self.overshoot_locked {
+            return None;
+        }
         switch_on_keyframe(self.current, self.target, layer, key)
     }
 
     fn commit_simulcast_layer(&mut self, layer: i32) {
         // A lower request already in flight must keep its PLI destination.
-        if (self.target > layer && layer >= self.max_spatial)
-            || (self.current > self.max_spatial && layer == self.max_spatial)
-        {
+        self.overshoot_locked = self.target > layer && layer > self.max_spatial;
+        if layer == self.max_spatial && (self.target > layer || self.current > self.max_spatial) {
             self.target = layer;
         }
         self.current = layer;
@@ -795,6 +795,7 @@ impl DownTrack {
     pub(crate) fn stop_forwarding(&mut self) {
         self.one_dd.resync();
         self.start_layers = [false; 3];
+        self.overshoot_locked = false;
         self.current = INVALID_SPATIAL;
         self.next_pli_at = None;
         self.resync = true;
@@ -2512,10 +2513,14 @@ mod tests {
         assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: true });
         d.refresh_target(active, [true; 3]);
         assert_eq!(d.on_frame(2, true, now), Forward::Drop);
-        assert_eq!((d.current, d.target), (1, 1));
-        assert!(!d.wants_keyframe());
+        assert_eq!((d.current, d.target), (1, 2));
+        assert!(d.wants_keyframe(), "the allocator still requests RID 2");
+        assert!(d.needs_layer_lock_check());
+        d.refresh_target([true; 3], [true; 3]);
+        assert_eq!(d.target, 0);
         assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
         assert_eq!((d.current, d.target), (0, 0));
+        assert!(!d.wants_keyframe());
     }
 
     #[test]
