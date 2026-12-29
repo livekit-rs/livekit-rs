@@ -461,6 +461,10 @@ fn check_mute_packets(
                             continue;
                         }
                         assert_eq!(*header.payload_type, output);
+                        if startup && timestamps.is_empty() {
+                            assert!((0x8000_0000..0xc000_0000).contains(&header.timestamp));
+                            assert!((0x8001..=0xc000).contains(&header.sequence_number));
+                        }
                         if video {
                             assert!(header.has_padding && !header.marker);
                             timestamps.push(header.timestamp);

@@ -1559,7 +1559,11 @@ impl MediaEngine {
             None if startup => d.startup_time(params.spec().clock_rate, now),
             None => return,
         };
-        let seq = stream.next_seq_no();
+        let seq = if startup {
+            stream.next_startup_seq_no()
+        } else {
+            stream.next_seq_no()
+        };
         let ts = rtp_time.numer() as u32;
         stream.write_rtp(if d.is_video() {
             str0m::rtp::RtpWrite::startup_padding(pt, seq, ts, now)

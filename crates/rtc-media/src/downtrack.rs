@@ -238,6 +238,7 @@ pub(crate) struct DownTrack {
     // time continuity
     ts_offset: i64,
     last_out: Option<OutClock>,
+    startup_origin: Option<OutClock>,
     resync: bool,
     pub last_pt: Option<(Pt, Pt)>,
     pub codec_failed: bool,
@@ -348,6 +349,7 @@ impl DownTrack {
             next_pli_at: None,
             ts_offset: 0,
             last_out: None,
+            startup_origin: None,
             resync: true,
             last_pt: None,
             codec_failed: false,
@@ -639,6 +641,10 @@ impl DownTrack {
     }
 
     pub(crate) fn rebase_one_dd_clock(&mut self, input: MediaTime, mapped: Option<u32>) -> bool {
+        // The synthetic clock has no upstream sender report to map yet.
+        if self.startup_origin.is_some() {
+            return true;
+        }
         let Some(last) = self.last_out else {
             return true;
         };
@@ -1268,11 +1274,12 @@ impl DownTrack {
             self.resync = false;
             self.ts_offset = match self.last_out {
                 Some(last) if last.freq == freq => {
-                    let gap = wallclock.saturating_duration_since(last.wallclock);
-                    let ticks = ((gap.as_micros() as u64).saturating_mul(freq.get() as u64)
-                        / 1_000_000)
-                        .max(1) as i64;
-                    (last.numer as i64 + ticks) - in_numer
+                    // Go anchors the first real packet to preStartTime, not
+                    // the last timer wakeup. Never overlap the last dummy packet.
+                    let base = self.startup_origin.unwrap_or(last);
+                    let gap = wallclock.saturating_duration_since(base.wallclock);
+                    let ticks = (gap.as_nanos() * u128::from(freq.get()) / 1_000_000_000) as u64;
+                    (base.numer + ticks).max(last.numer + 1) as i64 - in_numer
                 }
                 _ => self.ts_offset,
             };
@@ -1290,6 +1297,7 @@ impl DownTrack {
     /// Like Go RTPStats.IsActive, real media ends startup for this sender
     /// even when a later source restart invalidates the payload-type cache.
     pub(crate) fn media_started(&mut self) {
+        self.startup_origin = None;
         if self.startup_next.take().is_some() {
             self.startup_left = Some(0);
         }
@@ -1297,9 +1305,24 @@ impl DownTrack {
 
     /// Keep the first real media timestamp continuous with the synthetic stream.
     pub(crate) fn startup_time(&mut self, freq: Frequency, now: Instant) -> MediaTime {
-        let time = self.out_time(MediaTime::new(0, freq), now);
+        let mut seed = [0; 4];
+        rtc_core::util::fill_random(&mut seed);
+        let numer = u64::from(0x8000_0000 | (u32::from_ne_bytes(seed) & 0x3fff_ffff));
+        self.startup_origin = Some(OutClock {
+            numer,
+            freq,
+            wallclock: now,
+        });
+        self.last_out = self.startup_origin;
         self.resync = true;
-        time
+        MediaTime::new(numer, freq)
+    }
+
+    pub(crate) fn reset_sender_clock(&mut self) {
+        self.last_out = None;
+        self.startup_origin = None;
+        self.ts_offset = 0;
+        self.resync = true;
     }
 
     pub(crate) fn synth_time(
@@ -2587,6 +2610,28 @@ mod tests {
         d.bw_paused = true;
         d.refresh_target([true; 3], [true; 3]);
         assert_eq!(d.on_svc_frame(2, 0, true, 2), Forward::Drop);
+    }
+
+    #[test]
+    fn go_startup_clock_tracks_elapsed_time_across_delayed_padding() {
+        let start = Instant::now();
+        let mut d = video(start);
+        let f = Frequency::NINETY_KHZ;
+        let origin = d.startup_time(f, start).numer();
+        let pad = d
+            .synth_time(
+                Duration::from_millis(100),
+                start + Duration::from_millis(150),
+                true,
+            )
+            .unwrap();
+        assert_eq!(pad.numer(), origin + 9000);
+        let input = MediaTime::new(12345, f);
+        let first = d.out_time(input, start + Duration::from_millis(200));
+        assert_eq!(first.numer(), origin + 18000);
+        d.media_started();
+        let next = d.out_time(MediaTime::new(15345, f), start + Duration::from_millis(240));
+        assert_eq!(next.numer(), first.numer() + 3000);
     }
 
     #[test]
