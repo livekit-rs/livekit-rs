@@ -1952,3 +1952,43 @@ fn media_resize_refreshes_pending_settings_on_other_codecs() {
     assert!(down.sub_muted);
     assert!(down.settings_deadline().is_none());
 }
+
+#[test]
+fn codec_regression_respects_negotiated_subscriber_switch_capability() {
+    for renegotiate in [false, true] {
+        let now = Instant::now();
+        let (mut engine, tracks) = fixture(2, Duration::ZERO, now);
+        let (source, di) = tracks[0];
+        let target = tracks[1].0;
+        engine.ups.get_mut(target).unwrap().spec.backup_codec_policy =
+            BackupCodecPolicy::Regression;
+        let tid = TransportId::next();
+        let mut spec = transport_spec(tid, PcRole::Single);
+        spec.participant = engine.downs.get(di).unwrap().spec.subscriber.clone();
+        spec.codec_switch_requires_renegotiation = renegotiate;
+        engine.create_transport(spec, IceCredentials::random(), vec![], now);
+        engine
+            .transports
+            .get_mut(&tid)
+            .unwrap()
+            .pending_single
+            .retain(|pending| *pending != di);
+        let mid = Mid::from("video");
+        let down = engine.downs.get_mut(di).unwrap();
+        down.transport = Some(tid);
+        down.mid = Some(mid);
+        down.negotiated = true;
+        engine.down_by_mid.insert((tid, mid), di);
+
+        assert!(engine.codec_receiver_started(target, "video/vp9", now));
+        let down = engine.downs.get(di).unwrap();
+        assert_eq!(down.up, target);
+        assert!(!engine.ups.get(source).unwrap().subscribers.contains(&di));
+        assert!(engine.ups.get(target).unwrap().subscribers.contains(&di));
+        assert_eq!(down.negotiated, !renegotiate);
+        assert_eq!(engine.down_by_mid.contains_key(&(tid, mid)), !renegotiate);
+        let transport = &engine.transports[&tid];
+        assert_eq!(transport.retired.contains(&mid), renegotiate);
+        assert_eq!(transport.pending_single.contains(&di), renegotiate);
+    }
+}

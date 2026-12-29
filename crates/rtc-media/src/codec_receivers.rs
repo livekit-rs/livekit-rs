@@ -293,7 +293,7 @@ impl MediaEngine {
                     Vec::new()
                 };
                 for down in subscribers {
-                    self.move_codec_subscription(down, target, now);
+                    self.regress_subscription(down, target, now);
                 }
             }
             if !woken {
@@ -381,23 +381,7 @@ impl MediaEngine {
                 .map(|up| std::mem::take(&mut up.subscribers))
                 .unwrap_or_default();
             for down in subscribers {
-                let renegotiate = self
-                    .downs
-                    .get(down)
-                    .filter(|d| d.negotiated)
-                    .and_then(|d| self.transports.get(&d.transport?))
-                    .is_some_and(|t| t.spec.codec_switch_requires_renegotiation);
-                if renegotiate {
-                    self.retire_receiver_report_source(down);
-                    self.detach_down(down, now);
-                    let target_up = self.ups.get(target).expect("active backup receiver");
-                    let d = self.downs.get_mut(down).expect("negotiated downtrack");
-                    d.replace_sender(target, target_up, now);
-                    self.ups.get_mut(target).unwrap().subscribers.push(down);
-                    self.attach_down(down, now);
-                } else {
-                    self.move_codec_subscription(down, target, now);
-                }
+                self.regress_subscription(down, target, now);
             }
             if self.up_by_sid.get(sid) == Some(&old) {
                 self.up_by_sid.insert(sid.clone(), target);
@@ -478,6 +462,29 @@ impl MediaEngine {
                 self.update_dynacast(old, now);
                 self.update_dynacast(ui, now);
             }
+        }
+    }
+
+    // Both policy regression and a failed receiver drain the old subscriber
+    // list before switching. Go/unknown clients need a fresh sender on a
+    // negotiated codec change (DownTrack.handleUpstreamCodecChange).
+    fn regress_subscription(&mut self, down: usize, target: usize, now: Instant) {
+        let renegotiate = self
+            .downs
+            .get(down)
+            .filter(|d| d.negotiated)
+            .and_then(|d| self.transports.get(&d.transport?))
+            .is_some_and(|t| t.spec.codec_switch_requires_renegotiation);
+        if renegotiate {
+            self.retire_receiver_report_source(down);
+            self.detach_down(down, now);
+            let target_up = self.ups.get(target).expect("active backup receiver");
+            let d = self.downs.get_mut(down).expect("negotiated downtrack");
+            d.replace_sender(target, target_up, now);
+            self.ups.get_mut(target).unwrap().subscribers.push(down);
+            self.attach_down(down, now);
+        } else {
+            self.move_codec_subscription(down, target, now);
         }
     }
 
