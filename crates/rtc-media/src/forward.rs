@@ -2078,6 +2078,7 @@ impl MediaEngine {
                     && !d.pub_muted
                     && !up.unmanaged_screenshare()
                     && needed > 0
+                    && grant.valid()
                     && grant.affordable(highest)
                     && rates[grant.spatial as usize][grant.temporal as usize] != 0;
                 // A simultaneous loss of another subscriber target still needs allocation.

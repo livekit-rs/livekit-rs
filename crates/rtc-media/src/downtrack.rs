@@ -244,7 +244,7 @@ pub(crate) struct DownTrack {
     // time continuity
     ts_offset: i64,
     last_out: Option<OutClock>,
-    video_origin: Option<OutClock>,
+    sender_origin: Option<OutClock>,
     startup_origin: Option<OutClock>,
     // Translation from the first publisher layer to this sender's RTP clock.
     // Unlike ts_offset, it must survive switches to other RIDs.
@@ -359,7 +359,7 @@ impl DownTrack {
             next_pli_at: None,
             ts_offset: 0,
             last_out: None,
-            video_origin: None,
+            sender_origin: None,
             startup_origin: None,
             reference_offset: None,
             resync: true,
@@ -1443,7 +1443,7 @@ impl DownTrack {
     fn expected_timestamp(&self, last: OutClock, at: Instant) -> u64 {
         let base = self
             .startup_origin
-            .or(self.video_origin)
+            .or(self.sender_origin)
             .filter(|origin| origin.freq == last.freq)
             .unwrap_or(last);
         let gap = at.saturating_duration_since(base.wallclock);
@@ -1454,6 +1454,11 @@ impl DownTrack {
     pub(crate) fn out_time(&mut self, input: MediaTime, wallclock: Instant) -> MediaTime {
         let freq = input.frequency();
         let in_numer = input.numer() as i64;
+        // Audio shares Go's source-switch clock, but has no spatial selector
+        // and does not emit a video StreamState resume notification.
+        if self.resync && !self.is_video() {
+            self.resume_packet_clock(input, Some(in_numer as u32), wallclock);
+        }
         if self.resync {
             self.resync = false;
             self.ts_offset = match self.last_out {
@@ -1478,12 +1483,10 @@ impl DownTrack {
     /// even when a later source restart invalidates the payload-type cache.
     pub(crate) fn media_started(&mut self) {
         self.resume_after_pub_mute = false;
-        if self.is_video() {
-            if self.video_origin.is_none() {
-                self.video_origin = self.startup_origin.or(self.last_out);
-            }
-            self.reference_offset.get_or_insert(self.ts_offset as u32);
+        if self.sender_origin.is_none() {
+            self.sender_origin = self.startup_origin.or(self.last_out);
         }
+        self.reference_offset.get_or_insert(self.ts_offset as u32);
         self.startup_origin = None;
         if self.startup_next.take().is_some() {
             self.startup_left = Some(0);
@@ -1507,7 +1510,7 @@ impl DownTrack {
 
     pub(crate) fn reset_sender_clock(&mut self) {
         self.last_out = None;
-        self.video_origin = None;
+        self.sender_origin = None;
         self.startup_origin = None;
         self.reference_offset = None;
         self.ts_offset = 0;
@@ -3242,6 +3245,33 @@ mod tests {
         };
         let d = DownTrack::new(spec(true, s), TrackKind::Video, 0, false, "video/VP8", t0);
         assert!(d.settings.disabled && d.sub_muted);
+    }
+
+    #[test]
+    fn audio_resume_preserves_pacing_after_silence_and_rebases_a_stalled_source() {
+        let now = Instant::now();
+        let time = |ticks| MediaTime::new(ticks, Frequency::FORTY_EIGHT_KHZ);
+        for (incoming, expected) in [(86_400, 86_400), (86_399, 96_000), (97_920, 97_920)] {
+            let mut d = DownTrack::new(
+                spec(false, TrackSettings::default()),
+                TrackKind::Audio,
+                0,
+                false,
+                "audio/opus",
+                now,
+            );
+            d.refresh_target([false; 3], [true; 3]);
+            d.on_frame(0, false, now);
+            d.out_time(time(48_000), now);
+            d.media_started();
+            d.set_pub_muted(true, now);
+            d.synth_time(SILENCE_INTERVAL, now + SILENCE_INTERVAL, false).unwrap();
+            let later = now + Duration::from_secs(1);
+            d.set_pub_muted(false, later);
+            d.refresh_target([false; 3], [true; 3]);
+            assert_eq!(d.on_frame(0, false, later), Forward::Send { resumed: false });
+            assert_eq!(d.out_time(time(incoming), later).numer(), expected);
+        }
     }
 
     #[test]

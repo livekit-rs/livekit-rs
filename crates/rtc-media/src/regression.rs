@@ -4155,6 +4155,32 @@ fn check_paused_media_probe(hide: bool) {
 }
 
 #[test]
+fn allocation_refresh_rebuilds_paused_grant_when_capacity_returns() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let ui = e.downs.get(di).unwrap().up;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    for temporal in 0..=1 {
+        up.record_bitrate_bytes(0, temporal, 62_500, now);
+    }
+    let first = now + Duration::from_secs(1);
+    up.advance_bitrate_reports(first);
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 10_000;
+    e.allocate_transport(tid, first);
+    assert!(!e.downs.get(di).unwrap().last_grant.valid());
+    e.transports.get_mut(&tid).unwrap().committed_channel_capacity_bps = 700_000;
+    e.ups.get_mut(ui).unwrap().record_bitrate_bytes(0, 0, 62_500, first);
+    e.bitrate_report_timers(first + Duration::from_secs(1));
+    let down = e.downs.get(di).unwrap();
+    assert_eq!((down.last_grant.spatial, down.last_grant.temporal), (0, 0));
+    assert!(!down.bw_paused);
+}
+
+#[test]
 fn allocation_refresh_keeps_temporal_deficit_when_top_sample_disappears() {
     check_temporal_deficit(false);
 }
@@ -6411,17 +6437,10 @@ fn publication_sdp_receiver_identity_is_available_before_rtp() {
 /// `configureReceiverCodecs(transceiver, "audio/red", true)`
 /// (participant_sdp.go:317, gated by `preferRED := IsRedEnabled(ti)` at :311).
 ///
-/// That preference is a receiver-side configuration and never reaches the answer text: in the
-/// paired run of SPEC-0077 C368-k the oracle's `m=audio` line keeps the publisher's own payload
-/// order in both browser legs. Which publications get the preference at all is decided by what Go
-/// knew while it read the offer: the pending TrackInfo is looked up by the m-line's stream id
-/// (`participant_sdp.go:239-252`), and a one-shot (WHIP) publisher's request is synthesized from that
-/// same offer only afterwards (`participant.go:1059-1109`, reached from the one-shot branch at
-/// `:1235`), so it is found for a livekit-client publisher and missing for a WHIP one. The oracle
-/// reads back `audio/red` on the client legs and `audio/opus` on the WHIP legs. livecloud used to
-/// derive the preference from its own answer text instead, which promoted the chain payload type in
-/// the answer and stamped `audio/red` on both entries - the divergence this test pins, on the answer
-/// order and on the bound identity, for both entries.
+/// On a signalled publication the receiver already knows the AddTrack intent.
+/// Go answers that recvonly section with RED first. Its sendonly sections
+/// still advertise Opus first. WHIP synthesizes the track after the offer
+/// and keeps the offered order on the receiving section as well.
 ///
 /// The stamping moment is what the SPEC-0077 C368-ff `tracks_live` column diverged on. Go writes both
 /// mime fields inside `onMediaTrack` (`participant.go:3525-3529`) and the track joins the published set
@@ -6540,20 +6559,9 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             .filter_map(|value| value.split_once(' '))
             .find(|(pt, _)| *pt == first_pt)
             .map_or("", |(_, encoding)| encoding);
-        assert_eq!(
-            first_pt, "111",
-            "{entry}: the answer keeps the payload order the publisher offered even where the server \
-             prefers the chain type on its own receiver (advertised maps: {advertised:?})"
-        );
-        assert!(
-            encoding.starts_with("opus/"),
-            "{entry}: the fix removes an answer rewrite, not a receiver preference: in the paired run \
-             of SPEC-0077 C368-k the oracle's m=audio line starts with the primary codec in both \
-             browser legs (`111 63 0 8` for WHIP, `opus,red,PCMU,PCMA` for livekit-client) \
-             (advertised maps: {advertised:?})"
-        );
-        // Binding is where the server's own preference used to reach a reader: the answer text is
-        // identical for both entries, so the published identity is the only place they differ.
+        let (pt, codec) = if one_shot { ("111", "opus") } else { ("63", "red") };
+        assert_eq!(first_pt, pt, "{entry}: {advertised:?}");
+        assert_eq!(encoding, format!("{codec}/48000/2"), "{entry}: {advertised:?}");
         let sid = TrackSid::from("TR_whip_audio");
         engine.bind_track(tid, &mid.to_string(), sid.clone(), now);
         let bound = engine
@@ -6591,7 +6599,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
 /// `GetParameters()` follows the transceiver's own list (`webrtc-pion rtpreceiver.go:126`,
 /// `rtptransceiver.go:74-98`), so the `SetCodecPreferences` write at the end of
 /// `configureReceiverCodecs` (`transport.go:3377`) is the only thing that moves an audio identity, and
-/// it moves it without touching the answer.
+/// the receiver's order is reflected in the publisher answer.
 ///
 /// SPEC-0077 C368-i read the same oracle figures the other way and stamped the audio identity from the
 /// authenticated payload type, which is why the paired C368-k run reported `audio/opus` on the
