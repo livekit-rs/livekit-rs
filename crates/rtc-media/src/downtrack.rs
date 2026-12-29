@@ -94,14 +94,22 @@ struct OutClock {
 /// closes a picture-number gap. Source packet loss remains visible.
 #[derive(Clone, Copy, Default)]
 struct Vp8Counter {
+    // Go SetLast records which counters can be rebased on future switches.
+    used: bool,
     last: Option<u16>,
     offset: u16,
 }
 
 impl Vp8Counter {
-    fn translate(&mut self, raw: u16, mask: u16, restart: bool) -> u16 {
-        if restart {
-            self.offset = self.last.map_or(0, |last| raw.wrapping_sub(last + 1));
+    fn translate(&mut self, value: Option<u16>, mask: u16, restart: bool) -> u16 {
+        // Missing fields count as zero for offsets, but stay absent on the wire.
+        let raw = value.unwrap_or_default();
+        if let Some(last) = self.last {
+            if restart && self.used {
+                self.offset = raw.wrapping_sub(last + 1);
+            }
+        } else {
+            self.used = value.is_some();
         }
         let id = raw.wrapping_sub(self.offset) & mask;
         self.last = Some(id);
@@ -953,8 +961,18 @@ impl DownTrack {
                 }
                 return None;
             }
-            ids.picture.translate(id as u16, 0x7fff, restart)
+            ids.picture
+                .translate(has_picture.then_some(id as u16), 0x7fff, restart)
         };
+        let translate = |counter: &mut Vp8Counter, value: Option<u8>, mask: u8| {
+            if late {
+                value.unwrap_or_default().wrapping_sub(counter.offset as u8) & mask
+            } else {
+                counter.translate(value.map(u16::from), mask.into(), restart) as u8
+            }
+        };
+        let base = translate(&mut ids.base, header.tl0_pic_idx(), 0xff);
+        let key = translate(&mut ids.key, header.key_idx(), 0x1f);
         if !has_picture && header.tl0_pic_idx().is_none() && header.key_idx().is_none() {
             return Some(payload.clone());
         }
@@ -969,19 +987,12 @@ impl DownTrack {
             }
             pos += 1 + usize::from(wide);
         }
-        let translate = |counter: &mut Vp8Counter, raw: u8, mask: u8| {
-            if late {
-                raw.wrapping_sub(counter.offset as u8) & mask
-            } else {
-                counter.translate(raw.into(), mask.into(), restart) as u8
-            }
-        };
-        if let Some(base) = header.tl0_pic_idx() {
-            output.push(translate(&mut ids.base, base, 0xff));
+        if header.tl0_pic_idx().is_some() {
+            output.push(base);
             pos += 1;
         }
-        if let Some(key) = header.key_idx() {
-            output.push((payload[pos] & 0xe0) | translate(&mut ids.key, key, 0x1f));
+        if header.key_idx().is_some() {
+            output.push((payload[pos] & 0xe0) | key);
             pos += 1;
         }
         output.extend_from_slice(&payload[pos..]);
@@ -994,15 +1005,14 @@ impl DownTrack {
     ) -> str0m::media::Vp8Forwarding {
         let restart = self.resync;
         let ids = &mut self.vp8_ids;
-        hint.picture_id = hint
-            .picture_id
-            .map(|v| ids.picture.translate(v, 0x7fff, restart));
-        hint.tl0 = hint
-            .tl0
-            .map(|v| ids.base.translate(v.into(), 0xff, restart) as u8);
-        hint.key_index = hint
-            .key_index
-            .map(|v| ids.key.translate(v.into(), 0x1f, restart) as u8);
+        let picture = ids.picture.translate(hint.picture_id, 0x7fff, restart);
+        let base = ids.base.translate(hint.tl0.map(u16::from), 0xff, restart);
+        let key = ids
+            .key
+            .translate(hint.key_index.map(u16::from), 0x1f, restart);
+        hint.picture_id = hint.picture_id.map(|_| picture);
+        hint.tl0 = hint.tl0.map(|_| base as u8);
+        hint.key_index = hint.key_index.map(|_| key as u8);
         hint
     }
 
@@ -1388,6 +1398,54 @@ mod tests {
         }
         // The old hole at 11 must not admit a late fragment of picture 139.
         assert!(send(&mut d, 11, false, true).is_none());
+    }
+
+    #[test]
+    fn vp8_optional_counters_follow_the_initial_descriptor_across_switches() {
+        use str0m::media::Vp8Forwarding;
+        for present in [true, false] {
+            let mut frames = video(Instant::now());
+            let mut packets = video(Instant::now());
+            let first = present.then_some((40, 20, 5));
+            for (restart, input, expected) in [
+                (true, first, first),
+                (true, None, None),
+                (
+                    false,
+                    Some((1, 1, 1)),
+                    Some(if present { (42, 22, 7) } else { (1, 1, 1) }),
+                ),
+                (
+                    true,
+                    Some((10, 9, 8)),
+                    Some(if present { (43, 23, 8) } else { (10, 9, 8) }),
+                ),
+            ] {
+                frames.resync = restart;
+                let hint = |counters: Option<(u8, u8, u8)>| Vp8Forwarding {
+                    picture_id: counters.map(|c| u16::from(c.0)),
+                    tl0: counters.map(|c| c.1),
+                    key_index: counters.map(|c| c.2),
+                    ..Default::default()
+                };
+                assert_eq!(frames.vp8_forwarding(hint(input)), hint(expected));
+                if restart {
+                    packets.reset_vp8_dd();
+                }
+                let wire = |counters: Option<(u8, u8, u8)>| -> std::sync::Arc<[u8]> {
+                    match counters {
+                        Some((id, base, key)) => [0x90, 0xf0, id, base, key, 0x55].into(),
+                        None => [0x10, 0x55].into(),
+                    }
+                };
+                let bytes = wire(input);
+                let header = str0m::rtp::Vp8Descriptor::parse(&bytes).unwrap();
+                assert_eq!(
+                    packets.vp8_dd_payload(&bytes, &header, true, false, false),
+                    Some(wire(expected))
+                );
+            }
+        }
     }
 
     #[test]
