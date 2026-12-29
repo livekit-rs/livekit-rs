@@ -2647,6 +2647,7 @@ impl MediaEngine {
                 // Go WritePaddingRTP checks Forwarder.IsMuted (subscriber).
                 // Publisher silence still permits probes on an established MID.
                 stream.set_primary_padding_muted(down.sub_muted);
+                stream.set_primary_padding_paused(down.pub_muted || down.bw_paused);
             }
         }
         let video: Vec<usize> = downs
@@ -3038,6 +3039,7 @@ impl MediaEngine {
                     && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
                 {
                     stream.set_rtx_max_spatial(d.rtx_max_spatial());
+                    stream.set_primary_padding_paused(d.pub_muted || d.bw_paused);
                 }
             }
         }

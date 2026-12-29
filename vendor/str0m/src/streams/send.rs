@@ -145,6 +145,7 @@ pub struct StreamTx {
     /// send registration are suppressed for configured unmanaged tracks only.
     bwe_participating: bool,
     primary_padding_muted: bool,
+    primary_padding_paused: bool,
     /// Unique identifier of the remote encoded stream.
     ssrc: Ssrc,
 
@@ -174,7 +175,7 @@ pub struct StreamTx {
     last_sent_seq_no: SeqNo,
     // Extra wire sequence numbers consumed by primary-SSRC padding.
     primary_offset: u64,
-    primary_boundary: Option<(Pt, u32)>,
+    primary_boundary: Option<(Pt, u32, bool)>,
     primary_barrier: Option<SeqNo>,
     // Logical gap start -> (exclusive end, primary padding offset at the gap).
     primary_gaps: BTreeMap<u64, (u64, u64)>,
@@ -439,6 +440,7 @@ impl StreamTx {
         StreamTx {
             bwe_participating: true,
             primary_padding_muted: false,
+            primary_padding_paused: false,
             ssrc,
             rtx,
             midrid,
@@ -892,11 +894,20 @@ impl StreamTx {
         self.primary_padding_muted = muted;
     }
 
+    /// A paused target restarts on a keyframe, so its last packet can
+    /// anchor padding even if the publisher stopped before the marker.
+    pub fn set_primary_padding_paused(&mut self, paused: bool) {
+        self.primary_padding_paused = paused;
+    }
+
     pub(crate) fn primary_padding_pt(&self) -> Option<Pt> {
         if self.primary_padding_muted || self.ssrc.is_probe() {
             return None;
         }
-        let (pt, _) = self.primary_boundary?;
+        let (pt, _, marker) = self.primary_boundary?;
+        if !marker && !self.primary_padding_paused {
+            return None;
+        }
         let last = self.last_rtp_write_seq?;
         (self.send_queue.is_empty() && *last + self.primary_offset == *self.last_sent_seq_no)
             .then_some(pt)
@@ -992,7 +1003,7 @@ impl StreamTx {
             }, false)
         } else if primary_padding {
             let pt = self.primary_padding_pt()?;
-            let (_, timestamp) = self.primary_boundary?;
+            let (_, timestamp, _) = self.primary_boundary?;
             let seq_no: SeqNo = (*self.last_sent_seq_no + 1).into();
             let pkt = &mut self.blank_packet;
             pkt.header = RtpHeader {
@@ -1292,12 +1303,18 @@ impl StreamTx {
             self.rtx_cache.exclude_primary_padding(*seq_no);
             self.primary_barrier = self.last_rtp_write_seq;
             self.primary_offset += 1;
+            // Force the internal boundary only after padding reaches the wire.
+            // The padding packet itself keeps its marker clear.
+            if let Some((_, _, marker)) = self.primary_boundary.as_mut() {
+                *marker = true;
+            }
+            self.unfinished_timestamp = None;
             self.last_sent_seq_no = seq_no;
         }
         if kind == NextPacketKind::Regular {
             if seq_no >= self.last_sent_seq_no {
-                self.primary_boundary = (!retired && header.marker && !is_padding)
-                    .then_some((header.payload_type, header.timestamp));
+                self.primary_boundary = (!retired && !is_padding)
+                    .then_some((header.payload_type, header.timestamp, header.marker));
                 self.last_sent_seq_no = seq_no;
             }
             // Wire sequence advances across reuse, but a late acknowledgement
@@ -2069,6 +2086,7 @@ impl StreamTx {
         self.flush_receiver_restart_history();
         self.send_queue.retire_subscription();
         self.clear_pending_padding();
+        self.primary_padding_paused = false;
         self.primary_boundary = None;
         self.unfinished_timestamp = None;
         self.debug_primary = Default::default();
@@ -2100,6 +2118,7 @@ impl StreamTx {
         self.seq_no_rtx = SeqNo::default();
         self.primary_padding_muted = false;
         self.primary_offset = 0;
+        self.primary_padding_paused = false;
         self.primary_boundary = None;
         self.primary_barrier = None;
         self.primary_gaps.clear();

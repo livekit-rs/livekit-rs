@@ -11533,7 +11533,25 @@ fn three_layer_srtp_quality_and_padding(
                 .request_padding_burst(2048, Duration::from_millis(100), now, None)
                 .expect("actual negotiated RTX padding source");
         }
+        if primary_padding && tick == 1719 {
+            let mid = engine.downs.get(di).unwrap().mid.unwrap();
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            let mut api = rtc.direct_api();
+            let stream = api.stream_tx_by_mid(mid, None).unwrap();
+            let seq = stream.next_seq_no();
+            stream.write_rtp(
+                str0m::rtp::RtpWrite::new(96.into(), seq, 123_456, now, vec![0x10, 1, 0, 0])
+                    .marker(false),
+            );
+            engine.dirty.push(sub_tid);
+        }
         if primary_padding && tick == 1720 {
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            assert_eq!(
+                rtc.direct_api().request_receiver_probe(826, Duration::from_millis(100), now, None),
+                Err(str0m::PaddingRequestError::NoSource),
+                "an active sender must not interrupt an unfinished frame",
+            );
             // Go WritePaddingRTP checks subscriber mute only. The publisher
             // can stop sending while this established stream carries probes.
             engine.downs.get_mut(di).unwrap().sub_muted = true;

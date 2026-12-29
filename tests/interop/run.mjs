@@ -813,6 +813,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       networkPhase = 'recovering';
       const restoreRequestedUs = bandwidthAccuracy ? Math.floor(performance.now() * 1000) : undefined;
       const restoreAtMs = Date.now();
+      const restoreMonotonicMs = performance.now();
       networkProxy.setBandwidth(OPEN_BOTTLENECK_BPS);
       if (UPLINK_BOTTLENECK_BPS) networkProxy.setBandwidth(OPEN_BOTTLENECK_BPS, { direction: 'up' });
       if (bandwidthAccuracy) bandwidthRateTrace.push({ run, requestedAtUs: restoreRequestedUs, atUs: restoreRequestedUs,
@@ -942,7 +943,9 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
             return frames >= videoFrames + 20 && report.audibleSamples >= audioSamples + 5
               && dims.length >= 8 && dims.slice(-8).every(f => f.width >= minWidth);
           }, recoveryWant[i], { timeout: RECOVERY_WINDOW_MS, polling: 500 });
-          return { client: i, recovered: true, waitedMs: Math.floor(performance.now()) - recoveryStartedAt };
+          const observedAt = performance.now();
+          return { client: i, recovered: true, waitedMs: Math.floor(observedAt) - recoveryStartedAt,
+            sinceRestoreMs: Math.floor(observedAt - restoreMonotonicMs) };
         } catch (error) {
           // A bare Playwright timeout does not say which of the three conditions the client missed,
           // and the recovery claim is about frame flow versus delivered resolution. The counters are
@@ -955,6 +958,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
               mainLast8: (dims ?? []).slice(-8).map(frame => frame.width) };
           }, competitor ? MAIN_TRACK : null);
           return { client: i, recovered: false, connection: report.connection,
+            sinceRestoreMs: Math.floor(performance.now() - restoreMonotonicMs),
             videoFrames: report.mainFrames, needVideoFrames: recoveryWant[i].videoFrames + 20,
             audibleSamples: report.audibleSamples, needAudibleSamples: recoveryWant[i].audioSamples + 5,
             last8Widths: report.mainLast8,
