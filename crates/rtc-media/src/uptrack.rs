@@ -1540,7 +1540,7 @@ impl UpTrack {
         stat.window_bytes = 0;
         self.bitrate_started_at[layer] = Some(now - late);
         self.cost_completed_at[layer] = Some(now);
-        self.observe_temporal_ceiling();
+        self.observe_temporal_ceiling(now);
         self.update_layer_quality(now);
     }
 
@@ -1629,17 +1629,19 @@ impl UpTrack {
         }
         self.window_start = now;
         self.cost_completed_at = [Some(now); 3];
-        self.observe_temporal_ceiling();
+        self.observe_temporal_ceiling(now);
         self.update_layer_quality(now);
     }
 
     // StreamTrackerManager.updateMaxTemporalLayerSeen uses measured cells,
     // before subscriber caps, fallback rates or FEC overhead are applied.
-    fn observe_temporal_ceiling(&mut self) {
+    fn observe_temporal_ceiling(&mut self, now: Instant) {
         if self.max_seen_temporal == Some(crate::layers::MAX_TEMPORAL) {
             return;
         }
-        let measured = self.bitrate_observation().bitrates;
+        // Go updates the lifetime ceiling from GetLayeredBitrate. A stopped
+        // encoding may still have bytes in its last completed window.
+        let measured = self.active_bitrates(self.bitrate_observation().bitrates, self.available(now));
         let highest = measured
             .iter()
             .filter_map(|row| row.iter().rposition(|&rate| rate > 0))
@@ -2486,6 +2488,27 @@ mod svc_tests {
         assert_eq!(up.publisher_distance(dry), 1.0);
         up.set_expected_at(-1, dry);
         assert_eq!(up.publisher_distance(dry), 0.0);
+    }
+
+    #[test]
+    fn stopped_encoding_cannot_raise_temporal_ceiling_from_residual_bytes() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.set_mime("video/VP8", now);
+        up.bitrate_intervals = Some([Some(Duration::from_secs(1)); 3]);
+        up.observe_layer_count(0, 1, now);
+        up.record_bitrate_bytes(0, 0, 500, now);
+        up.observe_layer_count(1, 2, now);
+        for temporal in 0..=1 {
+            up.record_bitrate_bytes(1, temporal, 1000, now);
+        }
+        // S1 falls below five packets per cycle before its first report.
+        up.observe_layer_count(0, 2, now + Duration::from_millis(750));
+        let report = now + Duration::from_secs(1);
+        up.advance_bitrate_reports(report);
+        assert_eq!(up.available(report), [true, false, false]);
+        assert!(up.bitrate_observation().bitrates[1][1] > 0);
+        assert_eq!(up.max_seen_temporal, Some(0));
     }
 
     #[test]
