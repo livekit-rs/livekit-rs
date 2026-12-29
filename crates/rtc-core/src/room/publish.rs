@@ -524,6 +524,15 @@ impl Room {
                 codec.mime_type = media.mime_type.clone();
             }
             apply_sdp_rids(&mut codec.layers, &media.rids);
+            // SetupReceiver assigns track-wide identity only to priority zero.
+            // A backup can already be bound when the primary MID arrives.
+            if codec_index == 0 {
+                track.mid.clone_from(&codec.mid);
+                track.mime_type.clone_from(&codec.mime_type);
+                if !codec.layers.is_empty() {
+                    track.layers.clone_from(&codec.layers);
+                }
+            }
             apply_sdp_receiver_ssrc(track, codec_index, media.receiver_ssrc);
             // A second receiver belongs to the existing publication version.
             let info = track.clone();
@@ -611,7 +620,6 @@ impl Room {
             info: pending.info.clone(),
         };
         let mut info = pending.info;
-        info.mid = media.mid.clone();
         if !media.mime_type.is_empty() {
             info.mime_type = media.mime_type.clone();
         }
@@ -622,6 +630,9 @@ impl Room {
                 codec.cid == media.msid_track_id || codec.sdp_cid == media.msid_track_id
             })
             .unwrap_or(0);
+        if codec_index == 0 {
+            info.mid.clone_from(&media.mid);
+        }
         if let Some(first) = info.codecs.get_mut(codec_index) {
             first.mid = media.mid.clone();
             if first.mime_type.is_empty() || first.mime_type.eq_ignore_ascii_case(&media.mime_type)

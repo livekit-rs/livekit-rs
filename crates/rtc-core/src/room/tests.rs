@@ -8544,16 +8544,21 @@ fn filtered_empty_participant_update_does_not_create_an_empty_signal_frame() {
 #[test]
 fn actual_owner_binds_backup_codec_cid_without_consuming_another_pending_publication() {
     for announced_mime in ["video/VP8", "video/VP9"] {
-        check_backup_codec_announcement(announced_mime, false);
+        check_backup_codec_announcement(announced_mime, None);
     }
 }
 
 #[test]
 fn backup_codec_in_initial_offer_binds_before_primary_rtp() {
-    check_backup_codec_announcement("video/VP8", true);
+    check_backup_codec_announcement("video/VP8", Some(false));
 }
 
-fn check_backup_codec_announcement(announced_mime: &str, initial: bool) {
+#[test]
+fn backup_codec_first_preserves_primary_mid_and_rids_on_backup_rtp() {
+    check_backup_codec_announcement("video/VP8", Some(true));
+}
+
+fn check_backup_codec_announcement(announced_mime: &str, backup_first: Option<bool>) {
     let now = Instant::now();
     let mut policy = test_policy();
     policy.enabled_codecs.push(CodecSpec {
@@ -8592,7 +8597,7 @@ fn check_backup_codec_announcement(announced_mime: &str, initial: bool) {
             layer_mode: Default::default(),
         })
         .collect();
-    if initial {
+    if backup_first.is_some() {
         request.simulcast_codecs[1].cid = "backup-cid".into();
     }
     room.handle_request(
@@ -8613,12 +8618,17 @@ fn check_backup_codec_announcement(announced_mime: &str, initial: bool) {
         rids: vec![],
         mime_type: mime.into(),
     };
-    if initial {
-        for (mid, cid, mime) in [
-            ("0", "browser-primary", "video/vp9"),
+    if let Some(reverse) = backup_first {
+        let mut sections = [
+            ("0", if reverse { "primary-cid" } else { "browser-primary" }, "video/vp9"),
             ("1", "backup-cid", "video/vp8"),
-        ] {
+        ];
+        if reverse {
+            sections.reverse();
+        }
+        for (mid, cid, mime) in sections {
             let mut media = event(mid, cid, mime, transport);
+            media.rids = vec![if mid == "0" { "main" } else { "alt" }.into()];
             media.registration = crate::media_api::PublicationRegistration::Pending;
             media.receiver_ssrc = None;
             room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
@@ -8627,7 +8637,7 @@ fn check_backup_codec_announcement(announced_mime: &str, initial: bool) {
         assert!(p.info.tracks.is_empty());
         assert_eq!(p.deferred_publications.len(), 1);
         let track = &p.deferred_publications[0].info;
-        assert_eq!(track.codecs[0].sdp_cid, "browser-primary");
+        assert_eq!(track.codecs[0].sdp_cid, if reverse { "" } else { "browser-primary" });
         assert_eq!(track.codecs[1].mid, "1");
         assert!(p.parked_media.is_empty());
         let sid = track.sid.clone();
@@ -8635,14 +8645,18 @@ fn check_backup_codec_announcement(announced_mime: &str, initial: bool) {
             Effect::Media(MediaCommand::BindTrack { track_sid, mid, .. }) if track_sid == sid => Some(mid),
             _ => None,
         }).collect();
-        assert_eq!(bound, ["0", "1"]);
+        assert_eq!(bound, sections.map(|(mid, _, _)| mid));
         room.handle_media_event(MediaEvent::TrackMediaStarted {
             track_sid: sid,
-            mime_type: "video/vp9".into(),
+            mime_type: "video/vp8".into(),
             layers: vec![],
         }, now);
         let tracks = &room.participants[&owner.sid].info.tracks;
         assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].mid, "0");
+        assert_eq!(tracks[0].mime_type, "video/vp9");
+        assert_eq!(tracks[0].layers[0].rid, "main");
+        assert_eq!(tracks[0].codecs[1].layers[0].rid, "alt");
         assert_eq!(tracks[0].codecs[1].mid, "1");
         return;
     }
