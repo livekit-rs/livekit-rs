@@ -722,6 +722,7 @@ impl MediaEngine {
         // ---- remote (published) media in this offer ----
         let mut added = Vec::new();
         let mut not_receiving = Vec::new();
+        let mut remapped = Vec::new();
         let mut opus_options = std::collections::HashMap::new();
         {
             let t = self.transports.get_mut(&tid).expect("transport exists");
@@ -845,6 +846,27 @@ impl MediaEngine {
                     {
                         t.publication_rtp.remove(&s.mid);
                     }
+                    if kind == MediaKind::Video
+                        && t.remote_info.get(&s.mid).is_some_and(|old| {
+                            old.msid_track_id == info.msid_track_id && old.rids != info.rids
+                        })
+                        && let Some(&ui) = self.up_by_mid.get(&(tid, s.mid))
+                        && let Some(up) = self.ups.get_mut(ui).filter(|up| !up.stopped_reported)
+                    {
+                        // Refresh the existing receiver without synthesizing a frame or
+                        // publishing the track again. Its sender clocks are RID-specific.
+                        up.rebind_source(
+                            tid, s.mid, info.rids.clone(), &up.mime.clone(), up.spec.clone(), now,
+                        );
+                        remapped.push(ui);
+                        self.events.push(MediaEvent::PublisherRidsChanged {
+                            participant: participant.clone(),
+                            transport: tid,
+                            track_sid: up.sid.clone(),
+                            mid: s.mid.to_string(),
+                            rids: info.rids.clone(),
+                        });
+                    }
                     t.remote_info.insert(s.mid, info);
                 } else {
                     t.publisher_codec_preferences.entry(s.mid).or_insert(None);
@@ -864,6 +886,10 @@ impl MediaEngine {
             if role == PcRole::Single {
                 t.send_sections = send_sections;
             }
+        }
+
+        for ui in remapped {
+            self.refresh_down_layers(ui, now);
         }
 
         // ---- single PC: assign waiting down tracks to free send sections ----

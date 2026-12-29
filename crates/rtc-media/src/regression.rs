@@ -781,6 +781,12 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
         receive(&mut engine, rid, ssrc);
     }
     assert!(engine.transports[&tid].publication_rtp.contains_key(&mid));
+    let bound = initial.len() == 2;
+    if bound {
+        engine.bind_track(tid, &mid.to_string(), TrackSid::from("TR_sim"), now);
+        let up = engine.ups.get(engine.up_by_mid[&(tid, mid)]).unwrap();
+        assert_eq!(up.sdp_rids, ["q", "f"]);
+    }
     let events = offer_with_sdp(
         &mut engine,
         &mut peer,
@@ -812,6 +818,13 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
                 .replace("send q;f", layers)
         },
     );
+    if bound {
+        let up = engine.ups.get(engine.up_by_mid[&(tid, mid)]).unwrap();
+        let current = &engine.transports[&tid].remote_info[&mid].rids;
+        assert_eq!(&up.sdp_rids, current);
+        assert!(up.layers.iter().all(|layer| layer.rid != "q"));
+        assert!(!up.started, "a re-offer is not a media frame");
+    }
     let answer = events
         .iter()
         .find_map(|event| match event {

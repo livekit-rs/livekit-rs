@@ -320,6 +320,22 @@ impl Room {
                     codec.sdp_cid = sdp_cid;
                 }
             }
+            MediaEvent::PublisherRidsChanged { participant, transport, track_sid, mid, rids } => {
+                if let Some(p) = self.participants.get_mut(&participant)
+                    && !p.is_disconnected()
+                    && p.publish_transport() == transport
+                    && let Some(track) = p.info.tracks.iter_mut()
+                        .chain(p.deferred_publications.iter_mut().map(|d| &mut d.info))
+                        .find(|t| t.sid == track_sid && t.kind == TrackKind::Video)
+                {
+                    if track.mid == mid {
+                        super::publish::apply_sdp_rids(&mut track.layers, &rids);
+                    }
+                    if let Some(codec) = track.codecs.iter_mut().find(|c| c.mid == mid) {
+                        super::publish::apply_sdp_rids(&mut codec.layers, &rids);
+                    }
+                }
+            }
             MediaEvent::RemoteMediaAdded(media) => self.remote_media_added(media, now),
             MediaEvent::LayerRepairBound { track_sid, primary, repair, rid } => {
                 // MediaTrackReceiver.setLayerRtxInfo updates both views internally.

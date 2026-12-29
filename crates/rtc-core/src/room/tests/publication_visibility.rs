@@ -1568,3 +1568,31 @@ fn undeclared_frame_cannot_replace_published_video_codec_or_layers() {
     );
     assert_eq!(room.participants[&alice.sid].info.tracks[0], before);
 }
+
+#[test]
+fn publisher_rid_reoffer_updates_bound_video_without_republishing() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+    let media = video_media(&alice, transport, SdpReceiver);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    let change = |transport, mid: &str, rid: &str| MediaEvent::PublisherRidsChanged {
+        participant: alice.sid.clone(),
+        transport,
+        track_sid: ack.sid.clone(),
+        mid: mid.into(),
+        rids: vec![rid.into()],
+    };
+    room.handle_media_event(change(transport, "0", "h"), now);
+    assert!(room.participants[&alice.sid].info.tracks.is_empty());
+    connected(&mut room, &alice.sid, transport, now);
+    let tracks = publication_tracks(&room.take_effects());
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].codecs[0].layers[0].rid, "h");
+    room.handle_media_event(change(transport, "0", "f"), now);
+    room.handle_media_event(change(transport, "1", "q"), now);
+    room.handle_media_event(change(TransportId::next(), "0", "q"), now);
+    let track = &room.participants[&alice.sid].info.tracks[0];
+    assert_eq!(track.layers[0].rid, "f");
+    assert_eq!(track.codecs[0].layers[0].rid, "f");
+    assert!(room.take_effects().is_empty());
+}

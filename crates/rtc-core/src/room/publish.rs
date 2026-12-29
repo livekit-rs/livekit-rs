@@ -1725,7 +1725,7 @@ fn apply_sdp_receiver_ssrc(track: &mut TrackInfo, codec_index: usize, receiver_s
     }
 }
 
-fn apply_sdp_rids(layers: &mut [VideoLayer], rids: &[String]) {
+pub(super) fn apply_sdp_rids(layers: &mut [VideoLayer], rids: &[String]) {
     if layers.is_empty() {
         return;
     }

@@ -444,6 +444,14 @@ pub enum MediaEvent {
         cid: String,
         sdp_cid: String,
     },
+    /// A re-offer changed the RID list on an already bound publisher section.
+    PublisherRidsChanged {
+        participant: ParticipantSid,
+        transport: TransportId,
+        track_sid: TrackSid,
+        mid: String,
+        rids: Vec<String>,
+    },
     RemoteMediaAdded(RemoteMedia),
     /// An SDP section stopped receiving, possibly before AddTrack assigned a SID.
     RemoteSectionInactive {
