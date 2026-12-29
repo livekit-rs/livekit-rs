@@ -3336,6 +3336,21 @@ fn peer_stats_native_cut_with_clean_stats_still_applies_allocation_immediately()
 }
 
 #[test]
+fn packet_keeps_subscriber_fps_limit_until_layer_refresh() {
+    let (mut engine, _, di, _, _) = peer_stats_connected_fixture(Instant::now());
+    let down = engine.downs.get_mut(di).unwrap();
+    let up = engine.ups.get(down.up).unwrap();
+    // The replacement codec has no rate samples yet. Until UpdateVideoLayer,
+    // keep the previously granted subscriber limit even if bandwidth allows more.
+    down.settings.fps = 20;
+    down.subscriber_temporal_limit = 1;
+    down.alloc_temporal_cap = 3;
+    assert_eq!(down.forwarded_temporal_limit(up), 1);
+    assert_eq!(down.subscriber_temporal_limit, 1);
+    assert_eq!(down.subscriber_temporal_limit(up), 3);
+}
+
+#[test]
 fn h264_target_is_base_only_without_rewriting_subscriber_fps_limits() {
     let now = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(now);

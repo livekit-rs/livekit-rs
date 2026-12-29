@@ -447,8 +447,9 @@ impl DownTrack {
     /// fps-derived limit ∧ the allocator's granted layer. Go intersects the same three
     /// maxima (`forwarder.go:2603-2605`: subscribed, seen, available), and `alloc_cap`
     /// is the spatial half of that intersection.
-    pub(crate) fn forwarded_temporal_limit(&mut self, up: &UpTrack) -> u8 {
-        self.subscriber_temporal_limit(up);
+    /// A codec switch retains the subscriber limit until settings, size or FPS
+    /// changes refresh it. A packet alone has no new layer measurements.
+    pub(crate) fn forwarded_temporal_limit(&self, up: &UpTrack) -> u8 {
         self.allocation_temporal_limit(up).min(self.alloc_temporal_cap)
     }
 
