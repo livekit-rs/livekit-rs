@@ -4019,6 +4019,35 @@ fn h264_target_is_base_only_without_rewriting_subscriber_fps_limits() {
 }
 
 #[test]
+fn early_warning_prices_a_locked_target_from_the_remaining_live_layer() {
+    let start = Instant::now();
+    let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);
+    let at = drive_esmj30x_group(&mut engine, tid, start, 0);
+    let d = engine.downs.get_mut(di).unwrap();
+    d.current = 0;
+    d.target = 0;
+    let up = engine.ups.get_mut(d.up).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    let first = at - Duration::from_secs(2);
+    for temporal in 0..=2 {
+        up.record_bitrate_bytes(0, temporal, 25_000, first);
+    }
+    let second = first + Duration::from_secs(1);
+    up.advance_bitrate_reports(second);
+    up.record_bitrate_bytes(0, 0, 15_000, second);
+    up.advance_bitrate_reports(at);
+    assert_eq!(up.max_seen_temporal, Some(2));
+    assert_eq!(up.bitrate_observation().bitrates[0], [120_000, 0, 0, 0]);
+
+    engine.allocate_transport(tid, at);
+    let d = engine.downs.get(di).unwrap();
+    assert_eq!(d.last_grant.temporal, 2);
+    assert_eq!(d.last_requested_bps, 120_000);
+    assert_eq!(engine.transports[&tid].allocated_bps, 120_000);
+    assert!(!engine.transports[&tid].allocator_deficient);
+}
+
+#[test]
 fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
     let start = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);
@@ -4440,6 +4469,8 @@ fn check_optimal_temporal_target(source: rtc_core::model::TrackSource) {
         assert_eq!(d.forwarded_temporal_limit(e.ups.get(ui).unwrap()), target as u8);
         assert_eq!(d.subscriber_temporal_limit, 3);
         assert_eq!(d.last_requested_bps, (highest as u64 + 1) * 100_000);
+        assert!(!d.allocation_deficient);
+        assert!(!e.transports[&tid].allocator_deficient);
     }
 }
 

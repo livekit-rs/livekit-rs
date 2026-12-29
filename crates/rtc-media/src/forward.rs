@@ -3054,6 +3054,15 @@ impl MediaEngine {
                 } else {
                     fixed_grants.extend(fixed_grant);
                     track.price_allocation(use_current.then_some((d.last_grant, d.last_requested_bps)));
+                    // AllocateOptimal(hold=true) prices the best measured
+                    // layer at or below the locked target, even if the
+                    // target itself has no samples in this window.
+                    if hold && !use_current && track.recovery.is_some()
+                        && let Some(target) = fixed_grant.filter(|g| g.valid())
+                    {
+                        let price = allocator::optimal_at(&track.bitrates, target).1;
+                        track.bitrates[target.spatial as usize][target.temporal as usize] = price;
+                    }
                 }
                 Some(track)
             })
@@ -3120,6 +3129,11 @@ impl MediaEngine {
             if matches!(changes.get(&di), Some(LayerChange::Resume | LayerChange::Optimal)));
         let mut released = Vec::new();
         let committed_deficit = |index: usize, grant| {
+            // AllocateOptimal never declares a bandwidth deficit just
+            // because an enhancement layer has stopped sending.
+            if optimal_pass {
+                return Some(false);
+            }
             let down = downs.get(*video.get(index)?)?;
             (use_current && !recommit(video[index]) && grant == down.last_grant).then_some(down.allocation_deficient)
         };
@@ -3308,7 +3322,7 @@ impl MediaEngine {
                     continue;
                 }
                 d.last_grant = grant;
-                let deficient = allocator::is_deficient(&tracks[k], d.last_grant);
+                let deficient = !optimal_pass && allocator::is_deficient(&tracks[k], d.last_grant);
                 d.allocation_deficient = !hold && deficient;
                 d.last_requested_bps = if dry { 0 } else { tracks[k].cost(d.last_grant) };
                 if tracks[k].max_spatial < 0 {
