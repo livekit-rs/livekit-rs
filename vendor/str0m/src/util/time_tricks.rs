@@ -133,6 +133,14 @@ impl SystemTimeExt for SystemTime {
         // resolution NTP timestamp is a 64-bit unsigned fixed-point number with
         // the integer part in the first 32 bits and the fractional part in the
         // last 32 bits.
+        // RFC 3550 also permits a relative clock. Preserve times before
+        // 1970 instead of collapsing them onto the Unix epoch. Round up to
+        // the next nanosecond so only a wire value of zero means no clock.
+        if v >> 32 < SECS_1900 {
+            let epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(SECS_1900);
+            let nanos = (u64::from(v as u32) * 1_000_000_000).div_ceil(1u64 << 32);
+            return epoch + Duration::from_secs(v >> 32) + Duration::from_nanos(nanos);
+        }
         let secs_ntp = (v as f64) / F32;
 
         // Shift to UNIX EPOCH
@@ -149,7 +157,10 @@ impl SystemTimeExt for SystemTime {
         let secs_epoch = if let Ok(value) = self.duration_since(SystemTime::UNIX_EPOCH) {
             value.as_secs_f64() + SECS_1900 as f64
         } else {
-            0.0
+            let epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(SECS_1900);
+            let elapsed = self.duration_since(epoch).unwrap_or_default();
+            return (elapsed.as_secs() << 32)
+                | ((u64::from(elapsed.subsec_nanos()) << 32) / 1_000_000_000);
         };
 
         (secs_epoch * F32) as u64
@@ -194,9 +205,13 @@ mod test {
     fn from_ntp_64_zero() {
         let s = SystemTime::from_ntp_64(0);
         assert_eq!(
-            s.duration_since(SystemTime::UNIX_EPOCH).unwrap(),
-            Duration::ZERO
+            SystemTime::UNIX_EPOCH.duration_since(s).unwrap(),
+            Duration::from_secs(SECS_1900)
         );
+        assert_eq!(s.as_ntp_64(), 0);
+        assert!(SystemTime::from_ntp_64(1) > s);
+        let relative = (42u64 << 32) | (1 << 31);
+        assert_eq!(SystemTime::from_ntp_64(relative).as_ntp_64(), relative);
     }
 
     #[test]

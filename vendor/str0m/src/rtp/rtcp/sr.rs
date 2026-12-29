@@ -64,6 +64,11 @@ impl RtcpPacket for SenderReport {
     }
 }
 impl SenderInfo {
+    /// A zero NTP timestamp carries no clock for inter-stream alignment.
+    pub fn has_ntp_timestamp(&self) -> bool {
+        self.ntp_time != SystemTime::from_ntp_64(0)
+    }
+
     fn write_to(&self, buf: &mut [u8]) {
         // pub ssrc: Ssrc,
         // pub ntp_time: MediaTime,

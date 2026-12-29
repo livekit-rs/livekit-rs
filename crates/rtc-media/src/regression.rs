@@ -10452,6 +10452,38 @@ fn primary_padding_without_rtx_preserves_encrypted_video() {
 }
 
 #[test]
+fn zero_ntp_cannot_unlock_a_simulcast_switch() {
+    use str0m::rtp::rtcp::SenderInfo;
+    let report = |ntp: u64| {
+        let mut raw = [0u8; 24];
+        raw[..4].copy_from_slice(&42u32.to_be_bytes());
+        raw[4..12].copy_from_slice(&ntp.to_be_bytes());
+        SenderInfo::try_from(raw.as_slice()).unwrap()
+    };
+    let mut sources = crate::one_dd_forward::Sources::default();
+    sources.observe_frame_source(0, 42, Some(report(0)));
+    assert!(sources.get_report(0).is_none());
+    // A relative NTP clock and the exact Unix epoch are both nonzero on the wire.
+    for ntp in [1u64 << 32, 2_208_988_800u64 << 32, 3_900_000_000u64 << 32] {
+        sources.report(0, report(ntp));
+        assert!(sources.get_report(0).is_some());
+        sources.report(0, report(0));
+        assert!(sources.get_report(0).is_none());
+    }
+    sources.report(0, report(3u64 << 32));
+    let earlier = report(1u64 << 32);
+    assert_eq!(
+        sources
+            .get_report(0)
+            .unwrap()
+            .ntp_time
+            .duration_since(earlier.ntp_time)
+            .unwrap(),
+        Duration::from_secs(2)
+    );
+}
+
+#[test]
 fn h264_rid_switch_waits_for_sender_reports() {
     three_layer_srtp_quality_and_padding(str0m::format::Codec::H264, false, true, false, false);
 }

@@ -67,6 +67,8 @@ impl Sources {
             Some(encoding) => encoding.report,
             None => self.frame_reports[layer],
         }
+        // Keep report arrival independent of whether it can align two RIDs.
+        .filter(SenderInfo::has_ntp_timestamp)
     }
 
     fn observe(
