@@ -644,23 +644,12 @@ impl MediaEngine {
                         .msid_track
                         .clone()
                         .unwrap_or_else(|| m.track_id().to_string());
-                    // Go's promotion is a receiver write driven by the publication it already knows:
-                    // `setCodecPreferencesForPublisherMedia` resolves the pending TrackInfo for the
-                    // m-line's stream id (`participant_sdp.go:239-252`) and the opus/RED fallback that
-                    // follows (`:264-322`) asks `IsRedEnabled` of that same TrackInfo
-                    // (`utils.go:201-210`), which prefers the chain type unless the declared first
-                    // codec names another one or the publisher set `disable_red`. A signal-channel
-                    // publisher announced itself with AddTrack before it offered, so it is found and
-                    // promoted, and its identity - read as `GetParameters().Codecs[0]` - comes back
-                    // `audio/red`. A one-shot publisher (WHIP) has no such announcement: Go
-                    // synthesizes its request from the offer it is already answering
-                    // (`participant.go:1059-1109`, reached from the one-shot branch at `:1235`), so no
-                    // TrackInfo exists while the preferences run, the receiver keeps the payload order
-                    // the browser offered, and the identity is `audio/opus`.
-                    let receiver_prefers_red = !t.spec.one_shot
-                        && t.remote_red_pts
-                            .get(&s.mid)
-                            .is_some_and(|pts| !pts.is_empty())
+                    // WHIP synthesizes AddTrack before HandleOffer, so both
+                    // signalling paths can resolve a pending track when Go
+                    // applies setCodecPreferencesOpusRedForPublisher.
+                    let receiver_prefers_red = t.remote_red_pts
+                        .get(&s.mid)
+                        .is_some_and(|pts| !pts.is_empty())
                         && if let Some(previous) = t
                             .remote_info
                             .get(&s.mid)
@@ -2031,8 +2020,7 @@ impl MediaEngine {
         // Go reads the published identity as `rtpReceiver.GetParameters().Codecs[0]`
         // (`participant.go:2405-2415`, `fromSdp = true` for every audio track). The receiver order is
         // the payload order the publisher offered, except where LiveKit promoted the chain type onto
-        // it - a promotion that only reaches a publication Go could look up while it read the offer,
-        // so a one-shot (WHIP) publication keeps `audio/opus` here.
+        // it using the pending track, including a synthesized WHIP track.
         let mime = match t.audio_receiver_codec(mid) {
             Some(identity) => identity,
             None => mime_of_media(&t.rtc, m),

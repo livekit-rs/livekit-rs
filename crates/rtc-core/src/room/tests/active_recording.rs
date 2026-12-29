@@ -370,3 +370,60 @@ fn a_restored_generation_reports_the_stored_flag() {
          mark now precedes the read (`join.rs:675-676`), so its own flush is what the notice carries."
     );
 }
+
+#[test]
+fn recorder_disconnect_and_room_finish_keep_distinct_close_reasons() {
+    use crate::events::{EngineEvent, RoomEndReason as End};
+    use crate::model::DisconnectReason as Disconnect;
+
+    for (end, expected) in [
+        (End::Unknown, Disconnect::Unknown),
+        (End::OpenFailed, Disconnect::Unknown),
+        (End::IdleTimeout, Disconnect::RoomClosed),
+        (End::Superseded, Disconnect::RoomClosed),
+        (End::ApiDelete, Disconnect::RoomDeleted),
+        (End::ServerShutdown, Disconnect::ServerShutdown),
+    ] {
+        let (mut r, at) = room();
+        let recorder = r
+            .join(with_egress_kind(params("recorder", 17, true)), at)
+            .unwrap();
+        let transport = transport_of(&r.take_effects(), &recorder.sid, PcRole::Single);
+        r.handle_media_event(
+            MediaEvent::TransportConnected {
+                participant: recorder.sid,
+                transport,
+            },
+            at,
+        );
+        r.join(params("pending", 17, true), at).unwrap();
+        r.take_effects();
+        r.close(end, at);
+        let effects = r.take_effects();
+        let mut departures = Vec::new();
+        for effect in &effects {
+            let (active, participant, reason) = match effect {
+                Effect::Event(EngineEvent::ParticipantLeft {
+                    participant,
+                    reason,
+                    ..
+                }) => (true, participant, reason),
+                Effect::Event(EngineEvent::ParticipantConnectionAborted {
+                    participant,
+                    reason,
+                    ..
+                }) => (false, participant, reason),
+                _ => continue,
+            };
+            assert_eq!(*reason, expected, "{end:?}");
+            assert_eq!(participant.disconnect_reason, expected, "{end:?}");
+            departures.push(active);
+        }
+        departures.sort_unstable();
+        assert_eq!(departures, [false, true]);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Event(EngineEvent::RoomFinished { reason, .. }) if *reason == end
+        )));
+    }
+}

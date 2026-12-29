@@ -7396,34 +7396,20 @@ fn publication_sdp_receiver_identity_is_available_before_rtp() {
     }
 }
 
-/// Go fills a published track's codec identity from the receiver, never from the
-/// server's own answer preference: `onMediaTrack` assigns `ti.MimeType =
-/// track.Codec().MimeType` and backfills `ti.Codecs[0].MimeType` only when the
-/// synthesized pending track left it empty (participant.go:3525-3529), and the
-/// pending track for an SDP-synthesized publication carries no mime at all
-/// (participant.go:1059-1101, 3168-3177). The RED preference lives only in
-/// `configureReceiverCodecs(transceiver, "audio/red", true)`
-/// (participant_sdp.go:317, gated by `preferRED := IsRedEnabled(ti)` at :311).
-///
-/// On a signalled publication the receiver already knows the AddTrack intent.
-/// Go answers that recvonly section with RED first. Its sendonly sections
-/// still advertise Opus first. WHIP synthesizes the track after the offer
-/// and keeps the offered order on the receiving section as well.
-///
-/// The stamping moment is what the SPEC-0077 C368-ff `tracks_live` column diverged on. Go writes both
-/// mime fields inside `onMediaTrack` (`participant.go:3525-3529`) and the track joins the published set
-/// only afterwards (`:3541` -> `UpTrackManager.AddPublishedTrack`, reached from `:3730`), so a reader
-/// listing the participant between negotiation and the first packet already sees the receiver's codec:
-/// there is no unstamped sighting to observe. livecloud announced the m-line's primary codec and renamed
-/// the row on RTP registration, which exposed a value the oracle never reports. The announcement now
-/// carries the same figure the bind produces, which these arms pin three ways: the announced identity,
-/// the bound identity, and their equality.
+/// Both synthesized WHIP and signalled AddTrack requests precede codec
+/// selection. The answer, initial publication and bound receiver must agree.
 #[test]
 fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_preference() {
     use rtc_core::media_api::{MediaCommand, PublishedTrackSpec};
     use rtc_core::model::{TrackCodec, TrackKind, TrackSource};
 
-    for (one_shot, entry, want) in [(true, "whip", "audio/opus"), (false, "signal", "audio/red")] {
+    for (one_shot, entry, disable_red) in [
+        (true, "whip", false),
+        (true, "whip-disabled", true),
+        (false, "signal", false),
+        (false, "signal-disabled", true),
+    ] {
+        let want = if disable_red { "audio/opus" } else { "audio/red" };
         let now = Instant::now();
         let mut engine = engine(now);
         engine.cfg.enabled_codecs.push(CodecSpec {
@@ -7431,8 +7417,6 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             fmtp_line: String::new(),
         });
         let tid = transport(&mut engine, PcRole::Publisher, now);
-        // The WHIP adapter joins as a one-shot publisher (lk-compat/src/whip/runtime.rs:140), which is
-        // the figure that decides whether Go knows about the publication while it reads the offer.
         engine.transports.get_mut(&tid).unwrap().spec.one_shot = one_shot;
         // The WHIP adapter synthesizes the request from the offer itself
         // (lk-compat/src/whip/offer.rs), and a livekit-client audio publish declares no codec mime, so
@@ -7455,7 +7439,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
                     }],
                     stereo: false,
                     disable_dtx: true,
-                    disable_red: false,
+                    disable_red,
                     encrypted: false,
                     muted: false,
                 },
@@ -7527,7 +7511,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             .filter_map(|value| value.split_once(' '))
             .find(|(pt, _)| *pt == first_pt)
             .map_or("", |(_, encoding)| encoding);
-        let (pt, codec) = if one_shot { ("111", "opus") } else { ("63", "red") };
+        let (pt, codec) = if disable_red { ("111", "opus") } else { ("63", "red") };
         assert_eq!(first_pt, pt, "{entry}: {advertised:?}");
         assert_eq!(encoding, format!("{codec}/48000/2"), "{entry}: {advertised:?}");
         let sid = TrackSid::from("TR_whip_audio");
@@ -7540,8 +7524,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
         assert_eq!(
             bound.as_deref(),
             Some(want),
-            "{entry}: a publication Go could not name while it read the offer keeps its negotiated \
-             identity through bind, and one it knew about takes the chain type"
+            "{entry}: the receiver keeps its negotiated identity through bind"
         );
         assert_eq!(
             bound.as_deref(),
@@ -7604,10 +7587,9 @@ fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payloa
             .unwrap()
             .clone();
         t.candidates.push(candidate);
-        // A one-shot publisher is the arm Go cannot promote: its request is synthesized from the offer
-        // only after the offer was read, so no pending track existed for `configureReceiverCodecs` to
-        // look up (see [`audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_preference`]).
-        engine.transports.get_mut(&tid).unwrap().spec.one_shot = !promoted;
+        // Both paths know the track before negotiation. Explicitly disable
+        // promotion for the Opus receiver that gets a RED packet.
+        t.spec.one_shot = !promoted;
         let sid = TrackSid::from("TR_receiver_codec_identity");
         engine.handle_command(
             MediaCommand::ExpectTrack {
@@ -7626,7 +7608,7 @@ fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payloa
                     }],
                     stereo: false,
                     disable_dtx: true,
-                    disable_red: false,
+                    disable_red: !promoted,
                     encrypted: false,
                     muted: false,
                 },

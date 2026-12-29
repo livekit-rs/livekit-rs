@@ -693,7 +693,10 @@ impl Room {
         let participant_reason = match reason {
             RoomEndReason::ApiDelete => DisconnectReason::RoomDeleted,
             RoomEndReason::ServerShutdown => DisconnectReason::ServerShutdown,
-            _ => DisconnectReason::RoomClosed,
+            RoomEndReason::IdleTimeout | RoomEndReason::Superseded => DisconnectReason::RoomClosed,
+            // Go maps an unsuccessful open or unspecified close to
+            // ParticipantCloseReasonNone, while RoomFinished keeps its reason.
+            RoomEndReason::OpenFailed | RoomEndReason::Unknown => DisconnectReason::Unknown,
         };
         let sids: Vec<ParticipantSid> = self.participants.keys().cloned().collect();
         for sid in sids {
