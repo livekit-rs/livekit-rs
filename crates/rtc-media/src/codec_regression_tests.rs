@@ -55,13 +55,17 @@ fn reference_state_rebind_distinguishes_same_receiver_from_new_mid() {
     assert_eq!(down.reference_state(), (None, [false; 3]));
     assert_eq!(down.current, -1);
     assert!(!engine.up_by_mid.contains_key(&(tid, mids[0])));
-    let feedback = |mid, rid| {
+    let mut tx = publisher.direct_api();
+    let old = tx.stream_tx_by_mid(mids[0], None).unwrap().ssrc();
+    let current = tx.stream_tx_by_mid(mids[1], None).unwrap().ssrc();
+    let ui = engine.up_by_mid[&(tid, mids[1])];
+    let feedback = |mid, rid, ssrc| {
         Event::SenderFeedback(str0m::media::SenderFeedback {
             mid,
             rid,
             received_at: now,
             sender_info: str0m::rtp::rtcp::SenderInfo {
-                ssrc: 123u32.into(),
+                ssrc,
                 ntp_time: std::time::UNIX_EPOCH + Duration::from_secs(1_730_000_000),
                 rtp_time: MediaTime::new(30000, Frequency::NINETY_KHZ),
                 sender_packet_count: 40,
@@ -69,19 +73,24 @@ fn reference_state_rebind_distinguishes_same_receiver_from_new_mid() {
             },
         })
     };
-    engine.handle_event(tid, feedback(mids[0], None), now);
-    engine.handle_event(TransportId::next(), feedback(mids[1], None), now);
+    engine.handle_event(tid, feedback(mids[0], None, old), now);
+    engine.handle_event(TransportId::next(), feedback(mids[1], None, current), now);
     assert_eq!(
         engine.downs.get(di).unwrap().reference_state(),
         (None, [false; 3])
     );
-    engine.handle_event(tid, feedback(mids[1], Some("unknown".into())), now);
+    // Even on the active MID, neither the retired SSRC nor an unnegotiated
+    // RID may install a reference clock for the new subscriber stream.
+    engine.handle_event(tid, feedback(mids[1], None, old), now);
+    assert!(engine.ups.get(ui).unwrap().publisher_report(*old).is_none());
+    engine.handle_event(tid, feedback(mids[1], Some("unknown".into()), current), now);
+    assert!(engine.ups.get(ui).unwrap().publisher_report(*current).is_none());
     assert_eq!(
         engine.downs.get(di).unwrap().reference_state(),
-        (None, [true, false, false])
+        (None, [false; 3])
     );
-    engine.downs.get_mut(di).unwrap().restart_receiver();
-    engine.handle_event(tid, feedback(mids[1], None), now);
+    engine.handle_event(tid, feedback(mids[1], None, current), now);
+    assert!(engine.ups.get(ui).unwrap().publisher_report(*current).is_some());
     assert_eq!(
         engine.downs.get(di).unwrap().reference_state(),
         (None, [true, false, false])

@@ -1618,6 +1618,14 @@ impl MediaEngine {
                 }
             }
             Event::SenderFeedback(f) => {
+                // A retired native stream can still deliver a queued report.
+                // Apply the same source check as RTP before updating any clocks.
+                if self.transports.get(&tid)
+                    .and_then(|t| t.remote_info.get(&f.mid))
+                    .is_some_and(|info| !info.accepts_source(*f.sender_info.ssrc, f.rid))
+                {
+                    return;
+                }
                 if let Some(&ui) = self.up_by_mid.get(&(tid, f.mid))
                     && let Some(u) = self.ups.get_mut(ui)
                 {
