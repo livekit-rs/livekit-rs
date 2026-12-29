@@ -313,14 +313,15 @@ fn mute_wire_opus() {
 
 #[test]
 fn go_startup_video_padding_wire() {
-    check_mute_packets("video/VP8", 96, &[], false, 50, true);
+    check_mute_packets("video/VP8", 96, &[], false, 50, true, false);
 }
 
 fn check_mute_wire(mime: &str, output: u8, silence: &[u8]) {
-    check_mute_packets(mime, output, silence, false, 50, false);
-    check_mute_packets(mime, output, silence, false, 250, true);
-    check_mute_packets(mime, output, silence, true, 50, false);
-    check_mute_packets(mime, output, silence, true, 5, false);
+    check_mute_packets(mime, output, silence, false, 50, false, false);
+    check_mute_packets(mime, output, silence, false, 250, true, false);
+    check_mute_packets(mime, output, silence, true, 50, false, false);
+    check_mute_packets(mime, output, silence, true, 5, false, false);
+    check_mute_packets(mime, output, silence, true, 10, false, true);
 }
 
 fn check_mute_packets(
@@ -330,6 +331,7 @@ fn check_mute_packets(
     subscriber_mute: bool,
     expected_frames: usize,
     startup: bool,
+    unsubscribe: bool,
 ) {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
@@ -410,6 +412,7 @@ fn check_mute_packets(
         .unwrap()
         .spec
         .fire_track_by_rtp = startup || subscriber_mute;
+    let mut removed = 0;
     let mut sent = 0;
     let mut muted = false;
     let mut reenabled = false;
@@ -499,7 +502,15 @@ fn check_mute_packets(
             assert!(down.startup_next.is_none());
         }
         if sent >= 4 && !muted {
-            if subscriber_mute {
+            if unsubscribe {
+                engine.handle_command(
+                    rtc_core::media_api::MediaCommand::Unsubscribe {
+                        subscriber: "PA_test".into(),
+                        track_sid: track.clone(),
+                    },
+                    now,
+                );
+            } else if subscriber_mute {
                 engine.handle_command(
                     rtc_core::media_api::MediaCommand::UpdateTrackSettings {
                         subscriber: ParticipantSid::from("PA_test"),
@@ -516,7 +527,9 @@ fn check_mute_packets(
             }
             muted = true;
         }
-        if !startup && expected_frames < 50 && !reenabled && timestamps.len() == expected_frames {
+        if !startup && !unsubscribe && expected_frames < 50 && !reenabled
+            && timestamps.len() == expected_frames
+        {
             engine.handle_command(
                 rtc_core::media_api::MediaCommand::UpdateTrackSettings {
                     subscriber: ParticipantSid::from("PA_test"),
@@ -530,6 +543,9 @@ fn check_mute_packets(
         engine.handle_timeout(now);
         let mut engine_events = vec![];
         engine.drain_events(&mut engine_events);
+        removed += engine_events.iter().filter(|event| matches!(
+            event, MediaEvent::SubscriptionRemoved { track_sid, .. } if track_sid == &track
+        )).count();
         for bytes in packets.0.lock().unwrap().drain(..).collect::<Vec<_>>() {
             client
                 .handle_input(Input::Receive(
@@ -565,8 +581,12 @@ fn check_mute_packets(
         return;
     }
     assert!(muted);
+    assert_eq!(removed, usize::from(unsubscribe));
     assert_eq!(timestamps.len(), expected_frames);
-    assert_eq!(resumed, expected_frames < 50);
+    assert_eq!(resumed, !unsubscribe && expected_frames < 50);
+    if unsubscribe {
+        assert!(!engine.down_by_key.contains_key(&("PA_test".into(), track)));
+    }
     assert!(
         timestamps
             .windows(2)

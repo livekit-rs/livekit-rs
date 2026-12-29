@@ -788,7 +788,13 @@ impl MediaEngine {
                     .get(&(subscriber.clone(), track_sid.clone()))
                     .copied()
                 {
-                    self.remove_down(di, now);
+                    let flushing = self.downs.get_mut(di).is_some_and(|d| {
+                        crate::forward::downtrack_writable(d, &self.transports)
+                            && d.begin_audio_close(now)
+                    });
+                    if !flushing {
+                        self.remove_down(di, now);
+                    }
                 } else {
                     self.events.push(MediaEvent::SubscriptionRemoved {
                         subscriber,
@@ -1666,6 +1672,10 @@ impl MediaEngine {
             .collect();
         self.down_by_mid.retain(|(t, _), _| *t != tid);
         for di in detached {
+            if self.downs.get(di).is_some_and(|d| d.close_deadline.is_some()) {
+                self.remove_down(di, now);
+                continue;
+            }
             if let Some(d) = self.downs.get_mut(di) {
                 d.transport = None;
                 d.mid = None;

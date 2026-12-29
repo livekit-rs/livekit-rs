@@ -257,6 +257,7 @@ pub(crate) struct DownTrack {
     // audio silence on publisher mute
     pub silence_left: u32,
     pub silence_next: Option<Instant>,
+    pub close_deadline: Option<Instant>,
     /// None until first bind + connect. Never restart on renegotiation.
     pub startup_left: Option<u8>,
     pub startup_next: Option<Instant>,
@@ -358,6 +359,7 @@ impl DownTrack {
             pending_seq_gap: 0,
             silence_left: 0,
             silence_next: None,
+            close_deadline: None,
             startup_left: None,
             startup_next: None,
             scorer: Scorer::new(mime),
@@ -468,6 +470,9 @@ impl DownTrack {
     /// UpdateTrackSettings with 100 ms debounce, immediate on disabled→enabled.
     /// Returns true when settings were applied now.
     pub(crate) fn update_settings(&mut self, s: TrackSettings, now: Instant) -> bool {
+        if self.close_deadline.is_some() {
+            return false;
+        }
         // Compare against the latest request, even while its application is deferred.
         let latest = self
             .pending_settings
@@ -1432,10 +1437,30 @@ impl DownTrack {
         Some(MediaTime::new(numer, last.freq))
     }
 
+    /// CloseWithFlush sends 200 ms of silence at 50 fps on an active sender.
+    /// Bound the wait even when the transport stops accepting packets.
+    pub(crate) fn begin_audio_close(&mut self, now: Instant) -> bool {
+        if self.close_deadline.is_some() {
+            return true;
+        }
+        if self.is_video() || self.last_pt.is_none() || self.last_out.is_none() {
+            return false;
+        }
+        self.pending_settings = None;
+        self.settings.disabled = true;
+        self.sub_muted = true;
+        self.stop_forwarding();
+        self.startup_next = None;
+        self.silence_next = Some(now);
+        self.silence_left = 10;
+        self.close_deadline = Some(now + Duration::from_secs(1));
+        true
+    }
+
     /// Go DownTrack.handleMute restarts or cancels the decoder flush on
     /// either side's mute transition, even when the other side is muted.
     pub(crate) fn update_audio_silence(&mut self, muted: bool, now: Instant) {
-        if self.is_video() {
+        if self.close_deadline.is_some() || self.is_video() {
             return;
         }
         if muted
@@ -1476,6 +1501,7 @@ impl DownTrack {
         [
             self.settings_deadline(),
             self.silence_next,
+            self.close_deadline,
             self.startup_next,
             self.layer_lock_deadline(),
         ]

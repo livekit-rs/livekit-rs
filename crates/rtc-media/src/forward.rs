@@ -172,6 +172,10 @@ impl MediaEngine {
             // Resubscribe: restore settings immediately (subscriptionmanager.go:1508).
             if let Some(d) = self.downs.get_mut(di) {
                 d.spec.stream_id = spec.stream_id;
+                if d.close_deadline.take().is_some() {
+                    d.silence_left = 0;
+                    d.silence_next = None;
+                }
                 d.restore_settings(spec.settings);
             }
             self.on_settings_applied(di, now);
@@ -1527,9 +1531,14 @@ impl MediaEngine {
         }
         let mut applied = Vec::new();
         let mut retries = Vec::new();
+        let mut closing = Vec::new();
         let mut silence = Vec::new();
         let mut startup = Vec::new();
         for (i, d) in self.downs.iter_mut() {
+            if d.close_deadline.is_some_and(|deadline| now >= deadline) {
+                closing.push(i);
+                continue;
+            }
             if d.poll_settings(now) {
                 applied.push(i);
             } else if d.layer_lock_deadline().is_some_and(|t| t <= now) {
@@ -1541,6 +1550,9 @@ impl MediaEngine {
             if d.silence_next.is_some_and(|t| t <= now) {
                 silence.push(i);
             }
+        }
+        for di in closing {
+            self.remove_down(di, now);
         }
         for di in applied {
             self.on_settings_applied(di, now);
@@ -1563,6 +1575,13 @@ impl MediaEngine {
         }
         for di in silence {
             self.inject_synthetic(di, now, false);
+            if let Some(d) = self.downs.get_mut(di)
+                && let Some(deadline) = d.close_deadline
+                && d.silence_next.is_none()
+            {
+                // Allow the last queued packet to drain before retiring the MID.
+                d.close_deadline = Some(deadline.min(now + SILENCE_INTERVAL));
+            }
         }
         for di in startup {
             self.inject_synthetic(di, now, true);
