@@ -26,6 +26,16 @@ use crate::quality;
 use crate::transport::{IoCounters, Transport};
 use crate::uptrack::UpTrack;
 
+// DownTrack.keyFrameRequester sends only after both bind and connection.
+// Otherwise an early PLI can throttle the first request the subscriber can use.
+fn writable_for_pli(d: &DownTrack, transports: &HashMap<TransportId, Transport>) -> bool {
+    d.negotiated
+        && !d.codec_failed
+        && d.transport
+            .and_then(|tid| transports.get(&tid))
+            .is_some_and(|t| t.connected && t.usable())
+}
+
 // StreamAllocator.setState restarts the ping timer only on state changes.
 fn allocator_interval(deficient: bool) -> std::time::Duration {
     if deficient {
@@ -434,7 +444,7 @@ impl MediaEngine {
         for &di in &up.subscribers {
             let Some(d) = downs.get_mut(di) else { continue };
             d.refresh_target(available, configured_layers);
-            if d.wants_keyframe() {
+            if d.wants_keyframe() && writable_for_pli(d, transports) {
                 d.arm_layer_lock(now);
                 want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
             }
@@ -575,11 +585,7 @@ impl MediaEngine {
         {
             stream.set_rtx_max_spatial(d.rtx_max_spatial());
         }
-        if d.negotiated
-            && !d.codec_failed
-            && d.transport
-                .and_then(|tid| transports.get(&tid))
-                .is_some_and(|t| t.connected && t.usable())
+        if writable_for_pli(d, transports)
             && d.wants_keyframe()
             && (changed || d.next_pli_at.is_none_or(|t| t <= now))
         {
@@ -983,7 +989,10 @@ impl MediaEngine {
                 if d.current != before && d.current >= 0 {
                     layer_changed = true;
                 }
-                if d.wants_keyframe() && d.next_pli_at.is_none_or(|t| t <= now) {
+                if d.wants_keyframe()
+                    && d.next_pli_at.is_none_or(|t| t <= now)
+                    && writable_for_pli(d, transports)
+                {
                     d.arm_layer_lock(now);
                     want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
                 }

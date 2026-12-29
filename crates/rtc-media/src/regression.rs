@@ -2524,7 +2524,7 @@ fn peer_stats_allocation_fixture(start: Instant) -> (MediaEngine, TransportId, u
 fn peer_stats_connected_fixture(
     start: Instant,
 ) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
-    video_bind_fixture(start, false)
+    video_bind_fixture(start, false, |_, _| {})
 }
 
 #[test]
@@ -2567,10 +2567,38 @@ fn subscriber_refresh_restore_supersedes_a_pending_disable() {
 }
 
 #[test]
+fn unmute_defers_pli_until_subscriber_is_writable() {
+    let start = Instant::now();
+    let (engine, _, di, _, _) = video_bind_fixture(start, false, |engine, di| {
+        let sid = engine.downs.get(di).unwrap().spec.track_sid.clone();
+        engine.set_publisher_muted(&sid, true, start);
+        engine.set_publisher_muted(&sid, false, start);
+        assert_eq!(engine.io.plis, 0);
+        assert!(
+            engine
+                .downs
+                .get(di)
+                .unwrap()
+                .layer_lock_deadline()
+                .is_none()
+        );
+    });
+    assert_eq!(engine.io.plis, 1);
+    assert!(
+        engine
+            .downs
+            .get(di)
+            .unwrap()
+            .layer_lock_deadline()
+            .is_some()
+    );
+}
+
+#[test]
 fn first_writable_video_requests_a_keyframe_in_either_bind_order() {
     for connected_first in [false, true] {
         let start = Instant::now();
-        let (engine, _, di, _, _) = video_bind_fixture(start, connected_first);
+        let (engine, _, di, _, _) = video_bind_fixture(start, connected_first, |_, _| {});
         assert_eq!(engine.io.plis, 1);
         assert!(engine.downs.get(di).unwrap().layer_lock_deadline().is_some());
     }
@@ -2579,6 +2607,7 @@ fn first_writable_video_requests_a_keyframe_in_either_bind_order() {
 fn video_bind_fixture(
     start: Instant,
     connected_first: bool,
+    after_bind: impl FnOnce(&mut MediaEngine, usize),
 ) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
@@ -2649,6 +2678,7 @@ fn video_bind_fixture(
         engine.downs.get(di).unwrap().negotiated,
         "real SDP negotiated downtrack"
     );
+    after_bind(&mut engine, di);
     if !connected_first {
         assert_eq!(engine.io.plis, 0);
         engine.handle_event(tid, str0m::Event::Connected, start);
