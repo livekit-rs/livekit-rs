@@ -160,6 +160,21 @@ impl Room {
             }
         }
 
+        // A newly authorized AddTrack starts a fresh publication lifecycle. Its
+        // cid may have been remembered when an earlier request was cancelled.
+        if new_attempt && let Some(p) = self.participants.get_mut(sid) {
+            let before = p.released_cids.len();
+            p.released_cids.retain(|group| {
+                !group.contains(&req.cid)
+                    && !req
+                        .simulcast_codecs
+                        .iter()
+                        .any(|codec| group.contains(&codec.cid))
+            });
+            if p.released_cids.len() != before {
+                self.sync_released_track_cids(sid);
+            }
+        }
         let p = &self.participants[sid];
         let pending = p
             .pending
@@ -171,7 +186,10 @@ impl Room {
                     .map(|d| &d.pending),
             )
             .find(|t| t.request.cid == req.cid);
-        if pending.is_some() || p.info.tracks.iter().any(|t| track_has_cid(t, &req.cid)) {
+        if pending.is_some()
+            || (new_attempt && p.queued.contains_key(&req.cid))
+            || p.info.tracks.iter().any(|t| track_has_cid(t, &req.cid))
+        {
             let queue = p.queued.get(&req.cid);
             // Go keeps up to three pending trackInfos per CID. An open
             // publication is no longer pending, but its replacements are.
@@ -215,21 +233,6 @@ impl Room {
             return reject(self, RequestOutcome::Queued, String::new());
         }
 
-        // A newly authorized AddTrack starts a fresh publication lifecycle. Its
-        // cid may have been remembered when an earlier request was cancelled.
-        if let Some(p) = self.participants.get_mut(sid) {
-            let before = p.released_cids.len();
-            p.released_cids.retain(|group| {
-                !group.contains(&req.cid)
-                    && !req
-                        .simulcast_codecs
-                        .iter()
-                        .any(|codec| group.contains(&codec.cid))
-            });
-            if p.released_cids.len() != before {
-                self.sync_released_track_cids(sid);
-            }
-        }
         if new_attempt {
             self.lifecycle.publish_outcome(req.kind, "attempt", 1);
         }
@@ -672,7 +675,7 @@ impl Room {
         let needs_rtp =
             media.registration != crate::media_api::PublicationRegistration::SdpReceiver;
         if !needs_rtp && self.publisher_connected.contains(&sid) {
-            self.publish(&sid, info, now);
+            self.publish(&sid, info, &pending.request.cid, now);
             if sdp_registered {
                 self.publication_observed(&sid, &track_sid, now);
             }
@@ -715,7 +718,7 @@ impl Room {
         };
         ready
             .into_iter()
-            .filter(|d| self.record_publication(sid, &d.info, None))
+            .filter(|d| self.record_publication(sid, &d.info, &d.pending.request.cid, None))
             .collect()
     }
 
@@ -764,7 +767,7 @@ impl Room {
         };
         for d in ready {
             let track_sid = d.info.sid.clone();
-            self.publish(sid, d.info, now);
+            self.publish(sid, d.info, &d.pending.request.cid, now);
             if d.sdp_registered {
                 self.publication_observed(sid, &track_sid, now);
             }
@@ -1014,8 +1017,8 @@ impl Room {
         }
     }
 
-    fn publish(&mut self, sid: &ParticipantSid, track: TrackInfo, now: Instant) {
-        if !self.record_publication(sid, &track, Some(now)) {
+    fn publish(&mut self, sid: &ParticipantSid, track: TrackInfo, signal_cid: &str, now: Instant) {
+        if !self.record_publication(sid, &track, signal_cid, Some(now)) {
             return;
         }
         self.announce_publication(sid, track, now);
@@ -1028,12 +1031,14 @@ impl Room {
         &mut self,
         sid: &ParticipantSid,
         track: &TrackInfo,
+        signal_cid: &str,
         active_at: Option<Instant>,
     ) -> bool {
         {
             let Some(p) = self.participants.get_mut(sid) else {
                 return false;
             };
+            p.published_signal_cids.insert(track.sid.clone(), signal_cid.to_owned());
             p.info.tracks.push(track.clone());
         }
         self.mark_publisher(sid, active_at);
@@ -1122,7 +1127,7 @@ impl Room {
         route: TrackClose,
         now: Instant,
     ) {
-        let (track, supports_unpublish) = {
+        let (track, signal_cid, supports_unpublish) = {
             let Some(p) = self.participants.get_mut(sid) else {
                 return;
             };
@@ -1134,7 +1139,7 @@ impl Room {
             // SetPermission is the explicit path that may recompute it false.
             p.track_subscribed_sent.remove(track_sid);
             p.mark_dirty();
-            (track, p.capabilities.unpublish)
+            (track, p.published_signal_cids.remove(track_sid), p.capabilities.unpublish)
         };
         self.publication_cleared(sid, track_sid, now);
         self.track_owner.remove(track_sid);
@@ -1228,7 +1233,7 @@ impl Room {
         let mut replacements = Vec::new();
         if let Some(p) = self.participants.get_mut(sid) {
             p.queued.retain(|cid, queue| {
-                if track_has_cid(&track, cid)
+                if (signal_cid.as_ref() == Some(cid) || track_has_cid(&track, cid))
                     && !participant
                         .tracks
                         .iter()

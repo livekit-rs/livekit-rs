@@ -168,6 +168,7 @@ impl Room {
             primary,
             established_transports: HashSet::new(),
             pending: Vec::new(),
+            published_signal_cids: HashMap::new(),
             queued: HashMap::new(),
             released_cids: VecDeque::new(),
             parked_media: Vec::new(),

@@ -196,10 +196,26 @@ fn unknown_sid_is_refused_without_inventing_message_text() {
 
 #[test]
 fn published_cid_replacements_share_one_pending_slot_and_promote_at_capacity() {
-    for cid in ["live", "sdp-alias"] {
+    for cid in ["live", "codec-id", "sdp-alias"] {
         let (mut room, sid, generation) = connected_publisher();
         let now = Instant::now();
-        declare(&mut room, &sid, generation, "live", now);
+        let mut request = add_track("live", TrackKind::Video, TrackSource::Camera);
+        request.simulcast_codecs = vec![SimulcastCodecRequest {
+            codec: "vp8".into(),
+            cid: "codec-id".into(),
+            layers: vec![],
+            layer_mode: Default::default(),
+        }];
+        room.handle_request(&sid, generation, SessionRequest::AddTrack(request), now);
+        // A replacement can be queued by signal CID before the first
+        // receiver identifies itself by a different SDP and codec CID.
+        let early = usize::from(cid == "live");
+        if early != 0 {
+            assert_eq!(
+                refusal(&declare(&mut room, &sid, generation, cid, now)),
+                [(RequestOutcome::Queued, String::new(), 0)]
+            );
+        }
         room.media_arrives(
             RemoteMedia {
                 receiver_ssrc: None,
@@ -216,7 +232,7 @@ fn published_cid_replacements_share_one_pending_slot_and_promote_at_capacity() {
         );
         room.take_effects();
         let track = room.participants[&sid].info.tracks[0].sid.clone();
-        for _ in 0..MAX_QUEUED_PER_CID {
+        for _ in early..MAX_QUEUED_PER_CID {
             let events = declare(&mut room, &sid, generation, cid, now);
             assert_eq!(
                 refusal(&events),

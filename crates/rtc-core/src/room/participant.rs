@@ -194,6 +194,8 @@ pub(crate) struct Participant {
     pub established_transports: HashSet<TransportId>,
 
     pub pending: Vec<PendingTrack>,
+    /// Original AddTrack CID, independent of codec CIDs and browser SDP aliases.
+    pub published_signal_cids: HashMap<TrackSid, String>,
     /// AddTracks waiting for an earlier publication with the same cid.
     pub queued: HashMap<String, VecDeque<(AddTrack, TrackInfo)>>,
     pub released_cids: VecDeque<Vec<String>>,
