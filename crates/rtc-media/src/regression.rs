@@ -3192,6 +3192,7 @@ fn simulated_bandwidth_replaces_native_allocation_without_rewriting_the_estimate
     assert_eq!(t.allocated_bps, 0);
     assert!(engine.downs.get(di).unwrap().bw_paused);
 
+    let scheduled_tick = engine.next_tick_at;
     let now = start + Duration::from_millis(100);
     engine.handle_command(
         rtc_core::media_api::MediaCommand::SetBandwidthOverride {
@@ -3200,6 +3201,8 @@ fn simulated_bandwidth_replaces_native_allocation_without_rewriting_the_estimate
         },
         now,
     );
+    assert_eq!(engine.next_tick_at, scheduled_tick);
+    assert!(!engine.downs.get(di).unwrap().bw_paused);
     engine.handle_timeout(now);
     let t = &engine.transports[&tid];
     assert_eq!(
@@ -4335,8 +4338,7 @@ fn receiver_estimate_is_a_null_bwe_noop_in_send_side_mode_and_an_override_alloca
     );
     assert_eq!(
         t.allocated_bps, 500_000,
-        "the override raises the ceiling; the committed allocation only moves on \
-         the next allocator pass"
+        "the override immediately reprices this subscriber's grant"
     );
     assert_eq!(
         (

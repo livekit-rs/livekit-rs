@@ -826,12 +826,12 @@ impl MediaEngine {
                         && t.sends_media()
                     {
                         t.bw_override_bps = bps;
+                        // Go handleSignalSetChannelCapacity runs only this subscriber's
+                        // allocator. Clearing the override leaves existing grants intact.
+                        if bps > 0 {
+                            self.allocate_transport(tid, now);
+                        }
                     }
-                }
-                // Go handleSignalSetChannelCapacity allocates on a positive
-                // override. Clearing it only restores the estimator authority.
-                if bps > 0 {
-                    self.next_tick_at = now;
                 }
             }
             MediaCommand::RemoveParticipant(p) => self.remove_participant(&p, now),
