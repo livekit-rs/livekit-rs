@@ -49,7 +49,7 @@ const _: () = {
     }
 };
 
-pub fn run_cli() -> ExitCode {
+fn install_tls_provider() {
     // SPEC-0074 C10 (binary-diff defect): this build compiles rustls with
     // `custom-provider` (pure Rust, no `aws-lc-rs`/`ring`), so no process-level
     // CryptoProvider is selected automatically. redis-rs dials TLS through
@@ -58,6 +58,10 @@ pub fn run_cli() -> ExitCode {
     // provider as the default before any command can reach Redis over TLS.
     // Idempotent: a repeat install returns a dropped no-op error.
     let _ = rtc_tls::crypto_provider().install_default();
+}
+
+pub fn run_cli() -> ExitCode {
+    install_tls_provider();
     let args: Vec<OsString> = std::env::args_os().collect();
     let binary_name = args
         .first()

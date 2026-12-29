@@ -1471,6 +1471,8 @@ mod https_startup_tests {
     use lk_config::{EntryAction, Env, ProgramInfo};
 
     fn config(port: u16, key: &str) -> LoadedConfig {
+        // Direct run() calls bypass the CLI setup required by the HTTP client.
+        crate::install_tls_provider();
         let fixtures =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rtc-tls/tests/fixtures");
         // This test exercises the HTTP/HTTPS bind. Avoid a separate TCP media

@@ -16,7 +16,7 @@ pub use str0m_proto::DATAGRAM_MTU_TARGET_MIN;
 pub use str0m_proto::DATAGRAM_MTU_WARN;
 
 /// Max UDP packet size
-pub(crate) const DATAGRAM_MAX_PACKET_SIZE: usize = 2000;
+pub const DATAGRAM_MAX_PACKET_SIZE: usize = 2000;
 
 /// Max expected RTP header over, with full extensions etc.
 pub const MAX_RTP_OVERHEAD: usize = 80;

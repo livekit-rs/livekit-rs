@@ -6,7 +6,9 @@ use rtc_core::ids::{ProjectId, RoomKey};
 use rtc_core::media_api::{MediaCommand, PublicationRegistration};
 use rtc_core::model::{TrackInfo, TrackKind, TrackSource, VideoLayer, VideoQuality};
 use rtc_core::room::{Effect, Room};
-use rtc_core::session::{AddTrack, SessionRequest, SignalEvent, SimulcastCodecRequest};
+use rtc_core::session::{
+    AddTrack, RequestOutcome, SessionRequest, SignalEvent, SimulcastCodecRequest,
+};
 use str0m::format::Codec;
 use str0m::media::{Simulcast, SimulcastLayer};
 use str0m::net::{Protocol, Receive};
@@ -72,6 +74,7 @@ fn track_json(track: &TrackInfo) -> serde_json::Value {
 struct Observed {
     ack: Vec<TrackInfo>,
     published: Vec<TrackInfo>,
+    refusals: Vec<(u32, RequestOutcome, String)>,
     registrations: usize,
     starts: usize,
     pending_media: usize,
@@ -88,6 +91,18 @@ fn effects(room: &mut Room, engine: &mut MediaEngine, observed: &mut Observed, n
             Effect::Media(command) => engine.handle_command(command, now),
             Effect::Event(EngineEvent::TrackPublished { track, .. }) => {
                 observed.published.push(track);
+            }
+            Effect::Signal {
+                event:
+                    SignalEvent::RequestResponse {
+                        token,
+                        outcome,
+                        message,
+                        ..
+                    },
+                ..
+            } => {
+                observed.refusals.push((token, outcome, message));
             }
             Effect::Signal {
                 event: SignalEvent::TrackPublished { track, .. },
@@ -252,6 +267,24 @@ fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: boo
         start,
     );
     effects(&mut room, &mut engine, &mut observed, start);
+    // `buffer.ValidVideoLayers` (`participant.go:1533`, videolayerutils.go:43-58) prices the
+    // declaration inside AddTrack, so a repeated quality never reaches the media path at all.
+    // Under the superseded v1.13.10 pin that clause did not exist and the duplicate sibling ran
+    // this whole flow, which is what these cells recorded; the sparse sibling still does.
+    if duplicate {
+        assert_eq!(
+            observed.refusals,
+            vec![(1, RequestOutcome::InvalidRequest, String::new())],
+            "the refusal echoes the AddTrack token and carries no message"
+        );
+        assert!(
+            observed.ack.is_empty(),
+            "a refused AddTrack must not answer with a track"
+        );
+        assert!(observed.published.is_empty());
+        assert_eq!(room.published_track_count(), 0);
+        return;
+    }
     assert_eq!(observed.ack.len(), 1);
     assert_eq!(room.published_track_count(), 0);
     assert!(observed.published.is_empty());
@@ -471,8 +504,19 @@ fn check_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: boo
         Some((424242, 0, if padding { 0 } else { 1 })),
         "padding must not initialize the native media packet counter"
     );
-    assert_eq!(observed.ack[0].layers, layers);
-    assert_eq!(observed.ack[0].codecs[0].layers, layers);
+    // `clearServerOwnedFields` (`participant.go:3379-3386`, "spatial layer, rid and ssrcs are set
+    // by the server from SDP/RTP, never taken from the client"): the ack is the cleared
+    // declaration, and the bogus 7/9 indices plus the client RIDs are what the media path below
+    // re-derives as 0/1 and q/f.
+    let mut declared = layers.clone();
+    for layer in &mut declared {
+        layer.spatial_layer = 0;
+        layer.rid.clear();
+        layer.ssrc = 0;
+        layer.repair_ssrc = 0;
+    }
+    assert_eq!(observed.ack[0].layers, declared);
+    assert_eq!(observed.ack[0].codecs[0].layers, declared);
     assert_eq!(
         authenticated, 1,
         "actual primary SRTP must authenticate and resolve MID"
@@ -615,12 +659,16 @@ fn c65_rid_sparse_complete_frame_publishes() {
 }
 
 #[test]
-fn c65_rid_duplicate_first_fragment_publishes() {
+// Superseded name: `c65_rid_duplicate_first_fragment_publishes`, which recorded the v1.13.10 admission of a repeated
+// quality; v1.14.1 refuses the AddTrack itself (videolayerutils.go:43-58).
+fn c65_rid_duplicate_first_fragment_refused() {
     check_first_rid_packet(true, false, false);
 }
 
 #[test]
-fn c65_rid_duplicate_complete_frame_publishes() {
+// Superseded name: `c65_rid_duplicate_complete_frame_publishes`, which recorded the v1.13.10 admission of a repeated
+// quality; v1.14.1 refuses the AddTrack itself (videolayerutils.go:43-58).
+fn c65_rid_duplicate_complete_frame_refused() {
     check_first_rid_packet(true, true, false);
 }
 
@@ -635,12 +683,16 @@ fn c65_rid_sparse_complete_frame_before_bind_publishes() {
 }
 
 #[test]
-fn c65_rid_duplicate_first_fragment_before_bind_publishes() {
+// Superseded name: `c65_rid_duplicate_first_fragment_before_bind_publishes`, which recorded the v1.13.10 admission of a repeated
+// quality; v1.14.1 refuses the AddTrack itself (videolayerutils.go:43-58).
+fn c65_rid_duplicate_first_fragment_before_bind_refused() {
     check_first_rid_packet(true, false, true);
 }
 
 #[test]
-fn c65_rid_duplicate_complete_frame_before_bind_publishes() {
+// Superseded name: `c65_rid_duplicate_complete_frame_before_bind_publishes`, which recorded the v1.13.10 admission of a repeated
+// quality; v1.14.1 refuses the AddTrack itself (videolayerutils.go:43-58).
+fn c65_rid_duplicate_complete_frame_before_bind_refused() {
     check_first_rid_packet(true, true, true);
 }
 
@@ -655,12 +707,16 @@ fn c66_rid_sparse_marked_padding_publishes() {
 }
 
 #[test]
-fn c66_rid_duplicate_unmarked_padding_publishes() {
+// Superseded name: `c66_rid_duplicate_unmarked_padding_publishes`, which recorded the v1.13.10 admission of a repeated
+// quality; v1.14.1 refuses the AddTrack itself (videolayerutils.go:43-58).
+fn c66_rid_duplicate_unmarked_padding_refused() {
     check_rid_packet(true, false, false, true);
 }
 
 #[test]
-fn c66_rid_duplicate_marked_padding_publishes() {
+// Superseded name: `c66_rid_duplicate_marked_padding_publishes`, which recorded the v1.13.10 admission of a repeated
+// quality; v1.14.1 refuses the AddTrack itself (videolayerutils.go:43-58).
+fn c66_rid_duplicate_marked_padding_refused() {
     check_rid_packet(true, true, false, true);
 }
 
@@ -675,11 +731,15 @@ fn c66_rid_sparse_marked_padding_before_bind_publishes() {
 }
 
 #[test]
-fn c66_rid_duplicate_unmarked_padding_before_bind_publishes() {
+// Superseded name: `c66_rid_duplicate_unmarked_padding_before_bind_publishes`, which recorded the v1.13.10 admission of a repeated
+// quality; v1.14.1 refuses the AddTrack itself (videolayerutils.go:43-58).
+fn c66_rid_duplicate_unmarked_padding_before_bind_refused() {
     check_rid_packet(true, false, true, true);
 }
 
 #[test]
-fn c66_rid_duplicate_marked_padding_before_bind_publishes() {
+// Superseded name: `c66_rid_duplicate_marked_padding_before_bind_publishes`, which recorded the v1.13.10 admission of a repeated
+// quality; v1.14.1 refuses the AddTrack itself (videolayerutils.go:43-58).
+fn c66_rid_duplicate_marked_padding_before_bind_refused() {
     check_rid_packet(true, true, true, true);
 }
