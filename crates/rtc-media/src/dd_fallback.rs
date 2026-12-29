@@ -424,7 +424,7 @@ impl MediaEngine {
                 let Some(d) = downs.get_mut(di) else {
                     continue;
                 };
-                if !d.negotiated || d.codec_failed {
+                if !crate::forward::downtrack_writable(d, transports) {
                     continue;
                 }
                 d.dd_fallback.sync(data.source_id, codec, configured);

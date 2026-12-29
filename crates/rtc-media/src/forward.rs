@@ -26,9 +26,12 @@ use crate::quality;
 use crate::transport::{IoCounters, Transport};
 use crate::uptrack::UpTrack;
 
-// DownTrack.keyFrameRequester sends only after both bind and connection.
-// Otherwise an early PLI can throttle the first request the subscriber can use.
-fn writable_for_pli(d: &DownTrack, transports: &HashMap<TransportId, Transport>) -> bool {
+// Go gates both WriteRTP and keyFrameRequester before layer selection.
+// An undeliverable keyframe must not lock the layer before the first connection.
+pub(crate) fn downtrack_writable(
+    d: &DownTrack,
+    transports: &HashMap<TransportId, Transport>,
+) -> bool {
     d.negotiated
         && !d.codec_failed
         && d.transport
@@ -444,7 +447,7 @@ impl MediaEngine {
         for &di in &up.subscribers {
             let Some(d) = downs.get_mut(di) else { continue };
             d.refresh_target(available, configured_layers);
-            if d.wants_keyframe() && writable_for_pli(d, transports) {
+            if d.wants_keyframe() && downtrack_writable(d, transports) {
                 d.arm_layer_lock(now);
                 want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
             }
@@ -585,7 +588,7 @@ impl MediaEngine {
         {
             stream.set_rtx_max_spatial(d.rtx_max_spatial());
         }
-        if writable_for_pli(d, transports)
+        if downtrack_writable(d, transports)
             && d.wants_keyframe()
             && (changed || d.next_pli_at.is_none_or(|t| t <= now))
         {
@@ -937,7 +940,7 @@ impl MediaEngine {
 
             for &di in &up.subscribers {
                 let Some(d) = downs.get_mut(di) else { continue };
-                if !d.negotiated || d.codec_failed {
+                if !downtrack_writable(d, transports) {
                     continue;
                 }
                 let (Some(out_tid), Some(mid)) = (d.transport, d.mid) else {
@@ -991,7 +994,6 @@ impl MediaEngine {
                 }
                 if d.wants_keyframe()
                     && d.next_pli_at.is_none_or(|t| t <= now)
-                    && writable_for_pli(d, transports)
                 {
                     d.arm_layer_lock(now);
                     want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;

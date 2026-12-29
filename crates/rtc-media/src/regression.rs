@@ -2595,6 +2595,54 @@ fn unmute_defers_pli_until_subscriber_is_writable() {
 }
 
 #[test]
+fn early_video_frame_cannot_lock_an_unconnected_subscriber() {
+    use str0m::format::{Codec, CodecExtra, Vp8CodecExtra};
+    use str0m::media::{Frequency, MediaData, MediaTime};
+    let start = Instant::now();
+    let (engine, _, di, _, _) = video_bind_fixture(start, false, |engine, di| {
+        let down = engine.downs.get(di).unwrap();
+        let tid = down.transport.unwrap();
+        let mid = engine.ups.get(down.up).unwrap().mid;
+        let params = engine.transports[&tid]
+            .rtc
+            .codec_config()
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == Codec::Vp8)
+            .copied()
+            .unwrap();
+        let frame = MediaData {
+            mid,
+            pt: params.pt(),
+            rid: None,
+            params,
+            time: MediaTime::new(0, Frequency::NINETY_KHZ),
+            network_time: start,
+            seq_range: 1u64.into()..=1u64.into(),
+            contiguous: true,
+            data: vec![0, 0, 0, 0x9d, 1, 0x2a, 192, 3, 28, 2].into(),
+            ext_vals: Default::default(),
+            codec_extra: CodecExtra::Vp8(Vp8CodecExtra {
+                discardable: false,
+                sync: false,
+                layer_index: 0,
+                picture_id: None,
+                tl0_picture_id: None,
+                is_keyframe: true,
+            }),
+            last_sender_info: None,
+            audio_start_of_talk_spurt: false,
+        };
+        engine.on_media_data(tid, frame, start);
+        let down = engine.downs.get(di).unwrap();
+        assert_eq!(down.current, -1);
+        assert_eq!(down.egress_packets, 0);
+    });
+    assert_eq!(engine.io.plis, 1);
+    assert!(engine.downs.get(di).unwrap().wants_keyframe());
+}
+
+#[test]
 fn first_writable_video_requests_a_keyframe_in_either_bind_order() {
     for connected_first in [false, true] {
         let start = Instant::now();

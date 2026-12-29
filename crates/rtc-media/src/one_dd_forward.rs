@@ -305,7 +305,7 @@ impl MediaEngine {
             let Some(down) = self.downs.get_mut(di) else {
                 continue;
             };
-            if !down.negotiated || down.codec_failed {
+            if !crate::forward::downtrack_writable(down, &self.transports) {
                 continue;
             }
             let (Some(target), Some(mid)) = (down.transport, down.mid) else {
