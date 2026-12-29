@@ -191,6 +191,10 @@ pub(crate) struct DownTrack {
     stream_state: Option<StreamState>,
 
     // layer selection
+    // AllocateOptimal may start on a different active RID than the one
+    // requested by CheckSync. Keep the PLI destination in target.
+    pub(crate) allow_opportunistic_start: bool,
+    start_layers: [bool; 3],
     pub target: i32,
     pub current: i32,
     reference_spatial: Option<usize>,
@@ -299,6 +303,8 @@ impl DownTrack {
             pub_muted: false,
             bw_paused: false,
             stream_state: None,
+            allow_opportunistic_start: true,
+            start_layers: [false; 3],
             target: INVALID_SPATIAL,
             current: INVALID_SPATIAL,
             reference_spatial: None,
@@ -509,6 +515,9 @@ impl DownTrack {
     /// Recompute the target from availability. Returns true when it changed.
     pub(crate) fn refresh_target(&mut self, available: [bool; 3], configured: [bool; 3]) -> bool {
         let max = self.effective_max();
+        if self.current < 0 {
+            self.start_layers = std::array::from_fn(|i| available[i] && configured[i]);
+        }
         let t = if self.is_video() {
             // AllocateOptimal keeps the current receiver when no RID is
             // available, including an overshoot above subscriber preference.
@@ -540,6 +549,17 @@ impl DownTrack {
     }
 
     fn simulcast_switch(&self, layer: i32, key: bool) -> Option<i32> {
+        if key
+            && self.current < 0
+            && self.target >= 0
+            && layer > self.target
+            && self.allow_opportunistic_start
+            && !self.allocation_deficient
+            && layer <= self.alloc_cap
+            && self.start_layers.get(layer as usize) == Some(&true)
+        {
+            return Some(layer);
+        }
         // Go Simulcast.Select checks overshoot even when current == target.
         // A returning RID's keyframe can precede its stream tracker activation.
         if key
@@ -636,6 +656,7 @@ impl DownTrack {
     /// Stop forwarding (mute/pause/disable); the next frame needs a resync.
     pub(crate) fn stop_forwarding(&mut self) {
         self.one_dd.resync();
+        self.start_layers = [false; 3];
         self.current = INVALID_SPATIAL;
         self.next_pli_at = None;
         self.resync = true;
@@ -2174,6 +2195,41 @@ mod tests {
             66000,
             "resume anchors to latest forward output, not the late repair"
         );
+    }
+
+    #[test]
+    fn simulcast_resume_accepts_first_active_keyframe_without_redirecting_pli() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 1;
+        d.refresh_target([true, false, true], [true; 3]);
+        assert_eq!(d.target, 0);
+        assert_eq!(d.on_frame(2, false, now), Forward::Drop);
+        assert_eq!(d.one_dd_spatial(2, true, now), Some(2));
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: true });
+        assert_eq!((d.current, d.target), (2, 0));
+        assert!(d.wants_keyframe());
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
+        assert!(!d.wants_keyframe());
+        assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+    }
+
+    #[test]
+    fn simulcast_resume_obeys_congestion_and_layer_configuration() {
+        let now = Instant::now();
+        for (cap, configured, allow) in [
+            (0, [true; 3], true),
+            (2, [true, true, false], true),
+            (2, [true; 3], false),
+        ] {
+            let mut d = video(now);
+            d.max_spatial = 1;
+            d.alloc_cap = cap;
+            d.allow_opportunistic_start = allow;
+            d.refresh_target([true, false, true], configured);
+            assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+            assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: true });
+        }
     }
 
     #[test]

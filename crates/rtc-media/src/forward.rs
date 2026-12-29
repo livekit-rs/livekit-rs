@@ -2605,6 +2605,8 @@ impl MediaEngine {
                         plan.commit_dry_target(k, &tracks[k], d.current_layer(up))
                     });
                 let grant = plan.grant(k);
+                // Hold and budgeted grants must not start on an unpriced RID.
+                d.allow_opportunistic_start = !hold && (capacity.is_none() || tracks[k].exempt);
                 // Go AllocateNextHigher updates lastAllocation only on a
                 // successful transition. Live rates still price the whole
                 // plan, but cannot replace an untouched track's fallback.
