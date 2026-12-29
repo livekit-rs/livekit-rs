@@ -250,15 +250,6 @@ impl MediaEngine {
         let Some(d) = self.downs.remove(di) else {
             return;
         };
-        // Go's unbind path closes the FlexFEC encoder so its repair sequence state is saved for the
-        // next bind of this track (`pkg/sfu/downtrack.go:746-752`).
-        if let (Some(tid), Some(mid)) = (d.transport, d.mid) {
-            if let Some(t) = self.transports.get_mut(&tid) {
-                if let Some(media) = t.fec_media(mid) {
-                    t.close_fec_send(media);
-                }
-            }
-        }
         self.down_by_key
             .remove(&(d.spec.subscriber.clone(), d.spec.track_sid.clone()));
         if let Some(u) = self.ups.get_mut(d.up) {

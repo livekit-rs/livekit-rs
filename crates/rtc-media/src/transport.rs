@@ -189,10 +189,10 @@ pub(crate) struct Transport {
     /// track, which is the same lifetime.
     pub fec_send: HashMap<u32, crate::fec_send_flow::FecSendFlow>,
     /// Repair sequence state saved when a flow closed, i.e. Go's `d.fecState`
-    /// (`pkg/sfu/downtrack_fec.go:71-79`). Keyed by media SSRC, so a rebind of the same stream
-    /// continues its sequence space and a new stream does not inherit one.
+    /// (`pkg/sfu/downtrack_fec.go:71-79`). Key by sender MID across temporary SDP refusals.
+    /// EncoderState checks the repair SSRC before restoring a sequence number.
     /// Move the loss window together with the encoder seed on every rebind.
-    fec_send_states: HashMap<u32, (crate::flexfec_tx::EncoderState, crate::flexfec_tx::LossAggregator)>,
+    fec_send_states: HashMap<Mid, (crate::flexfec_tx::EncoderState, crate::flexfec_tx::LossAggregator)>,
     /// A protected flow's reserved overhead moved, i.e. Go's pending `OnSubscriptionChanged`
     /// (`pkg/sfu/downtrack_fec.go:135-137`). Consumed by the drive that produced it.
     pub fec_alloc_due: bool,
@@ -926,10 +926,10 @@ impl Transport {
         }
         // Go: `bindFEC` closes whatever the previous binding left first, so its sequence state is
         // saved before the new encoder seeds from it (`pkg/sfu/downtrack_fec.go:31`).
-        self.close_fec_send(media);
+        self.close_fec_send(mid);
         // Go's `bindFEC` replaces the encoder but not `d.fecLoss`, so the aggregation window
         // continues where the previous binding left it (`pkg/sfu/downtrack.go:297`).
-        let (seed, loss) = self.fec_send_states.remove(&media)
+        let (seed, loss) = self.fec_send_states.remove(&mid)
             .map(|(state, loss)| (Some(state), loss))
             .unwrap_or_default();
         let flow = crate::fec_send_flow::FecSendFlow::new(
@@ -983,15 +983,24 @@ impl Transport {
         );
     }
 
-    /// Stop protecting a stream, saving the repair sequence state the next bind of the same media
-    /// SSRC seeds from and carrying its loss window over. Go closes the encoder and stores
-    /// `d.fecState` (`pkg/sfu/downtrack_fec.go:71-79`).
-    pub(crate) fn close_fec_send(&mut self, media: u32) {
+    /// A detached sender cannot resume, including when its last answer declined FEC.
+    pub(crate) fn retire_fec_send(&mut self, mid: Mid) {
+        self.close_fec_send(mid);
+        self.fec_send_states.remove(&mid);
+        self.fec_send_offers.remove(&mid);
+        self.fec_send_answered.remove(&mid);
+    }
+
+    /// Pause a binding without losing the downtrack's repair sequence and loss window.
+    pub(crate) fn close_fec_send(&mut self, mid: Mid) {
+        let Some(media) = self.fec_send_offers.get(&mid).map(|decl| decl.media) else {
+            return;
+        };
         let Some(mut flow) = self.fec_send.remove(&media) else {
             return;
         };
         let state = flow.close();
-        self.fec_send_states.insert(media, (state, flow.loss()));
+        self.fec_send_states.insert(mid, (state, flow.loss()));
         self.rtc.clear_fec_send_pair(media.into());
         // Nothing consumes this stream's reports any more: Go's aggregator goes with its down track.
         self.rtc.watch_fec_reports(media.into(), false);

@@ -648,6 +648,14 @@ fn loopback(protect: bool) -> Loopback {
             assert_eq!(t.rtc.fec_send_pair(decl.media.into()).is_some(), accept);
         }
     }
+    // Unlike a temporary answer downgrade, removing the downtrack ends
+    // the lifetime of its loss history and negotiated repair pair.
+    engine.remove_down(di, negotiated + Duration::from_secs(60));
+    let t = &engine.transports[&sub_tid];
+    assert!(!t.fec_send_offers.contains_key(&sub_mid));
+    assert!(!t.fec_send_answered.contains_key(&sub_mid));
+    assert!(!t.fec_send.contains_key(&decl.media));
+    assert!(t.rtc.fec_send_pair(decl.media.into()).is_none());
     out
 }
 

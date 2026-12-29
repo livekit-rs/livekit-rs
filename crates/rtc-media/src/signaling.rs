@@ -955,10 +955,10 @@ impl MediaEngine {
                     .fec_send_offers
                     .iter()
                     .filter(|(mid, old)| !fec_declared.iter().any(|(m, d)| m == *mid && d == *old))
-                    .map(|(mid, old)| (*mid, old.media))
+                    .map(|(mid, _)| *mid)
                     .collect();
-                for (mid, media) in retired {
-                    t.close_fec_send(media);
+                for mid in retired {
+                    t.close_fec_send(mid);
                     t.fec_send_offers.remove(&mid);
                     t.fec_send_answered.remove(&mid);
                 }
@@ -1373,7 +1373,7 @@ impl MediaEngine {
         let mut close = Vec::new();
         for (&mid, decl) in &t.fec_send_offers {
             if t.fec_send_answered.get(&mid) != Some(&decl.pt) {
-                close.push(decl.media);
+                close.push(mid);
             } else if !t.fec_send.contains_key(&decl.media)
                 && let Some(&di) = self.down_by_mid.get(&(tid, mid))
                 && self.downs.get(di).is_some_and(|d| d.bound_emitted)
@@ -1382,8 +1382,8 @@ impl MediaEngine {
                 rebind.push(di);
             }
         }
-        for media in close {
-            t.close_fec_send(media);
+        for mid in close {
+            t.close_fec_send(mid);
         }
         for di in rebind {
             self.bind_fec_send_track(di);
@@ -1706,6 +1706,9 @@ impl MediaEngine {
             stereo.then(|| sdp_munge::add_opus_sprop_stereo(sec))
         });
         for (mid, decl) in fec_declared {
+            if t.fec_send_offers.get(&mid).is_some_and(|old| *old != decl) {
+                t.close_fec_send(mid);
+            }
             t.fec_send_offers.insert(mid, decl);
         }
         let trickle_only =
@@ -2113,6 +2116,11 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
         };
+        // Retire before negotiation can replace the sender. Codec fallback
+        // detaches the old MID without calling remove_down.
+        if let Some(mid) = mid {
+            t.retire_fec_send(mid);
+        }
         t.pending_adds.retain(|x| *x != di);
         t.pending_single.retain(|x| *x != di);
         match (t.role(), mid) {
