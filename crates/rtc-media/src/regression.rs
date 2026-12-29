@@ -4409,15 +4409,24 @@ fn cooperative_fps_increase_waits_for_a_new_temporal_grant() {
 
 #[test]
 fn unmanaged_share_forwarding_follows_the_sampled_temporal_target() {
+    check_optimal_temporal_target(rtc_core::model::TrackSource::ScreenShare);
+}
+
+#[test]
+fn camera_forwarding_follows_the_sampled_temporal_target() {
+    check_optimal_temporal_target(rtc_core::model::TrackSource::Camera);
+}
+
+fn check_optimal_temporal_target(source: rtc_core::model::TrackSource) {
     let start = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(start);
     let ui = e.downs.get(di).unwrap().up;
     let up = e.ups.get_mut(ui).unwrap();
-    up.spec.source = rtc_core::model::TrackSource::ScreenShare;
+    up.spec.source = source;
     up.configure_bitrate_reports(Default::default());
-    assert!(up.unmanaged_screenshare());
+    assert_eq!(up.unmanaged_screenshare(), source == rtc_core::model::TrackSource::ScreenShare);
     let mut now = start;
-    for highest in [0, 2, 3] {
+    for (highest, target) in [(0, 0), (2, 2), (3, 3), (0, 3)] {
         let up = e.ups.get_mut(ui).unwrap();
         for temporal in 0..=highest {
             up.record_bitrate_bytes(0, temporal, 50_000, now);
@@ -4427,9 +4436,10 @@ fn unmanaged_share_forwarding_follows_the_sampled_temporal_target() {
         e.allocate_transport(tid, now);
         let d = e.downs.get(di).unwrap();
         assert!(d.allow_opportunistic_start);
-        assert_eq!(d.last_grant.temporal, highest as i32);
-        assert_eq!(d.forwarded_temporal_limit(e.ups.get(ui).unwrap()), highest as u8);
+        assert_eq!(d.last_grant.temporal, target);
+        assert_eq!(d.forwarded_temporal_limit(e.ups.get(ui).unwrap()), target as u8);
         assert_eq!(d.subscriber_temporal_limit, 3);
+        assert_eq!(d.last_requested_bps, (highest as u64 + 1) * 100_000);
     }
 }
 

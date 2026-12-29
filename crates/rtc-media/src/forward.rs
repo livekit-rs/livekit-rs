@@ -3107,6 +3107,12 @@ impl MediaEngine {
         } else {
             None
         };
+        let optimal_pass = !use_current && !hold && capacity.is_none();
+        if optimal_pass {
+            for track in tracks.iter_mut().filter(|track| !track.exempt) {
+                track.price_optimal_temporal();
+            }
+        }
         // Unmuting can leave the same invalid grant but change its reason
         // from muted to bandwidth-paused. AllocateOptimal also commits a new
         // bandwidth request even when the share stays on the same layer.
@@ -3328,7 +3334,7 @@ impl MediaEngine {
                 let temporal = plan.temporals[k];
                 // AllocateOptimal permits opportunistic spatial acquisition,
                 // but the temporal selector still follows the sampled target.
-                d.alloc_temporal_cap = if tracks[k].exempt && tracks[k].recovery.is_some() {
+                d.alloc_temporal_cap = if (tracks[k].exempt || optimal_pass) && tracks[k].recovery.is_some() {
                     temporal.max(0) as u8
                 } else if !hold && capacity.is_none()
                     || temporal >= tracks[k].max_temporal

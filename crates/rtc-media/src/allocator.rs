@@ -106,18 +106,12 @@ impl AllocTrack {
     /// ProvisionalAllocate skips unmeasured cells. BandwidthRequested can
     /// fall back to the last committed price only for a retained target.
     pub(crate) fn price_allocation(&mut self, retained: Option<(LayerGrant, u64)>) {
-        let Some(recovery) = self.recovery else {
+        if self.recovery.is_none() {
             return;
-        };
+        }
         self.bitrates = self.recovery_rates();
-        // Go AllocateOptimal keeps an unmanaged share at its highest seen
-        // temporal layer. A static screen may only have a base-layer price.
-        // Charge that rate at the target without changing the measured mask.
-        if self.exempt && retained.is_none() && self.cap().valid() {
-            self.max_temporal = self.max_temporal.min(recovery.width - 1);
-            let target = self.cap();
-            let price = optimal_at(&self.bitrates, target).1;
-            self.bitrates[target.spatial as usize][target.temporal as usize] = price;
+        if self.exempt && retained.is_none() {
+            self.price_optimal_temporal();
         }
         if let Some((grant, requested)) = retained
             && grant.valid()
@@ -125,6 +119,19 @@ impl AllocTrack {
         {
             self.bitrates[grant.spatial as usize][grant.temporal as usize] = requested;
         }
+    }
+
+    // AllocateOptimal targets the highest temporal layer seen, even when
+    // the selected spatial encoding currently sends only its base layer.
+    // Keep the measured mask intact for subsequent bandwidth probes.
+    pub(crate) fn price_optimal_temporal(&mut self) {
+        let Some(recovery) = self.recovery else { return };
+        if !self.cap().valid() {
+            return;
+        }
+        self.max_temporal = self.cap().temporal.min(recovery.width - 1);
+        let (selected, price) = optimal(self);
+        self.bitrates[selected.spatial as usize][self.max_temporal as usize] = price;
     }
 
     fn for_recovery(&self) -> Self {
