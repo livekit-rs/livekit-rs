@@ -810,7 +810,48 @@ async fn public_create_room_launches_the_v2_room_egress_in_the_egress_arm() {
         "a v1 request keeps the arm Go uses for it"
     );
 
-    for name in [v2_room, v1_room] {
+    // A cancelled creator releases only its own name, including for a waiter
+    // already registered before cancellation.
+    let creating = control.creations.enter("cancelled").await;
+    let mut waiting = Box::pin(control.creations.enter("cancelled"));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let independent = control.creations.enter("independent").await;
+    drop(creating);
+    drop(tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap());
+    drop(independent);
+    assert!(control.creations.0.lock().unwrap().is_empty());
+
+    // Both owner calls start before Redis has answered the first allocation.
+    // Only the winner may allocate. The follower must adopt its live SID,
+    // without validating another preset or issuing another recording RPC.
+    let concurrent = rtc_core::ids::new_sid("concurrent-egress-");
+    let first = control.create_owner(pb::CreateRoomRequest {
+        name: concurrent.clone(),
+        egress: Some(pb::RoomEgress {
+            room_egress: Some(v2_config.clone()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let follower = control.create_owner(pb::CreateRoomRequest {
+        name: concurrent.clone(),
+        room_preset: "must-not-be-evaluated".into(),
+        ..Default::default()
+    });
+    let (created, adopted) = tokio::join!(biased; first, follower);
+    let sid = created.unwrap().sid;
+    assert_eq!(adopted.unwrap().sid, sid);
+    assert_eq!(
+        launches
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.room_id == sid)
+            .count(),
+        1
+    );
+
+    for name in [v2_room, v1_room, concurrent] {
         control
             .delete_room(pb::DeleteRoomRequest { room: name })
             .await

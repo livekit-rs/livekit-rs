@@ -109,7 +109,48 @@ struct ShutdownRun {
     completion: tokio::sync::watch::Sender<Option<Result<(), RpcError>>>,
     _task: tokio::task::JoinHandle<()>,
 }
+// The distributed allocator releases its Redis lock before the local owner
+// is installed. Keep those two decisions together for concurrent requests on
+// this node, without holding Redis across actor initialization or worker RPCs.
+#[derive(Default)]
+struct OwnerCreations(std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>);
+
+struct OwnerCreation<'a>(&'a OwnerCreations, &'a str);
+
+impl OwnerCreations {
+    async fn enter<'a>(&'a self, name: &'a str) -> OwnerCreation<'a> {
+        loop {
+            let wait = {
+                let mut active = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(done) = active.get(name) {
+                    // Register before unlocking so completion cannot be missed.
+                    done.clone().notified_owned()
+                } else {
+                    active.insert(name.to_owned(), Arc::default());
+                    return OwnerCreation(self, name);
+                }
+            };
+            wait.await;
+        }
+    }
+}
+
+impl Drop for OwnerCreation<'_> {
+    fn drop(&mut self) {
+        let Self(creations, name) = self;
+        let done = creations
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(*name);
+        if let Some(done) = done {
+            done.notify_waiters();
+        }
+    }
+}
+
 pub struct RoomControl {
+    creations: OwnerCreations,
     startup_attached: std::sync::atomic::AtomicBool,
     registration_attempted: std::sync::atomic::AtomicBool,
     startup_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -314,6 +355,7 @@ impl RoomControl {
             bus,
             limits: config.limits,
             node_server: Mutex::new(None),
+            creations: OwnerCreations::default(),
             generations: Mutex::new(BTreeMap::new()),
             accepted: Arc::new(accepted::Accepted::default()),
             user_draining: std::sync::atomic::AtomicBool::new(false),
@@ -667,12 +709,14 @@ impl RoomControl {
         // fresh generation below allocates, and only a fresh allocation can start the
         // create-only RoomComposite.
         let name = request.name.clone();
+        let creating = self.creations.enter(&name).await;
         if let Some(lease) = self
             .state
             .manager
             .hold_live_room(&self.state.room_key(&name))
             .await
         {
+            drop(creating);
             self.ensure_generation(&name, &lease.snapshot().sid).await?;
             return Ok(convert::room_info_to_proto(&lease.current_snapshot().await));
         }
@@ -711,6 +755,7 @@ impl RoomControl {
             )
             .await
             .map_err(api)?;
+        drop(creating);
         self.ensure_generation(&shared.room.message.name, &lease.snapshot().sid)
             .await?;
         // Go RoomManager launches a composite only when this allocation created
