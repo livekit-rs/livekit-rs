@@ -278,7 +278,7 @@ impl MediaEngine {
                 let selection_availability = before_vp9_packet
                     .filter(|previous| d.current >= 0 && previous[d.current as usize])
                     .unwrap_or(available);
-                d.refresh_target(selection_availability, configured_layers);
+                d.refresh_source_target(selection_availability, configured_layers, up.svc);
                 if d.target < 0 {
                     continue;
                 }
@@ -326,7 +326,7 @@ impl MediaEngine {
                     !up.svc || !d.hold_for_downgrade(i32::from(s.spatial))
                 });
                 if selection_availability != available {
-                    d.refresh_target(available, configured_layers);
+                    d.refresh_source_target(available, configured_layers, up.svc);
                 }
                 let resuming = d.current < 0;
                 if selection.is_none() {

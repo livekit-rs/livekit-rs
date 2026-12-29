@@ -569,8 +569,19 @@ impl DownTrack {
         (self.reference_spatial, self.reference_reports)
     }
 
-    /// Recompute the target from availability. Returns true when it changed.
-    pub(crate) fn refresh_target(&mut self, available: [bool; 3], configured: [bool; 3]) -> bool {
+    #[cfg(test)]
+    fn refresh_target(&mut self, available: [bool; 3], configured: [bool; 3]) -> bool {
+        self.refresh_source_target(available, configured, false)
+    }
+
+    /// SVC selectors cannot overshoot. Once locked, treat a missing
+    /// in-range layer as a dry feed even if a higher layer is active.
+    pub(crate) fn refresh_source_target(
+        &mut self,
+        available: [bool; 3],
+        configured: [bool; 3],
+        svc: bool,
+    ) -> bool {
         let max = self.effective_max();
         if self.current < 0 {
             self.start_layers = std::array::from_fn(|i| available[i] && configured[i]);
@@ -582,7 +593,7 @@ impl DownTrack {
             if max >= 0
                 && (0..=self.alloc_cap.min(MAX_SPATIAL)).contains(&self.current)
                 && configured[self.current as usize]
-                && !(0..3).any(|i| configured[i] && available[i])
+                && !(0..3).any(|i| configured[i] && available[i] && (!svc || i as i32 <= max))
             {
                 self.current
             } else {
@@ -2557,6 +2568,19 @@ mod tests {
         assert!(d.refresh_target([false; 3], [true; 3]));
         assert_eq!(d.target, 0);
         assert!(d.wants_keyframe());
+    }
+
+    #[test]
+    fn svc_retains_current_when_only_higher_layers_are_active() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 0;
+        d.refresh_source_target([true; 3], [true; 3], true);
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: true });
+        assert!(!d.refresh_source_target([false, true, false], [true; 3], true));
+        assert_eq!(d.target, 0);
+        assert!(d.refresh_source_target([false, true, false], [true; 3], false));
+        assert_eq!(d.target, 1);
     }
 
     #[test]

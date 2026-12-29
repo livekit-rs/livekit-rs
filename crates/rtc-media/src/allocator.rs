@@ -146,6 +146,7 @@ pub(crate) fn warning_hold(
     requested: i32,
     available: [bool; 3],
     max_seen_temporal: Option<i32>,
+    allow_overshoot: bool,
 ) -> LayerGrant {
     if !cap.valid() {
         return LayerGrant::PAUSED;
@@ -154,7 +155,7 @@ pub(crate) fn warning_hold(
     let desired = (0..=cap.spatial)
         .rev()
         .find(|&s| available[s as usize])
-        .or_else(|| highest.map(|s| s as i32));
+        .or_else(|| highest.filter(|_| allow_overshoot).map(|s| s as i32));
     if current >= 0 && (desired.is_none() || (current == requested && desired == Some(current))) {
         return LayerGrant {
             spatial: current,
@@ -1618,17 +1619,33 @@ mod tests {
             temporal: 2,
         };
         let active = [false, true, true];
-        assert_eq!(warning_hold(cap, 2, 2, active, None), cap);
-        assert_eq!(warning_hold(cap, 2, 2, [false; 3], None), cap);
+        assert_eq!(warning_hold(cap, 2, 2, active, None, true), cap);
+        let base = LayerGrant {
+            spatial: 0,
+            temporal: 2,
+        };
+        let higher_only = [false, true, false];
+        assert_eq!(warning_hold(base, 0, 0, higher_only, Some(2), false), base);
+        assert_eq!(
+            warning_hold(base, 0, 0, higher_only, Some(2), true),
+            LayerGrant {
+                spatial: 1,
+                temporal: 0
+            }
+        );
+        assert_eq!(warning_hold(cap, 2, 2, [false; 3], None, true), cap);
         let low = LayerGrant {
             spatial: 1,
             temporal: 0,
         };
-        assert_eq!(warning_hold(cap, 1, 1, active, None), low);
-        assert_eq!(warning_hold(cap, -1, -1, active, None), low);
-        assert_eq!(warning_hold(cap, 2, 2, [false, true, false], None), low);
+        assert_eq!(warning_hold(cap, 1, 1, active, None, true), low);
+        assert_eq!(warning_hold(cap, -1, -1, active, None, true), low);
         assert_eq!(
-            warning_hold(LayerGrant::PAUSED, 2, 2, active, None),
+            warning_hold(cap, 2, 2, [false, true, false], None, true),
+            low
+        );
+        assert_eq!(
+            warning_hold(LayerGrant::PAUSED, 2, 2, active, None, true),
             LayerGrant::PAUSED
         );
     }

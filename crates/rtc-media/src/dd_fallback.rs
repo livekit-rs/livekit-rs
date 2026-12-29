@@ -438,7 +438,7 @@ impl MediaEngine {
                 let (Some(target), Some(mid)) = (d.transport, d.mid) else {
                     continue;
                 };
-                d.refresh_target(available, configured_layers);
+                d.refresh_source_target(available, configured_layers, up.svc);
                 if d.target < 0 {
                     continue;
                 }

@@ -446,7 +446,7 @@ impl MediaEngine {
         let mut want_pli = [false; 3];
         for &di in &up.subscribers {
             let Some(d) = downs.get_mut(di) else { continue };
-            d.refresh_target(available, configured_layers);
+            d.refresh_source_target(available, configured_layers, up.svc);
             if d.wants_keyframe() && downtrack_writable(d, transports) {
                 d.arm_layer_lock(now);
                 want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
@@ -595,7 +595,7 @@ impl MediaEngine {
         } = self;
         let Some(d) = downs.get_mut(di) else { return };
         let Some(up) = ups.get_mut(d.up) else { return };
-        let changed = d.refresh_target(up.available(now), up.configured_layers());
+        let changed = d.refresh_source_target(up.available(now), up.configured_layers(), up.svc);
         if changed
             && d.allocation_deficient
             && let (Some(tid), Some(mid)) = (d.transport, d.mid)
@@ -978,7 +978,7 @@ impl MediaEngine {
                 let (Some(out_tid), Some(mid)) = (d.transport, d.mid) else {
                     continue;
                 };
-                let target_changed = d.refresh_target(available, configured_layers);
+                let target_changed = d.refresh_source_target(available, configured_layers, up.svc);
                 let before = d.current;
                 let mut vp9_output = None;
                 let verdict = if let Some(picture) = &av1 {
@@ -2517,6 +2517,7 @@ impl MediaEngine {
                             d.target,
                             available,
                             u.max_seen_temporal,
+                            !u.svc,
                         )
                     };
                     // An unmeasured encoding has one whole-layer charge.
