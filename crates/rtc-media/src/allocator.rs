@@ -328,6 +328,7 @@ impl AllocationPlan {
             || track.exempt
             || track.recovery.is_none()
             || !self.grant(index).valid()
+            || track.cost(self.grant(index)) != 0
             || optimal(track).1 != 0
         {
             return false;
@@ -760,29 +761,12 @@ pub(crate) fn allocate_with_unmanaged_policy(
         return grants;
     }
 
-    // Tracks without any measurement inside the subscribed layer are not
-    // constrained: nothing in the ladder can be charged for them, which is the
-    // same pass Go takes when `brs` is empty below `maxLayer`.
+    // The provisional pass orders layers spatially first. A lower spatial
+    // row can still offer a temporal layer above the cap's temporal index,
+    // even when getOptimalBandwidthNeeded finds no measured cell.
     let mut managed: Vec<usize> = (0..tracks.len())
-        .filter(|&i| {
-            let t = &tracks[i];
-            !t.exempt
-                && t.max_spatial >= 0
-                && (0..=t.max_spatial.min(MAX_SPATIAL)).any(|spatial| {
-                    (0..=t.max_temporal.min(MAX_TEMPORAL))
-                        .any(|temporal| t.bitrates[spatial as usize][temporal as usize] > 0)
-                })
-        })
+        .filter(|&i| !tracks[i].exempt && tracks[i].cap().valid())
         .collect();
-    if managed.is_empty() {
-        return grants;
-    }
-    if remaining == 0 && allow_pause {
-        for &i in &managed {
-            grants[i] = LayerGrant::PAUSED;
-        }
-        return grants;
-    }
     // `TrackSorter` (streamallocator/track.go:217-230): priority, then the subscribed
     // spatial, then the subscribed temporal.
     managed.sort_by(|&a, &b| {
@@ -823,11 +807,13 @@ pub(crate) fn allocate_with_unmanaged_policy(
     }
 
     for &i in &managed {
-        // A managed track with no affordable cell has no layer to forward, which
-        // is Go's invalid `allocatedLayer` in `ProvisionalAllocateCommit`. With
-        // pause allowed that is the bandwidth pause; with it disabled the walk
-        // above always takes at least the first measured cell.
-        grants[i] = granted[i].unwrap_or(LayerGrant::PAUSED);
+        if let Some(layer) = granted[i] {
+            grants[i] = layer;
+        } else if tracks[i].cost(grants[i]) != 0 {
+            // An unfunded measured optimum is a bandwidth pause. With no
+            // optimum, leave the dry target for commit_dry_target to resolve.
+            grants[i] = LayerGrant::PAUSED;
+        }
     }
     grants
 }
@@ -1645,6 +1631,28 @@ mod tests {
             warning_hold(LayerGrant::PAUSED, 2, 2, active, None),
             LayerGrant::PAUSED
         );
+    }
+
+    #[test]
+    fn sparse_lower_spatial_grant_survives_dry_commit_at_a_temporal_cap() {
+        let mut camera = ladder(1, 1, [[0, 0, 300, 0], [0, 0, 400, 0], [0; 4]]);
+        camera.max_temporal = 0;
+        camera.recovery =
+            recovery_target(camera.cap(), Some(2), &camera.bitrates, [true, true, false]);
+        let lower = LayerGrant {
+            spatial: 0,
+            temporal: 2,
+        };
+        for (budget, expected, cost) in [
+            (100, LayerGrant::PAUSED, 0),
+            (300, lower, 300),
+            (500, lower, 300),
+        ] {
+            let mut result = plan(Some(budget), std::slice::from_ref(&camera), 0, true);
+            result.commit_dry_target(0, &camera, LayerGrant::PAUSED);
+            assert_eq!(result.grant(0), expected);
+            assert_eq!(result.video_bps, cost);
+        }
     }
 
     #[test]
