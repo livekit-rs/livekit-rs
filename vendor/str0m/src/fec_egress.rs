@@ -108,7 +108,9 @@ impl FecEgress {
     /// SSRC replaces the pair, so a rebinding moves the repair stream the way Go replaces the
     /// encoder when a downtrack rebinds (`pkg/sfu/downtrack.go:2559-2603`).
     pub fn declare(&mut self, pair: FecSendPair) {
-        if self.pair_for(pair.media).is_some_and(|old| old.repair != pair.repair) {
+        // Queued bytes already carry the encoder's PT and timing extension
+        // layout. A retained SSRC alone cannot make that layout reusable.
+        if self.pair_for(pair.media).is_some_and(|old| *old != pair) {
             self.clear(pair.media);
         }
         self.pairs.insert(pair.media, pair);
@@ -164,7 +166,13 @@ impl FecEgress {
 
     /// Queue repair packets, each a complete cleartext RTP packet, for the next polls.
     pub fn push_repairs(&mut self, repairs: Vec<Vec<u8>>) {
-        self.repairs.extend(repairs);
+        // An encoder can return its batch after the binding changed.
+        for wire in repairs {
+            let Some(ssrc) = wire_ssrc(&wire) else { continue };
+            if self.pair_by_repair(ssrc).is_some_and(|pair| *pair.payload_type == (wire[1] & 0x7f)) {
+                self.repairs.push_back(wire);
+            }
+        }
     }
 
     /// Whether a repair packet is waiting to be written.
@@ -434,12 +442,47 @@ mod tests {
         assert_eq!(e.ext_seq_for(repair, 0), 65_536);
         e.declare(pair(100, 200, 53));
         assert_eq!(e.ext_seq_for(repair, 1), 65_537);
-        e.push_repairs(vec![repair_on(200, 2)]);
+        let mut queued = repair_on(200, 2);
+        queued[1] = 53;
+        e.push_repairs(vec![queued]);
+        assert!(e.has_repair());
         e.declare(pair(100, 201, 53));
         assert!(!e.has_repair());
         assert_eq!(e.ext_seq_for(201u32.into(), 2), 2);
         e.declare(pair(100, 200, 119));
         assert_eq!(e.ext_seq_for(repair, 3), 65_539);
+    }
+
+    #[test]
+    fn rebinding_the_same_repair_ssrc_retires_old_payloads_and_extension_slots() {
+        let original = pair(100, 200, 119);
+        for changed in [
+            pair(100, 200, 53),
+            FecSendPair { twcc_ext_id: 5, ..original },
+        ] {
+            let mut e = FecEgress::default();
+            e.declare(original);
+            e.push_media(sample(100, 7), route("v"));
+            e.push_repairs(vec![repair_on(200, 3)]);
+            e.declare(original);
+            assert!(e.has_repair());
+            e.declare(changed);
+            assert!(!e.has_repair());
+            assert!(e.take().is_empty());
+            assert!(e.route_for(original.media).is_none());
+            assert_eq!(e.pair_for(original.media), Some(&changed));
+        }
+    }
+
+    #[test]
+    fn delayed_repair_must_match_the_live_payload_type() {
+        let mut e = FecEgress::default();
+        e.declare(pair(100, 200, 53));
+        let mut live = repair_on(200, 4);
+        live[1] = 0x80 | 53;
+        e.push_repairs(vec![repair_on(200, 3), repair_on(201, 3), live.clone()]);
+        assert_eq!(e.pop_repair(), Some(live));
+        assert!(!e.has_repair());
     }
 
     #[test]
@@ -453,10 +496,10 @@ mod tests {
         assert_eq!(taken[0].seq, 7);
         assert_eq!(taken[0].payload(), &[0xaa]);
         assert!(e.take().is_empty(), "a sample was handed out twice");
-        e.push_repairs(vec![vec![1], vec![2]]);
+        e.push_repairs(vec![repair_on(200, 1), repair_on(200, 2)]);
         assert!(e.has_repair());
-        assert_eq!(e.pop_repair(), Some(vec![1]));
-        assert_eq!(e.pop_repair(), Some(vec![2]));
+        assert_eq!(e.pop_repair(), Some(repair_on(200, 1)));
+        assert_eq!(e.pop_repair(), Some(repair_on(200, 2)));
         assert!(!e.has_repair());
     }
 
