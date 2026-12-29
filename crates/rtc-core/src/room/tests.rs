@@ -5247,8 +5247,8 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
         (640, 360)
     );
     assert_eq!(
-        updated.layers, track.layers,
-        "upstream updates matching codec layers, not deprecated flat layers"
+        updated.layers, updated.codecs[0].layers,
+        "legacy clients need the primary codec dimensions"
     );
     assert_eq!(updated.version, track.version);
     let effects = room.take_effects();

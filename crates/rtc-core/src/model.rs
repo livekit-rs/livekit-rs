@@ -903,6 +903,16 @@ impl TrackInfo {
         if self.kind != TrackKind::Video || sizes.len() > 3 {
             return false;
         }
+        let announced = self
+            .codecs
+            .iter()
+            .find(|c| c.mime_type.eq_ignore_ascii_case(mime))
+            .map(|c| &c.layers)
+            .filter(|layers| !layers.is_empty())
+            .unwrap_or(&self.layers);
+        if announced.len() > sizes.len() {
+            return false;
+        }
         let (mut width, mut height) = (0, 0);
         for &(w, h) in sizes {
             if w > width {
@@ -925,6 +935,12 @@ impl TrackInfo {
                     changed = true;
                 }
             }
+        }
+        if changed
+            && let Some(primary) = self.codecs.first()
+            && primary.mime_type.eq_ignore_ascii_case(mime)
+        {
+            self.layers.clone_from(&primary.layers);
         }
         changed
     }

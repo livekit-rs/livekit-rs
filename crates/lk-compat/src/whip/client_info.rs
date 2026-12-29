@@ -64,6 +64,12 @@ fn string_end(b: &[u8], mut i: usize) -> Result<usize, String> {
                             }
                         }
                     }
+                    c if c.is_ascii_graphic() => {
+                        return Err(format!(
+                            r"invalid escape sequence `\{}` in string",
+                            char::from(c)
+                        ));
+                    }
                     c => return Err(bad(c, "in string escape code")),
                 }
             }
@@ -410,7 +416,11 @@ pub fn decode(bytes: &[u8]) -> Result<ClientInfo, String> {
                     }
                     if list[0] != b'[' {
                         error.get_or_insert_with(|| {
-                            mismatch(list, "subscribedParticipantTrackNames", "[]string")
+                            mismatch(
+                                list,
+                                &format!("subscribedParticipantTrackNames.{name}"),
+                                "[]string",
+                            )
                         });
                         continue;
                     }
@@ -422,7 +432,11 @@ pub fn decode(bytes: &[u8]) -> Result<ClientInfo, String> {
                             tracks.push(unquote(item));
                         } else {
                             error.get_or_insert_with(|| {
-                                mismatch(item, "subscribedParticipantTrackNames", "string")
+                                format!(
+                                    "json: cannot unmarshal {} into .subscribedParticipantTrackNames.{name}.{} of type string",
+                                    kind(item),
+                                    tracks.len()
+                                )
                             });
                             tracks.push(String::new());
                         }
@@ -454,7 +468,7 @@ mod tests {
         assert!(decode(br#"{"subscribedParticipantTrackNames":{"p":["a"]},"subscribedParticipantTrackNames":null}"#).unwrap().subscribed.is_empty());
     }
     #[test]
-    #[ignore = "requires actual fixed Go1.26 ClientInfo decoder oracle"]
+    #[ignore = "requires ClientInfo decoder results from the server build toolchain"]
     fn actual_go_client_header_decoder_rows() {
         let cases: Vec<serde_json::Value> = serde_json::from_slice(
             &std::fs::read(std::env::var("WHIP_CLIENT_GO_CASES").expect("cases")).unwrap(),
