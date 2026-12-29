@@ -1361,7 +1361,7 @@ mod tests {
             let header = str0m::rtp::Vp8Descriptor::parse(bytes).unwrap();
             d.vp8_dd_payload(&bytes.into(), &header, true, false, false).unwrap()
         };
-        let first = [0x90, 0x70, 254, 0x3e, 0x55];
+        let first = [0x90, 0xf0, 7, 254, 0x3e, 0x55];
         assert_eq!(&*send(&mut down, &first), &first);
         down.reset_vp8_dd();
         let switched = send(&mut down, &[0x90, 0x70, 7, 0x25, 0x55]);

@@ -322,6 +322,10 @@ impl MediaEngine {
             if !configured || (!blank && parsed.is_none()) {
                 down.one_dd.disabled = true;
             }
+            // The forwarder chooses the payload munger before spatial filtering.
+            let vp8_header = vp8.as_ref().filter(|header| {
+                !down.one_dd.disabled && parsed.is_some() && down.one_dd.use_vp8_munger(header)
+            });
             let chosen = down.one_dd_spatial(spatial, key, now);
             if chosen != Some(spatial) || !configured_layers[spatial.clamp(0, 2) as usize] {
                 if down.wants_keyframe() {
@@ -394,8 +398,7 @@ impl MediaEngine {
             let previous_temporal = down.one_dd.current_temporal();
             let late = down.av1_packet_sequences.is_late(sequence);
             let mut rewritten = None;
-            let selected = if let (Some(header), Some(parsed)) = (&vp8, &parsed)
-                && !down.one_dd.disabled
+            let selected = if let (Some(header), Some(parsed)) = (vp8_header, &parsed)
             {
                 let layer = down.one_dd.select_temporal(
                     parsed,

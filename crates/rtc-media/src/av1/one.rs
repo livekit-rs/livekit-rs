@@ -45,6 +45,7 @@ pub(crate) struct OneSelector {
     pub source: Option<u64>,
     pub reference: Option<i32>,
     pub disabled: bool,
+    vp8_picture_ids: bool,
     temporal: u8,
     references: FrameHistory,
     decisions: FrameHistory,
@@ -55,6 +56,13 @@ pub(crate) struct OneSelector {
 }
 
 impl OneSelector {
+    // Go switches DDTemporal to the VP8 munger on the first PictureID.
+    // That choice survives RID changes and individual packets omitting I.
+    pub fn use_vp8_munger(&mut self, header: &str0m::rtp::Vp8Descriptor) -> bool {
+        self.vp8_picture_ids |= header.picture_id().is_some();
+        self.vp8_picture_ids
+    }
+
     // Select returns the layer used for this packet. At a downgrade
     // marker the allocator already needs the layer of the next frame.
     pub fn current_temporal(&self) -> Option<u8> {
@@ -229,6 +237,27 @@ mod tests {
 
     fn number(out: Option<OutPacketDescriptor>) -> Option<u16> {
         out.map(|dd| u16::from_be_bytes([dd.0[1], dd.0[2]]))
+    }
+
+    #[test]
+    fn vp8_dd_filters_by_frame_until_the_first_picture_id() {
+        let mut selector = OneSelector::default();
+        let stripped = str0m::rtp::Vp8Descriptor::parse(&[0x10, 0x55]).unwrap();
+        let numbered = str0m::rtp::Vp8Descriptor::parse(&[0x90, 0x80, 7, 0x55]).unwrap();
+        selector.start_source(1, 0);
+        // Go TestForwarderVP8DDTemporalFilterAfterGap: a gap cannot
+        // exempt a stripped VP8 frame above the subscriber's cap.
+        for (frame, tid) in [(0, 0), (2, 2), (3, 2), (4, 0), (5, 2)] {
+            let mut p = packet(frame, 0, 1);
+            p.descriptor.dependency.temporal = tid;
+            assert!(!selector.use_vp8_munger(&stripped));
+            assert_eq!(selector.select(&p, 0, frame == 0, false, true).is_some(), tid == 0);
+        }
+        assert!(selector.use_vp8_munger(&numbered));
+        selector.start_source(2, 1);
+        assert!(selector.use_vp8_munger(&stripped));
+        selector.restart_receiver();
+        assert!(!selector.use_vp8_munger(&stripped));
     }
 
     #[test]
