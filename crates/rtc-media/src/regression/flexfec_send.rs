@@ -1418,6 +1418,36 @@ fn a_single_pc_subscriber_gets_repairs_from_the_answer_it_declared() {
         assert_eq!(t.fec_send_answered.contains_key(&down_mid), enabled);
         assert_eq!(t.fec_send.contains_key(&decl.media), enabled);
     }
+
+    // The Go blank-frame pacer writes carry no FEC encoder, even while the
+    // subscribed sender is still bound and configured for HIGH protection.
+    let decl = engine.transports[&tid].fec_send_offers[&down_mid];
+    let close_at = negotiated + Duration::from_secs(2);
+    engine.handle_timeout(close_at);
+    packets.0.lock().unwrap().clear();
+    let before = engine.transports[&tid].fec_counters().packets_sent;
+    engine.handle_command(
+        MediaCommand::Unsubscribe {
+            subscriber,
+            track_sid: track,
+            disable_blank_video: false,
+        },
+        close_at,
+    );
+    let mut blank = 0;
+    let mut extra_repairs = 0;
+    for tick in 0..250 {
+        engine.handle_timeout(close_at + Duration::from_millis(tick));
+        for bytes in packets.0.lock().unwrap().drain(..) {
+            if let Some(header) = crate::flexfec_tx::RtpHeader::unmarshal(&bytes) {
+                blank += usize::from(header.ssrc == decl.media);
+                extra_repairs += usize::from(header.ssrc == decl.repair);
+            }
+        }
+    }
+    assert_eq!(blank, 6);
+    assert_eq!(extra_repairs, 0);
+    assert_eq!(engine.transports[&tid].fec_counters().packets_sent, before);
 }
 
 /// A media packet shaped like str0m's outbound write: one-byte extension block with the

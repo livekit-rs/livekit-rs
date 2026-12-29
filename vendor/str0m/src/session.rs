@@ -2297,11 +2297,17 @@ impl Session {
 
         let primary = header.ssrc == stream.ssrc() && !is_retransmission;
         let plain_size = buf.len();
-        // Go's pacer hands every primary media packet to the track's FlexFEC encoder after writing
-        // it, and the encoder protects the bytes that actually went out
-        // (`pkg/sfu/pacer/base.go:84-110`). A padding packet and a retransmission are excluded by
-        // the same `!p.IsRTX` condition, so the engine only ever sees the primary media stream.
-        if primary && !is_padding && self.fec_egress.protects(header.ssrc) {
+        // Go attaches an encoder only to forwarded media. Decoder flushes
+        // remain primary RTP for statistics but do not create repair groups.
+        if primary
+            && !is_padding
+            && self.fec_egress.protects(header.ssrc)
+            && header
+                .ext_vals
+                .user_values
+                .get::<crate::streams::DecoderFlush>()
+                .is_none()
+        {
             self.fec_egress.push_media(
                 crate::fec_egress::FecSendSample {
                     ssrc: header.ssrc,

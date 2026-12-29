@@ -300,7 +300,16 @@ pub struct RtpWrite {
 // with the RTP padding bit clear to fire OnTrack.
 struct StartupSilence;
 
+// Local metadata, never serialized as an RTP extension.
+pub(crate) struct DecoderFlush;
+
 impl RtpWrite {
+    /// Exclude decoder flush frames from FlexFEC without counting them as padding.
+    pub fn decoder_flush(mut self) -> Self {
+        self.ext_vals.user_values.set(DecoderFlush);
+        self
+    }
+
     /// Count a silent startup frame as padding without changing the wire header.
     pub fn startup_silence(mut self) -> Self {
         self.ext_vals.user_values.set(StartupSilence);

@@ -1715,6 +1715,7 @@ impl MediaEngine {
                 let seq = stream.next_seq_no();
                 stream.write_rtp(
                     str0m::rtp::RtpWrite::new(pt, seq, time, now, end)
+                        .decoder_flush()
                         .marker(true)
                         .nackable(false),
                 );
@@ -1747,7 +1748,7 @@ impl MediaEngine {
             if startup {
                 write.startup_silence()
             } else {
-                write
+                write.decoder_flush()
             }
         });
         if startup {
