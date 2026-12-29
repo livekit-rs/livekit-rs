@@ -2821,21 +2821,40 @@ impl MediaEngine {
             }
         };
         tracing::trace!(target_bps=?remote.interceptor_target(),inputs=?remote.interceptor_stats(),"actual Pion feedback owner inputs");
-        if changes.is_empty() {
-            return;
+        if !changes.is_empty() {
+            let stats = t.rtc.direct_api().remote_feedback_stats();
+            self.dispatch_estimates(tid, changes, &stats, at);
         }
-        let usage = feedback_video_usage(t, &self.downs, &self.ups, at);
-        let Some(remote) = &mut t.remote_feedback else { return };
-        let stats = t.rtc.direct_api().remote_feedback_stats();
-        let mut changed = false;
-        for estimate in changes {
-            if remote.interceptor_estimate_changed(estimate) {
-                t.estimate_bps = Some(estimate);
-                changed |= remote.estimate_with_usage(estimate, usage, &stats, &mut t.rtc, at);
+    }
+
+    // Go queues both REMB and Pion target changes as SignalEstimate. Preserve
+    // packet times inside the estimator, but observe each callback at dispatch.
+    pub(crate) fn dispatch_estimates(
+        &mut self,
+        tid: TransportId,
+        estimates: impl IntoIterator<Item = u64>,
+        stats: &[str0m::RemoteFeedbackStats],
+        event_time: Instant,
+    ) {
+        let Some(t) = self.transports.get_mut(&tid) else { return };
+        let mut reallocate_at = None;
+        for estimate in estimates {
+            let Some(remote) = &mut t.remote_feedback else { return };
+            if remote.mode() == rtc_core::config::FeedbackMode::InterceptorEstimate
+                && !remote.interceptor_estimate_changed(estimate)
+            {
+                continue;
+            }
+            let now = self.allocator_estimate_clock.map_or(event_time, |clock| clock());
+            let usage = feedback_video_usage(t, &self.downs, &self.ups, now);
+            let Some(remote) = &mut t.remote_feedback else { return };
+            t.estimate_bps = Some(estimate);
+            if remote.estimate_with_usage(estimate, usage, stats, &mut t.rtc, now) {
+                reallocate_at = Some(now);
             }
         }
-        if changed {
-            self.allocate_transport(tid, at);
+        if let Some(now) = reallocate_at {
+            self.allocate_transport(tid, now);
         }
     }
 
@@ -2854,16 +2873,7 @@ impl MediaEngine {
                 }
                 _ => return,
             };
-            // Go observes REMB when the allocator drains its event queue.
-            // Keep packet arrival time for the underlying RTP/RTCP processing.
-            let now = self.receiver_estimate_clock.map_or(now, |clock| clock());
-            let usage = feedback_video_usage(t, &self.downs, &self.ups, now);
-            let Some(remote) = &mut t.remote_feedback else { return };
-            t.estimate_bps = Some(estimate.as_u64());
-            let changed = remote.estimate_with_usage(estimate.as_u64(), usage, &stats, &mut t.rtc, now);
-            if changed {
-                self.allocate_transport(tid, now);
-            }
+            self.dispatch_estimates(tid, [estimate.as_u64()], &stats, now);
             return;
         }
         if !t.has_bwe {

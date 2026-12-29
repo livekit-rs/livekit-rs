@@ -178,7 +178,7 @@ impl std::ops::AddAssign for FecCounters {
 
 pub struct MediaEngine {
     pub(crate) cfg: MediaEngineConfig,
-    pub(crate) receiver_estimate_clock: Option<fn() -> Instant>,
+    pub(crate) allocator_estimate_clock: Option<fn() -> Instant>,
     pub(crate) audio_params: AudioLevelParams,
     crypto: Arc<CryptoProvider>,
     cert: DtlsCert,
@@ -236,10 +236,15 @@ impl MediaEngine {
         Ok(Self::with_cert(config, out, cert, now))
     }
 
-    /// Timestamp accepted REMB reports at dispatch when processing queued packets.
+    /// Configure dispatch timing for receiver estimates and send-side target changes.
+    pub fn with_receiver_estimate_clock(self, clock: fn() -> Instant) -> Self {
+        self.with_allocator_estimate_clock(clock)
+    }
+
+    /// Timestamp each accepted allocator estimate when draining queued packets.
     /// By default the engine uses the supplied event time for deterministic replay.
-    pub fn with_receiver_estimate_clock(mut self, clock: fn() -> Instant) -> Self {
-        self.receiver_estimate_clock = Some(clock);
+    pub fn with_allocator_estimate_clock(mut self, clock: fn() -> Instant) -> Self {
+        self.allocator_estimate_clock = Some(clock);
         self
     }
 
@@ -255,7 +260,7 @@ impl MediaEngine {
         let level_interval = audio_params.update_interval;
         MediaEngine {
             cfg: config,
-            receiver_estimate_clock: None,
+            allocator_estimate_clock: None,
             audio_params,
             crypto: Arc::new(rtc_crypto::provider()),
             cert,

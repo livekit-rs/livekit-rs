@@ -9581,6 +9581,23 @@ fn receiver_estimate_probe_report_reads_the_owner_that_requested_the_validation(
 }
 
 #[test]
+fn pion_target_changes_sample_dispatch_time_once_per_distinct_callback() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let now = Instant::now();
+    let mut e = engine(now).with_allocator_estimate_clock(|| {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        Instant::now()
+    });
+    e.cfg.rtc.congestion_control.use_send_side_bwe = false;
+    e.cfg.rtc.congestion_control.use_send_side_bwe_interceptor = true;
+    let tid = transport(&mut e, PcRole::Single, now);
+    e.dispatch_estimates(tid, [700_000, 700_000, 600_000], &[], now);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(e.transports[&tid].estimate_bps, Some(600_000));
+}
+
+#[test]
 fn pion_feedback_owner_generation_is_retired_on_transport_failure() {
     let now = Instant::now();
     let mut engine = engine(now);
