@@ -5526,6 +5526,82 @@ fn one_shot_answers_wait_for_the_current_stun_gather() {
 }
 
 #[test]
+fn one_shot_h26x_dimensions_follow_received_sps_before_subscription() {
+    use str0m::format::{Codec, CodecExtra};
+    use str0m::media::{Frequency, MediaData, MediaTime};
+    // Annex B SPS from the upstream codec size vectors, including HEVC escaping.
+    for (codec, sps, size) in [
+        (Codec::H264, "6742c0168c680a02f79601e1108d40", (640, 360)),
+        (
+            Codec::H265,
+            "420103016000000300b0000003000003003c0000a00a080c1f3e2033b914862e7e13d0bea1bd50feaa08f55413eaaa0af555417eaaaa0cf55554a6a02020207f080410",
+            (320, 180),
+        ),
+    ] {
+        let now = Instant::now();
+        let mut engine = engine(now);
+        let mime = crate::codecs::mime_of(codec);
+        engine.cfg.enabled_codecs.push(CodecSpec {
+            mime: mime.into(),
+            fmtp_line: String::new(),
+        });
+        let tid = transport(&mut engine, PcRole::Single, now);
+        engine.transports.get_mut(&tid).unwrap().spec.one_shot = true;
+        let mut peer = client(now);
+        let events = offer(&mut engine, &mut peer, tid, now, |api| {
+            api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        });
+        let mid = published_mid(&events);
+        let sid = TrackSid::from("TR_sps");
+        engine.bind_track(tid, &mid.to_string(), sid.clone(), now);
+        let params = *engine.transports[&tid]
+            .rtc
+            .codec_config()
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == codec)
+            .unwrap();
+        let mut bytes = vec![0, 0, 0, 1];
+        bytes.extend(
+            (0..sps.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&sps[i..i + 2], 16).unwrap()),
+        );
+        let frame = |data: Vec<u8>| MediaData {
+            mid,
+            rid: None,
+            pt: params.pt(),
+            params,
+            time: MediaTime::new(0, Frequency::NINETY_KHZ),
+            network_time: now,
+            seq_range: 1u64.into()..=1u64.into(),
+            contiguous: true,
+            data: data.into(),
+            ext_vals: Default::default(),
+            codec_extra: CodecExtra::None,
+            last_sender_info: None,
+            audio_start_of_talk_spurt: false,
+        };
+        engine.drain_events(&mut Vec::new());
+        for input in [bytes[..7].to_vec(), bytes.clone(), bytes] {
+            engine.on_media_data(tid, frame(input), now);
+        }
+        let mut events = Vec::new();
+        engine.drain_events(&mut events);
+        let observed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                MediaEvent::TrackVideoSizeChanged {
+                    track_sid, sizes, ..
+                } if track_sid == &sid => Some(sizes.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(observed, vec![vec![size]], "{mime}");
+    }
+}
+
+#[test]
 fn one_shot_vp8_dimensions_are_observed_from_the_actual_bound_native_media_frame_before_any_subscriber()
  {
     use str0m::format::{Codec, CodecExtra, Vp8CodecExtra};

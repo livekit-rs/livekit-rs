@@ -58,6 +58,206 @@ impl VideoDimensions {
         Some(self.available().to_vec())
     }
 }
+/// Both str0m H.26x depacketizers normalize single and aggregated NALs to
+/// Annex B. Parameter sets can arrive without an IDR in the same frame.
+pub(crate) fn h26x(mut frame: &[u8], hevc: bool) -> Option<(u32, u32)> {
+    const START: &[u8] = &[0, 0, 0, 1];
+    while let Some(nal) = frame.strip_prefix(START) {
+        let kind = if hevc {
+            (nal.first()? >> 1) & 63
+        } else {
+            nal.first()? & 31
+        };
+        let sps = if hevc { 33 } else { 7 };
+        // Parameter sets precede slices. Avoid scanning encoded pictures.
+        if (hevc && kind < 32) || (!hevc && (1..=5).contains(&kind)) {
+            return None;
+        }
+        let end = nal.windows(4).position(|w| w == START).unwrap_or(nal.len());
+        if kind == sps {
+            let header = if hevc { 2 } else { 1 };
+            let mut bits = SpsBits::new(nal.get(header..end)?);
+            return if hevc {
+                bits.hevc_size()
+            } else {
+                bits.avc_size()
+            };
+        }
+        frame = &nal[end..];
+    }
+    None
+}
+
+/// Parse only the SPS prefix needed for the conformance window.
+struct SpsBits<'a> {
+    input: std::slice::Iter<'a, u8>,
+    zeros: u8,
+    byte: u8,
+    left: u8,
+}
+
+impl<'a> SpsBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            input: data.iter(),
+            zeros: 0,
+            byte: 0,
+            left: 0,
+        }
+    }
+
+    fn read(&mut self, n: u8) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..n {
+            if self.left == 0 {
+                self.byte = *self.input.next()?;
+                if self.zeros >= 2 && self.byte == 3 {
+                    self.byte = *self.input.next()?;
+                    self.zeros = 0;
+                }
+                self.zeros = if self.byte == 0 {
+                    self.zeros.saturating_add(1)
+                } else {
+                    0
+                };
+                self.left = 8;
+            }
+            self.left -= 1;
+            value = (value << 1) | u32::from((self.byte >> self.left) & 1);
+        }
+        Some(value)
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut n = 0;
+        while self.read(1)? == 0 {
+            n += 1;
+            if n >= 32 {
+                return None;
+            }
+        }
+        Some(((1u32 << n) - 1) + self.read(n)?)
+    }
+
+    fn cropped(&mut self, mut w: u32, mut h: u32, chroma: u32, fields: u32) -> Option<(u32, u32)> {
+        if chroma > 3 {
+            return None;
+        }
+        if self.read(1)? != 0 {
+            let x = if matches!(chroma, 1 | 2) { 2 } else { 1 };
+            let y = if chroma == 1 { 2 } else { 1 };
+            let dx = self.ue()?.checked_add(self.ue()?)?.checked_mul(x)?;
+            let dy = self
+                .ue()?
+                .checked_add(self.ue()?)?
+                .checked_mul(y * fields)?;
+            w = w.checked_sub(dx)?;
+            h = h.checked_sub(dy)?;
+        }
+        (w > 0 && h > 0).then_some((w, h))
+    }
+
+    fn hevc_size(&mut self) -> Option<(u32, u32)> {
+        self.read(4)?;
+        let layers = self.read(3)?;
+        self.read(1)?;
+        // profile_tier_level, including optional sublayer profiles.
+        for _ in 0..3 {
+            self.read(32)?;
+        }
+        if layers > 0 {
+            let flags = self.read(16)?;
+            for i in 0..layers {
+                if flags & (0x8000 >> (2 * i)) != 0 {
+                    self.read(32)?;
+                    self.read(32)?;
+                    self.read(24)?;
+                }
+                if flags & (0x4000 >> (2 * i)) != 0 {
+                    self.read(8)?;
+                }
+            }
+        }
+        self.ue()?;
+        let chroma = self.ue()?;
+        if chroma == 3 {
+            self.read(1)?;
+        }
+        let w = self.ue()?;
+        let h = self.ue()?;
+        self.cropped(w, h, chroma, 1)
+    }
+
+    fn avc_size(&mut self) -> Option<(u32, u32)> {
+        let profile = self.read(8)?;
+        self.read(16)?;
+        self.ue()?;
+        let mut chroma = 1;
+        if matches!(
+            profile,
+            44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 244
+        ) {
+            chroma = self.ue()?;
+            if chroma == 3 {
+                self.read(1)?;
+            }
+            self.ue()?;
+            self.ue()?;
+            self.read(1)?;
+            if self.read(1)? != 0 {
+                for i in 0..if chroma == 3 { 12 } else { 8 } {
+                    if self.read(1)? == 0 {
+                        continue;
+                    }
+                    let mut scale = 8i64;
+                    for _ in 0..if i < 6 { 16 } else { 64 } {
+                        let code = i64::from(self.ue()?);
+                        let delta = if code & 1 == 0 {
+                            -code / 2
+                        } else {
+                            (code + 1) / 2
+                        };
+                        scale = (scale + delta).rem_euclid(256);
+                        if scale == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.ue()?;
+        match self.ue()? {
+            0 => {
+                self.ue()?;
+            }
+            1 => {
+                self.read(1)?;
+                self.ue()?;
+                self.ue()?;
+                let count = self.ue()?;
+                if count > 255 {
+                    return None;
+                }
+                for _ in 0..count {
+                    self.ue()?;
+                }
+            }
+            2 => {}
+            _ => return None,
+        }
+        self.ue()?;
+        self.read(1)?;
+        let w = self.ue()?.checked_add(1)?.checked_mul(16)?;
+        let rows = self.ue()?.checked_add(1)?;
+        let fields = 2 - self.read(1)?;
+        if fields == 2 {
+            self.read(1)?;
+        }
+        self.read(1)?;
+        self.cropped(w, rows.checked_mul(16 * fields)?, chroma, fields)
+    }
+}
+
 /// VP8 frame bytes after the native RTP depacketizer removed the descriptor.
 /// Exact ExtractVP8VideoSize start-code/14-bit formula; only genuine keyframes.
 pub(crate) fn vp8(keyframe: bool, frame: &[u8]) -> Option<(u32, u32)> {

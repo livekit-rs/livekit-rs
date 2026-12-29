@@ -892,6 +892,9 @@ impl MediaEngine {
                         .map(|size| vec![size])
                 } else if codec == str0m::format::Codec::Vp9 {
                     crate::video_dimensions::vp9(data.is_keyframe(), data.codec_extra)
+                } else if h26x {
+                    crate::video_dimensions::h26x(&data.data, codec == str0m::format::Codec::H265)
+                        .map(|size| vec![size])
                 } else {
                     None
                 };
