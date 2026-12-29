@@ -3447,6 +3447,26 @@ fn whole_request_proof(
 const SEND_SIDE_SSRC: u32 = 600;
 
 #[test]
+fn native_twcc_queued_report_uses_dispatch_time_but_keeps_packet_departure() {
+    let start = Instant::now() - Duration::from_secs(1);
+    let (engine, tid, _) = peer_stats_allocation_fixture(start);
+    let mut engine = engine.with_allocator_estimate_clock(Instant::now);
+    bind_replay_ssrc(&mut engine, tid);
+    let sent = start + Duration::from_millis(10);
+    engine.on_send_side_input(tid, send_side_sent(sent, 1));
+    let observed = |e: &MediaEngine| e.transports[&tid].send_side_observed.as_ref().unwrap().at;
+    assert_eq!(observed(&engine), sent);
+
+    let queued = start + Duration::from_millis(50);
+    let before = Instant::now();
+    engine.on_send_side_input(tid, send_side_report(queued, 1, 1000, &[250]));
+    assert!((before..=Instant::now()).contains(&observed(&engine)));
+    let stats = engine.transports[&tid].send_side.as_ref().unwrap().stats();
+    assert_eq!(stats.twcc_reports, 1);
+    assert_eq!(stats.twcc_unknown_ssrc, 0);
+}
+
+#[test]
 fn native_twcc_dispatch_retires_primary_and_repair_with_downtrack() {
     let now = Instant::now();
     let (mut engine, tid, di) = peer_stats_allocation_fixture(now);

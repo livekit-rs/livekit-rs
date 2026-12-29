@@ -2688,7 +2688,15 @@ impl MediaEngine {
 
     /// Production router for the vendor's send-side observation stream. The
     /// mode decides which consumer handles it.
-    pub(crate) fn on_send_side_input(&mut self, tid: TransportId, event: str0m::SendSideFeedback) {
+    pub(crate) fn on_send_side_input(&mut self, tid: TransportId, mut event: str0m::SendSideFeedback) {
+        // Go samples time inside HandleTWCCFeedback and Pion WriteRTCP after
+        // dequeue. Only retime the estimator's report copy. Sent packets
+        // already carry their serialization time and wire deltas stay intact.
+        if let str0m::SendSideFeedback::Report { at, .. } = &mut event
+            && let Some(clock) = self.allocator_estimate_clock
+        {
+            *at = clock();
+        }
         if self.cfg.rtc.congestion_control.effective_feedback_mode()
             == rtc_core::config::FeedbackMode::NativeSendSide
         {
