@@ -1341,10 +1341,14 @@ impl MediaEngine {
         // SubscribedTrack.Bound uses the latest video settings, including a
         // request still in debounce. Adaptive clients need a visible first
         // frame to trigger their next viewport update.
-        let mut refresh = d.is_video() && d.apply_pending_settings();
-        if d.is_video() && d.spec.adaptive_stream && d.settings.disabled {
-            d.settings.disabled = false;
-            refresh = true;
+        // Rates and dimensions may have arrived since subscription.
+        // Go Bound reapplies every video setting, even without a pending edit.
+        let refresh = d.is_video();
+        if refresh {
+            d.apply_pending_settings();
+            if d.spec.adaptive_stream {
+                d.settings.disabled = false;
+            }
         }
         d.bound_emitted = true;
         let up = d.up;

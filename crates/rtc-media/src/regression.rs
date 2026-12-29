@@ -3882,6 +3882,44 @@ fn peer_stats_native_cut_with_clean_stats_still_applies_allocation_immediately()
     congested_commit_drives_the_paired_allocator_tracks(false);
 }
 
+fn measured_fps_limit(engine: &mut MediaEngine, di: usize) {
+    let d = engine.downs.get_mut(di).unwrap();
+    d.settings.fps = 15;
+    let up = engine.ups.get_mut(d.up).unwrap();
+    assert_eq!(d.subscriber_temporal_limit(up), 3);
+    // T0/T1/T2 yield 7.5/15/30 fps after the initial settings were applied.
+    for frame in 0u16..120 {
+        let temporal = [0, 2, 1, 2][frame as usize % 4];
+        up.source_rates.observe_vp9_test_source(0, frame, temporal, u32::from(frame) * 3000);
+    }
+    assert_eq!(up.svc_temporal_cap_for_spatial(d.max_spatial, 15), 1);
+}
+
+#[test]
+fn video_bind_recomputes_fps_limit_after_source_measurements_arrive() {
+    video_bind_with_settings(Instant::now(), false, measured_fps_limit, |engine, di| {
+        assert_eq!(engine.downs.get(di).unwrap().subscriber_temporal_limit, 1);
+    });
+}
+
+#[test]
+fn returning_to_original_fps_limit_during_debounce_recomputes_the_layer() {
+    let now = Instant::now();
+    let (mut engine, _, di, _, _) = peer_stats_connected_fixture(now);
+    measured_fps_limit(&mut engine, di);
+    let down = engine.downs.get_mut(di).unwrap();
+    let original = down.settings.clone();
+    let mut changed = original.clone();
+    changed.fps = 30;
+    assert!(!down.update_settings(changed, now));
+    assert!(!down.update_settings(original, now));
+    let due = down.settings_deadline().unwrap();
+    engine.down_timers(due);
+    let down = engine.downs.get(di).unwrap();
+    assert_eq!(down.subscriber_temporal_limit, 1);
+    assert_eq!(down.forwarded_temporal_limit(engine.ups.get(down.up).unwrap()), 1);
+}
+
 #[test]
 fn packet_keeps_subscriber_fps_limit_until_layer_refresh() {
     let (mut engine, _, di, _, _) = peer_stats_connected_fixture(Instant::now());

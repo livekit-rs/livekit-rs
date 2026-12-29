@@ -514,9 +514,8 @@ impl DownTrack {
         let Some((settings, _)) = self.pending_settings.take() else {
             return false;
         };
-        if settings == self.settings {
-            return false;
-        }
+        // update_settings already discards duplicate requests. In an A-B-A
+        // burst the final A still needs a fresh FPS and dimension lookup.
         self.settings = settings;
         true
     }
