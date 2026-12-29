@@ -51,7 +51,7 @@ fn allocator_interval(deficient: bool) -> std::time::Duration {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AllocationPass<'a> {
-    Downgrade(&'a HashMap<usize, allocator::LayerGrant>),
+    Cooperative(&'a HashMap<usize, allocator::LayerGrant>),
     Rebuild,
     Retain,
     CatchUp,
@@ -2122,9 +2122,13 @@ impl MediaEngine {
                 // None means at least one track needs a fresh allocation.
                 let changes = changed.entry(tid).or_insert_with(|| Some(HashMap::new()));
                 if d.sub_muted || d.pub_muted || up.unmanaged_screenshare()
-                    || needed == 0 || !grant.valid()
+                    || needed == 0
                 {
                     *changes = None;
+                } else if !grant.valid() {
+                    if let Some(list) = changes {
+                        list.insert(di, allocator::LayerGrant::PAUSED);
+                    }
                 } else if grant.above(highest) {
                     if let Some(list) = changes {
                         list.insert(di, highest);
@@ -2157,7 +2161,7 @@ impl MediaEngine {
                     if list.is_empty() {
                         AllocationPass::Retain
                     } else {
-                        AllocationPass::Downgrade(list)
+                        AllocationPass::Cooperative(list)
                     }
                 }
                 _ => AllocationPass::Rebuild,
@@ -2661,9 +2665,10 @@ impl MediaEngine {
         pass: AllocationPass<'_>,
     ) {
         let retain_grants = pass == AllocationPass::Retain;
-        let catch_up = matches!(pass, AllocationPass::CatchUp | AllocationPass::Downgrade(_));
+        let catch_up = pass == AllocationPass::CatchUp
+            || matches!(pass, AllocationPass::Cooperative(changes) if changes.values().any(|g| g.valid()));
         let media_probe = pass == AllocationPass::MediaProbe;
-        let use_current = retain_grants || catch_up || media_probe;
+        let use_current = !matches!(pass, AllocationPass::Rebuild);
         let disable_unmanaged_estimation = self
             .cfg
             .rtc
@@ -2735,7 +2740,7 @@ impl MediaEngine {
                 bwe.congestion_state() == crate::send_side_bwe::CongestionState::EarlyWarning
             });
         let mut fixed_grants = Vec::new();
-        let tracks: Vec<AllocTrack> = video
+        let mut tracks: Vec<AllocTrack> = video
             .iter()
             .filter_map(|&di| {
                 let d = downs.get(di)?;
@@ -2761,7 +2766,7 @@ impl MediaEngine {
                     // Go allocateTrack commits the down move before boosting peers.
                     // A lower layer can cost more after a rate change, so price
                     // the resulting grants before calculating spare capacity.
-                    let grant = if let AllocationPass::Downgrade(changes) = pass {
+                    let grant = if let AllocationPass::Cooperative(changes) = pass {
                         changes.get(&di).copied().unwrap_or(d.last_grant)
                     } else if use_current {
                         d.last_grant
@@ -2910,6 +2915,7 @@ impl MediaEngine {
         } else {
             None
         };
+        let mut released = Vec::new();
         let committed_deficit = |index: usize, grant| {
             let down = downs.get(*video.get(index)?)?;
             (use_current && grant == down.last_grant).then_some(down.allocation_deficient)
@@ -2917,6 +2923,45 @@ impl MediaEngine {
         if catch_up && let Some(budget) = t.recovery_capacity() {
             allocator::catch_up_with_state(&tracks, &mut fixed_grants, budget, committed_deficit);
         }
+        if let AllocationPass::Cooperative(changes) = pass
+            && let Some(budget) = t.recovery_capacity()
+        {
+            for (index, di) in video.iter().enumerate() {
+                if changes.get(di).is_some_and(|g| !g.valid()) && !fixed_grants[index].valid() {
+                    allocator::cooperative_resume(
+                        &tracks, &mut fixed_grants, index, budget, t.spec.allow_pause,
+                    );
+                }
+            }
+        }
+        // A dry donor returns its reservation but keeps the locked layer
+        // for opportunistic forwarding when the source starts sending again.
+        if matches!(pass, AllocationPass::Cooperative(_)) {
+            for (index, (&di, grant)) in video.iter().zip(&mut fixed_grants).enumerate() {
+                if grant.valid() {
+                    continue;
+                }
+                let Some(d) = downs.get(di) else { continue };
+                if !d.last_grant.valid() || tracks[index].exempt {
+                    continue;
+                }
+                tracks[index].bitrates = tracks[index].recovery_rates();
+                released.push(index);
+                if let Some(up) = ups.get(d.up) {
+                    let current = d.current_layer(up);
+                    if current.valid() && current.spatial <= tracks[index].max_spatial {
+                        *grant = current;
+                    }
+                }
+            }
+        }
+        let committed_deficit = |index, grant| {
+            if released.contains(&index) {
+                None
+            } else {
+                committed_deficit(index, grant)
+            }
+        };
         let mut plan = if use_current || hold {
             allocator::plan_for_grants(capacity, &tracks, audio_count, &fixed_grants)
         } else {
@@ -3035,7 +3080,7 @@ impl MediaEngine {
         if !retain_grants && tracks.len() == video.len() && !tracks.is_empty() {
             for (k, &di) in video.iter().enumerate() {
                 let Some(d) = downs.get_mut(di) else { continue };
-                let dry = !use_current && !hold && capacity.is_some()
+                let dry = released.contains(&k) || !use_current && !hold && capacity.is_some()
                     && ups.get(d.up).is_some_and(|up| {
                         plan.commit_dry_target(k, &tracks[k], d.current_layer(up))
                     });
@@ -3055,7 +3100,7 @@ impl MediaEngine {
                 // Go AllocateNextHigher updates lastAllocation only on a
                 // successful transition. Live rates still price the whole
                 // plan, but cannot replace an untouched track's fallback.
-                if use_current && grant == d.last_grant {
+                if use_current && !dry && grant == d.last_grant {
                     continue;
                 }
                 d.last_grant = grant;

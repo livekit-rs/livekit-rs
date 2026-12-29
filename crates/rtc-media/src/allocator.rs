@@ -577,6 +577,105 @@ pub(crate) struct ProbeCandidate {
     pub delta: i64,
 }
 
+// Forwarder.ProvisionalAllocateGetBestWeightedTransition. A spatial
+// switch costs a keyframe, so prefer temporal steps for comparable savings.
+fn weighted_offer(track: &AllocTrack, from: LayerGrant) -> Option<(LayerGrant, u64)> {
+    let rates = track.recovery_rates();
+    let cap = track.cap();
+    let price = track.cost(from);
+    let highest = (0..=cap.temporal).rev().find(|&t| {
+        (0..=cap.spatial).any(|s| rates[s as usize][t as usize] != 0)
+    });
+    let Some(highest) = highest else {
+        return (price > 0).then_some((LayerGrant::PAUSED, price));
+    };
+    let mut best = None;
+    let mut rank = (0.0_f32, 0_u64);
+    for spatial in 0..=from.spatial {
+        for temporal in 0..=from.temporal {
+            let layer = LayerGrant { spatial, temporal };
+            if layer == from {
+                continue;
+            }
+            let saving = price.saturating_sub(rates[spatial as usize][temporal as usize]);
+            let switch = if spatial != from.spatial { 10 } else { 0 };
+            let cost = switch + (highest + 1) * (from.spatial - spatial)
+                + from.temporal - temporal;
+            let value = (saving as f32 / cost as f32, saving);
+            if value > rank {
+                rank = value;
+                best = Some((layer, saving));
+            }
+        }
+    }
+    best
+}
+
+/// Resume one paused track without rebuilding unrelated subscriptions.
+pub(crate) fn cooperative_resume(
+    tracks: &[AllocTrack],
+    grants: &mut [LayerGrant],
+    index: usize,
+    capacity: u64,
+    allow_pause: bool,
+) {
+    let track = tracks[index].for_recovery();
+    let cap = track.cap();
+    let Some(base) = next_boost_layer(&track.bitrates, LayerGrant::PAUSED, cap) else {
+        return;
+    };
+    let spare = capacity.saturating_sub(AllocationPlan::video_cost(tracks, grants));
+    if spare > 0 {
+        // ProvisionalAllocate credits the previous provisional layer at each step.
+        let mut best = LayerGrant::PAUSED;
+        for spatial in 0..=cap.spatial {
+            for temporal in 0..=MAX_TEMPORAL {
+                let layer = LayerGrant { spatial, temporal };
+                let rate = track.cost(layer);
+                if layer.affordable(cap) && rate > 0
+                    && rate <= spare.saturating_add(track.cost(best))
+                {
+                    best = layer;
+                }
+            }
+        }
+        if best.valid() {
+            grants[index] = best;
+            return;
+        }
+    }
+
+    let mut peers: Vec<_> = (0..tracks.len())
+        .filter(|&i| i != index && !tracks[i].exempt && grants[i].valid())
+        .collect();
+    peers.sort_by(|&a, &b| {
+        tracks[a].priority.cmp(&tracks[b].priority).then_with(|| {
+            recovery_distance(&tracks[a], grants[a])
+                .total_cmp(&recovery_distance(&tracks[b], grants[b]))
+        })
+    });
+    // Go asks donors for the full transition delta. An incomplete set of
+    // offers must never degrade a peer, even when pausing is disabled.
+    let mut offers = Vec::new();
+    let mut acquired = 0_u64;
+    for i in peers {
+        if let Some((layer, saving)) = weighted_offer(&tracks[i], grants[i]) {
+            offers.push((i, layer));
+            acquired = acquired.saturating_add(saving);
+            if acquired >= track.cost(base) {
+                for (peer, grant) in offers {
+                    grants[peer] = grant;
+                }
+                grants[index] = base;
+                return;
+            }
+        }
+    }
+    if !allow_pause {
+        grants[index] = base;
+    }
+}
+
 #[cfg(test)]
 fn catch_up(tracks: &[AllocTrack], grants: &mut [LayerGrant], capacity: u64) {
     catch_up_with_state(tracks, grants, capacity, |_, _| None);

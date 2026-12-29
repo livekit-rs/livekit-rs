@@ -4235,6 +4235,48 @@ fn check_paused_media_probe(hide: bool) {
 }
 
 #[test]
+fn cooperative_resume_commits_peer_offers_only_when_sufficient() {
+    for (requested, expected) in [(500_000, (-1, 2)), (300_000, (0, 0))] {
+        let now = Instant::now();
+        let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);
+        let b = add_managed_track(&mut e, &mut peer, tid, now, "TR_donor".into(), 600_000);
+        let first = now + Duration::from_secs(1);
+        for di in [a, b] {
+            let up = e.ups.get_mut(e.downs.get(di).unwrap().up).unwrap();
+            up.configure_bitrate_reports(Default::default());
+            if di == a {
+                up.record_bitrate_bytes(0, 0, 112_500, now);
+                up.record_bitrate_bytes(0, 1, 25_000, now);
+            } else {
+                for temporal in 0..3 {
+                    up.record_bitrate_bytes(0, temporal, 25_000, now);
+                }
+            }
+            up.advance_bitrate_reports(first);
+            if di == a {
+                up.record_bitrate_bytes(0, 0, requested / 8, first);
+            } else {
+                for temporal in 0..3 {
+                    up.record_bitrate_bytes(0, temporal, 25_000, first);
+                }
+            }
+        }
+        let t = e.transports.get_mut(&tid).unwrap();
+        t.spec.allow_pause = true;
+        t.allocator_deficient = true;
+        t.committed_channel_capacity_bps = 600_000;
+        e.allocate_transport(tid, first);
+        let grants = |e: &MediaEngine| {
+            (e.downs.get(a).unwrap().last_grant.temporal,
+             e.downs.get(b).unwrap().last_grant.temporal)
+        };
+        assert_eq!(grants(&e), (-1, 2));
+        e.bitrate_report_timers(first + Duration::from_secs(1));
+        assert_eq!(grants(&e), expected);
+    }
+}
+
+#[test]
 fn cooperative_downgrade_only_spends_real_headroom_on_other_tracks() {
     for (new_base, peer_temporal) in [(500_000, 1), (200_000, 2)] {
         let now = Instant::now();
