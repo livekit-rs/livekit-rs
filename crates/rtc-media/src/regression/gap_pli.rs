@@ -218,3 +218,34 @@ fn restart_requires_new_media_before_readvertising_a_simulcast_layer() {
     up.observe_layer_frame(1, true, 3000, next);
     assert!(up.layer_available(1, next));
 }
+
+#[test]
+fn track_info_can_lower_expectation_but_restart_restores_the_codec_ceiling() {
+    use rtc_core::model::{TrackCodec, VideoQuality};
+    let now = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+    let ui = engine.downs.get(di).unwrap().up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    let mut spec = up.spec.clone();
+    let mut low = up.layers[0].clone();
+    low.quality = VideoQuality::Low;
+    let mut high = low.clone();
+    high.quality = VideoQuality::High;
+    spec.codecs = vec![TrackCodec {
+        mime_type: up.mime.clone(),
+        layers: vec![low.clone()],
+        ..Default::default()
+    }];
+    spec.layers = vec![low.clone(), high.clone()];
+    up.set_expected_at(2, now);
+    up.update_spec(spec.clone(), now);
+    assert_eq!(up.max_expected_spatial(), 0);
+    spec.codecs[0].layers.push(high);
+    up.update_spec(spec, now);
+    assert_eq!(up.max_expected_spatial(), 0);
+    up.set_expected_at(-1, now);
+    let restart = now + Duration::from_secs(1);
+    up.detected_source_restart(&engine.audio_params, restart);
+    assert_eq!(up.max_expected_spatial(), 1);
+    assert_eq!(up.available(restart), [false; 3]);
+}

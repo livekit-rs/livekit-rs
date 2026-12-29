@@ -305,6 +305,7 @@ impl UpTrack {
             ));
         }
         t.rebuild_layers(now);
+        t.refresh_expected_from_layers(true);
         t.scorer.set_muted(t.muted, now);
         t
     }
@@ -391,6 +392,24 @@ impl UpTrack {
         self.remember_receiver_layers();
     }
 
+    // StreamTrackerManager.maxExpectedLayerFromTrackInfoLocked. Use the
+    // receiver's normalized spatial indices, including sparse quality sets.
+    // Metadata alone must not raise a live dynacast limit.
+    fn refresh_expected_from_layers(&mut self, fresh_receiver: bool) {
+        if self.kind != TrackKind::Video {
+            return;
+        }
+        let ceiling = self.layers
+            .iter()
+            .map(|layer| layer.spatial_layer)
+            .max()
+            .unwrap_or(layers::INVALID_SPATIAL)
+            .clamp(layers::INVALID_SPATIAL, layers::MAX_SPATIAL);
+        if fresh_receiver || ceiling < self.max_expected {
+            self.max_expected = ceiling;
+        }
+    }
+
     fn remember_receiver_layers(&mut self) {
         if !self.sdp_rids.is_empty() {
             self.receiver_layers
@@ -431,6 +450,7 @@ impl UpTrack {
             // ReceiverBase.restartInternal removes every layer tracker. Keep
             // StreamRx cumulative counts so idle RIDs cannot replay old traffic.
             self.reset_stream_trackers();
+            self.refresh_expected_from_layers(true);
             self.tracker_polled_at = None;
             self.layer_change_at = Some(now);
         }
@@ -486,6 +506,7 @@ impl UpTrack {
     pub(crate) fn update_spec(&mut self, spec: PublishedTrackSpec, now: Instant) {
         self.spec = spec;
         self.rebuild_layers(now);
+        self.refresh_expected_from_layers(false);
     }
 
     fn reset_video_source(&mut self) {
@@ -544,6 +565,9 @@ impl UpTrack {
         self.stopped_reported = false;
         self.set_mime(mime, now);
         self.update_spec(spec, now);
+        if new_receiver {
+            self.refresh_expected_from_layers(true);
+        }
     }
 
     /// Record the RFC 2198 block an inbound RED packet carried, keyed by its RTP
@@ -2324,6 +2348,9 @@ mod svc_tests {
         assert_eq!(up.publisher_distance(now), 0.0);
         up.sdp_rids = vec!["q".into(), "h".into(), "f".into()];
         up.rebuild_layers(now);
+        // Adding RIDs alone does not request higher quality.
+        assert_eq!(up.max_expected_spatial(), 0);
+        up.set_expected_at(2, now);
         up.max_seen_temporal = Some(2);
         up.observe_frame(0, None, now);
         up.stats[2].bitrate_bps_t = [100, 200, 300, 0];
