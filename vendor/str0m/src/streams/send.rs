@@ -44,6 +44,8 @@ pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
 /// The budget never holds less than one full packet.
 /// LiveKit Go: `pkg/sfu/rtxbudget.go:38` (`minRTXBurstBytes`).
 const MIN_RTX_BURST_BYTES: usize = 1500;
+/// LiveKit DownTrack.postRetransmitPackets counts sequence numbers, not RTCP entries.
+const MAX_PENDING_NACKS: usize = 5000;
 
 /// A token bucket that caps the bytes one stream retransmits in response to NACKs.
 ///
@@ -205,6 +207,8 @@ pub struct StreamTx {
     remote_feedback: Option<crate::remote_feedback::RemoteFeedbackMeter>,
     remote_feedback_rtt: Duration,
     remote_feedback_generation: u64,
+    /// Raw requests waiting for the next retransmission batch.
+    pending_nacks: VecDeque<SeqNo>,
     /// Scheduled resends due to NACK or spurious padding.
     resends: VecDeque<Resend>,
 
@@ -428,6 +432,7 @@ impl StreamTx {
             send_queue: SendQueue::new(),
             queue_info: None,
             unpaced: None,
+            pending_nacks: VecDeque::new(),
             resends: VecDeque::new(),
             remote_feedback: None,
             remote_feedback_rtt: Duration::from_millis(70),
@@ -642,6 +647,17 @@ impl StreamTx {
     /// a ratio of *packet counts* and clears the whole queue when exceeded.
     pub fn set_rtx_budget(&mut self, max_ratio: f64, burst_bytes: usize) {
         self.rtx_budget = RtxBudget::new(max_ratio, burst_bytes);
+        self.order_repairs();
+    }
+
+    fn order_repairs(&mut self) {
+        // Go sorts a budgeted batch once, newest extended sequence first.
+        // Without a budget, preserve the receiver's request order.
+        if self.rtx_budget.is_some() && self.resends.len() > 1 {
+            self.resends
+                .make_contiguous()
+                .sort_unstable_by_key(|r| std::cmp::Reverse(r.seq_no));
+        }
     }
 
     /// Whether this stream currently caps retransmissions at all.
@@ -867,6 +883,7 @@ impl StreamTx {
         probe_original: Option<SeqNo>,
         remote_rtx: Option<&[Pt]>,
     ) -> Option<PacketReceipt> {
+        self.prepare_nacks(now);
         let independent_padding = padding_on_primary.is_some();
         let (primary_padding, full_probe) = padding_on_primary.unwrap_or_default();
         // Polling returns a packet borrowing this stream. Copy the policy
@@ -1282,26 +1299,8 @@ impl StreamTx {
             }
         }
 
-        let budgeted = self.rtx_budget.is_some();
         let seq_no = loop {
-            // With a budget in play the batch runs newest first: the oldest retransmissions are the least
-            // likely to still reach the receiver's jitter buffer (Go sorts the same batch by descending
-            // sequence number for that reason).
-            let take = if budgeted {
-                self.resends
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, r)| r.seq_no)
-                    .map(|(i, _)| i)
-            } else {
-                (!self.resends.is_empty()).then_some(0)
-            };
-
-            let Some(take) = take else {
-                return None;
-            };
-
-            let resend = self.resends.remove(take).expect("index from the same deque");
+            let resend = self.resends.pop_front()?;
 
             let Some(pkt) = self.rtx_cache.get_cached_packet_by_seq_no(resend.seq_no) else {
                 // The seq_no could simply be too old to exist in the buffer, in which
@@ -1525,8 +1524,7 @@ impl StreamTx {
                         .map(|entry| 1 + entry.blp.count_ones() as u64)
                         .sum(),
                 );
-                let entries = list.into_iter();
-                self.handle_nack(entries, now);
+                self.enqueue_nacks(list.into_iter());
             }
             Pli(_) => {
                 self.stats.increase_plis();
@@ -1564,21 +1562,40 @@ impl StreamTx {
         self.nack_throttled
     }
 
-    pub(crate) fn handle_nack(
-        &mut self,
-        entries: impl Iterator<Item = NackEntry>,
-        now: Instant,
-    ) -> Option<()> {
+    #[cfg(test)]
+    fn handle_nack(&mut self, entries: impl Iterator<Item = NackEntry>, now: Instant) {
+        self.enqueue_nacks(entries);
+        self.prepare_nacks(now);
+    }
+
+    fn enqueue_nacks(&mut self, entries: impl Iterator<Item = NackEntry>) {
         if self.nack_throttled {
-            return Some(());
+            return;
         }
         // Turning NackEntry into SeqNo we need to know a SeqNo "close by" to lengthen the 16 bit
         // sequence number into the 64 bit we have in SeqNo.
-        let seq_no = self.rtx_cache.last_cached_seq_no()?;
-        let iter = entries.flat_map(|n| n.into_iter(seq_no));
+        let Some(last) = self.rtx_cache.last_cached_seq_no() else {
+            return;
+        };
+        for seq_no in entries.flat_map(|n| n.into_iter(last)) {
+            if self.pending_nacks.len() == MAX_PENDING_NACKS {
+                self.pending_nacks.pop_front();
+            }
+            self.pending_nacks.push_back(seq_no);
+        }
+    }
 
-        // Schedule all resends. They will be handled on next poll_packet
-        for seq_no in iter {
+    fn prepare_nacks(&mut self, now: Instant) {
+        // Finish the active batch before reserving retry slots for another.
+        // Dropped requests must not consume a slot or start the RTT cooldown.
+        if self.pending_nacks.is_empty() || !self.resends.is_empty() {
+            return;
+        }
+        if self.nack_throttled {
+            self.pending_nacks.clear();
+            return;
+        }
+        for seq_no in self.pending_nacks.drain(..) {
             let Some(position) = self.rtx_cache.media_position(*seq_no) else {
                 continue;
             };
@@ -1610,8 +1627,7 @@ impl StreamTx {
             };
             self.resends.push_back(resend);
         }
-
-        Some(())
+        self.order_repairs();
     }
 
     pub(crate) fn need_sr(&self, now: Instant, intervals: RtcpReportIntervals) -> bool {
@@ -1714,6 +1730,7 @@ impl StreamTx {
     }
 
     pub(crate) fn queue_state(&mut self, now: Instant) -> QueueState {
+        self.prepare_nacks(now);
         // The unpaced flag is set to a default value on first handle_timeout. The
         // default is to not pace audio. We unwrap default to "true" here to not
         // apply any pacing until we know what kind of content we are sending.
@@ -1872,6 +1889,7 @@ impl StreamTx {
     /// Pending primary packets remain queued and sequence numbering is retained.
     pub(crate) fn clear_retransmissions(&mut self) {
         self.rtx_cache.clear();
+        self.pending_nacks.clear();
         self.resends.clear();
         if let Some(meter) = &mut self.remote_feedback {
             meter.reset_history(self.rtx_cache.capacity());
@@ -2323,6 +2341,29 @@ mod test {
             stream.remote_feedback_stats().unwrap().last_output_at,
             Some(sent)
         );
+    }
+
+    #[test]
+    fn nack_flood_keeps_the_newest_expanded_requests_before_reserving_retries() {
+        let start = Instant::now();
+        let mut stream = nacked_stream(start, Some(MediaKind::Video));
+        stream.resends.clear();
+        stream.observe_remote_output(7, 1000, true, false, start);
+        stream.observe_remote_output(8, 1000, true, false, start);
+        stream.enqueue_nacks([NackEntry { pid: 7, blp: 1 }].into_iter());
+        stream.enqueue_nacks((1..MAX_PENDING_NACKS).map(|_| NackEntry { pid: 42, blp: 0 }));
+        assert_eq!(stream.pending_nacks.len(), MAX_PENDING_NACKS);
+        let now = start + Duration::from_millis(101);
+        stream.queue_state(now);
+        assert_eq!(stream.resends.len(), 1);
+        assert_eq!(*stream.resends[0].seq_no, 8);
+        stream.resends.clear();
+        stream.handle_nack([NackEntry { pid: 7, blp: 0 }].into_iter(), now);
+        assert_eq!(*stream.resends[0].seq_no, 7);
+        assert!(!stream.resends[0].repeated);
+        stream.enqueue_nacks([NackEntry { pid: 9, blp: 0 }].into_iter());
+        stream.flush_receiver_restart_history();
+        assert!(stream.pending_nacks.is_empty());
     }
 
     #[test]
