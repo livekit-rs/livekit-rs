@@ -90,7 +90,7 @@ impl MediaDemand {
     }
 }
 
-/// Both BWE owners retain the probed cell until congestion or an override.
+/// Retain probed cells until reallocation, congestion or an override.
 /// Only the winning track advances and only a real advance resets BWE.
 pub(crate) fn media_grants(
     targets: &mut HashMap<Mid, crate::allocator::LayerGrant>,
@@ -106,7 +106,9 @@ pub(crate) fn media_grants(
         return (result, false);
     }
     for ((d, grant), original) in demands.iter().zip(&mut result).zip(grants) {
-        if d.desired.spatial < 0 {
+        // Go commits contributing tracks before resuming the recipient.
+        // Replaying a previous boost here would spend the same capacity twice.
+        if d.desired.spatial < 0 || d.committed.is_some_and(|(old, _)| old != *original) {
             targets.remove(&d.mid);
             continue;
         }
@@ -1076,6 +1078,44 @@ mod tests {
             "the same formula reaches the top layer in one step once the allocation is non-zero \
              - reproducing the sealed Go goal of 2.04 Mbps, so the fix belongs upstream of here"
         );
+    }
+
+    #[test]
+    fn media_grant_cannot_reclaim_bandwidth_donated_to_a_resuming_track() {
+        use crate::allocator::{LayerGrant, cooperative_resume};
+        let base = LayerGrant { spatial: 0, temporal: 0 };
+        let high = LayerGrant { spatial: 0, temporal: 1 };
+        let mut donor = MediaDemand {
+            mid: Mid::new(),
+            committed: Some((base, true)),
+            current: base,
+            desired: high,
+            priority: 1,
+            exempt: false,
+            recovery: None,
+            rates: [[100, 300, 0, 0], [0; 4], [0; 4]],
+        };
+        let mut targets = HashMap::new();
+        let (probe, boosted) = media_grants(&mut targets, &[donor], &[base], false, true);
+        assert!(boosted);
+        assert_eq!(probe, [high]);
+        donor.committed = Some((high, false));
+        donor.current = high;
+        let receiver = MediaDemand {
+            mid: Mid::new(),
+            committed: Some((LayerGrant::PAUSED, true)),
+            current: LayerGrant::PAUSED,
+            desired: base,
+            rates: [[200, 0, 0, 0], [0; 4], [0; 4]],
+            ..donor
+        };
+        let mut grants = [high, LayerGrant::PAUSED];
+        cooperative_resume(&[donor.track(), receiver.track()], &mut grants, 1, 300, true);
+        assert_eq!(grants, [base, base]);
+        let (actual, boosted) = media_grants(&mut targets, &[donor, receiver], &grants, false, false);
+        assert!(!boosted);
+        assert_eq!(actual, grants);
+        assert!(!targets.contains_key(&donor.mid));
     }
 
     #[test]
