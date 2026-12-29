@@ -258,6 +258,13 @@ pub(crate) struct LayerBitrateObservation {
     pub bitrates: CostMatrix,
 }
 
+impl LayerBitrateObservation {
+    // A completed zero-rate window is a dry feed, not a missing sample.
+    pub(crate) fn has_report_at(&self, now: Instant) -> bool {
+        self.completed_at.iter().flatten().any(|at| *at <= now)
+    }
+}
+
 struct LayerCostHistory {
     /// One row per spatial layer is kept, so the footprint cannot grow with the number
     /// of completed windows; the source's own cadence bounds the update rate.
@@ -595,9 +602,6 @@ pub(crate) fn recovery_target(
         .rposition(|row| row.iter().any(|&rate| rate > 0));
     // A bitrate window can close before the receiver's one-second temporal
     // sample. Use live prices now, but leave the subscriber ceiling intact.
-    if highest.is_none() && measured.is_none() {
-        return None;
-    }
     let width = highest.map(|t| t + 1);
     let highest = highest.unwrap_or(MAX_TEMPORAL);
     let active = available.iter().rposition(|&seen| seen);

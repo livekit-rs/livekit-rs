@@ -4405,22 +4405,34 @@ fn check_paused_media_probe(hide: bool) {
 
 #[test]
 fn cooperative_dry_feed_only_releases_a_pending_target() {
+    check_cooperative_dry_feed(Duration::from_secs(1), 37_500);
+}
+
+#[test]
+fn cooperative_dry_feed_before_first_temporal_sample() {
+    check_cooperative_dry_feed(Duration::from_millis(250), 9_375);
+}
+
+fn check_cooperative_dry_feed(interval: Duration, bytes: usize) {
     for locked in [true, false] {
         let now = Instant::now();
         let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);
         let b = add_managed_track(&mut e, &mut peer, tid, now, "TR_waiting".into(), 600_000);
-        let first = now + Duration::from_secs(1);
+        let first = now + interval;
         for di in [a, b] {
             let up = e.ups.get_mut(e.downs.get(di).unwrap().up).unwrap();
-            up.configure_bitrate_reports(Default::default());
-            up.record_bitrate_bytes(0, 0, 37_500, now);
+            up.configure_bitrate_reports(rtc_core::config::VideoBitrateReport {
+                video: [Some(interval); 3],
+                ..Default::default()
+            });
+            up.record_bitrate_bytes(0, 0, bytes, now);
             if di == b {
-                up.record_bitrate_bytes(0, 1, 37_500, now);
+                up.record_bitrate_bytes(0, 1, bytes, now);
             }
             up.advance_bitrate_reports(first);
             if di == b {
                 for temporal in 0..=1 {
-                    up.record_bitrate_bytes(0, temporal, 37_500, first);
+                    up.record_bitrate_bytes(0, temporal, bytes, first);
                 }
             }
         }
@@ -4432,7 +4444,7 @@ fn cooperative_dry_feed_only_releases_a_pending_target() {
         assert_eq!(e.downs.get(a).unwrap().last_grant.temporal, 0);
         assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, 0);
         e.downs.get_mut(a).unwrap().current = if locked { 0 } else { -1 };
-        e.bitrate_report_timers(first + Duration::from_secs(1));
+        e.bitrate_report_timers(first + interval);
         let dry = e.downs.get(a).unwrap();
         assert_eq!(dry.last_requested_bps, if locked { 300_000 } else { 0 });
         assert_eq!(dry.last_grant.valid(), locked);

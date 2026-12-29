@@ -2303,7 +2303,8 @@ impl MediaEngine {
         for &di in tracks {
             let Some(d) = self.downs.get(di) else { continue };
             let Some(up) = self.ups.get(d.up) else { continue };
-            let rates = up.active_bitrates(up.bitrate_observation().bitrates, up.available(now));
+            let obs = up.bitrate_observation();
+            let rates = up.active_bitrates(obs.bitrates, up.available(now));
             let grant = d.last_grant;
             // Go ProvisionalAllocateGetCooperativeTransition preserves a
             // measured target at or below the highest subscribed live cell.
@@ -2336,7 +2337,7 @@ impl MediaEngine {
                 list.insert(di, LayerChange::AwaitSample);
                 continue;
             }
-            if !d.is_video() || (up.max_seen_temporal.is_none() && needed == 0) {
+            if !d.is_video() || (up.max_seen_temporal.is_none() && needed == 0 && !obs.has_report_at(now)) {
                 changes = None;
                 break;
             }
@@ -3031,9 +3032,7 @@ impl MediaEngine {
                         u.max_seen_temporal,
                         &live_rates,
                         available,
-                    ).filter(|_| {
-                        obs.completed_at.iter().flatten().any(|at| *at <= now)
-                    }).map(|mut target| {
+                    ).filter(|_| obs.has_report_at(now)).map(|mut target| {
                         target.simulcast = u.is_simulcast();
                         if target.simulcast {
                             // A paused RID remains published until receiver replacement.
