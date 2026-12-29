@@ -976,7 +976,7 @@ impl Session {
 
         // BufferBase feeds accepted FEC recoveries through the same source
         // accounting as RTX. A later original is a duplicate, but recovery
-        // itself is neither a wire arrival nor a new source generation.
+        // itself does not count as a new wire arrival.
         if !stream.receive_traffic.is_started() {
             return false;
         }
@@ -995,7 +995,7 @@ impl Session {
             wire.len() > header.header_len,
             header.timestamp,
             clock_rate.get(),
-            false,
+            self.rtp_stream_restart_detection,
             now,
         );
         let Some(flow) = admission.flow() else {
@@ -1003,6 +1003,15 @@ impl Session {
         };
         if admission.duplicated() {
             return false;
+        }
+        if admission.restarted() {
+            stream.reset_detected_source();
+            if let Some(media) = self.medias.iter_mut().find(|media| media.mid() == mid) {
+                media.reset_depayloaders_for_rid(stream.rid());
+            }
+            self.fec.push(crate::fec_repair::FecInput::Reset {
+                ssrc: stream.ssrc(),
+            });
         }
         let seq_no = flow.seq.into();
         stream.set_admitted_timestamp(flow.timestamp);
@@ -3551,6 +3560,23 @@ mod tests {
         assert_eq!(after.duplicates, recovered.duplicates + 1);
         assert_eq!(after.bytes, recovered.bytes + wire.len() as u64);
         assert!(session.pending_media_packets.is_empty());
+        // A sustained timestamp discontinuity can also be discovered by
+        // reconstructed media before a new original arrives.
+        session.rtp_stream_restart_detection = true;
+        session.fec.take();
+        let traffic = session.node_traffic;
+        for i in 1..=5u8 {
+            wire[3] = 105 + i;
+            wire[4..8].copy_from_slice(&(u32::from(i) * 100).to_be_bytes());
+            let at = now + Duration::from_millis(u64::from(i) * 260);
+            assert_eq!(session.inject_fec_recovered(at, &wire), i == 5);
+        }
+        assert_eq!(session.node_traffic, traffic);
+        assert!(matches!(session.fec.take().as_slice(),
+            [crate::FecInput::Reset { ssrc }] if **ssrc == 101));
+        let packet = session.pending_media_packets.pop_front().unwrap();
+        assert_ne!(Some(packet.source_id), actual_source);
+        assert_eq!(*packet.packet.seq_no, 110);
         session.remove_media(mid);
         assert!(session.pending_media_packets.is_empty());
         assert!(session.streams.stream_rx(&101.into()).is_none());

@@ -764,6 +764,13 @@ impl Transport {
             let recovered = flow.ingest(input, &mut self.fec_stats);
             for wire in recovered {
                 if self.rtc.inject_fec_recovered(now, &wire) {
+                    // Injection can detect a restart on this stream. Apply its
+                    // reset before caching the first packet of the new source.
+                    for reset in self.rtc.take_fec_inputs() {
+                        debug_assert!(matches!(reset, str0m::FecInput::Reset { .. }));
+                        debug_assert_eq!(*reset.ssrc(), media);
+                        flow.ingest(&reset, &mut self.fec_stats);
+                    }
                     flow.retain_recovered(wire);
                 } else {
                     tracing::debug!(
