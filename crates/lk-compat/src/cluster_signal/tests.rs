@@ -384,6 +384,24 @@ async fn two_node_remote_join_case(
         assert_eq!(after.participant_rtc_connected, before.participant_rtc_connected);
         assert_eq!(after.participant_rtc_canceled, before.participant_rtc_canceled);
         relay.close().await;
+        // Repeat creation from the owner itself. The local fast path must
+        // not open a participant handle or count a second RTC start.
+        let mut local = join(&room, &identity);
+        local.identity.0.clear();
+        local.grants = Default::default();
+        let local_result = states[1]
+            .cluster_signal
+            .as_ref()
+            .unwrap()
+            .connect(local, vec![])
+            .await
+            .unwrap();
+        assert!(matches!(local_result, SignalConnection::RoomOnly));
+        assert!(owner.list_participants(&key).await.unwrap().is_empty());
+        let local_stats = owner.node_stats().lifecycle;
+        assert_eq!(local_stats.participant_rtc_init, after.participant_rtc_init + 1);
+        assert_eq!(local_stats.participant_rtc_connected, after.participant_rtc_connected);
+        assert_eq!(local_stats.participant_rtc_canceled, after.participant_rtc_canceled);
         // Route a delayed start to node 1 after its target moved to node 0.
         // The old owner must decline it before starting participant admission.
         let moved = rtc_core::ids::new_sid("moved_");
@@ -403,8 +421,8 @@ async fn two_node_remote_join_case(
         assert!(response.is_none());
         stale.close().await;
         let rejected = owner.node_stats().lifecycle;
-        assert_eq!(rejected.participant_rtc_init, after.participant_rtc_init + 1);
-        assert_eq!(rejected.participant_rtc_canceled, after.participant_rtc_canceled);
+        assert_eq!(rejected.participant_rtc_init, local_stats.participant_rtc_init + 1);
+        assert_eq!(rejected.participant_rtc_canceled, local_stats.participant_rtc_canceled);
         assert!(!owner.room_exists(&join(&moved, &identity).room));
         registry.clear_room_state(&moved).await.unwrap();
     }

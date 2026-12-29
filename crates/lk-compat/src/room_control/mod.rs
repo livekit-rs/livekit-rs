@@ -570,11 +570,12 @@ impl RoomControl {
     }
     /// Signal.HandleSession verifies ownership before RoomManager.StartSession
     /// starts timing, checks profile limits or attempts to create the room.
+    /// A room-only request finishes here and returns no participant start time.
     pub(crate) async fn prepare_rtc_session(
         self: &Arc<Self>,
         request: pb::CreateRoomRequest,
         params: &rtc_core::session::JoinParams,
-    ) -> Result<std::time::Instant, rtc_core::session::JoinError> {
+    ) -> Result<Option<std::time::Instant>, rtc_core::session::JoinError> {
         use rtc_core::session::JoinError;
         let manager = &self.state.manager;
         if let Err(error) = self.verify_signal_owner(&request.name).await {
@@ -599,7 +600,7 @@ impl RoomControl {
             }
             return Err(JoinError::Internal(error.message));
         }
-        Ok(started)
+        Ok((!room_only).then_some(started))
     }
 
     pub async fn prepare_signal_room(

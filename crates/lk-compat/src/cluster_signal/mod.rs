@@ -66,6 +66,8 @@ fn method(node: &str) -> MethodSpec {
 }
 
 pub enum SignalConnection {
+    /// An empty-identity start created or retrieved the local room without a session.
+    RoomOnly,
     Local(rtc_runtime::SessionHandle),
     Remote(RemoteSession),
 }
@@ -200,9 +202,12 @@ impl ClusterSignal {
             .map(|node| node.id())
             .unwrap_or_else(|| self.state.config.node_id.clone());
         if owner == node {
-            let session_started_at = control
+            let Some(session_started_at) = control
                 .prepare_rtc_session(crate::room_control::signal_create_request(&params), &params)
-                .await?;
+                .await?
+            else {
+                return Ok(SignalConnection::RoomOnly);
+            };
             return self
                 .state
                 .manager
@@ -672,7 +677,6 @@ async fn owner_session(
         config,
         stop,
     } = relay;
-    let room_only = params.identity.0.is_empty();
     let Some(control) = state.room_control.as_ref() else {
         finish_without_participant(sender, config, stop, None).await;
         return Err(RpcError::new(
@@ -688,11 +692,11 @@ async fn owner_session(
         ..Default::default()
     });
     let session_started_at = match control.prepare_rtc_session(create, &params).await {
-        Ok(_) if room_only => {
+        Ok(None) => {
             finish_without_participant(sender, config, stop, None).await;
             return Ok(());
         }
-        Ok(started) => started,
+        Ok(Some(started)) => started,
         Err(error) => {
             finish_without_participant(sender, config, stop, None).await;
             return Err(match error {

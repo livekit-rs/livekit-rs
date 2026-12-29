@@ -49,6 +49,8 @@ pub(super) async fn attempt(
             Err(StartError::Closed)
         }
         Err(error) => Err(StartError::Join(error)),
+        // As with an empty relay response, there is no participant to upgrade.
+        Ok(SignalConnection::RoomOnly) => Err(StartError::Closed),
         Ok(SignalConnection::Local(mut handle)) => {
             let deadline = tokio::time::Instant::now()
                 .checked_add(budget)
