@@ -529,11 +529,12 @@ impl Feedback {
                 self.finish(rtc, stats, false, now);
             } else {
                 self.committed = change.capacity;
+                return true;
             }
         }
-        // During a probe Go defers capacity and allocation decisions until
-        // finalization. An observer transition alone must not rebuild grants.
-        change.is_some() && self.active.is_none()
+        // Go keeps grants on Congested -> None. Recovery spends headroom
+        // after probe finalization, including when the probe is already active.
+        false
     }
     fn result(
         active: &Active,
@@ -1195,15 +1196,19 @@ mod tests {
         );
         let step = |index: usize| start + Duration::from_millis((index as u64 + 1) * 10);
         for (index, value) in [800_000, 600_000, 400_000].into_iter().enumerate() {
-            f.estimate(value, &[], &mut r, step(index));
+            assert_eq!(f.estimate(value, &[], &mut r, step(index)), index == 2);
         }
         assert_eq!(
             f.counters.congestion_events, 1,
             "one congested commit must be charged to the owner that made it"
         );
         for (index, value) in [800_000, 900_000, 950_000].into_iter().enumerate() {
-            f.estimate(value, &[], &mut r, step(index));
+            assert!(
+                !f.estimate(value, &[], &mut r, step(index + 3)),
+                "clearing congestion must not rebuild grants before the probe"
+            );
         }
+        assert_eq!(f.capacity(), 400_000);
         assert_eq!(f.policy.state(), CongestionState::None);
         assert_eq!(f.counters.congestion_events, 1);
         let now = start + Duration::from_secs(4);
