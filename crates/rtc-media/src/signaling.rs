@@ -232,7 +232,13 @@ fn match_expected<'a>(
             })
         });
         if identified.is_some() {
-            return identified.filter(free);
+            // Each codec of one publication can have a separate m-line.
+            // Reserve the SID for fallback matching, never its explicit codec IDs.
+            return identified.filter(|e| {
+                free(e) || (e.kind == kind && e.codecs.iter().any(|c| {
+                    c.cid == msid_track || c.sdp_cid == msid_track
+                }))
+            });
         }
     }
     expected.iter().find(free)
@@ -632,6 +638,7 @@ impl MediaEngine {
         // ---- remote (published) media in this offer ----
         let mut added = Vec::new();
         let mut not_receiving = Vec::new();
+        let mut opus_options = std::collections::HashMap::new();
         {
             let t = self.transports.get_mut(&tid).expect("transport exists");
             let participant = t.spec.participant.clone();
@@ -653,38 +660,38 @@ impl MediaEngine {
                         .unwrap_or_else(|| m.track_id().to_string());
                     // Go resolves explicit preferences by SDP CID before the
                     // Opus RED fallback, including synthesized WHIP tracks.
-                    let preferred = if let Some(previous) = t.publisher_codec_preferences.get(&s.mid) {
-                        *previous
-                    } else {
-                        s.preference_id.as_deref().and_then(|id| {
-                            // Go getTrackInfoBySdpCid resolves late codec additions
-                            // on an open publication before pending-track fallback.
-                            let track_kind = codecs::track_kind(kind);
-                            if !id.is_empty()
-                                && let Some(spec) = t.remote_mids.iter().find_map(|mid| {
-                                    let ui = self.up_by_mid.get(&(tid, *mid))?;
-                                    let up = self.ups.get(*ui)?;
-                                    (up.kind == track_kind
-                                        && up.spec.codecs.iter().any(|codec| {
-                                            codec.cid == id || codec.sdp_cid == id
-                                        }))
-                                    .then_some(&up.spec)
-                                })
-                            {
-                                return publisher_codec_preference(spec, id, false);
-                            }
-                            let spec = match_expected(
-                                &t.expected,
-                                track_kind,
-                                id,
-                                if kind == MediaKind::Audio { &claimed_audio } else { &[] },
-                            )?;
+                    let previous = t.publisher_codec_preferences.get(&s.mid);
+                    let mut preferred = previous.copied().flatten();
+                    if (previous.is_none() || kind == MediaKind::Audio)
+                        && let Some(id) = s.preference_id.as_deref()
+                    {
+                        let track_kind = codecs::track_kind(kind);
+                        let published = t.remote_mids.iter().find_map(|mid| {
+                            let ui = self.up_by_mid.get(&(tid, *mid))?;
+                            let up = self.ups.get(*ui)?;
+                            (!id.is_empty() && up.kind == track_kind
+                                && up.spec.codecs.iter().any(|codec| {
+                                    codec.cid == id || codec.sdp_cid == id
+                                }))
+                            .then_some(&up.spec)
+                        });
+                        let spec = published.or_else(|| {
+                            match_expected(&t.expected, track_kind, id, &claimed_audio)
+                        });
+                        if let Some(spec) = spec {
                             if kind == MediaKind::Audio {
-                                claimed_audio.push(spec.sid.clone());
+                                opus_options.insert(s.mid, (spec.stereo, spec.disable_dtx));
+                                if published.is_none() {
+                                    claimed_audio.push(spec.sid.clone());
+                                }
                             }
-                            publisher_codec_preference(spec, id, s.offers_opus_red)
-                        })
-                    };
+                            if previous.is_none() {
+                                preferred = publisher_codec_preference(
+                                    spec, id, published.is_none() && s.offers_opus_red,
+                                );
+                            }
+                        }
+                    }
                     let preferred_mime = preferred.and_then(|mime| {
                         t.find_negotiated_codec(s.mid, |actual| actual.eq_ignore_ascii_case(mime))
                     });
@@ -845,13 +852,10 @@ impl MediaEngine {
             let Self {
                 transports,
                 downs,
-                ups,
-                up_by_mid,
                 ..
             } = self;
             let t = transports.get_mut(&tid).expect("transport exists");
             let trims_answer_codecs = t.spec.trims_publisher_answer_codecs;
-            let mut claimed: Vec<TrackSid> = Vec::new();
             let mut used_ssrcs: std::collections::HashSet<u32> =
                 sdp_munge::sdp_ssrcs(&text).into_iter().collect();
             let mut fec_declared: Vec<(Mid, sdp_munge::FecSendDecl)> = Vec::new();
@@ -863,22 +867,7 @@ impl MediaEngine {
                     Some("recvonly") | Some("sendrecv")
                 );
                 if sdp_munge::section_kind(sec) == Some("audio") && receiving {
-                    let bound = up_by_mid
-                        .get(&(tid, mid))
-                        .and_then(|ui| ups.get(*ui))
-                        .map(|u| (u.spec.stereo, u.spec.disable_dtx));
-                    let opts = bound.or_else(|| {
-                        let info = t.remote_info.get(&mid)?;
-                        let e = match_expected(
-                            &t.expected,
-                            TrackKind::Audio,
-                            &info.msid_track_id,
-                            &claimed,
-                        )?;
-                        claimed.push(e.sid.clone());
-                        Some((e.stereo, e.disable_dtx))
-                    });
-                    if let Some((stereo, no_dtx)) = opts {
+                    if let Some(&(stereo, no_dtx)) = opus_options.get(&mid) {
                         out = Some(sdp_munge::munge_opus_answer(sec, stereo, no_dtx));
                     }
                     // Advertise the same codec order as the receiver selected for this MID.

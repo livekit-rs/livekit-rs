@@ -256,3 +256,48 @@ fn restart_reannounces_unchanged_audio_demand_only_for_the_restarting_publisher(
     f.engine.notify_audio_codec_negotiated(f.downs[1]);
     assert!(drain(&mut f.engine).is_empty());
 }
+
+#[test]
+fn audio_multi_codec_offer_resolves_every_cid_of_one_pending_publication() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: RED.into(),
+        fmtp_line: String::new(),
+    });
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    let mut track = published(&[OPUS, RED], TrackKind::Audio);
+    track.stereo = true;
+    track.codecs[0].cid = "audio".into();
+    track.codecs[1].cid = "redundant".into();
+    engine.handle_command(
+        rtc_core::media_api::MediaCommand::ExpectTrack { transport: tid, track },
+        now,
+    );
+    let mut peer = Rtc::builder()
+        .set_crypto_provider(rtc_crypto::provider().into())
+        .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+        .enable_opus(true, true)
+        .build(now);
+    let events = offer(&mut engine, &mut peer, tid, now, |change| {
+        for cid in ["audio", "redundant"] {
+            change.add_media(
+                MediaKind::Audio,
+                Direction::SendOnly,
+                Some("stream".into()),
+                Some(cid.into()),
+                None,
+            );
+        }
+    });
+    let answer = events.iter().find_map(|event| match event {
+        MediaEvent::LocalDescription { kind: SdpType::Answer, sdp, .. } => Some(sdp),
+        _ => None,
+    }).unwrap();
+    let sections = crate::sdp_munge::split_sections(answer).1;
+    assert_eq!(sections.len(), 2);
+    for (section, pt) in sections.iter().zip(["111", "63"]) {
+        assert_eq!(section.split_whitespace().nth(3), Some(pt), "{section}");
+        assert!(section.contains("stereo=1"), "{section}");
+    }
+}
