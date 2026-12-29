@@ -11,7 +11,7 @@
 //!
 //! [`crate::flexfec`] deliberately stays free of str0m types, so the wiring lives here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use str0m::FecInput;
 
@@ -51,32 +51,54 @@ pub(crate) struct FecFlowCfg {
 struct MediaStore {
     packets: HashMap<u16, Vec<u8>>,
     head: Option<u16>,
+    // Publisher sequence numbers in bucket order, including unfilled holes.
+    slots: VecDeque<u16>,
 }
 
 impl MediaStore {
     fn insert(&mut self, seq: u16, wire: Vec<u8>) {
-        // Go's bucket advances by sequence distance, including missing packets.
-        // An out-of-order fill does not extend the lifetime of its slot.
+        self.observe(seq, Some(wire));
+    }
+
+    fn observe(&mut self, seq: u16, wire: Option<Vec<u8>>) {
         const WINDOW: u16 = MAX_TRACKED_MEDIA_PACKETS as u16;
-        if let Some(head) = self.head {
-            let advance = seq.wrapping_sub(head);
-            if advance == 0 || advance >= 0x8000 {
-                if head.wrapping_sub(seq) < WINDOW {
-                    self.packets.entry(seq).or_insert(wire);
-                }
-                return;
+        let advance = self.head.map_or(WINDOW, |head| seq.wrapping_sub(head));
+        if advance == 0 || advance >= 0x8000 {
+            // A late fill must belong to a slot that has not expired or
+            // been excluded as in-order padding.
+            if let Some(raw) = wire
+                && self.slots.contains(&seq)
+            {
+                self.packets.entry(seq).or_insert(raw);
             }
-            if advance >= WINDOW {
-                self.packets.clear();
-            } else {
-                for step in 1..=advance {
-                    self.packets
-                        .remove(&head.wrapping_add(step).wrapping_sub(WINDOW));
-                }
-            }
+            return;
         }
         self.head = Some(seq);
-        self.packets.insert(seq, wire);
+        // Keep the raw sequence space for FlexFEC masks, but skip in-order
+        // padding just like BufferBase.snRangeMap. Missing packets still count.
+        let skip = u16::from(wire.is_none());
+        for offset in (skip..advance.min(WINDOW + skip)).rev() {
+            if self.slots.len() == MAX_TRACKED_MEDIA_PACKETS
+                && let Some(old) = self.slots.pop_front()
+            {
+                self.packets.remove(&old);
+            }
+            self.slots.push_back(seq.wrapping_sub(offset));
+        }
+        // A long padding burst can advance the publisher past half a cycle
+        // without advancing the bucket. Never alias a previous cycle.
+        while self
+            .slots
+            .front()
+            .is_some_and(|old| seq.wrapping_sub(*old) >= 0x8000)
+        {
+            if let Some(old) = self.slots.pop_front() {
+                self.packets.remove(&old);
+            }
+        }
+        if let Some(raw) = wire {
+            self.packets.insert(seq, raw);
+        }
     }
 }
 
@@ -150,12 +172,32 @@ impl FecFlow {
             // `rtp.Packet.Unmarshal` failure path.
             Err(_) => return Vec::new(),
         };
+        // split_recovered preserves the full wire body. Pion excludes RTP
+        // padding from Payload, while the XOR lookup needs the original bytes.
+        let payload = if wire[0] & 0x20 != 0 {
+            let Some(&pad) = payload.last() else {
+                return Vec::new();
+            };
+            if pad == 0 || usize::from(pad) > payload.len() {
+                return Vec::new();
+            }
+            &payload[..payload.len() - usize::from(pad)]
+        } else {
+            payload.as_slice()
+        };
         if matches!(input, FecInput::Media { .. }) {
             let seq = u16::from_be_bytes([wire[2], wire[3]]);
-            self.media.insert(seq, wire.to_vec());
+            // Late padding fills an existing hole without renumbering
+            // packets already admitted after it.
+            let late = self
+                .media
+                .head
+                .is_some_and(|head| seq.wrapping_sub(head) >= 0x8000);
+            self.media
+                .observe(seq, (late || !payload.is_empty()).then(|| wire.to_vec()));
         }
         let before = self.decoder.stats();
-        let recovered = self.decoder.decode_fec(&header, &payload, &mut self.media);
+        let recovered = self.decoder.decode_fec(&header, payload, &mut self.media);
         let after = self.decoder.stats();
         totals.fec_packets_received += after.fec_packets_received - before.fec_packets_received;
         totals.fec_bytes_received += after.fec_bytes_received - before.fec_bytes_received;
@@ -279,6 +321,59 @@ mod tests {
             "retained repair state survived the source restart"
         );
         assert_eq!(totals.fec_packets_received, 1, "a reset moved the counters");
+    }
+
+    #[test]
+    fn primary_padding_does_not_displace_media_or_hide_a_late_hole() {
+        let mut f = flow();
+        let mut totals = FecStats::default();
+        let mut send = |seq, pad| {
+            let mut wire = media_packet(seq, &[1]);
+            if pad {
+                wire[0] |= 0x20;
+            }
+            f.ingest(
+                &FecInput::Media {
+                    ssrc: 99u32.into(),
+                    wire,
+                },
+                &mut totals,
+            );
+        };
+        send(40, false);
+        for seq in 42..550 {
+            send(seq, true);
+        }
+        send(550, false);
+        send(41, false);
+        send(552, false);
+        send(551, true);
+        assert!(f.media.packets.contains_key(&551));
+        assert!(f.media.packets.contains_key(&40));
+        assert!(f.media.packets.contains_key(&41));
+        assert_eq!(f.media.packets.len(), 5);
+    }
+
+    #[test]
+    fn repair_payload_accounting_excludes_padding_and_rejects_invalid_lengths() {
+        let mut f = flow();
+        let mut totals = FecStats::default();
+        for pad in [3, 0, 20] {
+            let mut wire = media_packet(12, &[0; 19]);
+            wire[0] |= 0x20;
+            wire[1] = 119;
+            wire[8..12].copy_from_slice(&1000u32.to_be_bytes());
+            *wire.last_mut().unwrap() = pad;
+            f.ingest(
+                &FecInput::Repair {
+                    ssrc: 99u32.into(),
+                    wire,
+                },
+                &mut totals,
+            );
+        }
+        assert_eq!(totals.fec_packets_received, 1);
+        assert_eq!(totals.fec_bytes_received, 16);
     }
 
     #[test]
