@@ -4235,6 +4235,47 @@ fn check_paused_media_probe(hide: bool) {
 }
 
 #[test]
+fn cooperative_dry_feed_only_releases_a_pending_target() {
+    for locked in [true, false] {
+        let now = Instant::now();
+        let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);
+        let b = add_managed_track(&mut e, &mut peer, tid, now, "TR_waiting".into(), 600_000);
+        let first = now + Duration::from_secs(1);
+        for di in [a, b] {
+            let up = e.ups.get_mut(e.downs.get(di).unwrap().up).unwrap();
+            up.configure_bitrate_reports(Default::default());
+            up.record_bitrate_bytes(0, 0, 37_500, now);
+            if di == b {
+                up.record_bitrate_bytes(0, 1, 37_500, now);
+            }
+            up.advance_bitrate_reports(first);
+            if di == b {
+                for temporal in 0..=1 {
+                    up.record_bitrate_bytes(0, temporal, 37_500, first);
+                }
+            }
+        }
+        let t = e.transports.get_mut(&tid).unwrap();
+        t.spec.allow_pause = true;
+        t.allocator_deficient = true;
+        t.committed_channel_capacity_bps = 600_000;
+        e.allocate_transport(tid, first);
+        assert_eq!(e.downs.get(a).unwrap().last_grant.temporal, 0);
+        assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, 0);
+        e.downs.get_mut(a).unwrap().current = if locked { 0 } else { -1 };
+        e.bitrate_report_timers(first + Duration::from_secs(1));
+        let dry = e.downs.get(a).unwrap();
+        assert_eq!(dry.last_requested_bps, if locked { 300_000 } else { 0 });
+        assert_eq!(dry.last_grant.valid(), locked);
+        if !locked {
+            assert_eq!(dry.last_grant, crate::allocator::LayerGrant::PAUSED);
+        }
+        assert_eq!(e.transports[&tid].allocated_bps, 600_000);
+        assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, i32::from(!locked));
+    }
+}
+
+#[test]
 fn cooperative_resume_commits_peer_offers_only_when_sufficient() {
     for (requested, expected) in [(500_000, (-1, 2)), (300_000, (0, 0))] {
         let now = Instant::now();

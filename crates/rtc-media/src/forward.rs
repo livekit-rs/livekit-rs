@@ -50,8 +50,14 @@ fn allocator_interval(deficient: bool) -> std::time::Duration {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerChange {
+    Resume,
+    Lower(allocator::LayerGrant),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AllocationPass<'a> {
-    Cooperative(&'a HashMap<usize, allocator::LayerGrant>),
+    Cooperative(&'a HashMap<usize, LayerChange>),
     Rebuild,
     Retain,
     CatchUp,
@@ -2121,20 +2127,24 @@ impl MediaEngine {
                 // A transport may receive several layer events together.
                 // None means at least one track needs a fresh allocation.
                 let changes = changed.entry(tid).or_insert_with(|| Some(HashMap::new()));
-                if d.sub_muted || d.pub_muted || up.unmanaged_screenshare()
-                    || needed == 0
-                {
+                if d.sub_muted || d.pub_muted || up.unmanaged_screenshare() {
                     *changes = None;
-                } else if !grant.valid() {
-                    if let Some(list) = changes {
-                        list.insert(di, allocator::LayerGrant::PAUSED);
+                    continue;
+                }
+                let Some(list) = changes else { continue };
+                if needed > 0 && !grant.valid() {
+                    list.insert(di, LayerChange::Resume);
+                } else if needed > 0 && grant.above(highest) {
+                    list.insert(di, LayerChange::Lower(highest));
+                } else if needed == 0 || rates[grant.spatial as usize][grant.temporal as usize] == 0 {
+                    // Go's cooperative transition falls back to the locked
+                    // layer. Equal targets keep their last requested price.
+                    let current = d.current_layer(up);
+                    if grant.above(current) {
+                        list.insert(di, LayerChange::Lower(current));
+                    } else if current.above(grant) {
+                        *changes = None;
                     }
-                } else if grant.above(highest) {
-                    if let Some(list) = changes {
-                        list.insert(di, highest);
-                    }
-                } else if rates[grant.spatial as usize][grant.temporal as usize] == 0 {
-                    *changes = None;
                 }
             }
         }
@@ -2666,7 +2676,7 @@ impl MediaEngine {
     ) {
         let retain_grants = pass == AllocationPass::Retain;
         let catch_up = pass == AllocationPass::CatchUp
-            || matches!(pass, AllocationPass::Cooperative(changes) if changes.values().any(|g| g.valid()));
+            || matches!(pass, AllocationPass::Cooperative(changes) if changes.values().any(|g| matches!(g, LayerChange::Lower(_))));
         let media_probe = pass == AllocationPass::MediaProbe;
         let use_current = !matches!(pass, AllocationPass::Rebuild);
         let disable_unmanaged_estimation = self
@@ -2767,7 +2777,10 @@ impl MediaEngine {
                     // A lower layer can cost more after a rate change, so price
                     // the resulting grants before calculating spare capacity.
                     let grant = if let AllocationPass::Cooperative(changes) = pass {
-                        changes.get(&di).copied().unwrap_or(d.last_grant)
+                        match changes.get(&di) {
+                            Some(LayerChange::Lower(layer)) => *layer,
+                            _ => d.last_grant,
+                        }
                     } else if use_current {
                         d.last_grant
                     } else {
@@ -2927,7 +2940,7 @@ impl MediaEngine {
             && let Some(budget) = t.recovery_capacity()
         {
             for (index, di) in video.iter().enumerate() {
-                if changes.get(di).is_some_and(|g| !g.valid()) && !fixed_grants[index].valid() {
+                if matches!(changes.get(di), Some(LayerChange::Resume)) && !fixed_grants[index].valid() {
                     allocator::cooperative_resume(
                         &tracks, &mut fixed_grants, index, budget, t.spec.allow_pause,
                     );

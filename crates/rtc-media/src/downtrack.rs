@@ -931,6 +931,9 @@ impl DownTrack {
     }
 
     pub(crate) fn current_layer(&self, up: &UpTrack) -> crate::allocator::LayerGrant {
+        if self.current < 0 {
+            return crate::allocator::LayerGrant::PAUSED;
+        }
         crate::allocator::LayerGrant {
             spatial: self.current,
             temporal: i32::from(self.current_temporal(up).unwrap_or(0)),
