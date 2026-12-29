@@ -924,13 +924,19 @@ impl SendSideBwe {
                     ping.commit_bps = Some(channel_capacity);
                 }
                 ping.reallocate = true;
+                return ping;
             }
         }
+        self.finish_probe_ping(inputs, &mut ping, at);
+        ping
+    }
+
+    // Resume after maybeBoostDeficientTracks with the refreshed layer prices.
+    pub(crate) fn finish_probe_ping(&mut self, inputs: &ProbeInputs, ping: &mut ProbePing, at: Instant) {
         if inputs.deficient {
-            self.maybe_probe(inputs.override_active, inputs.committed_bps, &mut ping, at);
+            self.maybe_probe(inputs.override_active, inputs.committed_bps, ping, at);
         }
         ping.actions = self.process_prober(at);
-        ping
     }
 
     pub(crate) fn probes_with_media(&self) -> bool {
@@ -1750,17 +1756,32 @@ mod tests {
         let inputs = ProbeInputs {
             last_bwe_output: None,
             allow_pause: false,
-            deficient: false,
+            deficient: true,
             override_active: false,
             committed_bps: 0,
         };
-        let ping = lower.periodic_ping(&inputs, now + Duration::from_secs(1));
+        lower.note_allocation(100_000, Some(500_000));
+        let at = now + Duration::from_secs(60);
+        let ping = lower.periodic_ping(&inputs, at);
+        assert!(ping.actions.is_empty(), "must spend headroom before probing again");
         let (signal, capacity) = ping
             .probe_finalized
             .expect("the settle wait elapsed with a recorded result");
         assert_eq!(signal, ProbeSignal::NotCongesting);
         assert_eq!(ping.commit_bps, Some(capacity));
         assert!(ping.reallocate);
+        let mut ping = ping;
+        let refreshed = ProbeInputs { deficient: false, committed_bps: capacity, ..inputs };
+        lower.finish_probe_ping(&refreshed, &mut ping, at);
+        assert!(ping.actions.is_empty());
+        lower.note_allocation(300_000, Some(700_000));
+        let still_short = ProbeInputs { deficient: true, ..refreshed };
+        lower.finish_probe_ping(&still_short, &mut ping, at);
+        let expected = 300_000 + (700_000 * lower.allocator.probe_overage_pct / 100)
+            .max(lower.allocator.probe_min_bps);
+        assert!(ping.actions.iter().any(|a| matches!(
+            a, ProbeAction::StartCluster { desired_bps, .. } if *desired_bps == expected
+        )));
 
         // The same finalization against a channel already committed above the
         // estimate must not lower it.

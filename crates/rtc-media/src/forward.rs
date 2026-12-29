@@ -40,7 +40,7 @@ enum AllocationPass {
     Rebuild,
     Retain,
     CatchUp,
-    ReceiverMediaProbe,
+    MediaProbe,
 }
 
 /// Go `BufferBase` stamps each packet with the temporal id its payload descriptor
@@ -1833,7 +1833,7 @@ impl MediaEngine {
                     && let Some(remote) = &mut t.remote_feedback
                 {
                     if remote.media_probe_due(now) {
-                        reallocate.push((tid, AllocationPass::ReceiverMediaProbe));
+                        reallocate.push((tid, AllocationPass::MediaProbe));
                     } else if remote.maybe_start(
                         remote.next_probe_payload,
                         connected,
@@ -1869,26 +1869,33 @@ impl MediaEngine {
                 override_active: t.bw_override_bps > 0,
                 committed_bps: t.committed_channel_capacity_bps,
             };
-            let (actions, commit, cancel, repost, finalized) = {
-                let Some(send_side) = &mut t.send_side else {
-                    continue;
-                };
-                let ping = send_side.periodic_ping(&inputs, now);
-                (
-                    ping.actions,
-                    ping.commit_bps,
-                    ping.cancel_probe,
-                    ping.reallocate || ping.media_boost,
-                    ping.probe_finalized,
-                )
+            let Some(send_side) = &mut t.send_side else {
+                continue;
             };
-            // A reset may also start a replacement cluster on this ping.
-            // Close the old padding window before opening its successor.
-            if cancel {
+            let mut ping = send_side.periodic_ping(&inputs, now);
+            if ping.cancel_probe {
                 t.native_padding_id = None;
                 t.rtc.bwe().cancel_validation(now);
             }
-            Self::apply_probe_actions(t, &actions, now);
+            if let Some(commit) = ping.commit_bps {
+                t.committed_channel_capacity_bps = commit;
+            }
+            if ping.reallocate && inputs.deficient && !inputs.override_active {
+                self.update_transport_allocation(tid, now, AllocationPass::CatchUp);
+            }
+            let Some(t) = self.transports.get_mut(&tid) else {
+                continue;
+            };
+            if ping.reallocate && let Some(send_side) = &mut t.send_side {
+                let refreshed = crate::send_side_bwe::ProbeInputs {
+                    deficient: t.allocator_deficient,
+                    committed_bps: t.committed_channel_capacity_bps,
+                    ..inputs
+                };
+                send_side.finish_probe_ping(&refreshed, &mut ping, now);
+            }
+            Self::apply_probe_actions(t, &ping.actions, now);
+            let finalized = ping.probe_finalized;
             if let Some((signal, channel_capacity)) = finalized {
                 // Go logs this pair as `stream allocator: probe result`; the
                 // tally is this port's telemetry of the same decision, so the
@@ -1915,9 +1922,6 @@ impl MediaEngine {
                 .send_side
                 .as_ref()
                 .and_then(|send_side| send_side.prober_deadline(now));
-            if let Some(commit) = commit {
-                t.committed_channel_capacity_bps = commit;
-            }
             // Step D: the estimator's RTT is pulled from the ICE getter at most
             // every `cRTTPullInterval` (30 s). A TWCC report age is never a
             // substitute, and the pull is due even when no RTT is available yet.
@@ -1928,13 +1932,8 @@ impl MediaEngine {
                     send_side.update_rtt(rtt.as_secs_f64());
                 }
             }
-            if repost {
-                let pass = if finalized.is_some() && !inputs.override_active && inputs.deficient {
-                    AllocationPass::CatchUp
-                } else {
-                    AllocationPass::Rebuild
-                };
-                reallocate.push((tid, pass));
+            if ping.media_boost {
+                reallocate.push((tid, AllocationPass::MediaProbe));
             }
         }
         for (tid, pass) in reallocate {
@@ -2242,8 +2241,8 @@ impl MediaEngine {
     ) {
         let retain_grants = pass == AllocationPass::Retain;
         let catch_up = pass == AllocationPass::CatchUp;
-        let receiver_probe = pass == AllocationPass::ReceiverMediaProbe;
-        let use_current = retain_grants || catch_up || receiver_probe;
+        let media_probe = pass == AllocationPass::MediaProbe;
+        let use_current = retain_grants || catch_up || media_probe;
         let disable_unmanaged_estimation = self
             .cfg
             .rtc
@@ -2521,7 +2520,7 @@ impl MediaEngine {
                     remote.media_caps(
                         &demands,
                         &grants,
-                        connected && receiver_probe,
+                        connected && media_probe,
                         t.bw_override_bps > 0,
                         now,
                     )
