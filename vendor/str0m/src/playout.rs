@@ -46,7 +46,9 @@ impl Playout {
             self.first_seq = Some(seq);
             self.sent_at = Some(now);
         }
-        Some((self.current.min(40950), self.max))
+        // Go narrows currentDelay in createExtDataLocked before the RTP
+        // extension clamps it. Keep the full value for subsequent jitter updates.
+        Some((u32::from(self.current as u16).min(40950), self.max))
     }
 
     pub(crate) fn restart(&mut self) {
@@ -118,6 +120,22 @@ impl Playout {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn initial_delay_uses_go_uint16_conversion_before_wire_clamp() {
+        let now = Instant::now();
+        for (configured, expected) in [
+            (100, 100),
+            (40951, 40950),
+            (65535, 40950),
+            (65536, 0),
+            (65636, 100),
+            (131322, 250),
+        ] {
+            let mut p = Playout::new((configured, 70000), false);
+            assert_eq!(p.extension(1, now), Some((expected, 40950)));
+        }
+    }
 
     #[test]
     fn early_report_adjusts_camera_delay_without_acknowledging_the_first_extension() {
