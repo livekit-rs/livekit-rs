@@ -1944,11 +1944,7 @@ impl MediaEngine {
                 tracing::warn!(transport = %tid, mid = mid_str, "rebinding mid to a different track");
             }
         }
-        if spec.codecs.len() > 1
-            && !spec.codecs.iter().any(|codec| {
-                codec.mime_type.is_empty() || codec.mime_type.eq_ignore_ascii_case(&mime)
-            })
-        {
+        if spec.codecs.len() > 1 && codecs::receiver_priority(&spec.codecs, &mime).is_none() {
             tracing::warn!(track=%track_sid, %mime, "receiver codec absent from published codec set");
             return;
         }

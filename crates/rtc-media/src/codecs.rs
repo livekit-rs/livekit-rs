@@ -14,6 +14,21 @@ use str0m::format::{Codec, FormatParams};
 use str0m::media::{Frequency, Pt};
 use str0m::rtp::Extension;
 
+/// Go codecPriority reserves the implicit primary for publications with no
+/// codec list or one legacy unnamed entry. A blank backup is not a wildcard.
+pub(crate) fn receiver_priority(
+    codecs: &[rtc_core::model::TrackCodec],
+    mime: &str,
+) -> Option<usize> {
+    match codecs {
+        [] => Some(0),
+        [only] if only.mime_type.is_empty() => Some(0),
+        _ => codecs
+            .iter()
+            .position(|c| !c.mime_type.is_empty() && c.mime_type.eq_ignore_ascii_case(mime)),
+    }
+}
+
 fn pt(v: u8) -> Pt {
     Pt::new_with_value(v)
 }

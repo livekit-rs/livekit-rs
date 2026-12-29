@@ -296,19 +296,8 @@ impl UpTrack {
     }
 
     pub(crate) fn declared_layers(&self, mime: &str) -> &[VideoLayer] {
-        let codec = if self.sdp_rids.is_empty() {
-            self.spec
-                .codecs
-                .iter()
-                .find(|c| c.mime_type.is_empty() || c.mime_type.eq_ignore_ascii_case(mime))
-        } else {
-            self.spec
-                .codecs
-                .iter()
-                .find(|c| c.mime_type.eq_ignore_ascii_case(mime))
-                .or_else(|| self.spec.codecs.iter().find(|c| c.mime_type.is_empty()))
-        };
-        codec
+        crate::codecs::receiver_priority(&self.spec.codecs, mime)
+            .and_then(|index| self.spec.codecs.get(index))
             .map(|c| c.layers.as_slice())
             .filter(|layers| !layers.is_empty())
             .unwrap_or(&self.spec.layers)
@@ -1542,6 +1531,36 @@ mod svc_tests {
             Duration::from_secs(5),
             now,
         )
+    }
+
+    #[test]
+    fn blank_codec_does_not_shadow_a_named_receiver_or_its_fallback_layers() {
+        use rtc_core::model::TrackCodec;
+        let mut up = track(Instant::now());
+        let layers = |height| {
+            let mut layers = layers::synthesize_layers(&[]);
+            layers[0].height = height;
+            layers
+        };
+        up.spec.layers = layers(180);
+        up.spec.codecs = vec![
+            TrackCodec {
+                layers: layers(360),
+                ..Default::default()
+            },
+            TrackCodec {
+                mime_type: "video/VP9".into(),
+                layers: layers(720),
+                ..Default::default()
+            },
+        ];
+        for rids in [vec![], vec!["q".into(), "f".into()]] {
+            up.sdp_rids = rids;
+            assert_eq!(up.declared_layers("video/vp9")[0].height, 720);
+            assert_eq!(up.declared_layers("video/VP8")[0].height, 180);
+        }
+        up.spec.codecs.truncate(1);
+        assert_eq!(up.declared_layers("video/VP8")[0].height, 360);
     }
 
     #[test]

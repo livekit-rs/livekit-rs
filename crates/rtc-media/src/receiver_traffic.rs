@@ -136,20 +136,10 @@ impl MediaEngine {
                 crate::codecs::mime_of(codec)
             };
             let up = self.ups.get(ui).unwrap();
-            let priority = up
-                .spec
-                .codecs
-                .iter()
-                .position(|declared| declared.mime_type.eq_ignore_ascii_case(mime));
-            let primary = match priority {
-                Some(priority) => priority == 0,
-                None if up.spec.codecs.is_empty()
-                    || (up.spec.codecs.len() == 1 && up.spec.codecs[0].mime_type.is_empty()) =>
-                {
-                    true
-                }
-                None => continue,
+            let Some(priority) = crate::codecs::receiver_priority(&up.spec.codecs, mime) else {
+                continue;
             };
+            let primary = priority == 0;
             let before = previous
                 .as_ref()
                 .filter(|source| source.owner == Some(ui))
