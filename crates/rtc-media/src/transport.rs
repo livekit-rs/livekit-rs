@@ -81,10 +81,15 @@ pub(crate) struct RemoteInfo {
 impl RemoteInfo {
     /// A native stream can outlive the SDP source that created it.
     pub(crate) fn accepts_source(&self, ssrc: u32, rid: Option<str0m::media::Rid>) -> bool {
+        // Removing simulcast from the offer retires every RID. An absent
+        // SSRC allowlist permits discovery only on the new RID-less receiver.
         if let Some(sources) = &self.primary_ssrcs {
-            return sources.contains(&ssrc);
+            return rid.is_none() && sources.contains(&ssrc);
         }
-        self.rids.is_empty() || rid.is_some_and(|r| self.rids.iter().any(|id| id == &*r))
+        match rid {
+            Some(rid) => self.rids.iter().any(|id| id == &*rid),
+            None => self.rids.is_empty(),
+        }
     }
 }
 

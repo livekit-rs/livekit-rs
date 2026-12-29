@@ -715,16 +715,21 @@ fn check_mute_packets(
 
 #[test]
 fn publication_reoffer_retires_removed_simulcast_rid() {
-    check_rid_reoffer(&[("q", 101)]);
+    check_rid_reoffer(&[("q", 101)], false);
 }
 
 #[test]
 fn publication_reoffer_preserves_surviving_simulcast_rid_in_either_order() {
-    check_rid_reoffer(&[("q", 101), ("f", 103)]);
-    check_rid_reoffer(&[("f", 103), ("q", 101)]);
+    check_rid_reoffer(&[("q", 101), ("f", 103)], false);
+    check_rid_reoffer(&[("f", 103), ("q", 101)], false);
 }
 
-fn check_rid_reoffer(initial: &[(&str, u32)]) {
+#[test]
+fn publication_reoffer_to_single_stream_drops_cached_and_late_rids() {
+    check_rid_reoffer(&[("q", 101), ("f", 103)], true);
+}
+
+fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
     use str0m::media::{Simulcast, SimulcastLayer};
     let now = Instant::now();
     let mut engine = engine(now);
@@ -760,7 +765,7 @@ fn check_rid_reoffer(initial: &[(&str, u32)]) {
             .unwrap()
             .rtc
             .direct_api()
-            .expect_stream_rx(ssrc.into(), None, mid, Some(rid.into()));
+            .expect_stream_rx(ssrc.into(), None, mid, (!rid.is_empty()).then(|| rid.into()));
         let header = str0m::rtp::RtpHeader {
             ssrc: ssrc.into(),
             payload_type: pt,
@@ -785,10 +790,32 @@ fn check_rid_reoffer(initial: &[(&str, u32)]) {
             api.add_channel("reoffer".into());
         },
         |sdp| {
+            if single {
+                return sdp
+                    .split_inclusive('\n')
+                    .filter(|line| {
+                        !line.starts_with("a=rid:")
+                            && !line.starts_with("a=simulcast:")
+                            && !line.starts_with("a=ssrc:")
+                            && !line.starts_with("a=ssrc-group:")
+                    })
+                    .collect();
+            }
             sdp.replace("a=rid:q ", "a=rid:h ")
                 .replace("send q;f", "send h;f")
         },
     );
+    if single {
+        let info = &engine.transports[&tid].remote_info[&mid];
+        assert!(info.rids.is_empty(), "{info:?}");
+        assert!(info.primary_ssrcs.is_none());
+        assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
+        receive(&mut engine, "q", 101);
+        assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
+        receive(&mut engine, "", 104);
+        assert_eq!(engine.transports[&tid].publication_rtp[&mid].ssrc, 104);
+        return;
+    }
     assert_eq!(engine.transports[&tid].remote_info[&mid].rids, ["h", "f"]);
     if initial.len() == 2 {
         receive(&mut engine, "q", 101);
