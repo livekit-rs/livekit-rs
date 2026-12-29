@@ -1516,7 +1516,8 @@ impl DownTrack {
     pub(crate) fn media_started(&mut self) {
         self.resume_after_pub_mute = false;
         if self.sender_origin.is_none() {
-            self.sender_origin = self.startup_origin.or(self.last_out);
+            // RTPStatsSender ignores padding until the first media packet.
+            self.sender_origin = self.last_out;
         }
         self.reference_offset.get_or_insert(self.ts_offset as u32);
         self.startup_origin = None;
@@ -1561,10 +1562,17 @@ impl DownTrack {
         } else {
             (step.as_micros() as u64).saturating_mul(last.freq.get() as u64) / 1_000_000
         };
-        // Go GetSnTsForBlankFrames advances the uninitialized sender clock
-        // by one tick before adding the audio frame duration. Video startup
-        // uses GetSnTsForPadding and does not make this adjustment.
-        let numer = last.numer + ticks.max(1) + u64::from(startup && !self.is_video());
+        // GetSnTsForBlankFrames starts at the expected sender timestamp,
+        // at least one tick ahead of the last packet. Before real media
+        // RTPStats is uninitialized. Video startup uses padding instead.
+        let base = if startup && self.is_video() {
+            last.numer
+        } else if startup {
+            last.numer + 1
+        } else {
+            self.expected_timestamp(last, wallclock).max(last.numer + 1)
+        };
+        let numer = base + ticks.max(1);
         self.last_out = Some(OutClock {
             numer,
             freq: last.freq,
@@ -3337,13 +3345,16 @@ mod tests {
         d.refresh_target([false; 3], [true; 3]);
         assert_eq!(d.on_frame(0, false, t0), Forward::Send { resumed: false });
         d.out_time(MediaTime::new(48_000, Frequency::FORTY_EIGHT_KHZ), t0);
+        d.media_started();
         d.set_pub_muted(true, t0);
         assert_eq!(d.silence_left, SILENCE_FRAMES);
         assert_eq!(d.on_frame(0, false, t0), Forward::Drop);
         let t = d
             .synth_time(SILENCE_INTERVAL, t0 + SILENCE_INTERVAL, false)
             .unwrap();
-        assert_eq!(t.numer(), 48_960);
+        assert_eq!(t.numer(), 49_920);
+        let next = d.synth_time(SILENCE_INTERVAL, t0 + SILENCE_INTERVAL * 2, false).unwrap();
+        assert_eq!(next.numer(), 50_881);
         d.set_pub_muted(false, t0);
         assert_eq!(d.silence_left, 0);
         d.refresh_target([false; 3], [true; 3]);

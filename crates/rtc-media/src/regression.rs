@@ -531,7 +531,7 @@ fn check_mute_packets(
                                     );
                                     assert_eq!(
                                         header.timestamp,
-                                        ts.wrapping_add(timestamps.len() as u32 * 3000)
+                                        ts.wrapping_add(timestamps.len() as u32 * 3001)
                                     );
                                 }
                                 assert!(payload.ends_with(silence));
@@ -685,11 +685,14 @@ fn check_mute_packets(
     if unsubscribe {
         assert!(!engine.down_by_key.contains_key(&("PA_test".into(), track)));
     }
-    assert!(
-        timestamps
-            .windows(2)
-            .all(|pair| pair[1].wrapping_sub(pair[0]) == step as u32)
-    );
+    let gaps: Vec<_> = timestamps.windows(2).map(|p| p[1].wrapping_sub(p[0])).collect();
+    if video && fragment.is_none() && expected_frames > 0 {
+        // 10 ms polling rounds the 33 ms timer to 40 ms (3600 ticks).
+        // The first blank starts 301 ticks ahead of the sender schedule.
+        assert_eq!(gaps, [3299, 3600, 3600, 3600, 3600]);
+    } else {
+        assert_eq!(gaps, vec![step as u32 + 1; expected_frames.saturating_sub(1)]);
+    }
 }
 
 #[test]
