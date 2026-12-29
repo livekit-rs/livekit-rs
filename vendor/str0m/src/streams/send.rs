@@ -605,8 +605,14 @@ impl StreamTx {
     /// Whether the remote has reported reception for this stream. LiveKit's
     /// `WritePaddingRTP` treats an earlier report as the only proof that the
     /// peer knows this SSRC, so probe padding is refused without it.
-    pub(crate) fn has_receiver_report(&self) -> bool {
-        self.stats.has_receiver_report()
+    pub(crate) fn has_receiver_report(&self, track_reports: bool) -> bool {
+        // Transport statistics survive subscription reuse. LiveKit tracks
+        // validated primary RR blocks separately for each logical sender.
+        if track_reports {
+            self.rr_rtt.has_receiver_report()
+        } else {
+            self.stats.has_receiver_report()
+        }
     }
 
     /// Mid for this stream.
@@ -1242,6 +1248,7 @@ impl StreamTx {
             playout.sent(*seq_no, primary_padding || is_padding || header.has_padding);
         }
         if primary_padding {
+            self.rr_rtt.padding(*seq_no);
             self.rtx_cache.exclude_primary_padding(*seq_no);
             self.primary_barrier = self.last_rtp_write_seq;
             self.primary_offset += 1;

@@ -414,7 +414,7 @@ impl Session {
                     || (self.send_transport_cc
                         && exts.id_of(Extension::TransportSequenceNumber).is_some());
                 if media.kind() == crate::media::MediaKind::Audio
-                    || !stream.has_receiver_report()
+                    || !stream.has_receiver_report(self.receiver_report_rtt_enabled)
                     || !stream.bwe_participating()
                     || !stamped
                 {

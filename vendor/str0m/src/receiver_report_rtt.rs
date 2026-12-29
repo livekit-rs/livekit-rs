@@ -67,6 +67,11 @@ impl Default for Tracker {
     }
 }
 impl Tracker {
+    /// A valid primary acknowledgement is sufficient even without an RTT sample.
+    pub(crate) fn has_receiver_report(&self) -> bool {
+        self.last_reported.is_some()
+    }
+
     pub fn primary(&mut self, seq: u64) {
         self.first.get_or_insert(seq);
         self.highest = self.highest.max(seq);

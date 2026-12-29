@@ -293,7 +293,27 @@ fn controlled_consumer(native: bool, probe: bool) {
             }
             if probe {
                 let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
-                if !probing && tick >= 1500 {
+                if tick == 1500 {
+                    // str0m merges report blocks into SR on duplex peers.
+                    // Like DownTrack.handleRTCP, wait for a standalone RR.
+                    assert_eq!(
+                        rtc.direct_api()
+                            .request_receiver_probe(1, Duration::from_millis(100), now, Some(share_mid)),
+                        Err(str0m::PaddingRequestError::NoSource)
+                    );
+                    let mut api = peer.direct_api();
+                    for (_, up) in engine.ups.iter() {
+                        let ssrc = api.stream_tx_by_mid(up.mid, None).unwrap().ssrc();
+                        assert!(api.remove_stream_tx(ssrc));
+                    }
+                    for mid in [share_mid, camera_mid] {
+                        if let Some(stream) = api.stream_tx_by_mid(mid, None) {
+                            let ssrc = stream.ssrc();
+                            assert!(api.remove_stream_tx(ssrc));
+                        }
+                    }
+                }
+                if !probing && tick >= 2600 {
                     rtc.direct_api()
                         .request_receiver_probe(1100, Duration::from_millis(100), now, Some(share_mid))
                         .expect("two negotiated video senders with receiver reports");
@@ -350,6 +370,18 @@ fn controlled_consumer(native: bool, probe: bool) {
                 assert_eq!(track.packets_probe_rtx, if mid == camera_mid { 2 } else { 1 });
                 assert_eq!(track.packets_padding, 0);
             }
+            // The share is exempt. Rebinding the camera must not authorize
+            // another probe using the previous subscription's RR.
+            rtc.direct_api()
+                .stream_tx_by_mid(camera_mid, None)
+                .unwrap()
+                .reset_receiver_report_source();
+            let now = status.last_output_at.unwrap();
+            assert_eq!(
+                rtc.direct_api()
+                    .request_receiver_probe(1, Duration::from_millis(100), now, Some(camera_mid)),
+                Err(str0m::PaddingRequestError::NoSource)
+            );
         }
         let share = received
             .iter()
