@@ -74,7 +74,6 @@ pub(crate) fn quality_to_spatial(lp: Presence, q: VideoQuality) -> i32 {
 }
 
 /// `SpatialLayerToVideoQuality`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spatial_to_quality(lp: Presence, spatial: i32) -> VideoQuality {
     let Some(lp) = lp else {
         return match spatial {
@@ -172,6 +171,20 @@ pub(crate) fn spatial_for_quality(layers: &[VideoLayer], q: VideoQuality) -> i32
         return 0;
     }
     quality_to_spatial(presence(layers), q)
+}
+
+/// DownTrack.getForwardedVideoDimensions resolves a quality from the
+/// currently published set, even while the forwarder retains an old index.
+pub(crate) fn fec_forwarded_dimensions(layers: &[VideoLayer], spatial: i32) -> (u32, u32) {
+    if spatial < 0 {
+        return (0, 0);
+    }
+    let quality = spatial_to_quality(presence(layers), spatial);
+    layers
+        .iter()
+        .find(|layer| layer.quality == quality)
+        .map(|layer| (layer.width, layer.height))
+        .unwrap_or((0, 0))
 }
 
 /// `GetVideoQualityForSpatialLayer`.
@@ -455,6 +468,19 @@ mod tests {
         assert_eq!(rid_for_spatial(&layers, 2), Some("f"));
         assert_eq!(spatial_for_rid(&layers, "f"), 1);
         assert_eq!(spatial_for_quality(&layers, High), 2);
+    }
+
+    #[test]
+    fn fec_forwarded_dimensions_follow_quality_presence_after_layer_changes() {
+        let mut layers = vec![layer(Low, 180), layer(High, 720)];
+        rewrite_layers(&mut layers, &rids(&["q", "f"]));
+        assert_eq!(fec_forwarded_dimensions(&layers, 0), (320, 180));
+        assert_eq!(fec_forwarded_dimensions(&layers, 1), (1280, 720));
+        // A report can arrive while the old spatial target is still current.
+        assert_eq!(fec_forwarded_dimensions(&layers, 2), (1280, 720));
+        assert_eq!(fec_forwarded_dimensions(&layers[1..], 0), (1280, 720));
+        assert_eq!(fec_forwarded_dimensions(&layers[..1], 1), (0, 0));
+        assert_eq!(fec_forwarded_dimensions(&layers, -1), (0, 0));
     }
 
     #[test]

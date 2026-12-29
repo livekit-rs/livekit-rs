@@ -887,12 +887,7 @@ impl MediaEngine {
             let Some(up) = ups.get(d.up) else {
                 return (0, 0);
             };
-            let quality = crate::layers::quality_for_spatial(&up.layers, d.current);
-            up.layers
-                .iter()
-                .find(|layer| layer.quality == quality)
-                .map(|layer| (layer.width, layer.height))
-                .unwrap_or((0, 0))
+            crate::layers::fec_forwarded_dimensions(&up.layers, d.current)
         };
         t.drain_fec_reports(dims);
     }
