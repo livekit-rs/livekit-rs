@@ -325,7 +325,7 @@ pub(crate) struct Transport {
     pub native_probes: NativeProbeCounters,
     /// Go `StreamAllocator.lastRTTTime`: the periodic pass pulls the ICE RTT at
     /// most every `cRTTPullInterval` (30 s) and hands it to the estimator.
-    pub last_rtt_pull: Instant,
+    pub(crate) last_rtt_pull: Instant,
     pub layer_bitrates: crate::allocator::LayerBitrateCache,
     pub allocated_bps: u64,
     pub allocation_overshoot_bps: u64,
@@ -499,7 +499,7 @@ impl Transport {
             allocator_ping_at: None,
             probe_locks: Vec::new(),
             native_probes: NativeProbeCounters::default(),
-            last_rtt_pull: now,
+            last_rtt_pull: now.checked_sub(Duration::from_secs(30)).unwrap_or(now),
             layer_bitrates: Default::default(),
             allocated_bps: 0,
             allocation_overshoot_bps: 0,
@@ -527,6 +527,23 @@ impl Transport {
 
     pub(crate) fn role(&self) -> PcRole {
         self.spec.role
+    }
+
+    /// StreamAllocator polls PCTransport.GetRTT after probing, even if the
+    /// selected pair has no sample. Peer reports use a separate RTT clock.
+    pub(crate) fn poll_allocator_rtt(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_rtt_pull) <= Duration::from_secs(30) {
+            return;
+        }
+        self.last_rtt_pull = now;
+        let Some(rtt) = self.rtc.selected_ice_rtt() else {
+            return;
+        };
+        if let Some(remote) = &mut self.remote_feedback {
+            remote.update_ice_rtt(rtt);
+        } else if let Some(send_side) = &mut self.send_side {
+            send_side.update_rtt(rtt.as_secs_f64());
+        }
     }
 
     /// Carries down tracks (dual subscriber or single PC).

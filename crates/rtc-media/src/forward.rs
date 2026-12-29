@@ -1829,20 +1829,25 @@ impl MediaEngine {
                 };
                 let connected = t.probe_path_connected();
                 let overridden = t.bw_override_bps > 0;
+                let mut started = false;
                 if t.allocator_deficient && connected && !overridden
                     && let Some(remote) = &mut t.remote_feedback
                 {
                     if remote.media_probe_due(now) {
                         reallocate.push((tid, AllocationPass::MediaProbe));
-                    } else if remote.maybe_start(
-                        remote.next_probe_payload,
-                        connected,
-                        overridden,
-                        &mut t.rtc,
-                        now,
-                    ) {
-                        self.mark_dirty(tid);
+                    } else {
+                        started = remote.maybe_start(
+                            remote.next_probe_payload,
+                            connected,
+                            overridden,
+                            &mut t.rtc,
+                            now,
+                        );
                     }
+                }
+                t.poll_allocator_rtt(now);
+                if started {
+                    self.mark_dirty(tid);
                 }
                 continue;
             }
@@ -1922,16 +1927,7 @@ impl MediaEngine {
                 .send_side
                 .as_ref()
                 .and_then(|send_side| send_side.prober_deadline(now));
-            // Step D: the estimator's RTT is pulled from the ICE getter at most
-            // every `cRTTPullInterval` (30 s). A TWCC report age is never a
-            // substitute, and the pull is due even when no RTT is available yet.
-            if now.saturating_duration_since(t.last_rtt_pull) >= std::time::Duration::from_secs(30)
-            {
-                t.last_rtt_pull = now;
-                if let (Some(send_side), Some(rtt)) = (&mut t.send_side, t.rtt) {
-                    send_side.update_rtt(rtt.as_secs_f64());
-                }
-            }
+            t.poll_allocator_rtt(now);
             if ping.media_boost {
                 reallocate.push((tid, AllocationPass::MediaProbe));
             }

@@ -1672,6 +1672,11 @@ impl Rtc {
         self.ice.nominated_transport()
     }
 
+    /// Current STUN round trip time of the nominated ICE pair.
+    pub fn selected_ice_rtt(&self) -> Option<std::time::Duration> {
+        self.ice.nominated_pair_rtt()
+    }
+
     /// Drain authenticated Receiver Report fraction loss for live primary
     /// senders. Enabled with receiver-report observation; drain after each input.
     pub fn take_receiver_report_loss(&mut self) -> Vec<ReceiverReportLoss> {

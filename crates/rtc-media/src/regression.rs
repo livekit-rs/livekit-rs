@@ -4180,6 +4180,35 @@ fn send_side_twcc_reports_are_the_allocation_authority_for_the_stream_allocator(
 }
 
 #[test]
+fn allocator_ping_never_feeds_peer_report_delay_into_ice_rtt() {
+    let start = Instant::now();
+    let (mut engine, tid, _) = peer_stats_allocation_fixture(start);
+    let at = start + Duration::from_secs(31);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.rtt = Some(Duration::from_secs(90));
+    t.allocator_ping_at = Some(at);
+    engine.probe_ping(at);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    assert_eq!(t.last_rtt_pull, at);
+    assert!(t.send_side.as_ref().unwrap().rtt() < 1.0);
+
+    t.send_side.as_mut().unwrap().update_rtt(0.5);
+    let before = t.send_side.as_ref().unwrap().rtt();
+    let deadline = at + Duration::from_secs(30);
+    t.poll_allocator_rtt(deadline);
+    assert_eq!(t.last_rtt_pull, at);
+    let next = deadline + Duration::from_nanos(1);
+    t.poll_allocator_rtt(next);
+    assert_eq!(t.last_rtt_pull, next);
+    let expected = match t.rtc.selected_ice_rtt() {
+        None => before,
+        Some(Duration::ZERO) => 0.070,
+        Some(sample) => (before + sample.as_secs_f64()) / 2.0,
+    };
+    assert_eq!(t.send_side.as_ref().unwrap().rtt(), expected);
+}
+
+#[test]
 fn peer_stats_rtt_latches_the_selected_pair_without_moving_the_allocation() {
     let start = Instant::now();
     let (mut engine, tid, di) = peer_stats_allocation_fixture(start);

@@ -174,7 +174,6 @@ pub(crate) struct Feedback {
     output_totals: Counts,
     next_poll: Option<Instant>,
     origin: Instant,
-    last_rtt: Instant,
     /// Probe/congestion ledger for this owner; `probes` stays unused in this mode.
     pub(crate) counters: ProbeCounters,
 }
@@ -205,7 +204,6 @@ impl Feedback {
             output_totals: Counts::default(),
             next_poll: None,
             origin: now,
-            last_rtt: now,
             counters: ProbeCounters::default(),
         }
     }
@@ -411,14 +409,8 @@ impl Feedback {
             tracing::info!(at=?now, last_output_at=?last, "remote stream allocator resetting receiver policy to enable probing");
         }
     }
-    pub fn rtt(&mut self, rtt: Option<Duration>, now: Instant) {
-        // Official stream allocator polls ICE RTT every30s, not cached TWCC RTT.
-        if now.duration_since(self.last_rtt) > Duration::from_secs(30) {
-            self.last_rtt = now;
-            if let Some(rtt) = rtt {
-                self.policy.update_rtt(rtt.as_secs_f64());
-            }
-        }
+    pub(crate) fn update_ice_rtt(&mut self, rtt: Duration) {
+        self.policy.update_rtt(rtt.as_secs_f64());
     }
     pub fn estimate(
         &mut self,

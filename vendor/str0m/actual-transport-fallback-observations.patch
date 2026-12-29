@@ -17,7 +17,7 @@
          }
      }
      /// Drain actual authenticated receiver-report RTT observations in arrival
-@@ -1473,6 +1474,23 @@
+@@ -1473,6 +1474,28 @@
      /// Default false; transport crypto, ICE and SCTP are retained on restart.
      pub fn set_rtp_stream_restart_detection(&mut self, enabled: bool) {
          self.session.rtp_stream_restart_detection = enabled;
@@ -32,6 +32,11 @@
 +    /// preference or periodic byte counter is treated as a selected route.
 +    pub fn selected_ice_transport(&self) -> Option<(net::Protocol, bool)> {
 +        self.ice.nominated_transport()
++    }
++
++    /// Current STUN round trip time of the nominated ICE pair.
++    pub fn selected_ice_rtt(&self) -> Option<std::time::Duration> {
++        self.ice.nominated_pair_rtt()
 +    }
 +
 +    /// Drain authenticated Receiver Report fraction loss for live primary

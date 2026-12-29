@@ -1228,9 +1228,7 @@ impl MediaEngine {
                 t.rtt = Some(rtt);
             }
             if t.has_bwe {
-                if let Some(remote) = &mut t.remote_feedback {
-                    // Official Remote policy consumes ICE selected-pair RTT, not TWCC report age.
-                    remote.rtt(pair_rtt, now);
+                if t.remote_feedback.is_some() {
                     return;
                 }
                 let capacity_before = t.capacity();
