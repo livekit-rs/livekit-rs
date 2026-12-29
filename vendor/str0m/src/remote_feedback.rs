@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 pub struct RemoteFeedbackStats {
     /// Negotiated media identity. The application must still select its video tracks.
     pub mid: Mid,
+    /// Audio startup silence is metered as padding but never probes video bandwidth.
+    pub is_audio: bool,
     /// Actual primary SSRC of this local sender.
     pub ssrc: u32,
     /// Negotiated retransmission SSRC, when configured.
@@ -53,6 +55,7 @@ impl RemoteFeedbackMeter {
         Self {
             stats: RemoteFeedbackStats {
                 mid,
+                is_audio: false,
                 ssrc: 0,
                 rtx_ssrc: None,
                 generation: 0,

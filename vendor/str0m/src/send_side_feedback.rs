@@ -19,6 +19,8 @@ pub struct SendSidePacket {
     /// RTP padding. This is what an estimator must meter, because it is what
     /// actually goes onto the network.
     pub packet_bytes: usize,
+    /// Audio is tracked by TWCC but is outside the video allocator probe cluster.
+    pub is_audio: bool,
     /// Whether this datagram is padding (blank padding or probe padding).
     pub is_padding: bool,
     /// Whether this datagram is an RTX retransmission.

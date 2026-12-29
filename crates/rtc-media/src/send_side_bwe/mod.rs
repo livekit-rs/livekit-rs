@@ -618,9 +618,10 @@ impl SendSideBwe {
         // stamped value, which is metered here and then reported.
         // DownTrack.writeDroppedSlotPadding uses ProbeClusterIdInvalid
         // even while an allocator probe is active. Still track its TWCC.
-        let dropped_slot = packet.is_dropped_slot();
-        let is_probe = packet.is_padding && !dropped_slot;
-        let stamp = if dropped_slot {
+        // StreamAllocator.AddTrack stamps only video downtracks.
+        let eligible = !packet.is_audio && !packet.is_dropped_slot();
+        let is_probe = packet.is_padding && eligible;
+        let stamp = if !eligible {
             PROBE_CLUSTER_ID_INVALID
         } else {
             self.stamped_cluster_id
@@ -1091,6 +1092,7 @@ mod tests {
             header_bytes: 20,
             payload_bytes: packet_bytes.saturating_sub(20),
             packet_bytes,
+            is_audio: false,
             is_padding: false,
             is_rtx: false,
             twcc_negotiated: true,
@@ -1167,6 +1169,7 @@ mod tests {
             header_bytes: 12,
             payload_bytes: 800,
             packet_bytes: 812,
+            is_audio: false,
             is_padding: true,
             is_rtx: false,
             twcc_negotiated: false,
@@ -1208,6 +1211,7 @@ mod tests {
                 header_bytes: 20,
                 payload_bytes: 100,
                 packet_bytes: 120,
+                is_audio: false,
                 is_padding: false,
                 is_rtx: false,
                 twcc_negotiated: true,
@@ -1336,6 +1340,7 @@ mod tests {
                 header_bytes: 20,
                 payload_bytes: 1_480,
                 packet_bytes: 1_500,
+                is_audio: false,
                 is_padding: true,
                 is_rtx: false,
                 twcc_negotiated: true,
@@ -1391,6 +1396,20 @@ mod tests {
         baseline.handle(SendSideFeedback::Sent(slot)).unwrap();
         assert_eq!(baseline.stats().tracked_packets, 1);
         assert_eq!(baseline.stats().uncharged_padding_packets, 1);
+        assert_eq!(baseline.observer.pci.result.bytes(), 0);
+        for (sequence, startup) in [(10, true), (11, false)] {
+            let audio = SendSidePacket {
+                is_audio: true,
+                is_padding: startup,
+                payload_bytes: 80,
+                packet_bytes: slot.header_bytes + 80,
+                sequence,
+                transport_sequence: Some(sequence),
+                ..slot
+            };
+            baseline.handle(SendSideFeedback::Sent(audio)).unwrap();
+        }
+        assert_eq!(baseline.stats().tracked_packets, 3);
         assert_eq!(baseline.observer.pci.result.bytes(), 0);
         let asked = demand(&baseline.process_prober(now + Duration::from_millis(60)));
 

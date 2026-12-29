@@ -362,6 +362,9 @@ fn check_mute_packets(
     let server_addr: std::net::SocketAddr = "127.0.0.1:9011".parse().unwrap();
     let client_addr: std::net::SocketAddr = "127.0.0.1:9012".parse().unwrap();
     let t = engine.transports.get_mut(&tid).unwrap();
+    if startup {
+        t.rtc.direct_api().set_remote_feedback_meter(true);
+    }
     let candidate = t
         .rtc
         .add_local_candidate(Candidate::host(server_addr, "udp").unwrap())
@@ -541,6 +544,12 @@ fn check_mute_packets(
         let di = engine.down_by_key[&("PA_test".into(), track.clone())];
         let mid = engine.downs.get(di).unwrap().mid.unwrap();
         let mut direct = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+        if !video {
+            let stats = direct.remote_feedback_stats();
+            let audio = stats.iter().find(|s| s.mid == mid).unwrap();
+            assert!(audio.is_audio);
+            assert_eq!(audio.packets_padding, expected_frames as u64);
+        }
         let tx = direct.stream_tx_by_mid(mid, None).unwrap();
         assert_eq!(
             tx.debug_primary_packets(),
@@ -3182,6 +3191,7 @@ fn send_side_sent(at: Instant, sequence: u16) -> str0m::SendSideFeedback {
         header_bytes: 20,
         payload_bytes: 1_180,
         packet_bytes: 1_200,
+        is_audio: false,
         is_padding: false,
         is_rtx: false,
         twcc_negotiated: true,
@@ -8282,6 +8292,7 @@ fn pion_feedback_owner_generation_is_retired_on_transport_failure() {
         // The interceptor path sizes an ack from header plus payload; the
         // padding fields only matter to the native send-side owner.
         packet_bytes: 120,
+        is_audio: false,
         is_padding: false,
         is_rtx: false,
         twcc_negotiated: true,
@@ -8381,6 +8392,7 @@ fn actual_source_owner_dispatches_prefix_before_later_admitted_error() {
                     header_bytes,
                     payload_bytes,
                     packet_bytes: header_bytes + payload_bytes,
+                    is_audio: false,
                     is_padding: false,
                     is_rtx: false,
                     twcc_negotiated: true,

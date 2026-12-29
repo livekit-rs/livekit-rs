@@ -539,7 +539,9 @@ impl StreamTx {
     }
 
     pub(crate) fn remote_feedback_stats(&self) -> Option<crate::RemoteFeedbackStats> {
-        self.remote_feedback.as_ref().map(|m| m.stats)
+        let mut stats = self.remote_feedback.as_ref()?.stats;
+        stats.is_audio = self.is_audio();
+        Some(stats)
     }
 
     /// The (primary) SSRC of this encoded stream.

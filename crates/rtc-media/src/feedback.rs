@@ -313,12 +313,12 @@ impl Feedback {
             }
         }
         // Probe padding is executed on whichever local stream the executor picks,
-        // which need not be a tracked video m-line: count every stream's padding,
-        // as fixed Go's probe cluster counts all bytes the pacer sent for it.
+        // including untracked video. StreamAllocator.AddTrack excludes audio,
+        // so its OnTrack silence cannot advance the cluster clock or budget.
         // Counting only video m-lines left the probe "unsent" and re-requested.
         self.padding_previous
             .retain(|key, _| stats.iter().any(|s| (s.mid, s.ssrc, s.generation) == *key));
-        for s in stats {
+        for s in stats.iter().filter(|s| !s.is_audio) {
             let key = (s.mid, s.ssrc, s.generation);
             let probe_packets = s.packets_padding + s.packets_probe_rtx;
             let probe_bytes = s.bytes_padding + s.bytes_probe_rtx;
@@ -1272,6 +1272,7 @@ mod counter_tests {
     fn sample(mid: Mid, generation: u64, packets: u32, bytes: u64) -> RemoteFeedbackStats {
         RemoteFeedbackStats {
             mid,
+            is_audio: false,
             ssrc: 100,
             rtx_ssrc: Some(101),
             generation,
@@ -1346,6 +1347,10 @@ mod counter_tests {
         other.last_padding_at = Some(start + duration);
         other.packets_padding = 1;
         other.bytes_padding = 200;
+        let audio = RemoteFeedbackStats { is_audio: true, mid: Mid::new(), ..other };
+        let waiting = f.counts(&[media, audio]);
+        assert_eq!(waiting.padding_bytes, 0);
+        assert!(!waiting.reached(start, duration, 100, 100));
         let sent = f.counts(&[media, other]);
         assert!(!sent.reached(start, duration, 300, 301));
         assert!(sent.reached(start, duration, 300, 300));
