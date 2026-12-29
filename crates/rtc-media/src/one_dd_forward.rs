@@ -377,7 +377,9 @@ impl MediaEngine {
             if !transport.usable() || !transport.can_send(mid) {
                 continue;
             }
-            down.refresh_source_target(available, configured_layers, up.svc);
+            if down.refresh_source_target(available, configured_layers, up.svc) {
+                down.sync_deficient_rtx(transport, mid);
+            }
             // A ONE/RID selector retires DD on the current nonempty missing
             // packet and still evaluates that packet using outer Simulcast.
             if !configured || (!blank && parsed.is_none()) {

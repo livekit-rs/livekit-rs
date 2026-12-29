@@ -458,7 +458,12 @@ impl MediaEngine {
                 let (Some(target), Some(mid)) = (d.transport, d.mid) else {
                     continue;
                 };
-                d.refresh_source_target(available, configured_layers, up.svc);
+                if d.refresh_source_target(available, configured_layers, up.svc)
+                    && d.allocation_deficient
+                    && let Some(t) = transports.get_mut(&target)
+                {
+                    d.sync_deficient_rtx(t, mid);
+                }
                 if d.target < 0 {
                     continue;
                 }

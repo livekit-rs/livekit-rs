@@ -26,6 +26,18 @@ use crate::quality;
 use crate::transport::{IoCounters, Transport};
 use crate::uptrack::UpTrack;
 
+impl DownTrack {
+    // Go FilterRTX reads the live selector for each NACK. Update str0m's
+    // cached limit even when a target change drops the triggering packet.
+    pub(crate) fn sync_deficient_rtx(&self, transport: &mut Transport, mid: Mid) {
+        if self.allocation_deficient
+            && let Some(stream) = transport.rtc.direct_api().stream_tx_by_mid(mid, None)
+        {
+            stream.set_rtx_max_spatial(self.rtx_max_spatial());
+        }
+    }
+}
+
 // Go gates both WriteRTP and keyFrameRequester before layer selection.
 // An undeliverable keyframe must not lock the layer before the first connection.
 pub(crate) fn downtrack_writable(
@@ -1266,6 +1278,9 @@ impl MediaEngine {
                         Some(prepared) => Some(prepared),
                         None => {
                             d.stop_forwarding();
+                            if let Some(t) = transports.get_mut(&out_tid) {
+                                d.sync_deficient_rtx(t, mid);
+                            }
                             // Resync clears the deadline. Retry even if the first
                             // PLI is lost and no more AV1 packets arrive.
                             d.arm_layer_lock(now);
