@@ -40,6 +40,7 @@ pub enum RpcErrorOrigin {
     Application,
     Remote,
     NoResponse,
+    NoSubscriber,
     Publish,
     Transport,
     Canceled,
@@ -88,7 +89,10 @@ impl RpcError {
         self
     }
     pub fn is_local_no_response(&self) -> bool {
-        self.origin == RpcErrorOrigin::NoResponse
+        matches!(self.origin, RpcErrorOrigin::NoResponse | RpcErrorOrigin::NoSubscriber)
+    }
+    pub(crate) fn is_no_subscriber(&self) -> bool {
+        self.origin == RpcErrorOrigin::NoSubscriber
     }
     pub fn is_transport(&self) -> bool {
         self.origin == RpcErrorOrigin::Transport
@@ -634,6 +638,12 @@ impl RpcClient {
         // Existing Redis drop boundary remains before decoding the result.
         drop(subscriptions);
         let response = result?;
+        // Reserved PSRPC broker response. A silent Redis or local channel
+        // remains an ordinary timeout, even when PUBLISH returned zero.
+        if response.message.code == "psrpc.unanswered" {
+            return Err(RpcError::new("unavailable", "no response from servers: no server is subscribed")
+                .with_origin(RpcErrorOrigin::NoSubscriber));
+        }
         if !response.message.error.is_empty() {
             return Err(RpcError::remote_received(response));
         }
@@ -735,7 +745,7 @@ impl RpcClient {
                         let response=received_response_for_bus(&self.bus,&bytes?)?;
                         if response.message.request_id!=id {continue;}
                         // Even a queue RPC can receive an error before a valid bid.
-                        if response.message.error.is_empty() {return Ok(response);}
+                        if response.message.error.is_empty() || response.message.code == "psrpc.unanswered" {return Ok(response);}
                         state.remote_error=Some(RpcError::remote_received(response));
                     }
                 }

@@ -387,6 +387,10 @@ impl FakeStopWorker {
                             status: pb::EgressStatus::EgressEnding as i32,
                             ..Default::default()
                         }),
+                        Some(StopOutcome::Reply("psrpc.unanswered")) => {
+                            *owner.outcome.lock().unwrap() = Some(StopOutcome::Reply("ok"));
+                            Err(RpcError::new("psrpc.unanswered", "broker signal"))
+                        }
                         Some(StopOutcome::Reply(code)) => {
                             Err(RpcError::new(code, "handler refused the stop"))
                         }
@@ -1143,6 +1147,71 @@ async fn egress_state_update_persistence_keeps_launch_when_io_leg_fails() {
 // ---------------------------------------------------------------------------
 // leaf: WORKER_BACKEND:Egress.cancel_terminate_disconnect
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis database"]
+async fn stop_egress_checks_store_even_without_a_handler_client() {
+    let (store, _redis) = owned_store().await;
+    let io = IoInfo::new(
+        Some(store.clone()),
+        Arc::new(Recorder::default()),
+        Arc::new(CatalogSipCallbacks::new(None)),
+    );
+    let gateway = EgressGateway::new(None, io.clone(), FixtureRooms::new("RM_stop"), Duration::from_secs(3));
+    let token = record_token();
+    let stop = || gateway.stop(
+        Some(&token),
+        pb::StopEgressRequest { egress_id: "EG_absent_handler".into() },
+        options(Duration::from_secs(3)),
+    );
+    let mut info = pb::EgressInfo {
+        egress_id: "EG_absent_handler".into(),
+        room_name: "stop-room".into(),
+        status: pb::EgressStatus::EgressActive as i32,
+        ..Default::default()
+    };
+    assert_eq!(stop().await.unwrap_err().code, "not_found");
+    store.store_egress(&info).await.unwrap();
+    assert_eq!(stop().await.unwrap_err().message, "egress not connected (redis required)");
+    info.status = pb::EgressStatus::EgressComplete as i32;
+    info.ended_at = 5;
+    store.update_egress(&info).await.unwrap();
+    let error = stop().await.unwrap_err();
+    assert_eq!(error.code, "failed_precondition");
+    assert_eq!(error.message, "egress with status EGRESS_COMPLETE cannot be stopped");
+
+    // Inject the broker sentinel on the actual PSRPC response path. A
+    // terminal recording must veto the second call even if it would succeed.
+    let bus = local_bus();
+    let client = Arc::new(RpcClient::new(bus.clone(), 32).unwrap());
+    let connected = EgressGateway::new(
+        Some(client.clone()), io, FixtureRooms::new("RM_stop"), Duration::from_secs(3),
+    );
+    for active in [false, true] {
+        if active {
+            info.egress_id = "EG_live_retry".into();
+            info.status = pb::EgressStatus::EgressActive as i32;
+            info.ended_at = 0;
+            store.store_egress(&info).await.unwrap();
+        }
+        let worker = FakeStopWorker::start(
+            bus.clone(), &info.egress_id, StopOutcome::Reply("psrpc.unanswered"), None,
+        ).await;
+        let result = connected.stop(
+            Some(&token),
+            pb::StopEgressRequest { egress_id: info.egress_id.clone() },
+            options(Duration::from_secs(3)),
+        ).await;
+        if active {
+            assert_eq!(result.unwrap().status, pb::EgressStatus::EgressEnding as i32);
+            assert_eq!(worker.stop_count(), 2);
+        } else {
+            assert_eq!(result.unwrap_err().code, "failed_precondition");
+            assert_eq!(worker.stop_count(), 1);
+        }
+        worker.shutdown().await;
+    }
+}
 
 /// Cancel goes to the `EgressHandler|<egressID>` topic and a handler answer is
 /// returned as-is; only when that leg fails does the stored status decide

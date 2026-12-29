@@ -270,7 +270,11 @@ impl EgressGateway {
             {
                 Ok(response) => return WireValue::decode(&response.raw).map_err(Into::into),
                 Err(error) => {
-                    if !retry.next(&error) {
+                    // StopEgress owns the no-subscriber retry decision because
+                    // it must reload the recording before every retry.
+                    if (spec.method == "StopEgress" && error.is_no_subscriber())
+                        || !retry.next(&error)
+                    {
                         return Err(error);
                     }
                     wait_for_retry(&options, Duration::ZERO).await?;
@@ -356,7 +360,6 @@ impl EgressGateway {
         options: CallOptions,
     ) -> Result<WireValue<pb::EgressInfo>, RpcError> {
         Self::record(auth)?;
-        self.client()?;
         let spec = MethodSpec {
             service: "EgressHandler".into(),
             method: "StopEgress".into(),
@@ -364,21 +367,25 @@ impl EgressGateway {
             require_claim: true,
             queue: true,
         };
-        match self.handler_call(&spec, request.clone(), options).await {
-            Ok(info) => Ok(info),
-            Err(error) => {
-                let current = self.io.get_egress(&request.message.egress_id).await?;
-                if is_in_flight(current.status) {
-                    Err(error)
-                } else {
-                    Err(RpcError::new(
-                        "failed_precondition",
-                        format!(
-                            "egress with status {} cannot be stopped",
-                            status_name(current.status)
-                        ),
-                    ))
-                }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let error = match self.handler_call(&spec, request.clone(), options.clone()).await {
+                Ok(info) => return Ok(info),
+                Err(error) => error,
+            };
+            // Even a missing launcher must defer to the stored status.
+            let current = self.io.get_egress(&request.message.egress_id).await?;
+            if !is_in_flight(current.status) {
+                return Err(RpcError::new(
+                    "failed_precondition",
+                    format!("egress with status {} cannot be stopped", status_name(current.status)),
+                ));
+            }
+            if !error.is_no_subscriber()
+                || std::time::Instant::now() > deadline
+                || wait_for_retry(&options, Duration::from_secs(1)).await.is_err()
+            {
+                return Err(error);
             }
         }
     }
