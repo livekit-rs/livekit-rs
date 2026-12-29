@@ -801,3 +801,58 @@ async fn early_reply_then_success(code: &str, error: &str) {
     requests.unsubscribe(&spec.request_channel()).await.unwrap();
     client.close_and_wait().await;
 }
+
+#[tokio::test]
+async fn blocked_local_grant_survives_method_timeout() {
+    let local = local();
+    let bus = RpcBus::from(local.clone());
+    let spec = spec();
+    let mut requests = local
+        .subscribe_sized(&spec.request_channel(), true, 1)
+        .await;
+    let channel = spec.claim_channel();
+    let mut grants = local.subscribe_sized(&channel, false, 1).await;
+    bus.publish(&channel, &pb::ClaimResponse::default())
+        .await
+        .unwrap();
+    let client = RpcClient::new(local, 4).unwrap();
+    let mut options = CallOptions::new(Duration::from_millis(250));
+    options.selection.accept_first = true;
+    let payload = lk_protocol::livekit::AgentDispatch::default();
+    let call = client.unary::<_, lk_protocol::livekit::AgentDispatch>(&spec, &payload, options);
+    pin_mut!(call);
+    let bytes = tokio::select! {
+        result = &mut call => panic!("early completion: {result:?}"),
+        bytes = requests.recv() => bytes.unwrap(),
+    };
+    let request = wire::decode::<pb::Request>(&bytes, bus.limits().wire)
+        .unwrap()
+        .message;
+    bus.publish(
+        &channels::claim_request(&spec.service, &request.client_id),
+        &pb::ClaimRequest {
+            request_id: request.request_id.clone(),
+            server_id: "winner".into(),
+            affinity: 1.0,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(350), &mut call)
+        .await
+        .is_err());
+    grants.recv().await.unwrap();
+    assert_eq!(call.await.unwrap_err().code, "deadline_exceeded");
+    let bytes = tokio::time::timeout(Duration::from_secs(1), grants.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let grant = wire::decode::<pb::ClaimResponse>(&bytes, bus.limits().wire)
+        .unwrap()
+        .message;
+    assert_eq!(grant.request_id, request.request_id);
+    assert_eq!(grant.server_id, "winner");
+    grants.unsubscribe(&channel).await.unwrap();
+    requests.unsubscribe(&spec.request_channel()).await.unwrap();
+    client.close();
+}

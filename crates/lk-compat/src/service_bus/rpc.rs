@@ -780,11 +780,18 @@ impl RpcClient {
                 server_id: selected.server,
             };
             let claim_channel = spec.claim_channel();
-            tokio::select! {
-                biased;
-                _=tokio::time::sleep_until(deadline.into())=>return Err(RpcError::timed_out()),
-                granted=self.bus.publish(&claim_channel, &grant)=>granted.map_err(RpcError::publish_failed)?,
-            };
+            let publish = self.bus.publish(&claim_channel, &grant);
+            if self.bus.is_local() {
+                // Go localbus completes a blocked grant before checking caller expiry.
+                publish.await
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline.into()) => return Err(RpcError::timed_out()),
+                    granted = publish => granted,
+                }
+            }
+            .map_err(RpcError::publish_failed)?;
         }
         loop {
             let bytes = if self.bus.is_local() {
