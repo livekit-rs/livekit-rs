@@ -1267,6 +1267,9 @@ fn single_pc_channel_mode(
     }));
     let track = TrackSid::from("TR_loopback");
     engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);
+    // Exercise both mono and stereo subscriptions on the same single-PC path.
+    let stereo = audio_pt == 111 && !nack_loss;
+    engine.ups.iter_mut().next().unwrap().1.spec.stereo = stereo;
     engine.subscribe(
         DownTrackSpec {
             subscriber: ParticipantSid::from("PA_test"),
@@ -1285,6 +1288,17 @@ fn single_pc_channel_mode(
     assert!(answer_events.iter().any(|e| matches!(e,
         MediaEvent::LocalDescription { sdp, .. } if sdp.contains("a=msid:PA_test|TR_loopback TR_loopback")
     )), "single-PC answer advertises the LiveKit subscription identity");
+    let answer = answer_events
+        .iter()
+        .find_map(|event| match event {
+            MediaEvent::LocalDescription { sdp, .. } => Some(sdp),
+            _ => None,
+        })
+        .unwrap();
+    for section in crate::sdp_munge::split_sections(answer).1 {
+        let subscribed = section.contains("a=msid:PA_test|TR_loopback TR_loopback");
+        assert_eq!(section.contains("sprop-stereo=1"), stereo && subscribed);
+    }
     let channel_id = channel_id.unwrap();
     let rx_mid = rx_mid.unwrap();
     if nack_loss {
@@ -6651,6 +6665,15 @@ fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payloa
                 None,
             );
         });
+        let first_pt = announced.iter().find_map(|event| match event {
+            MediaEvent::LocalDescription { sdp, .. } => sdp
+                .lines()
+                .find(|line| line.starts_with("m=audio "))?
+                .split_whitespace()
+                .nth(3),
+            _ => None,
+        });
+        assert_eq!(first_pt, Some(if promoted { "63" } else { "111" }));
         let mid = published_mid(&announced);
         assert!(
             announced.iter().any(|e| matches!(

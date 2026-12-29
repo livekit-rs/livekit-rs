@@ -830,6 +830,15 @@ impl MediaEngine {
                     if let Some((stereo, no_dtx)) = opts {
                         out = Some(sdp_munge::munge_opus_answer(sec, stereo, no_dtx));
                     }
+                    // Advertise the same codec order as the receiver selected for this MID.
+                    if t.remote_info.get(&mid).is_some_and(|info| info.receiver_prefers_red) {
+                        out = Some(sdp_munge::prioritize_publisher_codec(
+                            out.as_deref().unwrap_or(sec),
+                            "audio/red",
+                            None,
+                            false,
+                        ));
+                    }
                 }
                 if sdp_munge::section_kind(sec) == Some("video")
                     && receiving
@@ -910,6 +919,8 @@ impl MediaEngine {
                         );
                         let rewritten = if d.is_video() {
                             sdp_munge::subscriber_video_feedback(&rewritten, subscriber_twcc)
+                        } else if ups.get(d.up).is_some_and(|u| u.spec.stereo) {
+                            sdp_munge::add_opus_sprop_stereo(&rewritten)
                         } else {
                             rewritten
                         };
