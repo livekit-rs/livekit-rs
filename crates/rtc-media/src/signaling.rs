@@ -653,35 +653,30 @@ impl MediaEngine {
                         .unwrap_or_else(|| m.track_id().to_string());
                     // Go resolves explicit preferences by SDP CID before the
                     // Opus RED fallback, including synthesized WHIP tracks.
-                    let preferred_audio_mime = if kind != MediaKind::Audio {
-                        None
+                    let preferred = if let Some(previous) = t.publisher_codec_preferences.get(&s.mid) {
+                        *previous
                     } else {
-                        let preferred = if let Some(previous) =
-                            t.publisher_audio_preferences.get(&s.mid)
-                        {
-                            *previous
-                        } else {
-                            s.preference_id.as_deref().and_then(|id| {
-                                let spec = match_expected(
-                                    &t.expected,
-                                    TrackKind::Audio,
-                                    id,
-                                    &claimed_audio,
-                                )?;
+                        s.preference_id.as_deref().and_then(|id| {
+                            let spec = match_expected(
+                                &t.expected,
+                                codecs::track_kind(kind),
+                                id,
+                                if kind == MediaKind::Audio { &claimed_audio } else { &[] },
+                            )?;
+                            if kind == MediaKind::Audio {
                                 claimed_audio.push(spec.sid.clone());
-                                publisher_audio_preference(spec, id, s.offers_opus_red)
-                            })
-                        };
-                        let negotiated = preferred.and_then(|mime| {
-                            t.find_negotiated_codec(s.mid, |actual| actual.eq_ignore_ascii_case(mime))
-                        });
-                        t.publisher_audio_preferences.entry(s.mid).or_insert(negotiated);
-                        negotiated
+                            }
+                            publisher_codec_preference(spec, id, s.offers_opus_red)
+                        })
                     };
+                    let preferred_mime = preferred.and_then(|mime| {
+                        t.find_negotiated_codec(s.mid, |actual| actual.eq_ignore_ascii_case(mime))
+                    });
+                    t.publisher_codec_preferences.entry(s.mid).or_insert(preferred_mime);
                     let info = RemoteInfo {
                         primary_ssrcs: s.primary_ssrcs.clone(),
                         msid_track_id,
-                        preferred_audio_mime,
+                        preferred_mime,
                         rids: if s.rids.is_empty() {
                             rids_of(m.rids_rx())
                         } else {
@@ -689,7 +684,7 @@ impl MediaEngine {
                         },
                     };
                     if t.remote_mids.insert(s.mid) {
-                        let mime_type = preferred_audio_mime
+                        let mime_type = preferred_mime
                             .unwrap_or_else(|| mime_of_media(&t.rtc, m))
                             .to_string();
                         let receiver_ssrc = if s.sdp_registration {
@@ -733,9 +728,7 @@ impl MediaEngine {
                     }
                     t.remote_info.insert(s.mid, info);
                 } else {
-                    if kind == MediaKind::Audio {
-                        t.publisher_audio_preferences.entry(s.mid).or_insert(None);
-                    }
+                    t.publisher_codec_preferences.entry(s.mid).or_insert(None);
                     not_receiving.push(s.mid);
                 }
                 // A native one-shot client can publish and receive on the same
@@ -873,7 +866,7 @@ impl MediaEngine {
                         out = Some(sdp_munge::munge_opus_answer(sec, stereo, no_dtx));
                     }
                     // Advertise the same codec order as the receiver selected for this MID.
-                    if let Some(mime) = t.remote_info.get(&mid).and_then(|info| info.preferred_audio_mime)
+                    if let Some(mime) = t.remote_info.get(&mid).and_then(|info| info.preferred_mime)
                     {
                         out = Some(sdp_munge::prioritize_publisher_codec(
                             out.as_deref().unwrap_or(sec),
@@ -890,28 +883,7 @@ impl MediaEngine {
                         .copied()
                         .find(|section| sdp_munge::section_mid(section) == mid_str)
                 {
-                    let primary = up_by_mid
-                        .get(&(tid, mid))
-                        .and_then(|ui| ups.get(*ui))
-                        .map(|up| up.mime.as_str())
-                        .or_else(|| {
-                            let info = t.remote_info.get(&mid)?;
-                            let expected = match_expected(
-                                &t.expected,
-                                TrackKind::Video,
-                                &info.msid_track_id,
-                                &[],
-                            )?;
-                            expected
-                                .codecs
-                                .iter()
-                                .find(|codec| {
-                                    codec.cid == info.msid_track_id
-                                        || codec.sdp_cid == info.msid_track_id
-                                })
-                                .or_else(|| expected.codecs.first())
-                                .map(|codec| codec.mime_type.as_str())
-                        });
+                    let primary = t.remote_info.get(&mid).and_then(|info| info.preferred_mime);
                     let ordered = primary.map_or_else(
                         || sec.to_string(),
                         |mime| sdp_munge::prioritize_publisher_codec(sec, mime, Some(offered), trims_answer_codecs),
@@ -1934,7 +1906,7 @@ impl MediaEngine {
             return;
         }
         let info = RemoteInfo {
-            preferred_audio_mime: None,
+            preferred_mime: None,
             primary_ssrcs: None,
             msid_track_id: m.track_id().to_string(),
             rids: rids_of(m.rids_rx()),
@@ -2037,34 +2009,19 @@ impl MediaEngine {
                 .cloned()
                 .unwrap_or_else(|| minimal_spec(&track_sid, kind)),
         };
-        // The session codec config may normalize payload preference across
-        // m-lines. A multi-codec publication's CID identifies its receiver;
-        // only accept that declared codec when it was truly negotiated on MID.
-        let mime = t
-            .remote_info
-            .get(&mid)
-            // Audio already reflects the receiver order. An SSRC-level CID
-            // must not override that order when binding the track.
-            .filter(|_| kind == TrackKind::Video)
-            .and_then(|info| {
-                spec.codecs.iter().find(|codec| {
-                    codec.cid == info.msid_track_id || codec.sdp_cid == info.msid_track_id
-                })
-            })
-            .filter(|codec| {
-                !codec.mime_type.is_empty()
-                    && t.rtc.media(mid).is_some_and(|media| {
-                        media.remote_pts().iter().any(|pt| {
-                            t.rtc.codec_config().params().iter().any(|param| {
-                                param.pt() == *pt
-                                    && codecs::mime_of(param.spec().codec)
-                                        .eq_ignore_ascii_case(&codec.mime_type)
-                            })
-                        })
-                    })
-            })
-            .map(|codec| codec.mime_type.clone())
-            .unwrap_or(mime);
+        // Packet-driven video publication follows the observed payload. SDP
+        // registration uses the same transceiver preference as the answer.
+        let mime = if kind == TrackKind::Video {
+            let selected = t.publication_rtp.get(&mid)
+                .map(|proof| proof.mime.as_str())
+                .or_else(|| t.remote_info.get(&mid)?.preferred_mime)
+                .unwrap_or(&mime);
+            spec.codecs.iter()
+                .find(|codec| codec.mime_type.eq_ignore_ascii_case(selected))
+                .map_or_else(|| selected.to_owned(), |codec| codec.mime_type.clone())
+        } else {
+            mime
+        };
 
         if let Some(&old) = self.up_by_mid.get(&(tid, mid)) {
             // Another track was bound on this mid before; its mapping is replaced below.
@@ -2548,7 +2505,7 @@ impl MediaEngine {
     }
 }
 
-fn publisher_audio_preference<'a>(
+fn publisher_codec_preference<'a>(
     spec: &'a PublishedTrackSpec,
     stream_id: &str,
     offers_opus_red: bool,

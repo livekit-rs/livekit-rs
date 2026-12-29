@@ -58,6 +58,18 @@ fn publisher(now: Instant, trims: bool) -> (MediaEngine, TransportId) {
 
 /// The video section of the client's real offer and of the answer the engine writes for it.
 fn answered_video_sections(trims: bool, now: Instant) -> (String, String) {
+    video_with_msid(trims, now, true)
+}
+
+#[test]
+fn missing_media_msid_keeps_video_alternatives_even_for_trimming_clients() {
+    let (offered, answer) = video_with_msid(true, Instant::now(), false);
+    assert!(!offered.contains("a=msid:"));
+    assert!(!named(&answer, "h264").is_empty());
+    assert!(!named(&answer, "vp8").is_empty());
+}
+
+fn video_with_msid(trims: bool, now: Instant, msid: bool) -> (String, String) {
     let (mut engine, tid) = publisher(now, trims);
     let mut client = client(now);
     let mut change = client.sdp_api();
@@ -69,7 +81,12 @@ fn answered_video_sections(trims: bool, now: Instant) -> (String, String) {
         None,
     );
     let (offered, _) = change.apply().expect("the client builds an offer");
-    let offered = offered.to_sdp_string();
+    let mut offered = offered.to_sdp_string();
+    if !msid {
+        offered = offered.split_inclusive('\n')
+            .filter(|line| !line.starts_with("a=msid:"))
+            .collect();
+    }
     engine.on_remote_description(tid, SdpType::Offer, offered.clone(), 1, now);
     let mut events = vec![];
     engine.drain_events(&mut events);

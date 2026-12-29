@@ -70,8 +70,8 @@ pub(crate) struct ChannelEntry {
 pub(crate) struct RemoteInfo {
     pub msid_track_id: String,
     pub rids: Vec<String>,
-    /// Negotiated audio preference shared by the answer and published track.
-    pub preferred_audio_mime: Option<&'static str>,
+    /// Negotiated codec preference shared by the answer and published track.
+    pub preferred_mime: Option<&'static str>,
     /// Current non-RID receiver's declared primary sources. Native receive
     /// streams may outlive an inactive m-line and its previous publication.
     /// RID and undeclared-source discovery have no fixed SSRC list.
@@ -269,7 +269,7 @@ pub(crate) struct Transport {
     pub remote_info: HashMap<Mid, RemoteInfo>,
     /// Go selects preferences only for new MIDs (GetUnmatchMediaForOffer).
     /// A transceiver outlives its publication, including a default codec order.
-    pub publisher_audio_preferences: HashMap<Mid, Option<&'static str>>,
+    pub publisher_codec_preferences: HashMap<Mid, Option<&'static str>>,
     /// Last negotiated encoder hints for each publisher transceiver, retained
     /// on its own MID if the next answer makes that transceiver inactive.
     pub publisher_bitrate_hints: HashMap<Mid, String>,
@@ -539,7 +539,7 @@ impl Transport {
             ordinary_data_writers: HashMap::new(),
             remote_mids: HashSet::new(),
             remote_info: HashMap::new(),
-            publisher_audio_preferences: HashMap::new(),
+            publisher_codec_preferences: HashMap::new(),
             publisher_bitrate_hints: HashMap::new(),
             publication_rtp: HashMap::new(),
             expected: Vec::new(),
@@ -660,7 +660,7 @@ impl Transport {
         }
         Some(self.remote_info
             .get(&mid)
-            .and_then(|info| info.preferred_audio_mime)
+            .and_then(|info| info.preferred_mime)
             .unwrap_or_else(|| crate::signaling::mime_of_media(&self.rtc, media)))
     }
 

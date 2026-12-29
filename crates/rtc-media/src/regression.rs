@@ -7573,7 +7573,7 @@ fn audio_publication_identity_is_the_negotiated_codec_not_the_red_answer_prefere
             engine.on_remote_description(tid, SdpType::Offer, replacement, 2, now);
             let info = &engine.transports[&tid].remote_info[&mid];
             assert_eq!(info.msid_track_id, "replacement-audio");
-            assert_eq!(info.preferred_audio_mime, Some("audio/red"));
+            assert_eq!(info.preferred_mime, Some("audio/red"));
         }
         eprintln!(
             "witness audio_identity: entry={entry} one_shot={one_shot} published_mime={} \
@@ -7716,7 +7716,7 @@ fn published_audio_identity_is_the_receivers_first_codec_not_the_arriving_payloa
             engine.transports[&tid]
                 .remote_info
                 .get(&mid)
-                .map(|info| info.preferred_audio_mime == Some("audio/red")),
+                .map(|info| info.preferred_mime == Some("audio/red")),
             Some(promoted),
             "promoted={promoted}: the figure the identity is read from is the receiver's preference"
         );
