@@ -5,6 +5,86 @@ use std::collections::BTreeMap;
 use crate::model::QualityStats;
 use crate::session::SdkKind;
 
+// Go prometheus.ExponentialBucketsRange with 15 buckets, starting at 100 ms.
+pub const START_MS: [f64; 15] = [
+    100.0,
+    138.94954943731378,
+    193.06977288832502,
+    268.2695795279726,
+    372.7593720314941,
+    517.9474679231213,
+    719.6856730011522,
+    1000.0000000000002,
+    1389.4954943731382,
+    1930.6977288832509,
+    2682.695795279727,
+    3727.593720314942,
+    5179.474679231214,
+    7196.8567300115255,
+    10000.000000000005,
+];
+pub const DURATION_MS: [f64; 15] = [
+    100.0,
+    233.59011674382418,
+    545.6434264039341,
+    1274.5691167419518,
+    2977.267487778254,
+    6954.602600477145,
+    16245.264333523593,
+    37947.33192202059,
+    88641.21693781434,
+    207057.12212818698,
+    483664.9733056345,
+    1.1297935757936179e+06,
+    2.639086132660537e+06,
+    6.164644378251824e+06,
+    1.440000000000003e+07,
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionTiming {
+    pub buckets: [u64; 15],
+    pub count: u64,
+    pub sum_ms: u64,
+}
+
+impl SessionTiming {
+    fn observe(&mut self, elapsed: std::time::Duration, bounds: &[f64; 15]) {
+        let ms = elapsed.as_millis() as u64;
+        self.count += 1;
+        self.sum_ms += ms;
+        for (bucket, bound) in self.buckets.iter_mut().zip(bounds) {
+            *bucket += u64::from(ms as f64 <= *bound);
+        }
+    }
+
+    fn fold<K: Copy + Ord>(
+        target: &mut BTreeMap<K, Self>,
+        current: &BTreeMap<K, Self>,
+        previous: &BTreeMap<K, Self>,
+    ) {
+        let zero = Self::default();
+        for (key, h) in current {
+            let old = previous.get(key).unwrap_or(&zero);
+            if h.count == old.count {
+                continue;
+            }
+            let total = target.entry(*key).or_default();
+            total.count += h.count.saturating_sub(old.count);
+            total.sum_ms += h.sum_ms.saturating_sub(old.sum_ms);
+            for (i, bucket) in total.buckets.iter_mut().enumerate() {
+                *bucket += h.buckets[i].saturating_sub(old.buckets[i]);
+            }
+        }
+    }
+}
+
+// ProtocolVersion.MetricLabel bounds untrusted client input before aggregation.
+pub const MAX_METRIC_PROTOCOL: i32 = 20 + 32;
+fn protocol_label(v: i32) -> Option<i32> {
+    (0..MAX_METRIC_PROTOCOL).contains(&v).then_some(v)
+}
+
 /// Per-`(sdk, warp)` decomposition of the RTC join outcomes exported by
 /// `livekit_participant_join_total`. `connected` carries no warp dimension
 /// (upstream records it with an empty `warp` label), so it is keyed by SDK only;
@@ -54,6 +134,8 @@ impl RtcJoinLabels {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LifecycleCounters {
+    pub session_start: BTreeMap<(Option<i32>, SdkKind, bool), SessionTiming>,
+    pub session_duration: BTreeMap<Option<i32>, SessionTiming>,
     /// Prometheus children keyed by track kind and publication outcome.
     pub publish_outcomes: BTreeMap<(String, &'static str), u64>,
     pub track_publish_attempts: u64,
@@ -76,6 +158,25 @@ pub struct LifecycleCounters {
     pub quality: QualityStats,
 }
 impl LifecycleCounters {
+    pub(super) fn record_start(
+        &mut self,
+        client: &crate::session::ClientMeta,
+        warp: bool,
+        elapsed: std::time::Duration,
+    ) {
+        self.session_start
+            .entry((protocol_label(client.protocol), client.sdk, warp))
+            .or_default()
+            .observe(elapsed, &START_MS);
+    }
+
+    pub(super) fn record_duration(&mut self, protocol: i32, elapsed: std::time::Duration) {
+        self.session_duration
+            .entry(protocol_label(protocol))
+            .or_default()
+            .observe(elapsed, &DURATION_MS);
+    }
+
     /// Go includes user errors in the node cancellation total, but exposes
     /// them as failures rather than cancellations in the Prometheus vector.
     pub fn node_subscribe_cancels(&self) -> u64 {
@@ -139,6 +240,16 @@ impl LifecycleCounters {
             .accumulate_from(&current.rtc_labels, &previous.rtc_labels);
         self.quality
             .accumulate_delta(&current.quality, &mut previous.quality);
+        SessionTiming::fold(
+            &mut self.session_start,
+            &current.session_start,
+            &previous.session_start,
+        );
+        SessionTiming::fold(
+            &mut self.session_duration,
+            &current.session_duration,
+            &previous.session_duration,
+        );
         *previous = current;
     }
 }

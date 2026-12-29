@@ -201,6 +201,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_packet_trailer(&mut out, &st.node_id, &s);
     append_participant_join(&mut out, &st.node_id, &s);
     append_join_latency(&mut out, &st.node_id, &s);
+    append_session_timing(&mut out, &st.node_id, &s.lifecycle);
     append_webhook(&mut out, &st.node_id, &st.webhook.snapshot());
     append_twirp(&mut out, &st.node_id, &st.twirp.snapshot());
     (
@@ -234,6 +235,66 @@ fn append_room_included(out: &mut String, node_id: &str, included: u32) {
     out.push_str(&format!(
         "# HELP livekit_room_included_total Number of active rooms whose name does not match prometheus.room_exclude_regex\n# TYPE livekit_room_included_total gauge\nlivekit_room_included_total{{node_id=\"{node_id}\",node_type=\"SERVER\"}} {included}\n# EOF\n"
     ));
+}
+
+fn append_session_timing(out: &mut String, node: &str, s: &rtc_core::room::LifecycleCounters) {
+    use rtc_core::room::{DURATION_MS, MAX_METRIC_PROTOCOL, START_MS, SessionTiming};
+    const _: () = assert!(MAX_METRIC_PROTOCOL == lk_protocol::CURRENT_PROTOCOL + 32);
+    if s.session_start.is_empty() && s.session_duration.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node = escape(node);
+    let labels = |v: Option<i32>| {
+        let v = v.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+        format!("node_id=\"{node}\",node_type=\"SERVER\",protocol_version=\"{v}\"")
+    };
+    fn samples(out: &mut String, name: &str, labels: &str, h: &SessionTiming, bounds: &[f64; 15]) {
+        for (bound, count) in bounds.iter().zip(h.buckets) {
+            let le = if *bound >= 1e6 {
+                let raw = format!("{bound:e}");
+                let (base, power) = raw.split_once('e').unwrap();
+                format!("{base}e+{power:0>2}")
+            } else {
+                bound.to_string()
+            };
+            out.push_str(&format!("{name}_bucket{{{labels},le=\"{le}\"}} {count}\n"));
+        }
+        out.push_str(&format!(
+            "{name}_bucket{{{labels},le=\"+Inf\"}} {}\n{name}_sum{{{labels}}} {}\n{name}_count{{{labels}}} {}\n",
+            h.count, h.sum_ms, h.count
+        ));
+    }
+    let name = "livekit_session_start_time_ms";
+    if !s.session_start.is_empty() {
+        out.push_str(&format!("# HELP {name} \n# TYPE {name} histogram\n"));
+        for ((v, sdk, warp), h) in &s.session_start {
+            let key = format!("{},sdk=\"{}\",warp=\"{warp}\"", labels(*v), sdk.prom_label());
+            samples(out, name, &key, h, &START_MS);
+        }
+    }
+    let name = "livekit_session_duration_ms";
+    if !s.session_duration.is_empty() {
+        out.push_str(&format!("# HELP {name} \n# TYPE {name} histogram\n"));
+        for (v, h) in &s.session_duration {
+            samples(out, name, &labels(*v), h, &DURATION_MS);
+        }
+    }
+    out.push_str("# EOF\n");
+}
+
+#[test]
+fn session_timing_exports_separate_labels_and_go_exponents() {
+    let mut s = rtc_core::room::LifecycleCounters::default();
+    let mut out = String::from("# EOF\n");
+    s.session_start.entry((Some(20), rtc_core::session::SdkKind::Js, false)).or_default().count = 1;
+    s.session_duration.entry(None).or_default().count = 1;
+    append_session_timing(&mut out, "n", &s);
+    assert!(out.contains("protocol_version=\"20\",sdk=\"JS\",warp=\"false\"} 1\n"));
+    assert!(out.contains("protocol_version=\"unknown\",le=\"1.440000000000003e+07\""));
+    assert_eq!(out.matches("# EOF").count(), 1);
 }
 
 fn append_join_latency(out: &mut String, node_id: &str, s: &rtc_runtime::api::NodeStats) {

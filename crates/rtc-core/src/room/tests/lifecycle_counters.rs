@@ -739,3 +739,46 @@ fn published_kind_children_partition_the_total_and_outlive_their_tracks() {
         "and the surviving counts still add up to the total"
     );
 }
+
+#[test]
+fn session_timing_counts_primary_once_and_skips_canceled_start() {
+    let (mut room, now) = room();
+    let p = room.join(params("first", 16, true), now).unwrap();
+    let transport = transport_of(&room.take_effects(), &p.sid, PcRole::Single);
+    for ms in [100, 300] {
+        room.handle_media_event(
+            MediaEvent::TransportConnected {
+                participant: p.sid.clone(),
+                transport,
+            },
+            now + Duration::from_millis(ms),
+        );
+    }
+    let mut total = crate::room::LifecycleCounters::default();
+    let mut previous = total.clone();
+    total.accumulate_delta(room.lifecycle_counters(), &mut previous);
+    room.remove_participant(
+        &p.sid,
+        DisconnectReason::ClientInitiated,
+        false,
+        now + Duration::from_millis(1100),
+    );
+    for (id, reason) in [
+        ("canceled", DisconnectReason::ClientInitiated),
+        ("failed", DisconnectReason::ServerShutdown),
+    ] {
+        let p = room.join(params(id, 52, true), now).unwrap();
+        room.remove_participant(&p.sid, reason, false, now + Duration::from_secs(5));
+    }
+    for _ in 0..2 {
+        total.accumulate_delta(room.lifecycle_counters(), &mut previous);
+    }
+    let sdk = crate::session::SdkKind::Js;
+    let start = &total.session_start[&(Some(16), sdk, false)];
+    assert_eq!((start.count, start.sum_ms, start.buckets[0]), (1, 100, 1));
+    let failed = &total.session_start[&(None, sdk, false)];
+    assert_eq!((failed.count, failed.sum_ms), (1, 5000));
+    assert_eq!(total.session_duration.len(), 1);
+    let active = &total.session_duration[&Some(16)];
+    assert_eq!((active.count, active.sum_ms), (1, 1000));
+}

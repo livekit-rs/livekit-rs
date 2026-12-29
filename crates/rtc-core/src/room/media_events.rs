@@ -549,6 +549,11 @@ impl Room {
         // increments `rtc_active` without ever reaching this branch, so it does
         // not produce a second success, and this is not an alias of the active gauge.
         if let Some(p) = self.participants.get(sid) {
+            self.lifecycle.record_start(
+                &p.client,
+                p.rtc_warp,
+                now.saturating_duration_since(p.session_started_at),
+            );
             // Upstream labels the activation with the participant's own warp bit and
             // an empty `sdk` (`room.go:1314` passes `p.IsWarpEnabled()` into
             // `IncrementParticipantRtcActive(1, isWarp)`).

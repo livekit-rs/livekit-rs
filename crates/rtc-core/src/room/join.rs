@@ -691,6 +691,19 @@ impl Room {
                     | DisconnectReason::Migration
             ) || (reason == DisconnectReason::SignalClose
                 && now.saturating_duration_since(p.session_started_at) < Duration::from_secs(3));
+            // A secondary ICE connection does not imply primary activation.
+            if let Some(active) = p.active_at {
+                self.lifecycle.record_duration(
+                    p.client.protocol,
+                    now.saturating_duration_since(active),
+                );
+            } else if !state_canceled {
+                self.lifecycle.record_start(
+                    &p.client,
+                    p.rtc_warp,
+                    now.saturating_duration_since(p.session_started_at),
+                );
+            }
             // A session that connected ICE records neither outcome (`p.HasICEConnected()`
             // returns before the branch), and the member is out of the map by the end of
             // this function, so a repeat close cannot emit a second child.
