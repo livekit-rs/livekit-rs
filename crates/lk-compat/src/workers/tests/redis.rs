@@ -397,3 +397,32 @@ async fn actual_gateway_handler_claim_is_granted_before_deadline_without_skip_cl
     server.close().await;
     assert_eq!(bus.active_subscriptions(), 0);
 }
+
+#[tokio::test]
+#[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
+async fn opaque_egress_index_does_not_block_listing_or_expiry() {
+    let (store, mut redis) = connection().await;
+    let info = pb::EgressInfo {
+        egress_id: "EG_live".into(),
+        room_name: "live".into(),
+        ..Default::default()
+    };
+    store
+        .store_egress_wire(&WireValue::from_message(info.clone()))
+        .await
+        .unwrap();
+    let stale = b"EG_\xff".as_slice();
+    redis::pipe()
+        .cmd("SADD").arg("egress:room:live").arg(stale).ignore()
+        .cmd("HSET").arg("ended_egress").arg(stale).arg("live|1").ignore()
+        .query_async::<()>(&mut redis).await.unwrap();
+    assert_eq!(store.list_egress("live", true).await.unwrap(), [info]);
+    store
+        .clean_ended_egress(25 * 3600 * 1_000_000_000)
+        .await
+        .unwrap();
+    let members: Vec<String> = redis::cmd("SMEMBERS")
+        .arg("egress:room:live")
+        .query_async(&mut redis).await.unwrap();
+    assert_eq!(members, ["EG_live"]);
+}

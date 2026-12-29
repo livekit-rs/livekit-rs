@@ -184,7 +184,8 @@ impl IoStore {
                 .map_err(|error| self.store_error(error))?;
             values.into_iter().map(|(_, record)| Some(record)).collect()
         } else {
-            let ids: Vec<String> = redis::cmd("SMEMBERS")
+            // Redis IDs are opaque. A stale binary member must not hide valid recordings.
+            let ids: Vec<Vec<u8>> = redis::cmd("SMEMBERS")
                 .arg(format!("{ROOM_EGRESS}{room}"))
                 .query_async(&mut *c)
                 .await
@@ -246,7 +247,7 @@ impl IoStore {
     /// Caller-owned 30min ticker invokes this with actual wall-clock Unix ns.
     pub async fn clean_ended_egress(&self, now_ns: i64) -> Result<(), IoError> {
         let mut c = self.connection.lock().await;
-        let values: Vec<(String, String)> = redis::cmd("HGETALL")
+        let values: Vec<(Vec<u8>, String)> = redis::cmd("HGETALL")
             .arg(ENDED)
             .query_async(&mut *c)
             .await
