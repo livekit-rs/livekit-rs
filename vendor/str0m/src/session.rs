@@ -466,7 +466,7 @@ impl Session {
             if !pending.sent_on_source {
                 // Only an entirely empty pass falls back to blank padding.
                 // A partial pass gives the remaining demand to the next track.
-                let packets = pending.remaining.div_ceil(275);
+                let packets = pending.remaining.div_ceil(275).min(32_768);
                 let sent = self.remote_padding.observation().unwrap().sent_packets;
                 self.remote_padding.packet_limit = Some(sent + packets);
                 return Some(owner);
@@ -500,7 +500,7 @@ impl Session {
         }
         if batch.sequences.is_empty() {
             let sent = self.remote_padding.observation().unwrap().sent_packets;
-            self.remote_padding.packet_limit = Some(sent + batch.remaining.div_ceil(275));
+            self.remote_padding.packet_limit = Some(sent + batch.remaining.div_ceil(275).min(32_768));
         }
         self.remote_padding.replay = Some(batch);
         Some(owner)
@@ -558,32 +558,32 @@ impl Session {
         }
         if let Some(owner) = self.select_padding_source(mid, true)
             && let Some(stream) = self.streams.stream_tx_by_midrid(owner)
-            && stream.rtx().is_some()
-            && let Some(pt) = stream.padding_pt()
-            && self.medias.iter().any(|m| m.mid() == owner.mid() && m.remote_rtx.contains(&pt))
         {
-            let sequences = stream.recent_probe_sequences();
-            if !sequences.is_empty() {
-                let source = *stream.ssrc();
-                // Even a minimal RTP packet exceeds half an SRTP tag. Reserve
-                // room for protection and one final whole datagram across tracks.
-                let ceiling = bytes.saturating_mul(3)
-                    .saturating_add(MAX_PROBE_RTX as u64)
-                    .min(16 * 1024 * 1024);
-                let id = self.request_padding_burst(ceiling, duration, now, Some(owner.mid()))?;
-                self.remote_padding.replay = Some(Replay {
-                    source,
-                    exhausted: Vec::new(),
-                    sent_on_source: false,
-                    sequences,
-                    remaining: bytes,
-                });
-                return Ok(id);
-            }
+            let source = *stream.ssrc();
+            let sequences = if stream.rtx().is_some()
+                && let Some(pt) = stream.padding_pt()
+                && self.medias.iter().any(|m| m.mid() == owner.mid() && m.remote_rtx.contains(&pt))
+            {
+                stream.recent_probe_sequences()
+            } else {
+                Default::default()
+            };
+            // Keep the byte demand even for an empty first cache. If this
+            // sender becomes exempt, its successor may have RTX history.
+            let ceiling = bytes.saturating_mul(3)
+                .saturating_add(MAX_PROBE_RTX as u64)
+                .min(16 * 1024 * 1024);
+            let id = self.request_padding_burst(ceiling, duration, now, Some(owner.mid()))?;
+            self.remote_padding.replay = Some(Replay {
+                source,
+                exhausted: Vec::new(),
+                sent_on_source: false,
+                sequences,
+                remaining: bytes,
+            });
+            return Ok(id);
         }
-        // No negotiated RTX or the recent media has been evicted.
-        let packets = bytes.div_ceil(255 + 20).min(32_768);
-        self.request_probe_packets(packets, duration, now, mid)
+        self.request_probe_packets(bytes.div_ceil(275).min(32_768), duration, now, mid)
     }
 
     pub(crate) fn request_probe_packets(

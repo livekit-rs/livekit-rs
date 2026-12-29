@@ -161,7 +161,9 @@ fn add_managed_camera(
 }
 
 fn controlled_consumer(native: bool, probe: bool) {
-    for &disable in if probe { &[false][..] } else { &[false, true][..] } {
+    for variant in [false, true] {
+        let disable = !probe && variant;
+        let empty_history = probe && variant;
         let start = Instant::now();
         let (mut engine, tid, share, mut peer, packets) = fixture(start, native, disable, probe);
         let camera = add_managed_camera(&mut engine, &mut peer, tid, start);
@@ -306,6 +308,12 @@ fn controlled_consumer(native: bool, probe: bool) {
                         assert_eq!(status.sent_packets, 2);
                         // A policy change after selection must not strand the
                         // probe or allow another repair on the exempt share.
+                        if empty_history {
+                            rtc.direct_api()
+                                .stream_tx_by_mid(share_mid, None)
+                                .unwrap()
+                                .flush_receiver_restart_history();
+                        }
                         rtc.direct_api()
                             .request_receiver_probe(1, Duration::from_millis(100), now, Some(share_mid))
                             .unwrap();
