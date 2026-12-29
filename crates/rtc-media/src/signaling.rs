@@ -867,6 +867,10 @@ impl MediaEngine {
                             rids: info.rids.clone(),
                         });
                     }
+                    t.rtc.direct_api().set_depayload_sources(
+                        s.mid,
+                        info.primary_ssrcs.as_deref().unwrap_or_default(),
+                    );
                     t.remote_info.insert(s.mid, info);
                 } else {
                     t.publisher_codec_preferences.entry(s.mid).or_insert(None);

@@ -106,6 +106,7 @@ pub struct Media {
     ///
     /// If this is empty, the m-line is disabled/rejected (port=0 in SDP).
     remote_pts: Vec<Pt>,
+    depayload_sources: Vec<u32>,
     // Primary payload types whose RTX association was accepted on this m-line.
     pub(crate) remote_rtx: Vec<Pt>,
     pub(crate) video_feedback: Vec<VideoFeedback>,
@@ -447,6 +448,15 @@ impl Media {
         Ok(None)
     }
 
+    pub(crate) fn set_depayload_sources(&mut self, sources: &[u32]) {
+        if self.depayload_sources != sources {
+            // Sequence and fragment state belongs to the previous source.
+            self.reset_depayloaders_for_rid(None);
+            self.depayload_sources.clear();
+            self.depayload_sources.extend_from_slice(sources);
+        }
+    }
+
     pub(crate) fn depayload(
         &mut self,
         rid: Option<Rid>,
@@ -458,6 +468,14 @@ impl Media {
         params: &[PayloadParams],
     ) {
         if !self.dir.is_receiving() {
+            return;
+        }
+
+        // Authenticated packets from an old SSRC can still arrive on this
+        // MID. Keep them out of the new receiver's sequence window.
+        if !self.depayload_sources.is_empty()
+            && !self.depayload_sources.contains(&*packet.header.ssrc)
+        {
             return;
         }
 
@@ -795,6 +813,7 @@ impl Default for Media {
             msid: Msid::random(),
             kind: MediaKind::Video,
             remote_pts: vec![],
+            depayload_sources: Vec::new(),
             remote_rtx: vec![],
             video_feedback: vec![],
             stopped: false,

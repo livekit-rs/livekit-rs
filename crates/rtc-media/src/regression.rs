@@ -8177,7 +8177,7 @@ fn publication_first_authenticated_primary_rtp_proof_does_not_require_complete_f
 /// Actual encrypted old primary RTP held in the network across a same-MID,
 /// new-CID/new-SSRC publication. The held sequence is never delivered before
 /// rebind, so anti-replay cannot accidentally make the negative case pass.
-fn publication_generation_case(deliver_old: bool) {
+fn publication_generation_case(deliver_old: bool, complete: bool) {
     use crate::net::Datagram;
     use str0m::format::Codec;
     use str0m::net::{Protocol, Receive};
@@ -8238,8 +8238,8 @@ fn publication_generation_case(deliver_old: bool) {
                 .stream_tx_by_mid(mid, None)
                 .unwrap()
                 .write_rtp(
-                    RtpWrite::new(pt, 1.into(), 90_000, now, vec![0x10, 0, 0, 0x9d, 1, 0x2a])
-                        .marker(false),
+                    RtpWrite::new(pt, 1.into(), 90_000, now, vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 192, 3, 28, 2])
+                        .marker(complete),
                 );
             sent = true;
         }
@@ -8454,6 +8454,8 @@ fn publication_generation_case(deliver_old: bool) {
         engine.transports[&tid].publication_rtp.is_empty(),
         "old authenticated packet must not be cached under new CID"
     );
+    let ui = engine.up_by_mid[&(tid, mid)];
+    assert!(!engine.ups.get(ui).unwrap().started, "stale frame started the new track");
     // A fix cannot suppress all same-MID publications: actual new-source SRTP
     // must still produce the one current-generation proof without full frame.
     let mut registered = 0;
@@ -8470,9 +8472,9 @@ fn publication_generation_case(deliver_old: bool) {
                     1.into(),
                     180_000,
                     at,
-                    vec![0x10, 0, 0, 0x9d, 1, 0x2a],
+                    vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 192, 3, 28, 2],
                 )
-                .marker(false),
+                .marker(complete),
             );
             new_sent = true;
         }
@@ -8528,6 +8530,7 @@ fn publication_generation_case(deliver_old: bool) {
         engine.transports[&tid].rtc.is_connected(),
         !engine.transports[&tid].publication_rtp.is_empty()
     );
+    assert_eq!(engine.ups.get(ui).unwrap().started, complete);
     assert!(new_sent, "positive test queued actual new-source packet");
     assert!(
         new_protected_output > 0,
@@ -8541,11 +8544,16 @@ fn publication_generation_case(deliver_old: bool) {
 
 #[test]
 fn publication_generation_delayed_source_does_not_register_rebound_track() {
-    publication_generation_case(true);
+    publication_generation_case(true, false);
 }
 #[test]
 fn publication_generation_new_source_registers_without_delayed_packet() {
-    publication_generation_case(false);
+    publication_generation_case(false, false);
+}
+
+#[test]
+fn publication_generation_delayed_complete_frame_cannot_start_rebound_track() {
+    publication_generation_case(true, true);
 }
 
 // Physical protocol tests plus the real Room consumer. No fabricated fatal events.

@@ -1560,7 +1560,7 @@ impl MediaEngine {
                 }
             }
             Event::MediaData(data) => {
-                // A queued frame has no SSRC, but still carries its original RID.
+                // SSRC filtering precedes frame assembly. Recheck the RID at delivery.
                 if self.transports.get(&tid)
                     .and_then(|t| t.remote_info.get(&data.mid))
                     .is_some_and(|info| !info.accepts_rid(data.rid))

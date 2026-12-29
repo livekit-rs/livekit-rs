@@ -72,6 +72,14 @@ impl<'a> DirectApi<'a> {
         self.rtc.session.set_send_transport_cc(enabled);
     }
 
+    /// Limit frame assembly to negotiated primary SSRCs. An empty list
+    /// enables source discovery for RID and undeclared receivers.
+    pub fn set_depayload_sources(&mut self, mid: Mid, sources: &[u32]) {
+        if let Some(media) = self.rtc.session.medias.iter_mut().find(|m| m.mid() == mid) {
+            media.set_depayload_sources(sources);
+        }
+    }
+
     /// Rotate only receive telemetry identity after a publication CID changes.
     /// RTP replay/sequence state, media negotiation and SCTP are preserved.
     pub fn restart_receive_traffic(&mut self, mid: Mid) {
