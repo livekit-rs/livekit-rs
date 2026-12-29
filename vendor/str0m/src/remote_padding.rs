@@ -85,6 +85,7 @@ pub(crate) const MAX_PROBE_RTX: usize = crate::io::DATAGRAM_MAX_PACKET_SIZE + 16
 pub(crate) struct Replay {
     pub source: u32,
     pub exhausted: Vec<u32>,
+    pub sent_on_source: bool,
     pub sequences: std::collections::VecDeque<u64>,
     pub remaining: u64,
 }

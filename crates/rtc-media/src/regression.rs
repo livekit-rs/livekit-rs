@@ -11205,6 +11205,27 @@ fn three_layer_srtp_quality_and_padding(
                 )
                 .expect("packet-counted probe after byte-limited burst");
         }
+        if independent_padding && !primary_padding && tick == 1770 {
+            let mid = engine.downs.get(di).unwrap().mid.unwrap();
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            let previous = rtc.direct_api().padding_status().unwrap();
+            assert_eq!(previous.status, str0m::PaddingStatus::Completed);
+            assert_eq!(previous.sent_packets, 4);
+            rtc.direct_api()
+                .request_receiver_probe(1100, Duration::from_millis(100), now, Some(mid))
+                .unwrap();
+            // Restart between probe selection and the first SRTP write.
+            rtc.direct_api()
+                .stream_tx_by_mid(mid, None)
+                .unwrap()
+                .flush_receiver_restart_history();
+        }
+        if independent_padding && !primary_padding && tick == 1799 {
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            let burst = rtc.direct_api().padding_status().unwrap();
+            assert_eq!(burst.status, str0m::PaddingStatus::Completed);
+            assert_eq!(burst.sent_packets, 4, "lost replay history must fall back to padding");
+        }
         if publisher.is_connected() && tick.is_multiple_of(30) {
             for (index, rid) in ["q", "h", "f"].iter().enumerate() {
                 // Establish HIGH from real media before introducing lower encodings.

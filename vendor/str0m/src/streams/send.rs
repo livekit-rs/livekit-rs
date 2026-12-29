@@ -864,15 +864,20 @@ impl StreamTx {
     /// positions. Skip holes, stale payload types and primary padding.
     pub(crate) fn recent_probe_sequences(&mut self) -> std::collections::VecDeque<u64> {
         let end = *self.last_sent_seq_no;
-        let pt = self.pt_for_padding;
         (end.saturating_sub(5)..=end)
-            .filter(|&seq| {
-                self.rtx_cache.get_cached_packet_by_seq_no(seq.into()).is_some_and(|pkt| {
-                    Some(pkt.header.payload_type) == pt && !pkt.header.has_padding
-                        && !pkt.payload.is_empty()
-                })
-            })
+            .filter(|&seq| self.can_replay_probe(seq))
             .collect()
+    }
+
+    pub(crate) fn can_replay_probe(&mut self, seq: u64) -> bool {
+        let pt = self.pt_for_padding;
+        self.rtx_cache
+            .get_cached_packet_by_seq_no(seq.into())
+            .is_some_and(|pkt| {
+                Some(pkt.header.payload_type) == pt
+                    && !pkt.header.has_padding
+                    && !pkt.payload.is_empty()
+            })
     }
 
     /// Independent blank RTP padding; never consumes queued media or NACK RTX.

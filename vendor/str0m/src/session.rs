@@ -445,10 +445,28 @@ impl Session {
     // Go handleSignalSendProbe passes only the unsent RTP bytes to each
     // subsequent downtrack. Recheck eligibility when crossing tracks.
     fn advance_receiver_probe(&mut self) -> bool {
-        if !self.remote_padding.replaying()
-            || self.remote_padding.replay.as_ref().is_none_or(|r| !r.sequences.is_empty())
-        {
+        if !self.remote_padding.replaying() {
             return true;
+        }
+        // A receiver restart or cache eviction can invalidate a selection
+        // before the pacer polls it. Skip lost packets just like ReadRTP
+        // misses in DownTrack.WriteProbePackets, without spending any bytes.
+        let pending = self.remote_padding.replay.as_mut().unwrap();
+        if let Some(stream) = self.streams.stream_tx(&pending.source.into()) {
+            while let Some(&seq) = pending.sequences.front() {
+                if stream.can_replay_probe(seq) {
+                    return true;
+                }
+                pending.sequences.pop_front();
+            }
+            if !pending.sent_on_source {
+                // Only an entirely empty pass falls back to blank padding.
+                // A partial pass gives the remaining demand to the next track.
+                let packets = pending.remaining.div_ceil(275);
+                let sent = self.remote_padding.observation().unwrap().sent_packets;
+                self.remote_padding.packet_limit = Some(sent + packets);
+                return true;
+            }
         }
         let mut batch = self.remote_padding.replay.take().unwrap();
         batch.exhausted.push(batch.source);
@@ -463,6 +481,8 @@ impl Session {
             return false;
         };
         batch.source = *stream.ssrc();
+        batch.sent_on_source = false;
+        batch.sequences.clear();
         if stream.rtx().is_some()
             && let Some(pt) = stream.padding_pt()
             && self.medias.iter().any(|m| m.mid() == owner.mid() && m.remote_rtx.contains(&pt))
@@ -545,6 +565,7 @@ impl Session {
                 self.remote_padding.replay = Some(Replay {
                     source,
                     exhausted: Vec::new(),
+                    sent_on_source: false,
                     sequences,
                     remaining: bytes,
                 });
@@ -2343,6 +2364,7 @@ impl Session {
                 stream.mark_probe_rtx(plain_size);
             }
             if let Some(batch) = self.remote_padding.replay.as_mut() {
+                batch.sent_on_source = true;
                 batch.remaining = batch.remaining.saturating_sub(plain_size as u64);
             }
         }
