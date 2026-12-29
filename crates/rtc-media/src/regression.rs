@@ -4408,6 +4408,32 @@ fn cooperative_fps_increase_waits_for_a_new_temporal_grant() {
 }
 
 #[test]
+fn unmanaged_share_forwarding_follows_the_sampled_temporal_target() {
+    let start = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(start);
+    let ui = e.downs.get(di).unwrap().up;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.spec.source = rtc_core::model::TrackSource::ScreenShare;
+    up.configure_bitrate_reports(Default::default());
+    assert!(up.unmanaged_screenshare());
+    let mut now = start;
+    for highest in [0, 2, 3] {
+        let up = e.ups.get_mut(ui).unwrap();
+        for temporal in 0..=highest {
+            up.record_bitrate_bytes(0, temporal, 50_000, now);
+        }
+        now += Duration::from_secs(4);
+        up.advance_bitrate_reports(now);
+        e.allocate_transport(tid, now);
+        let d = e.downs.get(di).unwrap();
+        assert!(d.allow_opportunistic_start);
+        assert_eq!(d.last_grant.temporal, highest as i32);
+        assert_eq!(d.forwarded_temporal_limit(e.ups.get(ui).unwrap()), highest as u8);
+        assert_eq!(d.subscriber_temporal_limit, 3);
+    }
+}
+
+#[test]
 fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocation() {
     let now = Instant::now();
     let (mut e, tid, camera, mut peer, _) = peer_stats_connected_fixture(now);

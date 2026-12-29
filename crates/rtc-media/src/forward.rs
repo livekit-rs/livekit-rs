@@ -3326,7 +3326,11 @@ impl MediaEngine {
                     cap
                 };
                 let temporal = plan.temporals[k];
-                d.alloc_temporal_cap = if !hold && capacity.is_none()
+                // AllocateOptimal permits opportunistic spatial acquisition,
+                // but the temporal selector still follows the sampled target.
+                d.alloc_temporal_cap = if tracks[k].exempt && tracks[k].recovery.is_some() {
+                    temporal.max(0) as u8
+                } else if !hold && capacity.is_none()
                     || temporal >= tracks[k].max_temporal
                     || temporal >= crate::layers::MAX_TEMPORAL
                 {
