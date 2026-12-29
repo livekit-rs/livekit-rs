@@ -312,6 +312,21 @@ fn mute_wire_opus() {
 }
 
 #[test]
+fn close_wire_vp8() {
+    check_mute_packets("video/VP8", 96, crate::blank::VP8, true, 6, false, true);
+}
+
+#[test]
+fn close_wire_go_egress_skips_video() {
+    check_mute_packets("video/VP8", 96, &[], true, 0, false, true);
+}
+
+#[test]
+fn close_wire_h264() {
+    check_mute_packets("video/H264", 108, crate::blank::H264_STAP_A, true, 6, false, true);
+}
+
+#[test]
 fn go_startup_video_padding_wire() {
     check_mute_packets("video/VP8", 96, &[], false, 50, true, false);
 }
@@ -377,7 +392,8 @@ fn check_mute_packets(
         .set_crypto_provider(rtc_crypto::provider().into())
         .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
         .clear_codecs()
-        .enable_vp8(video)
+        .enable_vp8(video && output == 96)
+        .enable_h264(output == 108)
         .enable_opus(output == 111 || red, red)
         .enable_pcmu(output == 0, false)
         .enable_pcma(output == 8, false)
@@ -418,14 +434,20 @@ fn check_mute_packets(
     let mut reenabled = false;
     let mut resumed = false;
     let mut timestamps = vec![];
-    let step = if output < 10 { 160 } else { 960 };
+    let step = if video { 3000 } else if output < 10 { 160 } else { 960 };
     for tick in 0..620u64 {
         let now = start + Duration::from_millis(tick * 10);
         client.handle_input(Input::Timeout(now)).unwrap();
         if !startup && client.is_connected() && (!muted || subscriber_mute) && tick % 2 == 0 {
             let writer = client.writer(tx_mid).unwrap();
-            let pt = writer.payload_params().next().unwrap().pt();
-            let payload = if output < 10 {
+            let pt = writer.payload_params().find(|p| output != 108 || *p.pt() == 108).unwrap().pt();
+            let payload = if output == 108 {
+                vec![0x65, 0x88, 0x84, 0x0a, 0xf2, 17]
+            } else if video {
+                let mut frame = crate::blank::VP8.to_vec();
+                frame.push(17);
+                frame
+            } else if output < 10 {
                 vec![17u8; 160]
             } else {
                 opus_frame(17).to_vec()
@@ -436,7 +458,9 @@ fn check_mute_packets(
                     now,
                     MediaTime::new(
                         tick * step / 2,
-                        if output < 10 {
+                        if video {
+                            Frequency::NINETY_KHZ
+                        } else if output < 10 {
                             Frequency::EIGHT_KHZ
                         } else {
                             Frequency::FORTY_EIGHT_KHZ
@@ -461,7 +485,7 @@ fn check_mute_packets(
 
                 Output::Event(Event::RawPacket(packet)) => {
                     if let str0m::rtp::RawPacket::RtpRx(header, payload) = &*packet {
-                        if video && *header.payload_type == 97 {
+                        if video && matches!(*header.payload_type, 97 | 109 | 120) {
                             // Independently scheduled RTX probes are not the VP8 startup SSRC.
                             assert!(header.has_padding);
                             continue;
@@ -471,12 +495,17 @@ fn check_mute_packets(
                             assert!((0x8000_0000..0xc000_0000).contains(&header.timestamp));
                             assert!((0x8001..=0xc000).contains(&header.sequence_number));
                         }
-                        if video {
+                        if video && startup {
                             assert!(header.has_padding && !header.marker);
                             timestamps.push(header.timestamp);
                         } else if payload.last() != Some(&17) {
                             assert!(header.marker && !header.has_padding);
-                            assert_eq!(payload.as_slice(), silence);
+                            if video {
+                                assert!(payload.ends_with(silence));
+                                assert_eq!(payload[0] & 0x1f, if output == 108 { 0x18 } else { 0x10 });
+                            } else {
+                                assert_eq!(payload.as_slice(), silence);
+                            }
                             timestamps.push(header.timestamp);
                         } else {
                             assert!(
@@ -505,6 +534,7 @@ fn check_mute_packets(
             if unsubscribe {
                 engine.handle_command(
                     rtc_core::media_api::MediaCommand::Unsubscribe {
+                        disable_blank_video: video && expected_frames == 0,
                         subscriber: "PA_test".into(),
                         track_sid: track.clone(),
                     },
@@ -12080,6 +12110,7 @@ fn node_subscribed_track_gauge_uses_actual_sdp_bound_lifecycle_not_pending_graph
     );
     engine.handle_command(
         MediaCommand::Unsubscribe {
+            disable_blank_video: false,
             subscriber: "PA_test".into(),
             track_sid: sid.clone(),
         },

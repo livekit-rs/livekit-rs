@@ -120,7 +120,7 @@ fn subscribed(effects: &[Effect], sid: &ParticipantSid, track: &TrackSid) -> boo
 fn revoked(effects: &[Effect], sid: &ParticipantSid, track: &TrackSid) -> bool {
     effects.iter().any(|e| {
         matches!(e,
-        Effect::Media(MediaCommand::Unsubscribe { subscriber, track_sid })
+        Effect::Media(MediaCommand::Unsubscribe { subscriber, track_sid, .. })
             if subscriber == sid && track_sid == track)
     })
 }
@@ -335,5 +335,24 @@ fn a_denial_still_routes_data_tracks_to_a_recorder_only() {
             vec![rec.sid.clone()],
             "only the exempt peer still receives the frames"
         );
+    }
+}
+
+#[test]
+fn only_go_egress_skips_video_flush() {
+    for (egress, go) in [(false, true), (true, false), (true, true)] {
+        let (mut r, at) = room();
+        let (_, track) = publisher_with_audio(&mut r, at);
+        let mut p = params("subscriber", 17, true);
+        p = if egress { with_egress_kind(p) } else { ordinary(p) };
+        p.capabilities.video_publication_requires_rtp = go;
+        let sub = r.join(p, at).unwrap();
+        connect(&mut r, &sub, at);
+        request_media(&mut r, &sub, &track, at);
+        r.unsubscribe(&sub.sid, &track, at);
+        assert!(r.take_effects().iter().any(|effect| matches!(
+            effect, Effect::Media(MediaCommand::Unsubscribe { disable_blank_video, .. })
+            if *disable_blank_video == (egress && go)
+        )));
     }
 }

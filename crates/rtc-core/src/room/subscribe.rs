@@ -377,6 +377,12 @@ impl Room {
         }
     }
 
+    fn disable_blank_video(&self, sid: &ParticipantSid) -> bool {
+        self.participants.get(sid).is_some_and(|p| {
+            p.info.kind == ParticipantKind::Egress && p.capabilities.video_publication_requires_rtp
+        })
+    }
+
     pub(super) fn unsubscribe(&mut self, sid: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
         self.subscription_monitors
             .remove(&(sid.clone(), track_sid.clone()));
@@ -406,6 +412,7 @@ impl Room {
         }
         if was_requested {
             self.media(MediaCommand::Unsubscribe {
+                disable_blank_video: self.disable_blank_video(sid),
                 subscriber: sid.clone(),
                 track_sid: track_sid.clone(),
             });
@@ -672,6 +679,7 @@ impl Room {
         self.subscription_monitors
             .remove(&(sid.clone(), track.clone()));
         self.media(MediaCommand::Unsubscribe {
+            disable_blank_video: self.disable_blank_video(sid),
             subscriber: sid.clone(),
             track_sid: track.clone(),
         });

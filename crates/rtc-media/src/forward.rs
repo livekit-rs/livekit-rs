@@ -33,6 +33,7 @@ pub(crate) fn downtrack_writable(
     transports: &HashMap<TransportId, Transport>,
 ) -> bool {
     d.negotiated
+        && d.close_deadline.is_none()
         && !d.codec_failed
         && d.transport
             .and_then(|tid| transports.get(&tid))
@@ -1580,7 +1581,12 @@ impl MediaEngine {
                 && d.silence_next.is_none()
             {
                 // Allow the last queued packet to drain before retiring the MID.
-                d.close_deadline = Some(deadline.min(now + SILENCE_INTERVAL));
+                let interval = if d.is_video() {
+                    Duration::from_millis(33)
+                } else {
+                    SILENCE_INTERVAL
+                };
+                d.close_deadline = Some(deadline.min(now + interval));
             }
         }
         for di in startup {
@@ -1634,7 +1640,9 @@ impl MediaEngine {
         let mut payload = Vec::new();
         let mut wire_pt = pt;
         match params.spec().codec {
-            _ if d.is_video() => {}
+            _ if d.is_video() && startup => {}
+            Codec::Vp8 => payload = d.vp8_blank_frame(),
+            Codec::H264 => payload.extend_from_slice(crate::blank::H264_STAP_A),
             Codec::PCMU => payload.resize(160, 0xff),
             Codec::PCMA => payload.resize(160, 0xd5),
             Codec::Opus => {
@@ -1652,7 +1660,7 @@ impl MediaEngine {
             }
             _ => return,
         }
-        if !d.is_video() && d.encrypted && payload.len() + self.cfg.sif_trailer.len() <= 1000 {
+        if !payload.is_empty() && d.encrypted && payload.len() + self.cfg.sif_trailer.len() <= 1000 {
             payload.extend_from_slice(&self.cfg.sif_trailer);
         }
         let mut direct = t.rtc.direct_api();
@@ -1660,7 +1668,7 @@ impl MediaEngine {
             return;
         };
         let interval = if d.is_video() {
-            Duration::from_millis(100)
+            Duration::from_millis(if startup { 100 } else { 33 })
         } else {
             SILENCE_INTERVAL
         };
@@ -1675,7 +1683,7 @@ impl MediaEngine {
             stream.next_seq_no()
         };
         let ts = rtp_time.numer() as u32;
-        stream.write_rtp(if d.is_video() {
+        stream.write_rtp(if d.is_video() && startup {
             str0m::rtp::RtpWrite::startup_padding(pt, seq, ts, now)
         } else {
             let write = str0m::rtp::RtpWrite::new(wire_pt, seq, ts, now, payload)

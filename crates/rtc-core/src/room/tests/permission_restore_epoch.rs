@@ -83,7 +83,7 @@ fn actual_permission_regrant_does_not_reuse_old_bound_subscription_deadline() {
             at + Duration::from_secs(21),
         );
         let revoked = r.take_effects();
-        assert!(revoked.iter().any(|e|matches!(e,Effect::Media(MediaCommand::Unsubscribe{subscriber,track_sid})if subscriber==&b.sid&&track_sid==&track)));
+        assert!(revoked.iter().any(|e|matches!(e,Effect::Media(MediaCommand::Unsubscribe{subscriber,track_sid,..})if subscriber==&b.sid&&track_sid==&track)));
         r.subscription_removed(&b.sid, &track, at + Duration::from_secs(21));
         r.tick(at + Duration::from_secs(40));
         r.take_effects();

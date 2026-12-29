@@ -674,6 +674,7 @@ fn case(codec: Codec, mode: VideoLayerMode, scenario: Scenario<'_>) {
         if ready && !retired && retired_phase == Some(sent) && tick >= next_at {
             engine.handle_command(
                 MediaCommand::Unsubscribe {
+                    disable_blank_video: false,
                     subscriber: ParticipantSid::from("PA_sink_0"),
                     track_sid: sid.clone(),
                 },

@@ -223,6 +223,7 @@ pub enum MediaCommand {
     },
     Subscribe(DownTrackSpec),
     Unsubscribe {
+        disable_blank_video: bool,
         subscriber: ParticipantSid,
         track_sid: TrackSid,
     },

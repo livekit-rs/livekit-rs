@@ -119,6 +119,7 @@ impl Vp8Counter {
 
 #[derive(Clone, Copy, Default)]
 struct Vp8Counters {
+    temporal: bool,
     picture: Vp8Counter,
     base: Vp8Counter,
     key: Vp8Counter,
@@ -1042,6 +1043,9 @@ impl DownTrack {
         let last = history.last.unwrap_or(raw);
         let id = history.extend(raw);
         let ids = &mut self.vp8_ids;
+        if restart {
+            ids.temporal = payload[0] & 0x80 != 0 && payload[1] & 0x20 != 0;
+        }
         let picture = if late {
             let &(_, offset) = history.missing.iter().rev().find(|(n, _)| *n == id)?;
             (id as u16).wrapping_sub(offset) & 0x7fff
@@ -1114,6 +1118,9 @@ impl DownTrack {
     ) -> str0m::media::Vp8Forwarding {
         let restart = self.resync;
         let ids = &mut self.vp8_ids;
+        if ids.picture.last.is_none() {
+            ids.temporal = hint.temporal.is_some();
+        }
         let picture = ids.picture.translate(hint.picture_id, 0x7fff, restart);
         let base = ids.base.translate(hint.tl0.map(u16::from), 0xff, restart);
         let key = ids
@@ -1423,7 +1430,11 @@ impl DownTrack {
         startup: bool,
     ) -> Option<MediaTime> {
         let last = self.last_out?;
-        let ticks = (step.as_micros() as u64).saturating_mul(last.freq.get() as u64) / 1_000_000;
+        let ticks = if self.is_video() && !startup {
+            u64::from(last.freq.get()) / 30
+        } else {
+            (step.as_micros() as u64).saturating_mul(last.freq.get() as u64) / 1_000_000
+        };
         // Go GetSnTsForBlankFrames advances the uninitialized sender clock
         // by one tick before adding the audio frame duration. Video startup
         // uses GetSnTsForPadding and does not make this adjustment.
@@ -1437,13 +1448,49 @@ impl DownTrack {
         Some(MediaTime::new(numer, last.freq))
     }
 
-    /// CloseWithFlush sends 200 ms of silence at 50 fps on an active sender.
+    pub(crate) fn vp8_blank_frame(&mut self) -> Vec<u8> {
+        let ids = &mut self.vp8_ids;
+        let mut payload = Vec::with_capacity(6 + crate::blank::VP8.len());
+        let flags = (u8::from(ids.picture.used) << 7)
+            | (u8::from(ids.base.used) << 6)
+            | (u8::from(ids.temporal) << 5)
+            | (u8::from(ids.key.used) << 4);
+        payload.push(if flags == 0 { 0x10 } else { 0x90 });
+        if flags != 0 {
+            payload.push(flags);
+        }
+        let next = |counter: &mut Vp8Counter, mask: u16| {
+            let id = (counter.last.unwrap_or_default() + 1) & mask;
+            counter.last = Some(id);
+            counter.offset = counter.offset.wrapping_sub(1);
+            id
+        };
+        if ids.picture.used {
+            let id = next(&mut ids.picture, 0x7fff);
+            if id > 127 {
+                payload.extend_from_slice(&(id | 0x8000).to_be_bytes());
+            } else {
+                payload.push(id as u8);
+            }
+        }
+        if ids.base.used {
+            payload.push(next(&mut ids.base, 0xff) as u8);
+        }
+        if ids.temporal || ids.key.used {
+            let key = if ids.key.used { next(&mut ids.key, 0x1f) as u8 } else { 0 };
+            payload.push(0x20 | key);
+        }
+        payload.extend_from_slice(crate::blank::VP8);
+        payload
+    }
+
+    /// CloseWithFlush sends 200 ms at 50 fps for audio or 30 fps for video.
     /// Bound the wait even when the transport stops accepting packets.
-    pub(crate) fn begin_audio_close(&mut self, now: Instant) -> bool {
+    pub(crate) fn begin_decoder_flush(&mut self, now: Instant) -> bool {
         if self.close_deadline.is_some() {
             return true;
         }
-        if self.is_video() || self.last_pt.is_none() || self.last_out.is_none() {
+        if self.last_pt.is_none() || self.last_out.is_none() {
             return false;
         }
         self.pending_settings = None;
@@ -1452,7 +1499,7 @@ impl DownTrack {
         self.stop_forwarding();
         self.startup_next = None;
         self.silence_next = Some(now);
-        self.silence_left = 10;
+        self.silence_left = if self.is_video() { 6 } else { 10 };
         self.close_deadline = Some(now + Duration::from_secs(1));
         true
     }

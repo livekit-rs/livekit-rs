@@ -12,6 +12,7 @@
 //! This crate must not depend on any `lk-*` crate (ARCH-01).
 
 mod allocator;
+mod blank;
 mod audio_level;
 mod av1;
 mod av1_packet_forward;
