@@ -1058,7 +1058,18 @@ impl MediaEngine {
                 {
                     stream.set_rtx_max_spatial(d.rtx_max_spatial());
                 }
-                let seq = (**data.seq_range.start(), **data.seq_range.end());
+                let mut seq = (**data.seq_range.start(), **data.seq_range.end());
+                // The HEVC depacketizer verifies every intervening sequence
+                // slot, including rejected layer placeholders. Do not create
+                // downstream NACKs for those slots. Real gaps stay visible.
+                if data.params.spec().codec == str0m::format::Codec::H265
+                    && data.contiguous
+                    && let Some((source, last)) = d.seq_source
+                    && source == (data.rid, data.pt)
+                    && last < seq.0
+                {
+                    seq.0 = last + 1;
+                }
                 let Forward::Send { resumed } = verdict else {
                     // Contiguous drops compact. After genuine loss, keep the
                     // missing slots and pad the first filtered packet so the

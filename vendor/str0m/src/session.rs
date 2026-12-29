@@ -1029,6 +1029,10 @@ impl Session {
         let mut packet = stream.handle_rtp(now, header, payload, seq_no, receipt.time, rx_bytes);
         let rid = stream.rid();
         let codec = params.spec().codec;
+        let supported = !self.video_packet_events || supported_sfu_layer(codec, &packet.payload);
+        if !supported {
+            packet.payload = Arc::from([]);
+        }
         // One datagram can release multiple repairs before the next output poll.
         // Forward each accepted packet like RTX, without charging another wire arrival.
         if self.forwarding_timing_enabled {
@@ -1044,16 +1048,23 @@ impl Session {
                 }),
             ));
         }
-        if observes_packet(self.video_packet_events, self.all_video_packet_events, codec) {
-            self.pending_media_packets.push_back(crate::media::MediaPacket {
-                source_id: stream.receive_traffic.source_id(),
-                received_out_of_order: !flow.in_order,
-                logical_rtp_bytes: wire.len(),
-                mid,
-                rid,
-                params: *params,
-                packet: Box::new(packet.clone()),
-            });
+        if supported
+            && observes_packet(
+                self.video_packet_events,
+                self.all_video_packet_events,
+                codec,
+            )
+        {
+            self.pending_media_packets
+                .push_back(crate::media::MediaPacket {
+                    source_id: stream.receive_traffic.source_id(),
+                    received_out_of_order: !flow.in_order,
+                    logical_rtp_bytes: wire.len(),
+                    mid,
+                    rid,
+                    params: *params,
+                    packet: Box::new(packet.clone()),
+                });
         }
         let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid) else {
             return true;
@@ -1578,8 +1589,17 @@ impl Session {
                 )));
         }
 
-        if receipt.is_new_packet
-            && observes_packet(self.video_packet_events, self.all_video_packet_events, packet_params.spec().codec)
+        // Retain reception statistics and FlexFEC input even when the SFU
+        // cannot forward the layer. RTX has already been unwrapped here.
+        let supported = !self.video_packet_events
+            || supported_sfu_layer(packet_params.spec().codec, &packet.payload);
+        if supported
+            && receipt.is_new_packet
+            && observes_packet(
+                self.video_packet_events,
+                self.all_video_packet_events,
+                packet_params.spec().codec,
+            )
         {
             self.pending_media_packets.push_back(crate::media::MediaPacket {
                 source_id: stream.receive_traffic.source_id(),
@@ -1599,6 +1619,11 @@ impl Session {
                 self.pending_packet = Some(packet);
             }
         } else {
+            // Leave an empty sequence placeholder so the jitter buffer
+            // does not hold the next valid picture for a nonexistent loss.
+            if !supported {
+                packet.payload = Arc::from([]);
+            }
             // In non-RTP mode, we let the Media use a Depayloader.
             // unwrap is fine because mid_and_ssrc_for_header guarantees it.
             let media = self.medias.iter_mut().find(|m| m.mid() == mid).unwrap();
@@ -2910,6 +2935,17 @@ pub struct PacketReceipt {
     pub is_padding: bool,
     pub is_retransmission: bool,
     pub payload_size: usize,
+}
+
+// LiveKit BufferBase accepts H.265 temporal IDs 0..=3. The low three
+// bits on the wire carry temporal_id_plus1. Keep padding in the sequence
+// accounting path and reject unsupported layers only for SFU media delivery.
+fn supported_sfu_layer(codec: crate::format::Codec, payload: &[u8]) -> bool {
+    codec != crate::format::Codec::H265
+        || payload.is_empty()
+        || payload
+            .get(1)
+            .is_some_and(|byte| (1..=4).contains(&(byte & 7)))
 }
 
 fn observes_packet(enabled: bool, all_video: bool, codec: crate::format::Codec) -> bool {

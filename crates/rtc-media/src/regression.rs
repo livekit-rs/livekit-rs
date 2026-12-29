@@ -10815,6 +10815,7 @@ fn three_layer_srtp_quality_and_padding(
     let mut delivered_srtcp = 0usize;
     let mut first_reference_report = None;
     let mut counts = [0usize; 4];
+    let mut hevc_received = Vec::new();
     let mut received_before_high_keyframe = 0usize;
     let mut wire_padding = (0u64, 0u64);
     let mut last_primary = None;
@@ -10951,7 +10952,19 @@ fn three_layer_srtp_quality_and_padding(
                     .find(|p| p.spec().codec == codec)
                     .unwrap()
                     .pt();
-                let frame = rid_frame(index, index == 2 && (4000..4350).contains(&tick));
+                let mut frame = rid_frame(index, index == 2 && (4000..4350).contains(&tick));
+                if codec == str0m::format::Codec::H265
+                    && index == 2
+                    && (1500..=1560).contains(&tick)
+                {
+                    // Invalid zero, unsupported T6, then the highest supported T3.
+                    frame[1] = match tick {
+                        1500 => 0,
+                        1530 => 7,
+                        _ => 4,
+                    };
+                    frame[62] = frame[1];
+                }
                 writer
                     .write(
                         pt,
@@ -11034,6 +11047,11 @@ fn three_layer_srtp_quality_and_padding(
                     }
                     Output::Event(Event::MediaData(data)) if receiving => {
                         let layer = *data.data.last().unwrap();
+                        if codec == str0m::format::Codec::H265
+                            && data.data[data.data.len() - 2] != 0x55
+                        {
+                            hevc_received.push(data.data[data.data.len() - 2]);
+                        }
                         if reference_sr {
                             match tick {
                                 1000..1900 => {
@@ -11174,6 +11192,9 @@ fn three_layer_srtp_quality_and_padding(
                 Receive::new(Protocol::Udp, server_addr, destination, &bytes).unwrap(),
             ))
             .unwrap();
+        }
+        if tick == 1900 && codec == str0m::format::Codec::H265 {
+            assert_eq!(hevc_received, [4]);
         }
         if tick == 2250 {
             assert_eq!(engine.downs.get(di).unwrap().max_spatial, -1);
