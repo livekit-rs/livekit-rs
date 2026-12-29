@@ -3,12 +3,31 @@ import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 
-const [statusPath, videoPath] = process.argv.slice(2);
+// For REPUBLISH_VIDEO supply the full ListEgress response, one downloaded
+// file, the publisher JSONL transcript, and its leg ("first" or "second").
+const [statusPath, videoPath, publisherPath, leg] = process.argv.slice(2);
 const response = JSON.parse(await readFile(statusPath, 'utf8'));
 const records = response.items ?? response;
 const bytes = await readFile(videoPath);
-assert.equal(records.length, 1);
-const [job] = records;
+let job;
+if (publisherPath) {
+  assert.ok(leg === 'first' || leg === 'second');
+  const events = (await readFile(publisherPath, 'utf8')).trim().split(/\r?\n/).map(line => JSON.parse(line));
+  assert.ok(events.some(e => e.phase === 'closed' && e.status === 'PUBLISHED'));
+  const { log } = events.find(e => e.phase === 'published');
+  const { first, second } = log.find(e => e.e === 'republished');
+  assert.ok(first && second && first !== second);
+  assert.deepEqual(log.filter(e => e.e === 'published').map(e => e.sid), [first, second]);
+  assert.equal(records.length, 2);
+  assert.ok(records[0].room_id && records[0].room_id === records[1].room_id);
+  assert.ok(records.every(r => r.egress_id && r.status === 'EGRESS_COMPLETE' && !r.error));
+  assert.notEqual(records[0].egress_id, records[1].egress_id);
+  assert.deepEqual(new Set(records.map(r => r.track.track_id)), new Set([first, second]));
+  job = records.find(r => r.track.track_id === (leg === 'first' ? first : second));
+} else {
+  assert.equal(records.length, 1);
+  [job] = records;
+}
 assert.equal(job.status, 'EGRESS_COMPLETE');
 assert.equal(job.error, '');
 assert.equal(Number(job.file.size), bytes.length);

@@ -11,6 +11,8 @@ const sdk = await readFile(require.resolve('livekit-client'));
 const url = process.env.LIVEKIT_URL, token = process.env.LIVEKIT_TOKEN;
 const media = process.env.PUBLISH_MEDIA || 'both';
 if (!['audio', 'video', 'both'].includes(media)) throw new Error('Invalid PUBLISH_MEDIA');
+const republish = process.env.REPUBLISH_VIDEO === '1';
+if (republish && media !== 'video') throw new Error('REPUBLISH_VIDEO requires PUBLISH_MEDIA=video');
 const duration = Number(process.env.PUBLISH_SECONDS || '12');
 const html = '<!doctype html><meta charset="utf-8"><script src="/lk.js"></script>';
 const server = createServer((req, res) => {
@@ -79,7 +81,17 @@ try {
     for (const track of stream.getTracks()) {
       const options = a.singleLayer && track.kind === 'video'
         ? { simulcast: false, videoCodec: 'vp8' } : undefined;
-      await room.localParticipant.publishTrack(track, options);
+      const publication = await room.localParticipant.publishTrack(track, options);
+      if (a.republish) {
+        // Reuse the same live capture and SDK connection across both jobs.
+        await new Promise((r) => setTimeout(r, a.wait));
+        const first = publication.trackSid;
+        await room.localParticipant.unpublishTrack(publication.track, false);
+        await new Promise((r) => setTimeout(r, 2000));
+        const next = await room.localParticipant.publishTrack(track, options);
+        if (!first || !next.trackSid || first === next.trackSid) throw new Error('Missing new track SID');
+        log.push({ e: 'republished', first, second: next.trackSid });
+      }
     }
     await new Promise((r) => setTimeout(r, a.wait));
     const reports = [];
@@ -118,7 +130,7 @@ try {
       .map((p) => ({ kind: p.kind, sid: p.sid, muted: p.isMuted }));
     return { log, local, reports, sid: room.localParticipant.sid, negotiation: negotiations[0],
       identity: room.localParticipant.identity, engine: room.connectionState };
-  }, { url, token, media, singleLayer: process.env.SINGLE_LAYER === '1', wait: duration * 1000 });
+  }, { url, token, media, republish, singleLayer: process.env.SINGLE_LAYER === '1', wait: duration * 1000 });
   emit({ phase: 'published', ...result });
   status = result.log.some((x) => x.e === 'published') ? 'PUBLISHED' : 'NO_PUBLISH';
   if (media === 'video' && !result.reports.some((r) =>
