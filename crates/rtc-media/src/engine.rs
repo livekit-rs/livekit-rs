@@ -593,12 +593,15 @@ impl MediaEngine {
         rtc.set_ice_selected_receive_timeout(Some(Duration::from_secs(15)));
         rtc.set_video_packet_events(true);
         rtc.set_livekit_red_recovery(true);
-        // VP8 publishers can strip PictureID/TID and carry temporal metadata
-        // solely in the authenticated dependency descriptor.
+        // VP8 and H.26x need original packet sizes even for incomplete frames.
         rtc.set_all_video_packet_events(
             self.cfg.video.stream_trackers.uses_frame_tracking()
                 || matches!(spec.role, PcRole::Publisher | PcRole::Single)
-                    && enabled.iter().any(|c| c.mime.eq_ignore_ascii_case("video/VP8")),
+                    && enabled.iter().any(|c| {
+                        ["video/VP8", "video/H264", "video/H265"]
+                            .iter()
+                            .any(|mime| c.mime.eq_ignore_ascii_case(mime))
+                    }),
         );
         rtc.set_rtp_stream_restart_detection(rtc_cfg.enable_rtp_stream_restart_detection);
         rtc.set_forwarding_timing_enabled(rtc_cfg.forward_stats.is_some());
@@ -1402,6 +1405,32 @@ impl MediaEngine {
                 } else if data.params.spec().codec == str0m::format::Codec::Vp8 {
                     self.observe_temporal_packet(tid, &data);
                     self.on_vp8_dd_packet(tid, &data, now);
+                } else if matches!(
+                    data.params.spec().codec,
+                    str0m::format::Codec::H264 | str0m::format::Codec::H265
+                ) && !data.packet.payload.is_empty()
+                    && let Some(&ui) = self.up_by_mid.get(&(tid, data.mid))
+                    && !self.codec_receiver_unavailable(ui)
+                    && let Some(up) = self.ups.get_mut(ui)
+                {
+                    let codec = data.params.spec().codec;
+                    up.set_mime(crate::codecs::mime_of(codec), data.packet.timestamp);
+                    let layer = up.tracker_spatial(data.rid);
+                    up.one_dd.bind_frame_source(layer as usize, &data);
+                    // HEVC carries nuh_temporal_id_plus1 in the payload header.
+                    let temporal = if codec == str0m::format::Codec::H265 {
+                        data.packet.payload.get(1).and_then(|b| (b & 7).checked_sub(1))
+                    } else {
+                        Some(0)
+                    };
+                    if let Some(tid) = temporal.filter(|&t| t < 4) {
+                        up.record_bitrate_bytes(
+                            layer,
+                            usize::from(tid),
+                            data.logical_rtp_bytes,
+                            data.packet.timestamp,
+                        );
+                    }
                 }
                 // Descriptor-driven SVC can claim the tracker on this very
                 // packet. Its availability takes precedence over frame mode.

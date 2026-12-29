@@ -1,4 +1,4 @@
-//! Authenticated VP8/VP9 dependency descriptor publication through the production engine and rate observer.
+//! Authenticated video packet accounting through the production engine and rate observer.
 use super::vp9_dd_original_packets::SourceDd;
 use super::*;
 use rtc_core::media_api::{MediaCommand, PublishedTrackSpec};
@@ -19,6 +19,7 @@ enum ReportProfile {
     UnassembledVp9,
     UnassembledVp8,
     AssembledVp8,
+    H26x { codec: Codec, complete: bool },
     MissingDd,
     PauseResume,
     MixedRepair,
@@ -32,13 +33,19 @@ fn report_after(
     profile: ReportProfile,
 ) -> [Option<Duration>; 3] {
     let layered = profile == ReportProfile::LayeredVp9;
-    let unassembled = matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::UnassembledVp8);
-    let assembled = unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
+    let h26x = matches!(profile, ReportProfile::H26x { .. });
+    let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::UnassembledVp8);
+    let assembled = h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
     let missing_dd = profile == ReportProfile::MissingDd;
     let two_fragments = assembled || missing_dd;
     let vp8 = matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd
         | ReportProfile::UnassembledVp8 | ReportProfile::AssembledVp8);
-    let mime = if vp8 { "video/VP8" } else { "video/VP9" };
+    let selected = match profile {
+        ReportProfile::H26x { codec, .. } => codec,
+        _ if vp8 => Codec::Vp8,
+        _ => Codec::Vp9,
+    };
+    let mime = crate::codecs::mime_of(selected);
     let one = assembled || profile == ReportProfile::OneEncoding || vp8;
     let pause_resume = profile == ReportProfile::PauseResume;
     let mixed = profile == ReportProfile::MixedRepair;
@@ -115,7 +122,14 @@ fn report_after(
         .clear_codecs()
         .set_rtp_mode(true)
         .enable_vp8(vp8)
-        .enable_vp9(!vp8);
+        .enable_vp9(selected == Codec::Vp9);
+    let builder = if h26x {
+        crate::codecs::configure_codecs(
+            builder, &engine.cfg.enabled_codecs, PcRole::Publisher, false, false,
+        )
+    } else {
+        builder
+    };
     let mut peer = if assembled || layered {
         builder
     } else {
@@ -144,7 +158,7 @@ fn report_after(
         .codec_config()
         .params()
         .iter()
-        .find(|p| p.spec().codec == if vp8 { Codec::Vp8 } else { Codec::Vp9 })
+        .find(|p| p.spec().codec == selected)
         .unwrap();
     let pt = codec.pt();
     let rtx = codec.resend();
@@ -242,13 +256,22 @@ fn report_after(
             } else if two_fragments {
                 let mut api = peer.direct_api();
                 let writer = api.stream_tx_by_mid(mid, None).unwrap();
-                let mut start_payload = if vp8 {
+                let mut start_payload = if selected == Codec::H264 {
+                    vec![0x7c, 0x85]
+                } else if selected == Codec::H265 {
+                    vec![0x62, 1, 0x93]
+                } else if vp8 {
                     vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
                 } else {
                     vec![0x08, 0x82]
                 };
                 start_payload.resize(90, 0);
-                let mut end_payload = vec![if vp8 { 0 } else { 0x04 }];
+                let mut end_payload = match selected {
+                    Codec::H264 => vec![0x7c, 0x45],
+                    Codec::H265 => vec![0x62, 1, 0x53],
+                    Codec::Vp8 => vec![0],
+                    _ => vec![0x04],
+                };
                 end_payload.resize(90, 0);
                 writer.write_rtp(RtpWrite::new(pt, 1.into(), 3000, now, start_payload));
                 if !unassembled {
@@ -382,7 +405,7 @@ fn report_after(
         assert!(first_frame.is_none());
         assert_eq!(first_bitrate, [None; 3]);
         assert_eq!(up.stats[0].last_seen, None);
-        assert_eq!(up.bitrates(), [7_296, 0, 0]);
+        assert_eq!(up.bitrates(), [7_296, 0, 0], "{profile:?} {wire_packets:?}");
         let &[(received, sequence, size)] = wire_packets.as_slice() else {
             panic!("expected exactly one authenticated original fragment")
         };
@@ -765,5 +788,23 @@ fn vp8_packet_cost_does_not_depend_on_frame_completion() {
         engine.cfg.video.bitrate_report.video = [interval, None, None];
         let expected = if profile == ReportProfile::AssembledVp8 { interval } else { None };
         assert_eq!(report_after(engine, TrackSource::Camera, now, profile), [expected, None, None]);
+    }
+}
+
+#[test]
+fn h26x_fragment_costs_use_rtp_before_reassembly() {
+    for codec in [Codec::H264, Codec::H265] {
+        for complete in [false, true] {
+            let now = Instant::now();
+            let mut engine = engine(now);
+            let interval = Some(Duration::from_millis(125));
+            engine.cfg.video.bitrate_report.video = [interval, None, None];
+            let profile = ReportProfile::H26x { codec, complete };
+            assert_eq!(
+                report_after(engine, TrackSource::Camera, now, profile),
+                [if complete { interval } else { None }, None, None],
+                "{profile:?}",
+            );
+        }
     }
 }

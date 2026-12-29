@@ -25,7 +25,7 @@ struct Encoding {
 #[derive(Default)]
 pub(crate) struct Sources {
     encodings: [Option<Box<Encoding>>; 3],
-    vp8_frame_source: [Option<u64>; 3],
+    frame_source_id: [Option<u64>; 3],
     frame_ssrc: [Option<u32>; 3],
     frame_reports: [Option<SenderInfo>; 3],
 }
@@ -38,8 +38,16 @@ fn update_report(slot: &mut Option<SenderInfo>, report: SenderInfo) {
 }
 
 impl Sources {
-    pub(crate) fn vp8_packet_cost_owned(&self, layer: usize) -> bool {
-        self.vp8_frame_source[layer].is_some()
+    pub(crate) fn frame_packet_cost_owned(&self, layer: usize) -> bool {
+        self.frame_source_id[layer].is_some()
+    }
+
+    pub(crate) fn bind_frame_source(&mut self, layer: usize, data: &MediaPacket) {
+        if self.frame_source_id[layer] != Some(data.source_id) {
+            self.frame_reports[layer] = None;
+            self.frame_source_id[layer] = Some(data.source_id);
+        }
+        self.observe_frame_source(layer, *data.packet.header.ssrc, data.packet.last_sender_info);
     }
 
     pub(crate) fn restart_frame_source(&mut self, ssrc: u32) {
@@ -49,7 +57,7 @@ impl Sources {
             if *source == Some(ssrc) {
                 *source = None;
                 self.frame_reports[layer] = None;
-                self.vp8_frame_source[layer] = None;
+                self.frame_source_id[layer] = None;
             }
         }
     }
@@ -199,7 +207,7 @@ impl MediaEngine {
                     .user_values
                     .get::<crate::av1::RawDescriptor>()
                     .is_none()
-                || up.one_dd.vp8_frame_source[layer] == Some(data.source_id)
+                || up.one_dd.frame_source_id[layer] == Some(data.source_id)
             {
                 // Count received fragments even when reassembly never completes.
                 if available
@@ -213,16 +221,8 @@ impl MediaEngine {
                     );
                 }
                 // Ordinary VP8 frames still require per-RID sender clocks.
-                if up.one_dd.vp8_frame_source[layer] != Some(data.source_id) {
-                    up.one_dd.frame_reports[layer] = None;
-                    up.one_dd.vp8_frame_source[layer] = Some(data.source_id);
-                }
                 up.one_dd.encodings[layer] = None;
-                up.one_dd.observe_frame_source(
-                    layer,
-                    *data.packet.header.ssrc,
-                    data.packet.last_sender_info,
-                );
+                up.one_dd.bind_frame_source(layer, data);
                 return;
             }
             if !self.codec_receiver_started(ui, "video/VP8", now)

@@ -885,9 +885,12 @@ impl MediaEngine {
             // later depayloaded picture cannot duplicate media or telemetry.
             return;
         }
-        let packet_cost_owned = if data.params.spec().codec == str0m::format::Codec::Vp8 {
+        let packet_cost_owned = if matches!(
+            data.params.spec().codec,
+            str0m::format::Codec::Vp8 | str0m::format::Codec::H264 | str0m::format::Codec::H265
+        ) {
             self.ups.get(ui).is_some_and(|up| {
-                up.one_dd.vp8_packet_cost_owned(up.tracker_spatial(data.rid) as usize)
+                up.one_dd.frame_packet_cost_owned(up.tracker_spatial(data.rid) as usize)
             })
         } else {
             data.logical_rtp_bytes().is_some()
