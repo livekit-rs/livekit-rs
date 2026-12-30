@@ -224,6 +224,18 @@ fn a_participant_hidden_by_a_permission_update_leaves_both_counts() {
 }
 
 #[test]
+fn agent_dispatch_skips_dependent_versions_but_includes_hidden_humans() {
+    let (mut r, at) = room();
+    let human = r.join(with_hidden(params("human", 17, true)), at).unwrap();
+    let dep = r.join(with_recorder_grant(params("recorder", 17, true)), at).unwrap();
+    r.participants.get_mut(&dep.sid).unwrap().mark_dirty();
+    let targets = r.agent_dispatch_targets();
+    assert!(r.participants[&dep.sid].dirty);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].sid, human.sid);
+}
+
+#[test]
 fn dependent_participants_are_excluded_from_the_count() {
     for (label, shape) in [
         (

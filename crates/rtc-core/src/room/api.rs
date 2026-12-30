@@ -57,6 +57,16 @@ impl Room {
         }
     }
 
+    /// Go launchTargetAgents checks IsDependent before ToProto. Reading
+    /// a skipped participant would consume its pending version increment.
+    pub fn agent_dispatch_targets(&mut self) -> Vec<ParticipantInfo> {
+        self.participants
+            .values_mut()
+            .filter(|p| !p.is_grant_dependent())
+            .map(|p| p.snapshot())
+            .collect()
+    }
+
     pub fn list_participants(&mut self) -> Vec<ParticipantInfo> {
         self.participants
             .values_mut()

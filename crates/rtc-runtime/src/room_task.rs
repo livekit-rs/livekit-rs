@@ -668,7 +668,7 @@ impl RoomTask {
                 permit = async { agent_sender.expect("attached sender for queued effects").reserve_owned().await }, if has_agent_work => {
                     match permit {
                         Ok(permit) => { if let Some(event) = self.agent_outbox.get_mut().pop_front() { permit.send(event); } }
-                        Err(_) => { tracing::error!("agent bridge closed with unconsumed room work"); self.agent_outbox.get_mut().clear(); }
+                        Err(_) => { self.discard_unsent_agent_work(); }
                     }
                 }
                 pkt = self.packets.recv() => {
@@ -1217,20 +1217,7 @@ impl RoomTask {
                 if self.room.sid() != &room_sid {
                     return;
                 }
-                let drained = match self.agent_inflight.get_mut(&dispatch_id) {
-                    Some(pending) => {
-                        pending.remove(&launch_id);
-                        pending.is_empty()
-                    }
-                    None => true,
-                };
-                if drained {
-                    self.agent_inflight.remove(&dispatch_id);
-                    // A deferred delete completes once its last in-flight launch
-                    // settles: the parked record then leaves the drain (Go's delete
-                    // goroutine finishes after waitForPendingJobs, room.go:943).
-                    self.agent_draining.remove(&dispatch_id);
-                }
+                self.settle_agent_launch(&dispatch_id, launch_id);
             }
         }
     }
@@ -1266,7 +1253,7 @@ impl RoomTask {
             });
         }
         self.publish_dispatch(&dispatch);
-        for participant in self.room.list_participants() {
+        for participant in self.room.agent_dispatch_targets() {
             if participant.is_publisher {
                 self.launch_agent_targets(Some(&dispatch), Some(participant.clone()), 1);
             }
@@ -1601,6 +1588,28 @@ impl RoomTask {
     pub(crate) fn set_agent_event_sender(&mut self, sender: crate::api::AgentEventSender) {
         self.agent_events = sender;
     }
+    fn settle_agent_launch(&mut self, dispatch_id: &str, launch_id: u64) {
+        let Some(pending) = self.agent_inflight.get_mut(dispatch_id) else {
+            return;
+        };
+        pending.remove(&launch_id);
+        if pending.is_empty() {
+            self.agent_inflight.remove(dispatch_id);
+            self.agent_draining.remove(dispatch_id);
+        }
+    }
+
+    // The bridge cannot acknowledge launches that never left the owner.
+    // Already delivered launches still settle through AgentLaunchSettled.
+    fn discard_unsent_agent_work(&mut self) {
+        tracing::error!("agent bridge closed with unconsumed room work");
+        while let Some(event) = self.agent_outbox.get_mut().pop_front() {
+            if let crate::api::AgentWorkEvent::Launch(job) = event {
+                self.settle_agent_launch(&job.dispatch.id, job.launch_id);
+            }
+        }
+    }
+
     /// Queue an agent effect. Returns `false` when no bridge is attached, so the
     /// effect is dropped rather than silently lost — callers that registered
     /// in-flight state must only do so on a `true` result (the send-failure case).
@@ -1609,7 +1618,8 @@ impl RoomTask {
             .agent_events
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .is_some()
+            .as_ref()
+            .is_some_and(|sender| !sender.is_closed())
         {
             self.agent_outbox.borrow_mut().push_back(event);
             true
@@ -1635,7 +1645,7 @@ impl RoomTask {
             tokio::select! {
                 permit = sender.clone().reserve_owned() => match permit {
                     Ok(permit) => { if let Some(event) = self.agent_outbox.get_mut().pop_front() { permit.send(event); } }
-                    Err(_) => { tracing::error!("agent bridge closed with unconsumed room work"); break; }
+                    Err(_) => { self.discard_unsent_agent_work(); break; }
                 },
                 input = self.inbox.recv() => { if let Some(input) = input { self.on_input(input); } }
             }
@@ -4637,6 +4647,31 @@ mod automatic_recording_owner_tests {
         );
         (task, executor, receive, net)
     }
+    #[tokio::test]
+    async fn closed_agent_bridge_releases_unsent_launches() {
+        let (mut task, _, _, net) = video_owner().await;
+        let (tx, rx) = mpsc::channel(1);
+        *task.agent_events.lock().unwrap() = Some(tx);
+        let dispatch = task.new_dispatch_record(AgentDispatchOptions {
+            id: "AD_closed".into(),
+            ..Default::default()
+        });
+        task.publish_dispatch(&dispatch);
+        assert_eq!(task.agent_inflight[&dispatch.id].len(), 1);
+        let (reply, deleted) = oneshot::channel();
+        task.on_api(ApiCall::DeleteAgentDispatch(dispatch.id.clone(), reply), Instant::now());
+        deleted.await.unwrap().unwrap();
+        assert!(task.agent_draining.contains_key(&dispatch.id));
+        drop(rx);
+        task.flush_agent_outbox().await;
+        assert!(task.agent_inflight.is_empty());
+        assert!(task.agent_draining.is_empty());
+        task.launch_agent_targets(Some(&dispatch), None, 0);
+        assert!(task.agent_outbox.borrow().is_empty());
+        assert!(task.agent_inflight.is_empty());
+        net.shutdown();
+    }
+
     async fn owner_join(task: &mut RoomTask, request: JoinParams) -> SessionHandle {
         let (reply, result) = oneshot::channel();
         task.on_input(RoomInput::Join {
