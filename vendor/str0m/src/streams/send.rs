@@ -176,7 +176,6 @@ pub struct StreamTx {
     // Extra wire sequence numbers consumed by primary-SSRC padding.
     primary_offset: u64,
     primary_boundary: Option<(Pt, u32, bool)>,
-    primary_barrier: Option<SeqNo>,
     // Logical gap start -> (exclusive end, primary padding offset at the gap).
     primary_gaps: BTreeMap<u64, (u64, u64)>,
     debug_primary: debug::PrimaryPacketHistory,
@@ -483,7 +482,6 @@ impl StreamTx {
             last_sent_seq_no: 0.into(),
             primary_offset: 0,
             primary_boundary: None,
-            primary_barrier: None,
             primary_gaps: BTreeMap::new(),
             debug_primary: Default::default(),
             playout: None,
@@ -960,10 +958,10 @@ impl StreamTx {
                     .then(|| original.into());
             }
         }
-        if self.primary_barrier.is_some_and(|barrier| seq <= barrier) {
-            return None;
-        }
-        Some(wire.into())
+        // Only an outstanding hole may be filled by late primary RTP.
+        // The head and previously repaired slots are already occupied,
+        // even before the first padding burst. NACKs use the RTX cache.
+        None
     }
 
     fn padding_enabled(&self) -> bool {
@@ -1422,7 +1420,6 @@ impl StreamTx {
         if primary_padding {
             self.rr_rtt.padding(*seq_no);
             self.rtx_cache.exclude_primary_padding(*seq_no);
-            self.primary_barrier = self.last_rtp_write_seq;
             self.primary_offset += 1;
             // Force the internal boundary only after padding reaches the wire.
             // The padding packet itself keeps its marker clear.
@@ -2416,7 +2413,6 @@ impl StreamTx {
         self.publisher_report = None;
         // Even without a padding burst, old sequence holes no longer belong
         // to this receiver. Already paced writes can finish but cannot repopulate RTX.
-        self.primary_barrier = self.last_rtp_write_seq;
         self.primary_gaps.clear();
         self.send_queue.retire_retransmissions();
         self.clear_retransmissions();
@@ -2479,7 +2475,6 @@ impl StreamTx {
         self.primary_offset = 0;
         self.primary_padding_paused = false;
         self.primary_boundary = None;
-        self.primary_barrier = None;
         self.primary_gaps.clear();
         self.last_sent_seq_no = 0.into();
         self.debug_primary = Default::default();
@@ -2735,13 +2730,18 @@ mod test {
         };
         assert_eq!(media(&mut stream, 65531, true), Some(65531));
         assert_eq!(media(&mut stream, 65534, true), Some(65534));
+        // Before any probe, a repaired hole and the current head are
+        // already occupied. Retransmissions go through the NACK cache.
+        assert_eq!(media(&mut stream, 65533, false), Some(65533));
+        assert_eq!(media(&mut stream, 65533, false), None);
+        assert_eq!(media(&mut stream, 65534, false), None);
         assert_eq!(pad(&mut stream), 65535);
         assert_eq!(pad(&mut stream), 65536);
         assert_eq!(media(&mut stream, 65536, true), Some(65538));
         assert_eq!(pad(&mut stream), 65539);
         assert_eq!(media(&mut stream, 65532, false), Some(65532));
         assert_eq!(media(&mut stream, 65535, false), Some(65537));
-        assert_eq!(media(&mut stream, 65533, false), Some(65533));
+        assert_eq!(media(&mut stream, 65533, false), None);
         assert_eq!(media(&mut stream, 65532, false), None);
         assert_eq!(media(&mut stream, 65534, false), None);
         assert_eq!(pad(&mut stream), 65540);
@@ -3047,8 +3047,9 @@ mod test {
         let sent = arrival + Duration::from_millis(95);
         let mut stream = nacked_stream(arrival, Some(MediaKind::Video));
         stream.set_rtx_cache(32, DEFAULT_RTX_CACHE_DURATION, None);
+        // nacked_stream already wrote 7 through 9 on this SSRC.
         stream.write_rtp(
-            RtpWrite::new(96.into(), 7.into(), 90_000, arrival - Duration::from_millis(30), vec![0x10u8; 100])
+            RtpWrite::new(96.into(), 10.into(), 90_000, arrival - Duration::from_millis(30), vec![0x10u8; 100])
                 .source_at(arrival)
                 .nackable(true),
         );
@@ -3056,8 +3057,8 @@ mod test {
         let packet = stream.send_queue.pop(sent).unwrap();
         assert_eq!(packet.timestamp, sent);
         stream.rtx_cache.cache_sent_packet(packet, sent);
-        stream.observe_remote_output(7, 1000, true, false, sent);
-        let nack = || [NackEntry { pid: 7, blp: 0 }].into_iter();
+        stream.observe_remote_output(10, 1000, true, false, sent);
+        let nack = || [NackEntry { pid: 10, blp: 0 }].into_iter();
         for (elapsed, accepted) in [(100, false), (101, true), (201, false), (202, true)] {
             stream.handle_nack(nack(), arrival + Duration::from_millis(elapsed));
             assert_eq!(!stream.resends.is_empty(), accepted, "elapsed={elapsed}");
