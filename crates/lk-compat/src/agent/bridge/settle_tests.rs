@@ -207,17 +207,53 @@ async fn delete_does_not_cancel_a_recreated_dispatch_with_the_same_id() {
     let room = state.manager.create_room(key.clone(), Default::default()).await.unwrap();
     register_worker(&mut bridge, "AW_reuse", "reuse");
     let launch = |id| launch_event(&key, &room, dispatch("AD_reuse", "reuse"), id);
-    bridge.runtime_event(launch(1));
-    bridge.runtime_event(AgentWorkEvent::DeleteDispatch {
-        through_launch_id: 1,
+    let assigned = |context: Launch, id: &str| Assigned {
+        worker: "AW_reuse".into(),
+        via_rpc: true,
+        job: pb::Job {
+            id: id.into(),
+            state: Some(pb::JobState { status: 1, ..Default::default() }),
+            ..context.job.clone()
+        },
+        context,
+    };
+    let delete = |through_launch_id| AgentWorkEvent::DeleteDispatch {
+        through_launch_id,
         key: key.clone(),
         room_sid: room.sid.clone(),
         dispatch_id: "AD_reuse".into(),
-    });
+    };
+    bridge.runtime_event(launch(1));
+    let old = bridge.queue.pop_front().unwrap();
+    bridge.committed(assigned(old.clone(), "AJ_first"), Some(0));
+    bridge.runtime_event(delete(1));
     bridge.runtime_event(launch(2));
-    assert_eq!(bridge.queue.len(), 2);
-    assert!(bridge.cancelled(&bridge.queue[0]));
-    assert!(!bridge.cancelled(&bridge.queue[1]));
+    assert!(bridge.cancelled(&old));
+    assert!(!bridge.cancelled(&bridge.queue[0]));
+
+    let sibling = old.clone();
+    bridge.committed(assigned(old, "AJ_late"), Some(1));
+    bridge.reap_tombstones();
+    assert!(bridge.cleanup_queue.is_empty(), "wait for the old launch's other worker");
+    drop(sibling);
+    bridge.reap_tombstones();
+    let (jobs, left) = bridge.cleanup_queue.pop_front()
+        .expect("the new dispatch cannot hold up deletion of the old one");
+    assert!(!left);
+    assert_eq!(jobs.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["AJ_first", "AJ_late"]);
+
+    let new = bridge.queue.pop_front().unwrap();
+    assert!(!bridge.cancelled(&new));
+    bridge.committed(assigned(new, "AJ_new"), Some(0));
+    bridge.reap_tombstones();
+    assert!(bridge.cleanup_queue.is_empty());
+    bridge.runtime_event(delete(2));
+    bridge.reap_tombstones();
+    let (jobs, _) = bridge.cleanup_queue.pop_front().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0, "AJ_new");
+    state.agents.shutdown().await;
+    state.manager.close_all().await;
     net.shutdown();
 }
 

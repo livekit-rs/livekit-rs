@@ -40,6 +40,8 @@ struct Launch {
 }
 /// One emitted launch awaiting its single terminal settle report to the actor.
 struct PendingSettle {
+    // The first deletion covering this launch owns its cleanup batch.
+    deleted_through: Option<u64>,
     receipt: Arc<()>,
     key: RoomKey,
     dispatch_id: String,
@@ -53,6 +55,8 @@ struct Assigned {
 }
 #[derive(Clone)]
 struct Owned {
+    launch_id: u64,
+    deleted_through: Option<u64>,
     position: usize,
     key: RoomKey,
     room_sid: RoomSid,
@@ -257,6 +261,7 @@ impl Bridge {
                 self.launch_settle_receipts.insert(
                     (room.sid.clone(), launch_id),
                     PendingSettle {
+                        deleted_through: None,
                         receipt: settle_receipt.clone(),
                         key: key.clone(),
                         dispatch_id: dispatch.id.clone(),
@@ -342,7 +347,7 @@ impl Bridge {
                 // Room eviction requires all launches to have settled. A newer
                 // job can already own the old identity, so never send TerminateJob.
                 self.owned.retain(|_, owned| {
-                    owned.room_sid != room_sid || owned.dispatch != dispatch_id
+                    owned.deleted_through.is_some() || owned.room_sid != room_sid || owned.dispatch != dispatch_id
                 });
             }
             AgentWorkEvent::DeleteDispatch {
@@ -352,13 +357,19 @@ impl Bridge {
                 ..
             } => {
                 self.deleted.insert((room_sid.clone(), dispatch_id.clone()), through_launch_id);
-                let ids = self
-                    .owned
-                    .iter()
-                    .filter(|(_, o)| o.room_sid == room_sid && o.dispatch == dispatch_id)
-                    .map(|(id, _)| id.clone())
-                    .collect::<Vec<_>>();
-                self.terminate_after_launch.extend(ids);
+                for ((sid, seq), pending) in &mut self.launch_settle_receipts {
+                    if *sid == room_sid && pending.dispatch_id == dispatch_id && *seq <= through_launch_id {
+                        pending.deleted_through.get_or_insert(through_launch_id);
+                    }
+                }
+                for (id, owned) in &mut self.owned {
+                    if owned.room_sid == room_sid && owned.dispatch == dispatch_id
+                        && owned.launch_id <= through_launch_id
+                    {
+                        owned.deleted_through.get_or_insert(through_launch_id);
+                        self.terminate_after_launch.insert(id.clone());
+                    }
+                }
             }
             AgentWorkEvent::RoomClosed { room_sid, .. } => {
                 self.closed.insert(room_sid.clone());
@@ -474,6 +485,10 @@ impl Bridge {
             return;
         }
         let owned = Owned {
+            launch_id: assigned.context.launch_id,
+            deleted_through: self.launch_settle_receipts
+                .get(&(assigned.context.room_sid.clone(), assigned.context.launch_id))
+                .and_then(|pending| pending.deleted_through),
             position: stored.unwrap_or(usize::MAX),
             key: assigned.context.key.clone(),
             room_sid: assigned.context.room_sid.clone(),
@@ -524,12 +539,26 @@ impl Bridge {
         });
     }
     fn release_completed_dispatches(&mut self) {
+        if self.terminate_after_launch.is_empty() {
+            return;
+        }
+        // Go waits on the deleted dispatch object. A new dispatch with
+        // the same ID must neither delay that wait nor join its job list.
+        let pending_deletes: HashSet<_> = self.launch_settle_receipts.iter()
+            .filter(|(_, pending)| Arc::strong_count(&pending.receipt) > 1)
+            .filter_map(|((sid, _), pending)| {
+                pending.deleted_through.map(|last| (sid, &pending.dispatch_id, last))
+            })
+            .collect();
         let ready = self
             .terminate_after_launch
             .iter()
             .filter(|id| {
                 self.owned.get(*id).is_none_or(|owned| {
-                    !self.dispatch_launch_pending(&owned.room_sid, &owned.dispatch)
+                    match owned.deleted_through {
+                        Some(last) => !pending_deletes.contains(&(&owned.room_sid, &owned.dispatch, last)),
+                        None => !self.dispatch_launch_pending(&owned.room_sid, &owned.dispatch),
+                    }
                 })
             })
             .cloned()
@@ -541,7 +570,7 @@ impl Bridge {
             self.terminate_after_launch.remove(&id);
             if let Some(owned) = self.owned.remove(&id) {
                 batches
-                    .entry((owned.room_sid.clone(), owned.dispatch.clone()))
+                    .entry((owned.room_sid.clone(), owned.dispatch.clone(), owned.deleted_through))
                     .or_default()
                     .push((id, owned));
             }
