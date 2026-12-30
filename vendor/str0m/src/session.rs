@@ -185,7 +185,7 @@ pub(crate) struct Session {
 
     // Next packet for RtpPacket event.
     pending_packet: Option<RtpPacket>,
-    pub(crate) video_admission: Option<crate::rtp::VideoAdmission>,
+    pub(crate) video_admission: Option<crate::rtp::VideoAdmissionFactory>,
     pub(crate) video_packet_events: bool,
     pub(crate) all_video_packet_events: bool,
     pending_media_packets: VecDeque<crate::media::MediaPacket>,
@@ -1121,6 +1121,7 @@ impl Session {
                 &payload,
                 &header,
                 self.video_admission,
+                self.rtp_stream_restart_detection.then_some(now),
                 &mut stream.receive_traffic.descriptor_state,
             );
         let mut packet = stream.handle_rtp(
@@ -1697,6 +1698,7 @@ impl Session {
                 &payload,
                 &header,
                 self.video_admission,
+                self.rtp_stream_restart_detection.then_some(now),
                 &mut stream.receive_traffic.descriptor_state,
             );
         let mut packet = stream.handle_rtp(
@@ -3116,15 +3118,19 @@ fn supported_sfu_layer(
     codec: crate::format::Codec,
     payload: &[u8],
     header: &RtpHeader,
-    video_admission: Option<crate::rtp::VideoAdmission>,
-    descriptor_state: &mut crate::rtp::DescriptorState,
+    video_admission: Option<crate::rtp::VideoAdmissionFactory>,
+    restart_clock: Option<Instant>,
+    descriptor_state: &mut Option<Box<dyn crate::rtp::VideoAdmission>>,
 ) -> bool {
     use crate::format::Codec;
     if payload.is_empty() {
         return true;
     }
     if matches!(codec, Codec::Vp8 | Codec::Vp9 | Codec::Av1)
-        && video_admission.is_some_and(|admit| !admit(codec, header, payload, descriptor_state))
+        && let Some(create) = video_admission
+        && !descriptor_state
+            .get_or_insert_with(create)
+            .admit(codec, header, payload, restart_clock)
     {
         return false;
     }

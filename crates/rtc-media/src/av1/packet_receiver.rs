@@ -32,7 +32,7 @@ pub(crate) struct Receiver {
     generation: u64,
     integrity: Integrity,
 }
-fn extend(raw: u16, highest: Option<u64>) -> u64 {
+pub(super) fn extend(raw: u16, highest: Option<u64>) -> u64 {
     let Some(last) = highest else {
         return u64::from(raw);
     };

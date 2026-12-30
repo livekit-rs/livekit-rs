@@ -779,21 +779,21 @@ use rtp_::{Bitrate, DataSize, Ssrc};
 
 /// Low level RTP access.
 pub mod rtp {
-    /// Per-source dependency descriptor state for video admission.
-    #[derive(Debug, Default)]
-    pub enum DescriptorState {
-        /// No structure received yet.
-        #[default]
-        Waiting,
-        /// A valid structure has arrived.
-        Ready,
-        /// The stream has fallen back to payload layer information.
-        Disabled,
+    /// Per-source validation before SFU activity tracking.
+    pub trait VideoAdmission: std::fmt::Debug + Send + Sync {
+        /// Non-padding packets, including repairs. The clock is supplied when
+        /// stream restart detection is enabled.
+        fn admit(
+            &mut self,
+            codec: crate::format::Codec,
+            header: &RtpHeader,
+            payload: &[u8],
+            restart_clock: Option<std::time::Instant>,
+        ) -> bool;
     }
 
-    /// Validate non-padding video packets, including packets recovered by FEC.
-    pub type VideoAdmission =
-        fn(crate::format::Codec, &RtpHeader, &[u8], &mut DescriptorState) -> bool;
+    /// Creates a validator for each new receive source.
+    pub type VideoAdmissionFactory = fn() -> Box<dyn VideoAdmission>;
 
     /// Feedback for RTP.
     pub mod rtcp {
@@ -1561,7 +1561,7 @@ impl Rtc {
     }
 
     /// Check VP8, VP9 and AV1 packets before SFU activity tracking.
-    pub fn set_video_admission(&mut self, admit: Option<crate::rtp::VideoAdmission>) {
+    pub fn set_video_admission(&mut self, admit: Option<crate::rtp::VideoAdmissionFactory>) {
         self.session.video_admission = admit;
     }
 

@@ -118,7 +118,7 @@ pub(crate) struct Tracker {
     // Unlike the first payload type in the traffic snapshot, this follows
     // in-order codec switches for the current RTX association.
     active_pt: Option<Pt>,
-    pub(crate) descriptor_state: crate::rtp::DescriptorState,
+    pub(crate) descriptor_state: Option<Box<dyn crate::rtp::VideoAdmission>>,
     highest_primary: Option<u64>,
     start_sequence: Option<u64>,
     seen: BTreeSet<u64>,

@@ -19,38 +19,79 @@ use std::ops::Range;
 use std::sync::Arc;
 use str0m::rtp::{ExtensionSerializer, ExtensionValues, FramePacketization, FrameUserExtensions};
 
-// Reject invalid DD startup packets before the transport counts them as activity.
-// Leave delta parsing and frame ordering to the receiver once it has a structure.
-pub(crate) fn admit_video_packet(
-    codec: str0m::format::Codec,
-    header: &str0m::rtp::RtpHeader,
-    payload: &[u8],
-    state: &mut str0m::rtp::DescriptorState,
-) -> bool {
-    use str0m::format::Codec;
-    use str0m::rtp::DescriptorState;
-    if !matches!(state, DescriptorState::Disabled) {
-        if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
-            if raw.0.len() < 3 {
+// Validate before activity accounting, including for packets that never assemble.
+// The packet receiver still owns integrity, feedback and decode target selection.
+#[derive(Debug, Default)]
+pub(crate) struct Admission {
+    disabled: bool,
+    structure: Option<Structure>,
+    highest: Option<u64>,
+    changed_at: u64,
+    attached_at: u64,
+    last_at: Option<std::time::Instant>,
+}
+
+impl Admission {
+    fn descriptor(&mut self, raw: &[u8], clock: Option<std::time::Instant>) -> bool {
+        // The common three-byte delta needs only a template lookup, no cloning.
+        let (number, attached) = if let &[id, hi, lo] = raw {
+            let Some(previous) = &self.structure else { return false };
+            if usize::from(id.wrapping_sub(previous.id) & 63) >= previous.templates.len() {
                 return false;
             }
-            if raw.0.get(3).is_some_and(|flags| flags & 0x80 != 0) {
-                let Some(dd) = descriptor::parse(&raw.0, None) else {
-                    return false;
-                };
-                if !dd.first {
-                    return false;
-                }
-                *state = DescriptorState::Ready;
+            (u16::from_be_bytes([hi, lo]), None)
+        } else {
+            let Some(dd) = descriptor::parse(raw, self.structure.as_ref()) else {
+                return false;
+            };
+            if dd.attached.is_some() && !dd.first {
+                return false;
             }
-            return matches!(state, DescriptorState::Ready);
+            (dd.frame, dd.attached)
+        };
+        if let (Some(now), Some(last)) = (clock, self.last_at)
+            && now.saturating_duration_since(last) > std::time::Duration::from_secs(30)
+        {
+            // Let this first delta reach the receiver to trigger keyframe recovery.
+            *self = Self::default();
         }
-        // Go disables DD after a missing extension only for VP8 and VP9.
-        if codec != Codec::Av1 {
-            *state = DescriptorState::Disabled;
+        self.last_at = clock;
+        let frame = packet_receiver::extend(number, self.highest);
+        self.highest = Some(self.highest.map_or(frame, |old| old.max(frame)));
+        if frame < self.changed_at {
+            return false;
         }
+        if let Some(next) = attached {
+            if frame < self.attached_at {
+                return false;
+            }
+            if self.structure.as_ref().is_none_or(|old| old.id != next.id) {
+                self.changed_at = frame;
+            }
+            self.attached_at = frame;
+            self.structure = Some(next);
+        }
+        true
     }
-    codec != Codec::Vp9 || crate::dd_fallback::vp9(payload).is_some()
+}
+
+impl str0m::rtp::VideoAdmission for Admission {
+    fn admit(
+        &mut self,
+        codec: str0m::format::Codec,
+        header: &str0m::rtp::RtpHeader,
+        payload: &[u8],
+        clock: Option<std::time::Instant>,
+    ) -> bool {
+        use str0m::format::Codec;
+        if !self.disabled {
+            if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
+                return self.descriptor(&raw.0, clock);
+            }
+            self.disabled = codec != Codec::Av1;
+        }
+        codec != Codec::Vp9 || crate::dd_fallback::vp9(payload).is_some()
+    }
 }
 
 pub(crate) const URI: &str =
@@ -1339,5 +1380,33 @@ impl RateParser {
             diffs: descriptor.dependency.diffs,
             maximum,
         })
+    }
+}
+
+#[test]
+fn admission_tracks_wrapped_template_ranges_and_reordered_structures() {
+    use str0m::format::Codec;
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        use str0m::rtp::VideoAdmission;
+        let mut state = Admission::default();
+        let mut check = |bytes: &[u8], expected| {
+            let mut header = str0m::rtp::RtpHeader::default();
+            header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+            assert_eq!(
+                state.admit(codec, &header, &[0x10, 1, 0, 1], None),
+                expected,
+                "{codec:?} {bytes:x?}",
+            );
+        };
+        // Go BufferBase.processVideoPacket, templates 0..1 followed by 63..0.
+        check(&[0xc0, 0, 1, 0x80, 1, 0xba, 0x20], true);
+        check(&[0xc2, 0, 2], false);
+        check(&[0xc1, 0, 3], true);
+        check(&[0xff, 0, 5, 0x87, 0xe1, 0xba, 0x20], true);
+        check(&[0xc0, 0, 6], true);
+        check(&[0xc1, 0, 7], false);
+        check(&[0xc0, 0, 4, 0x80, 1, 0xba, 0x20], false);
+        check(&[0xff, 0, 8], true);
+        check(&[0xc0, 0, 3], false);
     }
 }
