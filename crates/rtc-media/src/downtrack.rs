@@ -1063,6 +1063,21 @@ impl DownTrack {
         }
     }
 
+    /// A replacement MID or transport binds a new RTP sender.
+    pub(crate) fn reset_detached_sender(&mut self) {
+        self.mid = None;
+        self.negotiated = false;
+        self.bound_emitted = false;
+        self.reset_report_source(None);
+        self.last_pt = None;
+        self.reset_sender_clock();
+        self.startup_next = None;
+        self.startup_left = None;
+        self.silence_next = None;
+        self.silence_left = 0;
+        self.stop_forwarding();
+    }
+
     /// Stop forwarding (mute/pause/disable); the next frame needs a resync.
     pub(crate) fn stop_forwarding(&mut self) {
         self.one_dd.resync();

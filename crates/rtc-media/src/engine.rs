@@ -1940,18 +1940,7 @@ impl MediaEngine {
             }
             if let Some(d) = self.downs.get_mut(di) {
                 d.transport = None;
-                d.mid = None;
-                d.negotiated = false;
-                d.bound_emitted = false;
-                d.reset_report_source(None);
-                d.last_pt = None;
-                // A replacement subscriber transport binds a new RTP sender.
-                d.reset_sender_clock();
-                d.startup_next = None;
-                d.startup_left = None;
-                d.silence_next = None;
-                d.silence_left = 0;
-                d.stop_forwarding();
+                d.reset_detached_sender();
             }
         }
     }

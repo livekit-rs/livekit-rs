@@ -925,6 +925,27 @@ impl MediaEngine {
         // ---- single PC: assign waiting down tracks to free send sections ----
         let mut bound_now = Vec::new();
         if role == PcRole::Single {
+            // Pion stops the transceiver on an inactive re-offer. Retire
+            // its sender before assigning subscriptions to any new MIDs in
+            // this same offer, leaving the publisher and subscription intact.
+            let t = &self.transports[&tid];
+            let stopped: Vec<_> = t.assigned.iter().filter_map(|&(mid, di)| {
+                let media = t.rtc.media(mid)?;
+                (media.direction() == Direction::Inactive).then_some(di)
+            }).collect();
+            for di in stopped {
+                if self.downs.get(di).is_some_and(|d| d.close_deadline.is_some()) {
+                    self.remove_down(di, now);
+                    continue;
+                }
+                self.retire_receiver_report_source(di);
+                self.detach_down(di, now);
+                if let Some(d) = self.downs.get_mut(di) {
+                    d.reset_detached_sender();
+                    let t = self.transports.get_mut(&tid).expect("transport exists");
+                    t.pending_single.push_back(di);
+                }
+            }
             let Self {
                 transports,
                 downs,

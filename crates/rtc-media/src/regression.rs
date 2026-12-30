@@ -2098,6 +2098,61 @@ fn dual_pc_publisher_and_subscriber_exchange_opus_and_reliable_data() {
 }
 
 #[test]
+fn inactive_offer_retires_bound_sender_without_reusing_its_mid() {
+    use rtc_core::media_api::DownTrackSpec;
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let tid = transport(&mut engine, PcRole::Single, now);
+    let mut client = client(now);
+    let tx = published_mid(&offer(&mut engine, &mut client, tid, now, |change| {
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    }));
+    let track = TrackSid::from("TR_pause");
+    engine.bind_track(tid, &tx.to_string(), track.clone(), now);
+    engine.subscribe(DownTrackSpec {
+        strip_packet_trailer: false,
+        subscriber: ParticipantSid::from("PA_test"),
+        publisher: ParticipantSid::from("PA_test"),
+        track_sid: track,
+        stream_id: "PA_test|TR_pause".into(),
+        settings: Default::default(),
+        adaptive_stream: false,
+    }, now);
+    let mut rx = None;
+    offer(&mut engine, &mut client, tid, now, |change| {
+        rx = Some(change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
+    });
+    let rx = rx.unwrap();
+    let di = engine.down_by_mid[&(tid, rx)];
+    assert!(engine.downs.get(di).unwrap().negotiated);
+    for direction in [Direction::Inactive, Direction::RecvOnly] {
+        let events = offer(&mut engine, &mut client, tid, now, |change| {
+            change.set_direction(rx, direction);
+        });
+        let answer = events.iter().find_map(|event| match event {
+            MediaEvent::LocalDescription { sdp, .. } => Some(sdp),
+            _ => None,
+        }).unwrap();
+        assert!(!answer.contains("TR_pause"));
+        assert!(!engine.down_by_mid.contains_key(&(tid, rx)));
+        assert!(!engine.downs.get(di).unwrap().negotiated);
+        assert!(engine.transports[&tid].retired.contains(&rx));
+        assert!(engine.up_by_mid.contains_key(&(tid, tx)));
+    }
+    let mut fresh = None;
+    let events = offer(&mut engine, &mut client, tid, now, |change| {
+        fresh = Some(change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
+    });
+    let fresh = fresh.unwrap();
+    assert_ne!(rx, fresh);
+    assert_eq!(engine.down_by_mid.get(&(tid, fresh)), Some(&di));
+    assert!(engine.downs.get(di).unwrap().negotiated);
+    assert!(events.iter().any(|e| matches!(e,
+        MediaEvent::LocalDescription { sdp, .. } if sdp.matches("a=msid:PA_test|TR_pause TR_pause").count() == 1
+    )));
+}
+
+#[test]
 fn unassigned_rtp_answer_matches_pion_without_phantom_senders() {
     use crate::sdp_munge::{section_direction, split_sections};
     let now = Instant::now();
