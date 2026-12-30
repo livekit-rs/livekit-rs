@@ -12,7 +12,7 @@ use crate::{
 };
 use lk_protocol::{livekit as pb, rpc};
 use prost::Message;
-use rtc_core::session::{JoinError, JoinParams, SessionOutput, SignalClaimsSnapshot, SignalEvent};
+use rtc_core::session::{JoinError, JoinParams, SessionOutput, SignalEvent};
 use std::{
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -796,9 +796,7 @@ async fn owner_session(
         writer_stop.clone(),
         true,
     ));
-    let mut last_claims: Option<SignalClaimsSnapshot> = None;
-    let mut refresh = tokio::time::interval(Duration::from_secs(5 * 60));
-    refresh.tick().await;
+    let mut refresh = crate::signal::session::PeriodicRefresh::default();
     let mut writer_joined = false;
     let mut result:Result<(),RpcError> = async { 'reactor: loop {
         tokio::select! {biased;_=stop.cancelled()=>break Ok(()),result=&mut writer,if !writer_joined=>{
@@ -811,7 +809,7 @@ async fn owner_session(
                     pending_initial_join = Some(event);
                     continue;
                 }
-                if let SignalEvent::ClaimsChanged(info)=&event{last_claims=Some((**info).clone());}
+                refresh.observe(&event);
                 if let Some(raw)=context.compose_wire(event,&sid){tokio::select!{biased;_=stop.cancelled()=>break Ok(()),result=responses.send(raw)=>if result.is_err(){break Ok(())}}}
             },Some(SessionOutput::Close)|None=>break Ok(())}
         },admitted=&mut admission,if !input_admitted=>{
@@ -824,6 +822,17 @@ async fn owner_session(
                 tokio::select! {biased;
                     _=stop.cancelled()=>break Ok(()),
                     result=responses.send(raw)=>if result.is_err(){break Ok(())}
+                }
+            }
+        },_=refresh.tick(),if !writer_joined=>{
+            // The biased select must service a due refresh even under sustained input.
+            if let Some(token) = context.mint_current_token() {
+                let response = pb::SignalResponse {
+                    message: Some(pb::signal_response::Message::RefreshToken(token)),
+                };
+                tokio::select! {biased;
+                    _=stop.cancelled()=>break Ok(()),
+                    result=responses.send(response.encode_to_vec())=>if result.is_err(){break Ok(())}
                 }
             }
         },value=requests.recv(),if input_admitted=>{
@@ -842,8 +851,6 @@ async fn owner_session(
                     Inbound::Reply(response)=>{tokio::select!{biased;_=stop.cancelled()=>break 'reactor Ok(()),_=responses.send(response.encode_to_vec())=>{}}},
                     Inbound::ForwardAndReply(request,response)=>{tokio::select!{biased;_=stop.cancelled()=>break 'reactor Ok(()),_=responses.send(response.encode_to_vec())=>{}};if !tokio::select!{biased;_=stop.cancelled()=>false,result=handle.send(*request)=>result}{break 'reactor Ok(());}},Inbound::Ignore=>{}
                 }
-        },_=refresh.tick()=>{
-            if let Some(info)=last_claims.clone()&&let Some(token)=context.refresh_token(&info){let response=pb::SignalResponse{message:Some(pb::signal_response::Message::RefreshToken(token))};tokio::select!{biased;_=stop.cancelled()=>break Ok(()),_=responses.send(response.encode_to_vec())=>{}};}
         }}
     }}.await;
     drop(handle);

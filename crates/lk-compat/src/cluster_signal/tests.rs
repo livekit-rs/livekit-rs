@@ -272,8 +272,13 @@ async fn two_node_remote_join_case(
         // The owner room must admit participant Blob stores so the cross-node
         // provenance round-trip below exercises the real relay, not NotAllowed.
         config.enable_participant_data_blob = true;
+        config.token_revocation.enabled = true;
         let mut state = crate::state::CompatServices::new(Arc::new(config))
             .assemble(net.clone(), Arc::new(NullSink));
+        let connection = endpoint.connect(&Default::default()).await.unwrap();
+        state.enable_token_revocation(Arc::new(
+            crate::token_revocation::RedisRevocationStore::new(connection),
+        ));
         let node = Arc::new(
             crate::routing::LocalNode::serving(
                 state.config.node_id.clone(),
@@ -690,7 +695,7 @@ async fn two_node_remote_join_case(
     .await;
     remote.close().await;
     if !fail_initial_store {
-        verify_relay_resume_inventory(states[0].cluster_signal.as_ref().unwrap(), &room).await;
+        verify_relay_resume_inventory(&states[0], &states[1], &room).await;
     }
     controls[0]
         .delete_room(pb::DeleteRoomRequest { room: room.clone() })
@@ -838,23 +843,31 @@ fn start_session_preserves_the_exact_resume_pong() {
     }
 }
 
-async fn verify_relay_resume_inventory(signal: &ClusterSignal, room: &str) {
+async fn verify_relay_resume_inventory(edge: &AppState, owner: &AppState, room: &str) {
+    use crate::token_revocation::{RevocationOutcome, check};
+    let signal = edge.cluster_signal.as_ref().unwrap();
     let identity = rtc_core::ids::new_sid("resume_");
     // An unversioned JS client suppresses ReconnectResponse. Use a profile
     // that receives it so a missing original session cannot pass this check.
     let mut params = join(room, &identity);
     params.client.version = "1.6.3".into();
     params.capabilities = crate::profile::capabilities(&params.client);
-    let SignalConnection::Remote(mut initial) =
-        signal
-            .connect_attempts(params.clone(), 1, true, |params| {
-                let mut start = codec::start_session(params, vec![])?;
-                // Modern relay senders can omit the legacy room_name.
-                start.room_name.clear();
-                Ok(start)
-            })
-            .await
-            .unwrap()
+    let now = rtc_core::util::unix_s();
+    let old = edge
+        .tokens
+        .refresh_token_at(&params.grants, None, now - 120)
+        .unwrap();
+    let old = crate::auth::verify_token(&edge.keys, &old, now as f64).unwrap();
+    params.grants = old.grants.clone();
+    let SignalConnection::Remote(mut initial) = signal
+        .connect_attempts(params.clone(), 1, true, |params| {
+            let mut start = codec::start_session(params, vec![])?;
+            // Modern relay senders can omit the legacy room_name.
+            start.room_name.clear();
+            Ok(start)
+        })
+        .await
+        .unwrap()
     else {
         panic!("expected remote owner")
     };
@@ -869,6 +882,59 @@ async fn verify_relay_resume_inventory(signal: &ClusterSignal, room: &str) {
     else {
         panic!("missing initial join")
     };
+    // Change permissions through the edge. The owner signs the replacement
+    // and must see the edge's revocation through its own Redis connection.
+    let mut admin = params.grants.clone();
+    admin.video.room_admin = true;
+    let admin = edge.tokens.refresh_token(&admin).unwrap();
+    let admin = crate::auth::verify_token(&edge.keys, &admin, now as f64).unwrap();
+    let update = pb::UpdateParticipantRequest {
+        room: room.into(),
+        identity: identity.clone(),
+        permission: Some(pb::ParticipantPermission {
+            can_publish: false,
+            can_subscribe: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    crate::twirp::room_service::call(
+        edge,
+        Some(&admin),
+        "UpdateParticipant",
+        crate::twirp::codec::Codec::Protobuf,
+        &update.encode_to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        check(&owner.revocations, &old).await,
+        RevocationOutcome::Revoked
+    ));
+    let renewed = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(raw) = initial.incoming.recv().await {
+            if let Some(pb::signal_response::Message::RefreshToken(jwt)) =
+                pb::SignalResponse::decode(raw.as_slice()).unwrap().message
+            {
+                let token =
+                    crate::auth::verify_token(&edge.keys, &jwt, rtc_core::util::unix_s() as f64)
+                        .unwrap();
+                if token.grants.video.can_publish == Some(false) {
+                    return token;
+                }
+            }
+        }
+        panic!("owner closed before refreshing permissions")
+    })
+    .await
+    .expect("permission refresh from owner");
+    assert_eq!(renewed.grants.identity, identity);
+    assert_eq!(renewed.grants.video.can_subscribe, Some(true));
+    assert!(matches!(
+        check(&edge.revocations, &renewed).await,
+        RevocationOutcome::Allowed
+    ));
+    params.grants = renewed.grants;
     params.reconnect = true;
     params.participant_sid = Some(rtc_core::ids::ParticipantSid(
         joined.participant.unwrap().sid,

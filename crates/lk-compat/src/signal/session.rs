@@ -27,6 +27,54 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Write deadline for one frame; a stuck socket ends the session.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Go's RTC session worker starts its ticker after the initial refresh.
+/// Until the owner supplies claims, a reconnecting socket only knows the
+/// incoming JWT, which can predate a permission change.
+#[derive(Default)]
+pub(crate) struct PeriodicRefresh(Option<tokio::time::Interval>);
+
+impl PeriodicRefresh {
+    pub(crate) fn observe(&mut self, event: &SignalEvent) {
+        if matches!(event, SignalEvent::ClaimsChanged(_)) {
+            self.arm();
+        }
+    }
+
+    fn arm(&mut self) {
+        self.0.get_or_insert_with(|| {
+            let first = tokio::time::Instant::now() + REFRESH_INTERVAL;
+            let mut ticker = tokio::time::interval_at(first, REFRESH_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker
+        });
+    }
+
+    pub(crate) async fn tick(&mut self) {
+        match &mut self.0 {
+            Some(ticker) => {
+                ticker.tick().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_refresh_waits_for_owner_and_skips_missed_ticks() {
+    use futures_util::FutureExt;
+    let mut refresh = PeriodicRefresh::default();
+    assert!(refresh.tick().now_or_never().is_none());
+    refresh.arm();
+    tokio::time::advance(REFRESH_INTERVAL / 2).await;
+    refresh.arm();
+    assert!(refresh.tick().now_or_never().is_none());
+    tokio::time::advance(REFRESH_INTERVAL / 2).await;
+    assert!(refresh.tick().now_or_never().is_some());
+    tokio::time::advance(REFRESH_INTERVAL * 3).await;
+    assert!(refresh.tick().now_or_never().is_some());
+    assert!(refresh.tick().now_or_never().is_none());
+}
+
 pub struct SessionCtx {
     pub state: AppState,
     pub grants: Grants,
@@ -298,6 +346,10 @@ impl SessionCtx {
         // The owner already preserves optional values on metadata/noop changes
         // and materializes them only when SetPermission actually changes state.
         self.grants.video = info.video.clone();
+        self.mint_current_token()
+    }
+
+    pub(crate) fn mint_current_token(&self) -> Option<String> {
         match self.state.tokens.refresh_token(&self.grants) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -338,12 +390,10 @@ pub(super) async fn run(
     let mut pending_frame = None;
     let (mut tx, mut rx) = socket.split();
     let mut mode = Mode::Binary;
-    let mut last_claims: Option<SignalClaimsSnapshot> = None;
+    let mut refresh = PeriodicRefresh::default();
 
     let mut ping = tokio::time::interval(WS_PING_INTERVAL);
     ping.tick().await; // first tick is immediate
-    let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
-    refresh.tick().await;
 
     // Write the first message before reading anything.
     let mut closing = false;
@@ -352,9 +402,7 @@ pub(super) async fn run(
     let mut protocol_error_close = None;
     match first {
         SessionOutput::Signal(ev) => {
-            if let SignalEvent::ClaimsChanged(info) = &ev {
-                last_claims = Some((**info).clone());
-            }
+            refresh.observe(&ev);
             if let Some(frame) = ctx.compose_frame(ev, &sid, mode) {
                 if send(&manager, &mut tx, frame).await.is_err() {
                     return;
@@ -370,9 +418,7 @@ pub(super) async fn run(
             out = handle.output.recv() => {
                 match out {
                     Some(SessionOutput::Signal(ev)) => {
-                        if let SignalEvent::ClaimsChanged(info) = &ev {
-                            last_claims = Some((**info).clone());
-                        }
+                        refresh.observe(&ev);
                         let Some(frame) = ctx.compose_frame(ev, &sid, mode) else { continue };
                         if send(&manager, &mut tx, frame).await.is_err() {
                             break;
@@ -484,8 +530,7 @@ pub(super) async fn run(
                 }
             }
             _ = refresh.tick() => {
-                if let Some(info) = last_claims.clone()
-                    && let Some(token) = ctx.refresh_token(&info) {
+                if let Some(token) = ctx.mint_current_token() {
                         let resp = pb::SignalResponse { message: Some(Resp::RefreshToken(token)) };
                         if let Some(frame) = encode_frame(&resp, mode)
                             && send(&manager, &mut tx, frame).await.is_err() {
