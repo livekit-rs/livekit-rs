@@ -185,7 +185,7 @@ pub(crate) struct Session {
 
     // Next packet for RtpPacket event.
     pending_packet: Option<RtpPacket>,
-    pub(crate) vp9_admission: Option<fn(&RtpHeader, &[u8]) -> bool>,
+    pub(crate) vp9_admission: Option<fn(&RtpHeader, &[u8], &mut bool) -> bool>,
     pub(crate) video_packet_events: bool,
     pub(crate) all_video_packet_events: bool,
     pending_media_packets: VecDeque<crate::media::MediaPacket>,
@@ -1121,6 +1121,7 @@ impl Session {
                 &payload,
                 &header,
                 self.vp9_admission,
+                &mut stream.receive_traffic.vp9_dd_disabled,
             );
         let mut packet = stream.handle_rtp(
             now, header, payload, seq_no, receipt.time, rx_bytes, supported,
@@ -1696,6 +1697,7 @@ impl Session {
                 &payload,
                 &header,
                 self.vp9_admission,
+                &mut stream.receive_traffic.vp9_dd_disabled,
             );
         let mut packet = stream.handle_rtp(
             now, header, payload, seq_no, receipt.time, rx_bytes, supported,
@@ -3114,14 +3116,15 @@ fn supported_sfu_layer(
     codec: crate::format::Codec,
     payload: &[u8],
     header: &RtpHeader,
-    vp9_admission: Option<fn(&RtpHeader, &[u8]) -> bool>,
+    vp9_admission: Option<fn(&RtpHeader, &[u8], &mut bool) -> bool>,
+    dd_disabled: &mut bool,
 ) -> bool {
     use crate::format::Codec;
     if payload.is_empty() {
         return true;
     }
     match codec {
-        Codec::Vp9 => vp9_admission.is_none_or(|admit| admit(header, payload)),
+        Codec::Vp9 => vp9_admission.is_none_or(|admit| admit(header, payload, dd_disabled)),
         Codec::Vp8 => crate::rtp::Vp8Descriptor::parse(payload).is_ok(),
         // The low three bits carry temporal_id_plus1 for layers 0..=3.
         Codec::H265 => payload

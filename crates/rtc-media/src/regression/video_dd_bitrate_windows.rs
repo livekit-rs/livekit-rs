@@ -24,6 +24,7 @@ enum ReportProfile {
     InvalidHevc,
     InvalidVp8,
     InvalidVp9(u8),
+    TruncatedVp9Dd,
     H26x { codec: Codec, complete: bool },
     MissingDd,
     MissingAv1Dd,
@@ -43,7 +44,8 @@ fn report_after(
     let layered = profile == ReportProfile::LayeredVp9;
     let invalid_hevc = profile == ReportProfile::InvalidHevc;
     let invalid_vp8 = profile == ReportProfile::InvalidVp8;
-    let invalid = invalid_hevc || invalid_vp8 || matches!(profile, ReportProfile::InvalidVp9(_));
+    let short_dd = profile == ReportProfile::TruncatedVp9Dd;
+    let invalid = short_dd || invalid_hevc || invalid_vp8 || matches!(profile, ReportProfile::InvalidVp9(_));
     let h26x = invalid_hevc || matches!(profile, ReportProfile::H26x { .. });
     let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::PartialVp9Key | ReportProfile::UnassembledVp8);
     let assembled = invalid || h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
@@ -149,7 +151,7 @@ fn report_after(
     } else {
         builder
     };
-    let mut peer = if assembled || layered {
+    let mut peer = if (assembled && !short_dd) || layered {
         builder
     } else {
         builder.set_extension(
@@ -395,11 +397,25 @@ fn report_after(
                     start_payload[1] = 5;
                     end_payload[1] = 5;
                 }
-                writer.write_rtp(RtpWrite::new(pt, 1.into(), 3000, now, start_payload));
-                if !unassembled {
-                    writer.write_rtp(
-                        RtpWrite::new(pt, 2.into(), 3000, now, end_payload).marker(true),
-                    );
+                if short_dd {
+                    for (id, flag) in [(1u64, 0x28), (2, 0x24)] {
+                        let mut values = str0m::rtp::ExtensionValues::default();
+                        values.user_values.set(crate::av1::RawDescriptor(vec![0xc0, 0].into()));
+                        let mut payload = vec![flag, 0, 0, 1];
+                        payload.resize(90, 0);
+                        writer.write_rtp(
+                            RtpWrite::new(pt, id.into(), 3000, now, payload)
+                                .marker(id == 2)
+                                .ext_vals(values),
+                        );
+                    }
+                } else {
+                    writer.write_rtp(RtpWrite::new(pt, 1.into(), 3000, now, start_payload));
+                    if !unassembled {
+                        writer.write_rtp(
+                            RtpWrite::new(pt, 2.into(), 3000, now, end_payload).marker(true),
+                        );
+                    }
                 }
             } else if mixed && seq == 4 {
                 peer.direct_api()
@@ -1052,4 +1068,15 @@ fn out_of_range_vp9_layers_cannot_activate_a_polled_tracker() {
             [None; 3],
         );
     }
+}
+
+#[test]
+fn truncated_vp9_dd_cannot_activate_a_polled_tracker() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)); 3];
+    assert_eq!(
+        report_after(engine, TrackSource::Camera, now, ReportProfile::TruncatedVp9Dd),
+        [None; 3],
+    );
 }

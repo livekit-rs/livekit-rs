@@ -1546,7 +1546,11 @@ impl Rtc {
 
     /// Check non-padding VP9 packets before SFU activity tracking, including FEC repairs.
     /// With no callback all VP9 packets are admitted.
-    pub fn set_vp9_admission(&mut self, admit: Option<fn(&crate::rtp::RtpHeader, &[u8]) -> bool>) {
+    /// The last argument tracks DD fallback for this source and resets with its traffic tracker.
+    pub fn set_vp9_admission(
+        &mut self,
+        admit: Option<fn(&crate::rtp::RtpHeader, &[u8], &mut bool) -> bool>,
+    ) {
         self.session.vp9_admission = admit;
     }
 
