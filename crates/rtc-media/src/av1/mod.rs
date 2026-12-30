@@ -35,7 +35,10 @@ pub(crate) struct Admission {
 // Go installs a new structure before checking the selected layer. Carry that
 // state to the receiver without delivering the rejected media or billing it.
 #[derive(Clone, Debug)]
-struct PendingStructure(RawDescriptor);
+struct PendingStructure {
+    raw: RawDescriptor,
+    received_at: Option<std::time::Instant>,
+}
 
 impl Admission {
     fn descriptor(
@@ -64,8 +67,12 @@ impl Admission {
         if let (Some(now), Some(last)) = (clock, self.last_at)
             && now.saturating_duration_since(last) > std::time::Duration::from_secs(30)
         {
-            // Let this first delta reach the receiver to trigger keyframe recovery.
-            *self = Self::default();
+            // A resuming delta still needs the prior template to parse before
+            // the receiver can restart and request a fresh keyframe.
+            *self = Self {
+                pending: self.pending.take(),
+                ..Self::default()
+            };
         }
         self.last_at = clock;
         let frame = packet_receiver::extend(number, self.highest);
@@ -85,7 +92,10 @@ impl Admission {
             }
             self.attached_at = frame;
             self.structure = Some(next);
-            self.pending = (!supported).then(|| PendingStructure(RawDescriptor(raw.into())));
+            self.pending = (!supported).then(|| PendingStructure {
+                raw: RawDescriptor(raw.into()),
+                received_at: clock,
+            });
         }
         supported
     }
@@ -1475,4 +1485,31 @@ fn rejected_dd_layer_still_initializes_the_next_valid_delta() {
     let parsed = rx.parse(&header.ext_vals, 3, std::time::Instant::now(), false).unwrap();
     assert_eq!((parsed.temporal(), parsed.keyframe), (3, 1));
     assert!(!parsed.attached());
+}
+
+#[test]
+fn resumed_dd_structure_survives_a_rejected_first_layer() {
+    use std::time::{Duration, Instant};
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        let start = Instant::now();
+        let mut state = Admission::default();
+        let mut rx = PacketReceiver::default();
+        let mut receive = |sequence, seconds, bytes: &[u8]| {
+            let now = start + Duration::from_secs(seconds);
+            let mut header = str0m::rtp::RtpHeader::default();
+            header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+            if !state.admit(codec, &mut header, &[0x10, 1, 0, 1], Some(now)) {
+                return None;
+            }
+            let mut seed = false;
+            let parsed = rx.parse_with_recovery(&header.ext_vals, sequence, now, true, &mut seed);
+            assert!(!seed, "{codec:?} already received the new structure");
+            parsed.map(|dd| (dd.generation, dd.temporal(), dd.keyframe))
+        };
+        assert_eq!(receive(1, 0, &[0xc0, 0, 50, 0x80, 1, 0xba, 0x20]), Some((0, 0, 50)));
+        assert_eq!(receive(2, 31, &[0xc4, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0]), None);
+        assert_eq!(receive(3, 32, &[0xc3, 0, 2]), Some((1, 3, 65537)));
+        assert_eq!(receive(4, 33, &[0xc0, 0, 3]), Some((1, 0, 65537)));
+    }
 }

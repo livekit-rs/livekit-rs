@@ -68,6 +68,24 @@ impl Receiver {
         self.parse_with_recovery(values, sequence, now, restart_enabled, &mut false)
     }
 
+    // Descriptor arrival drives the restart clock, even when its video layer
+    // cannot be forwarded. Keep frame numbers monotonic across a restart.
+    fn advance_frame(&mut self, number: u16, clock: Option<Instant>) -> (u64, bool) {
+        let restarted = clock.zip(self.last_at).is_some_and(|(now, last)| {
+            now.saturating_duration_since(last) > Duration::from_secs(30)
+        });
+        if restarted {
+            self.restart();
+        }
+        self.last_at = clock;
+        let mut frame = extend(number, self.highest);
+        if restarted && self.highest.is_some_and(|old| frame < old) {
+            frame = frame.saturating_add(65536);
+        }
+        self.highest = Some(self.highest.map_or(frame, |last| last.max(frame)));
+        (frame, restarted)
+    }
+
     pub fn parse_with_recovery(
         &mut self,
         values: &ExtensionValues,
@@ -80,42 +98,22 @@ impl Receiver {
         let raw = &values.user_values.get::<RawDescriptor>()?.0;
         self.observed = true;
         let pending = values.user_values.get::<super::PendingStructure>();
-        if let Some(super::PendingStructure(previous)) = pending {
-            let prior = descriptor::parse(&previous.0, None)?;
+        if let Some(previous) = pending {
+            let prior = descriptor::parse(&previous.raw.0, None)?;
             let structure = prior.attached?;
-            let frame = extend(prior.frame, self.highest);
+            let (frame, _) = self.advance_frame(prior.frame, previous.received_at);
             if self.structure.as_ref().is_none_or(|old| old.id != structure.id) {
                 self.changed_at = frame;
             }
             self.structure_frame = frame;
-            self.highest = Some(self.highest.map_or(frame, |old| old.max(frame)));
             self.structure = Some(structure);
             self.active = prior.active.unwrap_or_default();
             self.active_sequence = None;
         }
         let dd = descriptor::parse(raw, self.structure.as_ref())?;
-        // Fixed source parses the descriptor using the prior structure before a
-        // >30s optional timeout restart. A new structure is still required to resume.
-        let mut restarted = false;
-        if restart_enabled
-            && self
-                .last_at
-                .is_some_and(|last| now.saturating_duration_since(last) > Duration::from_secs(30))
-        {
-            self.restart();
-            // Once the old templates are gone, even the next delta descriptor
-            // cannot parse. Signal the receiver before the early returns below.
-            *seed = dd.attached.is_none();
-            restarted = true;
-        }
-        if restart_enabled {
-            self.last_at = Some(now);
-        }
-        let mut frame = extend(dd.frame, self.highest);
-        if restarted && self.highest.is_some_and(|old| frame < old) {
-            frame = frame.saturating_add(65536);
-        }
-        self.highest = Some(self.highest.map_or(frame, |last| last.max(frame)));
+        // Parse with the prior templates before the timeout drops them.
+        let (frame, restarted) = self.advance_frame(dd.frame, restart_enabled.then_some(now));
+        *seed = restarted && dd.attached.is_none();
         if frame < self.changed_at {
             return None;
         }
