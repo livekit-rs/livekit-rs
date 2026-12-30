@@ -140,6 +140,8 @@ pub enum AgentWorkEvent {
         dispatch_id: String,
     },
     DeleteDispatch {
+        /// Only launches emitted through this room sequence belong to the deletion.
+        through_launch_id: u64,
         key: RoomKey,
         room_sid: RoomSid,
         dispatch_id: String,

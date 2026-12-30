@@ -22,6 +22,7 @@ use tokio::{
 };
 #[derive(Clone)]
 struct Launch {
+    launch_id: u64,
     key: RoomKey,
     room_sid: RoomSid,
     job: pb::Job,
@@ -91,7 +92,7 @@ pub(super) struct Bridge {
     cleanup: JoinSet<()>,
     cleanup_queue: VecDeque<(Vec<(String, Owned)>, bool)>,
     owned: HashMap<String, Owned>,
-    deleted: HashSet<(RoomSid, String)>,
+    deleted: HashMap<(RoomSid, String), u64>,
     closed: HashSet<RoomSid>,
     ended_before_assignment: HashSet<String>,
     left_during_commit: HashSet<String>,
@@ -138,7 +139,7 @@ impl Bridge {
             cleanup: JoinSet::new(),
             cleanup_queue: VecDeque::new(),
             owned: HashMap::new(),
-            deleted: HashSet::new(),
+            deleted: HashMap::new(),
             closed: HashSet::new(),
             ended_before_assignment: HashSet::new(),
             left_during_commit: HashSet::new(),
@@ -223,7 +224,8 @@ impl Bridge {
         self.closed.contains(&context.room_sid)
             || self
                 .deleted
-                .contains(&(context.room_sid.clone(), context.job.dispatch_id.clone()))
+                .get(&(context.room_sid.clone(), context.job.dispatch_id.clone()))
+                .is_some_and(|last| context.launch_id <= *last)
     }
     fn runtime_event(&mut self, event: AgentWorkEvent) {
         match event {
@@ -239,7 +241,8 @@ impl Bridge {
                 if self.closed.contains(&room.sid)
                     || self
                         .deleted
-                        .contains(&(room.sid.clone(), dispatch.id.clone()))
+                        .get(&(room.sid.clone(), dispatch.id.clone()))
+                        .is_some_and(|last| launch_id <= *last)
                 {
                     // Dropped at the bridge before any job existed. The actor
                     // registered this launch at emit, so report the settle anyway
@@ -297,6 +300,7 @@ impl Bridge {
                             job.namespace = group.namespace.clone();
                             if tx
                                 .send(Launch {
+                                    launch_id,
                                     key: key.clone(),
                                     room_sid: room.sid.clone(),
                                     job,
@@ -320,6 +324,7 @@ impl Bridge {
                         job.id = rtc_core::ids::new_sid("AJ_");
                         job.namespace = group.namespace.clone();
                         self.queue.push_back(Launch {
+                            launch_id,
                             key: key.clone(),
                             room_sid: room.sid.clone(),
                             job,
@@ -341,11 +346,12 @@ impl Bridge {
                 });
             }
             AgentWorkEvent::DeleteDispatch {
+                through_launch_id,
                 room_sid,
                 dispatch_id,
                 ..
             } => {
-                self.deleted.insert((room_sid.clone(), dispatch_id.clone()));
+                self.deleted.insert((room_sid.clone(), dispatch_id.clone()), through_launch_id);
                 let ids = self
                     .owned
                     .iter()
@@ -436,9 +442,10 @@ impl Bridge {
             // Accepted launches still belong to a draining dispatch. The room
             // rejects stale generations and keeps draining jobs out of listings.
             let stored = match manager
-                .commit_agent_job_position(
+                .commit_agent_launch_job(
                     &assigned.context.key,
                     assigned.context.room_sid.clone(),
+                    Some(assigned.context.launch_id),
                     to_record(&assigned.job),
                 )
                 .await
@@ -552,7 +559,7 @@ impl Bridge {
             .filter(|(_, receipt)| Arc::strong_count(receipt) > 1)
             .map(|(key, _)| key.clone())
             .collect::<HashSet<_>>();
-        self.deleted.retain(|scope| active.contains(scope));
+        self.deleted.retain(|scope, _| active.contains(scope));
         self.closed
             .retain(|sid| active.iter().any(|(room, _)| room == sid));
         self.launch_receipts

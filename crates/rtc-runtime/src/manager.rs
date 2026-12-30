@@ -567,6 +567,18 @@ impl RoomManager {
         room_sid: RoomSid,
         job: crate::api::AgentJobRecord,
     ) -> Result<usize, ApiError> {
+        self.commit_agent_launch_job(key, room_sid, None, job).await
+    }
+
+    /// A bridge assignment belongs to the dispatch that emitted this launch,
+    /// even if another CreateDispatch has since reused its ID.
+    pub async fn commit_agent_launch_job(
+        &self,
+        key: &RoomKey,
+        room_sid: RoomSid,
+        launch_id: Option<u64>,
+        job: crate::api::AgentJobRecord,
+    ) -> Result<usize, ApiError> {
         let inbox = self
             .inbox(key)
             .ok_or_else(|| ApiError::NotFound(ROOM_NOT_FOUND.into()))?;
@@ -574,6 +586,7 @@ impl RoomManager {
         inbox
             .send(RoomInput::Api(ApiCall::CommitAgentJob {
                 room_sid,
+                launch_id,
                 job: Box::new(job),
                 reply: tx,
             }))

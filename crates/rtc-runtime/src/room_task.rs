@@ -113,6 +113,7 @@ pub(crate) enum ApiCall {
         reply: oneshot::Sender<Result<bool, ApiError>>,
     },
     CommitAgentJob {
+        launch_id: Option<u64>,
         room_sid: RoomSid,
         job: Box<crate::api::AgentJobRecord>,
         reply: oneshot::Sender<Result<usize, ApiError>>,
@@ -305,6 +306,11 @@ struct OwnerLifecycle {
     ready: crate::manager::OwnerReadySender,
 }
 
+struct DrainingDispatch {
+    pending: HashSet<u64>,
+    record: AgentDispatchRecord,
+}
+
 pub(crate) struct RoomTask {
     owner_lifecycle: Option<OwnerLifecycle>,
     deferred_joins: Vec<(
@@ -342,12 +348,9 @@ pub(crate) struct RoomTask {
     /// A dispatch holding any entry is not finished (`hasPendingJobs`,
     /// `room.go:210`), so the cap cannot evict it.
     agent_inflight: BTreeMap<String, HashSet<u64>>,
-    /// Dispatches deleted while launches were still in flight. The record moves
-    /// here so an already-emitted launch's commit still finds it — Go's delete
-    /// goroutine holds the dispatch object past map removal (`room.go:942`) — but
-    /// the dispatch is invisible to List, the cap count, and eviction. Dropped
-    /// once the last in-flight launch settles.
-    agent_draining: BTreeMap<String, AgentDispatchRecord>,
+    /// Deleted or replaced generations retain only their pending launches
+    /// and job order. They are no longer listed or counted for eviction.
+    agent_draining: BTreeMap<String, Vec<DrainingDispatch>>,
     /// Monotonic source of [`AgentLaunch::launch_id`](crate::api::AgentLaunch).
     agent_launch_seq: u64,
     inbox_tx: mpsc::Sender<RoomInput>,
@@ -1157,13 +1160,14 @@ impl RoomTask {
                 let _ = reply.send(result);
             }
             ApiCall::CommitAgentJob {
+                launch_id,
                 room_sid,
                 job,
                 reply,
             } => {
                 let result = if self.room.is_closed() || self.room.sid() != &room_sid {
                     Err(ApiError::NotFound("room generation changed".into()))
-                } else if let Some(position) = self.record_committed_job(*job) {
+                } else if let Some(position) = self.record_committed_job(*job, launch_id) {
                     Ok(position)
                 } else {
                     Err(ApiError::NotFound("dispatch ID not found".into()))
@@ -1188,6 +1192,7 @@ impl RoomTask {
                     .ok_or_else(|| ApiError::NotFound("dispatch ID not found".into()));
                 if let Ok(record) = result.as_ref() {
                     self.emit_agent_work(crate::api::AgentWorkEvent::DeleteDispatch {
+                        through_launch_id: self.agent_launch_seq,
                         key: self.room.key().clone(),
                         room_sid: self.room.sid().clone(),
                         dispatch_id: id.clone(),
@@ -1198,13 +1203,7 @@ impl RoomTask {
                     // record (Go's delete goroutine holds the dispatch object past
                     // removal), so park it for the bridge's settle to drain. Never
                     // block the room loop waiting on the bridge here.
-                    if self
-                        .agent_inflight
-                        .get(&id)
-                        .is_some_and(|pending| !pending.is_empty())
-                    {
-                        self.agent_draining.insert(id.clone(), record.clone());
-                    }
+                    self.park_agent_launches(record);
                 }
                 self.project_directory();
                 let _ = reply.send(result);
@@ -1305,20 +1304,33 @@ impl RoomTask {
             })
     }
 
-    /// Append a committed job to its dispatch, whether the dispatch is still live or
-    /// parked in the drain after a delete-with-in-flight-launch. Returns `None` only
-    /// when no such dispatch exists (the caller maps that to `NotFound`).
-    fn record_committed_job(&mut self, job: AgentJobRecord) -> Option<usize> {
-        let dispatch = self
-            .agent_dispatches
-            .get_mut(&job.dispatch_id)
-            .or_else(|| self.agent_draining.get_mut(&job.dispatch_id))?;
+    fn park_agent_launches(&mut self, record: &AgentDispatchRecord) {
+        if let Some(pending) = self.agent_inflight.remove(&record.id) {
+            self.agent_draining.entry(record.id.clone()).or_default().push(DrainingDispatch {
+                pending,
+                record: record.clone(),
+            });
+        }
+    }
+
+    fn record_committed_job(&mut self, job: AgentJobRecord, launch_id: Option<u64>) -> Option<usize> {
+        let id = &job.dispatch_id;
+        let current = match launch_id {
+            Some(seq) => self.agent_inflight.get(id).is_some_and(|set| set.contains(&seq)),
+            None => self.agent_dispatches.contains_key(id),
+        };
+        let dispatch = if current {
+            self.agent_dispatches.get_mut(id)?
+        } else {
+            let retired = self.agent_draining.get_mut(id)?.iter_mut().rev()
+                .find(|old| launch_id.is_none_or(|seq| old.pending.contains(&seq)))?;
+            &mut retired.record
+        };
         if let Some(position) = dispatch.jobs.iter().position(|old| old.id == job.id) {
             return Some(position);
         }
         if !job.state.participant_identity.is_empty() {
-            self.agent_jobs_by_identity
-                .insert(job.state.participant_identity.clone(), job.id.clone());
+            self.agent_jobs_by_identity.insert(job.state.participant_identity.clone(), job.id.clone());
         }
         let position = dispatch.jobs.len();
         dispatch.jobs.push(job);
@@ -1347,8 +1359,9 @@ impl RoomTask {
     }
 
     fn publish_dispatch(&mut self, dispatch: &AgentDispatchRecord) {
-        self.agent_dispatches
-            .insert(dispatch.id.clone(), dispatch.clone());
+        if let Some(previous) = self.agent_dispatches.insert(dispatch.id.clone(), dispatch.clone()) {
+            self.park_agent_launches(&previous);
+        }
         self.launch_agent_targets(Some(dispatch), None, 0);
     }
 
@@ -1589,13 +1602,22 @@ impl RoomTask {
         self.agent_events = sender;
     }
     fn settle_agent_launch(&mut self, dispatch_id: &str, launch_id: u64) {
-        let Some(pending) = self.agent_inflight.get_mut(dispatch_id) else {
+        if let Some(pending) = self.agent_inflight.get_mut(dispatch_id)
+            && pending.remove(&launch_id)
+        {
+            if pending.is_empty() {
+                self.agent_inflight.remove(dispatch_id);
+            }
             return;
-        };
-        pending.remove(&launch_id);
-        if pending.is_empty() {
-            self.agent_inflight.remove(dispatch_id);
-            self.agent_draining.remove(dispatch_id);
+        }
+        if let Some(retired) = self.agent_draining.get_mut(dispatch_id) {
+            retired.retain_mut(|old| {
+                old.pending.remove(&launch_id);
+                !old.pending.is_empty()
+            });
+            if retired.is_empty() {
+                self.agent_draining.remove(dispatch_id);
+            }
         }
     }
 
@@ -3078,6 +3100,18 @@ mod tests {
         let (relaunched_id, second) = next_launch(&mut receiver).await;
         assert_eq!(relaunched_id, dispatch_id);
         assert_ne!(first, second, "each launch carries a unique id");
+        // The previous dispatch object still accepts late jobs, but they
+        // must not leak into the replacement's job list or append order.
+        for position in 0..2 {
+            let mut late = ended_room_job(&dispatch_id, room.clone());
+            late.id = format!("AJ_old_{position}");
+            assert_eq!(
+                manager.commit_agent_launch_job(&key, room.sid.clone(), Some(first), late)
+                    .await.unwrap(),
+                position
+            );
+        }
+        assert!(manager.list_agent_dispatches(&key, None).await.unwrap()[0].jobs.is_empty());
         // Commit an ended room job so the in-flight set is the only blocker to finish.
         manager
             .commit_agent_job(

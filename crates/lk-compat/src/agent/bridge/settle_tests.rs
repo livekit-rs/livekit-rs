@@ -199,6 +199,28 @@ async fn no_worker_group_launch_settles_exactly_once() {
     net.shutdown();
 }
 
+#[tokio::test]
+async fn delete_does_not_cancel_a_recreated_dispatch_with_the_same_id() {
+    let (state, net) = crate::test_support::state().await;
+    let mut bridge = harness(&state);
+    let key = RoomKey::new(ProjectId::local(), "dispatch-reuse");
+    let room = state.manager.create_room(key.clone(), Default::default()).await.unwrap();
+    register_worker(&mut bridge, "AW_reuse", "reuse");
+    let launch = |id| launch_event(&key, &room, dispatch("AD_reuse", "reuse"), id);
+    bridge.runtime_event(launch(1));
+    bridge.runtime_event(AgentWorkEvent::DeleteDispatch {
+        through_launch_id: 1,
+        key: key.clone(),
+        room_sid: room.sid.clone(),
+        dispatch_id: "AD_reuse".into(),
+    });
+    bridge.runtime_event(launch(2));
+    assert_eq!(bridge.queue.len(), 2);
+    assert!(bridge.cancelled(&bridge.queue[0]));
+    assert!(!bridge.cancelled(&bridge.queue[1]));
+    net.shutdown();
+}
+
 /// Cancel before the launch is even built: the actor had already registered it, so
 /// the bridge must report the settle eagerly (it will never see a job) and must not
 /// also register a tombstone that could fire a second report.
@@ -216,7 +238,7 @@ async fn launch_dropped_at_the_bridge_settles_eagerly_exactly_once() {
         if cancel == "deleted" {
             bridge
                 .deleted
-                .insert((room.sid.clone(), "AD_vanished".into()));
+                .insert((room.sid.clone(), "AD_vanished".into()), 21);
         } else {
             bridge.closed.insert(room.sid.clone());
         }

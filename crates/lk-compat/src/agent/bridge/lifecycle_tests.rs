@@ -3,6 +3,7 @@ use tokio::sync::mpsc;
 
 fn context(receipt: Arc<()>, room_sid: &str) -> Launch {
     Launch {
+        launch_id: 1,
         key: RoomKey::new(rtc_core::ids::ProjectId::local(), "same-name"),
         room_sid: room_sid.into(),
         job: pb::Job {
@@ -107,18 +108,18 @@ async fn room_sid_scoped_receipts_and_queued_fanout_do_not_cross_same_name_repla
         .launch_receipts
         .insert(("RM_new".into(), "AD_same".into()), new.clone());
     bridge.queue.push_back(context(old, "RM_old"));
-    bridge.deleted.insert(("RM_old".into(), "AD_same".into()));
+    bridge.deleted.insert(("RM_old".into(), "AD_same".into()), 1);
     bridge.reap_tombstones();
     assert!(
         bridge
             .deleted
-            .contains(&("RM_old".into(), "AD_same".into())),
+            .contains_key(&("RM_old".into(), "AD_same".into())),
         "accepted queued/discovered fanout is still part of original dispatch launch"
     );
     assert!(
         !bridge
             .deleted
-            .contains(&("RM_new".into(), "AD_same".into()))
+            .contains_key(&("RM_new".into(), "AD_same".into()))
     );
     bridge.queue.clear();
     bridge.reap_tombstones();
