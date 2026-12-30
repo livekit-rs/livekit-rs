@@ -2293,9 +2293,9 @@ impl MediaEngine {
         {
             let up = self.ups.get_mut(ui).expect("bound publication exists");
             // Reconstruct the complete snapshot before the single publish notification.
-            let mut receiver_layers = up.publication_receiver_layers(&proof.mime, proof.receiver);
+            let mut receiver_layers = up.publication_receiver_layers(&proof.mime, proof.receiver, proof.ssrc);
             for &layer in &proof.siblings {
-                receiver_layers = up.publication_receiver_layers(&proof.mime, Some(layer));
+                receiver_layers = up.publication_receiver_layers(&proof.mime, Some(layer), layer.1);
             }
             self.events.push(MediaEvent::PublicationRtpRegistered {
                 participant: t.spec.participant.clone(),

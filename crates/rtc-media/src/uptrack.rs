@@ -444,9 +444,16 @@ impl UpTrack {
         &mut self,
         mime: &str,
         receiver: Option<(Rid, u32, u32)>,
+        primary_ssrc: u32,
     ) -> Option<Vec<VideoLayer>> {
-        let (rid, ssrc, repair_ssrc) = receiver?;
-        if self.kind != TrackKind::Video || self.sdp_rids.is_empty() || ssrc == 0 {
+        // Go SetLayerSsrcsForRid maps a non-simulcast receiver to layer zero.
+        // A missing negotiated RID must never claim that layer.
+        let (rid, ssrc, repair_ssrc) = match receiver {
+            Some((rid, primary, repair)) if !self.sdp_rids.is_empty() => (Some(rid), primary, repair),
+            None if self.sdp_rids.is_empty() => (None, primary_ssrc, 0),
+            _ => return None,
+        };
+        if self.kind != TrackKind::Video || ssrc == 0 {
             return None;
         }
         // Go checks codecPriority before binding layer SSRCs. Still let the
@@ -455,7 +462,7 @@ impl UpTrack {
             return None;
         }
         if self.mime.eq_ignore_ascii_case(mime) {
-            self.observe_layer_ssrc(self.spatial_for_rid(Some(rid)), ssrc, repair_ssrc);
+            self.observe_layer_ssrc(self.spatial_for_rid(rid), ssrc, repair_ssrc);
             return Some(self.layers.clone());
         }
         let mut layers = self.layers_for_mime(mime);
@@ -463,7 +470,7 @@ impl UpTrack {
         if let Some(previous) = self.receiver_layers.get(&key) {
             Self::retain_layer_ssrcs(&mut layers, previous);
         }
-        let spatial = layers::spatial_for_rid(&layers, &rid);
+        let spatial = rid.map_or(0, |rid| layers::spatial_for_rid(&layers, &rid));
         Self::bind_layer_ssrc(&mut layers, spatial, ssrc, repair_ssrc);
         self.receiver_layers.insert(key, layers.clone());
         Some(layers)
@@ -2063,7 +2070,7 @@ mod svc_tests {
                 // for a receiver added by a later codec update.
                 let cached = up.receiver_layers.clone();
                 assert!(
-                    up.publication_receiver_layers("video/H265", Some((Rid::from("q"), 7, 8)))
+                    up.publication_receiver_layers("video/H265", Some((Rid::from("q"), 7, 8)), 7)
                         .is_none()
                 );
                 assert_eq!(up.receiver_layers, cached);
@@ -2078,7 +2085,7 @@ mod svc_tests {
                 expected[0].ssrc = 42;
                 expected[0].repair_ssrc = 43;
                 let snapshot = up
-                    .publication_receiver_layers("video/VP8", Some((Rid::from("q"), 42, 43)))
+                    .publication_receiver_layers("video/VP8", Some((Rid::from("q"), 42, 43)), 42)
                     .unwrap();
                 assert_eq!(snapshot, expected);
                 assert_eq!(up.mime, before_mime);
@@ -2089,7 +2096,7 @@ mod svc_tests {
                     assert_eq!(up.layers, before_layers);
                 }
                 assert_eq!(
-                    up.publication_receiver_layers("video/vp8", Some((Rid::from("q"), 99, 100))),
+                    up.publication_receiver_layers("video/vp8", Some((Rid::from("q"), 99, 100)), 99),
                     Some(expected.clone())
                 );
                 up.update_spec(spec, now);
@@ -2111,13 +2118,13 @@ mod svc_tests {
     }
 
     #[test]
-    fn raw_registration_without_native_rid_keeps_existing_layer_state() {
+    fn raw_registration_without_valid_source_keeps_existing_layer_state() {
         let now = Instant::now();
         let mut up = track(now);
         let before = up.layers.clone();
-        assert!(up.publication_receiver_layers("video/VP9", None).is_none());
+        assert!(up.publication_receiver_layers("video/VP9", None, 0).is_none());
         assert!(
-            up.publication_receiver_layers("video/VP9", Some((Rid::from("q"), 42, 43)))
+            up.publication_receiver_layers("video/VP9", Some((Rid::from("q"), 42, 43)), 42)
                 .is_none()
         );
         assert_eq!(up.layers, before);

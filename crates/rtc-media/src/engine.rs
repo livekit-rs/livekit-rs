@@ -2103,7 +2103,7 @@ impl MediaEngine {
             .and_then(|ui| self.ups.get_mut(*ui))
             .filter(|up| !up.stopped_reported)
         {
-            let receiver_layers = up.publication_receiver_layers(mime, receiver);
+            let receiver_layers = up.publication_receiver_layers(mime, receiver, *header.ssrc);
             self.events.push(MediaEvent::PublicationRtpRegistered {
                 participant: t.spec.participant.clone(),
                 transport: tid,

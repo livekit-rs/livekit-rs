@@ -387,8 +387,8 @@ pub enum MediaEvent {
         track_sid: TrackSid,
         mime_type: String,
         payload_type: u8,
-        /// Immutable receiver metadata at first authenticated RID RTP, before
-        /// frame assembly. None denotes audio or video without a RID snapshot.
+        /// Video layer metadata at first authenticated RTP, before frame assembly.
+        /// Without negotiated RIDs the primary SSRC belongs to spatial layer zero.
         receiver_layers: Option<Vec<VideoLayer>>,
     },
 

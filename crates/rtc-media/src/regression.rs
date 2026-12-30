@@ -8220,7 +8220,11 @@ fn publication_first_authenticated_primary_rtp_proof_does_not_require_complete_f
                         payload_type,
                         receiver_layers,
                     } => {
-                        assert!(receiver_layers.is_none());
+                        let primary = *peer.direct_api().stream_tx_by_mid(mid, None).unwrap().ssrc();
+                        let layers = receiver_layers.expect("first packet must identify layer zero");
+                        let base = layers.iter().find(|l| l.spatial_layer == 0).unwrap();
+                        assert_eq!(base.ssrc, primary);
+                        assert_eq!(base.repair_ssrc, 0);
                         assert_eq!(participant.as_str(), "PA_test");
                         assert_eq!(transport, tid);
                         assert_eq!(track_sid, sid);
