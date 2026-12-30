@@ -593,7 +593,8 @@ pub struct MediaPacket {
     pub mid: Mid,
     /// Negotiated stream RID, if present.
     pub rid: Option<Rid>,
-    /// Original negotiated codec and payload parameters.
+    /// Negotiated parser parameters. For reordered video the active codec
+    /// can differ from the payload type retained in the packet header.
     pub params: PayloadParams,
     /// Authenticated logical packet with original payload and extensions.
     pub packet: Box<crate::streams::RtpPacket>,

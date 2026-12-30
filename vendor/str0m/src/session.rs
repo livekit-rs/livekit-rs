@@ -1162,6 +1162,11 @@ impl Session {
         self.media_bytes_rx += rx_bytes as u64;
 
         let payload: Arc<[u8]> = Arc::from(&wire[header.header_len..]);
+        let params = if self.video_packet_events && !flow.in_order {
+            video_parser_params(&self.codec_config, *params, stream.receive_traffic.active_payload_type())
+        } else {
+            *params
+        };
         // Keep wire statistics for rejected layers, but exclude them from
         // the cumulative counter sampled by the SFU activity tracker.
         let supported = !self.video_packet_events
@@ -1213,13 +1218,16 @@ impl Session {
                     logical_rtp_bytes: wire.len(),
                     mid,
                     rid,
-                    params: *params,
+                    params,
                     packet: Box::new(packet.clone()),
                 });
         }
         let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid) else {
             return true;
         };
+        if self.video_packet_events && !flow.in_order && codec.is_video() {
+            packet.header.payload_type = params.pt();
+        }
         media.depayload(
             rid,
             packet,
@@ -1749,6 +1757,11 @@ impl Session {
         // only the trimmed payload bytes out of the SRTP scratch buffer.
         let payload: Arc<[u8]> = Arc::from(data);
 
+        let packet_params = if self.video_packet_events && admitted_flow.is_some_and(|f| !f.in_order) {
+            video_parser_params(&self.codec_config, packet_params, stream.receive_traffic.active_payload_type())
+        } else {
+            packet_params
+        };
         // Keep wire statistics for rejected layers, but exclude them from
         // the cumulative counter sampled by the SFU activity tracker.
         let supported = !self.video_packet_events
@@ -1826,6 +1839,9 @@ impl Session {
                 && !is_red
                 && receipt.is_new_packet
                 && !packet.payload.is_empty();
+            if packet_params.pt() != pt {
+                packet.header.payload_type = packet_params.pt();
+            }
             media.depayload(
                 stream.rid(),
                 packet,
@@ -3282,6 +3298,24 @@ fn observes_packet(enabled: bool, all_video: bool, codec: crate::format::Codec) 
     enabled && (matches!(codec, Codec::Av1 | Codec::Vp9) || (all_video && codec.is_video()))
 }
 
+// BufferBase changes its video parser only for in-order media. Keep the
+// authenticated PT on packet events, but use the active parser for a late
+// packet even when it fills a hole from before the codec transition.
+fn video_parser_params(
+    config: &CodecConfig,
+    wire: PayloadParams,
+    active: Option<Pt>,
+) -> PayloadParams {
+    if wire.spec().codec.is_video()
+        && let Some(pt) = active
+        && pt != wire.pt()
+        && let Some(params) = config.iter().find(|p| p.pt() == pt && p.spec().codec.is_video())
+    {
+        return *params;
+    }
+    wire
+}
+
 /// Find the PayloadParams for the given Pt, either when the Pt is the main Pt for the Codec or
 /// when it's the RTX Pt.
 fn main_payload_params(c: &CodecConfig, pt: Pt) -> Option<&PayloadParams> {
@@ -4223,6 +4257,55 @@ mod tests {
                 session.streams.stream_rx(&101.into()).is_none(),
                 "retirement releases bounded packet/metadata owners together"
             );
+        }
+    }
+
+    #[test]
+    fn reordered_video_keeps_the_in_order_codec_and_original_wire_pt() {
+        use crate::format::Codec;
+
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x45; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut tx = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default().enable_vp9(true));
+        session.video_packet_events = true;
+        session.all_video_packet_events = true;
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        let pt = |codec| session.codec_config.params().iter()
+            .find(|p| p.spec().codec == codec).unwrap().pt();
+        let (vp8, vp9) = (pt(Codec::Vp8), pt(Codec::Vp9));
+        let mid = Mid::from("v");
+        let mut media = Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        );
+        media.set_remote_pts(vec![vp8, vp9]);
+        session.add_media(media);
+        session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+
+        session.fec.declare(crate::FecPair {
+            media: 101u32.into(),
+            repair: 201u32.into(),
+            payload_type: 119u8.into(),
+        });
+        for (sn, wire, active) in [
+            (10u8, vp8, vp8), (12, vp9, vp9), (11, vp8, vp9),
+            (13, vp8, vp8), (15, vp8, vp8), (14, vp9, vp8),
+        ] {
+            let bytes = [0x80, *wire | 0x80, 0, sn, 0, 0, 0, sn, 0, 0, 0, 101, 0x1c, 1, 2, 3];
+            if sn == 14 {
+                assert!(session.inject_fec_recovered(now, &bytes));
+            } else {
+                let header = RtpHeader::parse(&bytes, &ExtensionMap::empty()).unwrap();
+                let encrypted = tx.protect_rtp(&bytes, &header, u64::from(sn));
+                session.handle_rtp_receive(now, &encrypted);
+            }
+            let event = session.pending_media_packets.pop_front().unwrap();
+            assert_eq!(event.received_out_of_order, matches!(sn, 11 | 14));
+            assert_eq!(event.packet.header.payload_type, wire);
+            assert_eq!(event.params.pt(), active, "sequence {sn}");
         }
     }
 

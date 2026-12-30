@@ -209,6 +209,10 @@ impl Tracker {
     pub(crate) fn source_id(&self) -> u64 {
         self.value.source_id
     }
+    pub(crate) fn active_payload_type(&self) -> Option<Pt> {
+        self.active_pt
+    }
+
     pub(crate) fn accepts_rtx_for(&self, pt: Pt) -> bool {
         self.active_pt == Some(pt)
     }
