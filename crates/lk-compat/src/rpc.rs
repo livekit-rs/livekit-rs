@@ -448,13 +448,8 @@ async fn perform_rpc_impl(
         expected_sid,
     } = context;
     let timeout_ms = response_budget_ms(response_timeout_ms);
-    if payload.len() > MAX_PAYLOAD_BYTES {
-        return Err(RpcFailure::Rpc(DataChannelRpcError::built_in(
-            codes::REQUEST_PAYLOAD_TOO_LARGE,
-        )));
-    }
-    // Upstream routes to the participant topic; nobody answers for a missing
-    // participant ("no response from servers").
+    // Like Go RoomManager.PerformRpc, resolve the accepted target before
+    // ParticipantImpl.PerformRpc validates the request payload.
     let lookup = match owner {
         Some(owner) => owner.rpc_participant(destination.clone()).await,
         None => {
@@ -468,6 +463,9 @@ async fn perform_rpc_impl(
     };
     let (participant, media_rtt_ms) = match lookup {
         Ok(participant) => participant,
+        // A participant topic already accepted this call. A departure
+        // during dispatch differs from a topic with no responders.
+        Err(e @ ApiError::NotFound(_)) if owner.is_some() => return Err(RpcFailure::Api(e)),
         Err(ApiError::NotFound(_)) | Err(ApiError::Unavailable(_)) => {
             return Err(RpcFailure::Api(ApiError::Unavailable(
                 "no response from servers".into(),
@@ -479,6 +477,11 @@ async fn perform_rpc_impl(
     if expected_sid.is_some_and(|expected| expected != &participant) {
         return Err(RpcFailure::Api(ApiError::Unavailable(
             "no response from servers".into(),
+        )));
+    }
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(RpcFailure::Rpc(DataChannelRpcError::built_in(
+            codes::REQUEST_PAYLOAD_TOO_LARGE,
         )));
     }
     let id = new_uuid_v4();
@@ -621,6 +624,39 @@ async fn wait_for_outcome_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accepted_rpc_resolves_destination_before_payload_limit() {
+        let (state, net) = crate::test_support::state().await;
+        let key = state.room_key("rpc-accepted-missing");
+        let room = state
+            .manager
+            .create_room(key.clone(), Default::default())
+            .await
+            .unwrap();
+        let owner = state.manager.capture_room_owner(&key, &room.sid).unwrap();
+        for payload in ["x".repeat(MAX_PAYLOAD_BYTES + 1), String::new()] {
+            let result = perform_rpc_bound(
+                &state,
+                &key,
+                &Identity("departed".into()),
+                "echo",
+                &payload,
+                0,
+                Some(&owner),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(RpcFailure::Api(ApiError::NotFound(ref msg)))
+                if msg == "participant does not exist"),
+                "{result:?}"
+            );
+        }
+        assert_eq!(state.rpc.pending_count(), 0);
+        state.manager.delete_room(&key).await.unwrap();
+        state.shutdown_workers().await;
+        net.shutdown();
+    }
 
     #[test]
     fn perform_rpc_budgets_match_go() {
