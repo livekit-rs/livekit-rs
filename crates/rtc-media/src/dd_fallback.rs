@@ -164,6 +164,23 @@ pub(crate) struct Payload<'a> {
     switching_up: bool,
 }
 impl Payload<'_> {
+    fn relevant_drop(&self, codec: Codec, trigger: bool, was_active: bool, current: i32) -> bool {
+        // The first missing descriptor is still judged by the DD selector.
+        if trigger {
+            return was_active;
+        }
+        match codec {
+            // VP9.Select returns before setting IsRelevant while waiting for
+            // a keyframe. Once locked, filtered SVC packets share the SSRC.
+            Codec::Vp9 => was_active || current >= 0,
+            // Simulcast.Select ignores other encodings. A selected layer held
+            // by PauseOnDowngrade still goes through RTPMunger.
+            Codec::Av1 => current >= 0 && self.spatial == current,
+            _ => false,
+        }
+    }
+
+
     pub(crate) fn keyframe_sizes<'a>(
         &self,
         sizes: &'a mut [(u32, u32); 3],
@@ -619,9 +636,9 @@ impl MediaEngine {
                 if d.take_layer_pli(now) {
                     want_pli[d.target.clamp(0, 2) as usize] = true;
                 }
-                // An inactive DD selector's initial rejection is irrelevant to
-                // RTPMunger. An already live selector marks this genuine drop.
-                if trigger && !was_active {
+                // Irrelevant packets must not advance the output clock or
+                // reserve padding in a different layer's sequence space.
+                if !selected && !info.relevant_drop(codec, trigger, was_active, d.current) {
                     continue;
                 }
                 let mut direct = t.rtc.direct_api();
@@ -849,6 +866,25 @@ mod tests {
             None,
             "discarded old adjustment ranges cannot alias current source offsets"
         );
+    }
+
+    #[test]
+    fn fallback_unrelated_packets_do_not_pad_a_gap_after_pause() {
+        let predicted = vp9(&[0x4c, 0x84]).unwrap();
+        assert!(!predicted.key);
+        for (codec, active, current) in [(Codec::Vp9, false, -1), (Codec::Av1, true, 1)] {
+            let mut seq = crate::av1::PacketSequences::default();
+            seq.reset(10, 100);
+            seq.translate(10, true).unwrap();
+            let slot = predicted.relevant_drop(codec, false, active, current)
+                .then(|| seq.translate(13, false)).flatten();
+            assert!(slot.is_none(), "{codec:?}");
+            assert!(seq.has_gap(13));
+        }
+        assert!(predicted.relevant_drop(Codec::Vp9, false, true, 1));
+        assert!(predicted.relevant_drop(Codec::Av1, false, true, 0));
+        assert!(predicted.relevant_drop(Codec::Av1, true, true, 1));
+        assert!(!predicted.relevant_drop(Codec::Vp9, true, false, -1));
     }
 
     #[test]
