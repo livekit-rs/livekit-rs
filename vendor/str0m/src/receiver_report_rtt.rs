@@ -94,11 +94,28 @@ impl Tracker {
         self.last_reported.is_some()
     }
 
+    pub(crate) fn in_media_range(&self, seq: u64) -> bool {
+        self.first.is_some_and(|first| seq >= first)
+    }
+
+    const HISTORY_LIMIT: usize = 8192;
+
     pub fn primary(&mut self, seq: u64) {
         if self.first.is_none() {
             self.first = Some(seq);
             self.highest = seq;
             self.history.push_back(Slot::Media);
+        } else if !self.in_media_range(seq) {
+            // RTPStatsSender moves the start back for late media only. Never
+            // reopen slots already consumed by a receiver report.
+            self.first = Some(seq);
+            if self.last_reported.is_none() {
+                let span = (self.highest - seq).min((Self::HISTORY_LIMIT - 1) as u64) as usize + 1;
+                while self.history.len() < span {
+                    self.history.push_front(Slot::Missing);
+                }
+                self.record(seq, Slot::Media);
+            }
         } else {
             self.record(seq, Slot::Media);
         }
@@ -113,10 +130,9 @@ impl Tracker {
     fn record(&mut self, seq: u64, kind: Slot) {
         // Go DownTrack keeps 8192 primary sequence metadata slots. Older
         // unreported slots have unknown metadata and cannot imply loss.
-        const LIMIT: usize = 8192;
         if seq > self.highest {
-            let advance = (seq - self.highest).min(LIMIT as u64) as usize;
-            let discard = (self.history.len() + advance).saturating_sub(LIMIT);
+            let advance = (seq - self.highest).min(Self::HISTORY_LIMIT as u64) as usize;
+            let discard = (self.history.len() + advance).saturating_sub(Self::HISTORY_LIMIT);
             self.history.drain(..discard);
             self.history.resize(self.history.len() + advance - 1, Slot::Missing);
             self.history.push_back(kind);
@@ -238,6 +254,29 @@ mod tests {
         tracker.primary(65535);
         tracker.report(Mid::from("v"), rr.ssrc, ReceptionReport { max_seq: 2, ..rr }, now);
         assert_eq!(tracker.quality_report, Some((now, 5, 3, 1, 2)));
+    }
+
+    #[test]
+    fn late_primary_extends_receiver_range_across_wrap_but_padding_does_not() {
+        let now = Instant::now();
+        let mut tracker = Tracker::default();
+        tracker.primary(65536);
+        let rr = ReceptionReport {
+            ssrc: 42.into(), fraction_lost: 0, packets_lost: 0, max_seq: 65535,
+            jitter: 0, last_sr_time: 0, last_sr_delay: 0,
+        };
+        tracker.padding(65535);
+        tracker.report(Mid::from("v"), rr.ssrc, rr, now);
+        assert_eq!(tracker.last_reported, None);
+        tracker.primary(65535);
+        tracker.report(Mid::from("v"), rr.ssrc, rr, now);
+        assert_eq!(tracker.last_reported, Some(65535));
+        assert_eq!(tracker.highest, 65536);
+        assert_eq!(tracker.history.len(), 1);
+        tracker.primary(65532);
+        tracker.report(Mid::from("v"), rr.ssrc, rr, now);
+        assert_eq!(tracker.history.len(), 1);
+        assert_eq!(tracker.last_reported, Some(65535));
     }
 
     #[test]

@@ -194,7 +194,6 @@ pub struct StreamTx {
     publisher_sample: Option<(std::time::SystemTime, u64, Frequency)>,
     publisher_slow: bool,
     last_forwarded_sr_rtp: Option<u64>,
-    sr_first_seq: Option<u64>,
     sr_packets: u32,
     sr_octets: u32,
 
@@ -512,7 +511,6 @@ impl StreamTx {
             publisher_sample: None,
             publisher_slow: false,
             last_forwarded_sr_rtp: None,
-            sr_first_seq: None,
             sr_packets: 0,
             sr_octets: 0,
             last_emitted: None,
@@ -686,7 +684,6 @@ impl StreamTx {
         self.publisher_slow = false;
         self.publisher_report = None;
         self.last_forwarded_sr_rtp = None;
-        self.sr_first_seq = None;
         self.sr_packets = 0;
         self.sr_octets = 0;
         self.remote_feedback_rtt = Duration::from_millis(70);
@@ -1486,9 +1483,6 @@ impl StreamTx {
             } else if !retired {
                 self.stats.media_packets += 1;
                 self.rr_rtt.primary(*seq_no);
-                // Only media can extend the sender report range backwards.
-                let first = self.sr_first_seq.get_or_insert(*seq_no);
-                *first = (*first).min(*seq_no);
                 self.debug_primary
                     .observe(*seq_no, header.timestamp, header.marker);
             }
@@ -1511,7 +1505,7 @@ impl StreamTx {
         // padding after startup, but not separate RTX or retired subscriptions.
         if !retired
             && header.ssrc == self.ssrc
-            && self.sr_first_seq.is_some_and(|first| *seq_no >= first)
+            && self.rr_rtt.in_media_range(*seq_no)
         {
             self.sr_packets = self.sr_packets.wrapping_add(1);
             self.sr_octets = self.sr_octets.wrapping_add((charged + body_len) as u32);
@@ -2537,7 +2531,6 @@ impl StreamTx {
         self.publisher_slow = false;
         self.publisher_report = None;
         self.last_forwarded_sr_rtp = None;
-        self.sr_first_seq = None;
         self.sr_packets = 0;
         self.sr_octets = 0;
         if let Some(p) = &mut self.playout {
