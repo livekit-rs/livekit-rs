@@ -1352,6 +1352,14 @@ fn revoked_deferred_tracks_cannot_publish_on_connect_or_first_rtp() {
             if registration == Pending {
                 connected(&mut room, &alice.sid, transport, now);
             }
+            let mut replacement = add_track("cid", TrackKind::Audio, TrackSource::Microphone);
+            replacement.simulcast_codecs.push(SimulcastCodecRequest {
+                codec: "opus".into(),
+                cid: "queued-opus".into(),
+                layers: vec![],
+                layer_mode: Default::default(),
+            });
+            room.add_track(&alice.sid, replacement, now);
             room.handle_media_event(
                 MediaEvent::RemoteMediaAdded(audio(&alice.sid, transport, registration, vec![])),
                 now,
@@ -1393,6 +1401,32 @@ fn revoked_deferred_tracks_cannot_publish_on_connect_or_first_rtp() {
             assert!(!effects.iter().any(|e| matches!(e,
                 Effect::Event(crate::events::EngineEvent::TrackPublished { .. })
             )));
+
+            // Late media from the revoked queue must not claim a fresh microphone.
+            let mut restored = room.participants[&alice.sid].info.permission.clone();
+            restored.can_publish = true;
+            restored.can_publish_sources = vec![TrackSource::Microphone];
+            room.api_update_participant(
+                &Identity::from("alice"),
+                "",
+                "",
+                &BTreeMap::new(),
+                Some(restored),
+                now,
+            )
+            .unwrap();
+            room.add_track(
+                &alice.sid,
+                add_track("fresh", TrackKind::Audio, TrackSource::Microphone),
+                now,
+            );
+            let mut late = audio(&alice.sid, transport, SdpReceiver, vec![]);
+            late.msid_track_id = "queued-opus".into();
+            room.handle_media_event(MediaEvent::RemoteMediaAdded(late), now);
+            let p = &room.participants[&alice.sid];
+            assert_eq!(p.pending.len(), 1, "late queued codec consumed fresh AddTrack");
+            assert_eq!(p.pending[0].request.cid, "fresh");
+            assert!(p.is_released_cid("queued-opus"));
         }
     }
 }

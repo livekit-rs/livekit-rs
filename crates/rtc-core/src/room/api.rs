@@ -272,21 +272,6 @@ impl Room {
                 // Cancel pending requests before removing active publications:
                 // unpublish can release the next queued AddTrack for that cid.
                 let revoked_pending = if let Some(p) = self.participants.get_mut(&sid) {
-                    p.queued.retain(|_, queued| {
-                        queued.retain(|pending| {
-                            let (request, info) = (&pending.request, &pending.info);
-                            let allowed = new_perm.can_publish_source(request.source);
-                            if !allowed
-                                && let Some(watch) = self
-                                    .publication_monitors
-                                    .get_mut(&(sid.clone(), info.sid.clone()))
-                            {
-                                watch.cancel_queued();
-                            }
-                            allowed
-                        });
-                        !queued.is_empty()
-                    });
                     let (allowed, mut revoked): (Vec<_>, Vec<_>) = std::mem::take(&mut p.pending)
                         .into_iter()
                         .partition(|pending| new_perm.can_publish_source(pending.info.source));
@@ -309,6 +294,26 @@ impl Room {
                 };
                 for pending in revoked_pending {
                     self.release_pending_track(&sid, pending, now);
+                }
+                // Release whole pending SID groups first so their queued codec
+                // aliases are remembered when late media arrives. Then prune
+                // denied replacements behind surviving or active publications.
+                if let Some(p) = self.participants.get_mut(&sid) {
+                    p.queued.retain(|_, queued| {
+                        queued.retain(|pending| {
+                            let (request, info) = (&pending.request, &pending.info);
+                            let allowed = new_perm.can_publish_source(request.source);
+                            if !allowed
+                                && let Some(watch) = self
+                                    .publication_monitors
+                                    .get_mut(&(sid.clone(), info.sid.clone()))
+                            {
+                                watch.cancel_queued();
+                            }
+                            allowed
+                        });
+                        !queued.is_empty()
+                    });
                 }
                 // Unpublish tracks whose source is no longer allowed.
                 let revoked: Vec<TrackSid> = self
