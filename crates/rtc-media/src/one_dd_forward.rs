@@ -425,7 +425,7 @@ impl MediaEngine {
                 continue;
             }
             if down.refresh_up_target(available, configured_layers, up) {
-                down.sync_deficient_rtx(transport, mid);
+                down.sync_selector_state(transport, mid);
             }
             // A ONE/RID selector retires DD on the current nonempty missing
             // packet and still evaluates that packet using outer Simulcast.

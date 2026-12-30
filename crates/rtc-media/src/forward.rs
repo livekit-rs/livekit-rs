@@ -64,13 +64,14 @@ impl DownTrack {
         }
     }
 
-    // Go FilterRTX reads the live selector for each NACK. Update str0m's
-    // cached limit even when a target change drops the triggering packet.
-    pub(crate) fn sync_deficient_rtx(&self, transport: &mut Transport, mid: Mid) {
-        if self.allocation_deficient
-            && let Some(stream) = transport.rtc.direct_api().stream_tx_by_mid(mid, None)
-        {
-            stream.set_rtx_max_spatial(self.rtx_max_spatial());
+    // Go reads the live selector for padding and NACKs, even when the
+    // packet that changed the target was dropped.
+    pub(crate) fn sync_selector_state(&self, transport: &mut Transport, mid: Mid) {
+        if let Some(stream) = transport.rtc.direct_api().stream_tx_by_mid(mid, None) {
+            stream.set_primary_padding_paused(self.primary_padding_paused());
+            if self.allocation_deficient {
+                stream.set_rtx_max_spatial(self.rtx_max_spatial());
+            }
         }
     }
 }
@@ -616,7 +617,12 @@ impl MediaEngine {
         let mut want_pli = [false; 3];
         for &di in &up.subscribers {
             let Some(d) = downs.get_mut(di) else { continue };
-            d.refresh_up_target(available, configured_layers, up);
+            if d.refresh_up_target(available, configured_layers, up)
+                && let (Some(tid), Some(mid)) = (d.transport, d.mid)
+                && let Some(t) = transports.get_mut(&tid)
+            {
+                d.sync_selector_state(t, mid);
+            }
             if d.wants_keyframe() && downtrack_writable(d, transports) {
                 d.arm_layer_lock(now);
                 want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
@@ -821,12 +827,10 @@ impl MediaEngine {
             d.pause_reports(transports);
         }
         if changed
-            && d.allocation_deficient
             && let (Some(tid), Some(mid)) = (d.transport, d.mid)
             && let Some(t) = transports.get_mut(&tid)
-            && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
         {
-            stream.set_rtx_max_spatial(d.rtx_max_spatial());
+            d.sync_selector_state(t, mid);
         }
         if downtrack_writable(d, transports)
             && d.wants_keyframe()
@@ -1337,12 +1341,10 @@ impl MediaEngine {
                 if d.take_layer_pli(now) {
                     want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
                 }
-                if d.allocation_deficient
-                    && (target_changed || before != d.current)
+                if (target_changed || (d.allocation_deficient && before != d.current))
                     && let Some(t) = transports.get_mut(&out_tid)
-                    && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
                 {
-                    stream.set_rtx_max_spatial(d.rtx_max_spatial());
+                    d.sync_selector_state(t, mid);
                 }
                 let mut seq = (**data.seq_range.start(), **data.seq_range.end());
                 // The HEVC depacketizer verifies every intervening sequence
@@ -1407,7 +1409,7 @@ impl MediaEngine {
                             d.stop_forwarding();
                             d.pause_reports(transports);
                             if let Some(t) = transports.get_mut(&out_tid) {
-                                d.sync_deficient_rtx(t, mid);
+                                d.sync_selector_state(t, mid);
                             }
                             // Resync clears the deadline. Retry even if the first
                             // PLI is lost and no more AV1 packets arrive.
@@ -3665,7 +3667,7 @@ impl MediaEngine {
                 {
                     stream.set_rtx_max_spatial(d.rtx_max_spatial());
                     stream.set_primary_padding_paused(d.primary_padding_paused());
-                    if d.primary_padding_paused() || d.sub_muted {
+                    if d.publisher_clock_paused() || d.sub_muted {
                         stream.pause_publisher_clock();
                     }
                 }

@@ -996,9 +996,13 @@ impl DownTrack {
         });
     }
 
-    /// GetSnTsForPadding can finish a partial frame when forwarding has
-    /// stopped. A dry feed clears the grant without signalling BW pause.
+    /// Go GetSnTsForPadding checks the selector, not just the grant.
+    /// A mute or allocation pause can precede the next selector refresh.
     pub(crate) fn primary_padding_paused(&self) -> bool {
+        self.target < 0 || self.publisher_clock_paused()
+    }
+
+    pub(crate) fn publisher_clock_paused(&self) -> bool {
         self.pub_muted || self.bw_paused || self.alloc_cap < 0
     }
 
@@ -3855,6 +3859,13 @@ mod tests {
         let mut d = video(now);
         let mut events = Vec::new();
         d.notify_stream_state(StreamState::Active, &mut events);
+        d.refresh_target([true; 3], [true; 3]);
+        assert!(!d.primary_padding_paused());
+        // The last encoding can disappear before the allocator revokes its grant.
+        d.refresh_target([false; 3], [false; 3]);
+        assert!(d.alloc_cap >= 0 && !d.bw_paused);
+        assert!(d.primary_padding_paused());
+        d.refresh_target([true; 3], [true; 3]);
         assert!(!d.primary_padding_paused());
         d.pause_video(false, &mut events);
         assert!(d.primary_padding_paused());

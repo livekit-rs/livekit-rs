@@ -322,10 +322,9 @@ impl MediaEngine {
                     .filter(|previous| d.current >= 0 && previous[d.current as usize])
                     .unwrap_or(available);
                 if d.refresh_up_target(selection_availability, configured_layers, up)
-                    && d.allocation_deficient
                     && let Some(t) = transports.get_mut(&target)
                 {
-                    d.sync_deficient_rtx(t, mid);
+                    d.sync_selector_state(t, mid);
                 }
                 if d.target < 0 {
                     continue;
@@ -376,7 +375,7 @@ impl MediaEngine {
                 if selection_availability != available
                     && d.refresh_up_target(available, configured_layers, up)
                 {
-                    d.sync_deficient_rtx(t, mid);
+                    d.sync_selector_state(t, mid);
                 }
                 let resuming = d.current < 0;
                 if selection.is_none() {
