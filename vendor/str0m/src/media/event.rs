@@ -288,6 +288,11 @@ pub struct Vp8Forwarding {
 #[derive(Clone, Copy, Debug)]
 pub struct Vp9FrameDependencies(pub [Option<bool>; 3]);
 
+/// First absolute capture time supplied for each VP9 spatial component.
+/// A missing entry must not inherit a stamp from another component.
+#[derive(Clone, Copy, Debug)]
+pub struct Vp9CaptureTimes(pub [Option<crate::rtp_::AbsCaptureTime>; 3]);
+
 // Local-only metadata lives behind the existing type map. It has no wire
 // serializer and does not enlarge Event/RtpPacket/RtpMeta inline layout.
 #[derive(Clone, Debug)]

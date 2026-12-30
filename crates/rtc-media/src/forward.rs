@@ -1585,6 +1585,9 @@ impl MediaEngine {
                         *slot = svc.selected_payload(&data.data, mask);
                     }
                     let Some(payload) = slot.as_ref() else { continue };
+                    if let Some(captures) = data.ext_vals.user_values.get::<str0m::media::Vp9CaptureTimes>() {
+                        w = w.user_extension_value(*captures);
+                    }
                     let dependencies = data
                         .ext_vals
                         .user_values

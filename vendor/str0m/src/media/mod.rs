@@ -384,11 +384,17 @@ impl Media {
                 if let crate::format::CodecExtra::Vp9(extra) = dep.codec_extra {
                     let _ = extra;
                     let mut dependencies = [None; 3];
+                    let mut captures = [None; 3];
                     for meta in &dep.meta {
                         if let Some((spatial, dependent)) = meta.vp9_dependency {
-                            let value = &mut dependencies[usize::from(spatial)];
+                            let index = usize::from(spatial);
+                            captures[index] = captures[index].or(meta.header.ext_vals.abs_capture_time);
+                            let value = &mut dependencies[index];
                             *value = Some(value.unwrap_or(false) || dependent);
                         }
+                    }
+                    if captures.iter().any(Option::is_some) {
+                        ext_vals.user_values.set(Vp9CaptureTimes(captures));
                     }
                     ext_vals.user_values.set(Vp9FrameDependencies(dependencies));
                 }

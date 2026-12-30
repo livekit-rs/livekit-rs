@@ -141,6 +141,16 @@ impl Payloader {
                 // packetize_forwarding writes a two-byte picture ID followed
                 // by the layer byte. Each fragment carries its own SID.
                 pkt_ext_vals.rtx_source_spatial = (data[3] >> 1) & 7;
+                // B marks the first fragment of this spatial component.
+                // A selected subset may omit the publisher's first component.
+                if let Some(captures) = ext_vals.user_values.get::<crate::media::Vp9CaptureTimes>() {
+                    pkt_ext_vals.abs_capture_time = if data[0] & 0x08 != 0 {
+                        captures.0[usize::from(pkt_ext_vals.rtx_source_spatial)]
+                    } else {
+                        None
+                    };
+                    pkt_ext_vals.user_values.remove::<crate::media::Vp9CaptureTimes>();
+                }
                 if pkt_ext_vals.rtx_base_only && pkt_ext_vals.rtx_source_spatial != 0 {
                     nackable = false;
                 }

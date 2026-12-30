@@ -114,6 +114,7 @@ fn spatial_case(
             .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
             .clear_codecs()
             .enable_vp9(true)
+            .set_extension(5, str0m::rtp::Extension::AbsoluteCaptureTime)
             .enable_raw_packets(true)
             .build(now)
     };
@@ -361,6 +362,13 @@ fn spatial_case(
                                 now,
                                 vec![0x3c, layer, 0x80 + spatial as u8, sent as u8],
                             )
+                            .ext_vals(str0m::rtp::ExtensionValues {
+                                abs_capture_time: Some(str0m::rtp::AbsCaptureTime {
+                                    capture_time: std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                                    clock_offset: Some(100 + i64::from(spatial)),
+                                }),
+                                ..Default::default()
+                            })
                             .marker(spatial == 2),
                         );
                 }
@@ -479,6 +487,18 @@ fn spatial_case(
             }
         }
     }
+    let mut checked = 0;
+    for (_, header, body) in &received_packets {
+        if let [.., layer @ 0x80..=0x82, 0..=2] = body.as_slice() {
+            assert_eq!(
+                header.ext_vals.abs_capture_time.and_then(|act| act.clock_offset),
+                Some(100 + i64::from(*layer - 0x80)),
+                "capture clock belongs to the selected VP9 layer"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
     assert_eq!(
         sent, 3,
         "actual connected source must emit initial, post-close, and retired publications"
