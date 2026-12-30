@@ -9279,6 +9279,8 @@ fn publication_generation_case(deliver_old: bool, complete: bool) {
         peer.handle_input(Input::Timeout(at)).unwrap();
         // Let the one-second stats poll run with only the retired SSRC.
         if tick == 1200 {
+            assert_eq!(engine.receiver_traffic.test_bound_sources(), (0, None),
+                "retired SSRC must not start accounting against the new receiver");
             assert!(engine.ups.get(ui).unwrap().ingress_packets.is_empty(),
                 "a late packet from the retired source seeded the new quality window");
         }
@@ -9343,6 +9345,7 @@ fn publication_generation_case(deliver_old: bool, complete: bool) {
     let windows = &engine.ups.get(ui).unwrap().ingress_packets;
     assert_eq!(windows.len(), 1);
     assert_eq!(windows[0].source_and_span(), (source, 1));
+    assert_eq!(engine.receiver_traffic.test_bound_sources(), (1, Some(source)));
     eprintln!(
         "generation completion: write_queued={} new_protected_output={} other_output={} peer_connected={} receiver_connected={} current_proof_cached={}",
         new_sent,

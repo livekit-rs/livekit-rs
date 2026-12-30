@@ -103,6 +103,25 @@ impl MediaEngine {
                 continue;
             }
             let previous = self.receiver_traffic.sources.remove(&key);
+            // MID can be reused while the old SRTP stream still receives delayed packets.
+            // Retired snapshots can only flush their existing owner's final counters.
+            if !snapshot.retired {
+                let Some(transport) = self.transports.get_mut(&tid) else {
+                    continue;
+                };
+                let mut api = transport.rtc.direct_api();
+                let Some(stream) = api.stream_rx(&snapshot.ssrc.into()) else {
+                    continue;
+                };
+                if stream.mid() != snapshot.mid
+                    || stream.receive_source_id() != snapshot.source_id
+                    || transport.remote_info.get(&snapshot.mid).is_some_and(|info| {
+                        !info.accepts_source(snapshot.ssrc, stream.rid())
+                    })
+                {
+                    continue;
+                }
+            }
             let owner = previous
                 .as_ref()
                 .and_then(|source| source.owner)
