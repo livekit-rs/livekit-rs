@@ -400,7 +400,6 @@ fn expected(first: SeqNo, last: SeqNo) -> i64 {
 mod test {
     use std::time::{Duration, Instant};
 
-    use crate::rtp::SeqNo;
     use crate::streams::register::{ReceiverRegister, expected, packets_lost};
 
     #[test]
@@ -825,7 +824,7 @@ mod test {
     /// exactly where `session.rs` charges it, and the report is taken after every arrival (plus the
     /// closing sample) so the interval ladder advances on the same cadence the reference resets its
     /// snapshot. Check both suppressed intervals and the next sequence on
-    /// emitted reports. Jitter uses a separate estimator.
+    /// emitted reports, including the jitter of authenticated media arrivals.
     #[test]
     fn the_sealed_go_reception_report_corpus_replays_on_the_wire_ladder() {
         let path = concat!(
@@ -855,38 +854,52 @@ mod test {
                 "{scenario}: one sample per arrival plus the closing sample"
             );
 
-            let mut r = ReceiverRegister::new(None);
-            r.enable_publisher_history();
-            let mut arrivals = 0u64;
+            use crate::rtp_::{Frequency, MidRid, Rtcp, RtpHeader};
+            let mut stream = crate::streams::StreamRx::new(
+                101.into(), MidRid("v".into(), None), false, Duration::from_secs(2),
+            ).with_publisher_nack(true);
+            stream.ensure_media_register(false);
             for (i, row) in rows.iter().enumerate() {
                 let label = json_string(row, "label").expect("label");
+                let now = start + Duration::from_millis(33 * i as u64);
                 if i < tokens.len() {
                     let seq: u16 = tokens[i][1..]
                         .parse()
                         .unwrap_or_else(|_| panic!("{} is a sequence token", tokens[i]));
                     let is_rtx = tokens[i].starts_with('r');
-                    // Session admits the RTX OSN to the primary register only
-                    // after a primary packet has established the codec.
-                    if !is_rtx || r.max_seq().is_some() {
-                        r.update(
-                            SeqNo::from(u64::from(seq)),
-                            start + Duration::from_millis(33 * arrivals),
-                            u32::from(seq) * 3000,
-                            clock_rate,
+                    let timestamp = u32::from(seq) * 3000;
+                    let admission = stream.receive_traffic.receive(
+                        100, crate::format::Codec::Vp8, 96.into(), is_rtx, false,
+                        u64::from(seq), is_rtx.then_some(seq), true, timestamp, clock_rate, false, now,
+                    );
+                    if let Some(flow) = admission.flow().filter(|_| !admission.duplicated()) {
+                        stream.set_admitted_timestamp(flow.timestamp);
+                        let receipt = stream.update_register(
+                            now, &RtpHeader { timestamp, ..Default::default() },
+                            Frequency::NINETY_KHZ, false, flow.seq.into(),
                         );
-                        if is_rtx && r.filled_hole() && fec {
-                            r.charge_repair_as_loss();
+                        if is_rtx && receipt.hole_fill && fec {
+                            stream.charge_repair_as_loss();
                         }
                     }
-                    arrivals += 1;
                 }
-                let report = r.publisher_reception_report();
+                let mut packets = std::collections::VecDeque::new();
+                stream.create_rr_and_update(now, 999.into(), &mut packets);
+                let report = packets.iter().find_map(|packet| match packet {
+                    Rtcp::ReceiverReport(rr) => Some(rr.reports[0]),
+                    _ => None,
+                });
                 if !json_bool(row, "has_rr").expect("has_rr") {
                     assert!(report.is_none(), "{scenario}/{label}: unexpected report");
                     suppressed += 1;
                     continue;
                 }
                 let report = report.expect("Go emitted a report");
+                assert_eq!(
+                    report.jitter,
+                    json_number(row, "jitter").expect("jitter") as u32,
+                    "{scenario}/{label}: jitter in RTP ticks"
+                );
                 assert_eq!(
                     report.max_seq,
                     json_number(row, "last_sequence_number").expect("last_sequence_number") as u32,

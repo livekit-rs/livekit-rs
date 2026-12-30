@@ -113,6 +113,36 @@ impl Admission {
         )
     }
 }
+/// LiveKit RTPStatsBase measures transit in integer RTP ticks from the
+/// first arrival. Keep fractional jitter until the receiver report is built.
+#[derive(Debug, Default)]
+struct PublisherJitter {
+    timestamp: u64,
+    transit: u64,
+    ticks: f64,
+}
+
+impl PublisherJitter {
+    fn observe(&mut self, first: Instant, now: Instant, timestamp: u64, rate: u32) {
+        if rate == 0 || timestamp == self.timestamp {
+            return;
+        }
+        let elapsed = if now >= first {
+            now.duration_since(first).as_nanos() as i128
+        } else {
+            -(first.duration_since(now).as_nanos() as i128)
+        };
+        let arrival = (elapsed * i128::from(rate) / 1_000_000_000) as u64;
+        let transit = arrival.wrapping_sub(timestamp);
+        if self.transit != 0 {
+            let delta = (transit.wrapping_sub(self.transit) as i64).unsigned_abs();
+            self.ticks += (delta as f64 - self.ticks) / 16.0;
+        }
+        self.timestamp = timestamp;
+        self.transit = transit;
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Tracker {
     pub registry: Registry,
@@ -120,6 +150,7 @@ pub(crate) struct Tracker {
     // Unlike the first payload type in the traffic snapshot, this follows
     // in-order codec switches for the current RTX association.
     active_pt: Option<Pt>,
+    jitter: PublisherJitter,
     pub(crate) descriptor_state: Option<Box<dyn crate::rtp::VideoAdmission>>,
     reordered: u64,
     padding: u64,
@@ -152,6 +183,7 @@ impl Tracker {
                 restarted_from: None,
             },
             active_pt: None,
+            jitter: PublisherJitter::default(),
             descriptor_state: Default::default(),
             reordered: 0,
             padding: 0,
@@ -161,6 +193,10 @@ impl Tracker {
             policy: Default::default(),
         }
     }
+    pub(crate) fn publisher_jitter(&self) -> u32 {
+        self.jitter.ticks as u32
+    }
+
     pub(crate) fn quality_counts(&self) -> (u64, u64, u64, u64) {
         (
             self.value.expected_packets,
@@ -227,6 +263,7 @@ impl Tracker {
                 self.descriptor_state = Default::default();
                 self.policy = Default::default();
                 self.seen.clear();
+                self.jitter = PublisherJitter::default();
                 self.reordered = 0;
                 self.padding = 0;
                 self.highest_primary = None;
@@ -298,6 +335,12 @@ impl Tracker {
             }
         }
         if has_media && !duplicate {
+            self.jitter.observe(
+                self.value.first_at.expect("media source initialized"),
+                now,
+                flow.timestamp,
+                clock_rate,
+            );
             self.value.media_bytes = self.value.media_bytes.wrapping_add(bytes as u64);
         }
         self.value.bytes = self.value.bytes.saturating_add(bytes as u64);
@@ -338,6 +381,27 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn publisher_jitter_skips_padding_duplicates_and_same_frame_across_wrap() {
+        let mut tracker = Tracker::new(Mid::from("v"), 101, Registry::default());
+        let now = Instant::now();
+        for (seq, ms, timestamp, media) in [
+            (10, 0, u32::MAX - 899, true),
+            (11, 5, u32::MAX - 899, true),
+            (12, 10, 0, false),
+            (11, 15, u32::MAX - 899, true),
+            (13, 21, 900, true),
+        ] {
+            let result = tracker.receive(
+                20, Codec::Vp8, 96.into(), false, false, seq, None, media,
+                timestamp, 90_000, false, now + std::time::Duration::from_millis(ms),
+            );
+            assert!(!result.rejected());
+        }
+        // 1890 elapsed ticks minus 1800 timestamp ticks, divided by 16.
+        assert_eq!(tracker.publisher_jitter(), 5);
+    }
+
     #[test]
     fn only_in_order_video_media_changes_the_rtx_association() {
         let mut tracker = Tracker::new(Mid::from("v"), 101, Registry::default());

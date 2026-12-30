@@ -1380,6 +1380,9 @@ impl StreamRx {
             );
         };
         report.ssrc = self.ssrc;
+        if self.publisher_nack.is_some() {
+            report.jitter = self.receive_traffic.publisher_jitter();
+        }
 
         // The middle 32 bits out of 64 in the NTP timestamp (as explained in
         // Section 4) received as part of the most recent RTCP sender report
