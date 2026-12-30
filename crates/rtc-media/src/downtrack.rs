@@ -1707,28 +1707,14 @@ impl DownTrack {
         };
         let selected = spatial < this_spatial
             || (spatial == this_spatial && temporal <= this_temporal);
-        let marker = self.vp9_end_marker(spatial, this_spatial, ending, predicted);
+        let marker = ending && spatial == this_spatial && (predicted || self.target <= self.current);
         (selected, marker)
-    }
-
-    fn vp9_end_marker(&self, spatial: i32, layer: i32, ending: bool, predicted: bool) -> bool {
-        ending && spatial == layer && (predicted || self.target <= self.current)
-    }
-
-    // A rejected temporal packet still updates the RTP munger in Go.
-    // Read the layer before subsequent components can change it.
-    pub(crate) fn vp9_gap_marker(
-        &self,
-        spatial: u8,
-        marker: bool,
-        ending: bool,
-        predicted: bool,
-    ) -> bool {
-        marker || self.vp9_end_marker(i32::from(spatial), self.current, ending, predicted)
     }
 
     /// Replay the descriptor boundaries in spatial order. The selector's
     /// final state belongs to the next picture, not necessarily this payload.
+    /// On a drop, the boundary belongs to the first original packet
+    /// occupying the gap slot. On a send, it belongs to the last output.
     pub(crate) fn select_vp9_picture(
         &mut self,
         picture: crate::svc::Vp9Layers,
@@ -1736,10 +1722,12 @@ impl DownTrack {
         limit: u8,
         flags: [u8; 3],
         switching: [bool; 3],
+        first: Option<&str0m::media::Vp9PacketInfo>,
     ) -> (Forward, u8, bool) {
         let resumed = self.current < 0;
         let mut mask = 0;
         let mut complete = false;
+        let mut gap_marker = first.is_some_and(|p| p.marker);
         for (index, end) in picture.ends.iter().enumerate() {
             if end.is_none() {
                 continue;
@@ -1753,12 +1741,18 @@ impl DownTrack {
                 flags[index],
                 switching[index],
             );
+            // VP9.Select applies a spatial upgrade before computing M,
+            // even when the temporal ceiling rejects this component.
+            if marker && first.is_some_and(|p| p.ending && usize::from(p.spatial) == index) {
+                gap_marker = true;
+            }
             if selected {
                 mask |= 1 << index;
                 complete = marker || flags[index] & 0x80 != 0;
             }
         }
         let verdict = if mask == 0 {
+            complete = gap_marker;
             Forward::Drop
         } else {
             Forward::Send { resumed }
@@ -4347,23 +4341,40 @@ mod vp9_temporal_source_tests {
         d.current = 0;
         d.svc_temporal = 2;
         let flags = [0x4c, 0x4c, 0xcc];
-        let (_, mask, complete) = d.select_vp9_picture(picture, false, 0, flags, [false; 3]);
+        let (_, mask, complete) = d.select_vp9_picture(picture, false, 0, flags, [false; 3], None);
         assert_eq!((mask, complete, d.svc_temporal), (1, true, 0));
         assert_eq!(picture.selected_payload(b"abcdefgh", mask).unwrap().data.as_ref(), b"ab");
-        let (next, _, _) = d.select_vp9_picture(picture, false, 0, flags, [false; 3]);
-        assert_eq!(next, Forward::Drop);
-        assert_eq!(d.on_vp9_packet(0, 2, false, 0, 0x44, false), (false, true));
-        assert!(d.vp9_gap_marker(0, false, true, true));
-        assert!(!d.vp9_gap_marker(0, false, false, true));
-        assert!(!d.vp9_gap_marker(1, false, true, true));
-        assert!(d.vp9_gap_marker(1, true, true, true));
+        let mut first = str0m::media::Vp9PacketInfo {
+            marker: false, spatial: 0, flexible: false, predicted: true,
+            picture_id: 1, picture_bits: 7, reference_diffs: [0; 3],
+            switching_up: false, beginning: true, ending: true,
+        };
+        for (ending, source_marker, expected) in [(true, false, true), (false, false, false), (false, true, true)] {
+            first.ending = ending;
+            first.marker = source_marker;
+            let (next, _, gap) = d.select_vp9_picture(picture, false, 0, flags, [false; 3], Some(&first));
+            assert_eq!((next, gap), (Forward::Drop, expected));
+        }
 
+        first.spatial = 1;
+        first.predicted = false;
+        first.marker = false;
+        first.ending = true;
+        let high = crate::svc::Vp9Layers { ends: [None, Some(2), None], temporal: 2 };
+        for (target, expected) in [(2, false), (1, true)] {
+            d.current = 0;
+            d.target = target;
+            let (next, _, gap) = d.select_vp9_picture(
+                high, false, 0, [0, 0x0c, 0], [false; 3], Some(&first),
+            );
+            assert_eq!((next, d.current, gap), (Forward::Drop, 1, expected));
+        }
+        d.current = 0;
         d.target = 2;
-        assert!(!d.vp9_gap_marker(0, false, true, false));
         // S0T2 is rejected at T0. S1 has U+B and is non-predicted;
         // it may switch both dimensions before S2 joins the same picture.
         let (_, mask, marker) = d.select_vp9_picture(
-            picture, false, 2, [0x4c, 0x0c, 0x8c], [false, true, false],
+            picture, false, 2, [0x4c, 0x0c, 0x8c], [false, true, false], None,
         );
         assert_eq!((mask, marker, d.current, d.svc_temporal), (6, true, 2, 2));
         let payload = picture.selected_payload(b"abcdefgh", mask).unwrap();
@@ -4375,7 +4386,7 @@ mod vp9_temporal_source_tests {
         d.target = 1;
         d.svc_temporal = 0;
         let predicted = crate::svc::Vp9Layers { temporal: 0, ..picture };
-        let (_, mask, marker) = d.select_vp9_picture(predicted, false, 0, flags, [false; 3]);
+        let (_, mask, marker) = d.select_vp9_picture(predicted, false, 0, flags, [false; 3], None);
         assert_eq!((mask, marker, d.current), (0b011, true, 1));
 
         d.target = 2;
@@ -4383,7 +4394,7 @@ mod vp9_temporal_source_tests {
         d.svc_temporal = 0;
         let base = crate::svc::Vp9Layers { ends: [Some(2), None, None], temporal: 0 };
         for (bits, expected) in [(0x0c, false), (0x8c, true)] {
-            let (_, mask, marker) = d.select_vp9_picture(base, true, 0, [bits, 0, 0], [false; 3]);
+            let (_, mask, marker) = d.select_vp9_picture(base, true, 0, [bits, 0, 0], [false; 3], None);
             assert_eq!((mask, marker), (1, expected));
         }
     }

@@ -1290,16 +1290,15 @@ impl MediaEngine {
                     )
                 } else if let Some(svc) = svc {
                     let temporal_limit = d.forwarded_temporal_limit(up);
-                    vp9_gap_marker = first_vp9.is_some_and(|p| {
-                        d.vp9_gap_marker(p.spatial, p.marker, p.ending, p.predicted)
-                    });
                     let (verdict, mask, complete) = d.select_vp9_picture(
                         svc,
                         keyframe,
                         temporal_limit,
                         vp9_flags,
                         vp9_up_components,
+                        first_vp9,
                     );
+                    vp9_gap_marker = mask == 0 && complete;
                     vp9_output = Some((mask, complete));
                     verdict
                 } else if !is_video || configured_layers[spatial.clamp(0, 2) as usize] {
