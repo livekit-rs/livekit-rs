@@ -789,7 +789,7 @@ impl Room {
     /// Media bound the down track: TrackSubscribed to the publisher once.
     pub(super) fn subscription_bound(&mut self, subscriber: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
         let publisher = self.track_owner.get(track_sid).cloned();
-        let hidden = match self.participants.get_mut(subscriber) {
+        let (hidden, mark_on_bind) = match self.participants.get_mut(subscriber) {
             Some(p) => {
                 let Some(s) = p.subscriptions.get_mut(track_sid) else {
                     return;
@@ -815,15 +815,20 @@ impl Room {
                 // Fixed recordAttempt(true) resets the retry attempt counter;
                 // a later real rebind may start another subscription attempt.
                 s.attempt_reported = false;
+                // A bind may arrive before preparation. Only asynchronous
+                // AddSubscriber joins the publisher notification set.
+                let mark = !s.synchronous_setup && !s.prepared && !s.bound;
                 s.bound = true;
-                p.is_hidden()
+                (p.is_hidden(), mark)
             }
             None => return,
         };
         let Some(publisher) = publisher else {
             return;
         };
-        self.mark_route(subscriber, &publisher, track_sid);
+        if mark_on_bind {
+            self.mark_route(subscriber, &publisher, track_sid);
+        }
         if hidden {
             return;
         }

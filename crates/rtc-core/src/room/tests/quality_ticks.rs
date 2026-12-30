@@ -662,3 +662,16 @@ fn first_subscription_reports_the_current_speaker_before_quality() {
     assert!(matches!(updates.next(), Some(SignalEvent::ConnectionQuality(_))));
     assert!(updates.next().is_none());
 }
+
+#[test]
+fn one_shot_binding_does_not_join_publisher_notifications() {
+    let (mut room, now) = room();
+    let (publisher, tracks) = publisher_with_tracks(&mut room, now, 1, true);
+    let mut params = viewer("whip");
+    params.capabilities.one_shot = true;
+    let subscriber = activate(&mut room, params, now);
+    bind(&mut room, &subscriber, &tracks[0], now);
+    assert!(room.participants[&subscriber.sid].subscriptions[&tracks[0]].bound);
+    assert!(!room.subscribes_to_participant(&subscriber.sid, &publisher.sid));
+    assert!(quality_frames(&room.take_effects(), &subscriber.sid).is_empty());
+}
