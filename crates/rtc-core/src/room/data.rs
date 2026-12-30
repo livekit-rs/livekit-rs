@@ -153,11 +153,8 @@ impl Room {
             }
             p.last_reliable_seq = sequence;
         }
-        if let Some(nonce) = nonce
-            && !self.admit_nonce(&nonce)
-        {
-            return;
-        }
+        // Go Room.onDataMessage caches each accepted sequence before
+        // BroadcastDataPacketForRoom deduplicates live fanout by nonce.
         if kind == DataKind::Reliable && sequence != 0 {
             self.reliable_cache.push(CachedPacket {
                 at: now,
@@ -167,6 +164,11 @@ impl Room {
                 identities: destination_identities.clone(),
                 sids: destination_sids.clone(),
             });
+        }
+        if let Some(nonce) = nonce
+            && !self.admit_nonce(&nonce)
+        {
+            return;
         }
         self.route_data(
             Some(sid),

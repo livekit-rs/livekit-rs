@@ -564,3 +564,44 @@ fn age_prune_keeps_the_exact_ttl_boundary() {
     room.primary_transport_established(&sub, primary);
     assert_eq!(replay_bodies(&room.take_effects(), &sub), vec![vec![2]]);
 }
+
+#[test]
+fn replay_keeps_sequenced_packets_deduplicated_during_live_fanout() {
+    struct SameNonce;
+    impl DataHandler for SameNonce {
+        fn inbound(&self, _: &DataSender<'_>, _: DataKind, _: &str, raw: &[u8]) -> DataVerdict {
+            DataVerdict::Forward {
+                payload: raw.to_vec(),
+                destination_identities: vec![],
+                destination_sids: vec![],
+                sequence: raw[0] as u32,
+                nonce: Some(vec![7; 16]),
+            }
+        }
+    }
+    let (mut room, now) = room();
+    room.data = Arc::new(SameNonce);
+    let publisher = room.join(params("pub", 17, true), now).unwrap();
+    let live = room.join(params("live", 17, true), now).unwrap();
+    let transport = transport_of(&room.take_effects(), &live.sid, PcRole::Single);
+    room.handle_media_event(
+        MediaEvent::TransportConnected {
+            participant: live.sid.clone(),
+            transport,
+        },
+        now,
+    );
+    room.primary_transport_established(&live.sid, transport);
+    room.joining_reliable_replayed(&live.sid, transport);
+    room.take_effects();
+    let (sub, primary) = active_but_unreplayed_subscriber(&mut room, now);
+    for seq in [1, 2, 2] {
+        room.data_received_at(&publisher.sid, DataKind::Reliable, "_reliable", &[seq], now);
+    }
+    assert_eq!(bodies_for(&room.take_effects(), &live.sid), vec![vec![1]]);
+    room.primary_transport_established(&sub, primary);
+    assert_eq!(
+        replay_bodies(&room.take_effects(), &sub),
+        vec![vec![1], vec![2]]
+    );
+}
