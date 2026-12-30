@@ -665,7 +665,7 @@ impl MediaEngine {
                             // Go switches to Null.SelectTemporal after DD loss.
                             // Commit the target on admitted media, never on
                             // the missing-DD trigger or a padded sequence gap.
-                            d.commit_av1_packet_selection(d.current, max_temporal, max_temporal);
+                            d.commit_unfiltered_temporal(max_temporal);
                             changed |= before.1 != max_temporal;
                         }
                         if info.key {

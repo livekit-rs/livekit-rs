@@ -4383,6 +4383,12 @@ fn one_dd_probe_lock_uses_the_next_temporal_layer_after_the_marker() {
                 assert_eq!(d.grant_locked(high, up), !marker);
             }
         }
+        // On missing DD the simulcast selector follows the target directly.
+        d.one_dd.disabled = true;
+        d.commit_one_dd_selection(0, 2, now);
+        assert_eq!(d.current_layer(up), high, "{mime} without DD");
+        assert!(d.grant_locked(high, up));
+        assert!(!d.grant_locked(low, up));
     }
 }
 
@@ -12819,6 +12825,28 @@ fn three_layer_srtp_quality_and_padding(
                 },
                 now,
             );
+        }
+        if codec == str0m::format::Codec::H265 && matches!(tick, 1619 | 1649 | 1679) {
+            // Go's unfiltered selector commits the temporal target on the
+            // next selected packet, even if its payload carries a different TID.
+            let down = engine.downs.get_mut(di).unwrap();
+            let up = engine.ups.get(down.up).unwrap();
+            let high = crate::allocator::LayerGrant { spatial: 2, temporal: 2 };
+            let low = crate::allocator::LayerGrant { spatial: 2, temporal: 0 };
+            if tick != 1619 {
+                let expected = if tick == 1649 { high } else { low };
+                assert_eq!(down.current_layer(up), expected);
+                assert!(down.grant_locked(expected, up));
+            }
+            if tick != 1679 {
+                let next = if tick == 1619 { high } else { low };
+                down.subscriber_temporal_limit = 2;
+                down.alloc_temporal_cap = next.temporal as u8;
+                down.last_grant = next;
+                if tick == 1649 {
+                    assert!(!down.grant_locked(low, up));
+                }
+            }
         }
         if independent_padding && tick == 1700 {
             let mid = engine.downs.get(di).unwrap().mid.unwrap();

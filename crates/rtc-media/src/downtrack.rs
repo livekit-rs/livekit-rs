@@ -735,7 +735,9 @@ impl DownTrack {
     pub(crate) fn commit_one_dd_selection(&mut self, spatial: i32, cap: u8, now: Instant) {
         self.commit_simulcast_layer(spatial);
         self.update_dd_lock_timer(now);
-        self.svc_temporal = self.one_dd.current_temporal().unwrap_or(0);
+        // When DD is retired, the unfiltered selector commits the target
+        // immediately. A live descriptor can still defer a downgrade.
+        self.svc_temporal = self.one_dd.current_temporal().unwrap_or(cap);
         self.svc_temporal_target = cap;
     }
 
@@ -871,7 +873,13 @@ impl DownTrack {
         self.svc_temporal_target = target_temporal;
     }
 
-    /// Current temporal admission, after the actual keyframe-gated decision.
+    /// Like Go Null.Select, track the granted layer without filtering payloads.
+    pub(crate) fn commit_unfiltered_temporal(&mut self, target: u8) {
+        self.svc_temporal = target;
+        self.svc_temporal_target = target;
+    }
+
+    /// Current temporal admission after the last forwarding decision.
     pub(crate) fn forwarded_temporal_cap(&self) -> u8 {
         self.svc_temporal
     }
@@ -977,7 +985,11 @@ impl DownTrack {
         }
         if up.mime.eq_ignore_ascii_case("video/vp8") {
             Some(self.vp8_temporal)
-        } else if up.svc || up.mime.eq_ignore_ascii_case("video/av1") {
+        } else if up.svc
+            || up.mime.eq_ignore_ascii_case("video/av1")
+            || up.mime.eq_ignore_ascii_case("video/vp9")
+            || up.mime.eq_ignore_ascii_case("video/h265")
+        {
             Some(self.svc_temporal)
         } else {
             None

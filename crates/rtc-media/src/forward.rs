@@ -1627,6 +1627,13 @@ impl MediaEngine {
                     },
                 };
                 if written {
+                    if data.params.spec().codec == str0m::format::Codec::H265
+                        || (!up.svc && svc.is_none() && av1.is_none()
+                            && matches!(data.params.spec().codec,
+                                str0m::format::Codec::Vp9 | str0m::format::Codec::Av1))
+                    {
+                        d.commit_unfiltered_temporal(d.forwarded_temporal_limit(up));
+                    }
                     if is_video && (before != d.current
                         || previous_temporal != d.forwarded_temporal_cap())
                     {
