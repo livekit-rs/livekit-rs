@@ -1679,20 +1679,23 @@ impl StreamTx {
         Some((next, repeated))
     }
 
+    fn stamp_playout(ext: &mut ExtensionValues, delay: Option<(u32, u32)>) {
+        ext.play_delay_min = delay.map(|(min, _)| MediaTime::from_millis(u64::from(min)));
+        ext.play_delay_max = delay.map(|(_, max)| MediaTime::from_millis(u64::from(max)));
+    }
+
     fn poll_packet_regular(&mut self, now: Instant) -> Option<NextPacket<'_>> {
         // exit via ? here is ok since that means there is nothing to send.
         // The packet remains in the head of the send queue until we
         // finish poll_packet, at which point we move it to the cache.
+        let retired = self.send_queue.front_is_retired();
         let pkt = self.send_queue.peek()?;
 
-        if pkt.header.ext_vals.play_delay_min.is_some()
+        if !retired && pkt.header.ext_vals.play_delay_min.is_some()
             && let Some(p) = &mut self.playout
         {
             let delay = p.extension(pkt.header.sequence_number, now);
-            pkt.header.ext_vals.play_delay_min =
-                delay.map(|(min, _)| MediaTime::from_millis(u64::from(min)));
-            pkt.header.ext_vals.play_delay_max =
-                delay.map(|(_, max)| MediaTime::from_millis(u64::from(max)));
+            Self::stamp_playout(&mut pkt.header.ext_vals, delay);
         }
 
         let seq_no = pkt.seq_no;
@@ -2443,9 +2446,18 @@ impl StreamTx {
 
     /// Release the previous downtrack while preserving RTP sequence and SRTP state.
     pub fn retire_subscription(&mut self) {
+        // Go hands the pacer a header owned by the original DownTrack.
+        // Freeze its pending delay before replacing the logical sender.
+        let pending = self.playout.as_ref().map(|p| p.pending_delay());
+        for pkt in self.send_queue.retire_subscription() {
+            if let Some(delay) = pending
+                && pkt.header.ext_vals.play_delay_min.is_some()
+            {
+                Self::stamp_playout(&mut pkt.header.ext_vals, delay);
+            }
+        }
         self.reset_receiver_report_source();
         self.flush_receiver_restart_history();
-        self.send_queue.retire_subscription();
         self.clear_pending_padding();
         self.primary_padding_paused = false;
         self.primary_boundary = None;
@@ -4416,6 +4428,46 @@ mod test {
                 _ => assert_eq!(selected, [65535, 65537]),
             }
         }
+    }
+
+    #[test]
+    fn retired_video_cannot_acknowledge_a_replacement_playout_delay() {
+        let now = Instant::now();
+        let mut exts = ExtensionMap::empty();
+        exts.set(2, Extension::PlayoutDelay);
+        let codecs = CodecConfig::new_with_defaults();
+        let mut stream = StreamTx::new(
+            42.into(), None, MidRid(Mid::from("vid"), None), false, 1200,
+        );
+        let queue = |stream: &mut StreamTx, seq: u64, min: u64| {
+            stream.write_rtp(
+                RtpWrite::new(96.into(), seq.into(), 90000, now, vec![0x10; 100])
+                    .ext_vals(ExtensionValues {
+                        play_delay_min: Some(MediaTime::from_millis(min)),
+                        play_delay_max: Some(MediaTime::from_millis(500)),
+                        ..Default::default()
+                    }),
+            );
+            stream.send_queue.handle_timeout(now);
+        };
+        let send = |stream: &mut StreamTx| {
+            let mut buf = vec![];
+            stream.poll_packet(now, &exts, None, codecs.params(), &mut buf).unwrap();
+            RtpHeader::parse(&buf, &exts).unwrap().ext_vals.play_delay_min
+        };
+        stream.set_adaptive_playout((100, 500), false);
+        // An early jitter sample raised the old minimum before enqueue.
+        stream.playout.as_mut().unwrap().report(6, 1800, now);
+        queue(&mut stream, 7, 100);
+        stream.retire_subscription();
+        stream.set_adaptive_playout((200, 500), false);
+        queue(&mut stream, 8, 200);
+        assert_eq!(send(&mut stream), Some(MediaTime::from_millis(180)));
+        stream.playout.as_mut().unwrap().report(7, 1800, now);
+        assert_eq!(send(&mut stream), Some(MediaTime::from_millis(200)));
+        stream.playout.as_mut().unwrap().report(8, 1800, now);
+        queue(&mut stream, 9, 200);
+        assert_eq!(send(&mut stream), None);
     }
 
     #[test]

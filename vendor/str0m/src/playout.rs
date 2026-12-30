@@ -42,12 +42,17 @@ impl Playout {
     }
 
     pub(crate) fn extension(&mut self, seq: u16, now: Instant) -> Option<(u32, u32)> {
-        if self.acked {
-            return None;
-        }
+        let delay = self.pending_delay()?;
         if self.first_seq.is_none() {
             self.first_seq = Some(seq);
             self.sent_at = Some(now);
+        }
+        Some(delay)
+    }
+
+    pub(crate) fn pending_delay(&self) -> Option<(u32, u32)> {
+        if self.acked {
+            return None;
         }
         // Go narrows currentDelay in createExtDataLocked before the RTP
         // extension clamps it. Keep the full value for subsequent jitter updates.
