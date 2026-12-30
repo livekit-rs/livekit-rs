@@ -153,9 +153,6 @@ impl Bridge {
                 let Some(context) = self.queue.pop_front() else {
                     break;
                 };
-                if self.closed.contains(&context.room_sid) {
-                    continue;
-                }
                 let registry = self.registry.clone();
                 let tokens = self.tokens.clone();
                 let id = context.job.id.clone();
@@ -183,7 +180,7 @@ impl Bridge {
              _=self.shutdown.changed()=>{break;},
              event=self.runtime.recv(),if runtime_open&&self.queue.len()<self.launch_queue_limit&&self.discoveries.len()<50=>match event {Some(event)=>self.runtime_event(event),None=>runtime_open=false},
              event=self.workers.recv(),if workers_open=>match event {Some(event)=>self.worker_event(event),None=>workers_open=false},
-             discovered=self.discovered.recv(),if self.queue.len()<self.launch_queue_limit&&(!self.discoveries.is_empty()||!self.discovered.is_empty())=>if let Some(context)=discovered&& !self.closed.contains(&context.room_sid){self.queue.push_back(context);},
+             discovered=self.discovered.recv(),if self.queue.len()<self.launch_queue_limit&&(!self.discoveries.is_empty()||!self.discovered.is_empty())=>if let Some(context)=discovered{self.queue.push_back(context);},
              _=self.discoveries.join_next(),if !self.discoveries.is_empty()=>{},
              done=self.tasks.join_next_with_id(),if !self.tasks.is_empty()=>{match done {
                 Some(Ok((task,(id,result))))=>{self.task_jobs.remove(&task);match result {
@@ -359,7 +356,10 @@ impl Bridge {
             }
             AgentWorkEvent::RoomClosed { room_sid, .. } => {
                 self.closed.insert(room_sid.clone());
-                self.queue.retain(|c| c.room_sid != room_sid);
+                // Go submits LaunchJob on a background context. Already accepted
+                // launches own their queued and discovered namespaces through
+                // assignment. Only new Launch events are rejected on close.
+                // A late result still commits against the original room SID.
                 let ids = self
                     .owned
                     .iter()

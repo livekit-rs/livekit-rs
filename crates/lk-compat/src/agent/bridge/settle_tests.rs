@@ -72,6 +72,14 @@ fn launch_event(
 
 /// A ready room worker for `agent_name`, so the non-cluster fan-out finds a group.
 fn register_worker(bridge: &mut Bridge, worker_id: &str, agent_name: &str) {
+    drop(worker_outbox(bridge, worker_id, agent_name));
+}
+
+fn worker_outbox(
+    bridge: &mut Bridge,
+    worker_id: &str,
+    agent_name: &str,
+) -> mpsc::Receiver<Outbound> {
     let registration = Registration::from_request(
         worker_id.into(),
         17,
@@ -81,8 +89,61 @@ fn register_worker(bridge: &mut Bridge, worker_id: &str, agent_name: &str) {
         },
     )
     .unwrap();
-    let (tx, _rx) = mpsc::channel::<Outbound>(4);
+    let (tx, rx) = mpsc::channel::<Outbound>(4);
     bridge.registry.register(registration, tx).unwrap();
+    rx
+}
+
+#[tokio::test]
+async fn room_close_drains_queued_and_discovered_jobs_of_accepted_launches() {
+    let (state, net) = crate::test_support::state().await;
+    let mut bridge = harness(&state);
+    let mut outbox = worker_outbox(&mut bridge, "AW_queue", "queued-agent");
+    let key = RoomKey::new(ProjectId::local(), "close-before-dequeue");
+    let room = state
+        .manager
+        .create_room(key.clone(), Default::default())
+        .await
+        .unwrap();
+    for id in [1, 2] {
+        bridge.runtime_event(launch_event(
+            &key,
+            &room,
+            dispatch("AD_queue", "queued-agent"),
+            id,
+        ));
+    }
+    // One job awaits local capacity, another is in the discovery channel.
+    let mut expected: std::collections::HashSet<_> =
+        bridge.queue.iter().map(|job| job.job.id.clone()).collect();
+    assert_eq!(expected.len(), 2);
+    let discovered = bridge.queue.pop_back().unwrap();
+    bridge.discovered_tx.send(discovered).await.unwrap();
+    bridge.runtime_event(AgentWorkEvent::RoomClosed {
+        key,
+        room_sid: room.sid.clone(),
+    });
+    let (stop, stopped) = watch::channel(false);
+    bridge.shutdown = stopped;
+    let task = tokio::spawn(bridge.run());
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), outbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(pb::server_message::Message::Availability(offer)) = frame.message.message else {
+            panic!("expected worker availability request")
+        };
+        let job = offer.job.unwrap();
+        assert!(expected.remove(&job.id));
+        assert_eq!(job.room.unwrap().sid, room.sid.0);
+        frame.written.send(Ok(())).unwrap();
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    state.agents.shutdown().await;
+    state.manager.close_all().await;
+    net.shutdown();
 }
 
 /// No-match: the agent has no worker group, so the launch produces no job at all.
