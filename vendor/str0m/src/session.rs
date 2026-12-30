@@ -1111,13 +1111,18 @@ impl Session {
         self.media_bytes_rx += rx_bytes as u64;
 
         let payload: Arc<[u8]> = Arc::from(&wire[header.header_len..]);
-        let mut packet = stream.handle_rtp(now, header, payload, seq_no, receipt.time, rx_bytes);
+        // Keep wire statistics for rejected layers, but exclude them from
+        // the cumulative counter sampled by the SFU activity tracker.
+        let supported = !self.video_packet_events
+            || supported_sfu_layer(params.spec().codec, &payload);
+        let mut packet = stream.handle_rtp(
+            now, header, payload, seq_no, receipt.time, rx_bytes, supported,
+        );
         if receipt.is_new_packet {
             stream.observe_source_packet(now, &packet);
         }
         let rid = stream.rid();
         let codec = params.spec().codec;
-        let supported = !self.video_packet_events || supported_sfu_layer(codec, &packet.payload);
         if !supported {
             packet.payload = Arc::from([]);
         }
@@ -1676,7 +1681,13 @@ impl Session {
         // only the trimmed payload bytes out of the SRTP scratch buffer.
         let payload: Arc<[u8]> = Arc::from(data);
 
-        let mut packet = stream.handle_rtp(now, header, payload, seq_no, receipt.time, rx_bytes);
+        // Keep wire statistics for rejected layers, but exclude them from
+        // the cumulative counter sampled by the SFU activity tracker.
+        let supported = !self.video_packet_events
+            || supported_sfu_layer(packet_params.spec().codec, &payload);
+        let mut packet = stream.handle_rtp(
+            now, header, payload, seq_no, receipt.time, rx_bytes, supported,
+        );
         if receipt.is_new_packet {
             stream.observe_source_packet(now, &packet);
         }
@@ -1701,8 +1712,6 @@ impl Session {
 
         // Retain reception statistics and FlexFEC input even when the SFU
         // cannot forward the layer. RTX has already been unwrapped here.
-        let supported = !self.video_packet_events
-            || supported_sfu_layer(packet_params.spec().codec, &packet.payload);
         if supported
             && receipt.is_new_packet
             && observes_packet(

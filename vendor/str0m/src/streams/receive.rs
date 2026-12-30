@@ -693,7 +693,7 @@ impl StreamRx {
         self.pending_request_remb = Some(bitrate);
     }
 
-    /// Received packets with media payload (padding-only packets excluded),
+    /// Received packets with media payload (excluding padding and rejected SFU layers),
     /// counted on arrival whether or not the frame they belong to is complete.
     pub fn media_packets_received(&self) -> u64 {
         self.stats.media_packets
@@ -1158,6 +1158,7 @@ impl StreamRx {
         seq_no: SeqNo,
         time: MediaTime,
         wire_payload_len: usize,
+        supported_layer: bool,
     ) -> RtpPacket {
         let packet = self.make_rtp_packet(now, header, payload, seq_no, time);
 
@@ -1167,7 +1168,9 @@ impl StreamRx {
         self.stats.packets += 1;
         if !packet.payload.is_empty() {
             self.media_clock_ready = true;
-            self.stats.media_packets += 1;
+            if supported_layer {
+                self.stats.media_packets += 1;
+            }
         }
 
         packet
@@ -1766,6 +1769,7 @@ mod tests {
                     seq.into(),
                     MediaTime::new(seq, Frequency::NINETY_KHZ),
                     data.len(),
+                    true,
                 );
                 assert!(packet.last_sender_info.is_none());
                 if data.is_empty() {

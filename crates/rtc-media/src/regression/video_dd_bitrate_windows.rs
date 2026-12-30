@@ -21,6 +21,7 @@ enum ReportProfile {
     PartialVp9Key,
     UnassembledVp8,
     AssembledVp8,
+    InvalidHevc,
     H26x { codec: Codec, complete: bool },
     MissingDd,
     MissingAv1Dd,
@@ -38,7 +39,8 @@ fn report_after(
     profile: ReportProfile,
 ) -> [Option<Duration>; 3] {
     let layered = profile == ReportProfile::LayeredVp9;
-    let h26x = matches!(profile, ReportProfile::H26x { .. });
+    let invalid_hevc = profile == ReportProfile::InvalidHevc;
+    let h26x = invalid_hevc || matches!(profile, ReportProfile::H26x { .. });
     let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::PartialVp9Key | ReportProfile::UnassembledVp8);
     let assembled = h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
     let late_av1 = profile == ReportProfile::LateAv1Dd;
@@ -48,6 +50,7 @@ fn report_after(
     let vp8 = matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd
         | ReportProfile::UnassembledVp8 | ReportProfile::AssembledVp8);
     let selected = match profile {
+        ReportProfile::InvalidHevc => Codec::H265,
         ReportProfile::H26x { codec, .. } => codec,
         ReportProfile::SparseAv1 => Codec::Av1,
         _ if missing_av1 => Codec::Av1,
@@ -95,6 +98,7 @@ fn report_after(
                     rtc_core::model::VideoQuality::Medium,
                 ]
                 .into_iter()
+                .take(if invalid_hevc { 1 } else { 2 })
                 .enumerate()
                 .map(|(i, quality)| rtc_core::model::VideoLayer {
                     quality,
@@ -373,6 +377,11 @@ fn report_after(
                     _ => vec![0x04],
                 };
                 end_payload.resize(90, 0);
+                if invalid_hevc {
+                    // TID+1 of five exceeds the four supported temporal layers.
+                    start_payload[1] = 5;
+                    end_payload[1] = 5;
+                }
                 writer.write_rtp(RtpWrite::new(pt, 1.into(), 3000, now, start_payload));
                 if !unassembled {
                     writer.write_rtp(
@@ -467,6 +476,16 @@ fn report_after(
             }
         }
         let up = engine.ups.get(ui).unwrap();
+        if invalid_hevc && tick == 400 {
+            engine.poll_stream_trackers(now);
+            let up = engine.ups.get(ui).unwrap();
+            drop(deliver);
+            assert_eq!(wire_packets.len(), 2);
+            assert!(up.packet_tracking_eligible());
+            assert!(!up.layer_available(0, now));
+            assert_eq!(up.next_bitrate_report(), None);
+            return first_bitrate;
+        }
         if unassembled && up.bitrates()[0] > 0 {
             unassembled_bitrate = Some(up.bitrates()[0]);
             break;
@@ -985,4 +1004,15 @@ fn h26x_fragment_costs_use_rtp_before_reassembly() {
             );
         }
     }
+}
+
+#[test]
+fn invalid_hevc_temporal_layer_cannot_activate_a_polled_tracker() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)); 3];
+    assert_eq!(
+        report_after(engine, TrackSource::Camera, now, ReportProfile::InvalidHevc),
+        [None; 3],
+    );
 }
