@@ -2485,26 +2485,36 @@ impl MediaEngine {
                 }
             }
         }
+        // Trackers with their own report clocks already posted their
+        // layer changes in bitrate_report_timers. Only legacy shared
+        // windows can generate a new availability event at this point.
+        let mut changed = HashMap::new();
         for (_, u) in self.ups.iter_mut() {
-            u.roll_bitrate_window(now);
+            if u.roll_bitrate_window(now) {
+                for &di in &u.subscribers {
+                    if let Some(tid) = self.downs.get(di).and_then(|d| d.transport) {
+                        changed.entry(tid).or_insert_with(Vec::new).push(di);
+                    }
+                }
+            }
         }
-        let passes: Vec<_> = self
-            .transports
-            .values()
+        let tids: Vec<_> = self.transports.values()
             .filter(|t| t.sends_media() && t.usable())
-            .map(|t| {
-                // Statistics alone are not a congestion or layer change.
-                // Keep probe gains until a real allocation event arrives.
-                let pass = if t.needs_cooperative_allocation() {
-                    AllocationPass::Retain
-                } else {
-                    AllocationPass::Rebuild
-                };
-                (t.id(), pass)
-            })
+            .map(|t| t.id())
             .collect();
-        for (tid, pass) in passes {
-            self.update_transport_allocation(tid, now, pass);
+        for tid in tids {
+            if let Some(tracks) = changed.get(&tid) {
+                self.allocate_changed_tracks(tid, tracks, now, false);
+            } else {
+                // A rate change updates live usage, not lastAllocation.
+                // Explicit capacity overrides still enforce their budget.
+                let pass = if self.transports[&tid].bw_override_bps > 0 {
+                    AllocationPass::Rebuild
+                } else {
+                    AllocationPass::Retain
+                };
+                self.update_transport_allocation(tid, now, pass);
+            }
         }
     }
 

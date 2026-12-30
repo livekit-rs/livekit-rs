@@ -5356,6 +5356,24 @@ fn allocation_refresh_keeps_temporal_deficit_when_top_sample_disappears() {
 }
 
 #[test]
+fn stable_statistics_reprice_without_replacing_the_committed_request() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let ui = e.downs.get(di).unwrap().up;
+    e.ups.get_mut(ui).unwrap().configure_bitrate_reports(Default::default());
+    for (second, bytes) in [(0, 25_000), (1, 50_000)] {
+        let start = now + Duration::from_secs(second);
+        let end = start + Duration::from_secs(1);
+        e.ups.get_mut(ui).unwrap().record_bitrate_bytes(0, 0, bytes, start);
+        e.bitrate_report_timers(end);
+        assert_eq!(e.downs.get(di).unwrap().last_requested_bps, 200_000);
+        e.periodic_tick(end);
+        assert_eq!(e.downs.get(di).unwrap().last_requested_bps, 200_000);
+        assert_eq!(e.transports[&tid].allocated_bps, bytes as u64 * 8);
+    }
+}
+
+#[test]
 fn bitrate_feedback_reprices_the_live_target_between_allocations() {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);

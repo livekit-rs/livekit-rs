@@ -1737,26 +1737,32 @@ impl UpTrack {
     }
 
     /// Close the legacy shared bitrate window for audio and SVC without DD.
-    pub(crate) fn roll_bitrate_window(&mut self, now: Instant) {
+    pub(crate) fn roll_bitrate_window(&mut self, now: Instant) -> bool {
         if self.configured_bitrate_intervals().is_some() {
-            return;
+            return false;
         }
         let elapsed = now
             .saturating_duration_since(self.window_start)
             .as_secs_f64();
         if elapsed < 0.5 {
-            return;
+            return false;
         }
+        let previous = self.max_seen_temporal;
+        let mut availability_changed = false;
         for s in &mut self.stats {
+            let old = s.bitrate_bps_t;
             s.bitrate_bps = (s.window_bytes as f64 * 8.0 / elapsed) as u64;
             s.bitrate_bps_t = std::mem::take(&mut s.window_bytes_t)
                 .map(|bytes| (bytes as f64 * 8.0 / elapsed) as u64);
+            // As in StreamTracker, only crossing zero changes availability.
+            availability_changed |= old.map(|bps| bps != 0) != s.bitrate_bps_t.map(|bps| bps != 0);
             s.window_bytes = 0;
         }
         self.window_start = now;
         self.cost_completed_at = [Some(now); 3];
         self.observe_temporal_ceiling(now);
         self.update_layer_quality(now);
+        self.kind == TrackKind::Video && (availability_changed || previous != self.max_seen_temporal)
     }
 
     // StreamTrackerManager.updateMaxTemporalLayerSeen uses measured cells,
@@ -2737,6 +2743,21 @@ mod svc_tests {
         assert_eq!(up.svc_published, Some(2));
         up.reset_cost_measurements(now);
         assert_eq!(up.svc_published, None);
+    }
+
+    #[test]
+    fn shared_bitrate_window_only_signals_availability_changes() {
+        let now = Instant::now();
+        let mut up = track(now);
+        for (i, (bytes, changed)) in [(25_000, true), (50_000, false), (0, true), (25_000, true)]
+            .into_iter().enumerate()
+        {
+            let start = now + Duration::from_secs(i as u64);
+            if bytes > 0 {
+                up.on_frame(0, None, 0, bytes, start);
+            }
+            assert_eq!(up.roll_bitrate_window(start + Duration::from_secs(1)), changed);
+        }
     }
 
     #[test]
