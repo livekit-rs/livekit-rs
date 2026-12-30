@@ -747,6 +747,22 @@ fn update_receiver_metadata(track: &mut TrackInfo, mime_type: &str, layers: &[Vi
         changed = true;
     }
     if let Some(codec) = track.codecs.get_mut(codec_index) {
+        // Go MaybeSetSimulcast latches once the primary receiver has two
+        // upstream tracks. Legacy AddTrack may declare only common layers.
+        if !track.simulcast
+            && track.kind == TrackKind::Video
+            && codec_index == 0
+            && codec.layer_mode != VideoLayerMode::MultipleSpatialLayersPerStream
+            && let Some(first) = layers.iter().find(|layer| layer.ssrc != 0)
+            && layers.iter().any(|layer| {
+                layer.ssrc != 0
+                    && layer.ssrc != first.ssrc
+                    && layer.spatial_layer != first.spatial_layer
+            })
+        {
+            track.simulcast = true;
+            changed = true;
+        }
         if !mime_type.is_empty() && codec.mime_type != mime_type {
             codec.mime_type = mime_type.to_owned();
             changed = true;

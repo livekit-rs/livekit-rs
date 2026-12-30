@@ -395,6 +395,42 @@ fn add_track_legacy_ack_does_not_infer_simulcast_from_common_layers() {
     assert_eq!(tracks[0].layers.len(), 2);
     assert_eq!(tracks[0].codecs[0].layers, tracks[0].layers);
     assert!(!tracks[0].simulcast);
+
+    let transport = room.participants[&publisher.sid].publish_transport();
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(RemoteMedia {
+            receiver_ssrc: None,
+            registration: crate::media_api::PublicationRegistration::Pending,
+            participant: publisher.sid.clone(),
+            transport,
+            mid: "0".into(),
+            kind: TrackKind::Video,
+            msid_track_id: "video".into(),
+            rids: vec!["q".into(), "f".into()],
+            mime_type: "video/VP8".into(),
+        }),
+        now,
+    );
+    let sid = &tracks[0].sid;
+    let mut layers = room.participants[&publisher.sid].deferred_publications[0]
+        .info
+        .layers
+        .clone();
+    layers[0].ssrc = 101;
+    layers[0].repair_ssrc = 102;
+    for (ssrc, expected) in [(0, false), (101, false), (202, true), (0, true)] {
+        layers[1].ssrc = ssrc;
+        room.handle_media_event(
+            MediaEvent::TrackMediaStarted {
+                track_sid: sid.clone(),
+                mime_type: "video/VP8".into(),
+                layers: layers.clone(),
+            },
+            now,
+        );
+        let info = room.participants[&publisher.sid].published(sid).unwrap();
+        assert_eq!(info.simulcast, expected, "second layer SSRC {ssrc}");
+    }
 }
 
 fn assert_publication_codec_layer_source(codec: &str, matching: Option<bool>) {
