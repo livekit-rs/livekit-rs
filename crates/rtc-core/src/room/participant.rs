@@ -259,8 +259,6 @@ pub(crate) struct Participant {
     /// Primary transport has connected at least once (participant reached ACTIVE).
     pub ever_active: bool,
     pub active_at: Option<Instant>,
-    /// Any transport connected at least once (ICE established).
-    pub ice_connected_once: bool,
     /// Effective WARP bit resolved once at join from the server policy and this
     /// session's one-shot mode, mirroring upstream
     /// `enableWarp := !useOneShotSignallingMode && config.RTC.EnableWarp`. Labels

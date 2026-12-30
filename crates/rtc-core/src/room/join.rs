@@ -205,7 +205,6 @@ impl Room {
             joining_replay_in_progress: false,
             ever_active: false,
             active_at: None,
-            ice_connected_once: false,
             rtc_warp: self.policy.enable_warp && !params.capabilities.one_shot,
             session_started_at,
             connected_at: now,
@@ -616,7 +615,7 @@ impl Room {
             }
             p.signal_connected = false;
             p.signal_closed_at = Some(now);
-            !p.ice_connected_once
+            !p.fallback.has_ice_connection_history()
         };
         if close_now {
             self.remove_participant(sid, DisconnectReason::SignalClose, false, now);
@@ -703,7 +702,7 @@ impl Room {
             // A session that connected ICE records neither outcome (`p.HasICEConnected()`
             // returns before the branch), and the member is out of the map by the end of
             // this function, so a repeat close cannot emit a second child.
-            if !p.ice_connected_once {
+            if !p.fallback.has_ice_connection_history() {
                 if state_canceled {
                     self.lifecycle.participant_rtc_canceled += 1;
                     *self

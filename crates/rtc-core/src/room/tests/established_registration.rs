@@ -164,3 +164,44 @@ fn late_sibling_connection_cannot_cancel_failure_cleanup_but_resume_can() {
         assert_eq!(room.participants.contains_key(&joined.sid), resume);
     }
 }
+
+#[test]
+fn signal_close_uses_ice_history_remaining_after_restart() {
+    use crate::transport_fallback::IceConnection;
+    for (single, reset_publisher, reset_subscriber) in [
+        (false, true, true),
+        (false, true, false),
+        (false, false, true),
+        (true, true, false),
+        (true, false, false),
+    ] {
+        let (mut room, now) = room();
+        let joined = room.join(params("reset", 16, single), now).unwrap();
+        let transports = room.participants[&joined.sid].transports.clone();
+        for (transport, role) in transports {
+            let reset = match role {
+                PcRole::Publisher | PcRole::Single => reset_publisher,
+                PcRole::Subscriber => reset_subscriber,
+            };
+            for (connection, first_connected) in [
+                (IceConnection::Udp, Some(now)),
+                (IceConnection::Unknown, (!reset).then_some(now)),
+            ] {
+                room.handle_media_event(
+                    MediaEvent::IcePath {
+                        transport,
+                        connection,
+                        first_connected,
+                    },
+                    now,
+                );
+            }
+        }
+        room.signal_closed(&joined.sid, joined.generation, now);
+        assert_eq!(
+            room.participants.contains_key(&joined.sid),
+            !reset_publisher || (!single && !reset_subscriber),
+            "single={single}, reset publisher={reset_publisher}, subscriber={reset_subscriber}"
+        );
+    }
+}

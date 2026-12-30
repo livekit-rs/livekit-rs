@@ -195,6 +195,19 @@ impl TransportFallback {
     ) {
         self.paths.insert(transport, (connection, first_connected));
     }
+    /// Engines that only emit a connected event still establish ICE. Keep
+    /// the earlier ICE timestamp when the selected path was already reported.
+    pub(crate) fn connected(&mut self, transport: TransportId, now: Instant) {
+        let (_, first) = self.paths.entry(transport).or_default();
+        first.get_or_insert(now);
+    }
+
+    /// Go ICEHasEverConnected uses each PC's iceFirstConnectedAt, which
+    /// resetShortConn clears independently on a failure-driven ICE restart.
+    pub(crate) fn has_ice_connection_history(&self) -> bool {
+        self.paths.values().any(|(_, first)| first.is_some())
+    }
+
     fn fresh(&self, now: Instant) -> bool {
         now.checked_duration_since(self.last_signal)
             .is_some_and(|d| d < Duration::from_secs(15))

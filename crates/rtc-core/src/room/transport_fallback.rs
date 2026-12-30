@@ -47,9 +47,6 @@ impl Room {
             .values_mut()
             .find(|p| p.has_transport(transport) && !p.is_disconnected())
         {
-            // Go's HandleSignalSourceClose keeps the participant if either
-            // ICE transport ever connected, even before DTLS completes.
-            p.ice_connected_once |= first_connected.is_some();
             p.fallback.path(transport, connection, first_connected);
         }
     }

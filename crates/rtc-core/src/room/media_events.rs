@@ -675,7 +675,7 @@ impl Room {
                     }
                 }
             }
-            p.ice_connected_once = true;
+            p.fallback.connected(transport, now);
             // A late connection (including the other PC) is not a resume.
             // Keep the first failure deadline until the ICE restart in join.rs.
             if transport != p.primary || p.ever_active {
