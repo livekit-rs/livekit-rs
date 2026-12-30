@@ -43,7 +43,6 @@ impl Room {
         reason: &'static str,
     ) {
         if let Some(p) = self.participants.get_mut(sid)
-            && !p.capabilities.one_shot
             && let Some(sub) = p.subscriptions.get_mut(track)
             && sub.desired_since.is_some_and(|start| {
                 now.saturating_duration_since(start) > error_supervision::SUBSCRIPTION_WAIT
@@ -356,9 +355,8 @@ impl Room {
                 participant.subscriptions.remove(&track);
                 participant.track_settings.remove(&track);
             }
-            if participant.capabilities.one_shot {
-                continue;
-            }
+            // One-shot admission rejects missing tracks before storing intent.
+            // Once admitted, Go's periodic worker retries receiver setup too.
             for (track, sub) in &participant.subscriptions {
                 if !sub.requested && sub.desired_since.is_some() {
                     retry.push((sid.clone(), track.clone()));
@@ -805,15 +803,9 @@ impl Room {
         desired_since: Option<Instant>,
         now: Instant,
     ) {
-        let interactive = self
-            .participants
-            .get(sid)
-            .is_some_and(|p| !p.capabilities.one_shot);
-        if interactive
-            && desired_since.is_some_and(|start| {
-                now.saturating_duration_since(start) > Duration::from_secs(60)
-            })
-        {
+        if desired_since.is_some_and(|start| {
+            now.saturating_duration_since(start) > Duration::from_secs(60)
+        }) {
             // The resolver reports a terminal missing-source failure. Go
             // eventSent is set before retirement, so this is not a cancel.
             if let Some(sub) = self
@@ -845,7 +837,6 @@ impl Room {
         // Retry on the normal reconcile tick without restarting the missing timer.
         if error == SubscriptionError::TrackNotFound
             && let Some(p) = self.participants.get_mut(subscriber)
-            && !p.capabilities.one_shot
         {
             let Some(sub) = p.subscriptions.get_mut(track_sid) else {
                 return;
@@ -858,7 +849,18 @@ impl Room {
             sub.requested = false;
             sub.pace_delays = None;
             let start = sub.desired_since;
-            self.missing_subscription_source(subscriber, track_sid, start, now);
+            // The media worker looks up an upstream receiver, not the room
+            // publication. Only a missing publication starts terminal cleanup.
+            if self.media_publisher(track_sid).is_some() {
+                self.record_subscription_wait(
+                    subscriber,
+                    track_sid,
+                    now,
+                    "cannot subscribe without a receiver in place",
+                );
+            } else {
+                self.missing_subscription_source(subscriber, track_sid, start, now);
+            }
             return;
         }
         // FailTrackBind is a nonfatal, terminal outcome for this intent.

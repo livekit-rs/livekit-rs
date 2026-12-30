@@ -3654,43 +3654,59 @@ fn unpublish_retires_observed_subscriptions_but_keeps_settings_only() {
 }
 
 #[test]
-fn subscription_media_lookup_retries_until_recovery_or_missing_timeout() {
-    for recover in [true, false] {
+fn subscription_missing_publication_still_expires_once_after_sixty_seconds() {
+    let (mut room, now) = room();
+    let sid = room.join(params("viewer", 17, true), now).unwrap().sid;
+    let track = TrackSid::from("TR_missing");
+    room.subscribe(&sid, &track, now);
+    room.take_effects();
+    for seconds in [60, 63, 66] {
+        room.reconcile_missing_subscriptions(now + Duration::from_secs(seconds));
+        let effects = room.take_effects();
+        let errors = signals_to(&effects, &sid)
+            .iter()
+            .filter(|event| matches!(event, SignalEvent::SubscriptionResponse {
+                track_sid, error: SubscriptionError::TrackNotFound,
+            } if track_sid == &track))
+            .count();
+        assert_eq!(errors, usize::from(seconds == 63));
+    }
+    assert!(!room.participants[&sid].subscriptions.contains_key(&track));
+    assert_eq!(room.lifecycle_counters().track_subscribe_cancels, 0);
+}
+
+#[test]
+fn subscription_media_lookup_preserves_live_publications_until_receiver_recovers() {
+    for one_shot in [true, false] {
         let (mut room, now) = room();
         let owner = room.join(params("owner", 17, true), now).unwrap();
         let transport = room.participants[&owner.sid].primary;
         let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
         let mut join = params("viewer", 17, true);
         join.auto_subscribe = false;
+        join.capabilities.one_shot = one_shot;
         let sid = room.join(join, now).unwrap().sid;
         room.subscribe(&sid, &track, now);
         let attempts = room.lifecycle_counters().track_subscribe_attempts;
-        for seconds in [0, 60] {
+        for seconds in [0, 60, 63] {
             let at = now + Duration::from_secs(seconds);
             room.take_effects();
             room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at);
             assert!(room.take_effects().is_empty());
             let sub = &room.participants[&sid].subscriptions[&track];
-            assert!(sub.desired && !sub.requested && !sub.event_reported);
+            assert!(sub.desired && !sub.requested);
             room.reconcile_missing_subscriptions(at + Duration::from_secs(3));
             assert!(room.participants[&sid].subscriptions[&track].requested);
         }
-        if recover {
-            room.subscription_bound(&sid, &track, now);
-            assert!(room.participants[&sid].subscriptions[&track].bound);
-        } else {
-            let at = now + Duration::from_secs(63);
-            room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at);
-            assert!(!room.participants[&sid].subscriptions.contains_key(&track));
-            room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at);
-            let counters = room.lifecycle_counters();
-            assert_eq!(counters.track_subscribe_cancels, 0);
-            assert_eq!(
-                counters.subscribe_failures.get(&("track cannot be found", true)),
-                Some(&1)
-            );
-        }
-        assert_eq!(room.lifecycle_counters().track_subscribe_attempts, attempts);
+        let counters = room.lifecycle_counters();
+        assert_eq!(counters.track_subscribe_attempts, attempts);
+        assert_eq!(
+            counters.subscribe_failures.get(&("cannot subscribe without a receiver in place", true)),
+            Some(&1)
+        );
+        room.subscription_bound(&sid, &track, now + Duration::from_secs(67));
+        assert!(room.participants[&sid].subscriptions[&track].bound);
+        assert_eq!(room.lifecycle_counters().track_subscribe_attempts, attempts + 1);
     }
 }
 
@@ -5008,10 +5024,9 @@ fn subscription_permission_grant_restarts_media_lookup_deadline_once() {
         let at = grant + Duration::from_secs(seconds);
         assert!(room.participants[&sid].subscriptions[&track].requested);
         room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at);
-        assert_eq!(
-            room.participants[&sid].subscriptions.contains_key(&track),
-            seconds <= 60
-        );
+        let sub = &room.participants[&sid].subscriptions[&track];
+        assert_eq!(sub.desired_since, Some(grant));
+        assert_eq!(sub.outcome_recorded, seconds > 15);
         room.resolve_subscription(&sid, &track, at);
     }
 }
