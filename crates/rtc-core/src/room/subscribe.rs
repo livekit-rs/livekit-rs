@@ -338,8 +338,9 @@ impl Room {
                 }
                 !sub.missing_expired(can_subscribe, now)
             });
-            if participant.data_subscriptions.len() != before {
-                expired_data.push(sid.clone());
+            let removed = before - participant.data_subscriptions.len();
+            if removed > 0 {
+                expired_data.push((sid.clone(), removed));
             }
             let expired: Vec<_> = participant
                 .subscriptions
@@ -365,8 +366,12 @@ impl Room {
                 }
             }
         }
-        for sid in expired_data {
-            self.send_data_handles(&sid);
+        // Go emits a handle snapshot for every cleaned-up subscription.
+        // Expired entries have no live handle, so the snapshots are identical.
+        for (sid, removed) in expired_data {
+            for _ in 0..removed {
+                self.send_data_handles(&sid);
+            }
         }
         for (sid, track) in retry {
             // Resolver preserves source order: CanSubscribe before track existence,

@@ -4569,6 +4569,27 @@ fn data_track_batch_announces_each_new_handle() {
         );
         assert_eq!(handle_counts(&mut room), expected);
     }
+    // Each missing source cleans up independently, preserving both live routes.
+    let missing = ["DTR_missing_a", "DTR_missing_b"]
+        .into_iter()
+        .map(|id| DataTrackSubscriptionUpdate {
+            track_sid: TrackSid::from(id),
+            subscribe: true,
+            target_fps: None,
+        })
+        .collect();
+    room.handle_request(
+        &sub.sid,
+        sub.generation,
+        SessionRequest::DataSubscription(missing),
+        now,
+    );
+    room.reconcile_missing_subscriptions(now + Duration::from_secs(60));
+    assert!(handle_counts(&mut room).is_empty());
+    let now = now + Duration::from_secs(63);
+    room.reconcile_missing_subscriptions(now);
+    assert_eq!(handle_counts(&mut room), vec![2, 2]);
+
     let info = &room.participants[&sub.sid].info;
     let identity = info.identity.clone();
     let mut permission = info.permission.clone();
