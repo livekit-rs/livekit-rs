@@ -698,6 +698,21 @@ mod tests {
             })
         );
         assert_eq!(services.rpc.pending_count(), 0);
+        let late_ack = pb::data_packet::Value::RpcAck(pb::RpcAck {
+            request_id: "request".into(),
+        });
+        assert!(matches!(
+            inbound(&services, &wrong, late_ack.clone()),
+            DataVerdict::Forward { .. }
+        ));
+        assert_eq!(
+            inbound(&services, &sid, late_ack.clone()),
+            DataVerdict::Consumed
+        );
+        assert!(matches!(
+            inbound(&services, &sid, late_ack),
+            DataVerdict::Forward { .. }
+        ));
     }
 
     #[test]

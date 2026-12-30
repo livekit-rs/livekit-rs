@@ -183,7 +183,15 @@ struct Pending {
 /// Pending server-initiated RPCs, keyed by request id.
 #[derive(Default)]
 pub struct RpcRegistry {
-    pending: Mutex<HashMap<String, Pending>>,
+    pending: Mutex<RegistryState>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    calls: HashMap<String, Pending>,
+    // A response stops the ACK timer, but Go still consumes the first ACK.
+    // Retain only the sender and arrival time, never channels or payloads.
+    late_acks: HashMap<String, (ParticipantSid, std::time::Instant)>,
 }
 
 impl RpcRegistry {
@@ -193,21 +201,21 @@ impl RpcRegistry {
 
     /// Registers a pending server RPC.
     ///
-    /// `PerformRpc` calls this right after the request packet is handed to the
-    /// send path, mirroring upstream's ordering of `rpcPendingAcks`/
-    /// `rpcPendingResponses` registration after `SendDataMessage`.
+    /// Register before sending so a fast ACK or response can resolve the
+    /// call even while the send is still completing.
     pub fn register(
         &self,
         id: &str,
         participant: ParticipantSid,
     ) -> Option<(oneshot::Receiver<()>, oneshot::Receiver<RpcOutcome>)> {
         let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= MAX_PENDING {
+        if map.calls.len() >= MAX_PENDING {
             return None;
         }
         let (ack_tx, ack_rx) = oneshot::channel();
         let (resp_tx, resp_rx) = oneshot::channel();
-        map.insert(
+        map.late_acks.remove(id);
+        map.calls.insert(
             id.to_string(),
             Pending {
                 participant,
@@ -222,22 +230,33 @@ impl RpcRegistry {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .calls
             .remove(id);
     }
 
-    /// `handleIncomingRpcAck`: `true` if `request_id` is a pending server RPC sent
-    /// to `sender` (the packet is then consumed).
+    /// Consume only the first ACK from the targeted participant, even when
+    /// the response arrived before the ACK.
     pub fn handle_ack(&self, sender: &ParticipantSid, request_id: &str) -> bool {
         let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get_mut(request_id) {
-            Some(p) if &p.participant == sender => {
-                if let Some(tx) = p.ack.take() {
-                    let _ = tx.send(());
-                }
-                true
+        if let Some(p) = map.calls.get_mut(request_id) {
+            if &p.participant != sender {
+                return false;
             }
-            _ => false,
+            let Some(tx) = p.ack.take() else {
+                return false;
+            };
+            let _ = tx.send(());
+            return true;
         }
+        if map
+            .late_acks
+            .get(request_id)
+            .is_some_and(|(sid, _)| sid == sender)
+        {
+            map.late_acks.remove(request_id);
+            return true;
+        }
+        false
     }
 
     /// `handleIncomingRpcResponse`: resolves (and removes) the pending RPC.
@@ -249,13 +268,26 @@ impl RpcRegistry {
     ) -> bool {
         let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let matches = map
+            .calls
             .get(request_id)
             .is_some_and(|p| &p.participant == sender);
         if !matches {
             return false;
         }
-        if let Some(mut p) = map.remove(request_id) {
+        if let Some((id, mut p)) = map.calls.remove_entry(request_id) {
             if let Some(tx) = p.ack.take() {
+                // Bound replies with no subsequent ACK separately from live calls.
+                if map.late_acks.len() >= MAX_PENDING
+                    && let Some(oldest) = map
+                        .late_acks
+                        .iter()
+                        .min_by_key(|(_, (_, time))| *time)
+                        .map(|(id, _)| id.clone())
+                {
+                    map.late_acks.remove(&oldest);
+                }
+                map.late_acks
+                    .insert(id, (p.participant, std::time::Instant::now()));
                 let _ = tx.send(());
             }
             if let Some(tx) = p.response.take() {
@@ -265,16 +297,18 @@ impl RpcRegistry {
         true
     }
 
-    /// Fixed Participant.Close resolves real accepted RPCs with1503.
+    /// Participant.Close resolves pending RPCs with 1503 and forgets late ACKs.
     pub(crate) fn disconnect_participant(&self, participant: &ParticipantSid) {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        pending.late_acks.retain(|_, (sid, _)| sid != participant);
         let ids: Vec<_> = pending
+            .calls
             .iter()
             .filter(|(_, value)| &value.participant == participant)
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            if let Some(mut value) = pending.remove(&id) {
+            if let Some(mut value) = pending.calls.remove(&id) {
                 if let Some(ack) = value.ack.take() {
                     let _ = ack.send(());
                 }
@@ -287,7 +321,11 @@ impl RpcRegistry {
         }
     }
     pub fn pending_count(&self) -> usize {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .calls
+            .len()
     }
 }
 
@@ -716,6 +754,7 @@ mod tests {
         let (_a, _b) = r.register("id1", alice.clone()).unwrap();
         assert!(!r.handle_ack(&bob, "id1"));
         assert!(r.handle_ack(&alice, "id1"));
+        assert!(!r.handle_ack(&alice, "id1"));
         assert!(!r.handle_response(&alice, "other", RpcOutcome::Payload(String::new())));
         assert!(r.handle_response(&alice, "id1", RpcOutcome::Payload("x".into())));
         assert_eq!(r.pending_count(), 0);
