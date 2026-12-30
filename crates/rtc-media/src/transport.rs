@@ -964,7 +964,7 @@ impl Transport {
         if self.fec_send.is_empty() {
             return;
         }
-        let Some(media) = self.fec_send_offers.get(&mid).map(|d| d.media) else {
+        let Some(media) = self.fec_media(mid) else {
             return;
         };
         if let Some(flow) = self.fec_send.get_mut(&media) {
@@ -1042,7 +1042,13 @@ impl Transport {
         // The repair SSRC and PT can stay fixed while renegotiation changes
         // which extension bytes the encoder must zero before computing parity.
         // Preserve in-flight protection groups only for an identical mapping.
-        if self.fec_send.get(&media).is_some_and(|flow| flow.cfg() == &cfg) {
+        if let Some(flow) = self.fec_send.get_mut(&media).filter(|flow| flow.cfg() == &cfg) {
+            // Reuse the sequence space, but reconcile settings that may have
+            // changed while the sender was absent.
+            let changed = flow.set_protection(protection);
+            flow.set_measurement_layer(measurement_layer);
+            self.fec_alloc_due |= changed | flow.take_alloc_due();
+            self.sync_fec_send_pair(media);
             return Some(media);
         }
         // Go: `bindFEC` closes whatever the previous binding left first, so its sequence state is
@@ -1127,16 +1133,16 @@ impl Transport {
         self.rtc.watch_fec_reports(media.into(), false);
     }
 
-    /// The media SSRC currently protected for `mid`, following the offered declaration. A stream
-    /// whose sender is already gone is still closed under the key its flow was bound with.
-    pub(crate) fn fec_media(&mut self, mid: Mid) -> Option<u32> {
-        let decl = *self.fec_send_offers.get(&mid)?;
-        Some(
-            self.rtc
-                .direct_api()
-                .stream_tx_by_mid(mid, None)
-                .map_or(decl.media, |stream| *stream.ssrc()),
-        )
+    /// A MID can temporarily lose or replace its sender during renegotiation.
+    /// Only the negotiated sender may update this flow or reserve its overhead.
+    fn fec_media(&mut self, mid: Mid) -> Option<u32> {
+        let decl = self.fec_send_offers.get(&mid)?;
+        if self.fec_send_answered.get(&mid) != Some(&decl.pt) {
+            return None;
+        }
+        let mut api = self.rtc.direct_api();
+        let stream = api.stream_tx(&decl.media.into())?;
+        (stream.mid() == mid && stream.rid().is_none()).then_some(decl.media)
     }
 
     /// Apply one subscriber's protection request to its own flow, returning whether it changed.
@@ -1192,6 +1198,9 @@ impl Transport {
         let now = rtc_core::util::unix_ns();
         for report in &reports {
             let media = report.ssrc;
+            if self.fec_media(report.mid) != Some(*media) {
+                continue;
+            }
             let Some(flow) = self.fec_send.get_mut(&media) else {
                 continue;
             };

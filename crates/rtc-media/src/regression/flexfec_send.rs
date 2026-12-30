@@ -696,6 +696,12 @@ fn loopback(protect: bool) -> Loopback {
             if let Some(ssrc) = replacement {
                 t.rtc.direct_api().declare_stream_tx(ssrc.into(), None, sub_mid, None);
             }
+            // During the gap before bind, no sender owns the offered pair.
+            assert_eq!(t.fec_overhead_percents(sub_mid), [0; 3]);
+            assert!(!t.set_fec_protection(sub_mid, Default::default()));
+            let layer = t.fec_send[&decl.media].overhead().layer;
+            t.note_fec_frame(sub_mid, 1234, true, 2);
+            assert_eq!(t.fec_send[&decl.media].overhead().layer, layer);
             assert_eq!(t.bind_fec_send(sub_mid, mode, protection, 0), None);
             assert!(!t.fec_send.contains_key(&decl.media));
             assert!(t.rtc.fec_send_pair(decl.media.into()).is_none());
@@ -705,6 +711,16 @@ fn loopback(protect: bool) -> Loopback {
             }
             t.rtc.direct_api().declare_stream_tx(decl.media.into(), None, sub_mid, None);
             assert_eq!(t.bind_fec_send(sub_mid, mode, protection, 0), Some(decl.media));
+            assert!(t.rtc.fec_send_pair(decl.media.into()).is_some());
+            assert_eq!(t.fec_send[&decl.media].state(), state);
+            // A second bind can carry newer subscriber settings without
+            // changing any negotiated payload type or extension ID.
+            let off = Default::default();
+            assert_eq!(t.bind_fec_send(sub_mid, mode, off, 1), Some(decl.media));
+            assert!(t.rtc.fec_send_pair(decl.media.into()).is_none());
+            assert_eq!(t.fec_send[&decl.media].protection(), off);
+            assert_eq!(t.bind_fec_send(sub_mid, mode, protection, 2), Some(decl.media));
+            assert_eq!(t.fec_send[&decl.media].overhead().layer, 2);
             assert!(t.rtc.fec_send_pair(decl.media.into()).is_some());
             assert_eq!(t.fec_send[&decl.media].state(), state);
         }
