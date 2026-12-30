@@ -270,7 +270,7 @@ fn controlled_consumer(native: bool, probe: bool) {
                         .write_rtp(
                             str0m::rtp::RtpWrite::new(
                                 pt,
-                                1.into(),
+                                (if probe { 6_u64 } else { 1 }).into(),
                                 90_000,
                                 now,
                                 vec![0x10, 0, 0, 0x9d, 1, 0x2a],
@@ -280,12 +280,13 @@ fn controlled_consumer(native: bool, probe: bool) {
                             .marker(probe),
                         );
                     if probe {
+                        // End above sequence five so Go can replay its six-position window.
                         // Occupy a dropped frame slot without contributing probe bytes.
                         t.rtc.direct_api()
                             .stream_tx_by_mid(mid, None)
                             .unwrap()
                             .write_rtp(str0m::rtp::RtpWrite::padding_only(
-                                pt, 2.into(), 93_000, now,
+                                pt, 7.into(), 93_000, now,
                             ));
                     }
                 }
@@ -553,7 +554,7 @@ fn controlled_consumer(native: bool, probe: bool) {
             let frame = |seq: u64| str0m::rtp::RtpWrite::new(
                 pt, seq.into(), 96_000, now, vec![0x10, 0, 0, 0x9d, 1, 0x2a],
             ).marker(true);
-            t.rtc.direct_api().stream_tx_by_mid(camera_mid, None).unwrap().write_rtp(frame(3).marker(false));
+            t.rtc.direct_api().stream_tx_by_mid(camera_mid, None).unwrap().write_rtp(frame(8).marker(false));
             engine.retire_receiver_report_source(camera);
             let t = engine.transports.get_mut(&tid).unwrap();
             let stats = t.rtc.direct_api().remote_feedback_stats();
@@ -567,7 +568,7 @@ fn controlled_consumer(native: bool, probe: bool) {
             assert_eq!(stream.unfinished_frame_timestamp(), None);
             // The old paced frame and the new one share an SSRC, but only the
             // latter belongs to the replacement subscription's feedback meter.
-            stream.write_rtp(frame(4));
+            stream.write_rtp(frame(9));
             for tick in 0..10 {
                 engine.dirty.push(tid);
                 engine.handle_timeout(now + Duration::from_millis(tick * 10));

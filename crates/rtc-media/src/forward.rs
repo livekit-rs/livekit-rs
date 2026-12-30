@@ -2503,14 +2503,10 @@ impl MediaEngine {
             if let Some(tracks) = changed.get(&tid) {
                 self.allocate_changed_tracks(tid, tracks, now, false);
             } else {
-                // A rate change updates live usage, not lastAllocation.
-                // Explicit capacity overrides still enforce their budget.
-                let pass = if self.transports[&tid].bw_override_bps > 0 {
-                    AllocationPass::Rebuild
-                } else {
-                    AllocationPass::Retain
-                };
-                self.update_transport_allocation(tid, now, pass);
+                // Go UpTrackBitrateReport records live usage. The override
+                // command itself triggers allocateAllTracks, and a periodic
+                // report with unchanged layer availability keeps its grants.
+                self.update_transport_allocation(tid, now, AllocationPass::Retain);
             }
         }
     }

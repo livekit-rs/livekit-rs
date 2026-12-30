@@ -5356,6 +5356,37 @@ fn allocation_refresh_keeps_temporal_deficit_when_top_sample_disappears() {
 }
 
 #[test]
+fn periodic_repricing_does_not_reapply_a_bandwidth_override() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let ui = e.downs.get(di).unwrap().up;
+    e.transports.get_mut(&tid).unwrap().spec.allow_pause = true;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 25_000, now);
+    let first = now + Duration::from_secs(1);
+    e.bitrate_report_timers(first);
+    let set_capacity = || rtc_core::media_api::MediaCommand::SetBandwidthOverride {
+        participant: ParticipantSid::from("PA_test"),
+        bps: 300_000,
+    };
+    e.handle_command(set_capacity(), first);
+    assert_eq!(e.transports[&tid].bw_override_bps, 300_000);
+    let grant = e.downs.get(di).unwrap().last_grant;
+    assert!(grant.valid());
+
+    // Same active layer, new rate. No allocation event until the next command.
+    e.ups.get_mut(ui).unwrap().record_bitrate_bytes(0, 0, 50_000, first);
+    let second = first + Duration::from_secs(1);
+    e.bitrate_report_timers(second);
+    e.periodic_tick(second);
+    assert_eq!(e.downs.get(di).unwrap().last_grant, grant);
+    assert_eq!(e.transports[&tid].allocated_bps, 400_000);
+    e.handle_command(set_capacity(), second);
+    assert!(e.downs.get(di).unwrap().bw_paused);
+}
+
+#[test]
 fn stable_statistics_reprice_without_replacing_the_committed_request() {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
