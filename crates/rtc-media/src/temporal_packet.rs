@@ -205,7 +205,9 @@ impl Receivers {
                 let Some(packet) = encoding.parser.parse(values, sequence) else {
                     return;
                 };
-                encoding.dd.max_layer(packet.maximum.0, packet.maximum.1);
+                if let Some((spatial, temporal)) = packet.maximum {
+                    encoding.dd.max_layer(spatial, temporal);
+                }
                 if sample {
                     // BufferBase parses DD first, then validates VP8 even with DD.
                     // VP8 has one spatial layer per encoding and uses the DD TID.

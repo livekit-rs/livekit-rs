@@ -27,6 +27,7 @@ pub(crate) struct Admission {
     pending: Option<PendingStructure>,
     pending_clock: Option<PendingClock>,
     pending_mask: Option<(u16, u32)>,
+    rate_restart: bool,
     structure: Option<Structure>,
     frames: packet_receiver::FrameClock,
     changed_at: u64,
@@ -98,6 +99,7 @@ impl Admission {
             self.changed_at = 0;
             self.attached_at = 0;
             self.pending_mask = None;
+            self.rate_restart = true;
         }
         if invalid_attachment
             || frame < self.changed_at
@@ -148,6 +150,9 @@ impl str0m::rtp::VideoAdmission for Admission {
         if !self.disabled {
             if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
                 let supported = self.descriptor(codec, &raw.0, header.sequence_number, clock);
+                if supported && std::mem::take(&mut self.rate_restart) {
+                    header.ext_vals.user_values.set(RateRestart);
+                }
                 if supported && let Some(snapshot) = self.pending_clock.take() {
                     header.ext_vals.user_values.set(snapshot);
                 }
@@ -1422,59 +1427,82 @@ mod tests {
     }
 }
 
+// The admission clock observes silence even when the first resumed packet
+// is filtered. Keep the FPS parser in the same generation as the receiver.
+#[derive(Clone, Copy, Debug)]
+struct RateRestart;
+
 /// Actual original DD packet metadata for the fixed source rate calculator.
 #[derive(Default)]
 pub(crate) struct RateParser {
     structure: Option<Structure>,
-    active: Option<(u64, u32)>,
+    active: Option<(i128, u32)>,
+    maximum: Option<(usize, usize)>,
 }
 pub(crate) struct RatePacket {
     pub frame: u16,
     pub spatial: usize,
     pub temporal: usize,
     pub diffs: Vec<u16>,
-    pub maximum: (usize, usize),
+    pub maximum: Option<(usize, usize)>,
 }
 impl RateParser {
+    // BufferBase installs the structure and advances the active mask before
+    // rejecting unsupported layers. Consume that state without counting the
+    // rejected packet itself as a frame-rate sample.
     pub(crate) fn parse(&mut self, values: &ExtensionValues, sequence: u64) -> Option<RatePacket> {
         let raw = values.user_values.get::<RawDescriptor>()?;
+        if values.user_values.get::<RateRestart>().is_some() {
+            *self = Self::default();
+        }
+        if let Some(previous) = values.user_values.get::<PendingStructure>() {
+            self.structure = Some(descriptor::parse(&previous.raw.0, None)?.attached?);
+        }
+        let sequence = i128::from(sequence);
+        if let Some(mask) = values.user_values.get::<PendingMask>() {
+            self.update_mask(sequence + i128::from(mask.offset), mask.active);
+        }
         let descriptor = descriptor::parse(&raw.0, self.structure.as_ref())?;
-        if descriptor.attached.is_some() && !descriptor.first {
-            return None;
-        }
         if let Some(structure) = descriptor.attached {
-            self.structure = Some(structure)
-        }
-        if let Some(mask) = descriptor.active
-            && self.active.is_none_or(|(last, _)| sequence > last)
-        {
-            self.active = Some((sequence, mask))
-        }
-        let structure = self.structure.as_ref()?;
-        let mask = self.active.map_or(0, |(_, mask)| mask);
-        let mut maximum = (0usize, 0usize);
-        for target in 0..structure.targets {
-            if mask & (1 << target) == 0 {
-                continue;
+            if !descriptor.first {
+                return None;
             }
-            for template in &structure.templates {
-                if template
-                    .indications
-                    .get(target)
-                    .is_some_and(|dti| *dti != 0)
-                {
-                    maximum.0 = maximum.0.max(usize::from(template.spatial));
-                    maximum.1 = maximum.1.max(usize::from(template.temporal));
-                }
-            }
+            self.structure = Some(structure);
+        }
+        self.structure.as_ref()?;
+        if let Some(mask) = descriptor.active {
+            self.update_mask(sequence, mask);
         }
         Some(RatePacket {
             frame: descriptor.frame,
             spatial: usize::from(descriptor.dependency.spatial),
             temporal: usize::from(descriptor.dependency.temporal),
             diffs: descriptor.dependency.diffs,
-            maximum,
+            maximum: self.maximum.take(),
         })
+    }
+
+    fn update_mask(&mut self, sequence: i128, mask: u32) {
+        if self.active.is_some_and(|(last, _)| sequence <= last) {
+            return;
+        }
+        let previous = self.active.replace((sequence, mask));
+        // The Go parser calls onMaxLayerChanged only on a mask transition.
+        if previous.map_or(0, |(_, old)| old) == mask {
+            return;
+        }
+        let Some(structure) = self.structure.as_ref() else {
+            return;
+        };
+        let maximum = self.maximum.insert((0, 0));
+        for template in &structure.templates {
+            if template.indications.iter().enumerate().any(|(target, dti)| {
+                *dti != 0 && mask & (1 << target) != 0
+            }) {
+                maximum.0 = maximum.0.max(usize::from(template.spatial));
+                maximum.1 = maximum.1.max(usize::from(template.temporal));
+            }
+        }
     }
 }
 
@@ -1574,6 +1602,61 @@ fn rejected_dd_layer_still_initializes_the_next_valid_delta() {
     let parsed = rx.parse(&header.ext_vals, 3, std::time::Instant::now(), false).unwrap();
     assert_eq!((parsed.temporal(), parsed.keyframe), (3, 1));
     assert!(!parsed.attached());
+}
+
+#[test]
+fn dd_rate_recovers_rejected_template_and_orders_pending_masks() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        let mut admission = Admission::default();
+        let mut rates = RateParser::default();
+        let mut receive = |sequence: u16, bytes: &[u8]| {
+            let mut header = str0m::rtp::RtpHeader {
+                sequence_number: sequence,
+                ..Default::default()
+            };
+            header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+            if !admission.admit(codec, &mut header, &[0x10, 1, 0, 1], None) {
+                return None;
+            }
+            rates.parse(&header.ext_vals, sequence.into())
+                .map(|p| (p.temporal, p.maximum))
+        };
+        // T4 is rejected after its structure and active mask are parsed.
+        assert_eq!(receive(1, &[0xc4, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0]), None);
+        assert_eq!(receive(2, &[0xc3, 0, 3]), Some((3, Some((0, 4)))));
+        assert_eq!(receive(4, &[0xc4, 0, 4, 64]), None);
+        assert_eq!(receive(3, &[0xc3, 0, 5, 68]), Some((3, Some((0, 0)))));
+        assert_eq!(receive(5, &[0xc3, 0, 6, 68]), Some((3, Some((0, 4)))));
+        assert_eq!(receive(6, &[0xc3, 0, 7, 68]), Some((3, None)));
+    }
+}
+
+#[test]
+fn dd_rate_restart_reapplies_an_unchanged_mask_to_new_templates() {
+    use std::time::{Duration, Instant};
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    let start = Instant::now();
+    let mut admission = Admission::default();
+    let mut rates = RateParser::default();
+    let mut receive = |sequence: u16, seconds, bytes: &[u8]| {
+        let mut header = str0m::rtp::RtpHeader {
+            sequence_number: sequence,
+            ..Default::default()
+        };
+        header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+        let now = start + Duration::from_secs(seconds);
+        if !admission.admit(Codec::Av1, &mut header, &[1], Some(now)) {
+            return None;
+        }
+        rates.parse(&header.ext_vals, sequence.into()).map(|p| p.maximum)
+    };
+    let template = [0xc3, 0, 50, 0x80, 0, 0x55, 0xff, 0xf0, 0];
+    assert_eq!(receive(10, 0, &template), Some(Some((0, 4))));
+    assert_eq!(receive(11, 1, &template), Some(None));
+    // The new stream starts at a lower sequence number with the same mask.
+    assert_eq!(receive(2, 32, &[0xc4, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0]), None);
+    assert_eq!(receive(3, 33, &[0xc3, 0, 2]), Some(Some((0, 4))));
 }
 
 #[test]
