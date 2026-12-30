@@ -1839,9 +1839,6 @@ impl StreamTx {
 
     /// Refresh the clock during a gap in media without switching simulcast layers.
     pub fn update_publisher_report(&mut self, sr: SenderInfo, at: Instant) {
-        if !sr.has_ntp_timestamp() {
-            return;
-        }
         // SetRefSenderReport replaces the layer entry even while inactive.
         self.inactive_reports.retain(|(old, _, _)| old.ssrc != sr.ssrc);
         if let Some((ssrc, offset, _, start)) = &mut self.publisher_clock
@@ -2037,6 +2034,13 @@ impl StreamTx {
         else {
             return false;
         };
+        // Go passes a zero NTP through but never uses it as the clock-rate
+        // baseline for the first absolute report.
+        if !sr.has_ntp_timestamp() {
+            self.publisher_sample = None;
+            self.publisher_slow = false;
+            return false;
+        }
         let ticks = sr.rtp_time.numer().wrapping_add(offset);
         let sample = (sr.ntp_time, ticks, rate);
         if let Some((ntp, previous, frequency)) = self.publisher_sample
@@ -3908,6 +3912,35 @@ mod test {
                 };
                 assert_eq!(report.sender_info.rtp_time.numer(), u64::from((ticks + 50) as u32));
             }
+        }
+    }
+
+    #[test]
+    fn zero_ntp_publisher_report_does_not_start_a_clock_rate_window() {
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+        let at = Instant::now();
+        let epoch = std::time::UNIX_EPOCH - Duration::from_secs(2_208_988_800);
+        let ts = MediaTime::from_90khz;
+        stream.set_publisher_clock(7, ts(100), ts(150), None);
+        stream.rr_rtt.primary(1);
+        for (seconds, ticks) in [(0, 100), (3_900_000_000, 200)] {
+            let ntp = epoch + Duration::from_secs(seconds);
+            let sr = SenderInfo {
+                ssrc: 7.into(),
+                ntp_time: ntp,
+                rtp_time: ts(ticks),
+                sender_packet_count: 1,
+                sender_octet_count: 100,
+            };
+            stream.update_publisher_report(sr, at);
+            assert!(stream.reportable(true));
+            let mut feedback = VecDeque::new();
+            stream.create_sr_and_update(at, &mut feedback, true);
+            let Some(Rtcp::SenderReport(report)) = feedback.front() else {
+                panic!("missing sender report");
+            };
+            assert_eq!(report.sender_info.ntp_time, ntp);
+            assert_eq!(report.sender_info.rtp_time, ts(ticks + 50));
         }
     }
 

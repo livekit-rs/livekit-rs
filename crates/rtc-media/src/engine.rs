@@ -1693,11 +1693,9 @@ impl MediaEngine {
                     let Some(slot) = u.publisher_reports.get_mut(layer as usize) else {
                         return;
                     };
-                    // Go only notifies subscribers when the receiver accepts
-                    // the report. A stale clock cannot release reference demand.
-                    if !f.sender_info.has_ntp_timestamp()
-                        || slot.is_some_and(|(old, _)| f.sender_info.is_older_than(&old))
-                    {
+                    // A zero NTP report releases reference-layer demand in Go.
+                    // Sources::get_report still excludes it from cross-layer mapping.
+                    if slot.is_some_and(|(old, _)| f.sender_info.is_older_than(&old)) {
                         return;
                     }
                     *slot = Some((f.sender_info, f.received_at));

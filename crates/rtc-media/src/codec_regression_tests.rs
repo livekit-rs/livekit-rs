@@ -90,6 +90,15 @@ fn reference_state_rebind_distinguishes_same_receiver_from_new_mid() {
         engine.downs.get(di).unwrap().reference_state(),
         (None, [false; 3])
     );
+    // Go releases reference demand on receipt even if the NTP field is
+    // zero. The same report still cannot align two simulcast clocks.
+    let mut zero = feedback(mids[1], None, current);
+    let Event::SenderFeedback(ref mut report) = zero else { unreachable!() };
+    report.sender_info.ntp_time = std::time::UNIX_EPOCH - Duration::from_secs(2_208_988_800);
+    engine.handle_event(tid, zero, now);
+    assert_eq!(engine.downs.get(di).unwrap().reference_state(), (None, [true, false, false]));
+    assert!(engine.ups.get(ui).unwrap().one_dd.get_report(0).is_none());
+
     engine.handle_event(tid, feedback(mids[1], None, current), now);
     assert!(engine.ups.get(ui).unwrap().publisher_report(*current).is_some());
     assert_eq!(
