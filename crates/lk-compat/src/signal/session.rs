@@ -406,6 +406,7 @@ pub(super) async fn run(
     // Write the first message before reading anything.
     let mut closing = false;
     let mut invalid_frame = false;
+    let mut request_sink_closed = false;
     let mut message_too_large = false;
     let mut protocol_error_close = None;
     match first {
@@ -498,7 +499,10 @@ pub(super) async fn run(
                 // after successful public decoder acceptance, before forwarding.
                 manager.record_signaling(received_bytes.unwrap(), false);
                 let inbound = if let Some(raw) = raw_request.as_deref() {
-                    match super::blob::decode_request(raw) { Ok(value) => value, Err(_) => break }
+                    match super::blob::decode_request(raw) {
+                        Ok(value) => value,
+                        Err(_) => { invalid_frame = true; break; }
+                    }
                 } else { decode_request(request, &ctx.client, &mut ctx.cache) };
                 let mut inbound = inbound;
                 if let Some(raw) = publish_wire
@@ -510,6 +514,7 @@ pub(super) async fn run(
                 match inbound {
                     Inbound::Forward(req) => {
                         if !handle.send(req).await {
+                            request_sink_closed = true;
                             break;
                         }
                     }
@@ -527,7 +532,10 @@ pub(super) async fn run(
                                 Some(frame) => send(&manager, &mut tx, frame).await.is_ok(),
                                 None => true,
                             }
-                        }, handle.send(*req)).await { break; }
+                        }, async {
+                            request_sink_closed = !handle.send(*req).await;
+                            !request_sink_closed
+                        }).await { break; }
                     }
                     Inbound::Ignore => {}
                 }
@@ -549,16 +557,18 @@ pub(super) async fn run(
         }
     }
 
-    if closing {
-        // Drain anything still queued (e.g. the Leave) then close normally.
-        while let Ok(out) = handle.output.try_recv() {
-            if let SessionOutput::Signal(ev) = out
-                && let Some(frame) = ctx.compose_frame(ev, &sid, mode)
-                && send(&manager, &mut tx, frame).await.is_err()
-            {
-                return;
-            }
-        }
+    // A failed request can race a final Leave. End only the request side
+    // first. Never wait for more application frames after a peer close.
+    if closing || invalid_frame || request_sink_closed {
+        let mut output = handle.into_pending_responses();
+        drain_responses(&manager, &mut tx, &mut output, |out| match out {
+            SessionOutput::Signal(event) => Ok(ctx.compose_frame(event, &sid, mode)),
+            SessionOutput::Close => Err(()),
+        })
+        .await;
+        closing = true;
+    } else {
+        drop(handle);
     }
     // rtcservice.go447–472 always CloseWithReason("") after a decoder error.
     // Keep core-output draining above distinct from parser-error termination.
@@ -570,8 +580,6 @@ pub(super) async fn run(
             })
         });
     finish_socket(&mut tx, close).await;
-    // Dropping the handle reports SignalClosed to the room.
-    drop(handle);
 }
 
 pub(super) fn application_frame_len(frame: &Message) -> Option<usize> {
@@ -580,6 +588,44 @@ pub(super) fn application_frame_len(frame: &Message) -> Option<usize> {
         Message::Text(value) => Some(value.len()),
         _ => None,
     }
+}
+
+/// Match rtcservice.go's responseFlushTimeout and responsePumpDoneTimeout.
+/// A write already started can finish after the read cutoff, but a stalled
+/// socket cannot extend the whole drain past the outer deadline.
+pub(super) async fn drain_responses<T, S>(
+    manager: &rtc_runtime::RoomManager,
+    tx: &mut S,
+    output: &mut tokio::sync::mpsc::Receiver<T>,
+    mut encode: impl FnMut(T) -> Result<Option<Message>, ()>,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + 'static,
+{
+    const FLUSH: Duration = Duration::from_millis(250);
+    let start = tokio::time::Instant::now();
+    let _ = tokio::time::timeout_at(start + FLUSH * 2, async {
+        let deadline = tokio::time::sleep_until(start + FLUSH);
+        tokio::pin!(deadline);
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = &mut deadline => break,
+                next = output.recv() => next,
+            };
+            let Some(item) = next else { break };
+            match encode(item) {
+                Ok(Some(frame)) => {
+                    if send(manager, tx, frame).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => continue,
+                Err(()) => break,
+            }
+        }
+    })
+    .await;
 }
 
 /// A blocked flush must not keep the room session alive after the close
@@ -902,6 +948,40 @@ mod socket_deadlines {
     use super::*;
     use futures_util::FutureExt;
     use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn response_drain_delivers_late_leave_and_bounds_a_stalled_write() {
+        let (state, net) = crate::test_support::state().await;
+        let (sender, mut output) = tokio::sync::mpsc::channel(2);
+        let (tx, mut sent) = tokio::sync::mpsc::channel(2);
+        let mut sink = Box::pin(futures_util::sink::unfold(tx, |tx, frame| async move {
+            tx.try_send(frame).unwrap();
+            Ok::<_, std::io::Error>(tx)
+        }));
+        let leave = pb::SignalResponse {
+            message: Some(Resp::Leave(Default::default())),
+        }.encode_to_vec();
+        let start = Instant::now();
+        let encode = |raw: Vec<u8>| Ok(Some(Message::Binary(raw.into())));
+        tokio::join!(
+            drain_responses(&state.manager, &mut sink, &mut output, encode),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                sender.send(leave.clone()).await.unwrap();
+            }
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(250));
+        assert_eq!(sent.try_recv().unwrap(), Message::Binary(leave.clone().into()));
+
+        sender.send(leave).await.unwrap();
+        let mut stalled = Box::pin(futures_util::sink::unfold((), |(), _: Message| {
+            std::future::pending::<Result<(), std::io::Error>>()
+        }));
+        let start = Instant::now();
+        drain_responses(&state.manager, &mut stalled, &mut output, encode).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        net.shutdown();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stalled_signal_writes_use_distinct_control_and_data_deadlines() {

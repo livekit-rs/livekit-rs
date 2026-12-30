@@ -7,6 +7,15 @@ use futures_util::StreamExt;
 use lk_protocol::livekit as pb;
 use prost::Message as _;
 
+fn response_frame(raw: Vec<u8>, json: bool) -> Result<Message, ()> {
+    if !json {
+        return Ok(Message::Binary(raw.into()));
+    }
+    let response = lk_protocol::wire::decode::<pb::SignalResponse>(&raw).map_err(|_| ())?;
+    let text = serde_json::to_string(&response).map_err(|_| ())?;
+    Ok(Message::Text(text.into()))
+}
+
 pub(super) async fn run(
     socket: WebSocket,
     mut session: RemoteSession,
@@ -20,6 +29,7 @@ pub(super) async fn run(
     let mut json = false;
     let mut closing = false;
     let mut invalid = false;
+    let mut request_sink_closed = false;
     let mut oversized = false;
     let mut protocol_error_close = None;
     let mut ping = super::session::ping_timer();
@@ -34,7 +44,7 @@ pub(super) async fn run(
         tokio::select! {
             output=session.incoming.recv()=>{
                 let Some(raw)=output else{closing=true;break;};
-                let frame=if json{match lk_protocol::wire::decode::<pb::SignalResponse>(&raw).ok().and_then(|response|serde_json::to_string(&response).ok()){Some(text)=>Message::Text(text.into()),None=>break}}else{Message::Binary(raw.into())};
+                let Ok(frame) = response_frame(raw, json) else { break };
                 if !matches!(super::session::send(&manager, &mut tx, frame).await,Ok(())){break;}
             },input=rx.next()=>{
                 let Some(input)=input else{break;};
@@ -91,7 +101,11 @@ pub(super) async fn run(
                 // successfully decoded request before its owner sink attempt.
                 if !super::session::reply_then_forward(async {
                     match response_frame {Some(frame)=>super::session::send(&manager,&mut tx,frame).await.is_ok(),None=>true}
-                },session.send(raw)).await{break;}
+                }, async {
+                    let forwarded = session.send(raw).await;
+                    request_sink_closed = !forwarded;
+                    forwarded
+                }).await { break; }
             },_=ping.tick()=>{
                 if !matches!(super::session::send(&manager, &mut tx, Message::Ping(Vec::new().into())).await,Ok(())){break;}
             }
@@ -100,6 +114,13 @@ pub(super) async fn run(
     // The controller's request sink drains as soon as its read loop ends.
     // A slow WebSocket close must not delay the owner's final requests or EOF.
     session.begin_request_close();
+    if invalid || request_sink_closed {
+        super::session::drain_responses(&manager, &mut tx, &mut session.incoming, |raw| {
+            response_frame(raw, json).map(Some)
+        })
+        .await;
+        closing = true;
+    }
     let close = (closing || invalid || oversized || protocol_error_close.is_some())
         .then(|| protocol_error_close.unwrap_or_else(|| CloseFrame {
             code: if oversized { 1009 } else { 1000 },

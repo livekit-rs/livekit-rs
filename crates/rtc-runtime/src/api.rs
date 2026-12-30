@@ -287,6 +287,14 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// Notify the room that this generation's request stream ended while
+    /// keeping its queued responses available to the signal writer.
+    pub fn into_pending_responses(mut self) -> mpsc::Receiver<SessionOutput> {
+        // Drop still owns the generation check and full-inbox fallback.
+        std::mem::replace(&mut self.output, mpsc::channel(1).1)
+    }
+
+
     pub async fn named_subscriptions_prepared(
         &self,
         targets: Vec<rtc_core::session::NamedSubscription>,
