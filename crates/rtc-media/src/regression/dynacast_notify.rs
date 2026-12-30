@@ -210,7 +210,7 @@ fn assert_trace(trace: Trace) {
 }
 
 #[test]
-fn layer_mute_clears_lost_and_resumes_scoring_independently() {
+fn layer_mute_clears_lost_and_respects_both_unmute_intervals() {
     let now = Instant::now();
     let (mut engine, tracks) = fixture(2, Duration::ZERO, now);
     let up = engine.ups.get_mut(tracks[0].0).unwrap();
@@ -225,11 +225,14 @@ fn layer_mute_clears_lost_and_resumes_scoring_independently() {
     up.set_expected_at(-1, now + Duration::from_secs(7));
     assert_eq!(dry(up, 11), 100.0);
     up.set_expected_at(0, now + Duration::from_secs(15));
-    assert_eq!(dry(up, 16), 20.0);
+    // Only one second of the five-second window had a requested layer.
+    assert_eq!(dry(up, 16), 100.0);
     up.scorer.set_muted(true, now + Duration::from_secs(17));
     up.set_expected_at(-1, now + Duration::from_secs(18));
     up.set_expected_at(0, now + Duration::from_secs(19));
     assert_eq!(dry(up, 21), 100.0);
+    up.scorer.set_muted(false, now + Duration::from_secs(22));
+    assert_eq!(dry(up, 26), 20.0);
 }
 
 #[test]

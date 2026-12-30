@@ -299,7 +299,7 @@ impl UpTrack {
             audio_level: None,
             last_audio_time: None,
             dynacast: None,
-            scorer: Scorer::new(&mime),
+            scorer: Scorer::started(&mime, now),
             ingress_packets: Vec::new(),
             stopped_reported: false,
             svc: false,
@@ -1388,7 +1388,7 @@ impl UpTrack {
     pub(crate) fn set_expected_at(&mut self, layer: i32, now: Instant) {
         let layer = layer.clamp(-1, layers::MAX_SPATIAL);
         if self.kind == TrackKind::Video {
-            self.scorer.set_layer_muted(layer == layers::INVALID_SPATIAL);
+            self.scorer.set_layer_muted(layer == layers::INVALID_SPATIAL, now);
         }
         for (index, seeder) in self.seeders.iter_mut().enumerate() {
             let spatial = index as i32;
@@ -2610,6 +2610,25 @@ mod svc_tests {
                 let rates = if dd { stat.dd_bitrates } else { stat.bitrate_bps_t };
                 assert_eq!(rates, bytes.map(|n| n * 8));
             }
+        }
+    }
+
+    #[test]
+    fn layer_resume_requires_more_than_half_a_quality_window() {
+        let start = Instant::now();
+        for (ms, expected) in [(2499, 20.0), (2500, 100.0), (4000, 100.0)] {
+            let mut up = track(start);
+            up.scorer.mark_rtcp(start - Duration::from_secs(1));
+            up.set_expected_at(-1, start);
+            up.set_expected_at(0, start + Duration::from_millis(ms));
+            // An unchanged grant must not restart the grace period.
+            up.set_expected_at(0, start + Duration::from_millis(4500));
+            let end = start + Duration::from_secs(5);
+            up.scorer.add_sample(0, None, end);
+            assert_eq!(up.scorer.update(end), expected, "resume at {ms} ms");
+            let next = end + Duration::from_secs(5);
+            up.scorer.add_sample(0, None, next);
+            assert_eq!(up.scorer.update(next), 20.0);
         }
     }
 

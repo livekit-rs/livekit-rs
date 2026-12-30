@@ -42,6 +42,8 @@ pub(crate) struct Scorer {
     mode: usize,
     mode_at: Option<Instant>,
     window_end: Option<Instant>,
+    // Unlike the stats clock, this advances only on a measured window.
+    last_update_at: Option<Instant>,
     score: f64,
     // current window
     packets: u64,
@@ -60,6 +62,13 @@ pub(crate) struct Scorer {
 }
 
 impl Scorer {
+    pub(crate) fn started(mime: &str, now: Instant) -> Self {
+        Self {
+            last_update_at: Some(now),
+            ..Self::new(mime)
+        }
+    }
+
     pub(crate) fn new(mime: &str) -> Self {
         Self {
             weight: loss_weight(mime),
@@ -68,6 +77,7 @@ impl Scorer {
             mode: 0,
             mode_at: None,
             window_end: None,
+            last_update_at: None,
             score: MAX_SCORE,
             packets: 0,
             lost: 0.0,
@@ -129,8 +139,12 @@ impl Scorer {
         self.muted = muted;
     }
 
-    // Dynacast OFF resets even LOST and resumes without publisher mute grace.
-    pub(crate) fn set_layer_muted(&mut self, muted: bool) {
+    // Go uses the shorter of the publisher and layer unmuted intervals.
+    // Both clocks run to the same end, so retain the latest transition.
+    pub(crate) fn set_layer_muted(&mut self, muted: bool, now: Instant) {
+        if self.layer_muted && !muted {
+            self.unmuted_at = Some(now);
+        }
         if muted && !self.layer_muted {
             self.layer_distance_sum = 0.0;
             self.layer_duration = Duration::ZERO;
@@ -205,13 +219,18 @@ impl Scorer {
         let dist_sum = std::mem::take(&mut self.layer_distance_sum);
         let seconds = std::mem::take(&mut self.layer_duration).as_secs_f64();
         self.sampled = false;
-        // Go requires more than half a window of unmuted media.
+        // Empty stats polls do not call the Go scorer. Measure grace since
+        // the last real score update, independently of the RTCP delta span.
+        let elapsed = self
+            .last_update_at
+            .replace(now)
+            .map_or(duration, |last| now.saturating_duration_since(last));
         if self.muted
             || self.layer_muted
             || self.paused
             || self
                 .unmuted_at
-                .is_some_and(|at| now.saturating_duration_since(at) <= duration / 2)
+                .is_some_and(|at| now.saturating_duration_since(at) <= elapsed / 2)
         {
             return self.score;
         }
@@ -404,6 +423,21 @@ mod tests {
             s.add_sample(0, None, t + 2 * QUALITY_WINDOW);
             assert_eq!(s.update(t + 2 * QUALITY_WINDOW), POOR_SCORE);
         }
+    }
+
+    #[test]
+    fn layer_resume_skips_unmeasured_polls_when_computing_grace() {
+        let start = Instant::now();
+        let mut s = Scorer::started("video/VP8", start);
+        s.mark_rtcp(start);
+        s.set_layer_muted(true, start);
+        s.update(start + QUALITY_WINDOW);
+        s.set_layer_muted(false, start + Duration::from_secs(6));
+        let end = start + 2 * QUALITY_WINDOW;
+        s.add_sample(0, None, end);
+        assert_eq!(s.update(end), MAX_SCORE);
+        s.add_sample(0, None, end + QUALITY_WINDOW);
+        assert_eq!(s.update(end + QUALITY_WINDOW), LOST_SCORE);
     }
 
     #[test]

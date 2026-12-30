@@ -383,7 +383,7 @@ impl DownTrack {
             close_deadline: None,
             startup_left: None,
             startup_next: None,
-            scorer: Scorer::new(mime),
+            scorer: Scorer::started(mime, now),
             egress_packets: 0,
             egress_nacks: 0,
             debug_last_pli_unix_ns: 0,
