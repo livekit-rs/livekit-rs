@@ -245,8 +245,8 @@ impl TransportFallback {
         self.failed_inner(policy, failed, true, signal_valid, one_shot, ice_tcp, now)
     }
 
-    /// Fixed HandleClientReconnect resets reconfiguration only for a short
-    /// real PC selected by publisher/subscriber failure reason, before restart.
+    /// A short connection can be reported by both the server and the client.
+    /// Keep the server's choice until resume applies the next ICE configuration.
     pub fn client_reconnect(
         &mut self,
         policy: &FallbackPolicy,
@@ -267,10 +267,6 @@ impl TransportFallback {
         if !short {
             return None;
         }
-        self.failures = 0;
-        self.last_failure = None;
-        self.reconfigured = false;
-        self.loss_bits = 0;
         let failed = self.kind(transport);
         self.failed_inner(policy, failed, true, signal_valid, one_shot, ice_tcp, now)
     }
@@ -788,6 +784,37 @@ mod tests {
             Some(IcePreference::Tcp)
         );
     }
+    #[test]
+    fn client_report_cannot_undo_server_fallback_before_ice_restart() {
+        // Go TestClientReconnectFallback: publisher still has its old UDP
+        // pair, subscriber never established a pair in TCP mode.
+        let now = Instant::now();
+        let policy = FallbackPolicy::new(true, 0, false, true, true);
+        let publisher = TransportId::next();
+        let subscriber = TransportId::next();
+        let mut state = TransportFallback::new(IcePreference::Tcp, now);
+        state.path(publisher, IceConnection::Udp, Some(now));
+        state.path(subscriber, IceConnection::Unknown, Some(now));
+        assert_eq!(
+            state.failed(&policy, subscriber, true, false, true, now),
+            Some(IcePreference::Tls)
+        );
+        assert_eq!(
+            state.client_reconnect(&policy, subscriber, true, false, true, now),
+            None,
+            "the same failure already selected TLS"
+        );
+        assert_eq!(state.preference, IcePreference::Tls);
+
+        // Once the restart applies the preference, a new failure can
+        // select a different transport again.
+        state.resume(IcePreference::Tls, now);
+        assert_eq!(
+            state.client_reconnect(&policy, subscriber, true, false, true, now),
+            Some(IcePreference::Any)
+        );
+    }
+
     #[test]
     fn source_never_connected_tcp_preference_escalates_to_turn_tls() {
         // Go `getNext` (`transportmanager.go:891-893`): a transport that never connected while
