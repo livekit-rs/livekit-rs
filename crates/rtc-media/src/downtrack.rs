@@ -1707,8 +1707,24 @@ impl DownTrack {
         };
         let selected = spatial < this_spatial
             || (spatial == this_spatial && temporal <= this_temporal);
-        let marker = ending && spatial == this_spatial && (predicted || self.target <= self.current);
+        let marker = self.vp9_end_marker(spatial, this_spatial, ending, predicted);
         (selected, marker)
+    }
+
+    fn vp9_end_marker(&self, spatial: i32, layer: i32, ending: bool, predicted: bool) -> bool {
+        ending && spatial == layer && (predicted || self.target <= self.current)
+    }
+
+    // A rejected temporal packet still updates the RTP munger in Go.
+    // Read the layer before subsequent components can change it.
+    pub(crate) fn vp9_gap_marker(
+        &self,
+        spatial: u8,
+        marker: bool,
+        ending: bool,
+        predicted: bool,
+    ) -> bool {
+        marker || self.vp9_end_marker(i32::from(spatial), self.current, ending, predicted)
     }
 
     /// Replay the descriptor boundaries in spatial order. The selector's
@@ -4336,8 +4352,14 @@ mod vp9_temporal_source_tests {
         assert_eq!(picture.selected_payload(b"abcdefgh", mask).unwrap().data.as_ref(), b"ab");
         let (next, _, _) = d.select_vp9_picture(picture, false, 0, flags, [false; 3]);
         assert_eq!(next, Forward::Drop);
+        assert_eq!(d.on_vp9_packet(0, 2, false, 0, 0x44, false), (false, true));
+        assert!(d.vp9_gap_marker(0, false, true, true));
+        assert!(!d.vp9_gap_marker(0, false, false, true));
+        assert!(!d.vp9_gap_marker(1, false, true, true));
+        assert!(d.vp9_gap_marker(1, true, true, true));
 
         d.target = 2;
+        assert!(!d.vp9_gap_marker(0, false, true, false));
         // S0T2 is rejected at T0. S1 has U+B and is non-predicted;
         // it may switch both dimensions before S2 joins the same picture.
         let (_, mask, marker) = d.select_vp9_picture(

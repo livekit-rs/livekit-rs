@@ -1228,6 +1228,7 @@ impl MediaEngine {
                     wire: values.get::<str0m::media::Vp8WirePicture>().copied(),
                 }
             });
+            let mut first_vp9 = None;
             let mut vp9_flags = [0u8; 3];
             let mut vp9_up_components = [false; 3];
             let mut vp9_picture = (0u16, 0u8);
@@ -1239,6 +1240,10 @@ impl MediaEngine {
                 .user_values
                 .get::<str0m::rtp::FrameUserExtensions>()
             {
+                // Component flags below merge fragments. Only the first
+                // original packet can occupy a gap slot.
+                first_vp9 = original.0.first()
+                    .and_then(|packet| packet.get::<str0m::media::Vp9PacketInfo>());
                 for packet in &original.0 {
                     if let Some(flags) = packet.get::<str0m::media::Vp9PacketInfo>() {
                         vp9_picture = (flags.picture_id, flags.picture_bits);
@@ -1274,6 +1279,7 @@ impl MediaEngine {
                 let before = d.current;
                 let previous_temporal = d.forwarded_temporal_cap();
                 let mut vp9_output = None;
+                let mut vp9_gap_marker = false;
                 let verdict = if let Some(picture) = &av1 {
                     let temporal_limit = d.forwarded_temporal_limit(up);
                     d.on_svc_frame(
@@ -1284,6 +1290,9 @@ impl MediaEngine {
                     )
                 } else if let Some(svc) = svc {
                     let temporal_limit = d.forwarded_temporal_limit(up);
+                    vp9_gap_marker = first_vp9.is_some_and(|p| {
+                        d.vp9_gap_marker(p.spatial, p.marker, p.ending, p.predicted)
+                    });
                     let (verdict, mask, complete) = d.select_vp9_picture(
                         svc,
                         keyframe,
@@ -1382,8 +1391,8 @@ impl MediaEngine {
                                 time,
                                 // Only the first filtered packet occupies the
                                 // gap slot. A fragmented frame ends later.
-                                seq.0 == seq.1
-                                    && matches!(data.codec_extra, str0m::format::CodecExtra::Vp8(_)),
+                                vp9_gap_marker || (seq.0 == seq.1
+                                    && matches!(data.codec_extra, str0m::format::CodecExtra::Vp8(_))),
                             )
                             .is_ok()
                         {
