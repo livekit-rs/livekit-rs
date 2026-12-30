@@ -1672,6 +1672,33 @@ impl MediaEngine {
             return;
         };
         let pairs = sdp_munge::fec_fr_pairs(sdp);
+        // A primary or RTX source can reclaim a repair SSRC. Retire both
+        // queued packets and decoder history before the old pair can return.
+        // An omitted section alone does not reassign any source.
+        if !t.fec_pairs.is_empty() {
+            let repairs: std::collections::HashSet<_> =
+                pairs.iter().map(|&(repair, _)| repair).collect();
+            for section in sdp_munge::split_sections(sdp).1 {
+                if !matches!(sdp_munge::section_kind(section), Some("audio" | "video"))
+                    || matches!(sdp_munge::section_direction(section), Some("recvonly" | "inactive"))
+                    || section.split_whitespace().nth(1) == Some("0")
+                {
+                    continue;
+                }
+                for id in sdp_munge::section_ssrcs(section) {
+                    if repairs.contains(&id) {
+                        continue;
+                    }
+                    let Some(media) = t.fec_pairs.remove(&id) else {
+                        continue;
+                    };
+                    t.rtc.clear_fec_pair(id.into());
+                    if t.fec_flows.get(&media).is_some_and(|flow| flow.cfg().repair == id) {
+                        t.fec_flows.remove(&media);
+                    }
+                }
+            }
+        }
         for &(fec, base) in &pairs {
             // A repair SSRC moving away ends its decoder's recovery window.
             // Moving back must not resurrect packets from before the move.

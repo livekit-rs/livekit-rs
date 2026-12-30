@@ -125,6 +125,7 @@ enum Fill {
     Repair,
     OverlappingRepairs,
     ReassignedRepair,
+    RepairReusedAsRtx,
     QueuedBeforeReassign,
     QueuedBeforeRepeat,
     QueuedBeforePtChange,
@@ -394,6 +395,12 @@ fn run_recovery(gate: bool, fill: Fill, request_report: bool) -> Outcome {
             // Only an uninterrupted pair may use the earlier media.
             if fill == Fill::ReassignedRepair {
                 reassign(&mut engine);
+            } else if fill == Fill::RepairReusedAsRtx {
+                let reused = text.replace(
+                    &format!("FEC-FR {media_ssrc} {repair_ssrc}"),
+                    &format!("FID {media_ssrc} {repair_ssrc}"),
+                );
+                engine.note_fec_pairs(tid, &reused, gate);
             } else if fill == Fill::ReplacedReceiver {
                 let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
                 assert!(rtc.direct_api().remove_stream_rx(media_ssrc.into()));
@@ -489,7 +496,7 @@ fn run_recovery(gate: bool, fill: Fill, request_report: bool) -> Outcome {
     let t = &engine.transports[&tid];
     assert!(registered, "the publication must register its RTP");
     match fill {
-        Fill::Repair | Fill::OverlappingRepairs | Fill::ReassignedRepair
+        Fill::Repair | Fill::OverlappingRepairs | Fill::ReassignedRepair | Fill::RepairReusedAsRtx
         | Fill::QueuedBeforeReassign | Fill::QueuedBeforeRepeat | Fill::QueuedBeforePtChange
         | Fill::FreshAfterReassign | Fill::RestartedMedia | Fill::ReplacedReceiver | Fill::RejectedCodec => {
             assert!(repair_sent, "the publisher must have queued its repair");
@@ -541,6 +548,7 @@ fn fec_rebind_does_not_recover_from_retired_media() {
         Fill::RestartedMedia,
         Fill::ReplacedReceiver,
         Fill::ReassignedRepair,
+        Fill::RepairReusedAsRtx,
         Fill::QueuedBeforeReassign,
         Fill::QueuedBeforePtChange,
     ] {
