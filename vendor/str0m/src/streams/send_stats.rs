@@ -216,6 +216,7 @@ pub(crate) struct RepairWindow {
     primary: Option<(u32, u32)>,
     rtx: Option<(u32, u32)>,
     last_sent: Option<u32>,
+    rtx_reported: bool,
     pending: std::collections::VecDeque<u32>,
     expected: u64,
     lost: u64,
@@ -237,23 +238,37 @@ impl RepairWindow {
     }
 
     pub(crate) fn report(&mut self, r: ReceptionReport, repair: bool) {
-        if repair && self.last_sent.is_none_or(|last| (last.wrapping_sub(r.max_seq) as i32) < 0) {
-            return;
-        }
+        // RTX has its own sequence space. Like RTPStatsSender, trust only
+        // the low word and resolve it against the last packet on this SSRC.
+        let reported = if repair {
+            let Some(last) = self.last_sent else { return };
+            let low = r.max_seq as u16;
+            if self.rtx_reported && self.rtx.is_some_and(|(prev, _)| prev as u16 == low) {
+                return;
+            }
+            let behind = (last as u16).wrapping_sub(low);
+            if behind >= 1 << 15 {
+                return;
+            }
+            last.wrapping_sub(u32::from(behind))
+        } else {
+            r.max_seq
+        };
         let cursor = if repair { &mut self.rtx } else { &mut self.primary };
         let Some((seq, lost)) = *cursor else {
-            *cursor = Some((r.max_seq, r.packets_lost));
+            *cursor = Some((reported, r.packets_lost));
             return;
         };
-        let advance = r.max_seq.wrapping_sub(seq);
+        let advance = reported.wrapping_sub(seq);
         if advance == 0 || advance > i32::MAX as u32 {
             return;
         }
-        *cursor = Some((r.max_seq, r.packets_lost));
+        *cursor = Some((reported, r.packets_lost));
         // Cumulative loss is a signed 24-bit counter. Late arrivals can lower it.
         let change = r.packets_lost.wrapping_sub(lost) & 0xffffff;
         let delta = if change >= 0x800000 { 0 } else { u64::from(change.min(advance)) };
         if repair {
+            self.rtx_reported = true;
             while self.pending.front().is_some_and(|s| s.wrapping_sub(seq) <= advance) {
                 self.pending.pop_front();
                 self.repairs += 1;
@@ -291,6 +306,26 @@ mod tests {
             jitter: 0,
             last_sr_time: 0,
             last_sr_delay: 0,
+        }
+    }
+
+    #[test]
+    fn repair_reports_resolve_receiver_cycles_against_sent_rtx() {
+        for start in [65534u32, u32::MAX - 1] {
+            let mut w = RepairWindow::default();
+            w.report(rr(10, 0), false);
+            w.report(rr(110, 5), false);
+            for i in 0..4 {
+                w.sent(start.wrapping_add(i), true);
+            }
+            w.report(rr(0xcafe_0002, 0), true); // not sent yet
+            assert_eq!(w.repairs, 0);
+            w.report(rr(0xcafe_0001, 1), true);
+            assert_eq!(w.finish(), Some(0.02));
+            // A frozen low word cannot acknowledge a later cycle.
+            w.sent(start.wrapping_add(65539), true);
+            w.report(rr(1, 1), true);
+            assert_eq!(w.repairs, 0);
         }
     }
 
