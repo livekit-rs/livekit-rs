@@ -367,6 +367,8 @@ pub(crate) struct Transport {
     pub min_channel_capacity_bps: i64,
     /// `Prober.run`'s ticker re-arm: when the bucket clock next wants to run.
     pub prober_deadline: Option<Instant>,
+    /// str0m yielded a burst before emitting its remaining packets.
+    burst_pending: bool,
     /// Stop a stranded cluster if no eligible video sender becomes available.
     pub native_probe_expiry: Option<Instant>,
     /// Currently authorized bucket, cancelled when the cluster ends.
@@ -609,6 +611,7 @@ impl Transport {
             allocator_deficient: false,
             min_channel_capacity_bps,
             prober_deadline: None,
+            burst_pending: false,
             native_padding_id: None,
             native_probe_expiry: None,
             allocator_ping_at: None,
@@ -673,6 +676,17 @@ impl Transport {
 
     pub(crate) fn usable(&self) -> bool {
         !self.failed && self.rtc.is_alive()
+    }
+
+    pub(crate) fn probe_output_deadline(&self) -> Option<Instant> {
+        // Go sends a bucket synchronously. After str0m's 16-packet yield,
+        // service this sender's RTC timer before the next prober tick.
+        let poll = self.remote_feedback.as_ref().and_then(|f| f.deadline());
+        if self.burst_pending {
+            Some(poll.map_or(self.next_timeout, |at| at.min(self.next_timeout)))
+        } else {
+            poll
+        }
     }
 
     /// Current ICE path state for discovery; `connected` alone is latched after
@@ -1248,6 +1262,19 @@ impl Transport {
             (Some(feedback), Some(clock)) if feedback.deadline().is_some() => now.max(clock()),
             _ => now,
         };
+        self.drain_output(now, out, io, sink);
+        self.burst_pending = self.rtc.direct_api().padding_status().is_some_and(|p| {
+            p.mode == str0m::PaddingMode::Burst && p.status == str0m::PaddingStatus::Active
+        });
+    }
+
+    fn drain_output(
+        &mut self,
+        now: Instant,
+        out: &dyn PacketOut,
+        io: &mut IoCounters,
+        sink: &mut VecDeque<(TransportId, Event)>,
+    ) {
         let id = self.spec.id;
         // Media written by another transport's event (forwarding) is sent from
         // this poll. Without advancing the clock, str0m would stamp it with the

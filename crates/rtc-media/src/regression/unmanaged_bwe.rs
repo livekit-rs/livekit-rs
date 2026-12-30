@@ -537,6 +537,25 @@ fn controlled_consumer(native: bool, probe: bool) {
             }
             assert_eq!(blanks, 4);
             drop(wire);
+            // A busy input batch must resume a yielded burst without a room timeout.
+            let at = probe_at + Duration::from_millis(6);
+            rtc.direct_api()
+                .request_probe_packets(17, Duration::from_millis(100), at, Some(camera_mid))
+                .unwrap();
+            engine.drive_now(tid, at);
+            let sent = |engine: &mut MediaEngine| {
+                engine.transports.get_mut(&tid).unwrap().rtc.direct_api().padding_status().unwrap()
+            };
+            assert_eq!(sent(&mut engine).sent_packets, 16);
+            let resume = at + Duration::from_millis(1);
+            assert_eq!(engine.next_probe_deadline(), Some(resume));
+            engine.service_due_probes(resume - Duration::from_nanos(1));
+            assert_eq!(sent(&mut engine).sent_packets, 16);
+            engine.service_due_probes(resume);
+            let status = sent(&mut engine);
+            assert_eq!(status.sent_packets, 17);
+            assert_eq!(status.status, str0m::PaddingStatus::Completed);
+            let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
             // The share is exempt. Rebinding the camera must not authorize
             // another probe using the previous subscription's RR.
             rtc.direct_api()

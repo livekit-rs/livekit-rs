@@ -1052,7 +1052,7 @@ impl MediaEngine {
     /// Earliest pending packet emission for an active bandwidth probe.
     pub fn next_probe_deadline(&self) -> Option<Instant> {
         self.transports.values().filter(|t| t.rtc.is_alive()).flat_map(|t| {
-            [t.prober_deadline, t.remote_feedback.as_ref().and_then(|f| f.deadline())]
+            [t.prober_deadline, t.probe_output_deadline()]
         }).flatten().min()
     }
 
@@ -1070,7 +1070,7 @@ impl MediaEngine {
         self.prober_clock(now);
         for t in self.transports.values() {
             if t.rtc.is_alive()
-                && t.remote_feedback.as_ref().and_then(|f| f.deadline()).is_some_and(|at| at <= now)
+                && t.probe_output_deadline().is_some_and(|at| at <= now)
                 && !self.dirty.contains(&t.id())
             {
                 self.dirty.push(t.id());
