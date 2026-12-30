@@ -956,9 +956,7 @@ impl Session {
         // A paired repair SSRC is reserved even when the PT is wrong.
         // Falling through would let MID-based routing create a media source.
         if let Some(media) = self.fec.media_of(header.ssrc) {
-            if self.fec.repair_pair(header.ssrc, header.payload_type).is_some() {
-                self.handle_fec_repair_rtp(now, header, message, media);
-            }
+            self.handle_fec_repair_rtp(now, header, message, media);
             return;
         }
 
@@ -1069,15 +1067,12 @@ impl Session {
             return;
         };
 
-        let wire = [&buf[..header.header_len], data].concat();
+        // Go writeFEC accounts for authenticated transport arrivals before
+        // HandleFECPacketLocked checks the payload type. Only a matching
+        // repair can trigger a media report or enter the decoder.
+        let wire = self.fec.repair_pair(header.ssrc, header.payload_type)
+            .map(|_| [&buf[..header.header_len], data].concat());
         update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
-        if let Some(primary) = self.streams.stream_rx(&media_ssrc) {
-            primary.note_report_arrival(now);
-        }
-        self.fec.push(crate::fec_repair::FecInput::Repair {
-            ssrc: media_ssrc,
-            wire,
-        });
 
         // The pair is only declared for a video m-line, so the repair stream is video by
         // construction; Go's gate is the media buffer having a TWCC extension
@@ -1095,6 +1090,16 @@ impl Session {
                 max_twcc_report_bytes,
                 &mut self.feedback_tx,
             );
+        }
+
+        if let Some(wire) = wire {
+            if let Some(primary) = self.streams.stream_rx(&media_ssrc) {
+                primary.note_report_arrival(now);
+            }
+            self.fec.push(crate::fec_repair::FecInput::Repair {
+                ssrc: media_ssrc,
+                wire,
+            });
         }
     }
 
@@ -3928,6 +3933,10 @@ mod tests {
         );
         media.set_remote_pts(vec![params.pt()]);
         session.add_media(media);
+        session.enable_twcc_feedback = true;
+        session.enable_livekit_publisher_twcc();
+        session.exts.set(3, crate::rtp_::Extension::TransportSequenceNumber);
+        session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
         session.exts.set(1, crate::rtp_::Extension::RtpMid);
         session.fec.declare(crate::FecPair {
             media: 101.into(),
@@ -3936,15 +3945,25 @@ mod tests {
         });
         let wire = [
             0x90, *params.pt(), 0, 1, 0, 0, 0, 1, 0, 0, 0, 201,
-            0xbe, 0xde, 0, 1, 0x10, b'v', 0, 0, 0xa8, 0x81, 0x23, 0x60, 0x82, 1,
+            0xbe, 0xde, 0, 2, 0x10, b'v', 0x31, 1, 144, 0, 0, 0, 0xa8, 0x81, 0x23, 0x60, 0x82, 1,
         ];
         let header = RtpHeader::parse(&wire, &session.exts).unwrap();
         let packet = tx.protect_rtp(&wire, &header, 1);
+        let mut corrupt = packet.to_vec();
+        *corrupt.last_mut().unwrap() ^= 1;
+        session.handle_rtp_receive(now, &corrupt);
+        assert!(session.twcc_rx_register.max_seq().is_none());
         session.handle_rtp_receive(now, &packet);
+        assert_eq!(session.twcc_rx_register.max_seq().map(|s| *s), Some(400));
         assert!(!session.streams.has_stream_rx(201.into()));
         assert!(session.fec.take().is_empty());
 
         session.fec.remove(201.into());
+        let mut wire = wire;
+        wire[3] = 2;
+        wire[20] = 145;
+        let header = RtpHeader::parse(&wire, &session.exts).unwrap();
+        let packet = tx.protect_rtp(&wire, &header, 2);
         session.handle_rtp_receive(now, &packet);
         assert!(session.streams.has_stream_rx(201.into()));
     }
