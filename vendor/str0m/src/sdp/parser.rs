@@ -2,7 +2,7 @@ use crate::Candidate;
 use crate::crypto::Fingerprint;
 #[cfg(test)]
 use crate::io::TcpType;
-use crate::rtp_::{Direction, Extension, Frequency, Mid, Pt, SessionId, Ssrc};
+use crate::rtp_::{Extension, Frequency, Mid, Pt, SessionId, Ssrc};
 use combine::error::*;
 use combine::parser::char::*;
 use combine::parser::combinator::*;
@@ -396,20 +396,25 @@ where
 
     // a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level
     // a=extmap:<value>["/"<direction>] <URI> <extensionattributes>
-    let extmap = attribute_line(
-        "extmap",
-        (
-            many1::<String, _, _>(satisfy(|c| c != '/' && c != ' ')).and_then(|s| {
-                s.parse::<u8>()
-                    .map_err(StreamErrorFor::<Input>::message_format)
-            }),
-            optional((token('/'), not_sp().map(|d| Direction::from(&d[..])))),
-            token(' '),
-            not_sp().map(|uri| Extension::from_sdp_uri(&uri)),
-            optional((token(' '), any_value())),
-        ),
-    )
-    .map(|(id, _dir_opt, _, ext, _ext_opt)| MediaAttribute::ExtMap { id, ext });
+    let extmap = attribute_line("extmap", any_value()).map(|raw| {
+        // Pion splits on whitespace and validates a single direction suffix.
+        // Direction is not part of the negotiated URI-to-ID mapping.
+        let mut fields = raw.split_whitespace();
+        let mut parts = fields.next().unwrap_or_default().split('/');
+        let id = parts.next().and_then(|v| v.parse::<u8>().ok());
+        let direction = parts.next();
+        let invalid = direction.is_some()
+            && parts.next().is_none()
+            && !matches!(direction, Some("sendonly" | "recvonly" | "sendrecv" | "inactive"));
+        match (id, fields.next()) {
+            (Some(id), Some(uri)) if !invalid => MediaAttribute::ExtMap {
+                id,
+                ext: Extension::from_sdp_uri(uri),
+            },
+            // Preserve malformed attributes for rejection in assert_consistency.
+            _ => MediaAttribute::Unused(format!("extmap:{raw}")),
+        }
+    });
 
     let direction = choice((
         attempt(attribute_line_flag("recvonly").map(|_| MediaAttribute::RecvOnly)),

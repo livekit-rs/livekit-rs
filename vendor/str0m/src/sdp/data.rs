@@ -49,10 +49,14 @@ impl Sdp {
         // Pion SDP ExtMap.Unmarshal bounds negotiated IDs more tightly than
         // the two-byte RTP wire format. Check every MID before applying changes.
         for attr in self.media_lines.iter().flat_map(|media| &media.attrs) {
-            if let MediaAttribute::ExtMap { id, .. } = attr {
-                if !(1..=246).contains(id) {
+            match attr {
+                MediaAttribute::ExtMap { id, .. } if !(1..=246).contains(id) => {
                     return Err(SdpError::Inconsistent(format!("invalid extmap ID {id}")));
                 }
+                MediaAttribute::Unused(line) if line == "extmap" || line.starts_with("extmap:") => {
+                    return Err(SdpError::Inconsistent("invalid extmap attribute".into()));
+                }
+                _ => {}
             }
         }
         match self.do_assert_consistency() {

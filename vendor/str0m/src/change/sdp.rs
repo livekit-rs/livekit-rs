@@ -68,6 +68,8 @@ impl<'a> SdpApi<'a> {
     pub fn accept_offer(self, offer: SdpOffer) -> Result<SdpAnswer, RtcError> {
         debug!("Accept offer");
 
+        offer.assert_consistency()?;
+
         // Invalidate any outstanding PendingOffer.
         self.rtc.next_change_id();
 
@@ -182,6 +184,7 @@ impl<'a> SdpApi<'a> {
             ));
         }
 
+        answer.assert_consistency()?;
         add_ice_details(self.rtc, &answer, Some(&pending))?;
 
         // Ensure setup=active/passive is corresponding remote and init dtls.
@@ -993,8 +996,6 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
 }
 
 fn apply_offer(session: &mut Session, offer: SdpOffer) -> Result<(), RtcError> {
-    offer.assert_consistency()?;
-
     update_session(session, &offer);
 
     let bundle_mids = offer.bundle_mids();
@@ -1012,8 +1013,6 @@ fn apply_answer(
     pending: Changes,
     answer: SdpAnswer,
 ) -> Result<(), RtcError> {
-    answer.assert_consistency()?;
-
     update_session(session, &answer);
 
     let bundle_mids = answer.bundle_mids();
@@ -2000,6 +1999,40 @@ mod test {
     use crate::sdp::RtpMap;
 
     use super::*;
+
+    #[test]
+    fn extmap_fields_match_pion() {
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let peer = || Rtc::builder().set_extension(6, Extension::PlayoutDelay).build(now);
+        let mut client = peer();
+        let mut change = client.sdp_api();
+        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = change.apply().unwrap();
+        let text = offer.to_sdp_string();
+        let answer = peer().sdp_api().accept_offer(offer).unwrap();
+        let invalid = answer.to_sdp_string().replace("a=extmap:6 ", "a=extmap:6/bogus ");
+        let answer = SdpAnswer::from_sdp_string(&invalid).unwrap();
+        assert!(client.sdp_api().accept_answer(pending, answer).is_err());
+        assert!(client.remote_fingerprint.is_none());
+
+        for (fields, valid) in [
+            ("42  ", true), ("42\t", true), ("42/sendonly ", true),
+            ("42/recvonly ", true), ("42/inactive ", true), ("42/sendrecv ", true),
+            ("42/bogus ", false), ("42/SENDONLY ", false), ("42/ ", false),
+            ("256 ", false), ("abc ", false),
+        ] {
+            let sdp = text.replace("a=extmap:6 ", &format!("a=extmap:{fields}"));
+            let offer = SdpOffer::from_sdp_string(&sdp).unwrap();
+            let mut server = peer();
+            let result = server.sdp_api().accept_offer(offer);
+            assert_eq!(result.is_ok(), valid, "{fields:?}");
+            assert_eq!(server.remote_fingerprint.is_some(), valid, "{fields:?}");
+            if let Ok(answer) = result {
+                assert!(answer.to_sdp_string().contains("a=extmap:42 "), "{fields:?}");
+            }
+        }
+    }
 
     #[test]
     fn playout_negotiation_matches_pion_video_sender_parameters() {
