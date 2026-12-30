@@ -146,6 +146,15 @@ fn receiver_registration_eligible(streams: &[u32], uses_rids: bool) -> bool {
     !uses_rids && streams.first().is_some_and(|ssrc| *ssrc != 0)
 }
 
+fn repair_group_ssrc<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<u32> {
+    if !matches!(fields.next()?, "FID" | "FEC-FR") {
+        return None;
+    }
+    fields.next()?.parse::<u32>().ok()?;
+    let repair = fields.next()?.parse::<u32>().ok()?;
+    fields.next().is_none().then_some(repair)
+}
+
 fn sdp_receiver_sources(section: &str) -> (Vec<u32>, bool) {
     let mut streams = Vec::<u32>::new();
     let mut repair = std::collections::HashSet::<u32>::new();
@@ -153,12 +162,7 @@ fn sdp_receiver_sources(section: &str) -> (Vec<u32>, bool) {
     let mut has_rid = false;
     for line in section.lines().map(|v| v.trim_end_matches('\r')) {
         if let Some(value) = line.strip_prefix("a=ssrc-group:") {
-            let parts: Vec<_> = value.split(' ').collect();
-            if parts.len() == 3
-                && matches!(parts[0], "FID" | "FEC-FR")
-                && parts[1].parse::<u32>().is_ok()
-                && let Ok(ssrc) = parts[2].parse::<u32>()
-            {
+            if let Some(ssrc) = repair_group_ssrc(value.split(' ')) {
                 repair.insert(ssrc);
                 streams.retain(|v| *v != ssrc);
             }
@@ -1719,6 +1723,8 @@ impl MediaEngine {
         if !t.fec_pairs.is_empty() {
             let repairs: std::collections::HashSet<_> =
                 pairs.iter().map(|&(repair, _)| repair).collect();
+            let mut reassigned = std::collections::HashSet::new();
+            let mut non_primary = std::collections::HashSet::new();
             for section in sdp_munge::split_sections(sdp).1 {
                 if !matches!(sdp_munge::section_kind(section), Some("audio" | "video"))
                     || matches!(sdp_munge::section_direction(section), Some("recvonly" | "inactive"))
@@ -1726,19 +1732,28 @@ impl MediaEngine {
                 {
                     continue;
                 }
-                for id in sdp_munge::section_ssrcs(section) {
-                    if repairs.contains(&id) {
-                        continue;
-                    }
-                    let Some(media) = t.fec_pairs.remove(&id) else {
-                        continue;
-                    };
-                    t.rtc.clear_fec_pair(id.into());
-                    if t.fec_flows.get(&media).is_some_and(|flow| flow.cfg().repair == id) {
-                        t.fec_flows.remove(&media);
-                    }
+                let ids = sdp_munge::section_ssrcs(section);
+                // A former protected video source can become an RTX or
+                // FEC sender. Its old decoder cannot follow that SSRC.
+                if sdp_munge::section_kind(section) == Some("audio") {
+                    non_primary.extend(ids.iter().copied());
+                } else {
+                    non_primary.extend(section.lines().filter_map(|line| {
+                        repair_group_ssrc(line.strip_prefix("a=ssrc-group:")?.split_whitespace())
+                    }));
                 }
+                reassigned.extend(ids.into_iter().filter(|id| !repairs.contains(id)));
             }
+            t.fec_pairs.retain(|&repair, media| {
+                if !reassigned.contains(&repair) && !non_primary.contains(media) {
+                    return true;
+                }
+                t.rtc.clear_fec_pair(repair.into());
+                if t.fec_flows.get(media).is_some_and(|flow| flow.cfg().repair == repair) {
+                    t.fec_flows.remove(media);
+                }
+                false
+            });
         }
         for &(fec, base) in &pairs {
             // A repair SSRC moving away ends its decoder's recovery window.

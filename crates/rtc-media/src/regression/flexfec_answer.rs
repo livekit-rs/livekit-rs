@@ -293,3 +293,33 @@ fn fec_fr_pairs_are_recorded_only_behind_the_same_gate_go_binds_them() {
     assert_eq!(down_only.get(&1229968511), Some(&3056252050));
     assert!(pairs(FlexFec::default()).is_empty());
 }
+
+#[test]
+fn former_primary_cannot_keep_its_decoder_when_reassigned_to_a_repair_role() {
+    let now = Instant::now();
+    let gate = FlexFec { upstream_enabled: true, downstream_enabled: false };
+    let video = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 53\r\na=mid:v\r\na=sendonly\r\n\
+                 a=rtpmap:96 VP8/90000\r\na=rtpmap:53 flexfec-03/90000\r\n";
+    for group in ["FID", "FEC-FR", "audio"] {
+        let (mut engine, tid) = publisher(now, false, gate);
+        let initial = format!("{video}a=ssrc-group:FEC-FR 101 201\r\na=ssrc-group:FEC-FR 102 202\r\n");
+        engine.note_fec_pairs(tid, &initial, true);
+        assert_eq!(engine.transports[&tid].fec_flows.len(), 2);
+        let switched = if group == "audio" {
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\na=ssrc:101 cname:new\r\n".to_owned()
+        } else {
+            format!("{video}a=ssrc:101 cname:old\r\na=ssrc-group:{group} 103 101\r\n")
+        };
+        engine.note_fec_pairs(tid, &switched, true);
+        let transport = &engine.transports[&tid];
+        assert!(!transport.fec_pairs.contains_key(&201), "{group}");
+        assert!(!transport.fec_flows.contains_key(&101));
+        assert_eq!(transport.fec_flows[&102].cfg().repair, 202);
+        if group == "FEC-FR" {
+            assert_eq!(transport.fec_flows[&103].cfg().repair, 101);
+        }
+        // Returning as a primary without a fresh pair must not revive 201.
+        engine.note_fec_pairs(tid, &format!("{video}a=ssrc:101 cname:new\r\n"), true);
+        assert!(!engine.transports[&tid].fec_flows.contains_key(&101));
+    }
+}
