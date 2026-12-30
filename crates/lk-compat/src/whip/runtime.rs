@@ -29,6 +29,9 @@ pub enum Failure {
     NotFound,
     RoomNotFound,
     RoomGone,
+    /// Transport rejected a PATCH. PSRPC uses InvalidArgument even when
+    /// the HTTP handler does not recognize the message as a 400 response.
+    IcePatch(String),
     InvalidFragment,
     MidMismatch,
     CredentialMismatch,
@@ -392,7 +395,9 @@ struct Owner {
 
 struct IceDescriptions {
     remote: Document,
-    local: Option<Answer>,
+    // Only the current ETag or credential lookup error is needed by trickle.
+    // Do not keep a second copy of the complete answer SDP.
+    local_tag: Result<String, Failure>,
     pending: BTreeMap<u32, Document>,
 }
 
@@ -400,7 +405,7 @@ impl IceDescriptions {
     fn new(offer: &str) -> Self {
         Self {
             remote: Document::from_validated(offer),
-            local: None,
+            local_tag: Err(Failure::RoomGone),
             pending: BTreeMap::new(),
         }
     }
@@ -445,12 +450,16 @@ impl IceDescriptions {
                 message,
                 ..
             } => {
-                self.pending.remove(&request_id);
-                (waiting == Some(request_id)).then_some(Err(Failure::Internal(message)))
+                let failure = if self.pending.remove(&request_id).is_some() {
+                    Failure::IcePatch(message)
+                } else {
+                    Failure::Internal(message)
+                };
+                (waiting == Some(request_id)).then_some(Err(failure))
             }
             SignalEvent::Answer { id, sdp, .. } => {
                 if id == 0 {
-                    if waiting != Some(0) || self.local.is_some() {
+                    if waiting != Some(0) || self.local_tag.is_ok() {
                         return None;
                     }
                 } else {
@@ -460,22 +469,30 @@ impl IceDescriptions {
                     // can no longer describe the current peer connection.
                     self.pending.retain(|key, _| *key > id);
                 }
-                self.local = None;
-                let result = Document::from_validated(&sdp)
+                self.local_tag = Document::from_validated(&sdp)
                     .effective_ice_credentials()
-                    .map_err(|e| Failure::Internal(format!("local ICE credentials: {e:?}")))
-                    .map(|(ice_session_id, _)| Answer {
+                    .map(|(ufrag, _)| ufrag)
+                    .map_err(|error| Failure::Internal(credential_message(error)));
+                (waiting == Some(id)).then(|| {
+                    self.local_tag.clone().map(|ice_session_id| Answer {
                         sid: sid.clone(),
                         sdp,
                         ice_session_id,
-                    });
-                if let Ok(answer) = &result {
-                    self.local = Some(answer.clone());
-                }
-                (waiting == Some(id)).then_some(result)
+                    })
+                })
             }
             _ => None,
         }
+    }
+}
+
+fn credential_message(error: super::fragment::Error) -> String {
+    match error {
+        super::fragment::Error::MissingUfrag => {
+            "SetRemoteDescription called with no ice-ufrag".into()
+        }
+        super::fragment::Error::MissingPwd => "SetRemoteDescription called with no ice-pwd".into(),
+        other => other.to_string(),
     }
 }
 
@@ -485,21 +502,16 @@ fn parse_trickle(remote: &Document, text: &str) -> Result<Fragment, Failure> {
     let fragment = Fragment::parse(text).map_err(|_| Failure::InvalidFragment)?;
     let mid = remote
         .bundle_mid()
-        .ok_or_else(|| Failure::Internal(super::fragment::Error::MissingBundle.to_string()))?;
+        .ok_or_else(|| Failure::IcePatch(super::fragment::Error::MissingBundle.to_string()))?;
     if fragment.media.mid != mid {
         return Err(Failure::MidMismatch);
     }
     let (u, p) = fragment
         .credentials()
         .map_err(|_| Failure::InvalidFragment)?;
-    let (ru, rp) = remote.effective_ice_credentials().map_err(|err| {
-        let message = match err {
-            super::fragment::Error::MissingUfrag => "SetRemoteDescription called with no ice-ufrag",
-            super::fragment::Error::MissingPwd => "SetRemoteDescription called with no ice-pwd",
-            other => return Failure::Internal(other.to_string()),
-        };
-        Failure::Internal(message.into())
-    })?;
+    let (ru, rp) = remote
+        .effective_ice_credentials()
+        .map_err(|error| Failure::IcePatch(credential_message(error)))?;
     if (!u.is_empty() && u != ru) || (!p.is_empty() && p != rp) {
         return Err(Failure::CredentialMismatch);
     }
@@ -529,7 +541,7 @@ mod trickle_validation {
                 Err(Failure::InvalidFragment)
             ));
             assert!(
-                matches!(parse_trickle(&remote, valid), Err(Failure::Internal(s)) if s == message)
+                matches!(parse_trickle(&remote, valid), Err(Failure::IcePatch(s)) if s == message)
             );
         }
         let remote = Document::from_validated(&format!("{group}{media}"));
@@ -693,10 +705,10 @@ impl Owner {
         Ok(())
     }
     async fn trickle(&mut self, tag: &str, text: &str, deadline: Instant) -> Result<(), Failure> {
-        let current = self.ice.local.as_ref().ok_or(Failure::RoomGone)?;
-        if current.ice_session_id != tag {
+        let current = self.ice.local_tag.as_deref().map_err(Clone::clone)?;
+        if current != tag {
             return Err(Failure::IceSessionMismatch {
-                expected: current.ice_session_id.clone(),
+                expected: current.to_owned(),
                 got: tag.to_owned(),
             });
         }
@@ -723,14 +735,14 @@ impl Owner {
     async fn restart(&mut self, text: &str, deadline: Instant) -> Result<Answer, Failure> {
         let fragment = Fragment::parse(text).map_err(|_| Failure::InvalidFragment)?;
         if self.ice.remote.wire_size() + text.len() > super::fragment::MAX_SDP_BYTES {
-            return Err(Failure::Internal(
+            return Err(Failure::IcePatch(
                 super::fragment::Error::DescriptionLimit.to_string(),
             ));
         }
         let mut updated = self.ice.remote.clone();
         fragment
             .patch(&mut updated)
-            .map_err(|e| Failure::Internal(e.to_string()))?;
+            .map_err(|e| Failure::IcePatch(e.to_string()))?;
         let id = self.next_id;
         self.next_id = self
             .next_id
@@ -840,7 +852,7 @@ mod restart_tests {
         ice.before_patch(&sid, &mut output, deadline())
             .await
             .unwrap();
-        assert_eq!(ice.local.as_ref().unwrap().ice_session_id, "local1");
+        assert_eq!(ice.local_tag.as_deref().unwrap(), "local1");
         assert_eq!(ice.remote.effective_ice_credentials().unwrap().0, "remote1");
 
         ice.pending
@@ -867,6 +879,47 @@ mod restart_tests {
     }
 
     #[test]
+    fn missing_local_credentials_and_rejected_remote_sdp_have_distinct_rpc_codes() {
+        use crate::whip::cluster::rpc_error;
+        let sid = ParticipantSid::from("PA_whip");
+        let mut ice = IceDescriptions::new(&sdp("remote0"));
+        ice.observe(&sid, answer(0), Some(0)).unwrap().unwrap();
+        let fragment = "m=audio 9 RTP/AVP 0\na=mid:0\na=ice-ufrag:u\na=ice-pwd:p\n";
+        let remote = rpc_error(parse_trickle(&ice.remote, fragment).unwrap_err());
+        assert_eq!(remote.code, "invalid_argument");
+        assert_eq!(remote.message, "could not get bundle mid");
+        ice.pending
+            .insert(1, Document::from_validated(&sdp("remote1")));
+        let mut rejected = answer(1);
+        if let SignalEvent::Answer { sdp, .. } = &mut rejected {
+            *sdp = "v=0\r\na=ice-ufrag:only\r\n".into();
+        }
+        let local = rpc_error(ice.observe(&sid, rejected, Some(1)).unwrap().unwrap_err());
+        assert_eq!(local.code, "internal");
+        assert_eq!(local.message, "SetRemoteDescription called with no ice-pwd");
+        ice.pending
+            .insert(2, Document::from_validated(&sdp("remote2")));
+        let rejected = SignalEvent::RequestResponse {
+            token: 0,
+            request_id: 2,
+            outcome: rtc_core::session::RequestOutcome::UnclassifiedError,
+            message: "offer rejected".into(),
+        };
+        let patch = rpc_error(ice.observe(&sid, rejected, Some(2)).unwrap().unwrap_err());
+        assert_eq!(patch.code, "invalid_argument");
+        assert_eq!(patch.message, "offer rejected");
+        // Rejecting a subsequent offer cannot resurrect the obsolete tag.
+        assert_eq!(
+            rpc_error(ice.local_tag.clone().unwrap_err()).message,
+            local.message
+        );
+        ice.pending
+            .insert(3, Document::from_validated(&sdp("remote3")));
+        ice.observe(&sid, answer(3), None);
+        assert_eq!(ice.local_tag.unwrap(), "local3");
+    }
+
+    #[test]
     fn late_success_survives_failure_of_the_next_restart() {
         let sid = ParticipantSid::from("PA_whip");
         let mut ice = IceDescriptions::new(&sdp("remote0"));
@@ -883,7 +936,7 @@ mod restart_tests {
         };
         assert!(ice.observe(&sid, rejected, Some(2)).unwrap().is_err());
         assert!(ice.pending.is_empty());
-        assert_eq!(ice.local.unwrap().ice_session_id, "local1");
+        assert_eq!(ice.local_tag.unwrap(), "local1");
         assert_eq!(ice.remote.effective_ice_credentials().unwrap().0, "remote1");
     }
 
@@ -898,7 +951,7 @@ mod restart_tests {
         assert_eq!(accepted.ice_session_id, "local2");
         assert!(ice.pending.is_empty());
         assert!(ice.observe(&sid, answer(1), None).is_none());
-        assert_eq!(ice.local.unwrap().ice_session_id, "local2");
+        assert_eq!(ice.local_tag.unwrap(), "local2");
         assert_eq!(ice.remote.effective_ice_credentials().unwrap().0, "remote2");
     }
 }

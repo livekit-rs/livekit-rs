@@ -70,12 +70,13 @@ fn limits() -> ServerLimits {
         allow_skip_claim: false,
     }
 }
-fn rpc_error(value: Failure) -> RpcError {
+pub(super) fn rpc_error(value: Failure) -> RpcError {
     let code = match &value {
         Failure::NotFound | Failure::RoomNotFound => "not_found",
-        Failure::InvalidFragment | Failure::MidMismatch | Failure::CredentialMismatch => {
-            "invalid_argument"
-        }
+        Failure::IcePatch(_)
+        | Failure::InvalidFragment
+        | Failure::MidMismatch
+        | Failure::CredentialMismatch => "invalid_argument",
         Failure::IceSessionMismatch { .. } => "failed_precondition",
         Failure::Deadline => "deadline_exceeded",
         Failure::NoResponse => "unavailable",
@@ -434,7 +435,7 @@ impl WhipRpc {
                                 .map_err(rpc_error)?;
                             let fragment = Document::from_validated(&answer.sdp)
                                 .extract_fragment()
-                                .map_err(|e| RpcError::new("internal", e.to_string()))?;
+                                .map_err(|e| RpcError::new("invalid_argument", e.to_string()))?;
                             Ok(rpc::WhipParticipantIceRestartResponse {
                                 ice_session_id: answer.ice_session_id,
                                 sdp_fragment: fragment.marshal(),

@@ -668,6 +668,7 @@ fn failure_message(error: Failure) -> String {
         Failure::RoomNotFound => "requested room does not exist".into(),
         Failure::NotFound => "participant does not exist".into(),
         Failure::RoomGone => "participant is closed".into(),
+        Failure::IcePatch(message) => message,
         Failure::InvalidFragment => "invalid sdp fragment".into(),
         Failure::MidMismatch => "media mid does not match bundle mid".into(),
         Failure::CredentialMismatch => "ice credential mismatch".into(),
