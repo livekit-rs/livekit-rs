@@ -1084,3 +1084,53 @@ fn invalid_dd_cannot_activate_a_polled_tracker() {
         }
     }
 }
+
+#[test]
+fn independent_av1_upper_layers_include_lower_cost_in_allocator() {
+    use rtc_core::model::{TrackCodec, VideoLayerMode};
+    let now = Instant::now();
+    let (mut e, tid, di, _peer, _) = peer_stats_connected_fixture(now);
+    let down = e.downs.get_mut(di).unwrap();
+    down.max_spatial = 2;
+    let up = e.ups.get_mut(down.up).unwrap();
+    up.mime = "video/AV1".into();
+    up.svc = true;
+    up.spec.codecs = vec![TrackCodec {
+        mime_type: up.mime.clone(),
+        layer_mode: VideoLayerMode::MultipleSpatialLayersPerStream,
+        ..Default::default()
+    }];
+    let mut ext = str0m::rtp::ExtensionValues::default();
+    ext.user_values.set(crate::av1::RawDescriptor(
+        vec![0xc0, 0, 1, 0x80, 0x01, 0xba, 0x20].into(),
+    ));
+    up.av1_packets.parse(&ext, 1, now, false).unwrap();
+    let interval = Duration::from_millis(500);
+    let mut config = rtc_core::config::VideoBitrateReport::default();
+    config.video = [None, Some(interval / 2), Some(interval)];
+    up.configure_bitrate_reports(config);
+    assert!(up.independent_dd_trackers());
+    up.max_seen_temporal = Some(0);
+    up.svc_published = Some(2);
+    for (layer, bytes) in [(1, 12_500), (2, 25_000)] {
+        up.stats[layer].last_seen = Some(now);
+        up.record_bitrate_bytes(layer as i32, 0, bytes, now);
+    }
+    let at = now + interval;
+    up.advance_bitrate_reports(at);
+    let rates = up.active_bitrates(up.bitrate_observation().bitrates, up.available(at));
+    assert_eq!(rates[2][0], 600_000);
+    e.allocate_transport(tid, at);
+    let down = e.downs.get(di).unwrap();
+    assert_eq!(down.last_grant.spatial, 2);
+    assert_eq!(down.last_requested_bps, 600_000);
+
+    // Only S1 closes another window. Its fresh cost must reach S2 even
+    // though S2's own cached report has not changed.
+    let up = e.ups.get_mut(down.up).unwrap();
+    up.record_bitrate_bytes(1, 0, 9_375, at);
+    let next = at + interval / 2;
+    up.advance_bitrate_reports(next);
+    e.allocate_transport(tid, next);
+    assert_eq!(e.downs.get(di).unwrap().last_requested_bps, 700_000);
+}

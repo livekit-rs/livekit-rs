@@ -1808,6 +1808,10 @@ impl UpTrack {
         self.max_seen_temporal = self.max_seen_temporal.max(highest);
     }
 
+    pub(crate) fn has_independent_spatial_costs(&self) -> bool {
+        self.vp9_spatial_packets() || self.independent_dd_trackers()
+    }
+
     /// `StreamTrackerManager.getLayeredBitrateLocked` (`streamtrackermanager.go:491-524`)
     /// for this source: the dependency-descriptor tracker reports the raw per-cell
     /// rates it counted, the packet tracker reports each temporal cell accumulated with
@@ -1831,7 +1835,7 @@ impl UpTrack {
         }
         // StreamTrackerManager.getLayeredBitrateLocked adds dependencies
         // after masking. Descend so S2 sees the original S1, not S0 twice.
-        if self.vp9_spatial_packets() || self.independent_dd_trackers() {
+        if self.has_independent_spatial_costs() {
             for spatial in (1..rates.len()).rev() {
                 let (lower, current) = rates.split_at_mut(spatial);
                 for (temporal, rate) in current[0].iter_mut().enumerate() {

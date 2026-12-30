@@ -3180,7 +3180,7 @@ impl MediaEngine {
                         // Independent spatial report clocks can change a
                         // dependency without changing the upper layer epoch.
                         // Combine only live cells, before adding repair cost.
-                        if u.vp9_spatial_packets() {
+                        if u.has_independent_spatial_costs() {
                             for (row, live) in resolved.iter_mut().zip(live_rates) {
                                 for (cell, rate) in row.iter_mut().zip(live) {
                                     if rate != 0 {
