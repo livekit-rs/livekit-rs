@@ -690,7 +690,7 @@ impl Room {
                 .push(crate::room::participant::DeferredPublication {
                     pending: original,
                     info,
-                    sdp_receiver,
+                    requires_rid_snapshot: media.kind == TrackKind::Video && !media.rids.is_empty(),
                     sdp_registered,
                     needs_rtp,
                 });

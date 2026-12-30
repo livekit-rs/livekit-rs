@@ -1807,3 +1807,45 @@ fn pending_audio_publishes_on_authenticated_rtp_before_frame_assembly() {
     assert!(publication_tracks(&room.take_effects()).is_empty());
     assert_eq!(room.participants[&alice.sid].info.tracks[0].mime_type, "audio/red");
 }
+
+#[test]
+fn pending_video_without_rid_publishes_before_frame_assembly() {
+    use crate::media_api::PublicationRegistration::Pending;
+
+    for has_rid in [true, false] {
+        let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+        connected(&mut room, &alice.sid, transport, now);
+        let mut media = video_media(&alice, transport, Pending);
+        if has_rid {
+            media.rids.push("f".into());
+        }
+        room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+        assert!(publication_tracks(&room.take_effects()).is_empty());
+        let registration = MediaEvent::PublicationRtpRegistered {
+            participant: alice.sid.clone(),
+            transport,
+            track_sid: ack.sid.clone(),
+            mime_type: "video/VP8".into(),
+            payload_type: 96,
+            receiver_layers: None,
+        };
+        room.handle_media_event(registration, now);
+        let published = publication_tracks(&room.take_effects());
+        if has_rid {
+            assert!(published.is_empty());
+            continue;
+        }
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].sid, ack.sid);
+        assert_eq!(published[0].mime_type, "video/VP8");
+        room.handle_media_event(
+            MediaEvent::TrackMediaStarted {
+                track_sid: ack.sid,
+                mime_type: "video/VP8".into(),
+                layers: ack.layers,
+            },
+            now,
+        );
+        assert!(publication_tracks(&room.take_effects()).is_empty());
+    }
+}
