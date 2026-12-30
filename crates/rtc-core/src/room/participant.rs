@@ -136,6 +136,9 @@ pub(crate) struct DataSubscription {
     /// A settings-only entry has no live route until explicitly subscribed again.
     pub keep_until: Option<Instant>,
     pub desired_since: Instant,
+    /// A resolved source is watched even when the publisher denies access.
+    /// Losing the route can detach this watch without changing the last notice.
+    pub observing_source: bool,
     /// First resolved permission and later changes are signalled independently of binding.
     pub reported_allowed: Option<bool>,
     pub handle: Option<u16>,

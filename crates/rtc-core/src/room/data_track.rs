@@ -22,6 +22,7 @@ impl Participant {
         Some(self.data_subscriptions.entry(track).or_insert(DataSubscription {
             desired_since: now,
             keep_until: None,
+            observing_source: false,
             reported_allowed: None,
             handle: None,
             target_fps: None,
@@ -203,14 +204,22 @@ impl Room {
             .iter_mut()
             .filter_map(|(subscriber, p)| {
                 let sub = p.data_subscriptions.get(&info.sid)?;
-                if sub.keep_until.is_some() {
+                // CanSubscribe is checked before the Go resolver attaches a
+                // removal observer. An unresolved request still awaits its source.
+                if !sub.observing_source {
                     return None;
                 }
+                let bound = sub.handle.is_some();
                 p.data_subscriptions.remove(&info.sid);
-                Some(subscriber.clone())
+                Some((subscriber.clone(), bound))
             })
             .collect();
-        for subscriber in affected {
+        for (subscriber, bound) in affected {
+            // handleDataDownTrackClose and subscription cleanup each publish
+            // the remaining map. A denied subscription has no close callback.
+            if bound {
+                self.send_data_handles(&subscriber);
+            }
             self.send_data_handles(&subscriber);
         }
         // `onDataTrackUnpublished` broadcasts with `skipSource` (`room.go:1263`), and upstream guards
@@ -303,7 +312,10 @@ impl Room {
             .data_subscriptions
             .values_mut()
             .filter(|sub| sub.keep_until.is_some())
-            .filter_map(|sub| sub.handle.take())
+            .filter_map(|sub| {
+                sub.observing_source = false;
+                sub.handle.take()
+            })
             .count();
         if closed != 0 {
             // Go sends a snapshot per close, excluding every undesired track.
@@ -349,20 +361,22 @@ impl Room {
             if let (Some(allowed), Some(publisher_sid)) = (permission, publisher.as_ref())
                 && let Some(sub) = self.participants.get_mut(&subscriber)
                     .and_then(|p| p.data_subscriptions.get_mut(&track))
-                && sub.reported_allowed != Some(allowed)
             {
-                if allowed {
-                    sub.desired_since = now;
+                sub.observing_source = true;
+                if sub.reported_allowed != Some(allowed) {
+                    if allowed {
+                        sub.desired_since = now;
+                    }
+                    sub.reported_allowed = Some(allowed);
+                    self.signal(
+                        &subscriber,
+                        SignalEvent::SubscriptionPermissionUpdate {
+                            participant_sid: publisher_sid.clone(),
+                            track_sid: track.clone(),
+                            allowed,
+                        },
+                    );
                 }
-                sub.reported_allowed = Some(allowed);
-                self.signal(
-                    &subscriber,
-                    SignalEvent::SubscriptionPermissionUpdate {
-                        participant_sid: publisher_sid.clone(),
-                        track_sid: track.clone(),
-                        allowed,
-                    },
-                );
             }
             let allowed = permission == Some(true);
             let bound = self.participants
@@ -393,6 +407,7 @@ impl Room {
                 sub.handle = Some(handle);
             } else {
                 sub.handle = None;
+                sub.observing_source = permission.is_some();
             }
 
             if let Some(publisher) = publisher {

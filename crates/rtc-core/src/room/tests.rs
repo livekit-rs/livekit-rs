@@ -4157,6 +4157,41 @@ fn data_track_first_publish_announces_active_publisher_immediately() {
 }
 
 #[test]
+fn data_track_unpublish_only_retires_observed_routes() {
+    for enabled in [true, false] {
+        let (mut room, now) = room();
+        let publisher = room.join(params("pub", 17, true), now).unwrap();
+        let mut options = params("sub", 17, true);
+        options.grants.video.can_subscribe = Some(enabled);
+        options.auto_subscribe_data_track = true;
+        let sub = room.join(options, now).unwrap();
+        activate_data_participant(&mut room, &sub.sid, now);
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::PublishDataTrack(data_publish(3, "position")),
+            now,
+        );
+        let track = room.participants[&publisher.sid].info.data_tracks[0].sid.clone();
+        let route = &room.participants[&sub.sid].data_subscriptions[&track];
+        assert_eq!(route.handle.is_some(), enabled);
+        room.take_effects();
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::UnpublishDataTrack { token: 92, pub_handle: 3 },
+            now,
+        );
+        let events = signals_to(&room.take_effects(), &sub.sid);
+        let empty = events.iter().filter(|e| {
+            matches!(e, SignalEvent::DataTrackSubscriberHandles(map) if map.is_empty())
+        });
+        assert_eq!(empty.count(), if enabled { 2 } else { 0 });
+        assert_eq!(room.participants[&sub.sid].data_subscriptions.contains_key(&track), !enabled);
+    }
+}
+
+#[test]
 fn data_track_unpublish_marks_version_after_room_notification() {
     let (mut room, now) = room();
     let publisher = room.join(params("pub", 17, true), now).unwrap();

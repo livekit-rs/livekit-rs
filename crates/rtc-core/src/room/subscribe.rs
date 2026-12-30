@@ -342,7 +342,7 @@ impl Room {
                     return now < until;
                 }
                 !can_subscribe
-                    || sub.reported_allowed.is_some()
+                    || sub.observing_source
                     || now.saturating_duration_since(sub.desired_since) <= Duration::from_secs(60)
             });
             if participant.data_subscriptions.len() != before {
