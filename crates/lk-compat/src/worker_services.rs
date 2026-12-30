@@ -811,14 +811,22 @@ mod local_bus_tests {
         let started = std::time::Instant::now();
         let start = WireValue::from_message(internal::StartEgressRequest {
             room_id: "RM_local_bus".into(),
+            request: Some(internal::start_egress_request::Request::Track(
+                lk_protocol::livekit::TrackEgressRequest {
+                    track_id: "TR_timeout".into(),
+                    ..Default::default()
+                },
+            )),
             ..Default::default()
         });
-        let error = services
-            .egress
-            .start_owned_wire(start, options)
-            .await
-            .unwrap_err();
+        let (error, returned) = services.egress.start_recoverable(start, options).await.unwrap_err();
         let elapsed = started.elapsed();
+        assert!(!returned.egress_id.is_empty());
+        assert_eq!(returned.room_id, "RM_local_bus");
+        assert!(matches!(
+            returned.request,
+            Some(internal::start_egress_request::Request::Track(t)) if t.track_id == "TR_timeout"
+        ));
         assert_ne!(error.message, "egress not connected (redis required)");
         // Go's inner retry observes ctx.Done after the unanswered call.
         assert_eq!(error.code, "canceled");
@@ -954,7 +962,7 @@ mod local_bus_tests {
         .into_iter()
         .enumerate()
         {
-            let (start, _) = automatic_recording_request(&original, action).unwrap();
+            let start = automatic_recording_request(&original, action).unwrap();
             assert_eq!(start.message.room_id, original.sid.0);
             gateway
                 .start_owned_wire(start, CallOptions::new(Duration::from_secs(10)))
@@ -1012,30 +1020,29 @@ impl rtc_runtime::automatic_recording::RecordingLauncher for AutomaticRecordingA
         let services = self.services.clone();
         let events = self.events.clone();
         Box::pin(async move {
-            let (start, mut failure) = automatic_recording_request(&room, action)?;
-            let result = if let Some(services) = services.upgrade() {
-                services
+            let start = automatic_recording_request(&room, action)?;
+            let (error, request) = if let Some(services) = services.upgrade() {
+                match services
                     .egress
-                    .start_owned_wire(start, services.automatic_options())
+                    .start_recoverable(start, services.automatic_options())
                     .await
-                    .map(|_| ())
-                    .map_err(|error| error.message)
+                {
+                    Ok(_) => return Ok(()),
+                    Err((error, request)) => (error.message, *request),
+                }
             } else {
-                Err("egress launcher not found".to_string())
+                ("egress launcher not found".to_string(), start.message)
             };
-            if let Err(error) = &result {
-                failure.error = error.clone();
-                crate::workers::auto_egress_policy::redact_auto_failure_request(&mut failure);
-                // Go's auto-launch failure is `NotifyEgressEvent` alone
-                // (`pkg/rtc/egress.go:55`, `:116`): the `egress_ended` webhook with no
-                // analytics record, since no recording ever existed to report on.
-                events.notify_without_analytics(
-                    crate::workers::io_service::IoEvent::EgressEndedWithoutAnalytics(Box::new(
-                        failure,
-                    )),
-                );
-            }
-            result
+            let failure = automatic_recording_failure(&room, request, error.clone());
+            // Go's auto-launch failure is `NotifyEgressEvent` alone
+            // (`pkg/rtc/egress.go:55`, `:116`): the `egress_ended` webhook with no
+            // analytics record, since no recording ever existed to report on.
+            events.notify_without_analytics(
+                crate::workers::io_service::IoEvent::EgressEndedWithoutAnalytics(Box::new(
+                    failure,
+                )),
+            );
+            Err(error)
         })
     }
 }
@@ -1043,17 +1050,11 @@ impl rtc_runtime::automatic_recording::RecordingLauncher for AutomaticRecordingA
 fn automatic_recording_request(
     room: &rtc_core::model::RoomInfo,
     action: rtc_core::auto_egress::RecordingLaunch,
-) -> Result<
-    (
-        crate::workers::preserved::WireValue<lk_protocol::rpc::StartEgressRequest>,
-        lk_protocol::livekit::EgressInfo,
-    ),
-    String,
-> {
+) -> Result<crate::workers::preserved::WireValue<lk_protocol::rpc::StartEgressRequest>, String> {
     use crate::workers::{auto_egress_policy as policy, egress};
     use lk_protocol::livekit as pb;
     use rtc_core::auto_egress::RecordingLaunch;
-    let (mut start, request) = match action {
+    let mut start = match action {
         RecordingLaunch::Participant {
             room_sid,
             identity,
@@ -1064,12 +1065,9 @@ fn automatic_recording_request(
                 return Err("automatic recording room generation mismatch".into());
             }
             let request = policy::participant_request(&options, &room.name.0, &identity.0);
-            (
-                egress::wrap_participant_wire(
-                    policy::launch_wire::<pb::AutoParticipantEgress, _>(request.clone(), options.source.as_ref()),
-                    String::new(),
-                ),
-                pb::egress_info::Request::Participant(request),
+            egress::wrap_participant_wire(
+                policy::launch_wire::<pb::AutoParticipantEgress, _>(request, options.source.as_ref()),
+                String::new(),
             )
         }
         RecordingLaunch::Track {
@@ -1082,9 +1080,9 @@ fn automatic_recording_request(
                 return Err("automatic recording room generation mismatch".into());
             }
             let request = policy::track_request(&options, &room.name.0, &track_sid.0);
-            (
-                egress::wrap_track_wire(policy::launch_wire::<pb::AutoTrackEgress, _>(request.clone(), options.source.as_ref()), String::new()),
-                pb::egress_info::Request::Track(request),
+            egress::wrap_track_wire(
+                policy::launch_wire::<pb::AutoTrackEgress, _>(request, options.source.as_ref()),
+                String::new(),
             )
         }
         RecordingLaunch::ParticipantConfig {
@@ -1099,9 +1097,9 @@ fn automatic_recording_request(
             // `egress/auto.go:42-64`: the v2 leg is a plain `StartEgressRequest`, so it travels in the
             // `egress` arm rather than the v1 `participant` arm.
             let request = policy::auto_participant_request_v2(&options, &room.name.0, &identity.0);
-            (
-                egress::wrap_start_wire(policy::launch_wire::<pb::ParticipantEgressConfig, _>(request.clone(), options.source.as_ref()), String::new()),
-                pb::egress_info::Request::Egress(request),
+            egress::wrap_start_wire(
+                policy::launch_wire::<pb::ParticipantEgressConfig, _>(request, options.source.as_ref()),
+                String::new(),
             )
         }
         RecordingLaunch::TrackConfig {
@@ -1116,23 +1114,40 @@ fn automatic_recording_request(
             }
             let request =
                 policy::auto_track_request_v2(&options, &room.name.0, &track_sid.0, audio);
-            (
-                egress::wrap_start_wire(policy::launch_wire::<pb::TrackEgressConfig, _>(request.clone(), options.source.as_ref()), String::new()),
-                pb::egress_info::Request::Egress(request),
+            egress::wrap_start_wire(
+                policy::launch_wire::<pb::TrackEgressConfig, _>(request, options.source.as_ref()),
+                String::new(),
             )
         }
     };
     // rtc.StartAutoEgress binds the publishing room before entering the
     // launcher. Looking it up again by name can select a later generation.
     start.message.room_id.clone_from(&room.sid.0);
-    let failure = pb::EgressInfo {
+    Ok(start)
+}
+
+fn automatic_recording_failure(
+    room: &rtc_core::model::RoomInfo,
+    start: lk_protocol::rpc::StartEgressRequest,
+    error: String,
+) -> lk_protocol::livekit::EgressInfo {
+    use lk_protocol::{livekit as pb, rpc::start_egress_request::Request};
+    let request = match start.request {
+        Some(Request::Participant(r)) => Some(pb::egress_info::Request::Participant(r)),
+        Some(Request::Track(r)) => Some(pb::egress_info::Request::Track(r)),
+        Some(Request::Egress(r)) => Some(pb::egress_info::Request::Egress(r)),
+        _ => None,
+    };
+    let mut failure = pb::EgressInfo {
         room_id: room.sid.0.clone(),
         room_name: room.name.0.clone(),
         status: pb::EgressStatus::EgressFailed as i32,
-        request: Some(request),
+        request,
+        error,
         ..Default::default()
     };
-    Ok((start, failure))
+    crate::workers::auto_egress_policy::redact_auto_failure_request(&mut failure);
+    failure
 }
 
 #[cfg(test)]
@@ -1187,7 +1202,7 @@ mod automatic_recording_adapter_tests {
         });
         policy::retain_launch_options(&mut recording, &stored.wire, true);
         let room = room();
-        let (launch, _) = automatic_recording_request(&room, RecordingLaunch::TrackConfig {
+        let launch = automatic_recording_request(&room, RecordingLaunch::TrackConfig {
             room_sid: room.sid.clone(),
             participant_sid: "PA_pub".into(),
             identity: "publisher".into(),
@@ -1216,8 +1231,9 @@ mod automatic_recording_adapter_tests {
                 ..Default::default()
             },
         };
-        let (start, failure) = automatic_recording_request(&room, action).unwrap();
+        let start = automatic_recording_request(&room, action).unwrap();
         assert!(start.message.egress_id.is_empty());
+        let failure = automatic_recording_failure(&room, start.message, "launch failed".into());
         assert_eq!(failure.room_id, room.sid.0);
         assert_eq!(failure.room_name, room.name.0);
         assert_eq!(failure.status, 4);

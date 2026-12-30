@@ -99,10 +99,36 @@ impl EgressGateway {
     /// source CreateRoom request, whose owner launcher does not require it.
     pub(crate) async fn start_owned_wire(
         &self,
-        mut value: WireValue<internal::StartEgressRequest>,
-        mut options: CallOptions,
+        value: WireValue<internal::StartEgressRequest>,
+        options: CallOptions,
     ) -> Result<WireValue<pb::EgressInfo>, RpcError> {
-        let request = &mut value.message;
+        self.start_recoverable(value, options).await.map_err(|(error, _)| error)
+    }
+
+    /// Give the caller the original request on failure, so publication
+    /// launches need no second copy of the output credentials for a webhook.
+    pub(crate) async fn start_recoverable(
+        &self,
+        mut value: WireValue<internal::StartEgressRequest>,
+        options: CallOptions,
+    ) -> Result<WireValue<pb::EgressInfo>, (RpcError, Box<internal::StartEgressRequest>)> {
+        let client = match self.prepare_start(&mut value.message).await {
+            Ok(client) => client,
+            Err(error) => return Err((error, Box::new(value.message))),
+        };
+        // Retries share the same IDs and worker option bytes.
+        let raw = Arc::from(value.encode());
+        let request = RawRequest { message: value.message, raw };
+        drop(value.wire);
+        self.dispatch_start(client, &request, options)
+            .await
+            .map_err(|error| (error, Box::new(request.message)))
+    }
+
+    async fn prepare_start(
+        &self,
+        request: &mut internal::StartEgressRequest,
+    ) -> Result<&RpcClient, RpcError> {
         let client = self
             .start_client
             .as_deref()
@@ -116,6 +142,15 @@ impl EgressGateway {
                 request.room_id = self.rooms.room_sid(name).await?;
             }
         }
+        Ok(client)
+    }
+
+    async fn dispatch_start(
+        &self,
+        client: &RpcClient,
+        request: &RawRequest<internal::StartEgressRequest>,
+        mut options: CallOptions,
+    ) -> Result<WireValue<pb::EgressInfo>, RpcError> {
         options.selection = SelectionOptions {
             maximum_affinity: 1.0,
             affinity_timeout: Some(Duration::from_secs(1)),
@@ -129,9 +164,6 @@ impl EgressGateway {
             require_claim: true,
             queue: false,
         };
-        // A retry must carry the same IDs and worker option bytes.
-        let raw = Arc::from(value.encode());
-        let request = RawRequest { message: value.message, raw };
         // Source retry attempt starts at1. Same request/EgressID across retries.
         let mut outer = GenericRetry::new(self.policy);
         let info = 'outer: loop {
@@ -144,7 +176,7 @@ impl EgressGateway {
                 let call = options.retry_attempt(Some(timeout));
                 let prior_elapsed = outer_start.elapsed();
                 match client
-                    .unary_raw_request::<_, pb::EgressInfo>(&spec, &request, call)
+                    .unary_raw_request::<_, pb::EgressInfo>(&spec, request, call)
                     .await
                 {
                     Ok(info) => {
