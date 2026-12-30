@@ -51,6 +51,12 @@ enum Slot {
 }
 
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
+
+/// Source IDs allocated after this point cannot own already received feedback.
+pub(crate) fn next_source_id() -> u64 {
+    NEXT_SOURCE.load(Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub(crate) struct Tracker {
     pub source_id: u64,

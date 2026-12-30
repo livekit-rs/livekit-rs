@@ -36,8 +36,8 @@ pub enum BweKind {
         can_probe: bool,
     },
     /// A real received REMB with its complete source identity, enabled by the
-    /// explicit remote feedback meter. One event per received RTCP report;
-    /// unknown source identities must be ignored by the application.
+    /// explicit remote feedback meter. Queued reports expire if a listed
+    /// SSRC is rebound. Applications must ignore unknown source identities.
     ReceiverEstimate {
         /// Actual receiver-reported available bitrate, never a requested rate.
         estimate: Bitrate,

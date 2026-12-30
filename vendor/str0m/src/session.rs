@@ -175,7 +175,7 @@ pub(crate) struct Session {
     pub(crate) last_abs_send_time: Option<Instant>,
     send_side_observer: Option<crate::send_side_feedback::SendSideObserver>,
     rtcp_admission: Option<fn(&[u8]) -> bool>,
-    pending_receiver_estimates: VecDeque<(Bitrate, Vec<u32>)>,
+    pending_receiver_estimates: VecDeque<(Bitrate, Vec<u32>, u64)>,
     receiver_estimate_drops: u64,
     remote_padding: crate::remote_padding::PaddingExecutor,
 
@@ -2025,8 +2025,11 @@ impl Session {
                     self.pending_receiver_estimates.pop_front();
                     self.receiver_estimate_drops = self.receiver_estimate_drops.saturating_add(1);
                 }
-                self.pending_receiver_estimates
-                    .push_back((Bitrate::from(report.bitrate as f64), report.ssrcs));
+                self.pending_receiver_estimates.push_back((
+                    Bitrate::from(report.bitrate as f64),
+                    report.ssrcs,
+                    crate::receiver_report_rtt::next_source_id(),
+                ));
                 continue;
             }
             if let RtcpFb::AppSpecificFeedback(asf) = fb {
@@ -2292,7 +2295,18 @@ impl Session {
             return Some(Event::SenderFeedback(report));
         }
 
-        if let Some((estimate, ssrcs)) = self.pending_receiver_estimates.pop_front() {
+        while let Some((estimate, ssrcs, next_source)) = self.pending_receiver_estimates.pop_front() {
+            // REMB is one aggregate estimate. Never rewrite its target list or
+            // let a newly bound primary/RTX sender claim a queued estimate.
+            if next_source != crate::receiver_report_rtt::next_source_id()
+                && self.streams.streams_tx().any(|stream| {
+                    stream.receiver_report_source_id() >= next_source
+                        && (ssrcs.contains(&*stream.ssrc())
+                            || stream.rtx().is_some_and(|rtx| ssrcs.contains(&*rtx)))
+                })
+            {
+                continue;
+            }
             return Some(Event::EgressBitrateEstimate(BweKind::ReceiverEstimate {
                 estimate,
                 ssrcs,
@@ -6467,6 +6481,41 @@ mod tests {
     }
 
     #[test]
+    fn queued_remb_does_not_follow_reused_primary_or_rtx_ssrc() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.srtp_tx = Some(SrtpContext::new(crypto, profile, &key, false));
+        session.remote_feedback_enabled = true;
+        session.streams.declare_stream_tx(101.into(), Some(102.into()), MidRid("a".into(), None));
+        session.streams.declare_stream_tx(103.into(), None, MidRid("b".into(), None));
+        let mut receive = |session: &mut Session, target: u8| {
+            let bytes = [
+                0x8f, 206, 0, 5, 0, 0, 0, 9, 0, 0, 0, 0, b'R', b'E', b'M', b'B',
+                1, 1, 0xd4, 0xc0, 0, 0, 0, target,
+            ];
+            session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes));
+        };
+        for target in [101, 102, 103] {
+            receive(&mut session, target);
+        }
+        session.streams.stream_tx(&101.into()).unwrap().reset_receiver_report_source();
+        receive(&mut session, 102);
+        let targets = std::iter::from_fn(|| session.poll_event())
+            .filter_map(|event| match event {
+                Event::EgressBitrateEstimate(BweKind::ReceiverEstimate { ssrcs, .. }) => Some(ssrcs),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(targets, [vec![103], vec![102]]);
+    }
+
+    #[test]
     fn actual_srtcp_rapid_resync_preserves_later_feedback() {
         let now = Instant::now();
         let crypto = crate::crypto::test_default_provider();
@@ -6491,7 +6540,7 @@ mod tests {
         ];
         session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes));
         assert_eq!(session.node_traffic.nacks_received, 3);
-        let (rate, targets) = session.pending_receiver_estimates.pop_front().unwrap();
+        let (rate, targets, _) = session.pending_receiver_estimates.pop_front().unwrap();
         assert_eq!(rate.as_u64(), 120_000);
         assert_eq!(targets, [101]);
         assert_eq!(session.streams.poll_keyframe_request().unwrap().mid, Mid::from("a"));
