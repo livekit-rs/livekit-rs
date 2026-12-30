@@ -601,6 +601,7 @@ impl Room {
                     )
             }) && self.publisher_connected.insert(sid.clone())
             {
+                p.publisher_first_connected_at.get_or_insert(now);
                 for ((owner, _), watch) in &mut self.publication_monitors {
                     if owner == sid {
                         watch.connected(now);

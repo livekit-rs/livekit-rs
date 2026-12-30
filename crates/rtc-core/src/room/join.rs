@@ -197,6 +197,7 @@ impl Room {
             rtc_warp: self.policy.enable_warp && !params.capabilities.one_shot,
             session_started_at,
             connected_at: now,
+            publisher_first_connected_at: None,
             join_deadline: now + JOIN_VERIFY_TIMEOUT,
             transport_failed_at: None,
             media_recovery_epoch: 0,
@@ -739,6 +740,18 @@ impl Room {
                     .filter(|d| d.needs_rtp)
                     .map(|d| &d.pending),
             );
+            // A canceled publication contributes no duration. A failed close
+            // charges each declaration, including siblings waiting on the same CID.
+            if !publish_canceled {
+                for attempt in pending.clone().chain(p.queued.values().flatten()) {
+                    self.lifecycle.record_pubsub_time(
+                        "publish",
+                        attempt.info.kind,
+                        false,
+                        now.saturating_duration_since(attempt.created_at),
+                    );
+                }
+            }
             for pending in pending.clone() {
                 self.lifecycle
                     .publish_outcome(pending.info.kind, outcome, 1);
@@ -749,7 +762,7 @@ impl Room {
                     .clone()
                     .find(|t| t.request.cid == *cid)
                     .map(|t| t.info.kind)
-                    .or_else(|| queue.front().map(|(request, _)| request.kind));
+                    .or_else(|| queue.front().map(|t| t.request.kind));
                 if let Some(kind) = kind
                     && !queue.is_empty()
                 {

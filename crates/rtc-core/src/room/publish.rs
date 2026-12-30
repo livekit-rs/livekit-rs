@@ -18,7 +18,7 @@ impl Room {
         sid: &ParticipantSid,
         mut req: AddTrack,
         now: Instant,
-        queued_info: Option<TrackInfo>,
+        queued_info: Option<(TrackInfo, Instant)>,
     ) {
         let supports_rr = match self.participants.get(sid) {
             Some(p) => p.capabilities.request_response,
@@ -147,6 +147,8 @@ impl Room {
         // the cap is locked out of publishing for the rest of the peer connection.
         // Promotion consumes the slot already reserved by the queued CID.
         let new_attempt = queued_info.is_none();
+        let created_at = queued_info.as_ref().map_or(now, |(_, start)| *start);
+        let queued_info = queued_info.map(|(info, _)| info);
         if new_attempt {
             let pending_count = self.reclaim_at_pending_cap(sid, now);
             if pending_count >= MAX_PENDING_TRACKS {
@@ -191,6 +193,9 @@ impl Room {
             || p.info.tracks.iter().any(|t| track_has_cid(t, &req.cid))
         {
             let queue = p.queued.get(&req.cid);
+            let created_at = pending
+                .or_else(|| queue?.front())
+                .map_or(created_at, |t| t.created_at);
             // Go keeps up to three pending trackInfos per CID. An open
             // publication is no longer pending, but its replacements are.
             let group = queue.map_or(0, |q| q.len()) + usize::from(pending.is_some());
@@ -211,7 +216,7 @@ impl Room {
             let info = queued_info.unwrap_or_else(|| {
                 let shared_sid = pending
                     .map(|t| t.info.sid.clone())
-                    .or_else(|| queue?.front().map(|(_, info)| info.sid.clone()));
+                    .or_else(|| queue?.front().map(|t| t.info.sid.clone()));
                 self.build_track_info(
                     &req,
                     shared_sid,
@@ -229,7 +234,7 @@ impl Room {
                 .queued
                 .entry(req.cid.clone())
                 .or_default()
-                .push_back((req, info));
+                .push_back(PendingTrack { request: req, info, created_at });
             return reject(self, RequestOutcome::Queued, String::new());
         }
 
@@ -254,6 +259,7 @@ impl Room {
         let transport = {
             let p = self.participants.get_mut(sid).expect("checked");
             p.pending.push(PendingTrack {
+                created_at,
                 request: req.clone(),
                 info: info.clone(),
             });
@@ -575,7 +581,7 @@ impl Room {
                     .chain(
                         p.queued
                             .iter()
-                            .filter_map(|(key, queue)| queue.front().map(|(_, info)| (key, info))),
+                            .filter_map(|(key, queue)| queue.front().map(|t| (key, &t.info))),
                     )
             };
             let codec_matches = |info: &TrackInfo| track_has_cid(info, cid);
@@ -618,10 +624,7 @@ impl Room {
             return;
         }
 
-        let original = PendingTrack {
-            request: pending.request.clone(),
-            info: pending.info.clone(),
-        };
+        let original = pending.clone();
         let mut info = pending.info;
         if !media.mime_type.is_empty() {
             info.mime_type = media.mime_type.clone();
@@ -733,7 +736,7 @@ impl Room {
             .into_iter()
             .filter_map(|d| {
                 let d = self.accept_sdp_codec(sid, d, now)?;
-                self.record_publication(sid, &d.info, &d.pending.request.cid, None)
+                self.record_publication(sid, &d.info, &d.pending, now, None)
                     .then_some(d)
             })
             .collect()
@@ -787,7 +790,7 @@ impl Room {
                 continue;
             };
             let track_sid = d.info.sid.clone();
-            self.publish(sid, d.info, &d.pending.request.cid, now);
+            self.publish(sid, d.info, &d.pending, now);
             if d.sdp_registered {
                 self.publication_observed(sid, &track_sid, now);
             }
@@ -882,12 +885,11 @@ impl Room {
                 // A replacement queued behind an open publication can have
                 // its own SID without an entry in pending or deferred.
                 for queue in p.queued.values_mut() {
-                    if let Some((_, first)) = queue.front()
-                        && timed_out.contains(&first.sid)
-                        && !released.iter().any(|t| t.info.sid == first.sid)
+                    if let Some(first) = queue.front()
+                        && timed_out.contains(&first.info.sid)
+                        && !released.iter().any(|t| t.info.sid == first.info.sid)
                     {
-                        let (request, info) = queue.pop_front().expect("checked");
-                        released.push(PendingTrack { request, info });
+                        released.push(queue.pop_front().expect("checked"));
                     }
                 }
                 released
@@ -959,6 +961,9 @@ impl Room {
         // must not consume another pending declaration via kind fallback.
         d.pending.info.codecs = d.info.codecs;
         self.lifecycle.publish_outcome(d.info.kind, "failure", 1);
+        self.lifecycle.record_pubsub_time(
+            "publish", d.info.kind, false, now.saturating_duration_since(d.pending.created_at),
+        );
         self.release_pending_track(sid, d.pending, now);
     }
 
@@ -992,7 +997,8 @@ impl Room {
                 // Like releasePendingTrackLocked, retire all declarations
                 // sharing this SID as one group, including queued codec IDs.
                 p.queued.retain(|cid, queue| {
-                    queue.retain(|(_, info)| {
+                    queue.retain(|queued| {
+                        let info = &queued.info;
                         if info.sid != pending.info.sid {
                             return true;
                         }
@@ -1041,8 +1047,8 @@ impl Room {
                 .get_mut(&pending.request.cid)
                 .and_then(|q| q.pop_front())
         });
-        if let Some((next, info)) = next {
-            self.add_track_with_info(sid, next, now, Some(info));
+        if let Some(next) = next {
+            self.add_track_with_info(sid, next.request, now, Some((next.info, next.created_at)));
         }
     }
 
@@ -1065,8 +1071,8 @@ impl Room {
         }
     }
 
-    fn publish(&mut self, sid: &ParticipantSid, track: TrackInfo, signal_cid: &str, now: Instant) {
-        if !self.record_publication(sid, &track, signal_cid, Some(now)) {
+    fn publish(&mut self, sid: &ParticipantSid, track: TrackInfo, pending: &PendingTrack, now: Instant) {
+        if !self.record_publication(sid, &track, pending, now, Some(now)) {
             return;
         }
         self.announce_publication(sid, track, now);
@@ -1079,14 +1085,30 @@ impl Room {
         &mut self,
         sid: &ParticipantSid,
         track: &TrackInfo,
-        signal_cid: &str,
+        pending: &PendingTrack,
+        now: Instant,
         active_at: Option<Instant>,
     ) -> bool {
         {
             let Some(p) = self.participants.get_mut(sid) else {
                 return false;
             };
-            p.published_signal_cids.insert(track.sid.clone(), signal_cid.to_owned());
+            let signal_cid = &pending.request.cid;
+            // PublisherFirstConnectedAt excludes initial transport setup, but
+            // reconnecting later must not hide an already running attempt.
+            let start = p.publisher_first_connected_at
+                .map_or(pending.created_at, |at| at.max(pending.created_at));
+            self.lifecycle.record_pubsub_time(
+                "publish", track.kind, true, now.saturating_duration_since(start),
+            );
+            // Go advances createdAt when the head publishes, not when its
+            // successor is eventually announced by the unpublish callback.
+            if let Some(queue) = p.queued.get_mut(signal_cid) {
+                for sibling in queue {
+                    sibling.created_at = now;
+                }
+            }
+            p.published_signal_cids.insert(track.sid.clone(), signal_cid.clone());
             p.info.tracks.push(track.clone());
         }
         self.mark_publisher(sid, active_at);
@@ -1299,8 +1321,8 @@ impl Room {
             track,
         });
 
-        for (next, info) in replacements {
-            self.add_track_with_info(sid, next, now, Some(info));
+        for next in replacements {
+            self.add_track_with_info(sid, next.request, now, Some((next.info, next.created_at)));
         }
     }
 

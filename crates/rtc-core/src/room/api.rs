@@ -273,7 +273,8 @@ impl Room {
                 // unpublish can release the next queued AddTrack for that cid.
                 let revoked_pending = if let Some(p) = self.participants.get_mut(&sid) {
                     p.queued.retain(|_, queued| {
-                        queued.retain(|(request, info)| {
+                        queued.retain(|pending| {
+                            let (request, info) = (&pending.request, &pending.info);
                             let allowed = new_perm.can_publish_source(request.source);
                             if !allowed
                                 && let Some(watch) = self

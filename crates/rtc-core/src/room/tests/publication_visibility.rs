@@ -81,8 +81,10 @@ fn sdp_receiver_is_visible_only_after_the_publisher_transport_connects() {
         e,
         Effect::Event(crate::events::EngineEvent::TrackPublished { .. })
     )));
-    connected(&mut room, &alice.sid, transport, now);
+    connected(&mut room, &alice.sid, transport, now + Duration::from_secs(2));
     assert_eq!(room.published_track_count(), 1);
+    let sample = &room.lifecycle_counters().pubsub_outcomes[&("publish", "AUDIO".into(), "success")];
+    assert_eq!((sample.count, sample.sum_ms), (1, 0));
     assert!(room.take_effects().iter().any(|e| matches!(
         e,
         Effect::Event(crate::events::EngineEvent::TrackPublished { .. })
@@ -378,7 +380,7 @@ fn cancelled_deferred_group_releases_browser_and_queued_codec_aliases() {
     room.handle_media_event(MediaEvent::RemoteMediaAdded(section.clone()), now);
     let p = &room.participants[&alice.sid];
     let track_sid = p.deferred_publications[0].info.sid.clone();
-    assert_eq!(p.queued["cid"][0].1.sid, track_sid);
+    assert_eq!(p.queued["cid"][0].info.sid, track_sid);
     room.handle_media_event(
         MediaEvent::RemoteMediaStopped { participant: alice.sid.clone(), track_sid },
         now,

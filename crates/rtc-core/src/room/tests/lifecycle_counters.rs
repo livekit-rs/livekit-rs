@@ -279,6 +279,8 @@ fn failure_classification_leaves_publish_cancel_accounting_untouched() {
         );
         room.remove_participant(&joined.sid, reason, false, now + Duration::from_secs(10));
         let counters = room.lifecycle_counters();
+        let failed = counters.pubsub_outcomes.get(&("publish", "AUDIO".into(), "failure"));
+        assert_eq!(failed.map(|h| (h.count, h.sum_ms)), (cancels == 0).then_some((1, 10_000)));
         assert_eq!(
             counters.track_publish_cancels, cancels,
             "{reason:?} keeps the pre-existing publish-cancel gate"

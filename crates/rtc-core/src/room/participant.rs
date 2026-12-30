@@ -98,6 +98,8 @@ pub(crate) struct DeferredPublication {
 /// Track announced by `AddTrack` whose media has not been matched yet.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingTrack {
+    /// Go pendingTrackInfo.createdAt is shared by all declarations of one CID.
+    pub created_at: Instant,
     pub request: AddTrack,
     pub info: TrackInfo,
 }
@@ -201,7 +203,7 @@ pub(crate) struct Participant {
     /// Original AddTrack CID, independent of codec CIDs and browser SDP aliases.
     pub published_signal_cids: HashMap<TrackSid, String>,
     /// AddTracks waiting for an earlier publication with the same cid.
-    pub queued: HashMap<String, VecDeque<(AddTrack, TrackInfo)>>,
+    pub queued: HashMap<String, VecDeque<PendingTrack>>,
     pub released_cids: VecDeque<Vec<String>>,
     /// Remote media not yet matched to an AddTrack.
     pub parked_media: Vec<crate::media_api::RemoteMedia>,
@@ -248,6 +250,7 @@ pub(crate) struct Participant {
     /// Participant creation time, after admission. Go resumes the same participant
     /// (roommanager.go:396-417), so an ICE restart retains this clock.
     pub connected_at: Instant,
+    pub publisher_first_connected_at: Option<Instant>,
     pub codec_restrictions: crate::client_codecs::CodecRestrictions,
     pub join_deadline: Instant,
     pub transport_failed_at: Option<Instant>,
@@ -381,7 +384,7 @@ impl Participant {
                 self.queued
                     .values_mut()
                     .flatten()
-                    .map(|(req, info)| (req, info)),
+                    .map(|t| (&mut t.request, &mut t.info)),
             )
     }
 
