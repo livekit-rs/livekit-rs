@@ -110,20 +110,15 @@ impl Rtcp {
         mut on_xr: impl FnMut(Ssrc, &[u8]),
     ) {
         let mut buf = buf;
-        loop {
-            if buf.is_empty() {
+        // Frame each packet before decoding its type. Pion accepts feedback
+        // formats such as RTPFB FMT=5 that have no native handler here.
+        // Skip only that packet so later NACK, REMB and PLI remain visible.
+        while buf.len() >= 4 {
+            if buf[0] >> 6 != 2 {
                 break;
             }
-
-            let header: RtcpHeader = match buf.try_into() {
-                Ok(v) => v,
-                Err(e) => {
-                    debug!("{}", e);
-                    break;
-                }
-            };
-            let has_padding = buf[0] & 0b00_1_00000 > 0;
-            let full_length = header.length_words() * 4;
+            let has_padding = buf[0] & 0x20 != 0;
+            let full_length = (usize::from(u16::from_be_bytes([buf[2], buf[3]])) + 1) * 4;
 
             if full_length > buf.len() {
                 // this length is incorrect.
@@ -550,6 +545,22 @@ mod test {
 
     use super::twcc::{Delta, PacketChunk, PacketStatus};
     use super::*;
+
+    #[test]
+    fn skip_only_framed_unknown_rtcp_packets() {
+        for (first, len, expected) in [(0x80, 1, 1), (0x40, 1, 0), (0x80, 9, 0)] {
+            let wire = [
+                first, 210, 0, len, 0, 0, 0, 9,
+                0x81, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 101,
+            ];
+            let mut parsed = VecDeque::new();
+            Rtcp::read_packet(&wire, &mut parsed);
+            assert_eq!(parsed.len(), expected);
+            if expected == 1 {
+                assert!(matches!(parsed.front(), Some(Rtcp::Pli(_))));
+            }
+        }
+    }
 
     #[test]
     fn remb_requires_exact_ssrc_count() {

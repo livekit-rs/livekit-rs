@@ -5042,6 +5042,37 @@ mod tests {
     }
 
     #[test]
+    fn actual_srtcp_rapid_resync_preserves_later_feedback() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.remote_feedback_enabled = true;
+        session.require_fir_media_ssrc = true;
+        session.streams.declare_stream_tx(101.into(), None, MidRid("a".into(), None));
+
+        // Pion accepts RTPFB FMT=5 (Rapid Resynchronization Request).
+        // Even without a native handler for it, keep the rest of the compound.
+        let bytes = [
+            0x85, 205, 0, 2, 0, 0, 0, 9, 0, 0, 0, 101,
+            0x81, 205, 0, 3, 0, 0, 0, 9, 0, 0, 0, 101, 0, 7, 0, 3,
+            0x8f, 206, 0, 5, 0, 0, 0, 9, 0, 0, 0, 0, b'R', b'E', b'M', b'B',
+            1, 1, 0xd4, 0xc0, 0, 0, 0, 101,
+            0x81, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 101,
+        ];
+        session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes));
+        assert_eq!(session.node_traffic.nacks_received, 3);
+        let (rate, targets) = session.pending_receiver_estimates.pop_front().unwrap();
+        assert_eq!(rate.as_u64(), 120_000);
+        assert_eq!(targets, [101]);
+        assert_eq!(session.streams.poll_keyframe_request().unwrap().mid, Mid::from("a"));
+    }
+
+    #[test]
     fn actual_srtcp_long_nack_and_fir_keep_tail_entries() {
         let now = Instant::now();
         let crypto = crate::crypto::test_default_provider();
@@ -5170,6 +5201,7 @@ mod tests {
                 Some(201.into()),
                 MidRid("v".into(), None),
             );
+            stream.set_rtx_cache(32, Duration::MAX, None);
             stream.set_adaptive_playout((100, 200), false);
             stream.write_rtp(RtpWrite::new(pt, 100.into(), 3000, start, vec![0x10, 0, 1])
                 .nackable(true)
@@ -5240,12 +5272,17 @@ mod tests {
         );
         report(&mut session, &mut peer, at, 101, lsr, 8192, true);
         let repair_mid = |session: &mut Session| {
+            // Exercise ordinary RTX binding, not a MID-free probe replay.
+            // Feed the sender directly to keep the playout loss sample below independent.
             let stream = session.streams.stream_tx(&101.into()).unwrap();
+            let mut reports = ReportList::new();
+            reports.push(crate::rtp_::NackEntry { pid: 100, blp: 0 });
+            stream.handle_rtcp(at, RtcpFb::Nack(101.into(), reports));
             let mut exts = ExtensionMap::empty();
             exts.set(1, crate::rtp_::Extension::RtpMid);
             let mut wire = Vec::new();
             let repair = stream.poll_packet_inner(
-                at, &exts, None, &params, &mut wire, None, Some(100.into()), Some(&[pt]),
+                at, &exts, None, &params, &mut wire, None, None, Some(&[pt]),
             ).unwrap();
             assert_eq!(*repair.header.ssrc, 201);
             RtpHeader::parse(&wire, &exts).unwrap().ext_vals.mid
