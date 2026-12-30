@@ -155,14 +155,33 @@ pub(crate) struct DdPipeline {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Payload<'a> {
+pub(crate) struct Payload<'a> {
     resolutions: &'a [u8],
-    spatial: i32,
-    temporal: u8,
+    pub(crate) spatial: i32,
+    pub(crate) temporal: u8,
     key: bool,
     flags: u8,
     switching_up: bool,
 }
+impl Payload<'_> {
+    pub(crate) fn keyframe_sizes<'a>(
+        &self,
+        sizes: &'a mut [(u32, u32); 3],
+    ) -> Option<&'a [(u32, u32)]> {
+        let count = self.resolutions.len() / 4;
+        if !self.key || count == 0 || count > sizes.len() {
+            return None;
+        }
+        for (size, row) in sizes.iter_mut().zip(self.resolutions.chunks_exact(4)) {
+            *size = (
+                u32::from(u16::from_be_bytes([row[0], row[1]])),
+                u32::from(u16::from_be_bytes([row[2], row[3]])),
+            );
+        }
+        Some(&sizes[..count])
+    }
+}
+
 fn skip(data: &[u8], index: &mut usize, n: usize) -> Option<()> {
     *index = index.checked_add(n)?;
     (*index <= data.len()).then_some(())
@@ -174,7 +193,7 @@ fn byte(data: &[u8], index: &mut usize) -> Option<u8> {
 }
 // VP9 descriptor length validation; selector decisions remain in the
 // existing fixed-Go spatial-first VP9 consumer. Source bytes are never changed.
-fn vp9(data: &[u8]) -> Option<Payload<'_>> {
+pub(crate) fn vp9(data: &[u8]) -> Option<Payload<'_>> {
     let flags = *data.first()?;
     let mut i = 1;
     if flags & 0x80 != 0 {
@@ -474,20 +493,13 @@ impl MediaEngine {
                     up.svc = true;
                     // Without DD, BufferBase reads the VP9 scalability structure
                     // on keyframes before the subscriber selects this packet.
-                    if info.key && !info.resolutions.is_empty() && info.resolutions.len() <= 12 {
-                        let mut sizes = [(0, 0); 3];
-                        for (size, row) in sizes.iter_mut().zip(info.resolutions.chunks_exact(4)) {
-                            *size = (
-                                u32::from(u16::from_be_bytes([row[0], row[1]])),
-                                u32::from(u16::from_be_bytes([row[2], row[3]])),
-                            );
-                        }
+                    if let Some(sizes) = info.keyframe_sizes(&mut [(0, 0); 3]) {
                         let multiple = crate::video_dimensions::multiple_spatial_layers(
                             &up.spec.codecs, &up.mime,
                         );
                         limits = Self::observe_video_sizes(
                             up, downs, events, info.spatial, multiple,
-                            &sizes[..info.resolutions.len() / 4],
+                            sizes,
                             transports.get(&tid).is_some_and(|t| t.spec.one_shot), now,
                         );
                     }

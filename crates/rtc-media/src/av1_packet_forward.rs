@@ -71,12 +71,12 @@ impl MediaEngine {
             // Ordinary VP9 continues to forward complete frames, while its
             // bitrate follows authenticated packet arrival independently.
             if !blank
-                && let Some((spatial, temporal)) = crate::dd_fallback::vp9_layer(&data.packet.payload)
+                && let Some(info) = crate::dd_fallback::vp9(&data.packet.payload)
                 && !self.codec_receiver_unavailable(ui)
                 && let Some(up) = self.ups.get_mut(ui)
             {
                 let layer = if data.rid.is_none() && up.vp9_spatial_packets() {
-                    spatial as i32
+                    info.spatial
                 } else if (data.rid.is_some() || data.packet.payload[0] & 0x20 == 0)
                     && let Some(layer) = up.ordinary_vp9_bitrate_layer(data.rid)
                 {
@@ -86,10 +86,21 @@ impl MediaEngine {
                 };
                 up.record_bitrate_bytes(
                     layer,
-                    temporal,
+                    usize::from(info.temporal),
                     data.logical_rtp_bytes,
                     data.packet.timestamp,
                 );
+                // The first fragment contains the scalability structure even
+                // when loss prevents the depacketizer from emitting a frame.
+                if let Some(sizes) = info.keyframe_sizes(&mut [(0, 0); 3]) {
+                    let multiple = crate::video_dimensions::multiple_spatial_layers(
+                        &up.spec.codecs, &up.mime,
+                    );
+                    Self::observe_video_sizes(
+                        up, &mut self.downs, &mut self.events, layer, multiple, sizes,
+                        self.transports.get(&tid).is_some_and(|t| t.spec.one_shot), now,
+                    ).apply(self, ui, now, false);
+                }
             }
             return;
         }
