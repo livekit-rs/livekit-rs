@@ -263,7 +263,7 @@ impl Vp8Fragments {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Vp8Fragment {
-    pub capture: Option<crate::rtp_::AbsCaptureTime>,
+    pub capture: Option<CaptureStamp>,
     pub received: Option<Instant>,
     pub end: usize,
     pub descriptor: u8,
@@ -293,10 +293,25 @@ pub struct Vp8Forwarding {
 #[derive(Clone, Copy, Debug)]
 pub struct Vp9FrameDependencies(pub [Option<bool>; 3]);
 
+/// Keep the original NTP bits paired with the decoded time across fragment selection.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CaptureStamp(crate::rtp_::AbsCaptureTime, Option<u64>);
+
+impl CaptureStamp {
+    pub(crate) fn read(ext: &crate::rtp_::ExtensionValues) -> Option<Self> {
+        Some(Self(ext.abs_capture_time?, ext.abs_capture_ntp))
+    }
+
+    pub(crate) fn apply(stamp: Option<Self>, ext: &mut crate::rtp_::ExtensionValues) {
+        ext.abs_capture_time = stamp.map(|s| s.0);
+        ext.abs_capture_ntp = stamp.and_then(|s| s.1);
+    }
+}
+
 /// First absolute capture time supplied for each VP9 spatial component.
 /// A missing entry must not inherit a stamp from another component.
 #[derive(Clone, Copy, Debug)]
-pub struct Vp9CaptureTimes(pub [Option<crate::rtp_::AbsCaptureTime>; 3]);
+pub struct Vp9CaptureTimes(pub(crate) [Option<CaptureStamp>; 3]);
 
 /// Original VP9 payload boundaries, in source sequence order before layer selection.
 #[derive(Clone, Debug)]
@@ -307,7 +322,7 @@ pub(crate) struct Vp9Fragment {
     pub spatial: u8,
     pub len: usize,
     pub received: Instant,
-    pub capture: Option<crate::rtp_::AbsCaptureTime>,
+    pub capture: Option<CaptureStamp>,
 }
 
 // Local-only metadata lives behind the existing type map. It has no wire

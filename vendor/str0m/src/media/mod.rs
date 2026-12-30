@@ -389,7 +389,7 @@ impl Media {
                     for meta in &dep.meta {
                         if let Some((spatial, dependent)) = meta.vp9_dependency {
                             let index = usize::from(spatial);
-                            captures[index] = captures[index].or(meta.header.ext_vals.abs_capture_time);
+                            captures[index] = captures[index].or_else(|| CaptureStamp::read(&meta.header.ext_vals));
                             let value = &mut dependencies[index];
                             *value = Some(value.unwrap_or(false) || dependent);
                         }

@@ -109,6 +109,7 @@ impl Depacketized {
         // str0m strictly attaches some fields to the first packet of a frame.
         if let Some(first_val) = &first.abs_capture_time {
             merged.abs_capture_time = Some(*first_val);
+            merged.abs_capture_ntp = first.abs_capture_ntp;
         }
 
         if let Some(first_val) = first.user_values.get_arc::<VideoLayersAllocation>() {
@@ -783,7 +784,7 @@ impl DepacketizingBuffer {
                 }
                 if let (Some(parts), Some(&descriptor)) = (&mut fragments, entry.remaining().first()) {
                     parts.push(crate::media::Vp8Fragment {
-                        capture: entry.meta.header.ext_vals.abs_capture_time,
+                        capture: crate::media::CaptureStamp::read(&entry.meta.header.ext_vals),
                         received: Some(entry.meta.received),
                         end: data.len(),
                         descriptor,
@@ -799,7 +800,7 @@ impl DepacketizingBuffer {
                             spatial: vp9.sid,
                             len: data.len() - offset,
                             received: entry.meta.received,
-                            capture: entry.meta.header.ext_vals.abs_capture_time,
+                            capture: crate::media::CaptureStamp::read(&entry.meta.header.ext_vals),
                         });
                     }
                     packet_meta.vp9_dependency = Some((vp9.sid, vp9.d));

@@ -743,9 +743,14 @@ impl Extension {
             }
             AbsoluteCaptureTime => {
                 let act = ev.abs_capture_time.as_ref()?;
-                let ntp_64 = act.capture_time.as_ntp_64();
+                let ntp_64 = ev.abs_capture_ntp
+                    .filter(|&raw| SystemTime::from_ntp_64(raw) == act.capture_time)
+                    .unwrap_or_else(|| act.capture_time.as_ntp_64());
+                if ntp_64 == 0 {
+                    return None;
+                }
 
-                if let Some(offset) = act.clock_offset {
+                if let Some(offset) = act.clock_offset.filter(|&v| v != 0) {
                     if buf.len() < 16 {
                         return None;
                     }
@@ -880,6 +885,10 @@ impl Extension {
                 let ntp_64 = u64::from_be_bytes(buf[..8].try_into().unwrap());
                 let clock_offset =
                     (buf.len() >= 16).then(|| i64::from_be_bytes(buf[8..16].try_into().unwrap()));
+                if ntp_64 == 0 {
+                    return None;
+                }
+                ev.abs_capture_ntp = Some(ntp_64);
                 ev.abs_capture_time = Some(AbsCaptureTime {
                     capture_time: SystemTime::from_ntp_64(ntp_64),
                     clock_offset,
@@ -1009,6 +1018,8 @@ pub struct ExtensionValues {
     pub abs_send_time: Option<Instant>,
     #[doc(hidden)]
     pub abs_capture_time: Option<AbsCaptureTime>,
+    /// Exact Q32.32 timestamp for forwarding. SystemTime rounds fractional ticks.
+    pub abs_capture_ntp: Option<u64>,
     #[doc(hidden)]
     pub transport_cc: Option<u16>, // (buf[0] << 8) | buf[1];
     #[doc(hidden)]

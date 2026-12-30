@@ -146,8 +146,16 @@ impl<'a> Writer<'a> {
         self
     }
 
+    /// Forward capture time without quantizing the publisher's NTP fraction.
+    pub fn forward_capture_time(mut self, source: &ExtensionValues) -> Self {
+        self.ext_vals.abs_capture_time = source.abs_capture_time;
+        self.ext_vals.abs_capture_ntp = source.abs_capture_ntp;
+        self
+    }
+
     /// Set absolute capture time for this frame.
     pub fn abs_capture_time(mut self, capture_time: AbsCaptureTime) -> Self {
+        self.ext_vals.abs_capture_ntp = None;
         self.ext_vals.abs_capture_time = Some(capture_time);
         self
     }

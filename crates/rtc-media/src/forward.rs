@@ -1575,9 +1575,7 @@ impl MediaEngine {
                         MediaTime::from_millis(max as u64),
                     );
                 }
-                if let Some(act) = data.ext_vals.abs_capture_time {
-                    w = w.abs_capture_time(act);
-                }
+                w = w.forward_capture_time(&data.ext_vals);
                 if let Some(prepared) = &av1_prepared {
                     w = w.user_extension_value(prepared.descriptor.clone());
                 }
@@ -1639,6 +1637,7 @@ impl MediaEngine {
                         let seq_no = stream.next_seq_no();
                         let mut ext_vals = str0m::rtp::ExtensionValues::default();
                         ext_vals.abs_capture_time = data.ext_vals.abs_capture_time;
+                        ext_vals.abs_capture_ntp = data.ext_vals.abs_capture_ntp;
                         stream.write_rtp(
                             str0m::rtp::RtpWrite::new(
                                 red_pt,

@@ -123,13 +123,13 @@ impl Payloader {
             let mut pkt_ext_vals = ext_vals.clone();
             let mut source_at = wallclock;
             if !first {
-                pkt_ext_vals.abs_capture_time = None;
+                crate::media::CaptureStamp::apply(None, &mut pkt_ext_vals);
             }
             if let Some(&(received, distance)) = sources.get(idx) {
                 // A frame's merged capture time can belong to its last packet.
                 // Preserve each source extension on its first outgoing piece only.
                 if first || sources[idx - 1].1 != distance {
-                    pkt_ext_vals.abs_capture_time = if forwarding_vp9 {
+                    let capture = if forwarding_vp9 {
                         ext_vals.user_values.get::<crate::media::Vp9Fragments>()
                             .and_then(|layout| layout.0.iter().rev().nth(distance))
                             .and_then(|part| part.capture)
@@ -137,6 +137,7 @@ impl Payloader {
                         fragments.and_then(|layout| layout.0.iter().rev().nth(distance))
                             .and_then(|part| part.capture)
                     };
+                    crate::media::CaptureStamp::apply(capture, &mut pkt_ext_vals);
                 }
                 source_at = received;
                 pkt_ext_vals.user_values.remove::<crate::media::Vp8Fragments>();
@@ -156,11 +157,12 @@ impl Payloader {
                 if sources.is_empty()
                     && let Some(captures) = ext_vals.user_values.get::<crate::media::Vp9CaptureTimes>()
                 {
-                    pkt_ext_vals.abs_capture_time = if data[0] & 0x08 != 0 {
+                    let capture = if data[0] & 0x08 != 0 {
                         captures.0[usize::from(pkt_ext_vals.rtx_source_spatial)]
                     } else {
                         None
                     };
+                    crate::media::CaptureStamp::apply(capture, &mut pkt_ext_vals);
                 }
                 pkt_ext_vals.user_values.remove::<crate::media::Vp9CaptureTimes>();
                 if pkt_ext_vals.rtx_base_only && pkt_ext_vals.rtx_source_spatial != 0 {
