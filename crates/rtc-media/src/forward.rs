@@ -3856,8 +3856,16 @@ impl MediaEngine {
         let Some(u) = self.ups.get_mut(ui) else {
             return;
         };
+        // A queued snapshot may predate a restart on the same SSRC.
+        let Some(t) = self.transports.get_mut(&tid) else { return };
+        if s.primary_expected == 0 || t.rtc.direct_api().stream_rx(&s.primary_ssrc.into())
+            .is_none_or(|stream| stream.receive_source_id() != s.primary_source_id)
+        {
+            return;
+        }
         u.observe_ingress_stats(
             s.rid,
+            s.primary_source_id,
             s.primary_expected,
             s.primary_received,
             s.primary_padding,

@@ -99,12 +99,18 @@ impl LayerStat {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IngressWindow {
+    source_id: u64,
     rid: Option<Rid>,
     baseline: (u64, u64, u64, u64),
     latest: Option<(u64, u64, u64, u64)>,
 }
 
 impl IngressWindow {
+    #[cfg(test)]
+    pub(crate) fn source_and_span(&self) -> (u64, u64) {
+        (self.source_id, self.latest.unwrap_or(self.baseline).0)
+    }
+
     fn sample(&mut self) -> Option<(u64, u64, u64, u64)> {
         let current @ (expected, received, padding, reordered) = self.latest.take()?;
         let (prev_expected, prev_received, prev_padding, prev_reordered) =
@@ -535,7 +541,7 @@ impl UpTrack {
         // A restarted publisher can reuse both timestamp and sequence number.
         // Never attribute a previous generation's RED chain to the new frame.
         self.red_chain = Default::default();
-        self.ingress_packets.clear();
+        self.ingress_packets.retain(|window| window.rid != rid);
         self.reset_cost_measurements(now);
         self.av1 = Default::default();
         self.svc = false;
@@ -1995,12 +2001,13 @@ impl UpTrack {
         received: u64,
         padding: u64,
     ) {
-        self.observe_ingress_stats(rid, expected, received, padding, 0);
+        self.observe_ingress_stats(rid, 1, expected, received, padding, 0);
     }
 
     pub(crate) fn observe_ingress_stats(
         &mut self,
         rid: Option<Rid>,
+        source_id: u64,
         expected: u64,
         received: u64,
         padding: u64,
@@ -2008,9 +2015,17 @@ impl UpTrack {
     ) {
         let latest = Some((expected, received, padding, reordered));
         if let Some(window) = self.ingress_packets.iter_mut().find(|w| w.rid == rid) {
+            if source_id < window.source_id {
+                return;
+            }
+            if source_id != window.source_id {
+                window.source_id = source_id;
+                window.baseline = Default::default();
+            }
             window.latest = latest;
         } else {
             self.ingress_packets.push(IngressWindow {
+                source_id,
                 rid,
                 latest,
                 ..Default::default()
@@ -2049,6 +2064,7 @@ mod svc_tests {
             // A repair from a prior window on another layer must not
             // erase this layer's remaining gaps.
             up.ingress_packets.push(IngressWindow {
+                source_id: 2,
                 rid: Some(Rid::from("h")),
                 baseline: (100, 50, 0, 0),
                 latest: Some((100, 100, 0, 50)),
@@ -2063,15 +2079,31 @@ mod svc_tests {
         let start = Instant::now();
         let mut up = track(start);
         up.scorer = Scorer::started("video/VP8", start);
-        up.observe_ingress_stats(None, 900, 850, 0, 0);
-        up.observe_ingress_stats(Some(Rid::from("h")), 100, 100, 0, 5);
+        up.observe_ingress_stats(None, 1, 900, 850, 0, 0);
+        up.observe_ingress_stats(Some(Rid::from("h")), 2, 100, 100, 0, 5);
         let at = start + Duration::from_secs(5);
         // 50 gaps minus 5 reordered packets over 1000 expected.
         assert!((up.update_ingress_quality(at) - 64.0).abs() < 0.001);
-        up.observe_ingress_stats(None, 1900, 1800, 0, 0);
-        up.observe_ingress_stats(Some(Rid::from("h")), 100, 100, 0, 5);
+        up.observe_ingress_stats(None, 1, 1900, 1800, 0, 0);
+        up.observe_ingress_stats(Some(Rid::from("h")), 2, 100, 100, 0, 5);
         let next = up.update_ingress_quality(at + Duration::from_secs(5));
         assert!((next - 52.8).abs() < 0.001, "{next}");
+    }
+
+    #[test]
+    fn ingress_quality_restarts_one_source_without_recounting_its_sibling() {
+        let start = Instant::now();
+        let mut up = track(start);
+        let high = Some(Rid::from("h"));
+        let low = Some(Rid::from("q"));
+        up.observe_ingress_stats(high, 1, 10000, 10000, 0, 0);
+        up.observe_ingress_stats(low, 2, 20000, 20000, 0, 0);
+        up.update_ingress_quality(start + Duration::from_secs(5));
+        up.observe_ingress_stats(high, 1, 10500, 10500, 0, 0);
+        up.observe_ingress_stats(low, 3, 500, 455, 0, 0);
+        up.observe_ingress_stats(low, 2, 20500, 20500, 0, 0);
+        let score = up.update_ingress_quality(start + Duration::from_secs(10));
+        assert!((score - 64.0).abs() < 0.001, "{score}");
     }
 
     #[test]

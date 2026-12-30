@@ -121,6 +121,8 @@ pub(crate) struct Tracker {
     // in-order codec switches for the current RTX association.
     active_pt: Option<Pt>,
     pub(crate) descriptor_state: Option<Box<dyn crate::rtp::VideoAdmission>>,
+    reordered: u64,
+    padding: u64,
     highest_primary: Option<u64>,
     start_sequence: Option<u64>,
     seen: BTreeSet<u64>,
@@ -151,12 +153,23 @@ impl Tracker {
             },
             active_pt: None,
             descriptor_state: Default::default(),
+            reordered: 0,
+            padding: 0,
             highest_primary: None,
             start_sequence: None,
             seen: BTreeSet::new(),
             policy: Default::default(),
         }
     }
+    pub(crate) fn quality_counts(&self) -> (u64, u64, u64, u64) {
+        (
+            self.value.expected_packets,
+            self.value.packets.saturating_sub(self.value.duplicates),
+            self.reordered,
+            self.padding,
+        )
+    }
+
     pub(crate) fn source_id(&self) -> u64 {
         self.value.source_id
     }
@@ -214,6 +227,8 @@ impl Tracker {
                 self.descriptor_state = Default::default();
                 self.policy = Default::default();
                 self.seen.clear();
+                self.reordered = 0;
+                self.padding = 0;
                 self.highest_primary = None;
                 self.start_sequence = None;
                 restarted = true;
@@ -251,6 +266,14 @@ impl Tracker {
                 (0..8192).contains(&distance)
             });
         let duplicate = in_history && !self.seen.insert(seq);
+        // RTPStatsReceiver counts a negative gap even for a late duplicate.
+        // The outer RTX sequence and the SRTP replay watermark are unrelated.
+        if self.highest_primary.is_some_and(|high| (seq.wrapping_sub(high) as i64) < 0) {
+            self.reordered += 1;
+        }
+        if !has_media && !duplicate {
+            self.padding += 1;
+        }
         if duplicate {
             self.value.duplicates = self.value.duplicates.saturating_add(1);
         }

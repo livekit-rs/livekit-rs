@@ -208,6 +208,10 @@ pub struct MediaIngressStats {
     pub bytes: u64,
     /// Total number of rtp packets received, including retransmissions.
     pub packets: u64,
+    /// Identity of the receive generation owning the primary quality counters.
+    pub primary_source_id: u64,
+    /// SSRC of the same receive generation.
+    pub primary_ssrc: u32,
     /// Cumulative primary RTP sequence span, including gaps.
     pub primary_expected: u64,
     /// Unique primary packets received, including late arrivals and RTX repairs.
@@ -254,14 +258,25 @@ impl MediaIngressStats {
             (other.jitter, other.rtt, other.loss)
         };
 
+        // Transport totals span SSRC replacements. Quality counters belong
+        // to the newest initialized source only, regardless of map order.
+        let primary = if (other.primary_expected != 0, other.primary_source_id)
+            > (self.primary_expected != 0, self.primary_source_id)
+        {
+            other
+        } else {
+            &*self
+        };
         *self = Self {
             mid: self.mid,
             rid: self.rid,
             bytes: self.bytes + other.bytes,
-            primary_expected: self.primary_expected + other.primary_expected,
-            primary_received: self.primary_received + other.primary_received,
-            primary_out_of_order: self.primary_out_of_order + other.primary_out_of_order,
-            primary_padding: self.primary_padding + other.primary_padding,
+            primary_source_id: primary.primary_source_id,
+            primary_ssrc: primary.primary_ssrc,
+            primary_expected: primary.primary_expected,
+            primary_received: primary.primary_received,
+            primary_out_of_order: primary.primary_out_of_order,
+            primary_padding: primary.primary_padding,
             packets: self.packets + other.packets,
             firs: self.firs + other.firs,
             plis: self.plis + other.plis,

@@ -14776,7 +14776,13 @@ fn authenticated_source_restart_config_discards_only_old_partial_window_and_keep
             original_up,
             "source must remain attached to its original transport/MID"
         );
-        assert!(last_source.is_some());
+        let windows = &engine.ups.get(original_up).unwrap().ingress_packets;
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            windows[0].source_and_span(),
+            (last_source.unwrap(), if enabled { 2 } else { 7 }),
+            "quality must use the same authenticated source generation as traffic accounting"
+        );
         let traffic = engine.receiver_traffic.accepted;
         assert_eq!(
             traffic.packets_in,

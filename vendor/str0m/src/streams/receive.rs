@@ -150,10 +150,6 @@ pub(crate) struct StreamRxStats {
     bytes: u64,
     /// count of packets received, including retransmissions
     packets: u64,
-    primary_expected: u64,
-    primary_received: u64,
-    primary_out_of_order: u64,
-    primary_padding: u64,
     /// count of received packets that carry media payload (not padding-only),
     /// including repaired packets: fixed LiveKit stream trackers observe these
     media_packets: u64,
@@ -862,8 +858,9 @@ impl StreamRx {
         self.need_paused_event = true;
     }
 
-    pub(crate) fn record_primary_padding(&mut self) {
-        self.stats.primary_padding += 1;
+    /// Current primary sequence space, independent of transport replay state.
+    pub fn receive_source_id(&self) -> u64 {
+        self.receive_traffic.source_id()
     }
 
     pub(crate) fn extend_crypto_seq(
@@ -1109,20 +1106,8 @@ impl StreamRx {
             self.register.as_mut().unwrap()
         };
 
-        let previous_max = register.max_seq();
         let is_new_packet = register.update(seq_no, now, header.timestamp, clock_rate.get());
         let hole_fill = register.filled_hole();
-        // Keep wire loss independent of RTCP report timing and repair charges.
-        // The outer RTX sequence belongs to a different sequence space.
-        // Go RTPStatsReceiver counts negative sequence gaps before checking
-        // duplicate history. A repeat of the highest packet has a zero gap.
-        if !is_repair && previous_max.is_some_and(|max| seq_no < max) {
-            self.stats.primary_out_of_order += 1;
-        }
-        if !is_repair && is_new_packet {
-            self.stats.primary_expected += previous_max.map_or(1, |max| seq_no.saturating_sub(*max));
-            self.stats.primary_received += 1;
-        }
         if !is_repair && let Some(queue) = &mut self.publisher_nack {
             queue.received(*seq_no, now);
         }
@@ -1497,7 +1482,7 @@ impl StreamRx {
         }
 
         self.stats
-            .fill(snapshot, self.midrid, self.sender_info.as_ref(), now);
+            .fill(snapshot, self.midrid, self.sender_info.as_ref(), &self.receive_traffic, *self.ssrc, now);
     }
 
     pub(crate) fn poll_paused(&mut self) -> Option<StreamPaused> {
@@ -1669,21 +1654,27 @@ impl StreamRxStats {
         snapshot: &mut StatsSnapshot,
         midrid: MidRid,
         sender_info: Option<&LastSenderInfo>,
+        source: &crate::receive_traffic::Tracker,
+        primary_ssrc: u32,
         now: Instant,
     ) {
         if self.bytes == 0 {
             return;
         }
 
+        let (primary_expected, primary_received, primary_out_of_order, primary_padding) =
+            source.quality_counts();
         let stats = MediaIngressStats {
+            primary_source_id: source.source_id(),
+            primary_ssrc,
             mid: midrid.mid(),
             rid: midrid.rid(),
             bytes: self.bytes,
             packets: self.packets,
-            primary_expected: self.primary_expected,
-            primary_received: self.primary_received,
-            primary_out_of_order: self.primary_out_of_order,
-            primary_padding: self.primary_padding,
+            primary_expected,
+            primary_received,
+            primary_out_of_order,
+            primary_padding,
             firs: self.firs,
             plis: self.plis,
             nacks: self.nacks,

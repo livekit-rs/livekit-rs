@@ -1113,9 +1113,6 @@ impl Session {
             stream.charge_repair_as_loss();
         }
         let rx_bytes = wire.len() - header.header_len;
-        if rx_bytes == 0 && receipt.is_new_packet {
-            stream.record_primary_padding();
-        }
         self.media_bytes_rx += rx_bytes as u64;
 
         let payload: Arc<[u8]> = Arc::from(&wire[header.header_len..]);
@@ -1568,9 +1565,6 @@ impl Session {
         }
         // Register reception in nack registers.
         let receipt_outer = stream.update_register(now, &header, clock_rate, is_repair, seq_no);
-        if !is_repair && data.is_empty() && receipt_outer.is_new_packet {
-            stream.record_primary_padding();
-        }
         // This is the media parser boundary, after TWCC/transport reception.
         // Blank padding still has to acknowledge its transport sequence.
         if is_repair && (data.len() < 2 || !source_started) {
@@ -1619,9 +1613,6 @@ impl Session {
             // Original Buffer counts an initialized OSN-only repair but drops
             // its empty payload before delivery, in frame and RTP modes alike.
             if data.is_empty() {
-                if receipt.is_new_packet {
-                    stream.record_primary_padding();
-                }
                 return;
             }
             (receipt, data)
