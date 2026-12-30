@@ -510,6 +510,7 @@ impl Room {
                 }) {
                     return;
                 }
+                self.fallback_transport_failed(&participant, transport, now);
                 self.transport_failed(&participant, transport, now);
             }
             MediaEvent::DataReceived {
@@ -675,7 +676,8 @@ impl Room {
                 }
             }
             p.ice_connected_once = true;
-            p.transport_failed_at = None;
+            // A late connection (including the other PC) is not a resume.
+            // Keep the first failure deadline until the ICE restart in join.rs.
             if transport != p.primary || p.ever_active {
                 false
             } else {
@@ -746,13 +748,14 @@ impl Room {
         self.release_deferred_publications(sid, None, now);
     }
 
+    // As in onAnyTransportFailed, only notify and arm cleanup here. The
+    // failure, TCP timeout and receiver-loss paths each select fallback once.
     pub(super) fn transport_failed(
         &mut self,
         sid: &ParticipantSid,
         transport: TransportId,
         now: Instant,
     ) {
-        self.fallback_transport_failed(sid, transport, now);
         if self
             .participants
             .get(sid)

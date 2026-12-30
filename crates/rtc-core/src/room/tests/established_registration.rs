@@ -127,3 +127,40 @@ fn a_later_failure_does_not_undo_the_established_registration() {
         "is_publisher is revived from the registration that outlived the failure"
     );
 }
+
+#[test]
+fn late_sibling_connection_cannot_cancel_failure_cleanup_but_resume_can() {
+    for resume in [false, true] {
+        let (mut room, now) = room();
+        let joined = room.join(params("late-pc", 16, false), now).unwrap();
+        let effects = room.take_effects();
+        let publisher = transport_of(&effects, &joined.sid, PcRole::Publisher);
+        let subscriber = transport_of(&effects, &joined.sid, PcRole::Subscriber);
+        room.handle_media_event(
+            MediaEvent::TransportFailed {
+                participant: joined.sid.clone(),
+                transport: publisher,
+                recovery_epoch: 0,
+            },
+            now,
+        );
+        room.handle_media_event(
+            MediaEvent::TransportConnected {
+                participant: joined.sid.clone(),
+                transport: subscriber,
+            },
+            now + Duration::from_secs(1),
+        );
+        let before_expiry = now + Duration::from_secs(4);
+        room.tick(before_expiry);
+        assert!(room.participants.contains_key(&joined.sid));
+        if resume {
+            let mut request = params("late-pc", 16, false);
+            request.reconnect = true;
+            request.participant_sid = Some(joined.sid.clone());
+            assert!(room.join(request, before_expiry).unwrap().resumed);
+        }
+        room.tick(now + Duration::from_secs(5));
+        assert_eq!(room.participants.contains_key(&joined.sid), resume);
+    }
+}
