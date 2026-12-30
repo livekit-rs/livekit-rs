@@ -79,6 +79,20 @@ impl Receiver {
         *seed = false;
         let raw = &values.user_values.get::<RawDescriptor>()?.0;
         self.observed = true;
+        let pending = values.user_values.get::<super::PendingStructure>();
+        if let Some(super::PendingStructure(previous)) = pending {
+            let prior = descriptor::parse(&previous.0, None)?;
+            let structure = prior.attached?;
+            let frame = extend(prior.frame, self.highest);
+            if self.structure.as_ref().is_none_or(|old| old.id != structure.id) {
+                self.changed_at = frame;
+            }
+            self.structure_frame = frame;
+            self.highest = Some(self.highest.map_or(frame, |old| old.max(frame)));
+            self.structure = Some(structure);
+            self.active = prior.active.unwrap_or_default();
+            self.active_sequence = None;
+        }
         let dd = descriptor::parse(raw, self.structure.as_ref())?;
         // Fixed source parses the descriptor using the prior structure before a
         // >30s optional timeout restart. A new structure is still required to resume.
@@ -122,7 +136,7 @@ impl Receiver {
             self.structure_frame = frame;
         }
         let structure = self.structure.clone()?;
-        let mut active_targets_updated = updated;
+        let mut active_targets_updated = updated || pending.is_some();
         if let Some(active) = dd.active
             && self.active_sequence.is_none_or(|old| sequence > old)
         {

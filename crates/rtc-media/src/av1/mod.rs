@@ -24,6 +24,7 @@ use str0m::rtp::{ExtensionSerializer, ExtensionValues, FramePacketization, Frame
 #[derive(Debug, Default)]
 pub(crate) struct Admission {
     disabled: bool,
+    pending: Option<PendingStructure>,
     structure: Option<Structure>,
     highest: Option<u64>,
     changed_at: u64,
@@ -31,15 +32,26 @@ pub(crate) struct Admission {
     last_at: Option<std::time::Instant>,
 }
 
+// Go installs a new structure before checking the selected layer. Carry that
+// state to the receiver without delivering the rejected media or billing it.
+#[derive(Clone, Debug)]
+struct PendingStructure(RawDescriptor);
+
 impl Admission {
-    fn descriptor(&mut self, raw: &[u8], clock: Option<std::time::Instant>) -> bool {
+    fn descriptor(
+        &mut self,
+        codec: str0m::format::Codec,
+        raw: &[u8],
+        clock: Option<std::time::Instant>,
+    ) -> bool {
         // The common three-byte delta needs only a template lookup, no cloning.
-        let (number, attached) = if let &[id, hi, lo] = raw {
+        let (number, attached, spatial, temporal) = if let &[id, hi, lo] = raw {
             let Some(previous) = &self.structure else { return false };
-            if usize::from(id.wrapping_sub(previous.id) & 63) >= previous.templates.len() {
+            let index = usize::from(id.wrapping_sub(previous.id) & 63);
+            let Some(layer) = previous.templates.get(index) else {
                 return false;
-            }
-            (u16::from_be_bytes([hi, lo]), None)
+            };
+            (u16::from_be_bytes([hi, lo]), None, layer.spatial, layer.temporal)
         } else {
             let Some(dd) = descriptor::parse(raw, self.structure.as_ref()) else {
                 return false;
@@ -47,7 +59,7 @@ impl Admission {
             if dd.attached.is_some() && !dd.first {
                 return false;
             }
-            (dd.frame, dd.attached)
+            (dd.frame, dd.attached, dd.dependency.spatial, dd.dependency.temporal)
         };
         if let (Some(now), Some(last)) = (clock, self.last_at)
             && now.saturating_duration_since(last) > std::time::Duration::from_secs(30)
@@ -61,6 +73,9 @@ impl Admission {
         if frame < self.changed_at {
             return false;
         }
+        let supported = i32::from(temporal) <= crate::layers::MAX_TEMPORAL
+            && (codec == str0m::format::Codec::Vp8
+                || i32::from(spatial) <= crate::layers::MAX_SPATIAL);
         if let Some(next) = attached {
             if frame < self.attached_at {
                 return false;
@@ -70,8 +85,9 @@ impl Admission {
             }
             self.attached_at = frame;
             self.structure = Some(next);
+            self.pending = (!supported).then(|| PendingStructure(RawDescriptor(raw.into())));
         }
-        true
+        supported
     }
 }
 
@@ -79,14 +95,18 @@ impl str0m::rtp::VideoAdmission for Admission {
     fn admit(
         &mut self,
         codec: str0m::format::Codec,
-        header: &str0m::rtp::RtpHeader,
+        header: &mut str0m::rtp::RtpHeader,
         payload: &[u8],
         clock: Option<std::time::Instant>,
     ) -> bool {
         use str0m::format::Codec;
         if !self.disabled {
             if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
-                return self.descriptor(&raw.0, clock);
+                let supported = self.descriptor(codec, &raw.0, clock);
+                if supported && let Some(pending) = self.pending.take() {
+                    header.ext_vals.user_values.set(pending);
+                }
+                return supported;
             }
             self.disabled = codec != Codec::Av1;
         }
@@ -1393,7 +1413,7 @@ fn admission_tracks_wrapped_template_ranges_and_reordered_structures() {
             let mut header = str0m::rtp::RtpHeader::default();
             header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
             assert_eq!(
-                state.admit(codec, &header, &[0x10, 1, 0, 1], None),
+                state.admit(codec, &mut header, &[0x10, 1, 0, 1], None),
                 expected,
                 "{codec:?} {bytes:x?}",
             );
@@ -1409,4 +1429,50 @@ fn admission_tracks_wrapped_template_ranges_and_reordered_structures() {
         check(&[0xff, 0, 8], true);
         check(&[0xc0, 0, 3], false);
     }
+}
+
+#[test]
+fn admission_checks_the_selected_dd_layer_for_short_and_extended_packets() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        let mut state = Admission::default();
+        let mut check = |bytes: &[u8], expected| {
+            let mut header = str0m::rtp::RtpHeader::default();
+            header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+            assert_eq!(
+                state.admit(codec, &mut header, &[0x10, 1, 0, 1], None),
+                expected,
+                "{codec:?} {bytes:x?}",
+            );
+        };
+        // Five temporal templates. Reject T4 without losing T0 through T3.
+        check(&[0xc0, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0], true);
+        check(&[0xc4, 0, 2], false);
+        check(&[0xc3, 0, 3], true);
+        check(&[0xc4, 0, 4, 0], false);
+        check(&[0xc0, 0, 5], true);
+        // Go clears the spatial layer for VP8 before validating the layer.
+        check(&[0xc0, 0, 6, 0x80, 0, 0xab, 0xff, 0], true);
+        check(&[0xc3, 0, 7], codec == Codec::Vp8);
+        check(&[0xc2, 0, 8], true);
+        check(&[0xc3, 0, 9, 0], codec == Codec::Vp8);
+        check(&[0xc0, 0, 10], true);
+    }
+}
+
+#[test]
+fn rejected_dd_layer_still_initializes_the_next_valid_delta() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    let mut state = Admission::default();
+    let mut rx = PacketReceiver::default();
+    let mut header = str0m::rtp::RtpHeader::default();
+    header.ext_vals.user_values.set(RawDescriptor(Arc::from(
+        [0xc4, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0],
+    )));
+    assert!(!state.admit(Codec::Av1, &mut header, &[1], None));
+    header.ext_vals.user_values.set(RawDescriptor(Arc::from([0xc3, 0, 3])));
+    assert!(state.admit(Codec::Av1, &mut header, &[1], None));
+    let parsed = rx.parse(&header.ext_vals, 3, std::time::Instant::now(), false).unwrap();
+    assert_eq!((parsed.temporal(), parsed.keyframe), (3, 1));
+    assert!(!parsed.attached());
 }

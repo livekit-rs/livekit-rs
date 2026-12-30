@@ -786,7 +786,7 @@ pub mod rtp {
         fn admit(
             &mut self,
             codec: crate::format::Codec,
-            header: &RtpHeader,
+            header: &mut RtpHeader,
             payload: &[u8],
             restart_clock: Option<std::time::Instant>,
         ) -> bool;

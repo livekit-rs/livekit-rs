@@ -1035,7 +1035,7 @@ impl Session {
     /// depayer assembles the frame, and a real arrival of the same sequence number later is the
     /// duplicate it would have been in Go.
     pub fn inject_fec_recovered(&mut self, now: Instant, wire: &[u8]) -> bool {
-        let Some(header) = RtpHeader::parse(wire, &self.exts) else {
+        let Some(mut header) = RtpHeader::parse(wire, &self.exts) else {
             debug!("Could not parse a FlexFEC recovered packet header");
             return false;
         };
@@ -1119,7 +1119,7 @@ impl Session {
             || supported_sfu_layer(
                 params.spec().codec,
                 &payload,
-                &header,
+                &mut header,
                 self.video_admission,
                 self.rtp_stream_restart_detection.then_some(now),
                 &mut stream.receive_traffic.descriptor_state,
@@ -1696,7 +1696,7 @@ impl Session {
             || supported_sfu_layer(
                 packet_params.spec().codec,
                 &payload,
-                &header,
+                &mut header,
                 self.video_admission,
                 self.rtp_stream_restart_detection.then_some(now),
                 &mut stream.receive_traffic.descriptor_state,
@@ -3117,7 +3117,7 @@ pub struct PacketReceipt {
 fn supported_sfu_layer(
     codec: crate::format::Codec,
     payload: &[u8],
-    header: &RtpHeader,
+    header: &mut RtpHeader,
     video_admission: Option<crate::rtp::VideoAdmissionFactory>,
     restart_clock: Option<Instant>,
     descriptor_state: &mut Option<Box<dyn crate::rtp::VideoAdmission>>,
