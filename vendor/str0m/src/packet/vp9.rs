@@ -696,21 +696,9 @@ impl Depacketizer for Vp9Depacketizer {
         if self.l && self.tid > 3 {
             return Err(PacketError::ErrVP9CorruptedPacket);
         }
-        self.update_extra(extra, out.len(), packet.len(), payload_index)?;
-        // Independently coded higher spatial layers can begin without a base
-        // frame; the original Go consumer inspects their actual bitstream.
-        if self.b
-            && self.l
-            && self.sid > 0
-            && !self.d
-            && detect_vp9_keyframe_bitstream(&packet[payload_index..])
-        {
-            if let CodecExtra::Vp9(value) = extra {
-                value.is_keyframe = true;
-            }
-        }
-
-        out.extend_from_slice(&packet[payload_index..]);
+        let body = &packet[payload_index..];
+        self.update_extra(extra, out.len(), body)?;
+        out.extend_from_slice(body);
 
         Ok(())
     }
@@ -736,8 +724,7 @@ impl Vp9Depacketizer {
         &self,
         extra: &mut CodecExtra,
         out_len: usize,
-        packet_len: usize,
-        payload_index: usize,
+        body: &[u8],
     ) -> Result<(), PacketError> {
         let mut vp9_extra = match extra {
             CodecExtra::Vp9(e) => *e,
@@ -745,7 +732,7 @@ impl Vp9Depacketizer {
         };
 
         if self.l {
-            let new_stop = out_len + packet_len - payload_index;
+            let new_stop = out_len + body.len();
 
             if let Some(stop) = vp9_extra.layers_scheme[self.sid as usize] {
                 if stop != out_len {
@@ -768,7 +755,11 @@ impl Vp9Depacketizer {
             vp9_extra.layers_widths = self.width;
             vp9_extra.layers_heights = self.height;
         }
-        vp9_extra.is_keyframe |= !self.p && (self.sid == 0 || !self.l) && self.b;
+        // Match codec.IsVP9KeyFrame on the beginning of each component.
+        // A dependent upper layer alone cannot release the reorder buffer.
+        vp9_extra.is_keyframe |= self.b
+            && (!self.l || self.sid == 0 || !self.d)
+            && detect_vp9_keyframe_bitstream(body);
 
         *extra = CodecExtra::Vp9(vp9_extra);
 
@@ -950,18 +941,20 @@ impl Vp9Depacketizer {
         let ns = (self.ns + 1) as usize;
         self.ng = 0;
 
-        if ns > MAX_SPATIAL_LAYERS {
-            return Err(PacketError::ErrVP9CorruptedPacket);
-        }
-
         if self.y {
             if reader.remaining_bytes() < 4 * ns {
                 return Err(PacketError::ErrShortPacket);
             }
 
             for i in 0..ns {
-                self.width[i] = Some(reader.get_u16().ok_or(PacketError::ErrShortPacket)?);
-                self.height[i] = Some(reader.get_u16().ok_or(PacketError::ErrShortPacket)?);
+                // SS describes the whole source. Consume every advertised
+                // resolution while retaining only routable spatial layers.
+                let width = reader.get_u16().ok_or(PacketError::ErrShortPacket)?;
+                let height = reader.get_u16().ok_or(PacketError::ErrShortPacket)?;
+                if i < MAX_SPATIAL_LAYERS {
+                    self.width[i] = Some(width);
+                    self.height[i] = Some(height);
+                }
             }
             payload_index += 4 * ns;
         }
@@ -1006,6 +999,31 @@ impl Vp9Depacketizer {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn vp9_recovery_inspects_frame_header_after_descriptor() {
+        let mut parser = Vp9Depacketizer::default();
+        for (packet, expected) in [
+            (&[0x0c, 0x84][..], false),
+            (&[0x4c, 0x80][..], true),
+            (&[0x04, 0x80][..], false),
+            (&[0x2c, 0, 9, 0x88][..], false),
+            (&[0x6c, 2, 9, 0x80][..], true),
+            (&[0x0c, 0xb2][..], false),
+            (&[0x0c, 0xb0][..], true),
+            (&[0x0e, 0x60, 0x80][..], true),
+            (&[0x0e, 0x70, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0x80][..], true),
+        ] {
+            let mut extra = CodecExtra::None;
+            let mut out = Vec::new();
+            parser.depacketize(packet, &mut out, &mut extra).unwrap();
+            let CodecExtra::Vp9(info) = extra else {
+                panic!("missing VP9 metadata")
+            };
+            assert_eq!(info.is_keyframe, expected, "{packet:?}");
+            assert_eq!(out, &packet[packet.len() - 1..]);
+        }
+    }
 
     #[test]
     fn vp9_scalability_structure_replaces_previous_group_and_layers() {
