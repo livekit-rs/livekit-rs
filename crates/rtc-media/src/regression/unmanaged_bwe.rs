@@ -651,6 +651,14 @@ fn controlled_consumer_with_extensions(mode: FeedbackMode, probe: bool, offer_as
             assert_eq!(last.unwrap().1, 96_000);
             assert_eq!(previous, None);
         }
+        if !probe && !disable {
+            let first = received.iter().find_map(|p| p.header.ext_vals.transport_cc);
+            match mode {
+                FeedbackMode::NativeSendSide => assert!(matches!(first, Some(0x8000..=0xbfff))),
+                FeedbackMode::InterceptorEstimate => assert_eq!(first, Some(0)),
+                FeedbackMode::ReceiverEstimate => assert_eq!(first, None),
+            }
+        }
         let share = received
             .iter()
             .find(|p| p.header.ssrc == share_ssrc)

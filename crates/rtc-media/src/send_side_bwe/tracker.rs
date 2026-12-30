@@ -77,8 +77,7 @@ impl Default for PacketTracker {
 impl PacketTracker {
     pub(crate) fn new() -> Self {
         Self {
-            // Upstream randomises the origin; see the module header for why this
-            // port starts at zero instead.
+            // The first wire packet supplies the transport's randomized origin.
             sequence_number: 0,
             last_wire_sequence: None,
             base_send_at: None,

@@ -2865,6 +2865,12 @@ impl Session {
                 !self.rtp_output_started,
                 "select application estimator before first RTP output"
             );
+            // LiveKit's native packetTracker starts in the third quartile.
+            // Pion interceptor TWCC starts at zero. Media, RTX and FlexFEC
+            // all consume this same transport counter across track rebinds.
+            if !self.interceptor_twcc && self.twcc == 0 {
+                self.twcc = u64::from(0x8000 | (str0m_proto::NonCryptographicRng::u16() & 0x3fff));
+            }
             self.send_side_observer = Some(crate::send_side_feedback::SendSideObserver::default());
         } else if !enabled {
             self.send_side_observer = None;
