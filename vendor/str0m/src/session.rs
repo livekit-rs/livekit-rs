@@ -149,6 +149,7 @@ pub(crate) struct Session {
     /// Declared LiveKit downstream FlexFEC-03 flows, the outbound media offered to the engine and
     /// the repair packets waiting to be written.
     pub(crate) fec_egress: crate::fec_egress::FecEgress,
+    pending_media_write: Option<(Instant, usize, MidRid)>,
     srtp_rx: Option<SrtpContext>,
     srtp_tx: Option<SrtpContext>,
     last_nack: Instant,
@@ -314,6 +315,7 @@ impl Session {
             rtp_stream_restart_detection: false,
             forwarding_timing_enabled: false,
             fec: crate::fec_repair::FecIngress::default(),
+            pending_media_write: None,
             fec_egress: crate::fec_egress::FecEgress::default(),
             srtp_rx: None,
             srtp_tx: None,
@@ -2653,6 +2655,10 @@ impl Session {
         };
         if independent_padding {
             self.remote_padding.sent(now, protected.len());
+        } else if cluster_id.is_none() && !is_padding && !header.ssrc.is_probe() {
+            // Plain media and RTX consume budget only when the writer accepts
+            // them. Probe timing and TWCC still observe generated packets.
+            self.pending_media_write = Some((now, paced_bytes, midrid));
         } else {
             self.pacer.register_send(now, paced_bytes.into(), midrid);
         }
@@ -2694,6 +2700,14 @@ impl Session {
         }
 
         Some(protected.into())
+    }
+
+    pub(crate) fn finish_media_write(&mut self, accepted: bool) {
+        if let Some((at, bytes, route)) = self.pending_media_write.take()
+            && accepted
+        {
+            self.pacer.register_send(at, bytes.into(), route);
+        }
     }
 
     // Go's leaky bucket charges the byte count returned by SendPacket.

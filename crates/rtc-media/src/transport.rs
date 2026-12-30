@@ -1343,17 +1343,16 @@ impl Transport {
         let mut soft_errors = 0usize;
         for _ in 0..MAX_DRIVE_ROUNDS {
             let timeout = loop {
-                let output = self.rtc.poll_output();
-                let accepted = if let Ok(Output::Transmit(t)) = &output {
-                    self.owned_out.as_deref().unwrap_or(out).try_send(
+                let mut accepted = false;
+                let output = self.rtc.poll_output_with_writer(|t| {
+                    accepted = self.owned_out.as_deref().unwrap_or(out).try_send(
                         Proto::from_str0m(t.proto),
                         t.source,
                         t.destination,
                         &t.contents,
-                    )
-                } else {
-                    false
-                };
+                    );
+                    accepted
+                });
                 for batch in self.rtc.take_sent_fec_repairs(accepted) {
                     if let Some(flow) = self.fec_send.get_mut(&batch.media) {
                         flow.record_sent(
