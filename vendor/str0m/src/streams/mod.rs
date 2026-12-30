@@ -479,11 +479,22 @@ impl Streams {
         None
     }
 
-    pub(crate) fn regular_feedback_at(&self, i: RtcpReportIntervals) -> Option<Instant> {
+    fn reportable_rx(stream: &StreamRx, medias: &[Media]) -> bool {
+        !stream.ssrc().is_probe()
+            && (medias.is_empty() || medias.iter().find(|m| m.mid() == stream.mid()).is_some_and(|m| {
+                m.accepts_receive_source(*stream.ssrc(), stream.rid())
+            }))
+    }
+
+    pub(crate) fn regular_feedback_at(
+        &self,
+        i: RtcpReportIntervals,
+        medias: &[Media],
+    ) -> Option<Instant> {
         let r = self
             .streams_rx
             .values()
-            .filter(|s| !s.ssrc().is_probe())
+            .filter(|s| Self::reportable_rx(s, medias))
             .map(|s| s.receiver_report_at(i));
         let tx = self.sender_intervals.unwrap_or(i);
         let s = self.streams_tx.values()
@@ -521,7 +532,7 @@ impl Streams {
 
         self.mids_to_report.clear(); // Clear for checking StreamRx.
         for stream in self.streams_rx.values() {
-            if stream.need_rr(now, intervals) {
+            if stream.need_rr(now, intervals) && Self::reportable_rx(stream, medias) {
                 self.mids_to_report.push(stream.mid());
             }
         }
@@ -530,8 +541,9 @@ impl Streams {
             stream.maybe_create_keyframe_request(sender_ssrc, feedback);
             stream.maybe_create_remb_request(sender_ssrc, feedback);
 
-            // All StreamRx belonging to the same Mid are reported together.
-            if self.mids_to_report.contains(&stream.mid()) {
+            // An active sibling can make this MID due while a retired SSRC
+            // is still retained for SRTP. Only report currently negotiated sources.
+            if self.mids_to_report.contains(&stream.mid()) && Self::reportable_rx(stream, medias) {
                 stream.create_rr_and_update(now, sender_ssrc, feedback);
             }
 
@@ -877,6 +889,10 @@ impl Streams {
     }
 
     fn can_nack(stream: &StreamRx, medias: &[Media]) -> bool {
+        // Direct RTP sessions may register streams without SDP media.
+        if medias.is_empty() {
+            return stream.nack_enabled();
+        }
         stream.nack_enabled()
             && medias.iter().find(|m| m.mid() == stream.mid()).is_some_and(|m| {
                 // A delayed packet can reopen a gap on a retained SRTP stream.

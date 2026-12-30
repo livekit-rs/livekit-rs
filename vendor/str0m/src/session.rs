@@ -2754,7 +2754,7 @@ impl Session {
     }
 
     fn regular_feedback_at(&self) -> Option<Instant> {
-        self.streams.regular_feedback_at(self.intervals)
+        self.streams.regular_feedback_at(self.intervals, &self.medias)
     }
 
     fn paused_at(&self) -> Option<Instant> {
@@ -5005,6 +5005,45 @@ mod tests {
             new_repair.ext_vals = Default::default();
             assert_eq!(resolve(&mut session, &new_repair), Some((mid, 102.into())));
         }
+    }
+
+    #[test]
+    fn regular_feedback_excludes_retired_sources_even_when_their_mid_is_due() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        let mid = Mid::from("v");
+        let mut media = Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        );
+        media.set_depayload_sources(&[102]);
+        session.add_media(media);
+        for ssrc in [101u32, 102] {
+            let stream = session.streams.expect_stream_rx(
+                ssrc.into(), None, MidRid(mid, None), false,
+            );
+            stream.ensure_media_register(false);
+            for seq in [100u64, 102] {
+                stream.update_register(
+                    now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+                );
+            }
+        }
+        let due = now + Duration::from_secs(10);
+        session.handle_timeout(due).unwrap();
+        let mut reports = Vec::new();
+        let mut extended = 0;
+        for feedback in session.feedback_tx.drain(..) {
+            match feedback {
+                Rtcp::ReceiverReport(rr) => reports.push(*rr.reports[0].ssrc),
+                Rtcp::ExtendedReport(_) => extended += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(reports, [102]);
+        assert_eq!(extended, 1);
+        assert!(session.regular_feedback_at().unwrap() > due);
+        session.medias[0].set_depayload_sources(&[103]);
+        assert_eq!(session.regular_feedback_at(), None);
     }
 
     #[test]
