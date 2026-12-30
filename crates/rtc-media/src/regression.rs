@@ -4924,6 +4924,15 @@ fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocat
 
 #[test]
 fn stable_bind_preserves_other_tracks_committed_temporal_target() {
+    check_stable_track_update(false);
+}
+
+#[test]
+fn flexfec_send_overhead_only_reallocates_the_protected_track() {
+    check_stable_track_update(true);
+}
+
+fn check_stable_track_update(fec: bool) {
     let now = Instant::now();
     let (mut e, tid, active, mut peer, _) = peer_stats_connected_fixture(now);
     let added = add_managed_track(&mut e, &mut peer, tid, now, "TR_new".into(), 600_000);
@@ -4944,11 +4953,26 @@ fn stable_bind_preserves_other_tracks_committed_temporal_target() {
         up.record_bitrate_bytes(0, temporal, 50_000, first);
     }
     up.advance_bitrate_reports(second);
-    e.on_downtracks_bound(tid, &[added], second);
+    let notify = |e: &mut MediaEngine, di, media| {
+        if fec {
+            let mid = e.downs.get(di).unwrap().mid.unwrap();
+            let t = e.transports.get_mut(&tid).unwrap();
+            t.fec_send_offers.insert(mid, crate::sdp_munge::FecSendDecl {
+                media, repair: media + 1, pt: 118,
+            });
+            t.fec_alloc_due.insert(media);
+            e.mark_dirty(tid);
+            e.run(second);
+            assert!(e.transports[&tid].fec_alloc_due.is_empty());
+        } else {
+            e.on_downtracks_bound(tid, &[di], second);
+        }
+    };
+    notify(&mut e, added, 42);
     let d = e.downs.get(active).unwrap();
     assert_eq!(d.last_grant.temporal, 0);
     assert_eq!(d.last_requested_bps, 200_000);
-    e.on_downtracks_bound(tid, &[active], second);
+    notify(&mut e, active, 44);
     let d = e.downs.get(active).unwrap();
     assert_eq!(d.last_grant.temporal, 1);
     assert_eq!(d.last_requested_bps, 800_000);

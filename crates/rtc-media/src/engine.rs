@@ -1313,7 +1313,7 @@ impl MediaEngine {
             events,
             ..
         } = self;
-        let rebuild = if let Some(t) = transports.get_mut(&tid) {
+        if let Some(t) = transports.get_mut(&tid) {
             t.drive(now, &**out, io, queue);
             // The boundary needs a peer connection that survives its own drain: a
             // drive that gave the `Rtc` up, or the shutdown drain of
@@ -1329,12 +1329,24 @@ impl MediaEngine {
                     transport: tid,
                 });
             }
-            std::mem::take(&mut t.fec_alloc_due)
-        } else {
-            return;
-        };
-        if rebuild {
-            self.allocate_transport(tid, now);
+            if t.fec_alloc_due.is_empty() {
+                return;
+            }
+            // Go maybeNotifyFECOverhead posts OnSubscriptionChanged for
+            // the protected downtrack. Coalesce reports and repairs from
+            // this drive, without reallocating unrelated subscriptions.
+            let tracks: Vec<_> = self.downs.iter()
+                .filter(|(_, d)| d.transport == Some(tid) && d.negotiated
+                    && d.is_video() && d.close_deadline.is_none())
+                .filter_map(|(di, d)| {
+                    let media = t.fec_send_offers.get(&d.mid?)?.media;
+                    t.fec_alloc_due.contains(&media).then_some(di)
+                })
+                .collect();
+            t.fec_alloc_due.clear();
+            if !tracks.is_empty() {
+                self.allocate_changed_tracks(tid, &tracks, now, false);
+            }
         }
     }
 

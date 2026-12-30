@@ -2373,7 +2373,7 @@ impl MediaEngine {
 
     // Go posts the same allocateTrack event for subscription, mute, and
     // source layer changes. Apply a batch once per subscriber transport.
-    fn allocate_changed_tracks(
+    pub(crate) fn allocate_changed_tracks(
         &mut self,
         tid: TransportId,
         tracks: &[usize],

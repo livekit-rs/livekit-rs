@@ -233,7 +233,7 @@ pub(crate) struct Transport {
     fec_send_states: HashMap<Mid, (crate::flexfec_tx::EncoderState, crate::flexfec_tx::LossAggregator)>,
     /// A protected flow's reserved overhead moved, i.e. Go's pending `OnSubscriptionChanged`
     /// (`pkg/sfu/downtrack_fec.go:135-137`). Consumed by the drive that produced it.
-    pub fec_alloc_due: bool,
+    pub fec_alloc_due: HashSet<u32>,
     pub queued_remote_candidates: Vec<Candidate>,
     pub queued_candidate_error: bool,
     pub remote_trickle_ufrags: Vec<String>,
@@ -532,7 +532,7 @@ impl Transport {
             fec_send_answered: Default::default(),
             fec_send: Default::default(),
             fec_send_states: Default::default(),
-            fec_alloc_due: false,
+            fec_alloc_due: HashSet::new(),
             queued_remote_candidates: Vec::new(),
             queued_candidate_error: false,
             remote_trickle_ufrags: Vec::new(),
@@ -971,7 +971,7 @@ impl Transport {
             flow.note_frame(timestamp, key_frame);
             flow.set_measurement_layer(spatial);
             if flow.take_alloc_due() {
-                self.fec_alloc_due = true;
+                self.fec_alloc_due.insert(media);
             }
         }
     }
@@ -1054,7 +1054,9 @@ impl Transport {
             // changed while the sender was absent.
             let changed = flow.set_protection(protection);
             flow.set_measurement_layer(measurement_layer);
-            self.fec_alloc_due |= changed | flow.take_alloc_due();
+            if flow.take_alloc_due() || changed {
+                self.fec_alloc_due.insert(media);
+            }
             self.sync_fec_send_pair(media);
             return Some(media);
         }
@@ -1133,6 +1135,7 @@ impl Transport {
         let Some(mut flow) = self.fec_send.remove(&media) else {
             return;
         };
+        self.fec_alloc_due.remove(&media);
         let state = flow.close();
         self.fec_send_states.insert(mid, (state, flow.loss()));
         self.rtc.clear_fec_send_pair(media.into());
@@ -1220,7 +1223,9 @@ impl Transport {
                 height,
                 now,
             );
-            self.fec_alloc_due |= flow.take_alloc_due();
+            if flow.take_alloc_due() {
+                self.fec_alloc_due.insert(*media);
+            }
         }
     }
 
@@ -1280,7 +1285,9 @@ impl Transport {
                             batch.rtp_bytes,
                             &mut self.fec_send_stats,
                         );
-                        self.fec_alloc_due |= flow.take_alloc_due();
+                        if flow.take_alloc_due() {
+                            self.fec_alloc_due.insert(*batch.media);
+                        }
                     }
                 }
                 match output {
