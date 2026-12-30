@@ -7686,6 +7686,24 @@ fn one_shot_real_ice_restart_reuses_transport_and_adopts_native_ufrag() {
         .accept_answer(pending, SdpAnswer::from_sdp_string(answer).unwrap())
         .unwrap();
     let old = engine.transports[&tid].ufrag.clone();
+    // WHIP PATCH may replace only candidates. A rejected description must
+    // leave the trickle budget intact, an accepted one starts a fresh budget.
+    let candidate = rtc_core::session::CandidateInit {
+        candidate: "candidate:1 1 udp 1 192.0.2.1 5000 typ host".into(),
+        ..Default::default()
+    };
+    for _ in 0..256 {
+        engine.on_remote_candidate(tid, candidate.clone());
+    }
+    engine.on_remote_description(tid, SdpType::Offer, "invalid".into(), 10, now);
+    assert_eq!(engine.transports[&tid].trickled_candidates, 256);
+    engine.on_remote_description(tid, SdpType::Offer, initial.to_sdp_string(), 11, now);
+    events.clear();
+    engine.drain_events(&mut events);
+    assert!(events.iter().any(|e| matches!(e, MediaEvent::LocalDescription { id: 11, .. })));
+    assert_eq!(engine.transports[&tid].ufrag, old);
+    engine.on_remote_candidate(tid, candidate);
+    assert_eq!(engine.transports[&tid].trickled_candidates, 1);
     let count = engine.transports.len();
     let mut api = peer.sdp_api();
     api.ice_restart(true);

@@ -661,15 +661,24 @@ impl MediaEngine {
             if !t.rtc.is_alive() || (t.failed && !actual_restart) {
                 return;
             }
-            if let Some(ice) = offer_ice.as_ref()
-                && t.remote_offer_ice.as_ref().is_some_and(|old| old != ice)
-            {
-                t.trickled_candidates = 0;
+            // WHIP PATCH resets the trickle budget after SetRemoteDescription,
+            // even for unchanged credentials. Preparing and finalizing the
+            // initial one-shot offer are both part of the same exchange.
+            let whip_patch = t.spec.one_shot
+                && t.remote_description_applied
+                && t.one_shot_offer.is_none();
+            if actual_restart {
+                if !t.spec.one_shot {
+                    t.trickled_candidates = 0;
+                }
                 t.consume_short_connection_reset();
             }
             let ufrags = offer.trickle_ufrags();
             match t.rtc.sdp_api().accept_offer(offer) {
                 Ok(a) => {
+                    if whip_patch || (t.spec.one_shot && actual_restart) {
+                        t.trickled_candidates = 0;
+                    }
                     t.remote_trickle_ufrags = ufrags;
                     t.record_connection_start();
                     t.pc_start_pending = true;
