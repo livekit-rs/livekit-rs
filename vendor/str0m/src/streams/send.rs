@@ -1436,6 +1436,7 @@ impl StreamTx {
             if !retired && is_padding {
                 self.rr_rtt.padding(*seq_no);
             } else if !retired {
+                self.stats.media_packets += 1;
                 self.rr_rtt.primary(*seq_no);
                 self.debug_primary
                     .observe(*seq_no, header.timestamp, header.marker);
@@ -2171,6 +2172,7 @@ impl StreamTx {
     }
 
     pub(crate) fn visit_stats(&mut self, snapshot: &mut StatsSnapshot, now: Instant) {
+        self.stats.quality_report = self.rr_rtt.quality_report;
         self.stats.fill(snapshot, self.midrid, now);
     }
 

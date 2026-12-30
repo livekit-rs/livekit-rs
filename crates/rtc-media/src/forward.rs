@@ -3779,9 +3779,6 @@ impl MediaEngine {
         d.egress_packets = s.primary_packets;
         self.io.nacks += s.nacks.saturating_sub(d.egress_nacks);
         d.egress_nacks = s.nacks;
-        let report = s.last_receiver_report.zip(s.remote).map(|(at, rr)| {
-            (at, *rr.maximum_sequence_number as u32, rr.packets_lost as u32)
-        });
-        d.feedback.observe(delta, report, s.delivered_repairs);
+        d.feedback.observe(delta, s.quality_report, s.delivered_repairs);
     }
 }

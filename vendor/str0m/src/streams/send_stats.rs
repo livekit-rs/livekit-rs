@@ -19,6 +19,8 @@ pub(crate) struct StreamTxStats {
     /// count of packets sent, including retransmissions
     /// <https://www.w3.org/TR/webrtc-stats/#summary>
     pub packets: u64,
+    pub media_packets: u64,
+    pub quality_report: Option<(Instant, u32, u32, u64)>,
     /// count of retransmitted packets alone
     packets_resent: u64,
     /// count of FIR requests received
@@ -53,6 +55,8 @@ impl StreamTxStats {
             bytes: 0,
             bytes_resent: 0,
             packets: 0,
+            media_packets: 0,
+            quality_report: None,
             packets_resent: 0,
             firs: 0,
             plis: 0,
@@ -139,7 +143,8 @@ impl StreamTxStats {
                 rid: midrid.rid(),
                 bytes: self.bytes,
                 packets: self.packets,
-                primary_packets: self.packets.saturating_sub(self.packets_resent),
+                primary_packets: self.media_packets,
+                quality_report: self.quality_report,
                 last_receiver_report: self.last_rr_at,
                 firs: self.firs,
                 plis: self.plis,

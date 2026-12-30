@@ -47,6 +47,9 @@ pub(crate) struct Tracker {
     first: Option<u64>,
     highest: u64,
     last_reported: Option<u64>,
+    padding_pending: std::collections::BTreeSet<u64>,
+    padding_reported: u64,
+    pub quality_report: Option<(Instant, u32, u32, u64)>,
     marker: Option<(u64, Instant)>,
     pub(crate) last_rtt_ms: u32,
     sequence: u64,
@@ -59,6 +62,9 @@ impl Default for Tracker {
             first: None,
             highest: 0,
             last_reported: None,
+            padding_pending: Default::default(),
+            padding_reported: 0,
+            quality_report: None,
             marker: None,
             last_rtt_ms: 0,
             sequence: 0,
@@ -85,6 +91,13 @@ impl Tracker {
     pub fn padding(&mut self, seq: u64) {
         if self.first.is_some() {
             self.highest = self.highest.max(seq);
+            if self.last_reported.is_none_or(|last| seq > last) {
+                self.padding_pending.insert(seq);
+                // Bound history even when the subscriber stops sending reports.
+                if self.padding_pending.len() > 65536 {
+                    self.padding_pending.pop_first();
+                }
+            }
         }
     }
 
@@ -123,6 +136,11 @@ impl Tracker {
         // Even a block without a usable sender-report timestamp establishes
         // the sequence floor for subsequent out-of-order reports.
         self.last_reported = Some(reported);
+        while self.padding_pending.first().is_some_and(|&seq| seq <= reported) {
+            self.padding_pending.pop_first();
+            self.padding_reported += 1;
+        }
+        self.quality_report = Some((now, reported as u32, rr.packets_lost, self.padding_reported));
         let Some((ntp, sent_at)) = self.marker else {
             return;
         };

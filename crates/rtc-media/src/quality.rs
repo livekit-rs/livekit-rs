@@ -43,8 +43,8 @@ pub(crate) struct SenderFeedback {
     last_report: Option<Instant>,
     sent: bool,
     // Extended highest sequence number and signed 24-bit cumulative loss.
-    baseline: Option<(u32, u32)>,
-    latest: Option<(u32, u32)>,
+    baseline: Option<(Instant, u32, u32, u64)>,
+    latest: Option<(Instant, u32, u32, u64)>,
     repairs: u64,
 }
 
@@ -52,20 +52,20 @@ impl SenderFeedback {
     pub(crate) fn observe(
         &mut self,
         packets: u64,
-        report: Option<(Instant, u32, u32)>,
+        report: Option<(Instant, u32, u32, u64)>,
         delivered_repairs: u64,
     ) {
         self.sent |= packets > 0;
         self.repairs = self.repairs.saturating_add(delivered_repairs);
-        let Some((at, sequence, lost)) = report else { return };
+        let Some(sample @ (at, sequence, _, _)) = report else { return };
         if self.last_report.is_some_and(|last| at <= last)
-            || self.latest.is_some_and(|(prev, _)| sequence.wrapping_sub(prev) > i32::MAX as u32)
+            || self.latest.is_some_and(|(_, prev, _, _)| sequence.wrapping_sub(prev) > i32::MAX as u32)
         {
             return;
         }
         self.last_report = Some(at);
-        self.baseline.get_or_insert((sequence, lost));
-        self.latest = Some((sequence, lost));
+        self.baseline.get_or_insert(sample);
+        self.latest = Some(sample);
     }
 
     pub(crate) fn update(&mut self, scorer: &mut Scorer, now: Instant) -> f64 {
@@ -80,7 +80,9 @@ impl SenderFeedback {
         let marker = self.last_report.unwrap_or(started).max(started);
         // Go RTPStatsSender uses the receiver's sequence span, never the
         // traffic sent during the poll that happened to collect the report.
-        if let (Some((base, old_loss)), Some((end, new_loss))) = (previous, self.latest)
+        let mut report_duration = Duration::ZERO;
+        if let (Some((from, base, old_loss, old_pad)), Some((to, end, new_loss, new_pad))) =
+            (previous, self.latest)
             && self.last_report.is_some_and(|at| at >= started)
             && let packets @ 1..=65536 = end.wrapping_sub(base)
         {
@@ -89,7 +91,8 @@ impl SenderFeedback {
             let change = new_loss.wrapping_sub(old_loss) & 0xff_ffff;
             let lost = if change >= 0x80_0000 { 0 } else { change.min(packets) };
             let net = u64::from(lost).saturating_sub(repairs);
-            scorer.add_sample(u64::from(packets), Some(net as f32 / packets as f32), now);
+            report_duration = to.saturating_duration_since(from.max(started));
+            scorer.add_packet_counts(u64::from(packets), new_pad.saturating_sub(old_pad), net, now);
         } else if now.saturating_duration_since(marker) > Duration::from_secs(30) {
             // Go updateScoreWithAggregate(nil) scores an empty window with
             // no sender-report timestamp, producing POOR rather than LOST.
@@ -98,7 +101,7 @@ impl SenderFeedback {
         } else {
             return scorer.score();
         }
-        scorer.update(now)
+        scorer.update_window(now, Some(report_duration))
     }
 }
 
@@ -181,7 +184,7 @@ impl Scorer {
         }
     }
 
-    pub(crate) fn add_ingress(&mut self, span: u64, padding: u64, lost: u64, now: Instant) {
+    pub(crate) fn add_packet_counts(&mut self, span: u64, padding: u64, lost: u64, now: Instant) {
         self.add_sample(span, None, now);
         self.lost += lost as f64;
         self.padding += padding.min(span);
@@ -274,6 +277,10 @@ impl Scorer {
 
     /// Close the window and update the score.
     pub(crate) fn update(&mut self, now: Instant) -> f64 {
+        self.update_window(now, None)
+    }
+
+    fn update_window(&mut self, now: Instant, report_duration: Option<Duration>) -> f64 {
         // No stats event for this window means the transport has no stream to measure, which is not
         // a measurement of silence: fixed Go returns the current score untouched when the delta
         // provider has no streams (connectionstats.go:290-294), and str0m emits nothing for a stream
@@ -311,7 +318,7 @@ impl Scorer {
         {
             return self.score;
         }
-        let weight = self.adjusted_weight(media, duration, now);
+        let weight = self.adjusted_weight(media, report_duration.unwrap_or(duration), now);
         if packets == 0 {
             // scorer.go:417-424: LOST needs a report that went stale, so the absence of any RTCP
             // sighting is the dry case.
@@ -369,19 +376,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sender_feedback_uses_covered_padding_and_report_time() {
+        let start = Instant::now();
+        let mut scorer = Scorer::started("video/VP8", start);
+        let mut feedback = SenderFeedback::default();
+        let at = |s| start + Duration::from_secs(s);
+        for i in 0..=11 {
+            let now = at(i * 5);
+            feedback.observe(500, Some((now, (i * 500) as u32, 0, 0)), 0);
+            feedback.update(&mut scorer, now);
+        }
+        // Ten seconds between reports, even though the polling clock ticks twice.
+        feedback.observe(5, None, 0);
+        feedback.update(&mut scorer, at(60));
+        feedback.observe(25, Some((at(65), 6000, 10, 460)), 0);
+        let score = feedback.update(&mut scorer, at(65));
+        assert!((score - 96.8).abs() < 0.001, "{score}");
+    }
+
+    #[test]
     fn sender_feedback_uses_the_reported_sequence_span() {
         let start = Instant::now();
         for (lost, repairs, expected) in [(45, 0, 64.0), (0, 0, 100.0), (45, 5, 68.0)] {
             let mut scorer = Scorer::started("video/VP8", start);
             let mut feedback = SenderFeedback::default();
             let base = u32::MAX - 500;
-            feedback.observe(100, Some((start, base, 0)), 0);
+            feedback.observe(100, Some((start, base, 0, 0)), 0);
             feedback.update(&mut scorer, start);
             // Receiver spans 900 then 100, local sends 10 then 990.
             let at = |s| start + Duration::from_secs(s);
-            feedback.observe(10, Some((at(2), base.wrapping_add(900), 45)), 0);
+            feedback.observe(10, Some((at(2), base.wrapping_add(900), 45, 0)), 0);
             feedback.observe(990, None, repairs);
-            feedback.observe(0, Some((at(4), base.wrapping_add(1000), lost)), 0);
+            feedback.observe(0, Some((at(4), base.wrapping_add(1000), lost, 0)), 0);
             let score = feedback.update(&mut scorer, start + QUALITY_WINDOW);
             assert!((score - expected).abs() < 0.001, "{score}");
         }
@@ -394,7 +420,7 @@ mod tests {
         let mut feedback = SenderFeedback::default();
         let mut tick = |seconds, packets, sequence, report: Option<u64>| {
             let at = start + Duration::from_secs(seconds);
-            let rr = report.map(|s| (start + Duration::from_secs(s), sequence, 0));
+            let rr = report.map(|s| (start + Duration::from_secs(s), sequence, 0, 0));
             feedback.observe(packets, rr, 0);
             feedback.update(&mut scorer, at)
         };

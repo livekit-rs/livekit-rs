@@ -118,7 +118,7 @@ impl IngressWindow {
         // Go rejects deltas larger than one full RTP sequence space,
         // but still advances the snapshot for the next window.
         if span <= 65536 {
-            scorer.add_ingress(span, padding.saturating_sub(prev_padding), lost, now);
+            scorer.add_packet_counts(span, padding.saturating_sub(prev_padding), lost, now);
         }
     }
 }
