@@ -141,6 +141,15 @@ impl FecIngress {
         self.pairs.get(&repair).map(|p| p.media)
     }
 
+    /// Discard queued packets from the old receiver before resetting the
+    /// decoder. The negotiated mapping can survive an SSRC restart.
+    pub(crate) fn retire_receiver(&mut self, ssrc: Ssrc) {
+        if self.protects(ssrc) {
+            self.inputs.retain(|input| input.ssrc() != ssrc);
+            self.inputs.push_back(FecInput::Reset { ssrc });
+        }
+    }
+
     pub fn push(&mut self, input: FecInput) {
         self.inputs.push_back(input);
     }

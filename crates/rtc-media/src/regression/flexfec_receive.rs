@@ -127,6 +127,7 @@ enum Fill {
     ReassignedRepair,
     FreshAfterReassign,
     RestartedMedia,
+    ReplacedReceiver,
     RejectedCodec,
     /// The packet reaches the SFU late on the media stream itself. Same wire loss, same fill, and
     /// in the reference the only case that clears the loss in the publisher's reception report.
@@ -358,6 +359,10 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
             // Only an uninterrupted pair may use the earlier media.
             if fill == Fill::ReassignedRepair {
                 reassign(&mut engine);
+            } else if fill == Fill::ReplacedReceiver {
+                let rtc = &mut engine.transports.get_mut(&tid).unwrap().rtc;
+                assert!(rtc.direct_api().remove_stream_rx(media_ssrc.into()));
+                rtc.direct_api().expect_stream_rx(media_ssrc.into(), None, mid_media, None);
             } else if fill == Fill::RestartedMedia {
                 engine.transports.get_mut(&tid).unwrap().rtc.direct_api()
                     .restart_receive_traffic(mid_media);
@@ -450,7 +455,7 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
     assert!(registered, "the publication must register its RTP");
     match fill {
         Fill::Repair | Fill::OverlappingRepairs | Fill::ReassignedRepair
-        | Fill::FreshAfterReassign | Fill::RestartedMedia | Fill::RejectedCodec => {
+        | Fill::FreshAfterReassign | Fill::RestartedMedia | Fill::ReplacedReceiver | Fill::RejectedCodec => {
             assert!(repair_sent, "the publisher must have queued its repair");
         }
         Fill::LateMedia => {
@@ -496,7 +501,7 @@ fn fec_rebind_rejects_repairs_when_the_redeclared_codec_is_not_accepted() {
 
 #[test]
 fn fec_rebind_does_not_recover_from_retired_media() {
-    for fill in [Fill::RestartedMedia, Fill::ReassignedRepair] {
+    for fill in [Fill::RestartedMedia, Fill::ReplacedReceiver, Fill::ReassignedRepair] {
         let hit = recovery_case(true, fill);
         assert_eq!(hit.repairs_fed, 1, "{fill:?}");
         assert_eq!(hit.recovered, 0, "{fill:?}");
@@ -630,4 +635,29 @@ fn a_later_repair_can_use_an_earlier_recovered_media_packet() {
     assert_eq!(hit.frames, 1);
     assert_eq!(hit.nacks, 0);
     assert_eq!(hit.media_packets_in, MEDIA_COUNT as u64 - 2);
+}
+
+#[test]
+fn fec_receiver_retirement_resets_only_the_retired_decoder() {
+    let mut rtc = Rtc::builder()
+        .set_crypto_provider(rtc_crypto::provider().into())
+        .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+        .build(Instant::now());
+    let mid = str0m::media::Mid::from("video");
+    rtc.direct_api().declare_media(mid, str0m::media::MediaKind::Video);
+    let attach = |rtc: &mut Rtc, id: u32| {
+        rtc.direct_api().expect_stream_rx(id.into(), None, mid, None);
+        rtc.set_fec_pair((id + 100).into(), id.into(), FEC_PT.into());
+    };
+    attach(&mut rtc, 101);
+    assert!(!rtc.direct_api().remove_stream_rx(102.into()));
+    assert!(rtc.take_fec_inputs().is_empty());
+    assert!(rtc.direct_api().remove_stream_rx(101.into()));
+    assert!(matches!(rtc.take_fec_inputs().as_slice(),
+        [str0m::FecInput::Reset { ssrc }] if **ssrc == 101));
+    attach(&mut rtc, 101);
+    rtc.direct_api().restart_receive_traffic(mid);
+    rtc.direct_api().remove_media(mid);
+    assert!(matches!(rtc.take_fec_inputs().as_slice(),
+        [str0m::FecInput::Reset { ssrc }] if **ssrc == 101));
 }

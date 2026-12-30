@@ -965,10 +965,7 @@ impl Session {
             stream.restart_receive_traffic();
             // Retained repair packets must never decode against a new
             // publication, even when the negotiated FEC pair is unchanged.
-            let ssrc = stream.ssrc();
-            if self.fec.protects(ssrc) {
-                self.fec.push(crate::fec_repair::FecInput::Reset { ssrc });
-            }
+            self.fec.retire_receiver(stream.ssrc());
         }
     }
 
@@ -2963,7 +2960,22 @@ impl Session {
         true
     }
 
+    pub(crate) fn remove_stream_rx(&mut self, ssrc: Ssrc) -> bool {
+        let source = self.streams.stream_rx(&ssrc).map(|s| s.receive_traffic.source_id());
+        if !self.streams.remove_stream_rx(ssrc) {
+            return false;
+        }
+        if let Some(source) = source {
+            self.pending_media_packets.retain(|packet| packet.source_id != source);
+        }
+        self.fec.retire_receiver(ssrc);
+        true
+    }
+
     pub fn remove_media(&mut self, mid: Mid) {
+        for stream in self.streams.streams_rx_by_mid(mid) {
+            self.fec.retire_receiver(stream.ssrc());
+        }
         for (ssrc, _) in self.streams.ssrcs_tx(mid) {
             self.retire_fec_sender(ssrc);
         }

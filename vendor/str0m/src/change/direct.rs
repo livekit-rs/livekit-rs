@@ -451,7 +451,7 @@ impl<'a> DirectApi<'a> {
     ///
     /// Returns true if stream existed and was removed.
     pub fn remove_stream_rx(&mut self, ssrc: Ssrc) -> bool {
-        self.rtc.session.streams.remove_stream_rx(ssrc)
+        self.rtc.session.remove_stream_rx(ssrc)
     }
 
     /// Obtain a receive stream.
