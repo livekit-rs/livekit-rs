@@ -123,7 +123,7 @@ impl Room {
                     && sub.requested
                 {
                     sub.desired_since = None;
-                    sub.resume_attempt(&mut self.lifecycle);
+                    sub.resume_attempt(&mut self.lifecycle, now);
                     sub.prepared = true;
                     if let (Some(pacer), Some(delays)) =
                         (&self.subscribe_pacer, sub.pace_delays.take())
@@ -443,7 +443,16 @@ impl Room {
                 track_sid,
                 ..
             } => {
-                self.subscription_bound(&subscriber, &track_sid);
+                self.subscription_bound(&subscriber, &track_sid, now);
+            }
+            MediaEvent::SubscriptionStreamStarted { subscriber, track_sid, elapsed } => {
+                if self.participants.get(&subscriber)
+                    .and_then(|p| p.subscriptions.get(&track_sid))
+                    .is_some_and(|s| s.requested && !s.closing)
+                    && let Some(&kind) = self.track_kinds.get(&track_sid)
+                {
+                    self.lifecycle.record_pubsub_time("subscribe-stream-start", kind, true, elapsed);
+                }
             }
             MediaEvent::SubscriptionFailed {
                 subscriber,

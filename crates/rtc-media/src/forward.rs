@@ -700,6 +700,9 @@ impl MediaEngine {
             let mut allocation_tid = Self::apply_fec(d, transports);
             d.apply_settings_layers(up);
             if previous.0 != d.sub_muted {
+                if !d.sub_muted {
+                    d.advance_stream_start(now);
+                }
                 d.update_audio_silence(d.sub_muted, now);
                 if d.sub_muted {
                     d.pause_reports(transports);
@@ -751,6 +754,20 @@ impl MediaEngine {
         let Some(t) = self.transports.get(&tid) else { return };
         if !t.connected || !t.usable() {
             return;
+        }
+        // The answer can precede DTLS, or a new downtrack can bind on a live PC.
+        if bound.is_empty() {
+            for (_, d) in self.downs.iter_mut() {
+                if d.transport == Some(tid) && d.negotiated && !d.codec_failed {
+                    d.advance_stream_start(now);
+                }
+            }
+        } else {
+            for &di in bound {
+                if let Some(d) = self.downs.get_mut(di) {
+                    d.advance_stream_start(now);
+                }
+            }
         }
         if t.spec.fire_track_by_rtp {
             for (_, d) in self.downs.iter_mut() {
@@ -875,6 +892,9 @@ impl MediaEngine {
                 d.apply_settings_layers(up);
                 d.subscriber_temporal_limit(up);
                 if previous.0 != d.sub_muted {
+                    if !d.sub_muted {
+                        d.advance_stream_start(now);
+                    }
                     d.scorer.set_muted(d.sub_muted || d.pub_muted, now);
                 }
                 if previous != (d.sub_muted, d.max_spatial, d.subscriber_temporal_limit) {
@@ -1609,6 +1629,7 @@ impl MediaEngine {
                     {
                         d.on_forwarded_switch(now, &mut want_pli);
                     }
+                    d.first_payload(now, events);
                     d.media_sent(data.pt, pt);
                     if let Some(ssrc) = clock_ssrc
                         && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)

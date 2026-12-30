@@ -511,6 +511,12 @@ pub enum MediaEvent {
         track_sid: TrackSid,
         mid: String,
     },
+    /// First forwarded payload after the downtrack became writable and unmuted.
+    SubscriptionStreamStarted {
+        subscriber: ParticipantSid,
+        track_sid: TrackSid,
+        elapsed: std::time::Duration,
+    },
     SubscriptionFailed {
         subscriber: ParticipantSid,
         track_sid: TrackSid,

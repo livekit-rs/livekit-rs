@@ -183,6 +183,8 @@ pub(crate) struct DownTrack {
     /// Mid negotiated (dual: answer accepted; single: assigned).
     pub negotiated: bool,
     pub bound_emitted: bool,
+    /// Advance to the later of writable and unmute until the first real payload.
+    stream_start: Option<Instant>,
     pub rr_source_id: Option<u64>,
     rr_report_sequence: u64,
     rr_rtt: Option<Duration>,
@@ -294,7 +296,7 @@ impl DownTrack {
         up: usize,
         encrypted: bool,
         mime: &str,
-        _now: Instant,
+        now: Instant,
     ) -> Self {
         // Room resolves missing adaptive settings to LOW. A default-valued
         // request here is explicit HIGH. Visibility is restored at video bind.
@@ -318,6 +320,7 @@ impl DownTrack {
             mid: None,
             negotiated: false,
             bound_emitted: false,
+            stream_start: Some(now),
             rr_source_id: None,
             rr_report_sequence: 0,
             rr_rtt: None,
@@ -409,6 +412,22 @@ impl DownTrack {
             .scorer
             .set_muted(replacement.pub_muted || replacement.sub_muted, now);
         *self = replacement;
+    }
+
+    pub(crate) fn advance_stream_start(&mut self, now: Instant) {
+        if let Some(start) = &mut self.stream_start {
+            *start = (*start).max(now);
+        }
+    }
+
+    pub(crate) fn first_payload(&mut self, now: Instant, events: &mut Vec<MediaEvent>) {
+        if let Some(start) = self.stream_start.take() {
+            events.push(MediaEvent::SubscriptionStreamStarted {
+                subscriber: self.spec.subscriber.clone(),
+                track_sid: self.spec.track_sid.clone(),
+                elapsed: now.saturating_duration_since(start),
+            });
+        }
     }
 
     pub(crate) fn is_video(&self) -> bool {
@@ -1709,6 +1728,9 @@ impl DownTrack {
             return;
         }
         self.pub_muted = muted;
+        if !muted {
+            self.advance_stream_start(now);
+        }
         self.resume_after_pub_mute |= muted;
         if muted {
             self.stream_state = None;
@@ -1757,6 +1779,22 @@ mod tests {
             settings,
             adaptive_stream: adaptive,
         }
+    }
+
+    #[test]
+    fn stream_start_uses_last_unmute_and_never_reopens_after_first_payload() {
+        let now = Instant::now();
+        let mut d = video(now);
+        let mut events = Vec::new();
+        d.advance_stream_start(now + Duration::from_millis(20));
+        d.set_pub_muted(true, now + Duration::from_millis(40));
+        d.set_pub_muted(false, now + Duration::from_millis(80));
+        d.first_payload(now + Duration::from_millis(100), &mut events);
+        d.advance_stream_start(now + Duration::from_millis(110));
+        d.first_payload(now + Duration::from_millis(120), &mut events);
+        assert!(matches!(events.as_slice(),
+            [MediaEvent::SubscriptionStreamStarted { elapsed, .. }]
+                if *elapsed == Duration::from_millis(20)));
     }
 
     fn video(now: Instant) -> DownTrack {

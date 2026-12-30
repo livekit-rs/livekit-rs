@@ -41,15 +41,23 @@ pub const DURATION_MS: [f64; 15] = [
     1.440000000000003e+07,
 ];
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SessionTiming {
-    pub buckets: [u64; 15],
+pub const OUTCOME_MS: [f64; 8] = [100., 200., 500., 1000., 2000., 5000., 10000., 15000.];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTiming<const N: usize = 15> {
+    pub buckets: [u64; N],
     pub count: u64,
     pub sum_ms: u64,
 }
 
-impl SessionTiming {
-    fn observe(&mut self, elapsed: std::time::Duration, bounds: &[f64; 15]) {
+impl<const N: usize> Default for SessionTiming<N> {
+    fn default() -> Self {
+        Self { buckets: [0; N], count: 0, sum_ms: 0 }
+    }
+}
+
+impl<const N: usize> SessionTiming<N> {
+    fn observe(&mut self, elapsed: std::time::Duration, bounds: &[f64; N]) {
         let ms = elapsed.as_millis() as u64;
         self.count += 1;
         self.sum_ms += ms;
@@ -58,7 +66,7 @@ impl SessionTiming {
         }
     }
 
-    fn fold<K: Copy + Ord>(
+    fn fold<K: Clone + Ord>(
         target: &mut BTreeMap<K, Self>,
         current: &BTreeMap<K, Self>,
         previous: &BTreeMap<K, Self>,
@@ -69,7 +77,7 @@ impl SessionTiming {
             if h.count == old.count {
                 continue;
             }
-            let total = target.entry(*key).or_default();
+            let total = target.entry(key.clone()).or_default();
             total.count += h.count.saturating_sub(old.count);
             total.sum_ms += h.sum_ms.saturating_sub(old.sum_ms);
             for (i, bucket) in total.buckets.iter_mut().enumerate() {
@@ -134,6 +142,7 @@ impl RtcJoinLabels {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LifecycleCounters {
+    pub pubsub_outcomes: BTreeMap<(&'static str, String, &'static str), SessionTiming<8>>,
     pub session_start: BTreeMap<(Option<i32>, SdkKind, bool), SessionTiming>,
     pub session_duration: BTreeMap<Option<i32>, SessionTiming>,
     /// Prometheus children keyed by track kind and publication outcome.
@@ -188,6 +197,20 @@ impl LifecycleCounters {
             })
     }
 
+    pub(super) fn record_pubsub_time(
+        &mut self,
+        direction: &'static str,
+        kind: crate::model::TrackKind,
+        success: bool,
+        elapsed: std::time::Duration,
+    ) {
+        let outcome = if success { "success" } else { "failure" };
+        self.pubsub_outcomes
+            .entry((direction, kind.prom_label(), outcome))
+            .or_default()
+            .observe(elapsed, &OUTCOME_MS);
+    }
+
     pub(super) fn publish_outcome(
         &mut self,
         kind: crate::model::TrackKind,
@@ -240,6 +263,11 @@ impl LifecycleCounters {
             .accumulate_from(&current.rtc_labels, &previous.rtc_labels);
         self.quality
             .accumulate_delta(&current.quality, &mut previous.quality);
+        SessionTiming::fold(
+            &mut self.pubsub_outcomes,
+            &current.pubsub_outcomes,
+            &previous.pubsub_outcomes,
+        );
         SessionTiming::fold(
             &mut self.session_start,
             &current.session_start,

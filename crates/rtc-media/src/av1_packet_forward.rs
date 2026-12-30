@@ -483,6 +483,7 @@ impl MediaEngine {
                             parsed.temporal(),
                             i32::from(parsed.spatial()),
                         );
+                        d.first_payload(now, events);
                         if resuming {
                             d.notify_stream_state(StreamState::Active, events);
                         }

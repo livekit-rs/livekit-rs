@@ -610,6 +610,7 @@ impl MediaEngine {
                     changed |= previous != (down.current, down.forwarded_temporal_cap());
                     admissions.accepted(spatial, temporal, spatial);
                     fec_frame = Some(time.numer() as u32);
+                    down.first_payload(now, &mut self.events);
                     if resumed {
                         down.notify_stream_state(StreamState::Active, &mut self.events);
                     }

@@ -2575,7 +2575,7 @@ fn explicit_subscription_survives_permission_revocation() {
     )
     .unwrap();
     assert!(!room.participants[&bob.sid].subscriptions[&track].requested);
-    room.subscription_bound(&bob.sid, &track);
+    room.subscription_bound(&bob.sid, &track, now);
     assert!(!room.participants[&bob.sid].subscriptions[&track].bound);
     room.subscription_removed(&bob.sid, &track, now);
     room.take_effects();
@@ -3638,7 +3638,7 @@ fn subscription_media_lookup_retries_until_recovery_or_missing_timeout() {
             assert!(room.participants[&sid].subscriptions[&track].requested);
         }
         if recover {
-            room.subscription_bound(&sid, &track);
+            room.subscription_bound(&sid, &track, now);
             assert!(room.participants[&sid].subscriptions[&track].bound);
         } else {
             let at = now + Duration::from_secs(63);
@@ -3694,7 +3694,7 @@ fn subscription_limit_timeout_recovers_as_one_new_attempt() {
         },
         later,
     );
-    room.subscription_bound(&sid, &second);
+    room.subscription_bound(&sid, &second, later);
     assert_eq!(
         room.lifecycle_counters().track_subscribe_attempts,
         attempts + 1
@@ -4660,6 +4660,13 @@ fn subscription_explicit_retry_renews_bind_without_duplicate_admission() {
         ));
         assert_eq!(timeout, seconds > 15, "elapsed since retry: {seconds}s");
     }
+    room.subscription_bound(&sid, &track, retry + Duration::from_secs(17));
+    let outcomes = room.lifecycle_counters().pubsub_outcomes;
+    for direction in ["subscribe", "subscribe-stream-start"] {
+        let sample = &outcomes[&(direction, "VIDEO".into(), "failure")];
+        assert_eq!((sample.count, sample.sum_ms), (1, 15_000));
+    }
+    assert!(!outcomes.contains_key(&("subscribe", "VIDEO".into(), "success")));
 }
 
 #[test]
@@ -4705,7 +4712,7 @@ fn subscription_regrant_waits_for_removal_and_discards_old_bind_deadline() {
     let transport = room.participants[&owner.sid].primary;
     let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
     let sid = room.join(params("viewer", 17, true), now).unwrap().sid;
-    room.subscription_bound(&sid, &track);
+    room.subscription_bound(&sid, &track, now);
     assert!(room.participants[&sid].subscriptions[&track].bound);
     let later = now + Duration::from_secs(30);
     for can_subscribe in [false, true] {
@@ -4724,7 +4731,7 @@ fn subscription_regrant_waits_for_removal_and_discards_old_bind_deadline() {
     }
     let sub = &room.participants[&sid].subscriptions[&track];
     assert!(sub.desired && sub.closing && !sub.requested);
-    room.subscription_bound(&sid, &track);
+    room.subscription_bound(&sid, &track, now);
     assert!(!room.participants[&sid].subscriptions[&track].bound);
     room.subscription_removed(&sid, &track, later);
     assert!(room.participants[&sid].subscriptions[&track].requested);

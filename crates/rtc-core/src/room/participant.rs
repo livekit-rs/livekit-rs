@@ -111,6 +111,8 @@ pub(crate) struct Subscription {
     pub attempt_reported: bool,
     pub event_reported: bool,
     pub outcome_recorded: bool,
+    /// Survives preparation, which stops the missing-source timer before binding.
+    pub subscribe_at: Option<Instant>,
     pub retry_after_user_error: bool,
     /// Settings-only undesired entries survive until this source keepUntil.
     pub keep_until: Option<Instant>,

@@ -688,6 +688,7 @@ impl MediaEngine {
                         d.observe_reference_layer(layer.0);
                         admissions.accepted(layer.0, layer.1, layer.0);
                         fec_frame = Some(time.numer() as u32);
+                        d.first_payload(now, events);
                         if !was_active {
                             d.notify_stream_state(StreamState::Active, events);
                         }

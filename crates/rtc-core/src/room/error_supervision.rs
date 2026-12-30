@@ -244,6 +244,12 @@ impl Room {
                 && sub.prepared
                 && !sub.bound
             {
+                // Go maybeRecordError charges the timeout, not the later reconciliation tick.
+                if !sub.outcome_recorded && let Some(&kind) = self.track_kinds.get(&track) {
+                    for direction in ["subscribe", "subscribe-stream-start"] {
+                        self.lifecycle.record_pubsub_time(direction, kind, false, SUBSCRIPTION_WAIT);
+                    }
+                }
                 sub.record_failure(&mut self.lifecycle, "track not bound", false);
             }
             self.signal(

@@ -477,8 +477,19 @@ fn actual_publication_and_binding_increment_success_once_without_pending_gauge()
     room.subscribe(&subscriber.sid, &track, now);
     assert_eq!(room.lifecycle_counters().track_subscribe_attempts, 1);
     assert_eq!(room.lifecycle_counters().track_subscribe_success, 0);
-    room.subscription_bound(&subscriber.sid, &track);
-    room.subscription_bound(&subscriber.sid, &track);
+    let bound = now + Duration::from_millis(201);
+    room.handle_media_event(MediaEvent::SubscriptionPrepared {
+        subscriber: subscriber.sid.clone(), track_sid: track.clone(),
+    }, now + Duration::from_millis(50));
+    room.subscription_bound(&subscriber.sid, &track, bound);
+    room.subscription_bound(&subscriber.sid, &track, bound + Duration::from_secs(1));
+    let mut node = LifecycleCounters::default();
+    let mut previous = LifecycleCounters::default();
+    node.accumulate_delta(room.lifecycle_counters(), &mut previous);
+    node.accumulate_delta(room.lifecycle_counters(), &mut previous);
+    let sample = &node.pubsub_outcomes[&("subscribe", "AUDIO".into(), "success")];
+    assert_eq!((sample.count, sample.sum_ms), (1, 201));
+    assert_eq!(sample.buckets, [0, 0, 1, 1, 1, 1, 1, 1]);
     assert_eq!(room.lifecycle_counters().track_subscribe_success, 1);
     room.unsubscribe(&subscriber.sid, &track, now);
     assert_eq!(

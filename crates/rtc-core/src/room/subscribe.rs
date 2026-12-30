@@ -25,8 +25,9 @@ impl participant::Subscription {
             .or_default() += 1;
     }
 
-    pub(super) fn resume_attempt(&mut self, counters: &mut LifecycleCounters) {
+    pub(super) fn resume_attempt(&mut self, counters: &mut LifecycleCounters, now: Instant) {
         if std::mem::take(&mut self.retry_after_user_error) {
+            self.subscribe_at = Some(now);
             self.outcome_recorded = false;
             counters.track_subscribe_attempts += 1;
         }
@@ -129,6 +130,7 @@ impl Room {
             }
             entry.desired = true;
             entry.keep_until = None;
+            entry.subscribe_at = Some(now);
             if !entry.requested || (!synchronous && !entry.prepared && !entry.bound) {
                 entry.desired_since = Some(now);
             }
@@ -170,6 +172,7 @@ impl Room {
             && !sub.attempt_reported
         {
             self.lifecycle.track_subscribe_attempts += 1;
+            sub.subscribe_at = Some(sub.desired_since.unwrap_or(now));
             sub.attempt_reported = true;
             sub.outcome_recorded = false;
             sub.retry_after_user_error = false;
@@ -490,6 +493,7 @@ impl Room {
                 // Go setHasPermission starts a fresh lookup window on a grant.
                 // Unchanged permission on subsequent retries must not extend it.
                 if changed && allowed {
+                    sub.subscribe_at = Some(now);
                     sub.desired_since = Some(now);
                 }
                 sub.reported_allowed = Some(allowed);
@@ -730,7 +734,7 @@ impl Room {
     }
 
     /// Media bound the down track: TrackSubscribed to the publisher once.
-    pub(super) fn subscription_bound(&mut self, subscriber: &ParticipantSid, track_sid: &TrackSid) {
+    pub(super) fn subscription_bound(&mut self, subscriber: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
         let publisher = self.track_owner.get(track_sid).cloned();
         // Read before this subscription is marked bound: Go's `markSubscribedTo` fires the room hook
         // only when the publisher's entry in `subscribedTo` is created, i.e. for the subscriber's
@@ -747,7 +751,15 @@ impl Room {
                     return;
                 }
                 s.desired_since = None;
-                s.resume_attempt(&mut self.lifecycle);
+                s.resume_attempt(&mut self.lifecycle, now);
+                if !s.outcome_recorded
+                    && let Some(kind) = self.track_kinds.get(track_sid)
+                    && let Some(start) = s.subscribe_at.take()
+                {
+                    self.lifecycle.record_pubsub_time(
+                        "subscribe", *kind, true, now.saturating_duration_since(start),
+                    );
+                }
                 s.outcome_recorded = true;
                 if !s.bound {
                     self.lifecycle.track_subscribe_success += 1;

@@ -241,7 +241,7 @@ fn append_room_included(out: &mut String, node_id: &str, included: u32) {
 fn append_session_timing(out: &mut String, node: &str, s: &rtc_core::room::LifecycleCounters) {
     use rtc_core::room::{DURATION_MS, MAX_METRIC_PROTOCOL, START_MS, SessionTiming};
     const _: () = assert!(MAX_METRIC_PROTOCOL == lk_protocol::CURRENT_PROTOCOL + 32);
-    if s.session_start.is_empty() && s.session_duration.is_empty() {
+    if s.session_start.is_empty() && s.session_duration.is_empty() && s.pubsub_outcomes.is_empty() {
         return;
     }
     if out.ends_with("# EOF\n") {
@@ -252,7 +252,7 @@ fn append_session_timing(out: &mut String, node: &str, s: &rtc_core::room::Lifec
         let v = v.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
         format!("node_id=\"{node}\",node_type=\"SERVER\",protocol_version=\"{v}\"")
     };
-    fn samples(out: &mut String, name: &str, labels: &str, h: &SessionTiming, bounds: &[f64; 15]) {
+    fn samples<const N: usize>(out: &mut String, name: &str, labels: &str, h: &SessionTiming<N>, bounds: &[f64; N]) {
         for (bound, count) in bounds.iter().zip(h.buckets) {
             let le = if *bound >= 1e6 {
                 let raw = format!("{bound:e}");
@@ -267,6 +267,14 @@ fn append_session_timing(out: &mut String, node: &str, s: &rtc_core::room::Lifec
             "{name}_bucket{{{labels},le=\"+Inf\"}} {}\n{name}_sum{{{labels}}} {}\n{name}_count{{{labels}}} {}\n",
             h.count, h.sum_ms, h.count
         ));
+    }
+    let name = "livekit_pubsub_outcome_ms";
+    if !s.pubsub_outcomes.is_empty() {
+        out.push_str(&format!("# HELP {name} Time to publish or subscribe a track, one sample per attempt. A failed attempt records the time it failed at.\n# TYPE {name} histogram\n"));
+        for ((direction, kind, outcome), timing) in &s.pubsub_outcomes {
+            let key = format!("direction=\"{direction}\",node_id=\"{node}\",node_type=\"SERVER\",outcome=\"{outcome}\",type=\"{kind}\"");
+            samples(out, name, &key, timing, &rtc_core::room::OUTCOME_MS);
+        }
     }
     let name = "livekit_session_start_time_ms";
     if !s.session_start.is_empty() {
@@ -284,6 +292,19 @@ fn append_session_timing(out: &mut String, node: &str, s: &rtc_core::room::Lifec
         }
     }
     out.push_str("# EOF\n");
+}
+
+#[test]
+fn pubsub_outcome_uses_millisecond_buckets_and_track_kind() {
+    let mut stats = rtc_core::room::LifecycleCounters::default();
+    let row = stats.pubsub_outcomes.entry(("subscribe", "VIDEO".into(), "failure")).or_default();
+    row.buckets[7] = 1;
+    row.count = 1;
+    row.sum_ms = 15000;
+    let mut out = String::from("# EOF\n");
+    append_session_timing(&mut out, "ND", &stats);
+    assert!(out.contains("livekit_pubsub_outcome_ms_bucket{direction=\"subscribe\",node_id=\"ND\",node_type=\"SERVER\",outcome=\"failure\",type=\"VIDEO\",le=\"15000\"} 1\n"));
+    assert_eq!(out.matches("# EOF").count(), 1);
 }
 
 #[test]
