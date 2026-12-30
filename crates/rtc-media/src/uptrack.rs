@@ -1332,9 +1332,13 @@ impl UpTrack {
         if self.muted || !self.frame_tracking_eligible() {
             return;
         }
-        if let Some(Some(tracker)) = self.frame_trackers.get_mut(spatial)
-            && tracker.observe(now, marker, timestamp)
-        {
+        let Some(Some(tracker)) = self.frame_trackers.get_mut(spatial) else {
+            return;
+        };
+        // A queued RTP event can wake the room before its overdue timer.
+        // Consume that single worker tick before starting the new window.
+        let changed = tracker.check_activity(now);
+        if tracker.observe(now, marker, timestamp) || changed {
             self.layer_change_at.get_or_insert(now);
             self.update_layer_quality(now);
         }
@@ -1389,7 +1393,10 @@ impl UpTrack {
         };
         let tracker = &mut self.trackers[i];
         tracker.set_config(config.into());
-        if tracker.observe(now, delta) {
+        // Service the same coalesced tick as advance_layer_activity even
+        // when the packet batch is selected before the room timeout.
+        let changed = tracker.check_activity(now);
+        if tracker.observe(now, delta) || changed {
             self.layer_change_at.get_or_insert(now);
             self.update_layer_quality(now);
         }
@@ -2719,6 +2726,40 @@ mod svc_tests {
             let next = end + Duration::from_secs(5);
             up.scorer.add_sample(0, None, next);
             assert_eq!(up.scorer.update(next), 20.0);
+        }
+    }
+
+    #[test]
+    fn delayed_layer_wake_keeps_the_same_status_when_media_arrives_first() {
+        let start = Instant::now();
+        let late = start + Duration::from_millis(1100);
+        for frame in [false, true] {
+            for timer_first in [false, true] {
+                let mut up = track(start);
+                up.set_mime("video/VP8", start);
+                if frame {
+                    up.frame_trackers[1] = Some(crate::stream_tracker::FrameTracker::new(5.0));
+                    up.observe_layer_frame(1, true, 0, start);
+                    up.observe_layer_frame(1, true, 3000, start + Duration::from_millis(33));
+                } else {
+                    up.observe_layer_count(1, 5, start);
+                }
+                assert!(up.advance_layer_activity(start + Duration::from_millis(40)));
+                if timer_first {
+                    assert!(!up.advance_layer_activity(late));
+                }
+                if frame {
+                    up.observe_layer_frame(1, false, 6000, late);
+                } else {
+                    up.observe_layer_count(1, 6, late);
+                }
+                assert!(!up.advance_layer_activity(late), "frame={frame}, timer_first={timer_first}");
+                assert!(up.layer_available(1, late));
+                let next = up.next_layer_change().unwrap();
+                assert!(next > late);
+                assert!(up.advance_layer_activity(next));
+                assert!(!up.layer_available(1, next));
+            }
         }
     }
 
