@@ -1518,7 +1518,8 @@ impl MediaEngine {
                     keyframe_packet = match codec {
                         str0m::format::Codec::H264 => crate::dd_fallback::h264_seed(&data.packet.payload),
                         str0m::format::Codec::H265 => crate::dd_fallback::h265_seed(&data.packet.payload),
-                        str0m::format::Codec::Vp8 => str0m::format::detect_vp8_keyframe(&data.packet.payload),
+                        str0m::format::Codec::Vp8 => crate::temporal_packet::vp8_packet_fields(&data.packet.payload)
+                            .is_some_and(|fields| fields.keyframe()),
                         str0m::format::Codec::Vp9 => crate::dd_fallback::vp9_key(&data.packet.payload),
                         str0m::format::Codec::Av1 => crate::dd_fallback::av1_key(&data.packet.payload),
                         _ => false,

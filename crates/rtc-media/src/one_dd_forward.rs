@@ -290,8 +290,13 @@ impl MediaEngine {
         });
         let packet = &data.packet;
         let blank = packet.payload.is_empty();
+        let vp8_fields = if codec == Codec::Vp8 && !blank {
+            crate::temporal_packet::vp8_packet_fields(&packet.payload)
+        } else {
+            None
+        };
         let key = match codec {
-            Codec::Vp8 => str0m::format::detect_vp8_keyframe(&packet.payload),
+            Codec::Vp8 => vp8_fields.is_some_and(|fields| fields.keyframe()),
             Codec::Vp9 => crate::dd_fallback::vp9_key(&packet.payload),
             Codec::Av1 => crate::dd_fallback::av1_key(&packet.payload),
             _ => false,
@@ -350,9 +355,6 @@ impl MediaEngine {
         } else {
             None
         };
-        // Parse the payload at most once across all subscribers, and only
-        // if one of them has already fallen back from DD on another RID.
-        let vp8_fields = std::cell::OnceCell::new();
         let mut limits = crate::forward::LayerChanges::default();
         let mut changed = false;
         if !blank {
@@ -530,9 +532,7 @@ impl MediaEngine {
                 // Another RID retired DD for this subscriber. This receiver
                 // still delivers original packets, so use their VP8 S/Y bits
                 // and keep rewriting identifiers across filtered pictures.
-                let Some(fields) = *vp8_fields.get_or_init(|| {
-                    crate::temporal_packet::vp8_packet_fields(&packet.payload)
-                }) else {
+                let Some(fields) = vp8_fields else {
                     continue;
                 };
                 // The subscriber may have stopped forwarding DD while this

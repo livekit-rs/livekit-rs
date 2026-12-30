@@ -25,8 +25,14 @@ pub(crate) struct Vp8Fields<'a> {
 }
 
 impl Vp8Fields<'_> {
+    // codec.VP8.Unmarshal uses S and the first media bit for packet-level
+    // decisions. Frame reassembly separately requires the first partition.
+    pub fn keyframe(&self) -> bool {
+        self.start && self.body[0] & 1 == 0
+    }
+
     pub fn dimensions(&self) -> Option<(u32, u32)> {
-        crate::video_dimensions::vp8(self.start && self.body[0] & 1 == 0, self.body)
+        crate::video_dimensions::vp8(self.keyframe(), self.body)
     }
 }
 
@@ -329,6 +335,21 @@ impl MediaEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vp8_keyframe_uses_validated_partition_start_and_media_bit() {
+        for (packet, expected) in [
+            (&[0x11, 0][..], Some(true)),
+            (&[0x91, 0xf0, 0x81, 2, 9, 0x20, 0][..], Some(true)),
+            (&[0x91, 0x20, 0x60, 1][..], Some(false)),
+            (&[0x81, 0x20, 0x60, 0][..], Some(false)),
+            (&[0x90, 0x40, 9, 0][..], None),
+            (&[0x90, 0x80, 0x81, 2][..], None),
+            (&[0x10, 0][..], Some(true)),
+        ] {
+            assert_eq!(vp8_packet_fields(packet).map(|f| f.keyframe()), expected);
+        }
+    }
+
     #[test]
     fn vp8_dimensions_require_a_keyframe_start_after_the_extended_header() {
         let mut wire = [0x90, 0xf0, 0x81, 2, 9, 0x20, 0, 0, 0, 0x9d, 1, 0x2a, 128, 2, 104, 1];
