@@ -7,16 +7,18 @@ use rtc_core::media_api::DownTrackSpec;
 use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, Input, Output};
+use rtc_core::config::FeedbackMode;
 
 fn fixture(
     start: Instant,
-    native: bool,
+    mode: FeedbackMode,
     disable: bool,
     probe: bool,
 ) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
     let mut engine = engine(start);
+    let native = mode == FeedbackMode::NativeSendSide;
     if native && !probe && !disable {
         // Simulate a room draining old inputs well after their receive timestamps.
         engine = engine.with_allocator_estimate_clock(|| Instant::now() + Duration::from_secs(5));
@@ -26,7 +28,7 @@ fn fixture(
         .cfg
         .rtc
         .congestion_control
-        .use_send_side_bwe_interceptor = false;
+        .use_send_side_bwe_interceptor = mode == FeedbackMode::InterceptorEstimate;
     engine
         .cfg
         .rtc
@@ -172,12 +174,13 @@ fn add_managed_camera(
     index
 }
 
-fn controlled_consumer(native: bool, probe: bool) {
+fn controlled_consumer(mode: FeedbackMode, probe: bool) {
+    let native = mode == FeedbackMode::NativeSendSide;
     for variant in [false, true] {
         let disable = !probe && variant;
         let empty_history = probe && variant;
         let start = Instant::now();
-        let (mut engine, tid, share, mut peer, packets) = fixture(start, native, disable, probe);
+        let (mut engine, tid, share, mut peer, packets) = fixture(start, mode, disable, probe);
         let camera = add_managed_camera(&mut engine, &mut peer, tid, start);
         engine.transports.get_mut(&tid).unwrap().bw_override_bps = 500_000;
         engine.allocate_transport(tid, start);
@@ -621,6 +624,7 @@ fn controlled_consumer(native: bool, probe: bool) {
             assert!(share.header.ext_vals.abs_send_time.is_none());
             assert!(share.header.ext_vals.transport_cc.is_none());
         } else if native {
+            assert!(share.header.ext_vals.abs_send_time.is_none());
             assert!(share.header.ext_vals.transport_cc.is_some());
             if !probe {
                 let mut api = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
@@ -632,6 +636,7 @@ fn controlled_consumer(native: bool, probe: bool) {
             }
         } else {
             assert!(share.header.ext_vals.abs_send_time.is_some());
+            assert_eq!(share.header.ext_vals.transport_cc.is_some(), mode == FeedbackMode::InterceptorEstimate);
         }
         if disable {
             let camera = received
@@ -644,7 +649,7 @@ fn controlled_consumer(native: bool, probe: bool) {
                 assert!(camera.header.ext_vals.abs_send_time.is_some());
             }
         }
-        if !native && !probe && !disable {
+        if mode == FeedbackMode::ReceiverEstimate && !probe && !disable {
             // Three queued reports arrive outside one observation window but
             // are dispatched together, forming a single downward trend.
             let mut config = rtc_core::config::CongestionControl::default();
@@ -684,28 +689,33 @@ fn controlled_consumer(native: bool, probe: bool) {
 }
 #[test]
 fn configured_unmanaged_exemption_drives_native_bwe_real_downtrack_and_srtp_packets() {
-    controlled_consumer(true, false);
+    controlled_consumer(FeedbackMode::NativeSendSide, false);
 }
 #[test]
 fn configured_unmanaged_exemption_drives_feedback_owner_real_downtrack_and_srtp_packets() {
-    controlled_consumer(false, false);
+    controlled_consumer(FeedbackMode::ReceiverEstimate, false);
+}
+
+#[test]
+fn interceptor_estimate_keeps_pacer_abs_send_time_and_pion_twcc_on_single_pc() {
+    controlled_consumer(FeedbackMode::InterceptorEstimate, false);
 }
 
 #[test]
 fn native_probe_buckets_meter_real_rtx_and_empty_history_padding() {
-    controlled_consumer(true, true);
+    controlled_consumer(FeedbackMode::NativeSendSide, true);
 }
 
 #[test]
 fn receiver_probe_uses_remaining_bytes_on_second_video_track() {
-    controlled_consumer(false, true);
+    controlled_consumer(FeedbackMode::ReceiverEstimate, true);
 }
 
 #[test]
 fn single_layer_svc_share_uses_negotiated_codec_layers_for_exemption() {
     use rtc_core::model::TrackCodec;
     let now = Instant::now();
-    let (mut engine, tid, share, _, _) = fixture(now, true, true, false);
+    let (mut engine, tid, share, _, _) = fixture(now, FeedbackMode::NativeSendSide, true, false);
     let d = engine.downs.get(share).unwrap();
     let (ui, mid) = (d.up, d.mid.unwrap());
     let up = engine.ups.get_mut(ui).unwrap();

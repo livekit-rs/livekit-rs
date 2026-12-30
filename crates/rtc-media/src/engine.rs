@@ -673,41 +673,23 @@ impl MediaEngine {
         // The server's ProbeController owns actual-demand sustained discovery.
         // Keep GCC/TWCC/media pacing, but do not run a second short-train policy.
         rtc.bwe().set_automatic_probing(false);
-        if sending && mode != rtc_core::config::FeedbackMode::ReceiverEstimate {
-            // A single-PC session may negotiate both AST and TWCC. Stamp AST
-            // on the same clock so the observer can reuse that exact sample.
+        if sending {
+            use rtc_core::config::FeedbackMode;
             let mut api = rtc.direct_api();
-            api.set_abs_send_time_clock(self.allocator_estimate_clock);
-            api.set_twcc_send_clock(self.allocator_estimate_clock);
-        }
-        if sending && mode != rtc_core::config::FeedbackMode::NativeSendSide {
-            // Single-PC negotiates the union of receive and send extensions.
-            // Select one outgoing timing source for the Pion feedback modes.
-            rtc.direct_api()
-                .set_send_abs_time(mode == rtc_core::config::FeedbackMode::ReceiverEstimate);
-            if mode == rtc_core::config::FeedbackMode::ReceiverEstimate {
-                // Inbound datagrams can wait in the room queue. Their arrival
-                // clock is correct for receive statistics, but not outgoing AST.
-                rtc.direct_api().set_abs_send_time_clock(Some(Instant::now));
+            // Go DownTrack stamps absolute send time for RemoteBWE, including
+            // interceptor mode. Pion then adds TWCC independently when negotiated.
+            // Native SendSideBWE stamps only TWCC, even on a single PC offering both.
+            api.set_send_abs_time(mode != FeedbackMode::NativeSendSide);
+            api.set_send_transport_cc(mode != FeedbackMode::ReceiverEstimate);
+            api.set_remote_feedback_meter(true);
+            if mode == FeedbackMode::ReceiverEstimate {
+                // A queued datagram's arrival time is not the outgoing send time.
+                api.set_abs_send_time_clock(Some(Instant::now));
+            } else {
+                api.set_abs_send_time_clock(self.allocator_estimate_clock);
+                api.set_twcc_send_clock(self.allocator_estimate_clock);
+                api.set_send_side_feedback(true);
             }
-            rtc.direct_api().set_remote_feedback_meter(true);
-            rtc.direct_api()
-                .set_send_transport_cc(mode == rtc_core::config::FeedbackMode::InterceptorEstimate);
-            if mode == rtc_core::config::FeedbackMode::InterceptorEstimate {
-                rtc.direct_api().set_send_side_feedback(true);
-            }
-        } else if sending {
-            // Native mode keeps the vendor str0m estimator as the allocation
-            // authority (HEAD semantics) and additionally installs the vendor's
-            // additive `SendSideObserver` feed. That observer only forwards real
-            // authenticated TWCC reports and sending records as
-            // `Event::SendSideFeedback`; it neither disables nor competes with
-            // the vendor estimate. The observations go to the application-owned
-            // Go-parity estimator, which is **not yet** the allocation authority
-            // (see `MediaEngine::on_send_side_input`). This must be installed
-            // before the first RTP output, which this build order guarantees.
-            rtc.direct_api().set_remote_feedback_meter(true);
-            rtc.direct_api().set_send_side_feedback(true);
         }
         rtc
     }
