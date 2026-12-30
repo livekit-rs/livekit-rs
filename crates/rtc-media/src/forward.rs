@@ -2435,7 +2435,9 @@ impl MediaEngine {
                 list.insert(di, LayerChange::AwaitSample);
                 continue;
             }
-            if !d.is_video() || (up.max_seen_temporal.is_none() && needed == 0 && !obs.has_report_at(now)) {
+            // No first report is also a dry feed. Go falls back to the
+            // currently forwarded layer without rebuilding peer grants.
+            if !d.is_video() {
                 changes = None;
                 break;
             }
@@ -3198,7 +3200,17 @@ impl MediaEngine {
                         u.max_seen_temporal,
                         &live_rates,
                         available,
-                    ).filter(|_| obs.has_report_at(now)).map(|mut target| {
+                    ).filter(|_| {
+                        // ProvisionalAllocateCommit prices a changed target
+                        // from live cells even before the first report. Keep
+                        // the empty measurement mask to exclude declared rates.
+                        // Later refreshes must not restore a declaration
+                        // over a zero-cost lock while awaiting real samples.
+                        obs.has_report_at(now)
+                            || ((use_current || untouched(di)) && d.last_grant.valid() && d.last_requested_bps == 0)
+                            || matches!(pass, AllocationPass::Cooperative(changes, _)
+                                if matches!(changes.get(&di), Some(LayerChange::Lower(_))))
+                    }).map(|mut target| {
                         target.simulcast = u.is_simulcast();
                         if target.simulcast {
                             target.highest_published = target.highest_published.max(u.highest_published_rid());

@@ -4679,6 +4679,47 @@ fn check_paused_media_probe(hide: bool) {
 }
 
 #[test]
+fn cooperative_layer_change_before_first_report_follows_the_forwarded_layer() {
+    use crate::allocator::LayerGrant;
+    for (locked, pending) in [(false, true), (true, true), (true, false)] {
+        let now = Instant::now();
+        let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);
+        let b = add_managed_track(&mut e, &mut peer, tid, now, "TR_waiting".into(), 600_000);
+        let at = now + Duration::from_secs(1);
+        let base = LayerGrant { spatial: 0, temporal: 0 };
+        let d = e.downs.get_mut(b).unwrap();
+        d.last_grant = base;
+        d.last_requested_bps = 300_000;
+        d.allocation_deficient = true;
+        let up = e.ups.get_mut(d.up).unwrap();
+        up.configure_bitrate_reports(Default::default());
+        for temporal in 0..=1 {
+            up.record_bitrate_bytes(0, temporal, 37_500, now);
+        }
+        up.advance_bitrate_reports(at);
+        let d = e.downs.get_mut(a).unwrap();
+        d.last_grant = LayerGrant { temporal: i32::from(pending), ..base };
+        d.last_requested_bps = 500_000;
+        d.current = if locked { 0 } else { -1 };
+        d.subscriber_temporal_limit = 1;
+        let t = e.transports.get_mut(&tid).unwrap();
+        t.spec.allow_pause = true;
+        t.allocator_deficient = true;
+        t.committed_channel_capacity_bps = 800_000;
+        e.allocate_changed_tracks(tid, &[a], at, false);
+        let cold = e.downs.get(a).unwrap();
+        assert_eq!(cold.last_grant, if locked { base } else { LayerGrant::PAUSED });
+        // A committed change is priced from the empty report. Only an
+        // unchanged lock retains the previous bandwidth request.
+        let retained = locked && !pending;
+        assert_eq!(cold.last_requested_bps, if retained { 500_000 } else { 0 });
+        assert_eq!(e.downs.get(b).unwrap().last_grant.temporal, i32::from(!retained));
+        e.periodic_tick(at);
+        assert_eq!(e.transports[&tid].allocated_bps, if retained { 800_000 } else { 600_000 });
+    }
+}
+
+#[test]
 fn cooperative_dry_feed_only_releases_a_pending_target() {
     check_cooperative_dry_feed(Duration::from_secs(1), 37_500);
 }
