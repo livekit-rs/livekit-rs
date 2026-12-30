@@ -100,26 +100,27 @@ impl LayerStat {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IngressWindow {
     rid: Option<Rid>,
-    baseline: (u64, u64, u64),
-    latest: Option<(u64, u64, u64)>,
+    baseline: (u64, u64, u64, u64),
+    latest: Option<(u64, u64, u64, u64)>,
 }
 
 impl IngressWindow {
-    fn sample(&mut self, scorer: &mut Scorer, now: Instant) {
-        let Some((expected, received, padding)) = self.latest.take() else {
-            return;
-        };
-        let (prev_expected, prev_received, prev_padding) = self.baseline;
-        self.baseline = (expected, received, padding);
+    fn sample(&mut self) -> Option<(u64, u64, u64, u64)> {
+        let current @ (expected, received, padding, reordered) = self.latest.take()?;
+        let (prev_expected, prev_received, prev_padding, prev_reordered) =
+            std::mem::replace(&mut self.baseline, current);
         let span = expected.saturating_sub(prev_expected);
-        // Clamp once per RID per scoring window. Repairs in one layer cannot
-        // offset losses on another (Go RTPStatsBase deltaInfo).
-        let lost = span.saturating_sub(received.saturating_sub(prev_received));
-        // Go rejects deltas larger than one full RTP sequence space,
-        // but still advances the snapshot for the next window.
-        if span <= 65536 {
-            scorer.add_packet_counts(span, padding.saturating_sub(prev_padding), lost, now);
+        // A zero-span Go delta carries no packet counters. Oversized
+        // windows still advance the snapshot but contribute no sample.
+        if span == 0 {
+            return Some((0, 0, 0, 0));
         }
+        if span > 65536 {
+            return None;
+        }
+        let lost = span.saturating_sub(received.saturating_sub(prev_received));
+        let padding = padding.saturating_sub(prev_padding);
+        Some((span.max(padding), padding, lost, reordered.saturating_sub(prev_reordered)))
     }
 }
 
@@ -1986,6 +1987,7 @@ impl UpTrack {
         !self.svc && self.layers.len() > 1
     }
 
+    #[cfg(test)]
     pub(crate) fn observe_ingress(
         &mut self,
         rid: Option<Rid>,
@@ -1993,7 +1995,18 @@ impl UpTrack {
         received: u64,
         padding: u64,
     ) {
-        let latest = Some((expected, received, padding));
+        self.observe_ingress_stats(rid, expected, received, padding, 0);
+    }
+
+    pub(crate) fn observe_ingress_stats(
+        &mut self,
+        rid: Option<Rid>,
+        expected: u64,
+        received: u64,
+        padding: u64,
+        reordered: u64,
+    ) {
+        let latest = Some((expected, received, padding, reordered));
         if let Some(window) = self.ingress_packets.iter_mut().find(|w| w.rid == rid) {
             window.latest = latest;
         } else {
@@ -2006,8 +2019,12 @@ impl UpTrack {
     }
 
     pub(crate) fn update_ingress_quality(&mut self, now: Instant) -> f64 {
-        for window in &mut self.ingress_packets {
-            window.sample(&mut self.scorer, now);
+        // Go clamps cumulative loss per RID, then discounts out-of-order
+        // arrivals once across the receiver's aggregate window.
+        let total = self.ingress_packets.iter_mut().filter_map(IngressWindow::sample)
+            .reduce(|a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3));
+        if let Some((span, padding, lost, reordered)) = total {
+            self.scorer.add_packet_counts(span, padding, lost.saturating_sub(reordered), now);
         }
         self.scorer.update(now)
     }
@@ -2033,12 +2050,28 @@ mod svc_tests {
             // erase this layer's remaining gaps.
             up.ingress_packets.push(IngressWindow {
                 rid: Some(Rid::from("h")),
-                baseline: (100, 50, 0),
-                latest: Some((100, 100, 0)),
+                baseline: (100, 50, 0, 0),
+                latest: Some((100, 100, 0, 50)),
             });
             let score = up.update_ingress_quality(start + Duration::from_secs(5));
             assert!((score - expected_score).abs() < 0.001, "{score}");
         }
+    }
+
+    #[test]
+    fn ingress_quality_discounts_reordering_across_live_layers_once() {
+        let start = Instant::now();
+        let mut up = track(start);
+        up.scorer = Scorer::started("video/VP8", start);
+        up.observe_ingress_stats(None, 900, 850, 0, 0);
+        up.observe_ingress_stats(Some(Rid::from("h")), 100, 100, 0, 5);
+        let at = start + Duration::from_secs(5);
+        // 50 gaps minus 5 reordered packets over 1000 expected.
+        assert!((up.update_ingress_quality(at) - 64.0).abs() < 0.001);
+        up.observe_ingress_stats(None, 1900, 1800, 0, 0);
+        up.observe_ingress_stats(Some(Rid::from("h")), 100, 100, 0, 5);
+        let next = up.update_ingress_quality(at + Duration::from_secs(5));
+        assert!((next - 52.8).abs() < 0.001, "{next}");
     }
 
     #[test]
