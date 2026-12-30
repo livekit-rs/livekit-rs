@@ -1646,3 +1646,38 @@ fn resume_during_deferred_publication_preserves_the_track_until_first_rtp() {
     );
     assert!(!room.participants.contains_key(&alice.sid));
 }
+
+#[test]
+fn sdp_receiver_retains_admin_mute_and_audio_updates_before_dtls() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    use crate::model::AudioFeature;
+    let (mut room, now, alice, transport) = setup();
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(audio(&alice.sid, transport, SdpReceiver, vec![])),
+        now,
+    );
+    let track = room.participants[&alice.sid].deferred_publications[0]
+        .info
+        .sid
+        .clone();
+    let replacement = add_track("cid", TrackKind::Audio, TrackSource::Microphone);
+    room.add_track(&alice.sid, replacement, now);
+    assert_eq!(room.participants[&alice.sid].queued["cid"][0].info.sid, track);
+    let muted = room
+        .api_mute_track(&Identity("alice".into()), &track, true, now)
+        .unwrap()
+        .expect("the bound SDP receiver is still a pending track");
+    assert!(muted.muted);
+    assert!(room.update_audio_track(&alice.sid, &track, vec![AudioFeature::NoDtx], now));
+    let queued = &room.participants[&alice.sid].queued["cid"][0].info;
+    assert!(queued.muted && queued.disable_dtx);
+    assert_eq!(room.published_track_count(), 0);
+    room.take_effects();
+    connected(&mut room, &alice.sid, transport, now);
+    let published = room.participants[&alice.sid].published(&track).unwrap();
+    assert!(published.muted && published.disable_dtx);
+    assert!(room.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::Media(MediaCommand::SetPublisherMuted { track_sid, muted: true }) if track_sid == &track
+    )));
+}

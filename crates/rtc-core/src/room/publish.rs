@@ -184,7 +184,6 @@ impl Room {
             .chain(
                 p.deferred_publications
                     .iter()
-                    .filter(|d| d.needs_rtp)
                     .map(|d| &d.pending),
             )
             .find(|t| t.request.cid == req.cid);
@@ -840,7 +839,6 @@ impl Room {
                 .chain(
                     p.deferred_publications
                         .iter()
-                        .filter(|d| d.needs_rtp)
                         .map(|d| &d.pending.request.cid),
                 )
                 .chain(
@@ -876,7 +874,7 @@ impl Room {
                 let (expired, waiting) =
                     std::mem::take(&mut p.deferred_publications)
                         .into_iter()
-                        .partition::<Vec<_>, _>(|d| d.needs_rtp && timed_out.contains(&d.info.sid));
+                        .partition::<Vec<_>, _>(|d| timed_out.contains(&d.info.sid));
                 p.deferred_publications = waiting;
                 for mut d in expired {
                     d.pending.info.codecs = d.info.codecs;

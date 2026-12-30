@@ -739,7 +739,6 @@ impl Room {
             let pending = p.pending.iter().chain(
                 p.deferred_publications
                     .iter()
-                    .filter(|d| d.needs_rtp)
                     .map(|d| &d.pending),
             );
             // A canceled publication contributes no duration. A failed close

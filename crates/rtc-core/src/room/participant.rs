@@ -369,7 +369,7 @@ impl Participant {
     }
 
     /// Go pendingTracks includes queued replacements and declarations
-    /// whose SDP section is bound but still waiting for first RTP.
+    /// whose SDP section is bound but still waiting for DTLS or first RTP.
     pub fn pending_declarations_mut(
         &mut self,
     ) -> impl Iterator<Item = (&mut AddTrack, &mut TrackInfo)> {
@@ -379,7 +379,6 @@ impl Participant {
             .chain(
                 self.deferred_publications
                     .iter_mut()
-                    .filter(|d| d.needs_rtp)
                     .map(|d| (&mut d.pending.request, &mut d.info)),
             )
             .chain(
