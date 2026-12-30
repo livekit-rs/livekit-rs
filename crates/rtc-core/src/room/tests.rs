@@ -4398,14 +4398,8 @@ fn data_track_batch_announces_each_new_handle() {
         })
         .collect();
     room.take_effects();
-    for expected in [vec![1, 2], vec![]] {
-        room.handle_request(
-            &sub.sid,
-            sub.generation,
-            SessionRequest::DataSubscription(updates.clone()),
-            now,
-        );
-        let sizes: Vec<_> = room
+    let handle_counts = |room: &mut Room| {
+        room
             .take_effects()
             .into_iter()
             .filter_map(|effect| match effect {
@@ -4415,8 +4409,32 @@ fn data_track_batch_announces_each_new_handle() {
                 } if to == sub.sid => Some(handles.len()),
                 _ => None,
             })
-            .collect();
-        assert_eq!(sizes, expected);
+            .collect::<Vec<_>>()
+    };
+    for expected in [vec![1, 2], vec![]] {
+        room.handle_request(
+            &sub.sid,
+            sub.generation,
+            SessionRequest::DataSubscription(updates.clone()),
+            now,
+        );
+        assert_eq!(handle_counts(&mut room), expected);
+    }
+    let info = &room.participants[&sub.sid].info;
+    let identity = info.identity.clone();
+    let mut permission = info.permission.clone();
+    for (enabled, expected) in [(false, vec![1, 0]), (true, vec![1, 2])] {
+        permission.can_subscribe = enabled;
+        room.api_update_participant(
+            &identity,
+            "",
+            "",
+            &Default::default(),
+            Some(permission.clone()),
+            now,
+        )
+        .unwrap();
+        assert_eq!(handle_counts(&mut room), expected);
     }
 }
 

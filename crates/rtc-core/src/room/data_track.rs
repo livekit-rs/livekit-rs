@@ -317,7 +317,6 @@ impl Room {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let mut removed = Vec::new();
         for (subscriber, track) in candidates {
             // Resolve the track before considering the recorder exemption. A
             // pending subscription has no downtrack and must not consume a handle.
@@ -355,54 +354,48 @@ impl Room {
                 );
             }
             let allowed = permission == Some(true);
-            // `subscribeDataTrack` ends with the same `markSubscribedTo` the media path does
-            // (`subscriptionmanager.go:1290`), so a data handle that is a subscriber's first route
-            // to this publisher fires the room's subscribe-time quality probe too. Read the state
-            // before the handle exists.
-            let first_to_publisher = publisher
-                .as_ref()
-                .is_some_and(|publisher| !self.subscribes_to_participant(&subscriber, publisher));
-            let mut attached = false;
-            if let Some(p) = self.participants.get_mut(&subscriber) {
-                let bound = p
-                    .data_subscriptions
-                    .get(&track)
-                    .and_then(|s| s.handle)
-                    .is_some();
-                if allowed && !bound {
-                    // Handles are unique for the entire session, including resumes.
-                    // Exhaustion leaves the subscription unbound and existing routes intact.
-                    let Some(handle) = p.next_data_handle.checked_add(1) else {
-                        continue;
-                    };
-                    p.next_data_handle = handle;
-                    if let Some(s) = p.data_subscriptions.get_mut(&track) {
-                        s.handle = Some(handle);
-                    }
-                    attached = true;
-                } else if !allowed && bound {
-                    if let Some(s) = p.data_subscriptions.get_mut(&track) {
-                        s.handle = None;
-                    }
-                    removed.push(subscriber.clone());
-                }
+            let bound = self.participants
+                .get(&subscriber)
+                .and_then(|p| p.data_subscriptions.get(&track))
+                .and_then(|sub| sub.handle)
+                .is_some();
+            if bound == allowed {
+                continue;
             }
-            if attached && let Some(publisher) = publisher {
-                // Go signals demand in AddSubscriber and sends the current
-                // handle map after each successful subscribe, even in a batch.
+            // Sample publisher membership before adding the first handle.
+            let first_to_publisher = allowed
+                && publisher
+                    .as_ref()
+                    .is_some_and(|id| !self.subscribes_to_participant(&subscriber, id));
+            let Some(p) = self.participants.get_mut(&subscriber) else {
+                continue;
+            };
+            let Some(sub) = p.data_subscriptions.get_mut(&track) else {
+                continue;
+            };
+            if allowed {
+                // Never recycle a session handle, including across resumes.
+                let Some(handle) = p.next_data_handle.checked_add(1) else {
+                    continue;
+                };
+                p.next_data_handle = handle;
+                sub.handle = Some(handle);
+            } else {
+                sub.handle = None;
+            }
+
+            if let Some(publisher) = publisher {
                 self.update_data_demand(&publisher, &track, now);
                 if first_to_publisher {
                     self.subscribe_probe(&subscriber, &publisher);
                 }
-                self.send_data_handles(&subscriber);
             }
-        }
-        removed.sort();
-        removed.dedup();
-        self.refresh_data_demand(now);
-        for subscriber in removed {
+            // Go reports the current map after each successful subscribe and
+            // each DataDownTrack close, even when one grant changes many tracks.
             self.send_data_handles(&subscriber);
         }
+        // Explicit unsubscriptions remove their handles before this pass.
+        self.refresh_data_demand(now);
     }
 
     /// Go `DataTrack.wantsDataLocked` (`datatrack.go:239-241`) minus `subscriberNodeEnables`, which has
