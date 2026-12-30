@@ -717,6 +717,14 @@ impl Vp8Depacketizer {
     // The sender may change M on any picture. Like Go VP8PictureIdWrapHandler,
     // use the previous width for forward wraps and the most recent wrap size
     // to recognize late packets from the preceding cycle.
+    // Preview Go's implicit zero without inventing an ID on the wire or
+    // advancing the receiver's anchor for subsequent explicit IDs.
+    pub(crate) fn implicit_picture_id(&self) -> u16 {
+        let mut preview = self.clone();
+        preview.picture_id = 0;
+        preview.extend_picture(false) as u16 & 0x7fff
+    }
+
     fn extend_picture(&mut self, wide: bool) -> u64 {
         let raw = u64::from(self.picture_id);
         let mut candidate = self.picture_epoch + raw;

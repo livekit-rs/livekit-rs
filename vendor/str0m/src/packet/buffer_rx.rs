@@ -815,7 +815,11 @@ impl DepacketizingBuffer {
             first.header.ext_vals.user_values.set(head);
         }
         if let (Some(parts), Some(last)) = (fragments, meta.last_mut()) {
-            last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into()));
+            let implicit = match &self.depack {
+                CodecDepacketizer::Vp8(vp8) if vp8.i == 0 => vp8.implicit_picture_id(),
+                _ => 0,
+            };
+            last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into(), implicit));
         }
 
         Ok(Depacketized {

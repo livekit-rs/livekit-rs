@@ -1381,11 +1381,11 @@ impl DownTrack {
     pub(crate) fn vp8_frame_forwarding(
         &mut self,
         mut hint: str0m::media::Vp8Forwarding,
-        bounds: Option<(u8, u8)>,
+        bounds: Option<(u8, u8, u16)>,
     ) -> str0m::media::Vp8Forwarding {
         let restart = std::mem::take(&mut self.vp8_restart_pending) || self.resync;
         let ids = &mut self.vp8_ids;
-        let (first, last) = bounds.unwrap_or((0xf0, 0xf0));
+        let (first, last, implicit) = bounds.unwrap_or((0xf0, 0xf0, 0));
         if ids.picture.last.is_none() {
             ids.temporal = hint.temporal.is_some() && first & 0x20 != 0;
         }
@@ -1401,7 +1401,7 @@ impl DownTrack {
             }
             let output = counter.translate(value, mask, false);
             if last & field == 0 && value.is_some() {
-                counter.translate(None, mask, false);
+                counter.translate((field == 0x80).then_some(implicit), mask, false);
             }
             output
         };
@@ -2189,10 +2189,11 @@ mod tests {
             ..Default::default()
         };
         for (bounds, expected) in [
-            ((0xf0, 0), hint(1, 1, 1)),
-            ((0, 0xf0), hint(70, 8, 5)),
-            ((0xf0, 0x80), hint(11, 1, 1)),
-            ((0xf0, 0xf0), hint(11, 8, 4)),
+            ((0xf0, 0, 0), hint(1, 1, 1)),
+            ((0xf0, 0, 128), hint(129, 1, 1)),
+            ((0, 0xf0, 0), hint(70, 8, 5)),
+            ((0xf0, 0x80, 0), hint(11, 1, 1)),
+            ((0xf0, 0xf0, 0), hint(11, 8, 4)),
         ] {
             let mut down = video(Instant::now());
             let first = hint(10, 7, 3);

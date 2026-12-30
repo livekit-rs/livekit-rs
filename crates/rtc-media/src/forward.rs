@@ -1530,7 +1530,7 @@ impl MediaEngine {
                     .map(|hint| {
                         let bounds = data.ext_vals.user_values
                             .get::<str0m::media::Vp8Fragments>()
-                            .and_then(str0m::media::Vp8Fragments::boundary_fields);
+                            .and_then(str0m::media::Vp8Fragments::forwarding_bounds);
                         d.vp8_frame_forwarding(*hint, bounds)
                     });
                 // Same-layer and multi-spatial single-stream video already

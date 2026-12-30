@@ -236,9 +236,15 @@ pub struct ForwardingPacket {
 
 /// Original VP8 fragment end offsets and descriptor bytes shared by subscribers.
 #[derive(Clone, Debug)]
-pub struct Vp8Fragments(pub(crate) std::sync::Arc<[Vp8Fragment]>);
+pub struct Vp8Fragments(pub(crate) std::sync::Arc<[Vp8Fragment]>, pub(crate) u16);
 
 impl Vp8Fragments {
+    /// Boundary masks plus the extended zero used when the tail omits PictureID.
+    pub fn forwarding_bounds(&self) -> Option<(u8, u8, u16)> {
+        let (first, last) = self.boundary_fields()?;
+        Some((first, last, self.1))
+    }
+
     /// VP8 I/L/T/K presence bits on the first and last source packets.
     pub fn boundary_fields(&self) -> Option<(u8, u8)> {
         Some((self.0.first()?.fields, self.0.last()?.fields))
