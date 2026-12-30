@@ -11,6 +11,8 @@ pub(crate) struct Playout {
     first_seq: Option<u16>,
     acked: bool,
     highest: Option<u64>,
+    // Go DownTrack keeps 8192 primary sequence slots. Allocate only on a gap.
+    gaps: Option<Box<[u64; 128]>>,
     expected: u64,
     padding: u64,
     nacks: u64,
@@ -32,6 +34,7 @@ impl Playout {
             first_seq: None,
             acked: false,
             highest: None,
+            gaps: None,
             expected: 0,
             padding: 0,
             nacks: 0,
@@ -62,11 +65,37 @@ impl Playout {
             return;
         }
         let advance = self.highest.map_or(1, |last| seq.saturating_sub(last));
-        if advance != 0 {
-            self.highest = Some(seq);
-            self.expected = self.expected.saturating_add(advance);
-            self.padding += u64::from(padding);
+        const HISTORY: u64 = 8192;
+        let word = |sn: u64| ((sn % HISTORY) / 64) as usize;
+        let bit = |sn: u64| 1u64 << (sn % 64);
+        if advance == 0 {
+            // A late packet consumes a missing slot once. Only padding
+            // changes the denominator, even if media was retransmitted.
+            if self.highest.is_some_and(|last| last - seq < HISTORY)
+                && let Some(gaps) = &mut self.gaps
+                && gaps[word(seq)] & bit(seq) != 0
+            {
+                gaps[word(seq)] &= !bit(seq);
+                self.padding += u64::from(padding);
+            }
+            return;
         }
+        if advance > 1 {
+            let gaps = self.gaps.get_or_insert_with(|| Box::new([0; 128]));
+            if advance >= HISTORY {
+                gaps.fill(u64::MAX);
+            } else {
+                for missing in (seq - advance + 1)..seq {
+                    gaps[word(missing)] |= bit(missing);
+                }
+            }
+        }
+        if let Some(gaps) = &mut self.gaps {
+            gaps[word(seq)] &= !bit(seq);
+        }
+        self.highest = Some(seq);
+        self.expected = self.expected.saturating_add(advance);
+        self.padding += u64::from(padding);
     }
 
     pub(crate) fn nack(&mut self, count: u64) {
@@ -179,6 +208,29 @@ mod tests {
             p.nack(2);
             p.report(10, 0, later);
             assert_eq!(p.extension(11, later), expected);
+        }
+    }
+
+    #[test]
+    fn late_slot_padding_excludes_only_a_real_gap_from_playout_rate() {
+        let start = Instant::now();
+        for (late, delay) in [
+            (None, 12),
+            (Some((65535, true)), 80),
+            (Some((65534, true)), 12),
+            (Some((65535, false)), 12),
+        ] {
+            let mut p = Playout::new((10, 500), false);
+            p.extension(65534, start);
+            p.sent(65534, false);
+            p.sent(65536, false);
+            if let Some((seq, padding)) = late {
+                p.sent(seq, padding);
+                p.sent(seq, true); // duplicate must not change the denominator
+            }
+            p.nack(2);
+            p.report(0, 0, start + Duration::from_secs(2));
+            assert_eq!(p.current, delay, "{late:?}");
         }
     }
 
