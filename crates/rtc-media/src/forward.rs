@@ -3201,18 +3201,11 @@ impl MediaEngine {
                         &live_rates,
                         available,
                     ).filter(|_| {
-                        // ProvisionalAllocateCommit prices a changed target
-                        // from live cells even before the first report. Keep
-                        // the empty measurement mask to exclude declared rates.
-                        // Later refreshes must not restore a declaration
-                        // over a zero-cost lock while awaiting real samples.
-                        obs.has_report_at(now)
-                            || ((use_current || untouched(di)) && d.last_grant.valid() && d.last_requested_bps == 0)
-                            // Both directions can fall back to the actual
-                            // selector lock. A declared rate at the old
-                            // target must not win the headroom search.
-                            || matches!(pass, AllocationPass::Cooperative(changes, _)
-                                if matches!(changes.get(&di), Some(LayerChange::Lower(_) | LayerChange::Upgrade(_))))
+                        // Go prices an existing grant with its last request,
+                        // but probes and cooperative changes can only select
+                        // measured cells. Keep an empty measurement mask until
+                        // the first report so a declaration cannot resume video.
+                        obs.has_report_at(now) || use_current || untouched(di)
                     }).map(|mut target| {
                         target.simulcast = u.is_simulcast();
                         if target.simulcast {

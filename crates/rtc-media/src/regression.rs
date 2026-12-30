@@ -4484,7 +4484,9 @@ fn check_receiver_reprobe(keep_base: bool) {
         up.advance_bitrate_reports(now + Duration::from_secs(1));
         assert!(up.take_bitrate_price_change());
     } else {
-        up.layers[0].bitrate = 150_000_000;
+        up.configure_bitrate_reports(Default::default());
+        up.record_bitrate_bytes(0, 0, 18_750_000, now);
+        up.advance_bitrate_reports(now + Duration::from_secs(1));
     }
     let t = e.transports.get_mut(&tid).unwrap();
     t.send_side = None;
@@ -4614,6 +4616,38 @@ fn receiver_ping_wakes_idle_padding_only_when_due() {
 }
 
 #[test]
+fn media_probe_waits_for_the_first_bitrate_report() {
+    let now = Instant::now();
+    let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let mut cfg = engine.cfg.rtc.congestion_control.clone();
+    cfg.stream_allocator.probe_mode = "media".into();
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.send_side = Some(crate::send_side_bwe::SendSideBwe::new(&cfg, now));
+    t.spec.allow_pause = true;
+    t.committed_channel_capacity_bps = 71_111;
+    t.allocator_ping_at = None;
+    t.allocator_deficient = true;
+    engine.allocate_transport(tid, now);
+    assert!(engine.downs.get(di).unwrap().bw_paused);
+    engine.probe_ping(now + Duration::from_millis(100));
+    assert!(engine.downs.get(di).unwrap().bw_paused);
+    assert_eq!(engine.transports[&tid].allocated_bps, 0);
+
+    // Without a new capacity estimate, the first measured layer now
+    // permits a real media probe at its own rate, not the declared rate.
+    let up = engine.ups.get_mut(engine.downs.get(di).unwrap().up).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 37_500, now);
+    let at = now + Duration::from_secs(1);
+    engine.bitrate_report_timers(at);
+    assert!(engine.downs.get(di).unwrap().bw_paused);
+    engine.probe_ping(at);
+    assert!(!engine.downs.get(di).unwrap().bw_paused);
+    assert_eq!(engine.transports[&tid].allocated_bps, 300_000);
+    assert_eq!(engine.transports[&tid].committed_channel_capacity_bps, 71_111);
+}
+
+#[test]
 fn media_probe_resumes_a_paused_sender_without_a_capacity_commit() {
     check_paused_media_probe(false);
 }
@@ -4624,8 +4658,13 @@ fn media_probe_resumes_a_paused_sender_after_visibility_mute() {
 }
 
 fn check_paused_media_probe(hide: bool) {
-    let now = Instant::now();
-    let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let start = Instant::now();
+    let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);
+    let now = start + Duration::from_secs(1);
+    let up = engine.ups.get_mut(engine.downs.get(di).unwrap().up).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 62_500, start);
+    up.advance_bitrate_reports(now);
     let mut cfg = engine.cfg.rtc.congestion_control.clone();
     cfg.stream_allocator.probe_mode = "media".into();
     let t = engine.transports.get_mut(&tid).unwrap();
