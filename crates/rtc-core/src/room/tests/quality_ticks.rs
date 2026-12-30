@@ -675,3 +675,40 @@ fn one_shot_binding_does_not_join_publisher_notifications() {
     assert!(!room.subscribes_to_participant(&subscriber.sid, &publisher.sid));
     assert!(quality_frames(&room.take_effects(), &subscriber.sid).is_empty());
 }
+
+#[test]
+fn fanout_order_uses_raw_audio_levels_and_puts_own_quality_first() {
+    let (mut room, now) = room();
+    let (publisher, tracks) = publisher_with_tracks(&mut room, now, 2, true);
+    let viewer = activate(&mut room, viewer("listener"), now);
+    for track in &tracks {
+        bind(&mut room, &viewer, track, now);
+    }
+    room.take_effects();
+    let effects = probe(&mut room, vec![QualitySample {
+        participant: publisher.sid.clone(),
+        quality: ConnectionQuality::Poor,
+        score: 2.0,
+    }], now);
+    let frames = quality_frames(&effects, &viewer.sid);
+    let order: Vec<_> = frames[0].iter().map(|q| &q.participant_sid).collect();
+    assert_eq!(order, [&viewer.sid, &publisher.sid]);
+
+    let level = |participant, level| crate::media_api::AudioLevel {
+        participant,
+        level,
+        active: true,
+    };
+    room.handle_audio_levels(vec![
+        level(publisher.sid.clone(), 0.30),
+        level(viewer.sid.clone(), 0.34),
+    ]);
+    let events = signals_to(&room.take_effects(), &viewer.sid);
+    let SignalEvent::SpeakersChanged(speakers) = &events[0] else {
+        panic!("expected a speaker update");
+    };
+    assert_eq!(speakers.len(), 2);
+    assert_eq!(speakers[0].sid, viewer.sid);
+    assert_eq!(speakers[1].sid, publisher.sid);
+    assert!(speakers.iter().all(|s| s.level == 0.375));
+}

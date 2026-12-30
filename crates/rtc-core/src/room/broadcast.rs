@@ -366,12 +366,14 @@ impl Room {
         // Keep the raw sample for a new subscriber even when the periodic
         // speaker update stays in the same quantization bucket.
         let quantize = |level: f32| (level * LEVEL_QUANTIZATION).ceil() / LEVEL_QUANTIZATION;
-        let active: Vec<_> = levels
+        let mut active: Vec<_> = levels
             .into_iter()
             .filter(|l| l.active && self.participants.contains_key(&l.participant))
             .map(|l| (l.participant, l.level))
             .collect();
 
+        // GetActiveSpeakers ranks raw levels before rounding them for signaling.
+        active.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let mut changed: Vec<SpeakerInfo> = Vec::new();
         for (sid, raw) in &active {
             let level = quantize(*raw);
@@ -383,7 +385,6 @@ impl Room {
                 });
             }
         }
-        changed.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
         let stopped: Vec<ParticipantSid> = self
             .speakers
             .keys()
@@ -432,7 +433,7 @@ impl Room {
     /// Connection quality every 5 s, sent only when some quality enum changed.
     pub(super) fn handle_quality(&mut self, samples: Vec<QualitySample>) {
         let mut any_changed = false;
-        let mut current: Vec<ConnectionQualityInfo> = Vec::new();
+        let mut current = HashMap::with_capacity(self.participants.len());
         let mut recorded: Vec<(ConnectionQuality, f32)> = Vec::new();
         for s in samples {
             let Some(p) = self.participants.get_mut(&s.participant) else {
@@ -459,11 +460,7 @@ impl Room {
                 quality,
                 score: s.score,
             });
-            current.push(ConnectionQualityInfo {
-                participant_sid: s.participant,
-                quality,
-                score: s.score,
-            });
+            current.insert(s.participant, (quality, s.score));
             recorded.push((s.quality, s.score));
         }
         // Go's probe folds a participant with no tracks to its starting pair, so such a
@@ -472,7 +469,7 @@ impl Room {
         let trackless: Vec<ParticipantSid> = self
             .participants
             .iter()
-            .filter(|(sid, p)| p.is_active() && !current.iter().any(|q| &q.participant_sid == *sid))
+            .filter(|(sid, p)| p.is_active() && !current.contains_key(*sid))
             .map(|(sid, _)| sid.clone())
             .collect();
         for sid in trackless {
@@ -486,11 +483,7 @@ impl Room {
                 quality,
                 score: crate::model::QualityStats::MAX_MOS,
             });
-            current.push(ConnectionQualityInfo {
-                participant_sid: sid,
-                quality,
-                score: crate::model::QualityStats::MAX_MOS,
-            });
+            current.insert(sid, (quality, crate::model::QualityStats::MAX_MOS));
             recorded.push((quality, crate::model::QualityStats::MAX_MOS));
         }
         // Go books `livekit_quality_{rating,score}` inside the probe itself
@@ -514,13 +507,20 @@ impl Room {
                 if !p.is_active() || !p.ready || !p.capabilities.connection_quality {
                     continue;
                 }
-                current
-                    .iter()
-                    .filter(|q| {
-                        q.participant_sid == r
-                            || self.subscribes_to_participant(&r, &q.participant_sid)
+                // Go appends the recipient first, then one entry per subscribed
+                // publisher, independent of track count and sample arrival order.
+                let publishers: std::collections::BTreeSet<_> =
+                    p.subscribed_routes.values().collect();
+                std::iter::once(&r)
+                    .chain(publishers)
+                    .filter_map(|sid| {
+                        let &(quality, score) = current.get(sid)?;
+                        Some(ConnectionQualityInfo {
+                            participant_sid: sid.clone(),
+                            quality,
+                            score,
+                        })
                     })
-                    .cloned()
                     .collect()
             };
             if !updates.is_empty() {
