@@ -187,6 +187,59 @@ impl Rtcp {
         }
     }
 
+    // LiveKit subscriberRTCPWorker counts one SR and two SDES items per
+    // downtrack toward sdBatchSize=30. Select complete pairs before the
+    // generic sort can separate their descriptions at a datagram boundary.
+    fn write_downtrack_batch(
+        feedback: &mut VecDeque<Self>,
+        buf: &mut [u8],
+        output: &mut impl FnMut(Self),
+    ) -> Option<usize> {
+        let pair = |i: usize| {
+            let Self::SenderReport(sr) = feedback.get(i)? else { return None };
+            let Self::SourceDescription(ds) = feedback.get(i + 1)? else { return None };
+            if ds.reports.len() != 1 {
+                return None;
+            }
+            let chunk = &ds.reports[0];
+            (chunk.ssrc == sr.sender_info.ssrc
+                && chunk.values.len() == 2
+                && chunk.values[0].0 == SdesType::CNAME
+                && chunk.values[1].0 == SdesType::Mid)
+                .then(|| sr.length_words() + ds.length_words() - 1)
+        };
+        let start = (0..feedback.len()).find(|&i| pair(i).is_some())?;
+        let mut end = start;
+        let mut words = 1; // one shared SDES header
+        while end - start < 2 * 10 {
+            let Some(size) = pair(end) else { break };
+            if words + size > buf.len() / 4 {
+                break;
+            }
+            words += size;
+            end += 2;
+        }
+        if start == end {
+            return None;
+        }
+
+        let mut offset = 0;
+        let mut reports = Box::new(ReportList::new());
+        for packet in feedback.drain(start..end) {
+            if let Self::SourceDescription(mut ds) = packet {
+                reports.append_all_possible(&mut ds.reports, usize::MAX);
+            } else {
+                offset += packet.write_to(&mut buf[offset..]);
+                output(packet);
+            }
+        }
+        let packet = Self::SourceDescription(Descriptions { reports });
+        offset += packet.write_to(&mut buf[offset..]);
+        output(packet);
+        debug_assert_eq!(offset, words * 4);
+        Some(offset)
+    }
+
     pub(crate) fn write_packet(
         feedback: &mut VecDeque<Rtcp>,
         buf: &mut [u8],
@@ -195,6 +248,10 @@ impl Rtcp {
     ) -> usize {
         if feedback.is_empty() {
             return 0;
+        }
+
+        if let Some(len) = Self::write_downtrack_batch(feedback, buf, &mut output) {
+            return len;
         }
 
         // Total length, in bytes, shrunk to be on the pad_to boundary.
@@ -551,6 +608,48 @@ mod test {
 
     use super::twcc::{Delta, PacketChunk, PacketStatus};
     use super::*;
+
+    #[test]
+    fn downtrack_batches_keep_each_sender_with_its_cname_and_mid() {
+        for (mtu, expected) in [(1400, 10), (120, 2)] {
+            let mut queue = VecDeque::new();
+            for id in 1..=11 {
+                let Rtcp::SenderReport(mut report) = sr(id, SystemTime::now()) else { unreachable!() };
+                report.reports = ReportList::new();
+                queue.push_back(Rtcp::SenderReport(report));
+                let mut values = ReportList::new();
+                values.push((SdesType::CNAME, "stream".into()));
+                values.push((SdesType::Mid, id.to_string()));
+                let chunk = Sdes { ssrc: id.into(), values };
+                queue.push_back(Rtcp::SourceDescription(Descriptions {
+                    reports: Box::new(chunk.into()),
+                }));
+            }
+            queue.push_back(rr(99));
+            let mut first = 1;
+            while first <= 11 {
+                let mut wire = vec![0; mtu];
+                let n = Rtcp::write_packet(&mut queue, &mut wire, true, |_| {});
+                let mut decoded = VecDeque::new();
+                Rtcp::read_packet(&wire[..n], &mut decoded);
+                let count = expected.min(12 - first);
+                assert_eq!(decoded.len(), count + 1);
+                let Some(Rtcp::SourceDescription(ds)) = decoded.pop_back() else {
+                    panic!("missing subscriber SDES");
+                };
+                assert_eq!(ds.reports.len(), count);
+                for (i, packet) in decoded.iter().enumerate() {
+                    let Rtcp::SenderReport(sr) = packet else { panic!("expected SR") };
+                    let id = (first + i) as u32;
+                    assert_eq!(sr.sender_info.ssrc, id.into());
+                    assert_eq!(ds.reports[i].ssrc, id.into());
+                    assert_eq!(ds.reports[i].values[1], (SdesType::Mid, id.to_string()));
+                }
+                first += count;
+            }
+            assert_eq!(queue, VecDeque::from([rr(99)]));
+        }
+    }
 
     #[test]
     fn skip_only_framed_unknown_rtcp_packets() {
