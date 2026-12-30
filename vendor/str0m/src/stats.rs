@@ -152,6 +152,8 @@ pub struct MediaEgressStats {
     pub packets: u64,
     /// Original media packets sent, excluding retransmissions.
     pub primary_packets: u64,
+    /// Native sender lifetime when the snapshot was taken, even without RTCP.
+    pub report_source_id: u64,
     /// Accepted primary RR time, cumulative sequence span (mod 2^32), loss, padding and missing or late feed packets.
     pub quality_report: Option<(Instant, u32, u32, u64, u64)>,
     /// Receipt time of the latest RTCP report for this stream, even if its

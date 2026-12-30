@@ -113,7 +113,13 @@ impl StreamTxStats {
             .push((*ext_seq, r.fraction_lost as f32 / u8::MAX as f32));
     }
 
-    pub(crate) fn fill(&mut self, snapshot: &mut StatsSnapshot, midrid: MidRid, now: Instant) {
+    pub(crate) fn fill(
+        &mut self,
+        snapshot: &mut StatsSnapshot,
+        midrid: MidRid,
+        now: Instant,
+        report_source_id: u64,
+    ) {
         if self.bytes == 0 {
             return;
         }
@@ -144,6 +150,7 @@ impl StreamTxStats {
                 bytes: self.bytes,
                 packets: self.packets,
                 primary_packets: self.media_packets,
+                report_source_id,
                 quality_report: self.quality_report,
                 last_receiver_report: self.last_rr_at,
                 firs: self.firs,

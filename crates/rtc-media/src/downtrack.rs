@@ -1056,6 +1056,10 @@ impl DownTrack {
     }
 
     pub(crate) fn reset_report_source(&mut self, source: Option<u64>) {
+        if self.rr_source_id != source {
+            self.egress_packets = 0;
+            self.feedback = Default::default();
+        }
         self.rr_source_id = source;
         self.rr_report_sequence = 0;
         self.rr_rtt = None;
@@ -1871,6 +1875,22 @@ mod tests {
             "video/VP8",
             now,
         )
+    }
+
+    #[test]
+    fn receiver_report_rebind_accepts_smaller_new_sequence_span() {
+        let start = Instant::now();
+        let mut down = video(start);
+        down.reset_report_source(Some(1));
+        down.egress_packets = 5000;
+        down.feedback.observe(5000, Some((start, 5000, 0, 0, 0)), (0, 0, 0, 0));
+        down.feedback.update(&mut down.scorer, start);
+        down.reset_report_source(Some(2));
+        assert_eq!(down.egress_packets, 0);
+        let end = start + Duration::from_secs(5);
+        down.feedback.observe(100, Some((end, 100, 5, 0, 0)), (0, 0, 0, 0));
+        let score = down.feedback.update(&mut down.scorer, end);
+        assert!((score - 60.0).abs() < 0.001, "{score}");
     }
 
     #[test]

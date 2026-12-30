@@ -670,6 +670,10 @@ impl StreamTx {
         self.sr_octets = 0;
         self.remote_feedback_rtt = Duration::from_millis(70);
         self.playout = None;
+        // Media activity and feedback belong to this subscription. Keep the
+        // transport's cumulative wire counters and SRTP sequence intact.
+        self.stats.media_packets = 0;
+        self.stats.quality_report = None;
         self.stats.repairs = Default::default();
         self.rr_rtt.source_id
     }
@@ -2174,7 +2178,7 @@ impl StreamTx {
 
     pub(crate) fn visit_stats(&mut self, snapshot: &mut StatsSnapshot, now: Instant) {
         self.stats.quality_report = self.rr_rtt.quality_report;
-        self.stats.fill(snapshot, self.midrid, now);
+        self.stats.fill(snapshot, self.midrid, now, self.rr_rtt.source_id);
     }
 
     pub(crate) fn queue_state(&mut self, now: Instant) -> QueueState {
@@ -4082,6 +4086,35 @@ mod test {
 
     /// Only the primary media a sender produces refills the bucket, and only the retransmission
     /// it writes drains it. Padding is neither (`pkg/sfu/downtrack.go:1227`, `:2596`).
+    #[test]
+    fn receiver_report_rebind_starts_with_no_media_on_reused_sender() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(), Some(44.into()), MidRid(Mid::from("vid"), None), false, 1200,
+        );
+        stream.kind = Some(MediaKind::Video);
+        stream.write_rtp(RtpWrite::new(
+            96.into(), 7u64.into(), 90_000, now, vec![0x10u8; 100],
+        ));
+        stream.send_queue.handle_timeout(now);
+        let codecs = CodecConfig::new_with_defaults();
+        stream.poll_packet(now, &ExtensionMap::empty(), None, codecs.params(), &mut Vec::new())
+            .unwrap();
+        let mut before = StatsSnapshot::new(now);
+        stream.visit_stats(&mut before, now);
+        let old = before.egress.values().next().unwrap();
+        assert!(old.primary_packets > 0);
+        let id = stream.reset_receiver_report_source();
+        let mut after = StatsSnapshot::new(now);
+        stream.visit_stats(&mut after, now);
+        let new = after.egress.values().next().unwrap();
+        assert_ne!(old.report_source_id, id);
+        assert_eq!(new.report_source_id, id);
+        assert_eq!(new.primary_packets, 0);
+        assert_eq!(new.packets, old.packets);
+        assert_eq!(new.quality_report, None);
+    }
+
     #[test]
     fn quality_only_credits_repairs_covered_by_the_rtx_report() {
         let now = Instant::now();

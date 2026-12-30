@@ -3775,6 +3775,22 @@ impl MediaEngine {
         let Some(d) = self.downs.get_mut(di) else {
             return;
         };
+        // A queued stats event may outlive a MID binding. Check the native
+        // lifetime just as we do for immediate receiver-report feedback.
+        if !d.bound_emitted || d.transport != Some(tid) || d.mid != Some(s.mid) {
+            return;
+        }
+        let Some(t) = self.transports.get_mut(&tid) else {
+            return;
+        };
+        if t.rtc.direct_api().stream_tx_by_mid(s.mid, s.rid)
+            .is_none_or(|stream| stream.receiver_report_source_id() != s.report_source_id)
+        {
+            return;
+        }
+        if d.rr_source_id != Some(s.report_source_id) {
+            d.reset_report_source(Some(s.report_source_id));
+        }
         let delta = s.primary_packets.saturating_sub(d.egress_packets);
         d.egress_packets = s.primary_packets;
         self.io.nacks += s.nacks.saturating_sub(d.egress_nacks);
