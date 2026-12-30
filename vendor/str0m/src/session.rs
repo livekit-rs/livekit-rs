@@ -1469,7 +1469,10 @@ impl Session {
             // media history. Keep acknowledging the outer transport packet.
             media_admission =
                 if (!is_repair && stream.retired_primary(seq_no))
-                    || (is_repair && (!rtx_payload || !stream.receive_traffic.accepts_rtx_for(pt)))
+                    || (is_repair
+                        && (stream.retired_repair(header.ssrc)
+                            || !rtx_payload
+                            || !stream.receive_traffic.accepts_rtx_for(pt)))
                 {
                     crate::receive_traffic::Admission::Rejected
                 } else {

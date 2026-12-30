@@ -622,6 +622,50 @@ impl RepairLeg {
 }
 
 #[test]
+fn rtx_handoff_allows_overlap_only_in_the_same_publication() {
+    let mut leg = RepairLeg::with_publisher(false, true);
+    let mid = Mid::from("v");
+    leg.media(100);
+    leg.media(102);
+    leg.session.streams.expect_stream_rx(101.into(), Some(202.into()), MidRid(mid, None), false);
+    // Both RTX sources can still repair the current publication.
+    leg.repair(101);
+    assert_eq!(*leg.session.pending_packet.take().unwrap().seq_no, 101);
+    leg.session.restart_receive_traffic(mid);
+    leg.media(150);
+    leg.media(152);
+    leg.session.pending_packet.take();
+    leg.session.streams.take_receive_traffic();
+
+    // The previous RTX SSRC is still cached for transport feedback. Its
+    // original sequence happens to match a hole on the new publication.
+    leg.repair(151);
+    assert!(leg.session.pending_packet.is_none(), "old RTX filled a new publication hole");
+    assert!(leg.session.streams.take_receive_traffic().is_empty());
+    assert_eq!(*leg.session.max_rx_seq_lookup[&201.into()], 9);
+    leg.feed(202, leg.rtx_pt, 9, &[0, 151, 0x30, 0, 9]);
+    assert_eq!(*leg.session.pending_packet.take().unwrap().seq_no, 151);
+    assert_eq!(leg.reception_report().packets_lost, 0);
+
+    // Once the old lookup is evicted, a delayed MID extension must not
+    // replace the active pair. Explicit negotiation may reuse the SSRC.
+    leg.session.streams.expect_stream_rx(101.into(), Some(203.into()), MidRid(mid, None), false);
+    let mut stale = RtpHeader {
+        payload_type: leg.rtx_pt.into(),
+        ssrc: 201.into(),
+        ..Default::default()
+    };
+    stale.ext_vals.mid = Some(mid);
+    assert_eq!(leg.session.mid_and_ssrc_for_header(leg.now, &stale), None);
+    assert_eq!(leg.session.streams.stream_rx(&101.into()).unwrap().rtx(), Some(203.into()));
+    leg.session.streams.expect_stream_rx(101.into(), Some(201.into()), MidRid(mid, None), false);
+    leg.media(154);
+    leg.session.pending_packet.take();
+    leg.repair(153);
+    assert_eq!(*leg.session.pending_packet.take().unwrap().seq_no, 153);
+}
+
+#[test]
 fn publisher_report_rebind_uses_only_the_new_publication_with_same_ssrc() {
     let mut leg = RepairLeg::with_publisher(false, true);
     leg.media(100);

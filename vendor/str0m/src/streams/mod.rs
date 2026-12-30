@@ -316,6 +316,11 @@ impl Streams {
 
         if let Some(stream) = maybe_stream {
             let ssrc_from = stream.ssrc();
+            // Only an explicit binding may restore a repair source retired
+            // at a publication boundary, even after its lookup expires.
+            if rtx.is_some_and(|id| stream.retired_repair(id)) {
+                return;
+            }
 
             // Handle changes in SSRC.
             if ssrc_from != ssrc_main {

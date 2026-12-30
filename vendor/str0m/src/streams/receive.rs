@@ -42,6 +42,9 @@ pub struct StreamRx {
     // Last authenticated primary packet of the previous publication, in
     // transport sequence space (independent of the new media register).
     retired_primary_through: Option<SeqNo>,
+    // A former repair SSRC can still have a transport mapping after the
+    // publisher buffer it repaired has closed.
+    retired_repair: Option<Ssrc>,
 
     /// Identifier of a resend (RTX) stream. This can be set later, once we discover it.
     rtx: Option<Ssrc>,
@@ -576,10 +579,15 @@ impl StreamRx {
         self.restart_receive_traffic();
         if self.publisher_nack.is_some() {
             self.retired_primary_through = previous;
+            self.retired_repair = self.previous_rtx();
             // Go creates a fresh buffer on bind. Keep the SRTP watermark
             // and outer RTX register but start a new primary report interval.
             self.reset_primary_reports();
         }
+    }
+
+    pub(crate) fn retired_repair(&self, ssrc: Ssrc) -> bool {
+        self.retired_repair == Some(ssrc)
     }
 
     pub(crate) fn retired_primary(&self, sequence: SeqNo) -> bool {
@@ -617,6 +625,7 @@ impl StreamRx {
             ),
             admitted_timestamp: None,
             retired_primary_through: None,
+            retired_repair: None,
             ssrc,
             rtx: None,
             previous_ssrc: None,
@@ -1636,6 +1645,7 @@ impl StreamRx {
         self.stats.rtt = None;
         self.ssrc = ssrc;
         self.previous_repair = None;
+        self.retired_repair = None;
         self.restart_receive_traffic();
 
         // Reset all SSRC-specific state
@@ -1674,6 +1684,9 @@ impl StreamRx {
         self.previous_repair = self
             .rtx
             .map(|ssrc| Box::new((ssrc, self.register_rtx.take())));
+        if self.retired_repair(rtx) {
+            self.retired_repair = None;
+        }
         self.rtx = Some(rtx);
         self.register_rtx = restored;
     }
