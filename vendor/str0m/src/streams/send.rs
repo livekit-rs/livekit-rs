@@ -1624,13 +1624,12 @@ impl StreamTx {
                 }
             }
 
-            if !source_readable(pkt) {
-                continue;
+            let readable = source_readable(pkt);
+            if let Some(meter) = &mut self.remote_feedback {
+                meter.record_nack_read(readable, resend.repeated);
             }
-            if resend.repeated {
-                if let Some(meter) = &mut self.remote_feedback {
-                    meter.record_repeat();
-                }
+            if !readable {
+                continue;
             }
             break (seq_no, resend.repeated);
         };

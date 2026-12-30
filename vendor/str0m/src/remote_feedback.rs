@@ -24,6 +24,10 @@ pub struct RemoteFeedbackStats {
     pub packet_nacks: u32,
     /// Subset rejected while awaiting a keyframe after PLI.
     pub throttled_nacks: u32,
+    /// NACKs admitted to a publisher buffer read after layer and budget checks.
+    pub nack_acks: u32,
+    /// Subset of admitted reads for which the source packet was unavailable.
+    pub nack_misses: u32,
     /// Cumulative accepted repeat packet-NACK requests, not RTCP message count.
     pub repeated_nacks: u32,
     /// Actual output primary RTP bytes, including RTP header, excluding SRTP tag.
@@ -138,6 +142,8 @@ impl RemoteFeedbackStats {
             packets_seen: PrimaryWindow::default().seen_minus_padding(),
             packet_nacks: 0,
             throttled_nacks: 0,
+            nack_acks: 0,
+            nack_misses: 0,
             repeated_nacks: 0,
             bytes_primary: 0,
             packets_fec: 0,
@@ -250,8 +256,14 @@ impl RemoteFeedbackMeter {
         Some(entry.count > 1)
     }
 
-    pub fn record_repeat(&mut self) {
-        self.stats.repeated_nacks = self.stats.repeated_nacks.wrapping_add(1);
+    // Go DownTrack.retransmitPackets counts the attempt even on a source miss.
+    pub fn record_nack_read(&mut self, readable: bool, repeated: bool) {
+        self.stats.nack_acks = self.stats.nack_acks.wrapping_add(1);
+        if !readable {
+            self.stats.nack_misses = self.stats.nack_misses.wrapping_add(1);
+        } else if repeated {
+            self.stats.repeated_nacks = self.stats.repeated_nacks.wrapping_add(1);
+        }
     }
 
     // Go sequencer.unmarkNacked preserves the duplicate window. Do not refund
@@ -266,14 +278,33 @@ impl RemoteFeedbackMeter {
 
     #[cfg(test)]
     fn nack(&mut self, seq: u64, rtt: Duration, source_at: Instant, now: Instant) {
-        if self.reserve_nack(seq, rtt, source_at, now) == Some(true) {
-            self.record_repeat();
+        if let Some(repeated) = self.reserve_nack(seq, rtt, source_at, now) {
+            self.record_nack_read(true, repeated);
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capped_requests_skip_source_reads_and_missing_repeats_do_not_count_as_served() {
+        let now = Instant::now();
+        let mut m = RemoteFeedbackMeter::new(Mid::new(), 2);
+        m.sent(7, 100, true, false, now);
+        for i in 1..=4 {
+            let at = now + Duration::from_millis(101 * i);
+            let repeated = m.reserve_nack(7, Duration::from_millis(70), now, at).unwrap();
+            if i == 1 {
+                m.unmark_capped(7, at);
+            } else {
+                m.record_nack_read(i != 3, repeated);
+            }
+        }
+        assert_eq!(m.stats.nack_acks, 3);
+        assert_eq!(m.stats.nack_misses, 1);
+        assert_eq!(m.stats.repeated_nacks, 1);
+    }
+
     #[test]
     fn nack_denominator_matches_sender_start_reordering_and_padding() {
         // Go RTPStatsSender.GetPacketsSeenMinusPadding after each Update.

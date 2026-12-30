@@ -1497,6 +1497,8 @@ mod counter_tests {
             packets_seen: packets,
             packet_nacks: 0,
             throttled_nacks: 0,
+            nack_acks: 0,
+            nack_misses: 0,
             repeated_nacks: 0,
             bytes_primary: bytes,
             packets_fec: 0,

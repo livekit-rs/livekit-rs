@@ -270,6 +270,9 @@ fn session(after_ms: u64, drop_primaries: usize, drop_rtx: usize) -> Outcome {
             outcome.bytes_rtx = s.bytes_rtx;
             assert_eq!(u64::from(s.packet_nacks), outcome.nacks_received);
             assert_eq!(s.throttled_nacks, 0);
+            // This loopback retains every source packet and sends no probes.
+            assert_eq!(s.nack_misses, 0);
+            assert_eq!(u64::from(s.nack_acks), s.packets_rtx);
             outcome.repeated_nacks = s.repeated_nacks;
         }
     }

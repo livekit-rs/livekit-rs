@@ -49,7 +49,7 @@ fn fixed_go_sequencer_eligibility_not_rtcp_message_count() {
             let seq = event["Seq"].as_u64().unwrap();
             let accepted = if event["Kind"] == "send" {
                 sources.insert(seq, now);
-                meter.sent(seq, 100, true, false, now);
+                meter.sent_at_position(seq, seq, 100, true, false, now);
                 0
             } else {
                 let reserved = meter.reserve_nack(
@@ -58,8 +58,8 @@ fn fixed_go_sequencer_eligibility_not_rtcp_message_count() {
                     sources.get(&seq).copied().unwrap_or(now),
                     now,
                 );
-                if reserved == Some(true) {
-                    meter.record_repeat();
+                if let Some(repeated) = reserved {
+                    meter.record_nack_read(true, repeated);
                 }
                 u64::from(reserved.is_some())
             };
