@@ -38,6 +38,7 @@ pub(crate) struct StreamTxStats {
     /// The SeqNo is the extended max_seq of the reception report, extended
     /// using the last sent sequence number.
     last_rr: Option<(SeqNo, ReceptionReport)>,
+    last_rr_at: Option<Instant>,
 
     /// `None` if `rtx_ratio_cap` is `None`.
     pub bytes_transmitted: Option<ValueHistory<u64>>,
@@ -60,6 +61,7 @@ impl StreamTxStats {
             losses: Losses::new(enable_stats),
             repairs: RepairWindow::default(),
             last_rr: None,
+            last_rr_at: None,
             bytes_transmitted: Some(Default::default()),
             bytes_retransmitted: Some(Default::default()),
         }
@@ -101,6 +103,7 @@ impl StreamTxStats {
         let ext_seq = extend_u32(Some(*last_sent_seq_no), r.max_seq).into();
 
         self.last_rr = Some((ext_seq, r));
+        self.last_rr_at = Some(now);
 
         self.losses
             .push((*ext_seq, r.fraction_lost as f32 / u8::MAX as f32));
@@ -136,6 +139,8 @@ impl StreamTxStats {
                 rid: midrid.rid(),
                 bytes: self.bytes,
                 packets: self.packets,
+                primary_packets: self.packets.saturating_sub(self.packets_resent),
+                last_receiver_report: self.last_rr_at,
                 firs: self.firs,
                 plis: self.plis,
                 nacks: self.nacks,

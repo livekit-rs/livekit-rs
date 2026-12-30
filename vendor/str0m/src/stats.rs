@@ -150,6 +150,11 @@ pub struct MediaEgressStats {
     ///
     /// [1]: https://www.w3.org/TR/webrtc-stats/#dom-rtcsentrtpstreamstats-packetssent
     pub packets: u64,
+    /// Original media packets sent, excluding retransmissions.
+    pub primary_packets: u64,
+    /// Receipt time of the latest RTCP report for this stream, even if its
+    /// sequence number did not advance enough to produce a loss fraction.
+    pub last_receiver_report: Option<Instant>,
     /// Number of firs received.
     pub firs: u64,
     /// Number of plis received.

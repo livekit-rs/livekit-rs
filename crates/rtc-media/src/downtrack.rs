@@ -275,6 +275,7 @@ pub(crate) struct DownTrack {
     pub startup_next: Option<Instant>,
 
     pub scorer: Scorer,
+    pub feedback: crate::quality::SenderFeedback,
     /// Last cumulative egress counters from str0m stats (deltas).
     pub egress_packets: u64,
     pub egress_nacks: u64,
@@ -384,6 +385,7 @@ impl DownTrack {
             startup_left: None,
             startup_next: None,
             scorer: Scorer::started(mime, now),
+            feedback: Default::default(),
             egress_packets: 0,
             egress_nacks: 0,
             debug_last_pli_unix_ns: 0,

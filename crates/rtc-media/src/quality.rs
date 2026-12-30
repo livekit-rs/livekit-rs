@@ -35,6 +35,50 @@ pub(crate) fn loss_weight(mime: &str) -> f64 {
     }
 }
 
+/// Downlink scoring requires both outgoing primary media and fresh receiver
+/// feedback. An idle sender must not inherit the uplink's stale RTCP rule.
+#[derive(Default)]
+pub(crate) struct SenderFeedback {
+    streaming_since: Option<Instant>,
+    last_report: Option<Instant>,
+    sent: bool,
+    reported_packets: u64,
+    lost: f64,
+}
+
+impl SenderFeedback {
+    pub(crate) fn observe(&mut self, packets: u64, loss: Option<f32>, report: Option<Instant>) {
+        self.sent |= packets > 0;
+        self.last_report = report;
+        if let Some(loss) = loss {
+            self.reported_packets += packets;
+            self.lost += f64::from(loss.clamp(0.0, 1.0)) * packets as f64;
+        }
+    }
+
+    pub(crate) fn update(&mut self, scorer: &mut Scorer, now: Instant) -> f64 {
+        let packets = std::mem::take(&mut self.reported_packets);
+        let lost = std::mem::take(&mut self.lost);
+        if !std::mem::take(&mut self.sent) {
+            self.streaming_since = None;
+            return scorer.score();
+        }
+        let started = *self.streaming_since.get_or_insert(now);
+        let marker = self.last_report.unwrap_or(started).max(started);
+        if packets > 0 && self.last_report.is_some_and(|at| at >= started) {
+            scorer.add_sample(packets, Some((lost / packets as f64) as f32), now);
+        } else if now.saturating_duration_since(marker) > Duration::from_secs(30) {
+            // Go updateScoreWithAggregate(nil) scores an empty window with
+            // no sender-report timestamp, producing POOR rather than LOST.
+            scorer.last_rtcp_at = None;
+            scorer.add_sample(0, None, now);
+        } else {
+            return scorer.score();
+        }
+        scorer.update(now)
+    }
+}
+
 pub(crate) struct Scorer {
     weight: f64,
     rates: Box<[u32; 250]>,
@@ -262,7 +306,6 @@ impl Scorer {
         self.score
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn score(&self) -> f64 {
         self.score
     }
@@ -291,6 +334,30 @@ pub(crate) fn mos(score: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_feedback_distinguishes_idle_from_unreported_media() {
+        let start = Instant::now();
+        let mut scorer = Scorer::started("video/VP8", start);
+        let mut feedback = SenderFeedback::default();
+        let mut tick = |seconds, packets, loss, report: Option<u64>| {
+            let at = start + Duration::from_secs(seconds);
+            let rr = report.map(|s| start + Duration::from_secs(s));
+            feedback.observe(packets, loss, rr);
+            feedback.update(&mut scorer, at)
+        };
+        assert_eq!(tick(5, 0, None, None), MAX_SCORE);
+        assert_eq!(tick(10, 50, None, None), MAX_SCORE);
+        assert_eq!(tick(40, 50, None, None), MAX_SCORE);
+        assert_eq!(tick(45, 50, None, None), POOR_SCORE);
+        assert_eq!(tick(50, 0, None, None), POOR_SCORE);
+        assert_eq!(tick(55, 50, Some(0.0), Some(54)), POOR_SCORE);
+        let recovered = tick(60, 50, Some(0.0), Some(59));
+        assert!(recovered > POOR_SCORE);
+        assert_eq!(tick(65, 50, None, Some(64)), recovered);
+        assert_eq!(tick(94, 50, None, Some(64)), recovered);
+        assert_eq!(tick(95, 50, None, Some(64)), POOR_SCORE);
+    }
 
     #[test]
     fn thresholds_and_mos() {

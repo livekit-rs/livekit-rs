@@ -3742,7 +3742,7 @@ impl MediaEngine {
             if !d.negotiated {
                 continue;
             }
-            let s = d.scorer.update(now);
+            let s = d.feedback.update(&mut d.scorer, now);
             record(
                 &d.spec.subscriber,
                 QualityTrack::Subscribed(d.spec.track_sid.clone()),
@@ -3769,17 +3769,17 @@ impl MediaEngine {
         u.scorer.add_sample(delta, s.loss, now);
     }
 
-    pub(crate) fn on_egress_stats(&mut self, tid: TransportId, s: MediaEgressStats, now: Instant) {
+    pub(crate) fn on_egress_stats(&mut self, tid: TransportId, s: MediaEgressStats, _now: Instant) {
         let Some(&di) = self.down_by_mid.get(&(tid, s.mid)) else {
             return;
         };
         let Some(d) = self.downs.get_mut(di) else {
             return;
         };
-        let delta = s.packets.saturating_sub(d.egress_packets);
-        d.egress_packets = s.packets;
+        let delta = s.primary_packets.saturating_sub(d.egress_packets);
+        d.egress_packets = s.primary_packets;
         self.io.nacks += s.nacks.saturating_sub(d.egress_nacks);
         d.egress_nacks = s.nacks;
-        d.scorer.add_sample(delta, s.repaired_loss.or(s.loss), now);
+        d.feedback.observe(delta, s.repaired_loss.or(s.loss), s.last_receiver_report);
     }
 }
