@@ -5487,6 +5487,54 @@ fn cooperative_resume_commits_peer_offers_only_when_sufficient() {
 }
 
 #[test]
+fn cooperative_downgrades_boost_waiting_tracks_after_each_release() {
+    for batch in [false, true] {
+        let now = Instant::now();
+        let (mut e, tid, a, mut peer, _) = peer_stats_connected_fixture(now);
+        let b = add_managed_track(&mut e, &mut peer, tid, now, "TR_b".into(), 400_000);
+        let large = add_managed_track(&mut e, &mut peer, tid, now, "TR_large".into(), 700_000);
+        let small = add_managed_track(&mut e, &mut peer, tid, now, "TR_small".into(), 200_000);
+        let at = now + Duration::from_secs(1);
+        for (di, base, enhancement) in [
+            (a, 100_000, 300_000),
+            (b, 100_000, 300_000),
+            (large, 500_000, 200_000),
+            (small, 200_000, 0),
+        ] {
+            let d = e.downs.get_mut(di).unwrap();
+            let up = e.ups.get_mut(d.up).unwrap();
+            up.configure_bitrate_reports(Default::default());
+            up.record_bitrate_bytes(0, 0, base / 8, now);
+            if enhancement > 0 {
+                up.record_bitrate_bytes(0, 1, enhancement / 8, now);
+            }
+            up.advance_bitrate_reports(at);
+            d.allocation_deficient = di == large || di == small;
+            if d.allocation_deficient {
+                d.last_grant = crate::allocator::LayerGrant::PAUSED;
+                d.last_requested_bps = 0;
+            } else {
+                d.last_grant = crate::allocator::LayerGrant { spatial: 0, temporal: 1 };
+                d.last_requested_bps = 400_000;
+                d.subscriber_temporal_limit = 0;
+            }
+        }
+        let t = e.transports.get_mut(&tid).unwrap();
+        t.spec.allow_pause = true;
+        t.allocator_deficient = true;
+        t.committed_channel_capacity_bps = 800_000;
+        for group in [a, b].chunks(if batch { 2 } else { 1 }) {
+            e.allocate_changed_tracks(tid, group, at, false);
+        }
+        // The first 300 kbps release can only fit the smaller video.
+        // The next release leaves 400 kbps, still short of the larger base.
+        let price = |di| e.downs.get(di).unwrap().last_requested_bps;
+        assert_eq!([price(a), price(b)], [100_000, 100_000]);
+        assert_eq!([price(large), price(small)], [0, 200_000], "batch={batch}");
+    }
+}
+
+#[test]
 fn cooperative_downgrade_only_spends_real_headroom_on_other_tracks() {
     for (new_base, peer_temporal) in [(500_000, 1), (200_000, 2)] {
         let now = Instant::now();

@@ -2464,11 +2464,14 @@ impl MediaEngine {
         // have taken a donor offer, making the downgrade a no-op. Likewise
         // an unmanaged share consumes headroom only after AllocateOptimal
         // commits it. Do not precharge it against earlier camera requests.
-        // Single-track calls cannot enter this branch.
-        if !requests.is_empty() && t.needs_cooperative_allocation()
+        // Pooling multiple releases can let a costly track jump ahead
+        // of one that could already resume after the first downgrade.
+        if t.needs_cooperative_allocation()
             && let Some(list) = &mut changes
+            && list.len() > 1
             && list.values().any(|change| {
-                matches!(change, LayerChange::Lower(_) | LayerChange::Optimal)
+                matches!(change, LayerChange::Lower(_))
+                    || (!requests.is_empty() && matches!(change, LayerChange::Optimal))
             })
         {
             for &di in tracks {
