@@ -9120,6 +9120,15 @@ impl Room {
             media.mid.clone(),
             media.mime_type.clone(),
         );
+        // SDP-fired tracks need DTLS before publication. RTP-fired tests
+        // deliver their own connection event to exercise monitor timing.
+        if media.registration == crate::media_api::PublicationRegistration::SdpReceiver
+            && let Some(p) = self.participants.get(&participant)
+            && p.publish_transport() == media.transport
+            && !(media.kind == TrackKind::Video && p.capabilities.video_publication_requires_rtp)
+        {
+            self.publisher_connected.insert(participant.clone());
+        }
         self.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
         let deferred = self.participants.get(&participant).and_then(|p| {
             p.deferred_publications

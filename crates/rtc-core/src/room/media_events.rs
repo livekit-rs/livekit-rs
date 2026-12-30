@@ -260,6 +260,12 @@ impl Room {
                         if update_receiver_metadata(&mut deferred.info, &mime_type, &layers) {
                             deferred.info.version.advance();
                         }
+                        // An SDP receiver belongs in the join snapshot. An early packet
+                        // can enrich its metadata but must not announce it before DTLS.
+                        if !deferred.needs_rtp {
+                            deferred.sdp_registered = true;
+                            return;
+                        }
                         // Publish only after the observer/webhook snapshot is complete.
                         self.release_deferred_publications(&participant, Some(&track_sid), now);
                     } else {
@@ -401,7 +407,10 @@ impl Room {
                     if update_receiver_metadata(&mut deferred.info, &mime_type, &layers) {
                         deferred.info.version.advance();
                     }
-                    self.release_deferred_publications(&owner, Some(&track_sid), now);
+                    // A complete frame may also precede the transport notification.
+                    if deferred.needs_rtp {
+                        self.release_deferred_publications(&owner, Some(&track_sid), now);
+                    }
                     return;
                 }
                 self.track_media_started(&track_sid, mime_type, layers, now);
