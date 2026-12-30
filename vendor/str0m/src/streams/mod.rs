@@ -253,20 +253,7 @@ impl Streams {
             return;
         }
 
-        let maybe_stream = self.stream_rx_by_midrid(midrid, false);
-
-        let (ssrc_main, rtx) = if is_main {
-            let maybe_rtx = maybe_stream.and_then(|s| s.rtx());
-            (ssrc, maybe_rtx)
-        } else {
-            // This can bail if the main SSRC has not been discovered yet.
-            let Some(stream) = maybe_stream else {
-                return;
-            };
-            (stream.ssrc(), Some(ssrc))
-        };
-
-        self.map_dynamic_finish(midrid, ssrc_main, rtx, media, payload);
+        self.map_dynamic_finish(midrid, ssrc, is_main, media, payload);
     }
 
     pub(crate) fn map_dynamic_by_pt(
@@ -285,34 +272,38 @@ impl Streams {
             return;
         }
 
-        let maybe_stream = self.stream_rx_by_midrid(midrid, false);
-
-        let (ssrc_main, rtx) = if is_main {
-            let maybe_rtx = maybe_stream.and_then(|s| s.rtx());
-            (ssrc, maybe_rtx)
-        } else {
-            // This can bail if the main SSRC has not been discovered yet.
-            let Some(stream) = maybe_stream else {
-                return;
-            };
-            // The main is the SSRC in the stream already. The incoming is RTX.
-            let ssrc_main = stream.ssrc();
-            (ssrc_main, Some(ssrc))
-        };
-
-        self.map_dynamic_finish(midrid, ssrc_main, rtx, media, payload);
+        self.map_dynamic_finish(midrid, ssrc, is_main, media, payload);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn map_dynamic_finish(
         &mut self,
         midrid: MidRid,
-        ssrc_main: Ssrc,
-        rtx: Option<Ssrc>,
+        ssrc: Ssrc,
+        is_main: bool,
         media: &mut Media,
         payload: PayloadParams,
     ) {
-        let maybe_stream = self.stream_rx_by_midrid(midrid, false);
+        // A retained stream on the same MID may belong to an earlier SDP.
+        // Select a negotiated primary once, for both lookup and replacement.
+        let mut candidates = self.streams_rx.values().filter(|s| {
+            s.is_midrid(midrid) && media.accepts_receive_source(*s.ssrc(), s.rid())
+        });
+        let maybe_stream = candidates.next();
+        let (ssrc_main, rtx) = if is_main {
+            if !media.accepts_receive_source(*ssrc, midrid.rid()) {
+                return;
+            }
+            (ssrc, maybe_stream.and_then(|s| s.rtx()))
+        } else {
+            let Some(stream) = maybe_stream else {
+                return;
+            };
+            // Without an explicit FID pair, never guess between primaries.
+            if candidates.next().is_some() {
+                return;
+            }
+            (stream.ssrc(), Some(ssrc))
+        };
 
         if let Some(stream) = maybe_stream {
             let ssrc_from = stream.ssrc();
@@ -355,6 +346,19 @@ impl Streams {
     ) -> &mut StreamRx {
         // New stream might have enabled nacks.
         self.any_nack_active = None;
+
+        // SDP can transfer a repair SSRC to a new primary while the old
+        // StreamRx is retained. Remove both the cached and fallback routes.
+        if let Some(repair) = rtx {
+            if self.rx_lookup.get(&repair).is_some_and(|route| route.main != ssrc) {
+                self.rx_lookup.remove(&repair);
+            }
+            for old in self.streams_rx.values_mut() {
+                if old.ssrc() != ssrc && old.owns_rtx(repair) {
+                    old.release_rtx(repair);
+                }
+            }
+        }
 
         let registry = self.receive_traffic.clone();
         let stream = self.streams_rx.entry(ssrc).or_insert_with(|| {

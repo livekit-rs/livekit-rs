@@ -4988,6 +4988,53 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_rtx_waits_for_the_negotiated_primary_on_a_reused_mid() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        let params = session.codec_config.params().iter()
+            .find(|p| p.spec().codec == crate::format::Codec::Vp8 && p.resend().is_some())
+            .copied().unwrap();
+        let mid = Mid::from("v");
+        add_twcc_video(&mut session, params.pt(), ExtensionMap::empty());
+        session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+        session.medias[0].set_depayload_sources(&[102]);
+        let mut repair = RtpHeader {
+            payload_type: params.resend().unwrap(),
+            ssrc: 201.into(),
+            ..Default::default()
+        };
+        repair.ext_vals.mid = Some(mid);
+        assert_eq!(session.mid_and_ssrc_for_header(now, &repair), None);
+        let mut primary = repair.clone();
+        primary.payload_type = params.pt();
+        primary.ssrc = 103.into();
+        assert_eq!(session.mid_and_ssrc_for_header(now, &primary), None);
+        primary.ssrc = 102.into();
+        assert_eq!(session.mid_and_ssrc_for_header(now, &primary), Some((mid, 102.into())));
+        assert_eq!(session.mid_and_ssrc_for_header(now, &repair), Some((mid, 102.into())));
+        assert_eq!(session.streams.stream_rx(&101.into()).unwrap().rtx(), None);
+        assert_eq!(session.streams.stream_rx(&102.into()).unwrap().rtx(), Some(201.into()));
+    }
+
+    #[test]
+    fn repair_ssrc_reassignment_updates_both_cached_and_uncached_owners() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        let mid = Mid::from("v");
+        let id = MidRid(mid, None);
+        let streams = &mut session.streams;
+        streams.expect_stream_rx(101.into(), Some(201.into()), id, false);
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 201.into()), Some((mid, 101.into())));
+        streams.expect_stream_rx(101.into(), Some(202.into()), id, false);
+        streams.expect_stream_rx(102.into(), Some(201.into()), id, false);
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 201.into()), Some((mid, 102.into())));
+        assert!(!streams.stream_rx(&101.into()).unwrap().owns_rtx(201.into()));
+        streams.expect_stream_rx(103.into(), Some(202.into()), id, false);
+        assert!(!streams.stream_rx(&101.into()).unwrap().owns_rtx(202.into()));
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 202.into()), Some((mid, 103.into())));
+    }
+
+    #[test]
     fn late_primary_ssrc_cannot_recreate_a_replaced_receiver() {
         let now = Instant::now();
         for rid in [None, Some("q".into())] {

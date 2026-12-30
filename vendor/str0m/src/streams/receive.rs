@@ -1662,6 +1662,16 @@ impl StreamRx {
         true
     }
 
+    pub(crate) fn release_rtx(&mut self, repair: Ssrc) {
+        if self.rtx == Some(repair) {
+            self.rtx = None;
+            self.register_rtx = None;
+        }
+        if self.previous_rtx() == Some(repair) {
+            self.previous_repair = None;
+        }
+    }
+
     pub(crate) fn maybe_reset_rtx(&mut self, rtx: Ssrc) {
         if let Some(current) = self.rtx {
             if current == rtx {
