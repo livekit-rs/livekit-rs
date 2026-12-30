@@ -308,7 +308,7 @@ mod tests {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameTracker {
     min_fps: f64,
-    last_check: Option<Instant>,
+    next_check: Option<Instant>,
     frames: u64,
     oldest_ts: u32,
     newest_ts: u32,
@@ -322,7 +322,7 @@ impl FrameTracker {
     pub(crate) fn new(min_fps: f64) -> Self {
         Self {
             min_fps,
-            last_check: None,
+            next_check: None,
             frames: 0,
             oldest_ts: 0,
             newest_ts: 0,
@@ -339,9 +339,9 @@ impl FrameTracker {
     pub(crate) fn observe(&mut self, now: Instant, marker: bool, ts: u32) -> bool {
         let was_active = self.active;
         self.advance(now);
-        if self.last_check.is_none() {
+        if self.next_check.is_none() {
             // The first packet activates a layer even without an RTP marker.
-            self.last_check = Some(now);
+            self.next_check = now.checked_add(self.period(0));
             self.active = true;
         }
         if !marker {
@@ -363,7 +363,7 @@ impl FrameTracker {
         copy.active
     }
 
-    fn period(&self) -> Duration {
+    fn period(&self, lag_ns: u64) -> Duration {
         let mut eval_ns = Self::TICK.as_nanos() as f64;
         for fps in [self.estimated_fps, self.min_fps] {
             if fps > 0.0 {
@@ -374,7 +374,7 @@ impl FrameTracker {
                 }
             }
         }
-        let threshold_ns = (0.98 * eval_ns) as u64;
+        let threshold_ns = (0.98 * eval_ns) as u64 + lag_ns;
         let tick_ns = Self::TICK.as_nanos() as u64;
         Duration::from_nanos(threshold_ns.div_ceil(tick_ns) * tick_ns)
     }
@@ -383,7 +383,7 @@ impl FrameTracker {
         if !self.active && self.frames == 0 {
             return None;
         }
-        self.last_check?.checked_add(self.period())
+        self.next_check
     }
 
     pub(crate) fn check_activity(&mut self, now: Instant) -> bool {
@@ -391,23 +391,19 @@ impl FrameTracker {
             return false;
         };
         let was_active = self.active;
-        // StreamTrackerFrame.updateStatusCheckTime samples the current
-        // window once and starts the next evaluation at the actual wake.
         self.advance(due);
-        self.last_check = Some(now);
+        // Go measures the tolerance from the actual check, but the worker
+        // ticker stays anchored to the first packet. Skip missed ticks.
+        let lag_ns = (now.duration_since(due).as_nanos() % Self::TICK.as_nanos()) as u64;
+        let tick = now - Duration::from_nanos(lag_ns);
+        self.next_check = tick.checked_add(self.period(lag_ns));
         self.active != was_active
     }
 
     fn advance(&mut self, now: Instant) {
-        let Some(mut last_check) = self.last_check else {
-            return;
-        };
         // A valid estimate consumes all but the last marker. Therefore, after
         // at most one successful check the next empty interval stops the layer.
-        loop {
-            let Some(next) = last_check.checked_add(self.period()) else {
-                return;
-            };
+        while let Some(next) = self.next_check {
             if now < next {
                 return;
             }
@@ -427,8 +423,9 @@ impl FrameTracker {
                 // Fold overdue empty checks in one step, without moving the
                 // original ticker phase across a long pause or stalled room.
                 let elapsed = now.duration_since(next);
-                let remainder = elapsed.as_nanos() % self.period().as_nanos();
-                self.last_check = Some(now - Duration::from_nanos(remainder as u64));
+                let period = self.period(0);
+                let remainder = elapsed.as_nanos() % period.as_nanos();
+                self.next_check = now.checked_add(period - Duration::from_nanos(remainder as u64));
                 return;
             }
 
@@ -437,8 +434,7 @@ impl FrameTracker {
             self.active = true;
             self.oldest_ts = self.newest_ts;
             self.frames = 1;
-            self.last_check = Some(next);
-            last_check = next;
+            self.next_check = next.checked_add(self.period(0));
         }
     }
 }
@@ -471,16 +467,28 @@ mod frame_tests {
     #[test]
     fn late_frame_check_does_not_consume_an_extra_empty_window() {
         let start = Instant::now();
-        let mut tracker = FrameTracker::new(0.5);
-        tracker.observe(start, true, 0);
-        tracker.observe(start + Duration::from_millis(100), true, 9_000);
-        let wake = start + Duration::from_millis(4100);
-        assert!(!tracker.check_activity(wake));
-        assert!(tracker.is_active(wake));
-        let next = wake + Duration::from_secs(2);
-        assert_eq!(tracker.deadline(), Some(next));
-        assert!(tracker.check_activity(next));
-        assert_eq!(tracker.deadline(), None);
+        // A 2 s evaluation tolerates 40 ms of lateness. Beyond that the
+        // next eligible check moves to the following 500 ms ticker edge.
+        for (late_ms, stop_ms) in [
+            (0, 6000),
+            (30, 6000),
+            (40, 6000),
+            (41, 6500),
+            (100, 6500),
+            (490, 6500),
+        ] {
+            let mut tracker = FrameTracker::new(0.5);
+            tracker.observe(start, true, 0);
+            tracker.observe(start + Duration::from_millis(100), true, 9_000);
+            let wake = start + Duration::from_millis(4000 + late_ms);
+            assert!(!tracker.check_activity(wake));
+            assert!(tracker.is_active(wake));
+            let next = start + Duration::from_millis(stop_ms);
+            assert_eq!(tracker.deadline(), Some(next), "late by {late_ms} ms");
+            assert!(!tracker.check_activity(next - Duration::from_nanos(1)));
+            assert!(tracker.check_activity(next));
+            assert_eq!(tracker.deadline(), None);
+        }
     }
 
     #[test]
