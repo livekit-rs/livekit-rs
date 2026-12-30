@@ -1049,6 +1049,9 @@ impl Session {
 
         let wire = [&buf[..header.header_len], data].concat();
         update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
+        if let Some(primary) = self.streams.stream_rx(&media_ssrc) {
+            primary.note_repair_arrival(now);
+        }
         self.fec.push(crate::fec_repair::FecInput::Repair {
             ssrc: media_ssrc,
             wire,
@@ -1120,14 +1123,17 @@ impl Session {
         if !stream.is_new_packet(None, candidate) {
             return false;
         }
+        // FlexFEC reconstructs the original PT. Unlike RTX, an in-order
+        // reconstruction can be the first packet of a new codec. The
+        // pre-start guard above and repair loss accounting below still apply.
         let admission = stream.receive_traffic.receive(
             wire.len(),
             params.spec().codec,
             params.pt(),
-            true,
+            false,
             false,
             *candidate,
-            Some(header.sequence_number),
+            None,
             wire.len() > header.header_len,
             header.timestamp,
             clock_rate.get(),
@@ -1510,6 +1516,12 @@ impl Session {
                         now,
                     )
                 };
+        }
+        if is_repair && rtx_payload && data.len() >= 2
+            && stream.receive_traffic.accepts_rtx_for(pt)
+            && !stream.retired_repair(header.ssrc)
+        {
+            stream.note_repair_arrival(now);
         }
         let source_restarted = media_admission.restarted();
         let admitted_flow = media_admission.flow();
@@ -4271,6 +4283,7 @@ mod tests {
         let key = KeyingMaterial::new(&material);
         let mut tx = SrtpContext::new(crypto, profile, &key, true);
         let mut session = Session::new(&RtcConfig::default().enable_vp9(true));
+        session.streams.publisher_nack = true;
         session.video_packet_events = true;
         session.all_video_packet_events = true;
         session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
@@ -4283,7 +4296,7 @@ mod tests {
         );
         media.set_remote_pts(vec![vp8, vp9]);
         session.add_media(media);
-        session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+        session.streams.expect_stream_rx(101.into(), Some(202.into()), MidRid(mid, None), false);
 
         session.fec.declare(crate::FecPair {
             media: 101u32.into(),
@@ -4292,10 +4305,10 @@ mod tests {
         });
         for (sn, wire, active) in [
             (10u8, vp8, vp8), (12, vp9, vp9), (11, vp8, vp9),
-            (13, vp8, vp8), (15, vp8, vp8), (14, vp9, vp8),
+            (13, vp8, vp8), (15, vp8, vp8), (14, vp9, vp8), (16, vp9, vp9),
         ] {
             let bytes = [0x80, *wire | 0x80, 0, sn, 0, 0, 0, sn, 0, 0, 0, 101, 0x1c, 1, 2, 3];
-            if sn == 14 {
+            if matches!(sn, 14 | 16) {
                 assert!(session.inject_fec_recovered(now, &bytes));
             } else {
                 let header = RtpHeader::parse(&bytes, &ExtensionMap::empty()).unwrap();
@@ -4306,6 +4319,28 @@ mod tests {
             assert_eq!(event.received_out_of_order, matches!(sn, 11 | 14));
             assert_eq!(event.packet.header.payload_type, wire);
             assert_eq!(event.params.pt(), active, "sequence {sn}");
+        }
+
+        // FlexFEC recovered the first packet of the new VP9 run. An RTX
+        // carrying the old codec cannot consume the next original sequence.
+        for (sn, codec) in [(30u8, vp8), (31, vp9), (32, vp9)] {
+            let rtx = main_payload_params(&session.codec_config, codec).unwrap().resend().unwrap();
+            let bytes = [0x80, *rtx | 0x80, 0, sn, 0, 0, 0, 17, 0, 0, 0, 202, 0, 17, 0x1c, 1, 2, 3];
+            let header = RtpHeader::parse(&bytes, &ExtensionMap::empty()).unwrap();
+            let encrypted = tx.protect_rtp(&bytes, &header, u64::from(sn));
+            let at = if sn == 32 { now + Duration::from_secs(1) } else { now };
+            session.handle_rtp_receive(at, &encrypted);
+            let packet = session.pending_media_packets.pop_front();
+            if codec == vp8 {
+                assert!(packet.is_none(), "retired RTX codec admitted after FlexFEC switch");
+            } else if sn == 32 {
+                assert!(packet.is_none(), "duplicate RTX must not redeliver");
+                assert_eq!(session.regular_feedback_at(), Some(at));
+            } else {
+                let packet = packet.unwrap();
+                assert_eq!(packet.params.pt(), vp9);
+                assert_eq!(*packet.packet.seq_no, 17);
+            }
         }
     }
 
@@ -5330,6 +5365,43 @@ mod tests {
         // The late fill was consumed in the previous window. It cannot
         // offset the new hole at 103.
         assert_eq!(receive(3, 104), [(128, 1)]);
+    }
+
+    #[test]
+    fn authenticated_fec_arrival_checks_the_primary_report_without_recovery() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x33; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut tx = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.streams.publisher_nack = true;
+        session.fec.declare(crate::FecPair {
+            media: 101u32.into(), repair: 201u32.into(), payload_type: 119u8.into(),
+        });
+        let stream = session.streams.expect_stream_rx(
+            101.into(), None, MidRid("v".into(), None), false,
+        );
+        stream.ensure_media_register(false);
+        for sn in [10u64, 12] {
+            stream.update_register(
+                now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, sn.into(),
+            );
+        }
+        let deadline = stream.paused_at();
+        let at = now + Duration::from_secs(1);
+        let bytes = [0x80, 119, 0, 1, 0, 0, 0, 1, 0, 0, 0, 201, 0, 0, 0, 0];
+        let header = RtpHeader::parse(&bytes, &ExtensionMap::empty()).unwrap();
+        let encrypted = tx.protect_rtp(&bytes, &header, 1);
+        session.handle_rtp_receive(at, &encrypted);
+        assert_eq!(session.streams.stream_rx(&101.into()).unwrap().paused_at(), deadline);
+        assert_eq!(session.regular_feedback_at(), Some(at));
+        session.handle_timeout(at).unwrap();
+        assert!(session.feedback_tx.iter().any(|packet| matches!(packet,
+            Rtcp::ReceiverReport(rr) if *rr.reports[0].ssrc == 101 && rr.reports[0].packets_lost == 1
+        )));
     }
 
     #[test]

@@ -67,8 +67,8 @@ pub struct StreamRx {
     /// Defaults to false.
     suppress_nack: bool,
 
-    /// Latest primary RTP arrival for the current publisher buffer.
-    last_primary_arrival: Option<Instant>,
+    /// Latest arrival eligible to trigger a publisher reception report.
+    last_report_arrival: Option<Instant>,
 
     /// Last payload type and clock rate, including padding for NACK negotiation.
     last_clock_rate: Option<(Pt, Frequency)>,
@@ -559,7 +559,7 @@ impl StreamRx {
     // Loss, redundant audio and pending feedback belong to one publication.
     // Leave the transport replay register intact when a MID is reused.
     fn reset_source_recovery(&mut self) {
-        self.last_primary_arrival = None;
+        self.last_report_arrival = None;
         // Drop the old floor so cached subscriber packets lose their weak
         // source windows, even if the new sequence space starts lower.
         self.history = SourceHistory::default();
@@ -640,7 +640,7 @@ impl StreamRx {
             midrid,
             cname: None,
             suppress_nack,
-            last_primary_arrival: None,
+            last_report_arrival: None,
             last_clock_rate: None,
             media_clock_ready: false,
             sender_info: None,
@@ -773,9 +773,17 @@ impl StreamRx {
         self.rtx.is_none() // this is maybe not correct, but it's all we got.
     }
 
+    // Buffer.writeFEC and writeRTX check RTCP after ingestion even when
+    // nothing was recovered. Do not start the primary clock or resume media.
+    pub(crate) fn note_repair_arrival(&mut self, now: Instant) {
+        if let Some(last) = &mut self.last_report_arrival {
+            *last = (*last).max(now);
+        }
+    }
+
     pub(crate) fn receiver_report_at(&self, intervals: RtcpReportIntervals) -> Option<Instant> {
         if self.publisher_nack.is_some() {
-            let arrival = self.last_primary_arrival?;
+            let arrival = self.last_report_arrival?;
             return (arrival >= self.last_receiver_report + Duration::from_secs(1))
                 .then_some(arrival);
         }
@@ -1146,10 +1154,10 @@ impl StreamRx {
         if !is_repair && self.publisher_nack.is_some() {
             // The first packet binds this source. Go Buffer.getRTCPReceiverReport
             // checks elapsed time on ingestion, never on a silent timer tick.
-            if self.last_primary_arrival.is_none() {
+            if self.last_report_arrival.is_none() {
                 self.last_receiver_report = now;
             }
-            self.last_primary_arrival = Some(now);
+            self.last_report_arrival = Some(now);
         }
 
         let was_paused = self.paused;
@@ -1387,7 +1395,7 @@ impl StreamRx {
         feedback: &mut VecDeque<Rtcp>,
     ) {
         let (mut rr, telemetry_fraction_lost) = self.create_receiver_report(now);
-        self.last_receiver_report = self.last_primary_arrival.unwrap_or(now);
+        self.last_receiver_report = self.last_report_arrival.unwrap_or(now);
         if self.publisher_nack.is_some() && rr.reports.is_empty() {
             return;
         }
@@ -1634,7 +1642,7 @@ impl StreamRx {
     }
 
     pub(crate) fn reset_buffers(&mut self, max_seq_lookup: impl Fn(Ssrc) -> Option<SeqNo>) {
-        self.last_primary_arrival = None;
+        self.last_report_arrival = None;
         if let Some(r) = &mut self.register {
             r.clear(max_seq_lookup(self.ssrc));
         }
