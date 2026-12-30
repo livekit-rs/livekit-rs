@@ -1090,6 +1090,16 @@ fn ensure_stream_tx(session: &mut Session) {
             stream.set_rtx_cache(size, DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP);
         }
     }
+    // Pion RTPSender.GetParameters shares video extension negotiation
+    // across senders. Do not start waiting for playout ACKs with no ID.
+    let playout = session.medias.iter().any(|m| {
+        m.kind().is_video()
+            && !m.disabled()
+            && m.remote_extmap().id_of(Extension::PlayoutDelay).is_some()
+    });
+    for stream in session.streams.streams_tx() {
+        stream.playout_negotiated = playout;
+    }
 }
 
 fn add_pending_changes(session: &mut Session, pending: Changes) {
@@ -1984,6 +1994,44 @@ mod test {
     use crate::sdp::RtpMap;
 
     use super::*;
+
+    #[test]
+    fn playout_negotiation_matches_pion_video_sender_parameters() {
+        crate::init_crypto_default();
+        for count in 0..=2 {
+            let now = Instant::now();
+            let peer = || {
+                Rtc::builder()
+                    .set_extension(6, Extension::PlayoutDelay)
+                    .build(now)
+            };
+            let mut client = peer();
+            let mut server = peer();
+            let mut change = client.sdp_api();
+            for _ in 0..2 {
+                change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            }
+            let (offer, _) = change.apply().unwrap();
+            let mut seen = 0;
+            let text: String = offer
+                .to_sdp_string()
+                .split_inclusive('\n')
+                .filter(|line| {
+                    if !line.contains("playout-delay") {
+                        return true;
+                    }
+                    seen += 1;
+                    seen <= count
+                })
+                .collect();
+            assert_eq!(seen, 2);
+            let offer = SdpOffer::from_sdp_string(&text).unwrap();
+            server.sdp_api().accept_offer(offer).unwrap();
+            let streams = server.session.streams.streams_tx();
+            let enabled: Vec<_> = streams.map(|s| s.playout_negotiated).collect();
+            assert_eq!(enabled, vec![count > 0; 2]);
+        }
+    }
 
     fn resolve_pt(m_line: &MediaLine, needle: Pt) -> RtpMap {
         m_line

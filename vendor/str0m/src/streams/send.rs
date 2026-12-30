@@ -180,6 +180,7 @@ pub struct StreamTx {
     primary_gaps: BTreeMap<u64, (u64, u64)>,
     debug_primary: debug::PrimaryPacketHistory,
     playout: Option<crate::playout::Playout>,
+    pub(crate) playout_negotiated: bool,
     rr_rtt: crate::receiver_report_rtt::Tracker,
     // Go RTPStatsSender keeps separate counters for each SSRC.
     publisher_clock_required: bool,
@@ -497,6 +498,8 @@ impl StreamTx {
             primary_gaps: BTreeMap::new(),
             debug_primary: Default::default(),
             playout: None,
+            // Direct RTP streams have no SDP owner.
+            playout_negotiated: true,
             rr_rtt: Default::default(),
             publisher_clock_required: false,
             publisher_paused: false,
@@ -902,7 +905,11 @@ impl StreamTx {
         if ext_vals.play_delay_min.is_some()
             && let Some(playout) = &mut self.playout
         {
-            let delay = playout.queue_extension(*seq_no as u16);
+            let delay = if self.playout_negotiated {
+                playout.queue_extension(*seq_no as u16)
+            } else {
+                None
+            };
             ext_vals.play_delay_min = delay.map(|(min, _)| MediaTime::from_millis(u64::from(min)));
             ext_vals.play_delay_max = delay.map(|(_, max)| MediaTime::from_millis(u64::from(max)));
         }
@@ -4445,6 +4452,11 @@ mod test {
             RtpHeader::parse(&buf, &exts).unwrap().ext_vals.play_delay_min
         };
         stream.set_adaptive_playout((100, 500), false);
+        stream.playout_negotiated = false;
+        queue(&mut stream, 0, 100);
+        assert_eq!(send(&mut stream), None);
+        stream.playout.as_mut().unwrap().report(0, 900, now);
+        stream.playout_negotiated = true;
         queue(&mut stream, 1, 100);
         stream.playout.as_mut().unwrap().timestamp_queue(now);
         assert_eq!(send(&mut stream), Some(MediaTime::from_millis(100)));
