@@ -184,6 +184,7 @@ mod tests {
             payload_bytes: 0,
             // The interceptor path sizes an ack from header plus payload; the
             // padding fields only matter to the native send-side owner.
+            binding_bytes: 0,
             packet_bytes: 24,
             is_audio: false,
             is_padding: false,
@@ -239,6 +240,7 @@ mod tests {
             ssrc: 44,
             header_bytes: 20,
             payload_bytes: 100,
+            binding_bytes: 0,
             packet_bytes: 120,
             is_audio: false,
             is_padding: false,
@@ -324,6 +326,7 @@ mod sent_source_oracle {
                 payload_bytes,
                 // The pinned Go source has no RTP padding in these cases, so
                 // the plain datagram is exactly header plus payload.
+                binding_bytes: 0,
                 packet_bytes: header_bytes + payload_bytes,
                 is_audio: false,
                 is_padding: false,
@@ -431,6 +434,7 @@ mod prefix_wire_source_oracle {
                         payload_bytes,
                         // The pinned Go source has no RTP padding in these cases, so
                         // the plain datagram is exactly header plus payload.
+                        binding_bytes: 0,
                         packet_bytes: header_bytes + payload_bytes,
                         is_audio: false,
                         is_padding: false,

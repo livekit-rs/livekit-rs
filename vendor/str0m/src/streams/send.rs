@@ -1449,11 +1449,20 @@ impl StreamTx {
             }
         }
 
+        // DownTrack charges MarshalSize before the transport adds
+        // BUNDLE identifiers. Retain the full header for wire accounting.
+        let ev = &header.ext_vals;
+        let charged = if ev.mid.is_some() || ev.rid.is_some() || ev.rid_repair.is_some() {
+            let base = 12 + 4 * header.csrc_count;
+            base + exts.unbound_block_len(&buf[base..header_len], ev)
+        } else {
+            header_len
+        };
         // Count complete RTP packets, including same-SSRC retransmissions and
         // padding after startup, but not separate RTX or retired subscriptions.
         if !retired && header.ssrc == self.ssrc && self.rr_rtt.has_primary() {
             self.sr_packets = self.sr_packets.wrapping_add(1);
-            self.sr_octets = self.sr_octets.wrapping_add((header_len + body_len) as u32);
+            self.sr_octets = self.sr_octets.wrapping_add((charged + body_len) as u32);
         }
 
         // The budget is fed and drained with the byte counts Go attributes to the send: header plus payload for
@@ -1461,15 +1470,6 @@ impl StreamTx {
         // was written. Padding and probe packets never touch it.
         if !retired && !is_padding && !is_probe && probe_original.is_none() {
             if let Some(budget) = &mut self.rtx_budget {
-                // DownTrack charges MarshalSize before the transport adds
-                // BUNDLE identifiers. Keep wire receipts and SR octets intact.
-                let ev = &header.ext_vals;
-                let charged = if ev.mid.is_some() || ev.rid.is_some() || ev.rid_repair.is_some() {
-                    let base = 12 + 4 * header.csrc_count;
-                    base + exts.unbound_block_len(&buf[base..header_len], ev)
-                } else {
-                    header_len
-                };
                 let sent = charged + body_len;
                 match kind {
                     // Go writeBlankFrameRTP updates RTP statistics but bypasses
@@ -1523,6 +1523,7 @@ impl StreamTx {
 
         let is_padding = is_padding || header.has_padding;
         Some(PacketReceipt {
+            binding_bytes: header_len - charged,
             retired,
             header,
             seq_no,
@@ -3425,7 +3426,8 @@ mod test {
         let report = stream.debug_sender_report(now).unwrap();
         assert_eq!(report.ssrc, 42.into());
         assert_eq!(report.sender_packet_count, 1);
-        assert_eq!(report.sender_octet_count as usize, buf.len());
+        assert_eq!(media.binding_bytes, 4); // one-byte MID header plus "vid"
+        assert_eq!(report.sender_octet_count as usize + 4, buf.len());
         assert_eq!(
             stream.debug_sender_report(now + Duration::from_secs(1)),
             Some(report)

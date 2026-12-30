@@ -2376,6 +2376,7 @@ impl Session {
         };
 
         let PacketReceipt {
+            binding_bytes,
             retired,
             header,
             seq_no,
@@ -2469,6 +2470,7 @@ impl Session {
             header_bytes: header.header_len,
             payload_bytes: pion_payload_size,
             packet_bytes: plain_size,
+            binding_bytes,
             is_audio: media.kind() == crate::media::MediaKind::Audio,
             is_padding,
             is_rtx: is_retransmission,
@@ -2483,13 +2485,13 @@ impl Session {
         if self.remote_feedback_enabled && !retired && !sent.is_dropped_slot() {
             stream.observe_remote_output(
                 *seq_no,
-                plain_size,
+                sent.pacer_bytes(),
                 primary,
                 is_padding,
                 sent_at,
             );
             if replay {
-                stream.mark_probe_rtx(plain_size);
+                stream.mark_probe_rtx(sent.pacer_bytes());
             }
         }
         if independent_padding && let Some(batch) = self.remote_padding.replay.as_mut() {
@@ -2639,6 +2641,7 @@ impl Session {
                     header_bytes: header.header_len,
                     payload_bytes: payload_size,
                     packet_bytes: wire.len(),
+                    binding_bytes: 0,
                     is_audio: false,
                     is_padding: false,
                     is_rtx: false,
@@ -3144,6 +3147,7 @@ impl Session {
 }
 
 pub struct PacketReceipt {
+    pub(crate) binding_bytes: usize,
     pub(crate) retired: bool,
     pub header: RtpHeader,
     pub seq_no: SeqNo,

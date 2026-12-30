@@ -3707,6 +3707,7 @@ fn send_side_sent(at: Instant, sequence: u16) -> str0m::SendSideFeedback {
         ssrc: SEND_SIDE_SSRC,
         header_bytes: 20,
         payload_bytes: 1_180,
+        binding_bytes: 0,
         packet_bytes: 1_200,
         is_audio: false,
         is_padding: false,
@@ -10016,6 +10017,7 @@ fn pion_feedback_owner_generation_is_retired_on_transport_failure() {
         payload_bytes: 100,
         // The interceptor path sizes an ack from header plus payload; the
         // padding fields only matter to the native send-side owner.
+        binding_bytes: 0,
         packet_bytes: 120,
         is_audio: false,
         is_padding: false,
@@ -10117,6 +10119,7 @@ fn actual_source_owner_dispatches_prefix_before_later_admitted_error() {
                     ssrc: step["ssrc"].as_u64().unwrap() as u32,
                     header_bytes,
                     payload_bytes,
+                    binding_bytes: 0,
                     packet_bytes: header_bytes + payload_bytes,
                     is_audio: false,
                     is_padding: false,

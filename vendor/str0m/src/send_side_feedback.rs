@@ -16,9 +16,10 @@ pub struct SendSidePacket {
     /// RTP payload bytes, excluding RTP padding and SRTP authentication bytes.
     pub payload_bytes: usize,
     /// Full plain RTP datagram bytes as handed to SRTP: header + payload +
-    /// RTP padding. This is what an estimator must meter, because it is what
-    /// actually goes onto the network.
+    /// RTP padding.
     pub packet_bytes: usize,
+    /// Additional header bytes for MID/RID binding after pacer accounting.
+    pub binding_bytes: usize,
     /// Audio is tracked by TWCC but is outside the video allocator probe cluster.
     pub is_audio: bool,
     /// Whether this datagram is padding (blank padding or probe padding).
@@ -33,6 +34,11 @@ pub struct SendSidePacket {
     pub transport_sequence: Option<u16>,
 }
 impl SendSidePacket {
+    /// LiveKit pacer size, including padding and transport timing extensions.
+    pub fn pacer_bytes(&self) -> usize {
+        self.packet_bytes.saturating_sub(self.binding_bytes)
+    }
+
     /// RtpWrite::padding_only occupies a dropped sequence slot with exactly
     /// one padding octet. Generated probe padding uses larger payloads.
     pub fn is_dropped_slot(&self) -> bool {

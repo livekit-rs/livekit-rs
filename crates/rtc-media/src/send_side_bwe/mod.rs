@@ -8,7 +8,7 @@
 //! `pkg/sfu/bwe/sendsidebwe/send_side_bwe.go` (the facade, which embeds
 //! `bwe.NullBWE` and a `*congestionDetector`),
 //! `pkg/sfu/pacer/probe_observer.go` (cluster byte accounting) and
-//! `pkg/sfu/pacer/base.go:113` (the metering rule for both). This module owns
+//! `pkg/sfu/pacer/base.go:165` (the metering rule for both). This module owns
 //! all three behind one serialized input stream, because the Rust transport has
 //! a single owner of `Rtc`:
 //!
@@ -24,9 +24,9 @@
 //!   (`RecordPacketSendAndGetSequenceNumber` returns it to the pacer, which
 //!   stamps it). str0m owns the extension value, so this port feeds the actual
 //!   stamped value in and only reconstructs the extended counter. The metered
-//!   size is `packet_bytes`, the plain RTP datagram including RTP padding,
+//!   size includes RTP padding and excludes transport-added MID/RID binding,
 //!   because that is `p.HeaderSize + len(p.Payload) + p.Header.PaddingSize`
-//!   (`pacer/base.go:113`), not the payload-only size the Pion interceptor uses.
+//!   (`pacer/base.go:165`), not the payload-only size the Pion interceptor uses.
 //! * Upstream records the estimator packet only when the media negotiated the
 //!   transport-wide extension (`p.TransportWideExtID != 0 && b.bwe != nil`) but
 //!   always gives the packet to the probe observer
@@ -637,7 +637,7 @@ impl SendSideBwe {
             self.stamped_cluster_id
         };
         let completed = self.observer.record(
-            i64::try_from(packet.packet_bytes).unwrap_or(i64::MAX),
+            i64::try_from(packet.pacer_bytes()).unwrap_or(i64::MAX),
             packet.is_rtx,
             stamp,
             is_probe,
@@ -664,7 +664,7 @@ impl SendSideBwe {
                     .uncharged_padding_bytes
                     .wrapping_add(u64::try_from(packet.packet_bytes).unwrap_or(u64::MAX));
             } else {
-                let bytes = i64::try_from(packet.packet_bytes).unwrap_or(i64::MAX);
+                let bytes = i64::try_from(packet.pacer_bytes()).unwrap_or(i64::MAX);
                 self.prober.probes_sent(bytes);
                 self.stats.probe_bucket_bytes = self
                     .stats
@@ -679,7 +679,7 @@ impl SendSideBwe {
             let sequence = packet.transport_sequence.ok_or(InputError::MissingTwcc)?;
             self.detector.packet_tracker_mut().record_packet_send(
                 packet.at,
-                packet.packet_bytes,
+                packet.pacer_bytes(),
                 packet.is_rtx,
                 stamp,
                 is_probe,
@@ -1101,6 +1101,7 @@ mod tests {
             ssrc,
             header_bytes: 20,
             payload_bytes: packet_bytes.saturating_sub(20),
+            binding_bytes: 0,
             packet_bytes,
             is_audio: false,
             is_padding: false,
@@ -1179,6 +1180,7 @@ mod tests {
             ssrc: 500,
             header_bytes: 12,
             payload_bytes: 800,
+            binding_bytes: 0,
             packet_bytes: 812,
             is_audio: false,
             is_padding: true,
@@ -1204,8 +1206,13 @@ mod tests {
         assert_eq!(bwe.observer.pci.result.packets_probe, 1);
 
         // A negotiated send is metered into the tracker as well.
-        bwe.handle(sent(now + Duration::from_millis(1), 600, 9, 1_200))
-            .unwrap();
+        let SendSideFeedback::Sent(mut bound) = sent(now + Duration::from_millis(1), 600, 9, 1_208)
+        else { unreachable!() };
+        bound.header_bytes = 28;
+        bound.payload_bytes = 1_180;
+        bound.binding_bytes = 8;
+        assert_eq!(bound.packet_bytes, 1_208);
+        bwe.handle(SendSideFeedback::Sent(bound)).unwrap();
         let stats = bwe.stats();
         assert_eq!((stats.tracked_packets, stats.untracked_packets), (1, 1));
         assert_eq!(bwe.observer.pci.result.bytes_non_probe_primary, 1_200);
@@ -1222,6 +1229,7 @@ mod tests {
                 ssrc: 1,
                 header_bytes: 20,
                 payload_bytes: 100,
+                binding_bytes: 0,
                 packet_bytes: 120,
                 is_audio: false,
                 is_padding: false,
@@ -1352,6 +1360,7 @@ mod tests {
                 ssrc: 7,
                 header_bytes: 20,
                 payload_bytes: 1_480,
+                binding_bytes: 0,
                 packet_bytes: 1_500,
                 is_audio: false,
                 is_padding: true,
