@@ -288,6 +288,7 @@ pub(crate) struct DownTrack {
     // Input picture IDs are extended by the depacketizer and scoped to one source.
     vp8_source_ssrc: Option<u32>,
     vp8_restart_pending: bool,
+    vp8_rebased: bool,
     vp8_dd: Vp8DdHistory,
     vp8_frame_wrap: Vp8PictureHistory,
     vp8_previous_picture: Option<u64>,
@@ -412,6 +413,7 @@ impl DownTrack {
             vp8_ids: Vp8Counters::default(),
             vp8_source_ssrc: None,
             vp8_restart_pending: false,
+            vp8_rebased: false,
             vp8_dd: Default::default(),
             vp8_frame_wrap: Default::default(),
             vp8_previous_picture: None,
@@ -1311,7 +1313,10 @@ impl DownTrack {
         if self.current != before {
             self.one_dd.temporal = frame.layer_index;
         }
-        if self.current != before || self.resync {
+        if switched || self.current != before {
+            self.vp8_rebased = false;
+        }
+        if self.current != before || (self.resync && !self.vp8_rebased) {
             // A mapped RTP clock can commit before the descriptor is rewritten.
             // Keep the codec switch pending until we actually translate its IDs.
             self.vp8_restart_pending = true;
@@ -1328,6 +1333,22 @@ impl DownTrack {
         if selected || vp8_gap_exempt(&mut self.vp8_exempt, id, source_gap) {
             return verdict;
         }
+        // Go calls UpdateOffsets before temporal filtering. RTP resync
+        // can stay pending across several drops, but the codec offsets
+        // must remain anchored to the first packet of the new source.
+        if self.vp8_restart_pending && let Some(input) = input {
+            let first = input.bounds.map_or(0xf0, |b| b.0);
+            let hint = input.hint;
+            let ids = &mut self.vp8_ids;
+            if ids.picture.last.is_none() {
+                ids.temporal = hint.temporal.is_some() && first & 0x20 != 0;
+            }
+            ids.picture.start_source(hint.picture_id.filter(|_| first & 0x80 != 0));
+            ids.base.start_source(hint.tl0.filter(|_| first & 0x40 != 0).map(u16::from));
+            ids.key.start_source(hint.key_index.filter(|_| first & 0x10 != 0).map(u16::from));
+            self.vp8_restart_pending = false;
+            self.vp8_rebased = true;
+        }
         // VP8.UpdateAndGet advances the unwrap state before temporal filtering.
         // A rejected picture can set the width for the next admitted picture.
         if !self.vp8_ids.picture.used && self.vp8_ids.picture.last.is_some()
@@ -1343,6 +1364,7 @@ impl DownTrack {
     }
 
     pub(crate) fn start_vp8_dd(&mut self, ssrc: u32) {
+        self.vp8_rebased = false;
         self.vp8_source_ssrc = Some(ssrc);
         if self.vp8_ids.picture.used {
             self.reset_vp8_dd();
@@ -1512,7 +1534,8 @@ impl DownTrack {
         bounds: Option<(u8, u8, u16)>,
         wire: Option<str0m::media::Vp8WirePicture>,
     ) -> str0m::media::Vp8Forwarding {
-        let restart = std::mem::take(&mut self.vp8_restart_pending) || self.resync;
+        let rebased = std::mem::take(&mut self.vp8_rebased);
+        let restart = std::mem::take(&mut self.vp8_restart_pending) || (self.resync && !rebased);
         let ids = &mut self.vp8_ids;
         let (first, last, implicit) = bounds.unwrap_or((0xf0, 0xf0, 0));
         if ids.picture.last.is_none() {
@@ -2453,6 +2476,48 @@ mod tests {
             assert_eq!(down.vp8_frame_forwarding(first, Some(bounds)), first);
             down.vp8_restart_pending = true;
             assert_eq!(down.vp8_forwarding(hint(70, 8, 5)), expected);
+        }
+    }
+
+    #[test]
+    fn vp8_ssrc_restart_filters_before_the_first_base_frame() {
+        use str0m::media::Vp8Forwarding;
+        let now = Instant::now();
+        let mut down = video(now);
+        down.current = 0;
+        down.target = 0;
+        down.vp8_source_ssrc = Some(1);
+        let hint = |id, base, key, tid| Vp8Forwarding {
+            picture_id: Some(id),
+            tl0: Some(base),
+            key_index: Some(key),
+            temporal: Some((tid, false)),
+            ..Default::default()
+        };
+        down.vp8_forwarding(hint(10, 254, 30, 0));
+        down.resync = false;
+        for (id, tid) in [(70, 2), (71, 1), (73, 0)] {
+            let frame = str0m::format::Vp8CodecExtra {
+                picture_id: Some(id),
+                tl0_picture_id: None,
+                layer_index: tid,
+                sync: false,
+                discardable: tid != 0,
+                is_keyframe: false,
+            };
+            let input = if tid == 0 { hint(73, 9, 6, tid) } else { hint(id as u16, 8, 5, tid) };
+            let verdict = down.on_vp8_frame_with_bounds(
+                0, frame, None, Some(Vp8FrameInput { hint: input, bounds: None, wire: None }),
+                Some(2), id == 73, 0, now,
+            );
+            if tid != 0 {
+                assert_eq!(verdict, Forward::Drop);
+            } else {
+                assert_ne!(verdict, Forward::Drop);
+                let out = down.vp8_forwarding(input);
+                // Two rejected pictures collapse, the missing picture 72 does not.
+                assert_eq!((out.picture_id, out.tl0, out.key_index), (Some(12), Some(0), Some(0)));
+            }
         }
     }
 
