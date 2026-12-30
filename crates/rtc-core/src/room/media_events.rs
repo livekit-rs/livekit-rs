@@ -242,13 +242,17 @@ impl Room {
                     self.release_unknown_codec(&participant, &track_sid, &mime_type, now);
                     return;
                 }
-                // Only an SDP receiver waiting for its codec can publish without RID metadata.
+                // Audio has no RID snapshot. Its authenticated first packet identifies the
+                // receiver before frame assembly. Video without layers still requires SDP.
                 let receiver_layers = receiver_layers.or_else(|| {
-                    (kind == TrackKind::Video
-                        && p.deferred_publications.iter().any(|d| {
-                            d.info.sid == track_sid && d.sdp_receiver && d.needs_rtp
-                        }))
-                    .then(Vec::new)
+                    p.deferred_publications
+                        .iter()
+                        .any(|d| {
+                            d.info.sid == track_sid
+                                && d.needs_rtp
+                                && (kind == TrackKind::Audio || d.sdp_receiver)
+                        })
+                        .then(Vec::new)
                 });
                 if let Some(layers) = receiver_layers {
                     let deferred = self.participants.get_mut(&participant).and_then(|p| {
@@ -292,7 +296,7 @@ impl Room {
                         return;
                     }
                 } else if !p.info.tracks.iter().any(|t| t.sid == track_sid) {
-                    // No-RID/audio registration retains its existing visibility boundary.
+                    // No-RID video registration retains its existing visibility boundary.
                     return;
                 }
                 self.publication_observed(&participant, &track_sid, now);

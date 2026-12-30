@@ -1765,3 +1765,45 @@ fn denied_replacement_cannot_bind_late_media_to_another_microphone() {
     assert!(!p.is_released_cid("cid"));
     assert!(p.is_released_cid("screen-opus"));
 }
+
+#[test]
+fn pending_audio_publishes_on_authenticated_rtp_before_frame_assembly() {
+    use crate::media_api::PublicationRegistration::Pending;
+    let (mut room, now, alice, transport) = setup();
+    connected(&mut room, &alice.sid, transport, now);
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(audio(&alice.sid, transport, Pending, vec![])),
+        now,
+    );
+    let track = room.participants[&alice.sid].deferred_publications[0]
+        .info
+        .sid
+        .clone();
+    let registration = |transport| MediaEvent::PublicationRtpRegistered {
+        participant: alice.sid.clone(),
+        transport,
+        track_sid: track.clone(),
+        mime_type: "audio/red".into(),
+        payload_type: 63,
+        receiver_layers: None,
+    };
+    room.handle_media_event(registration(TransportId::next()), now);
+    assert!(publication_tracks(&room.take_effects()).is_empty());
+    room.handle_media_event(registration(transport), now);
+    let published = publication_tracks(&room.take_effects());
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].mime_type, "audio/red");
+    assert_eq!(published[0].codecs[0].mime_type, "audio/red");
+    assert!(!room.publication_monitors[&(alice.sid.clone(), track.clone())]
+        .timed_out(now + Duration::from_secs(31)));
+    room.handle_media_event(
+        MediaEvent::TrackMediaStarted {
+            track_sid: track,
+            mime_type: "audio/opus".into(),
+            layers: vec![],
+        },
+        now,
+    );
+    assert!(publication_tracks(&room.take_effects()).is_empty());
+    assert_eq!(room.participants[&alice.sid].info.tracks[0].mime_type, "audio/red");
+}

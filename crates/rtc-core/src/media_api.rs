@@ -388,7 +388,7 @@ pub enum MediaEvent {
         mime_type: String,
         payload_type: u8,
         /// Immutable receiver metadata at first authenticated RID RTP, before
-        /// frame assembly. None preserves the existing no-RID/audio boundary.
+        /// frame assembly. None denotes audio or video without a RID snapshot.
         receiver_layers: Option<Vec<VideoLayer>>,
     },
 
