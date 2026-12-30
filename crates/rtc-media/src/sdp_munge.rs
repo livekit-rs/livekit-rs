@@ -1015,6 +1015,32 @@ pub(crate) fn offered_codec_names(section: &str) -> Option<Vec<&str>> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OpusFec {
+    pub ingress: bool,
+    pub sender: bool,
+}
+
+/// Preserve the publisher's fmtp before local codec normalization. Go's
+/// WebRTCReceiver uses a substring, while DownTrack checks a whole parameter.
+pub(crate) fn opus_fec(section: &str) -> OpusFec {
+    let names = payload_names(section);
+    let Some(pt) = section.lines().next().unwrap_or_default()
+        .split_whitespace().skip(3).find(|pt| {
+            pt.parse::<u8>().ok().and_then(|n| names[n as usize])
+                .is_some_and(|name| name.eq_ignore_ascii_case("opus"))
+        }) else {
+        return OpusFec::default();
+    };
+    let fmtp = fmtp_for(section, pt).1.unwrap_or_default().to_ascii_lowercase();
+    OpusFec {
+        ingress: fmtp.contains("useinbandfec=1"),
+        sender: fmtp.split(';').any(|param| {
+            param.split_once('=').is_some_and(|(k, v)| k.trim() == "useinbandfec" && v.trim() == "1")
+        }),
+    }
+}
+
 /// Go setCodecPreferencesOpusRedForPublisher reads the first Opus PT in
 /// m-line order and searches the RED fmtp text for its decimal spelling.
 /// Other RED chains remain available to the normal codec negotiation.

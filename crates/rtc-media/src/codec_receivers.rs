@@ -512,7 +512,7 @@ impl MediaEngine {
         down.restart_receiver();
         crate::receiver_traffic::flush_receiver_history(&mut self.transports, down);
         down.pub_muted = muted;
-        down.scorer.set_mime(&mime);
+        down.scorer.set_codec(&mime, up.sender_opus_fec);
         // Keep SDP, SSRC, RTP clock continuity and bound lifecycle intact; the
         // new codec must pass its own keyframe gate before any media forwarding.
         down.stop_forwarding();

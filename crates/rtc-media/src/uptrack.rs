@@ -180,6 +180,7 @@ pub(crate) struct UpTrack {
     pub subscribers: Vec<usize>,
     pub audio_level: Option<AudioLevel>,
     pub dynacast: Option<Dynacast>,
+    pub sender_opus_fec: bool,
     pub scorer: Scorer,
     /// Ingress sequence and reception counters per RID.
     pub ingress_packets: Vec<IngressWindow>,
@@ -323,6 +324,7 @@ impl UpTrack {
             subscribers: Vec::new(),
             audio_level: None,
             dynacast: None,
+            sender_opus_fec: false,
             scorer: Scorer::started(&mime, now),
             ingress_packets: Vec::new(),
             stopped_reported: false,

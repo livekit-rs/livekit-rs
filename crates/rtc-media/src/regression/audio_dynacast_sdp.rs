@@ -164,10 +164,26 @@ fn negotiate(
     now: Instant,
     edit: impl FnOnce(&mut str0m::change::SdpApi<'_>),
 ) -> Vec<MediaEvent> {
+    negotiate_fec(engine, client, tid, now, true, edit)
+}
+
+fn negotiate_fec(
+    engine: &mut MediaEngine,
+    client: &mut Rtc,
+    tid: TransportId,
+    now: Instant,
+    fec: bool,
+    edit: impl FnOnce(&mut str0m::change::SdpApi<'_>),
+) -> Vec<MediaEvent> {
     let mut change = client.sdp_api();
     edit(&mut change);
     let (offer, pending) = change.apply().unwrap();
-    engine.on_remote_description(tid, SdpType::Offer, offer.to_sdp_string(), 1, now);
+    let mut sdp = offer.to_sdp_string();
+    if !fec {
+        assert!(sdp.contains("useinbandfec=1"));
+        sdp = sdp.replace("useinbandfec=1", "useinbandfec=0");
+    }
+    engine.on_remote_description(tid, SdpType::Offer, sdp, 1, now);
     let mut events = Vec::new();
     engine.drain_events(&mut events);
     let answer = events
@@ -219,6 +235,10 @@ struct SdpAudioPublish {
 
 impl SdpAudioPublish {
     fn new(primary: &'static str) -> Self {
+        Self::with_fec(primary, true)
+    }
+
+    fn with_fec(primary: &'static str, fec: bool) -> Self {
         let start = Instant::now();
         let mut engine = sdp_engine(start);
         engine.out = Box::new(RoutedPacketQueue::default());
@@ -231,7 +251,7 @@ impl SdpAudioPublish {
             start,
         );
         let mut client = dual_codec_client(start);
-        let events = negotiate(&mut engine, &mut client, tid, start, |change| {
+        let events = negotiate_fec(&mut engine, &mut client, tid, start, fec, |change| {
             change.add_media(
                 MediaKind::Audio,
                 Direction::SendOnly,
@@ -567,8 +587,8 @@ fn mismatched_sender_allows_declared_backup_but_never_translates_encrypted_red()
 
 #[test]
 fn translated_red_to_opus_binds_without_requesting_a_new_publisher_codec() {
-    for role in [PcRole::Single, PcRole::Subscriber] {
-        let mut p = SdpAudioPublish::new(RED);
+    for (role, fec) in [(PcRole::Single, true), (PcRole::Subscriber, true), (PcRole::Single, false)] {
+        let mut p = SdpAudioPublish::with_fec(RED, fec);
         let tid = transport(&mut p.engine, role, p.start);
         let mut client = Rtc::builder()
             .set_crypto_provider(rtc_crypto::provider().into())
@@ -596,10 +616,23 @@ fn translated_red_to_opus_binds_without_requesting_a_new_publisher_codec() {
             let di = p.engine.down_by_key[&(subscriber.into(), SDP_SID.into())];
             let down = p.engine.downs.get_mut(di).unwrap();
             let mut reference = crate::quality::Scorer::new(mime);
+            reference.set_codec(mime, fec);
             for scorer in [&mut reference, &mut down.scorer] {
                 scorer.add_sample(1000, Some(0.05), p.start);
             }
             assert_eq!(down.scorer.update(p.start), reference.update(p.start), "{role:?} {mime}");
         }
+    }
+}
+
+#[test]
+fn publisher_opus_fec_controls_loss_penalty_but_inbound_red_is_always_protected() {
+    for (mime, fec, weight) in [(OPUS, false, 8.0), (OPUS, true, 8.0 / 1.5), (RED, false, 4.0 / 1.5)] {
+        let mut p = SdpAudioPublish::with_fec(mime, fec);
+        let ui = p.engine.up_by_sid[&TrackSid::from(SDP_SID)];
+        let up = p.engine.ups.get_mut(ui).unwrap();
+        up.observe_ingress(None, 1000, 950, 0);
+        let score = up.update_ingress_quality(p.start + Duration::from_secs(5));
+        assert!((score - (100.0 - 0.8 * 5.0 * weight)).abs() < 0.001, "{mime} {fec} {score}");
     }
 }

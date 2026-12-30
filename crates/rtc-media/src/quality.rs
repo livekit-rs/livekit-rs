@@ -19,14 +19,14 @@ const DISTANCE_WEIGHT: f64 = 35.0;
 const LOST_SCORE: f64 = 20.0;
 const POOR_SCORE: f64 = 40.0;
 
-/// Packet-loss weight by codec (connectionstats.go:405-430). Opus/RED with FEC
-/// (our opus fmtp always carries `useinbandfec=1`) is divided by 1.5.
-pub(crate) fn loss_weight(mime: &str) -> f64 {
+/// Packet-loss weight by codec (connectionstats.go:405-430).
+fn loss_weight(mime: &str, fec: bool) -> f64 {
+    let divisor = if fec { 1.5 } else { 1.0 };
     let m = mime.to_ascii_lowercase();
     if m == "audio/opus" {
-        8.0 / 1.5
+        8.0 / divisor
     } else if m == "audio/red" {
-        4.0 / 1.5
+        4.0 / divisor
     } else if m.starts_with("video/") {
         10.0
     } else {
@@ -167,7 +167,7 @@ impl Scorer {
 
     pub(crate) fn new(mime: &str) -> Self {
         Self {
-            weight: loss_weight(mime),
+            weight: loss_weight(mime, true),
             rates: Box::new([0; 250]),
             readings: 0,
             mode: 0,
@@ -192,7 +192,11 @@ impl Scorer {
     }
 
     pub(crate) fn set_mime(&mut self, mime: &str) {
-        self.weight = loss_weight(mime);
+        self.set_codec(mime, true);
+    }
+
+    pub(crate) fn set_codec(&mut self, mime: &str, fec: bool) {
+        self.weight = loss_weight(mime, fec);
     }
 
     /// One stats sample: `packets` new packets, `loss` fraction (0..=1) if a report

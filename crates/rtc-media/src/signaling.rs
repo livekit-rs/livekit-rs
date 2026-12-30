@@ -40,7 +40,10 @@ fn configure_audio_sender(t: &Transport, mid: Mid, d: &mut DownTrack, up: &UpTra
     if source_red || up.mime.eq_ignore_ascii_case("audio/opus") {
         // Pass-through of an existing chain is independent of synthesis.
         let red = wrap || (accepts_red && source_red);
-        d.scorer.set_mime(if red { "audio/red" } else { "audio/opus" });
+        d.scorer.set_codec(
+            if red { "audio/red" } else { "audio/opus" },
+            up.sender_opus_fec,
+        );
     }
     wrap
 }
@@ -797,6 +800,11 @@ impl MediaEngine {
                     });
                     t.publisher_codec_preferences.entry(s.mid).or_insert(preferred_mime);
                     let info = RemoteInfo {
+                        opus_fec: if sdp_munge::section_kind(s.raw) == Some("audio") {
+                            sdp_munge::opus_fec(s.raw)
+                        } else {
+                            Default::default()
+                        },
                         primary_ssrcs: s.primary_ssrcs.clone(),
                         msid_track_id,
                         preferred_mime,
@@ -2080,6 +2088,7 @@ impl MediaEngine {
             return;
         }
         let info = RemoteInfo {
+            opus_fec: Default::default(),
             preferred_mime: None,
             primary_ssrcs: None,
             msid_track_id: m.track_id().to_string(),
@@ -2182,6 +2191,7 @@ impl MediaEngine {
         // (`participant.go:2405-2415`, `fromSdp = true` for every audio track). The receiver order is
         // the payload order the publisher offered, except where LiveKit promoted the chain type onto
         // it using the pending track, including a synthesized WHIP track.
+        let opus_fec = t.remote_info.get(&mid).map(|i| i.opus_fec).unwrap_or_default();
         let mime = match t.audio_receiver_codec(mid) {
             Some(identity) => identity,
             None => mime_of_media(&t.rtc, m),
@@ -2290,6 +2300,12 @@ impl MediaEngine {
             .entry(track_sid.clone())
             .or_default()
             .bind(&mime, ui);
+        if kind == TrackKind::Audio && let Some(up) = self.ups.get_mut(ui) {
+            // Go always treats inbound RED as protected. Outbound RED uses
+            // the associated upstream Opus parameters, even for pass-through.
+            up.sender_opus_fec = opus_fec.sender;
+            up.scorer.set_codec(&mime, mime.eq_ignore_ascii_case("audio/red") || opus_fec.ingress);
+        }
         self.up_by_mid.insert((tid, mid), ui);
         // A negotiated backup-only subscriber already holds codec demand.
         // Move it to the receiver on bind, before the first packet. Waiting

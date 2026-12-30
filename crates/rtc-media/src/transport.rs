@@ -68,6 +68,7 @@ pub(crate) struct ChannelEntry {
 /// Remote media info captured from the client's offer.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RemoteInfo {
+    pub opus_fec: crate::sdp_munge::OpusFec,
     pub msid_track_id: String,
     pub rids: Vec<String>,
     /// Negotiated codec preference shared by the answer and published track.
