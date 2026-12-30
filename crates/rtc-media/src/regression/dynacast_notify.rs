@@ -548,6 +548,50 @@ fn undeclared_first_codec_does_not_consume_receiver_start() {
 }
 
 #[test]
+fn alternate_codec_quality_keeps_separate_loss_windows_before_switch() {
+    let start = Instant::now();
+    let (mut engine, tracks) = fixture_with_demand(2, Duration::ZERO, start, false);
+    let sid = TrackSid::from(SID);
+    let backup = tracks[1].0;
+    let mut sample = |seconds, expected, received| {
+        engine
+            .ups
+            .get_mut(backup)
+            .unwrap()
+            .observe_ingress(None, expected, received, 0);
+        engine.emit_quality(start + Duration::from_secs(seconds));
+        let Some(MediaEvent::Quality(samples)) = engine.events.pop() else {
+            panic!("expected receiver quality");
+        };
+        let mut published = samples.iter().filter(|s| {
+            matches!(
+                &s.track, rtc_core::media_api::QualityTrack::Published(id) if id == &sid
+            )
+        });
+        let score = published.next().unwrap().score;
+        assert!(published.next().is_none());
+        (engine.ups.get(backup).unwrap().scorer.score(), score)
+    };
+    let (loss, primary) = sample(5, 1000, 955);
+    assert!((loss - 64.0).abs() < 0.001);
+    assert_eq!(primary, crate::quality::mos(100.0));
+    let (recovering, primary) = sample(10, 2000, 1955);
+    assert!(recovering > loss && recovering < 100.0);
+    assert_eq!(primary, crate::quality::mos(100.0));
+
+    engine.up_by_sid.insert(sid, backup);
+    engine.emit_quality(start + Duration::from_secs(15));
+    let Some(MediaEvent::Quality(samples)) = engine.events.pop() else {
+        panic!("expected switched receiver quality");
+    };
+    let published = samples
+        .iter()
+        .find(|s| matches!(&s.track, rtc_core::media_api::QualityTrack::Published(_)))
+        .unwrap();
+    assert_eq!(published.score, crate::quality::mos(recovering));
+}
+
+#[test]
 fn codec_regression_wakes_backup_to_high_then_decays_forced() {
     let now = Instant::now();
     let sid = TrackSid::from(SID);

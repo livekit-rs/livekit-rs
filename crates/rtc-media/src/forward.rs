@@ -3820,10 +3820,13 @@ impl MediaEngine {
             ..
         } = self;
         for (ui, u) in ups.iter_mut() {
+            // Each Go WebRTCReceiver runs ConnectionStats independently.
+            // Keep alternate codecs' packet baselines and smoothing current,
+            // but expose only MediaTrack.ActiveReceiver to the room.
+            let s = u.update_ingress_quality(now);
             if up_by_sid.get(&u.sid) != Some(&ui) {
                 continue;
             }
-            let s = u.update_ingress_quality(now);
             record(&u.publisher, QualityTrack::Published(u.sid.clone()), s);
         }
         for (_, d) in downs.iter_mut() {
