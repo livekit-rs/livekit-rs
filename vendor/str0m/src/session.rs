@@ -3058,6 +3058,9 @@ impl Session {
         if !self.streams.remove_stream_rx(ssrc) {
             return false;
         }
+        if self.pending_packet.as_ref().is_some_and(|p| p.header.ssrc == ssrc) {
+            self.pending_packet = None;
+        }
         if let Some(source) = source {
             self.pending_media_packets.retain(|packet| packet.source_id != source);
         }
@@ -3068,6 +3071,9 @@ impl Session {
     pub fn remove_media(&mut self, mid: Mid) {
         self.discard_receiver_feedback(mid);
         for stream in self.streams.streams_rx_by_mid(mid) {
+            if self.pending_packet.as_ref().is_some_and(|p| p.header.ssrc == stream.ssrc()) {
+                self.pending_packet = None;
+            }
             self.fec.retire_receiver(stream.ssrc());
         }
         for (ssrc, _) in self.streams.ssrcs_tx(mid) {
@@ -4214,6 +4220,7 @@ mod tests {
         let key = KeyingMaterial::new(&material);
         let mut tx = SrtpContext::new(crypto, profile, &key, true);
         let mut session = Session::new(&RtcConfig::default());
+        session.rtp_mode = true;
         session.video_packet_events = true;
         session.all_video_packet_events = true;
         session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
@@ -4242,6 +4249,11 @@ mod tests {
             assert_eq!(session.pending_media_packets.len(), expected, "packet {sn}");
             session.pending_media_packets.clear();
         }
+        assert_eq!(*session.pending_packet.as_ref().unwrap().header.ssrc, 102);
+        assert!(session.remove_stream_rx(101.into()));
+        assert!(session.pending_packet.is_some());
+        session.remove_media(mid);
+        assert!(session.pending_packet.is_none());
     }
 
     #[test]
@@ -5207,6 +5219,53 @@ mod tests {
         // The late fill was consumed in the previous window. It cannot
         // offset the new hole at 103.
         assert_eq!(receive(3, 104), [(128, 1)]);
+    }
+
+    #[test]
+    fn rebind_discards_old_pause_deadlines_and_queued_transitions() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        session.streams.publisher_nack = true;
+        let mid = Mid::from("v");
+        let stream = session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+        stream.set_pause_threshold(Duration::from_secs(1));
+        for timeout in [false, true] {
+            let stream = session.streams.stream_rx(&101.into()).unwrap();
+            stream.ensure_media_register(false);
+            stream.update_register(
+                now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, 1.into(),
+            );
+            assert!(!stream.poll_paused().unwrap().paused);
+            if timeout {
+                stream.handle_timeout(now + Duration::from_secs(1));
+            }
+            session.restart_receive_traffic(mid);
+            let stream = session.streams.stream_rx(&101.into()).unwrap();
+            assert!(stream.paused_at().is_none());
+            assert!(stream.poll_paused().is_none());
+        }
+    }
+
+    #[test]
+    fn outer_rtx_does_not_start_or_extend_publisher_pause_timer() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        session.streams.publisher_nack = true;
+        let stream = session.streams.expect_stream_rx(
+            101.into(), Some(201.into()), MidRid("v".into(), None), false,
+        );
+        stream.set_pause_threshold(Duration::from_secs(1));
+        let clock = crate::rtp_::Frequency::NINETY_KHZ;
+        let header = RtpHeader { ssrc: 201.into(), ..Default::default() };
+        stream.ensure_media_register(true);
+        stream.update_register(now, &header, clock, true, 1.into());
+        assert!(stream.poll_paused().is_none());
+        stream.ensure_media_register(false);
+        stream.update_register(now, &RtpHeader::default(), clock, false, 1.into());
+        assert!(!stream.poll_paused().unwrap().paused);
+        stream.update_register(now + Duration::from_millis(900), &header, clock, true, 2.into());
+        stream.handle_timeout(now + Duration::from_secs(1));
+        assert!(stream.poll_paused().unwrap().paused);
     }
 
     #[test]

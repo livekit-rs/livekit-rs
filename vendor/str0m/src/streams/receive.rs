@@ -603,6 +603,11 @@ impl StreamRx {
         // A publication can reuse the native stream and SSRC. Until its
         // first media packet, neither queued nor incoming sender reports
         // belong to an initialized receiver clock.
+        // A retained transport must not pause a new publication on the
+        // old receiver's deadline, or deliver its queued transition.
+        self.check_paused_at = None;
+        self.paused = true;
+        self.need_paused_event = false;
         self.sender_info = None;
         self.media_clock_ready = false;
         self.reset_source_recovery();
@@ -1131,12 +1136,16 @@ impl StreamRx {
             self.last_primary_arrival = Some(now);
         }
 
+        // The outer RTX sequence can be acknowledged even for a rejected
+        // repair. Accepted repairs update the primary register separately.
         let was_paused = self.paused;
-        if was_paused {
-            self.paused = false;
-            self.need_paused_event = true;
+        if !is_repair || self.publisher_nack.is_none() {
+            if was_paused {
+                self.paused = false;
+                self.need_paused_event = true;
+            }
+            self.check_paused_at = Some(now + self.pause_threshold);
         }
-        self.check_paused_at = Some(now + self.pause_threshold);
 
         let register = if is_repair
             && let Some(old) = &mut self.previous_repair
