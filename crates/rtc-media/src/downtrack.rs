@@ -720,7 +720,13 @@ impl DownTrack {
         // the next allocation may change that request or retire its PLI.
         // Go BandwidthRequested prices the selector target, not the original
         // opportunistic grant. Keep the last committed price for dry windows.
-        if self.allow_opportunistic_start && self.last_grant.valid() && layer >= self.max_spatial {
+        // A media probe can also overshoot. On a switch back, lower its
+        // retained target without allowing a packet to raise a budgeted cap.
+        if self.last_grant.valid()
+            && layer >= self.max_spatial
+            && (self.allow_opportunistic_start
+                || (self.current != layer && layer < self.last_grant.spatial))
+        {
             self.last_grant.spatial = layer;
         }
         self.overshoot_locked = layer >= self.max_spatial && self.target != layer;
@@ -3192,6 +3198,28 @@ mod tests {
         assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
         assert_eq!((d.current, d.target), (0, 0));
         assert!(!d.wants_keyframe());
+    }
+
+    #[test]
+    fn simulcast_probe_reprices_on_return_to_subscribed_layer() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 1;
+        d.allow_opportunistic_start = false;
+        d.last_grant = crate::allocator::LayerGrant { spatial: 2, temporal: 1 };
+        d.last_requested_bps = 900;
+        d.refresh_target([false, false, true], [true; 3]);
+        assert_eq!(d.on_frame(2, true, now), Forward::Send { resumed: true });
+        assert_eq!(d.on_frame(1, false, now), Forward::Drop);
+        assert_eq!(d.spatial_ceiling(), 2);
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
+        assert_eq!(d.spatial_ceiling(), 1);
+        assert_eq!(d.last_grant.temporal, 1);
+        assert_eq!(d.last_requested_bps, 900);
+        assert_eq!(d.target, 2, "request stays separate until reallocation");
+        assert!(d.refresh_target([false, false, true], [true; 3]));
+        assert_eq!(d.target, 1);
+        assert_eq!(d.on_frame(2, true, now), Forward::Drop);
     }
 
     #[test]
