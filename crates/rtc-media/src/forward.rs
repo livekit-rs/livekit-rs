@@ -2817,7 +2817,7 @@ impl MediaEngine {
         {
             self.on_native_input(tid, event);
         } else {
-            self.on_interceptor_input(tid, event);
+            self.on_interceptor_input(tid, crate::feedback::InterceptorInput::DownTrack(event));
         }
     }
 
@@ -2919,7 +2919,7 @@ impl MediaEngine {
     pub(crate) fn on_interceptor_input(
         &mut self,
         tid: TransportId,
-        event: str0m::SendSideFeedback,
+        event: crate::feedback::InterceptorInput,
     ) {
         let Some(t) = self.transports.get_mut(&tid).filter(|t| !t.failed) else {
             return;

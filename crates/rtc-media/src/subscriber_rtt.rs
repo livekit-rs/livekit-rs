@@ -20,8 +20,16 @@ impl MediaEngine {
             return;
         };
         d.reset_report_source(Some(stream.reset_receiver_report_source()));
-        if let Some(owner) = &mut t.send_side {
-            owner.bind_feedback(mid, *stream.ssrc(), stream.rtx().map(|ssrc| *ssrc));
+        // StreamAllocator.AddTrack installs its feedback listener on video only.
+        if d.is_video() {
+            let primary = *stream.ssrc();
+            let repair = stream.rtx().map(|ssrc| *ssrc);
+            if let Some(owner) = &mut t.send_side {
+                owner.bind_feedback(mid, primary, repair);
+            }
+            if let Some(owner) = &mut t.remote_feedback {
+                owner.bind_interceptor(mid, primary, repair);
+            }
         }
         if d.is_video()
             && let Some(limits) = t.spec.effective_playout_delay(self.cfg.playout_delay)

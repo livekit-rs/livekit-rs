@@ -3671,6 +3671,42 @@ fn native_twcc_queued_report_uses_dispatch_time_but_keeps_packet_departure() {
 }
 
 #[test]
+fn interceptor_twcc_only_reaches_bound_downtracks() {
+    let now = Instant::now();
+    let mut e = engine(now);
+    let cfg = &mut e.cfg.rtc.congestion_control;
+    cfg.use_send_side_bwe = false;
+    cfg.use_send_side_bwe_interceptor = true;
+    let (mut e, tid, di, _, _) = video_bind_with_engine(e, now, false, |_, _| {}, |_, _| {});
+    let mid = e.downs.get(di).unwrap().mid.unwrap();
+    let mut api = e.transports.get_mut(&tid).unwrap().rtc.direct_api();
+    let tx = api.stream_tx_by_mid(mid, None).unwrap();
+    let primary = *tx.ssrc();
+    let repair = tx.rtx().map(|s| *s);
+    let count = |e: &MediaEngine| {
+        e.transports[&tid].remote_feedback.as_ref().unwrap()
+            .interceptor_stats().unwrap().feedback_packets
+    };
+    let report = |ssrc: u32| {
+        let mut packet = send_side_twcc(1, 1000, &[0, 250]);
+        packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        packet
+    };
+    let mut compound = report(0);
+    compound.extend(report(primary));
+    if let Some(ssrc) = repair {
+        compound.extend(report(ssrc));
+    }
+    let before = count(&e);
+    e.on_send_side_input(tid, str0m::SendSideFeedback::Report { at: now, packet: compound.clone() });
+    assert_eq!(count(&e), before + 1 + u64::from(repair.is_some()));
+    e.remove_down(di, now);
+    let retired = count(&e);
+    e.on_send_side_input(tid, str0m::SendSideFeedback::Report { at: now, packet: compound });
+    assert_eq!(count(&e), retired);
+}
+
+#[test]
 fn native_twcc_dispatch_retires_primary_and_repair_with_downtrack() {
     let now = Instant::now();
     let (mut engine, tid, di) = peer_stats_allocation_fixture(now);
@@ -10554,7 +10590,7 @@ fn pion_feedback_owner_generation_is_retired_on_transport_failure() {
         twcc_negotiated: true,
         transport_sequence: Some(1),
     };
-    engine.on_interceptor_input(tid, str0m::SendSideFeedback::Sent(sent));
+    engine.on_send_side_input(tid, str0m::SendSideFeedback::Sent(sent));
     assert_eq!(
         engine.transports[&tid]
             .remote_feedback
@@ -10566,7 +10602,7 @@ fn pion_feedback_owner_generation_is_retired_on_transport_failure() {
         1
     );
     engine.fail_transport(tid, "test");
-    engine.on_interceptor_input(
+    engine.on_send_side_input(
         tid,
         str0m::SendSideFeedback::Sent(str0m::SendSidePacket {
             sequence: 2,
@@ -10668,7 +10704,8 @@ fn actual_source_owner_dispatches_prefix_before_later_admitted_error() {
                     .collect();
                 str0m::SendSideFeedback::Report { at, packet }
             };
-            e.on_interceptor_input(tid, event);
+            // This fixture feeds Pion WriteRTCP directly, outside DownTrack routing.
+            e.on_interceptor_input(tid, crate::feedback::InterceptorInput::DirectPion(event));
             let changes = row["changes"].as_array().unwrap();
             for value in changes {
                 last_callback = Some(value.as_u64().unwrap());

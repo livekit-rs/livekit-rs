@@ -110,7 +110,16 @@ impl Provider {
         self.stats.sent_packets = self.stats.sent_packets.wrapping_add(1);
         Ok(())
     }
+    #[cfg(test)]
     pub fn handle(&mut self, event: SendSideFeedback) -> Result<(Instant, Vec<u64>), InputError> {
+        self.handle_filtered(event, |_| true)
+    }
+
+    pub(super) fn handle_filtered(
+        &mut self,
+        event: SendSideFeedback,
+        accept: impl Fn(&CompoundFeedback) -> bool,
+    ) -> Result<(Instant, Vec<u64>), InputError> {
         match event {
             SendSideFeedback::Sent(s) => {
                 self.sent(s)?;
@@ -124,7 +133,7 @@ impl Provider {
                 let mut changes = Vec::new();
                 // Keep actual prefix emissions even if a later admitted packet
                 // fails history/delta processing. Never roll estimator state back.
-                for feedback in report.feedback {
+                for feedback in report.feedback.into_iter().filter(accept) {
                     self.stats.feedback_packets = self.stats.feedback_packets.wrapping_add(1);
                     let (acks, timing) = match feedback {
                         CompoundFeedback::Twcc(fb) => (

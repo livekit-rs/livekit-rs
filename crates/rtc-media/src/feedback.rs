@@ -16,6 +16,13 @@ mod uniform;
 use uniform::Uniform;
 #[path = "feedback/interceptor.rs"]
 mod interceptor;
+
+pub(crate) enum InterceptorInput {
+    DownTrack(str0m::SendSideFeedback),
+    #[cfg(test)]
+    DirectPion(str0m::SendSideFeedback),
+}
+
 #[derive(Default, Clone, Copy)]
 struct Counts {
     last_send: Option<Instant>,
@@ -181,6 +188,7 @@ pub(crate) struct Feedback {
     mode: FeedbackMode,
     interceptor_last_estimate: u64,
     interceptor: Option<interceptor::Provider>,
+    interceptor_ssrcs: HashMap<u32, Mid>,
     policy: RemoteController,
     allocator: StreamAllocatorConfig,
     committed: i64,
@@ -224,6 +232,7 @@ impl Feedback {
             transport: None,
             mode: config.effective_feedback_mode(),
             interceptor_last_estimate: 1_000_000,
+            interceptor_ssrcs: HashMap::new(),
             interceptor: (config.effective_feedback_mode() == FeedbackMode::InterceptorEstimate)
                 .then(|| interceptor::Provider::new(now)),
             policy: RemoteController::new(config.remote_bwe.clone(), now),
@@ -268,14 +277,30 @@ impl Feedback {
     pub fn interceptor_stats(&self) -> Option<interceptor::InputStats> {
         self.interceptor.as_ref().map(|p| p.stats())
     }
+    pub(crate) fn bind_interceptor(&mut self, mid: Mid, primary: u32, repair: Option<u32>) {
+        if self.interceptor.is_some() {
+            self.interceptor_ssrcs.retain(|_, owner| *owner != mid);
+            for ssrc in [Some(primary), repair].into_iter().flatten().filter(|s| *s != 0) {
+                self.interceptor_ssrcs.insert(ssrc, mid);
+            }
+        }
+    }
+
     pub fn interceptor_input(
         &mut self,
-        event: str0m::SendSideFeedback,
+        input: InterceptorInput,
     ) -> Result<(Instant, Vec<u64>), interceptor::InputError> {
-        self.interceptor
-            .as_mut()
-            .expect("interceptor mode owns provider")
-            .handle(event)
+        let provider = self.interceptor.as_mut().expect("interceptor mode owns provider");
+        match input {
+            // DownTrack.handleRTCP and handleRTCPRTX only post TransportLayerCC
+            // addressed to their own SSRC to StreamAllocator.handleSignalFeedback.
+            InterceptorInput::DownTrack(event) => provider.handle_filtered(event, |feedback| {
+                matches!(feedback, crate::pion_gcc::CompoundFeedback::Twcc(fb)
+                    if self.interceptor_ssrcs.contains_key(&fb.media_ssrc))
+            }),
+            #[cfg(test)]
+            InterceptorInput::DirectPion(event) => provider.handle(event),
+        }
     }
     pub fn close_interceptor(&mut self) {
         if let Some(provider) = &mut self.interceptor {
@@ -358,6 +383,7 @@ impl Feedback {
         if self.active.is_some() {
             self.counts(stats);
         }
+        self.interceptor_ssrcs.retain(|_, owner| *owner != mid);
         self.media_targets.remove(&mid);
         self.video_mids.retain(|m| *m != mid);
         // Keep the tracking SSRC until the receiver drops it from REMB.
