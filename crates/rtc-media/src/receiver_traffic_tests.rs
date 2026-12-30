@@ -179,6 +179,7 @@ fn actual_three_codec_windows_discard_old_backup_delta_and_flush_current_window_
     let mut pts = std::collections::HashMap::<u8, usize>::new();
     let mut wire = Vec::<(usize, Instant, u64)>::new();
     let mut duplicate = false;
+    let mut unique_bytes = 0u64;
     for tick in 0..13000u64 {
         let now = s.start + Duration::from_millis(tick);
         s.peer.handle_input(Input::Timeout(now)).unwrap();
@@ -225,6 +226,7 @@ fn actual_three_codec_windows_discard_old_backup_delta_and_flush_current_window_
                         None
                     };
                     if let Some((index, bytes)) = measured {
+                        unique_bytes += bytes;
                         wire.push((index, now, bytes));
                     }
                     s.engine.handle_datagram(crate::net::Datagram {
@@ -302,12 +304,19 @@ fn actual_three_codec_windows_discard_old_backup_delta_and_flush_current_window_
         "a real discarded backup window must exist"
     );
     let end = s.start + Duration::from_secs(14);
+    // WHIP includes all three codecs from their first packet, excluding the replay.
+    let elapsed = end.duration_since(wire[0].1).as_secs_f64();
+    assert_eq!(
+        s.engine.published_average_bitrate(&s.sid, end),
+        (unique_bytes as f64 * 8.0 / elapsed) as u32
+    );
     s.engine.handle_command(
         MediaCommand::UnpublishTrack {
             track_sid: s.sid.clone(),
         },
         end,
     );
+    assert_eq!(s.engine.published_average_bitrate(&s.sid, end), 0);
     let final_stats = s.engine.stats();
     assert_eq!(
         final_stats.bytes_in,

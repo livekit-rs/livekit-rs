@@ -887,7 +887,6 @@ impl MediaEngine {
             }
             for mid in receive_epoch_resets {
                 t.rtc.direct_api().restart_receive_traffic(mid);
-                t.ingress_metrics.retire_mid(&mid.to_string());
             }
             if role == PcRole::Single {
                 t.send_sections = send_sections;
@@ -2252,7 +2251,6 @@ impl MediaEngine {
                         // A still-negotiated MID can be bound again. Require
                         // fresh RTP and count only traffic after this detach.
                         old.publication_rtp.remove(&old_key.1);
-                        old.ingress_metrics.retire_mid(&old_key.1.to_string());
                         old.rtc.direct_api().restart_receive_traffic(old_key.1);
                         old.rtc.clear_publisher_rtt(old_key.1);
                     }

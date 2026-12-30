@@ -37,7 +37,6 @@ mod flexfec_tx;
 mod forward;
 mod forward_timing;
 mod ice_fallback;
-mod ingress_metrics;
 mod layers;
 mod net;
 mod one_dd_forward;

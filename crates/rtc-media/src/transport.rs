@@ -169,7 +169,6 @@ pub(crate) struct Transport {
     pub recovery_epoch: u64,
     pub recovery_pending: Option<RecoveryPending>,
     pub owned_out: Option<Box<dyn PacketOut>>,
-    pub ingress_metrics: crate::ingress_metrics::IngressMetrics,
     /// Real accepted remote offer retained only for explicit one-shot finalization.
     pub one_shot_offer: Option<(u32, String)>,
     /// Ready to answer once the current ICE generation finishes gathering.
@@ -512,7 +511,6 @@ impl Transport {
             recovery_epoch: 0,
             recovery_pending: None,
             owned_out: None,
-            ingress_metrics: Default::default(),
             one_shot_offer: None,
             one_shot_answer_waiting: None,
             refresh_one_shot_host: false,

@@ -55,6 +55,31 @@ struct SourceDelta {
     nacks: u64,
 }
 impl MediaEngine {
+    /// WHIP trackAverageBitrate aggregates every active codec and simulcast source.
+    /// Read the authenticated receiver totals independently of analytics windows.
+    pub fn published_average_bitrate(&self, track: &rtc_core::ids::TrackSid, now: Instant) -> u32 {
+        let mut start = now;
+        let mut bytes = 0u64;
+        for source in self.receiver_traffic.sources.values() {
+            let Some(up) = source.owner.and_then(|ui| self.ups.get(ui)) else {
+                continue;
+            };
+            if &up.sid != track {
+                continue;
+            }
+            if let Some(first) = source.snapshot.first_at {
+                start = start.min(first);
+                bytes = bytes.wrapping_add(source.snapshot.media_bytes);
+            }
+        }
+        let elapsed = now.duration_since(start).as_secs_f64();
+        if elapsed == 0.0 {
+            return 0;
+        }
+        (bytes as f64 * 8.0 / elapsed) as u64 as u32
+    }
+
+
     pub(crate) fn poll_receiver_traffic(&mut self, now: Instant) {
         let mut pending = self
             .receiver_traffic

@@ -814,7 +814,6 @@ impl MediaEngine {
                         {
                             t.remote_mids.remove(mid);
                             t.publication_rtp.remove(mid);
-                            t.ingress_metrics.retire_mid(&mid.to_string());
                             return false;
                         }
                         true
@@ -1003,9 +1002,6 @@ impl MediaEngine {
         };
         if !t.rtc.is_alive() {
             return;
-        }
-        if t.spec.one_shot {
-            t.ingress_metrics.wire(d.data, d.received_at);
         }
         let recv = match Receive::new(d.proto.to_str0m(), d.source, d.destination, d.data) {
             Ok(r) => r,
@@ -1442,7 +1438,6 @@ impl MediaEngine {
                 if let str0m::rtp::RawPacket::RtpRx(header, payload) = *packet {
                     self.observe_publication_rtp(tid, &header, &payload);
                     self.note_wire_red_chain(tid, &header, &payload);
-                    self.record_one_shot_rtp(tid, header, &payload);
                 }
             }
             Event::Connected => {
@@ -2196,80 +2191,6 @@ impl MediaEngine {
         }
     }
 
-    fn record_one_shot_rtp(
-        &mut self,
-        tid: TransportId,
-        header: str0m::rtp::RtpHeader,
-        payload: &[u8],
-    ) {
-        let Some(t) = self.transports.get_mut(&tid).filter(|t| t.spec.one_shot) else {
-            return;
-        };
-        let Some(auth_tag_len) = t.rtc.receive_srtp_auth_tag_len() else {
-            return;
-        };
-        let mut direct = t.rtc.direct_api();
-        let mapping = direct
-            .stream_rx(&header.ssrc)
-            .map(|stream| (stream.mid(), stream.ssrc(), false));
-        let mapping = mapping.or_else(|| {
-            self.ups
-                .iter()
-                .filter(|(_, u)| u.transport == tid)
-                .find_map(|(_, u)| {
-                    let rids: Vec<_> = if u.sdp_rids.is_empty() {
-                        vec![None]
-                    } else {
-                        u.sdp_rids
-                            .iter()
-                            .map(|s| Some(str0m::media::Rid::from(s.as_str())))
-                            .collect()
-                    };
-                    rids.into_iter().find_map(|rid| {
-                        direct.stream_rx_by_mid(u.mid, rid).and_then(|stream| {
-                            if stream.rtx() == Some(header.ssrc) {
-                                Some((stream.mid(), stream.ssrc(), true))
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                })
-        });
-        let Some((_mid, main, repair)) = mapping else {
-            return;
-        };
-        let sequence = if repair {
-            let Some(prefix) = payload.get(..2) else {
-                return;
-            };
-            u16::from_be_bytes(prefix.try_into().unwrap())
-        } else {
-            header.sequence_number
-        };
-        t.ingress_metrics
-            .received(crate::ingress_metrics::AuthenticatedRtp {
-                mid: _mid.to_string(),
-                outer_ssrc: *header.ssrc,
-                outer_seq: header.sequence_number,
-                main_ssrc: *main,
-                sequence,
-                header_len: header.header_len,
-                payload_len: payload.len(),
-                auth_tag_len,
-                repair,
-            });
-    }
-    pub fn published_average_bitrate(&mut self, track: &TrackSid, now: Instant) -> u32 {
-        let samples = self.ups.iter().filter_map(|(_, up)| {
-            if &up.sid != track {
-                return None;
-            }
-            let transport = self.transports.get(&up.transport)?;
-            Some(transport.ingress_metrics.samples(up.mid.to_string()))
-        });
-        crate::ingress_metrics::IngressMetrics::aggregate_bitrate(samples.flatten(), now)
-    }
 }
 
 // Fixed RTCConfig tests signed >0 before Go's uint32 conversion. In particular,

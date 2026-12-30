@@ -34,6 +34,8 @@ pub struct ReceiveTraffic {
     pub codec_changed: bool,
     /// Logical RTP bytes including authenticated duplicates, excluding RTX OSN.
     pub bytes: u64,
+    /// RTPStatsReceiver.Bytes for WHIP, excluding duplicates and padding-only packets.
+    pub media_bytes: u64,
     /// Authenticated packets excluding synthetic RED recovery.
     pub packets: u64,
     /// Extended primary sequence-number span, including gaps, since source start.
@@ -138,6 +140,7 @@ impl Tracker {
                 payload_type: None,
                 codec_changed: false,
                 bytes: 0,
+                media_bytes: 0,
                 packets: 0,
                 expected_packets: 0,
                 duplicates: 0,
@@ -199,6 +202,7 @@ impl Tracker {
                 self.value.codec = None;
                 self.value.payload_type = None;
                 self.value.bytes = 0;
+                self.value.media_bytes = 0;
                 self.value.packets = 0;
                 self.value.expected_packets = 0;
                 self.value.duplicates = 0;
@@ -269,6 +273,9 @@ impl Tracker {
             {
                 self.seen.pop_last();
             }
+        }
+        if has_media && !duplicate {
+            self.value.media_bytes = self.value.media_bytes.wrapping_add(bytes as u64);
         }
         self.value.bytes = self.value.bytes.saturating_add(bytes as u64);
         self.value.packets = self.value.packets.saturating_add(1);
