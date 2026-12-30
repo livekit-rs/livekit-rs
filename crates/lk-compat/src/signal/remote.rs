@@ -3,10 +3,9 @@
 //! their owner. Binary Blob provenance is never projected on the controller.
 use crate::cluster_signal::RemoteSession;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use lk_protocol::livekit as pb;
 use prost::Message as _;
-use std::time::Duration;
 
 pub(super) async fn run(
     socket: WebSocket,
@@ -23,8 +22,7 @@ pub(super) async fn run(
     let mut invalid = false;
     let mut oversized = false;
     let mut protocol_error_close = None;
-    let mut ping = tokio::time::interval(Duration::from_secs(10));
-    ping.tick().await;
+    let mut ping = super::session::ping_timer();
     if !matches!(
         super::session::send(&manager, &mut tx, Message::Binary(first.into())).await,
         Ok(())
@@ -102,18 +100,11 @@ pub(super) async fn run(
     // The controller's request sink drains as soon as its read loop ends.
     // A slow WebSocket close must not delay the owner's final requests or EOF.
     session.begin_request_close();
-    if closing || invalid || oversized || protocol_error_close.is_some() {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            tx.send(Message::Close(Some(protocol_error_close.unwrap_or_else(
-                || CloseFrame {
-                    code: if oversized { 1009 } else { 1000 },
-                    reason: Utf8Bytes::from_static(""),
-                },
-            )))),
-        )
-        .await;
-    }
-    let _ = tx.close().await;
+    let close = (closing || invalid || oversized || protocol_error_close.is_some())
+        .then(|| protocol_error_close.unwrap_or_else(|| CloseFrame {
+            code: if oversized { 1009 } else { 1000 },
+            reason: Utf8Bytes::from_static(""),
+        }));
+    super::session::finish_socket(&mut tx, close).await;
     session.close().await;
 }

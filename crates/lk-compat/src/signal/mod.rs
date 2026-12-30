@@ -489,13 +489,14 @@ async fn send_only_leave(
     {
         timer.finish(&manager);
     }
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
+    session::finish_socket(
+        &mut socket,
+        Some(CloseFrame {
             code: 1000,
             reason: Utf8Bytes::from_static(""),
-        })))
-        .await;
-    let _ = socket.close().await;
+        }),
+    )
+    .await;
 }
 
 #[cfg(test)]

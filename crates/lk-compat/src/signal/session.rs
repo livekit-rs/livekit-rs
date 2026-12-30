@@ -24,8 +24,17 @@ use crate::twirp::decode_budget;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
 /// Token refresh cadence.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// Write deadline for one frame; a stuck socket ends the session.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// WSSignalConnection.writeMessage, pingWorker and CloseWithReason.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const PING_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) fn ping_timer() -> tokio::time::Interval {
+    let first = tokio::time::Instant::now() + WS_PING_INTERVAL;
+    let mut timer = tokio::time::interval_at(first, WS_PING_INTERVAL);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer
+}
 
 /// Go's RTC session worker starts its ticker after the initial refresh.
 /// Until the owner supplies claims, a reconnecting socket only knows the
@@ -392,8 +401,7 @@ pub(super) async fn run(
     let mut mode = Mode::Binary;
     let mut refresh = PeriodicRefresh::default();
 
-    let mut ping = tokio::time::interval(WS_PING_INTERVAL);
-    ping.tick().await; // first tick is immediate
+    let mut ping = ping_timer();
 
     // Write the first message before reading anything.
     let mut closing = false;
@@ -546,23 +554,22 @@ pub(super) async fn run(
         while let Ok(out) = handle.output.try_recv() {
             if let SessionOutput::Signal(ev) = out
                 && let Some(frame) = ctx.compose_frame(ev, &sid, mode)
+                && send(&manager, &mut tx, frame).await.is_err()
             {
-                let _ = send(&manager, &mut tx, frame).await;
+                return;
             }
         }
     }
     // rtcservice.go447–472 always CloseWithReason("") after a decoder error.
     // Keep core-output draining above distinct from parser-error termination.
-    if closing || invalid_frame || message_too_large || protocol_error_close.is_some() {
-        let close = Message::Close(Some(protocol_error_close.unwrap_or_else(|| CloseFrame {
-            // Gorilla sends close1009 before returning its read-limit error.
-            // Keep decoder errors at1000 and unrelated IO/protocol errors intact.
-            code: if message_too_large { 1009 } else { 1000 },
-            reason: Utf8Bytes::from_static(""),
-        })));
-        let _ = send(&manager, &mut tx, close).await;
-    }
-    let _ = tx.close().await;
+    let close = (closing || invalid_frame || message_too_large || protocol_error_close.is_some())
+        .then(|| {
+            protocol_error_close.unwrap_or_else(|| CloseFrame {
+                code: if message_too_large { 1009 } else { 1000 },
+                reason: Utf8Bytes::from_static(""),
+            })
+        });
+    finish_socket(&mut tx, close).await;
     // Dropping the handle reports SignalClosed to the room.
     drop(handle);
 }
@@ -575,6 +582,54 @@ pub(super) fn application_frame_len(frame: &Message) -> Option<usize> {
     }
 }
 
+/// A blocked flush must not keep the room session alive after the close
+/// deadline. SinkExt::send already flushes an explicit close frame.
+pub(super) async fn finish_socket<S>(tx: &mut S, close: Option<CloseFrame>)
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        match close {
+            Some(frame) => tx.send(Message::Close(Some(frame))).await,
+            None => tx.close().await,
+        }
+    })
+    .await;
+}
+
+fn timed_out(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::TimedOut;
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
+}
+
+async fn write_frame<S>(tx: &mut S, frame: Message) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + 'static,
+{
+    let ping = matches!(frame, Message::Ping(_));
+    let timeout = match &frame {
+        Message::Ping(_) => PING_TIMEOUT,
+        Message::Close(_) => CLOSE_TIMEOUT,
+        _ => WRITE_TIMEOUT,
+    };
+    match tokio::time::timeout(timeout, tx.send(frame)).await {
+        Ok(Ok(())) => Ok(()),
+        // A control ping can time out behind a data write. Let the next
+        // application write determine whether the connection is still usable.
+        Err(_) if ping => Ok(()),
+        Ok(Err(error)) if ping && timed_out(&error) => Ok(()),
+        _ => Err(()),
+    }
+}
+
 pub(super) async fn send<S>(
     manager: &rtc_runtime::RoomManager,
     tx: &mut S,
@@ -582,17 +637,14 @@ pub(super) async fn send<S>(
 ) -> Result<(), ()>
 where
     S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + 'static,
 {
     let bytes = application_frame_len(&frame);
-    match tokio::time::timeout(WRITE_TIMEOUT, tx.send(frame)).await {
-        Ok(Ok(())) => {
-            if let Some(bytes) = bytes {
-                manager.record_signaling(bytes, true);
-            }
-            Ok(())
-        }
-        _ => Err(()),
+    write_frame(tx, frame).await?;
+    if let Some(bytes) = bytes {
+        manager.record_signaling(bytes, true);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -843,4 +895,57 @@ pub(crate) async fn reply_then_forward(
     let written = reply.await;
     let forwarded = forward.await;
     written && forwarded
+}
+
+#[cfg(test)]
+mod socket_deadlines {
+    use super::*;
+    use futures_util::FutureExt;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_signal_writes_use_distinct_control_and_data_deadlines() {
+        let stalled = || {
+            Box::pin(futures_util::sink::unfold((), |(), _: Message| {
+                std::future::pending::<Result<(), std::io::Error>>()
+            }))
+        };
+        let mut tx = stalled();
+        let started = Instant::now();
+        assert!(
+            write_frame(&mut tx, Message::Ping(Default::default()))
+                .await
+                .is_ok()
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        let started = Instant::now();
+        assert!(
+            write_frame(&mut tx, Message::Binary(Default::default()))
+                .await
+                .is_err()
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        let started = Instant::now();
+        finish_socket(&mut tx, None).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        let started = Instant::now();
+        finish_socket(
+            &mut stalled(),
+            Some(CloseFrame {
+                code: 1000,
+                reason: Utf8Bytes::from_static(""),
+            }),
+        )
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_ping_worker_does_not_replay_missed_intervals() {
+        let mut ping = ping_timer();
+        assert!(ping.tick().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(35)).await;
+        assert!(ping.tick().now_or_never().is_some());
+        assert!(ping.tick().now_or_never().is_none());
+    }
 }
