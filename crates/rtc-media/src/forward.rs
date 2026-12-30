@@ -3210,9 +3210,14 @@ impl MediaEngine {
                                 declared[spatial] = declared[spatial].max(u64::from(layer.bitrate));
                             }
                         }
-                        let mut resolved =
-                            t.layer_bitrates
-                                .resolve(&u.sid, obs, declared, charge_temporal, now);
+                        // Go AllocateOptimal starts an unmanaged share before
+                        // its first tracker report with zero bandwidth requested.
+                        // A declared rate or floor would preempt camera layers.
+                        let mut resolved = if exempt && !obs.has_report_at(now) {
+                            [[0; 4]; 3]
+                        } else {
+                            t.layer_bitrates.resolve(&u.sid, obs, declared, charge_temporal, now)
+                        };
                         // Independent spatial report clocks can change a
                         // dependency without changing the upper layer epoch.
                         // Combine only live cells, before adding repair cost.

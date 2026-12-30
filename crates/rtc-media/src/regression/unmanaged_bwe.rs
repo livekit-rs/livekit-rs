@@ -95,6 +95,12 @@ fn fixture(
         rid: String::new(),
         repair_ssrc: 0,
     }];
+    // Exercise the exemption with a measured 500 kbps share. The
+    // advertised bitrate alone does not consume the camera budget.
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 250_000, start - Duration::from_secs(4));
+    up.advance_bitrate_reports(start);
     engine.subscribe(
         DownTrackSpec {
             strip_packet_trailer: false,
@@ -461,6 +467,10 @@ fn controlled_consumer(native: bool, probe: bool) {
             t.bw_override_bps = 0;
             t.allocator_deficient = true;
             t.allocator_ping_at = Some(due);
+            // Keep the share active through the second four-second window.
+            let up = engine.ups.get_mut(engine.downs.get(share).unwrap().up).unwrap();
+            up.record_bitrate_bytes(0, 0, 250_000, start + Duration::from_secs(3));
+            up.advance_bitrate_reports(start + Duration::from_secs(4));
             seed_probe_layer(&mut engine, camera, due, 62_500);
             engine.probe_ping(due);
             for ms in 0..100 {

@@ -4915,7 +4915,7 @@ fn unmanaged_share_only_consumes_headroom_after_its_notification() {
 }
 
 #[test]
-fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocation() {
+fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_measured() {
     let now = Instant::now();
     let (mut e, tid, camera, mut peer, _) = peer_stats_connected_fixture(now);
     let first = now + Duration::from_secs(1);
@@ -4943,13 +4943,15 @@ fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocat
     assert!(e.ups.get(e.downs.get(share).unwrap().up).unwrap().unmanaged_screenshare());
     assert!(e.downs.get(share).unwrap().last_grant.valid());
     assert_eq!(e.downs.get(camera).unwrap().last_grant.temporal, 2);
-    assert_eq!(e.transports[&tid].allocated_bps, 800_000);
+    // Go AllocateOptimal starts the share but requests zero until the
+    // first tracker report. Even a channel rebuild must leave T2 intact.
+    assert_eq!(e.downs.get(share).unwrap().last_requested_bps, 0);
+    assert_eq!(e.transports[&tid].allocated_bps, 600_000);
     e.allocate_transport(tid, first);
-    assert_eq!(e.downs.get(camera).unwrap().last_grant.temporal, 1);
+    assert_eq!(e.downs.get(camera).unwrap().last_grant.temporal, 2);
     assert_eq!(e.transports[&tid].allocated_bps, 600_000);
 
-    // The first four-second screen report prices the same T3 target that
-    // was initially charged at the declared whole-encoding rate.
+    // The first four-second report prices the existing T3 target.
     let original = e.downs.get(share).unwrap().last_grant;
     assert_eq!(original.temporal, 3);
     let up = e.ups.get_mut(e.downs.get(share).unwrap().up).unwrap();
@@ -4964,13 +4966,18 @@ fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocat
     let share_di = share;
     let share = e.downs.get(share_di).unwrap();
     assert_eq!(share.last_grant, original);
-    assert_eq!(e.transports[&tid].allocated_bps, 750_000);
+    assert_eq!(e.transports[&tid].allocated_bps, 950_000);
     assert_eq!(share.last_requested_bps, 350_000);
 
     // A static screen can lose all enhancement samples, then go silent.
     // Preserve the selected temporal ceiling but reserve only live bytes.
     let (share_ui, camera_ui) = (share.up, e.downs.get(camera).unwrap().up);
     let mut at = now + Duration::from_secs(4);
+    // With the measured share now consuming 350 kbps, the next rebuild
+    // can afford only the 200 kbps camera base on this 600 kbps channel.
+    e.allocate_transport(tid, at);
+    assert_eq!(e.downs.get(camera).unwrap().last_grant.temporal, 0);
+    assert_eq!(e.transports[&tid].allocated_bps, 550_000);
     e.ups.get_mut(share_ui).unwrap().record_bitrate_bytes(0, 0, 50_000, at);
     for expected in [100_000, 0] {
         let up = e.ups.get_mut(camera_ui).unwrap();
@@ -4982,7 +4989,7 @@ fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocat
         let screen = e.downs.get(share_di).unwrap();
         assert_eq!(screen.last_grant, original);
         assert_eq!(screen.last_requested_bps, expected);
-        assert_eq!(e.transports[&tid].allocated_bps, 400_000 + expected);
+        assert_eq!(e.transports[&tid].allocated_bps, 200_000 + expected);
     }
 }
 
