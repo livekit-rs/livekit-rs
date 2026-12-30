@@ -1329,6 +1329,10 @@ impl StreamRx {
         feedback: &mut VecDeque<Rtcp>,
     ) {
         let (mut rr, telemetry_fraction_lost) = self.create_receiver_report(now);
+        self.last_receiver_report = self.last_primary_arrival.unwrap_or(now);
+        if self.publisher_nack.is_some() && rr.reports.is_empty() {
+            return;
+        }
         rr.sender_ssrc = self.feedback_sender(sender_ssrc);
 
         if !rr.reports.is_empty() {
@@ -1345,8 +1349,6 @@ impl StreamRx {
         );
         feedback.push_back(Rtcp::ReceiverReport(rr));
         feedback.push_back(Rtcp::ExtendedReport(xr));
-
-        self.last_receiver_report = self.last_primary_arrival.unwrap_or(now);
     }
 
     /// The media reception report for this stream plus the loss fraction its telemetry uses.
@@ -1356,8 +1358,12 @@ impl StreamRx {
     /// loss-after-repair caliber, which is what the reference derives track quality from.
     fn create_receiver_report(&mut self, now: Instant) -> (ReceiverReport, u8) {
         let Some((mut report, telemetry_fraction_lost)) = self.register.as_mut().and_then(|r| {
-            r.reception_report()
-                .map(|rr| (rr, r.telemetry_fraction_lost()))
+            let report = if self.publisher_nack.is_some() {
+                r.publisher_reception_report()
+            } else {
+                r.reception_report()
+            };
+            report.map(|rr| (rr, r.telemetry_fraction_lost()))
         }) else {
             return (
                 ReceiverReport {

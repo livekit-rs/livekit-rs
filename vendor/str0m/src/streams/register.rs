@@ -186,6 +186,20 @@ impl ReceiverRegister {
         })
     }
 
+    /// LiveKit snapshots advance even when GetRtcpReceptionReport suppresses
+    /// a zero-length or oversized interval. The wire sequence is the start of
+    /// the next snapshot, and cumulative loss occupies all 24 unsigned bits.
+    pub fn publisher_reception_report(&mut self) -> Option<ReceptionReport> {
+        let prior = self.expected_prior;
+        let mut report = self.reception_report()?;
+        if !(1..=65_536).contains(&(self.expected_prior - prior)) {
+            return None;
+        }
+        report.max_seq = report.max_seq.wrapping_add(1);
+        report.packets_lost = (self.expected_prior - self.received_prior).clamp(0, 0xff_ffff) as u32;
+        Some(report)
+    }
+
     pub fn max_seq(&self) -> Option<SeqNo> {
         self.nack.max_seq()
     }
@@ -398,6 +412,26 @@ mod test {
         assert_eq!(packets_lost(expected, 4), 0);
         // one of 4 was lost:329
         assert_eq!(packets_lost(expected, 3), 1);
+    }
+
+    #[test]
+    fn publisher_report_consumes_large_spans_and_wraps_next_sequence() {
+        let mut r = ReceiverRegister::new(None);
+        let now = Instant::now();
+        let mut sample = |seq: u64| {
+            r.update(seq.into(), now, 0, 90_000);
+            r.publisher_reception_report()
+        };
+        let end = u64::from(u32::MAX);
+        assert!(sample(end - 65_536).is_some());
+        assert_eq!(sample(end).unwrap().max_seq, 0);
+        assert!(sample(end + 65_537).is_none());
+        let next = sample(end + 65_539).unwrap();
+        assert_eq!(next.fraction_lost, 128);
+        assert_eq!(next.packets_lost, 65_535 + 65_536 + 1);
+        assert!(sample(end + 0x100_0000).is_none());
+        assert!(sample(end + 0x200_0000).is_none());
+        assert_eq!(sample(end + 0x200_0001).unwrap().packets_lost, 0xff_ffff);
     }
 
     #[test]
@@ -713,9 +747,9 @@ mod test {
     /// with the reference's own arrival spacing and timestamps, a repair token charges the register
     /// exactly where `session.rs` charges it, and the report is taken after every arrival (plus the
     /// closing sample) so the interval ladder advances on the same cadence the reference resets its
-    /// snapshot. `jitter` and the `has_rr: false` rows are not graded: the reference runs a
-    /// different jitter estimator and suppresses a report whose interval is empty, whereas str0m
-    /// emits the empty interval. `rtx-very-late` is skipped by name because str0m's
+    /// snapshot. Check both suppressed intervals and the next sequence on
+    /// emitted reports. Jitter uses a separate estimator. `rtx-very-late`
+    /// is skipped by name because str0m's
     /// `MAX_MISORDER = 100` refuses that repair outright, which is a buffer window difference this
     /// patch does not claim to close.
     #[test]
@@ -761,28 +795,33 @@ mod test {
                         .parse()
                         .unwrap_or_else(|_| panic!("{} is a sequence token", tokens[i]));
                     let is_rtx = tokens[i].starts_with('r');
-                    r.update(
-                        SeqNo::from(u64::from(seq)),
-                        start + Duration::from_millis(33 * arrivals),
-                        u32::from(seq) * 3000,
-                        clock_rate,
-                    );
-                    arrivals += 1;
-                    if is_rtx && r.filled_hole() && fec {
-                        r.charge_repair_as_loss();
+                    // Session admits the RTX OSN to the primary register only
+                    // after a primary packet has established the codec.
+                    if !is_rtx || r.max_seq().is_some() {
+                        r.update(
+                            SeqNo::from(u64::from(seq)),
+                            start + Duration::from_millis(33 * arrivals),
+                            u32::from(seq) * 3000,
+                            clock_rate,
+                        );
+                        if is_rtx && r.filled_hole() && fec {
+                            r.charge_repair_as_loss();
+                        }
                     }
+                    arrivals += 1;
                 }
-                let report = r
-                    .reception_report()
-                    .expect("a report once the first packet is in");
+                let report = r.publisher_reception_report();
                 if !json_bool(row, "has_rr").expect("has_rr") {
-                    assert_eq!(
-                        report.fraction_lost, 0,
-                        "{scenario}/{label}: the reference reported nothing for this interval"
-                    );
+                    assert!(report.is_none(), "{scenario}/{label}: unexpected report");
                     suppressed += 1;
                     continue;
                 }
+                let report = report.expect("Go emitted a report");
+                assert_eq!(
+                    report.max_seq,
+                    json_number(row, "last_sequence_number").expect("last_sequence_number") as u32,
+                    "{scenario}/{label}: next snapshot sequence"
+                );
                 assert_eq!(
                     report.fraction_lost,
                     json_number(row, "fraction_lost").expect("fraction_lost") as u8,
@@ -812,7 +851,7 @@ mod test {
         );
         assert_eq!(
             suppressed, 40,
-            "the empty-interval rows are asserted as fraction 0 rather than skipped silently"
+            "all empty intervals suppress their reports"
         );
     }
 }

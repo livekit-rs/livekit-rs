@@ -5076,6 +5076,36 @@ mod tests {
     }
 
     #[test]
+    fn publisher_feedback_consumes_late_only_windows_without_reporting_zero_loss() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        session.streams.publisher_nack = true;
+        let stream = session.streams.expect_stream_rx(
+            101.into(), None, MidRid("v".into(), None), false,
+        );
+        stream.ensure_media_register(false);
+        let mut receive = |seconds, seq: u64| {
+            let at = now + Duration::from_secs(seconds);
+            session.streams.stream_rx(&101.into()).unwrap().update_register(
+                at, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+            );
+            session.handle_timeout(at).unwrap();
+            let reports = session.feedback_tx.drain(..).filter_map(|packet| match packet {
+                Rtcp::ReceiverReport(rr) => Some((rr.reports[0].fraction_lost, rr.reports[0].packets_lost)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(session.regular_feedback_at(), None);
+            reports
+        };
+        assert!(receive(0, 100).is_empty());
+        assert_eq!(receive(1, 102), [(85, 1)]);
+        assert!(receive(2, 101).is_empty());
+        // The late fill was consumed in the previous window. It cannot
+        // offset the new hole at 103.
+        assert_eq!(receive(3, 104), [(128, 1)]);
+    }
+
+    #[test]
     fn publisher_feedback_requires_fresh_rtp_per_source_after_one_second() {
         let now = Instant::now();
         let mut session = Session::new(&RtcConfig::default());
