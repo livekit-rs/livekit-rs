@@ -686,6 +686,10 @@ fn runtime_error(cause: Failure, content: &str, create: bool, restart: bool) -> 
     } else {
         match cause {
             Failure::Remote(ref error) if error.code == "not_found" => StatusCode::NOT_FOUND,
+            Failure::IceSessionMismatch { .. } if !restart => StatusCode::PRECONDITION_FAILED,
+            Failure::Remote(ref error) if !restart && error.code == "failed_precondition" => {
+                StatusCode::PRECONDITION_FAILED
+            }
             Failure::Remote(ref error)
                 if error.code == "invalid_argument"
                     && (error.message == "invalid sdp fragment"
@@ -718,6 +722,32 @@ impl Drop for WhipService {
 #[cfg(test)]
 mod http_tests {
     use super::*;
+
+    #[test]
+    fn stale_trickle_etag_returns_precondition_failed_locally_and_over_rpc() {
+        let content = "application/trickle-ice-sdpfrag";
+        let remote = || {
+            Failure::Remote(crate::service_bus::rpc::RpcError::new(
+                "failed_precondition",
+                "ice session mismatch, expected: abcd, got: stale",
+            ))
+        };
+        for cause in [
+            Failure::IceSessionMismatch {
+                expected: "abcd".into(),
+                got: "stale".into(),
+            },
+            remote(),
+        ] {
+            let response = runtime_error(cause, content, false, false);
+            assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        }
+        // If-Match: * uses the restart handler, which has no ETag precondition.
+        assert_eq!(
+            runtime_error(remote(), content, false, true).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 
     #[test]
     fn whip_defaults_to_server_protocol_and_preserves_explicit_versions() {

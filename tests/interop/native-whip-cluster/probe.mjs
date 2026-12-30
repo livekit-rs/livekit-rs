@@ -68,7 +68,7 @@ try{
  const participants=await api.listParticipants(roomName),before=participants.find(p=>p.identity===identity);assert.ok(before);assert.ok(before.tracks.length>0);const sid=before.sid,tracks=before.tracks.map(t=>t.sid).sort();
  evidence.beforeRestart={native:await peer.evaluate(()=>nativeWhip.snapshot()),sdk:await observation.evaluate(()=>fixture.snapshot())};
  assert.deepEqual(evidence.beforeRestart.native.errors,[]);assert.deepEqual(evidence.beforeRestart.sdk.errors,[]);
- const restart=await peer.evaluate(()=>nativeWhip.restart());assert.deepEqual(restart,{restartStatus:200,etagChanged:true,oldTagStatus:500});
+ const restart=await peer.evaluate(()=>nativeWhip.restart());assert.deepEqual(restart,{restartStatus:200,etagChanged:true,oldTagStatus:412});
  await until(async()=>{const after=await peer.evaluate(()=>nativeWhip.snapshot());return after.connected&&after.totalSamplesReceived>evidence.beforeRestart.native.totalSamplesReceived+8000&&after.tone880?.rms>.02&&after.tone880?.toneAmplitude>.025;},'actual post-restart decoded media did not resume');
  const after=(await api.listParticipants(roomName)).find(p=>p.identity===identity);assert.equal(after.sid,sid);assert.deepEqual(after.tracks.map(t=>t.sid).sort(),tracks);evidence.restart={...restart,sameParticipant:true,samePublishedTracks:true,native:await peer.evaluate(()=>nativeWhip.snapshot()),sdk:await observation.evaluate(()=>fixture.snapshot())};evidence.steps.push('same-real-PC-native-ICE-restart-new-etag-real-audio-progress');
  assert.equal(await peer.evaluate(()=>nativeWhip.remove()),200);

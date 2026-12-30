@@ -405,9 +405,33 @@ impl IceDescriptions {
         }
     }
 
-    // HTTP deadlines do not cancel an offer already queued in the room.
-    // Commit late answers even while another request is waiting, but only
-    // complete that request with its own transaction's result.
+    // Go holds oneShotMu through candidate gathering. Timing out the HTTP
+    // waiter cannot undo an offer already sent to the room. Observe its
+    // answer or rejection before reading the ETag or patching another SDP.
+    async fn before_patch(
+        &mut self,
+        sid: &ParticipantSid,
+        output: &mut mpsc::Receiver<SessionOutput>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        loop {
+            // timeout_at can still admit a ready operation after the deadline.
+            if Instant::now() >= deadline {
+                return Err(Failure::Deadline);
+            }
+            if self.pending.is_empty() {
+                return Ok(());
+            }
+            let event = tokio::time::timeout_at(deadline.into(), output.recv())
+                .await
+                .map_err(|_| Failure::Deadline)?;
+            let Some(SessionOutput::Signal(signal)) = event else {
+                return Err(Failure::RoomGone);
+            };
+            let _ = self.observe(sid, signal, None);
+        }
+    }
+
     fn observe(
         &mut self,
         sid: &ParticipantSid,
@@ -583,29 +607,79 @@ impl Owner {
             }
         }
     }
+    async fn wait_for_patch<T>(
+        &mut self,
+        deadline: Instant,
+        reply: &mut oneshot::Sender<Result<T, Failure>>,
+    ) -> Result<(), Failure> {
+        // Cancellation is safe up to admission. After enqueue the room owns
+        // the offer and its result must still update the current description.
+        tokio::select! {
+            biased;
+            _ = reply.closed() => Err(Failure::Deadline),
+            ready = self.ice.before_patch(
+                &self.session.participant_sid,
+                &mut self.session.output,
+                deadline,
+            ) => ready,
+        }
+    }
+
     async fn run(&mut self, mut rx: mpsc::Receiver<Control>) {
         loop {
-            tokio::select! {
-             biased;
-             event=self.session.output.recv()=>{match event {
-              None|Some(SessionOutput::Close)=>break,
-              Some(SessionOutput::Signal(signal)) => {
-                  let _ = self.ice.observe(&self.session.participant_sid, signal, None);
-              }
-             }},
-             command=rx.recv()=>{let Some(command)=command else{break;};match command{
-              Control::Trickle{tag,fragment,deadline,reply}=>{let result=self.trickle(&tag,&fragment,deadline).await;let _=reply.send(result);},
-              Control::Restart{fragment,deadline,reply}=>{let result=self.restart(&fragment,deadline).await;let _=reply.send(result);},
-              Control::Delete{deadline,reply}=>{
-               // SessionHandle sends sid+generation through RoomInput, so concurrent identity replacement is safe.
-               let result=self.delete_applied(deadline).await;
-               let _=reply.send(result);break;
-              }
-             }}
+            let command = tokio::select! {
+                biased;
+                event = self.session.output.recv() => {
+                    let Some(SessionOutput::Signal(signal)) = event else {
+                        break;
+                    };
+                    let _ = self.ice.observe(&self.session.participant_sid, signal, None);
+                    continue;
+                }
+                command = rx.recv() => command,
+            };
+            match command {
+                Some(Control::Trickle {
+                    tag,
+                    fragment,
+                    deadline,
+                    mut reply,
+                }) => {
+                    let result = match self.wait_for_patch(deadline, &mut reply).await {
+                        Ok(()) => self.trickle(&tag, &fragment, deadline).await,
+                        Err(error) => Err(error),
+                    };
+                    let closed = matches!(result, Err(Failure::RoomGone));
+                    let _ = reply.send(result);
+                    if closed {
+                        break;
+                    }
+                }
+                Some(Control::Restart {
+                    fragment,
+                    deadline,
+                    mut reply,
+                }) => {
+                    let result = match self.wait_for_patch(deadline, &mut reply).await {
+                        Ok(()) => self.restart(&fragment, deadline).await,
+                        Err(error) => Err(error),
+                    };
+                    let closed = matches!(result, Err(Failure::RoomGone));
+                    let _ = reply.send(result);
+                    if closed {
+                        break;
+                    }
+                }
+                Some(Control::Delete { deadline, reply }) => {
+                    // Leave is generation-fenced and need not wait for an ICE answer.
+                    let _ = reply.send(self.delete_applied(deadline).await);
+                    break;
+                }
+                None => break,
             }
         }
-        // Real room owns actual media/UDP/DTLS teardown, never an HTTP fake resource.
     }
+
     async fn delete_applied(&self, deadline: Instant) -> Result<(), Failure> {
         // Missing/stale generation within an existing room is source-successful no-op.
         let _current = tokio::time::timeout_at(
@@ -736,6 +810,60 @@ mod restart_tests {
             sdp: sdp(&format!("local{id}")),
             mid_to_track_id: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn next_patch_waits_for_outstanding_restart_even_after_http_timeout() {
+        let sid = ParticipantSid::from("PA_whip");
+        let mut ice = IceDescriptions::new(&sdp("remote0"));
+        ice.observe(&sid, answer(0), Some(0)).unwrap().unwrap();
+        let (tx, mut output) = mpsc::channel(4);
+        let deadline = || Instant::now() + std::time::Duration::from_secs(2);
+        assert!(matches!(
+            ice.before_patch(&sid, &mut output, Instant::now()).await,
+            Err(Failure::Deadline)
+        ));
+        ice.pending
+            .insert(1, Document::from_validated(&sdp("remote1")));
+        tx.send(SessionOutput::Signal(answer(99))).await.unwrap();
+        assert!(matches!(
+            ice.before_patch(
+                &sid,
+                &mut output,
+                Instant::now() + std::time::Duration::from_millis(10)
+            )
+            .await,
+            Err(Failure::Deadline)
+        ));
+        assert!(ice.pending.contains_key(&1));
+        tx.send(SessionOutput::Signal(answer(1))).await.unwrap();
+        ice.before_patch(&sid, &mut output, deadline())
+            .await
+            .unwrap();
+        assert_eq!(ice.local.as_ref().unwrap().ice_session_id, "local1");
+        assert_eq!(ice.remote.effective_ice_credentials().unwrap().0, "remote1");
+
+        ice.pending
+            .insert(2, Document::from_validated(&sdp("remote2")));
+        tx.send(SessionOutput::Signal(SignalEvent::RequestResponse {
+            token: 0,
+            request_id: 2,
+            outcome: rtc_core::session::RequestOutcome::UnclassifiedError,
+            message: "offer rejected".into(),
+        }))
+        .await
+        .unwrap();
+        ice.before_patch(&sid, &mut output, deadline())
+            .await
+            .unwrap();
+        assert_eq!(ice.remote.effective_ice_credentials().unwrap().0, "remote1");
+        ice.pending
+            .insert(3, Document::from_validated(&sdp("remote3")));
+        drop(tx);
+        assert!(matches!(
+            ice.before_patch(&sid, &mut output, deadline()).await,
+            Err(Failure::RoomGone)
+        ));
     }
 
     #[test]
