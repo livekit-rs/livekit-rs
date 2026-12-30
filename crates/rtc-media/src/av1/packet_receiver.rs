@@ -130,7 +130,7 @@ impl Receiver {
         if let Some(mask) = values.user_values.get::<super::PendingMask>() {
             // Reconstruct the rejected packet's position relative to this
             // packet, which may itself have arrived out of order.
-            let position = i128::from(sequence) + i128::from(mask.offset);
+            let position = i128::from(sequence) + mask.offset;
             if self.active_sequence.is_none_or(|old| position > old) {
                 mask_changed = self.active != mask.active;
                 self.active = mask.active;

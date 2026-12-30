@@ -26,7 +26,7 @@ pub(crate) struct Admission {
     disabled: bool,
     pending: Option<PendingStructure>,
     pending_clock: Option<PendingClock>,
-    pending_mask: Option<(u16, u32)>,
+    pending_mask: Option<(u64, u32)>,
     mask_sequences: packet_receiver::FrameClock,
     last_mask: Option<(u64, u32)>,
     pending_maximum: Option<(usize, usize)>,
@@ -58,7 +58,7 @@ struct PendingClock {
 // the newest such update and deliver it with the next admitted descriptor.
 #[derive(Clone, Copy, Debug)]
 struct PendingMask {
-    offset: i16,
+    offset: i128,
     active: u32,
     maximum: Option<(usize, usize)>,
 }
@@ -78,20 +78,16 @@ impl Admission {
         raw: &[u8],
         sequence: u16,
         clock: Option<std::time::Instant>,
-    ) -> bool {
+    ) -> Option<u64> {
         // The common three-byte delta needs only a template lookup, no cloning.
         let mut invalid_attachment = false;
         let (number, attached, spatial, temporal, active) = if let &[id, hi, lo] = raw {
-            let Some(previous) = &self.structure else { return false };
+            let previous = self.structure.as_ref()?;
             let index = usize::from(id.wrapping_sub(previous.id) & 63);
-            let Some(layer) = previous.templates.get(index) else {
-                return false;
-            };
+            let layer = previous.templates.get(index)?;
             (u16::from_be_bytes([hi, lo]), None, layer.spatial, layer.temporal, None)
         } else {
-            let Some(dd) = descriptor::parse(raw, self.structure.as_ref()) else {
-                return false;
-            };
+            let dd = descriptor::parse(raw, self.structure.as_ref())?;
             invalid_attachment = dd.attached.is_some() && !dd.first;
             (dd.frame, dd.attached, dd.dependency.spatial, dd.dependency.temporal, dd.active)
         };
@@ -113,7 +109,7 @@ impl Admission {
             || (attached.is_some() && frame < self.attached_at)
         {
             self.record_discard(restarted);
-            return false;
+            return None;
         }
         let supported = i32::from(temporal) <= crate::layers::MAX_TEMPORAL
             && (codec == str0m::format::Codec::Vp8
@@ -135,7 +131,7 @@ impl Admission {
         {
             let previous = self.last_mask.replace((extended, active));
             if !supported {
-                self.pending_mask = Some((sequence, active));
+                self.pending_mask = Some((extended, active));
                 if previous.map_or(0, |(_, mask)| mask) != active
                     && let Some(structure) = self.structure.as_ref()
                 {
@@ -146,7 +142,7 @@ impl Admission {
         if !supported {
             self.record_discard(restarted);
         }
-        supported
+        supported.then_some(extended)
     }
 }
 
@@ -161,26 +157,29 @@ impl str0m::rtp::VideoAdmission for Admission {
         use str0m::format::Codec;
         if !self.disabled {
             if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
-                let supported = self.descriptor(codec, &raw.0, header.sequence_number, clock);
-                if supported && std::mem::take(&mut self.rate_restart) {
+                let Some(extended) = self.descriptor(codec, &raw.0, header.sequence_number, clock)
+                else {
+                    return false;
+                };
+                if std::mem::take(&mut self.rate_restart) {
                     header.ext_vals.user_values.set(RateRestart);
                 }
-                if supported && let Some(snapshot) = self.pending_clock.take() {
+                if let Some(snapshot) = self.pending_clock.take() {
                     header.ext_vals.user_values.set(snapshot);
                 }
-                if supported && let Some(pending) = self.pending.take() {
+                if let Some(pending) = self.pending.take() {
                     header.ext_vals.user_values.set(pending);
                 }
-                if supported && let Some((sequence, active)) = self.pending_mask.take() {
+                if let Some((sequence, active)) = self.pending_mask.take() {
                     // Compute the distance before the forwarding path removes
-                    // padding positions from the source sequence space.
+                    // padding. Filtered packets can span multiple RTP cycles.
                     header.ext_vals.user_values.set(PendingMask {
-                        offset: sequence.wrapping_sub(header.sequence_number) as i16,
+                        offset: i128::from(sequence) - i128::from(extended),
                         active,
                         maximum: self.pending_maximum.take(),
                     });
                 }
-                return supported;
+                return true;
             }
             self.disabled = codec != Codec::Av1;
         }
@@ -1473,7 +1472,7 @@ impl RateParser {
         }
         let sequence = i128::from(sequence);
         if let Some(mask) = values.user_values.get::<PendingMask>() {
-            let position = sequence + i128::from(mask.offset);
+            let position = sequence + mask.offset;
             if self.active.is_none_or(|(last, _)| position > last) {
                 self.active = Some((position, mask.active));
                 self.maximum = mask.maximum;
@@ -1812,4 +1811,33 @@ fn rejected_dd_clock_distinguishes_layer_drops_from_silence() {
         assert_eq!(receive(60, &[196, 0, 4]), None);
         assert_eq!(receive(91, &initial), Some((1, 65537, 65537)));
     }
+}
+
+#[test]
+fn dd_rate_orders_filtered_masks_across_more_than_half_a_sequence_cycle() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    let mut admission = Admission::default();
+    let mut rates = RateParser::default();
+    let mut receiver = PacketReceiver::default();
+    let now = std::time::Instant::now();
+    let mut receive = |sequence: u16, bytes: &[u8]| {
+        let mut header = str0m::rtp::RtpHeader {
+            sequence_number: sequence,
+            ..Default::default()
+        };
+        header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+        if !admission.admit(Codec::Av1, &mut header, &[1], None) {
+            return None;
+        }
+        let packet = receiver.parse(&header.ext_vals, sequence.into(), now, false).unwrap();
+        assert_eq!(packet.active, 1);
+        rates.parse(&header.ext_vals, u64::from(sequence)).unwrap().maximum
+    };
+    assert_eq!(receive(1, &[0xc3, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0]), Some((0, 4)));
+    assert_eq!(receive(2, &[0xc4, 0, 2, 64]), None);
+    // A filtered packet without a mask advances the sequence clock.
+    assert_eq!(receive(30000, &[0xc4, 0, 3]), None);
+    assert_eq!(receive(40000, &[0xc3, 0, 4, 68]), Some((0, 0)));
+    assert_eq!(receive(40001, &[0xc3, 0, 5]), None);
+    assert_eq!(rates.active, Some((40000, 1)));
 }
