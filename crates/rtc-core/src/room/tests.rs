@@ -8812,6 +8812,9 @@ fn check_backup_codec_announcement(
     wrong_kind.kind = TrackKind::Audio;
     room.media_arrives(wrong_kind, now);
     assert!(room.participants[&owner.sid].parked_media.is_empty());
+    let peer = room.join(params("codec-peer", 17, true), now).unwrap();
+    room.take_effects();
+    let now = now + Duration::from_secs(2);
     let backup_id = if announced_mime == "video/VP9" {
         room.handle_media_event(
             MediaEvent::PublisherCodecAlias {
@@ -8835,6 +8838,16 @@ fn check_backup_codec_announcement(
     let info = &room.participants[&owner.sid].info.tracks[0];
     assert_eq!(info.codecs[0].mid, "0");
     assert_eq!(info.codecs[1].mid, "1");
+    let stored = room
+        .get_participant_stored(&Identity::from("multi-codec-owner"))
+        .unwrap();
+    assert_eq!(stored.tracks[0].codecs[1].mid, "1");
+    assert!(signals_to(&effects, &peer.sid).iter().any(|event| matches!(
+        event,
+        SignalEvent::ParticipantUpdate(rows) if rows.iter().any(|row|
+            row.sid == owner.sid && row.tracks.iter().any(|t|
+                t.sid == track && t.codecs[1].mid == "1"))
+    )));
     let expected_mime = if announced_mime == "video/VP8" {
         "video/VP8"
     } else {

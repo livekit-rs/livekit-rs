@@ -553,6 +553,9 @@ impl Room {
             if visible {
                 p.mark_dirty();
             }
+            // Go onMediaTrack reports an existing publication once its
+            // primary receiver is present. Only the primary sets the track MID.
+            let notify = visible && p.ready && !info.mid.is_empty();
             let primary_cid = info
                 .codecs
                 .first()
@@ -569,6 +572,9 @@ impl Room {
                 track_sid: info.sid.clone(),
             });
             self.media(MediaCommand::UpdatePublishedTrack { track: spec });
+            if notify {
+                self.broadcast_participant(&sid, false, false, now);
+            }
             return;
         }
         if released {
