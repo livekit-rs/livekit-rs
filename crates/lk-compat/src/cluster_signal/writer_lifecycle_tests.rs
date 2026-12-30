@@ -5,6 +5,25 @@ use crate::service_bus::{
     redis_transport::TransportLimits,
     wire::{CompressionPolicy, WireLimits},
 };
+
+#[test]
+fn relay_snapshot_leaves_refilled_slots_for_the_next_send() {
+    let (tx, mut rx) = mpsc::channel(2);
+    tx.try_send(vec![1]).unwrap();
+    tx.try_send(vec![2]).unwrap();
+    {
+        let mut snapshot = queued_signals(&mut rx);
+        assert_eq!(snapshot.next(), Some(vec![1]));
+        tx.try_send(vec![3]).unwrap();
+        drop(tx);
+        assert_eq!(snapshot.next(), Some(vec![2]));
+        assert_eq!(snapshot.next(), None);
+    }
+    assert!(rx.is_closed());
+    assert_eq!(queued_signals(&mut rx).collect::<Vec<_>>(), [vec![3]]);
+    assert!(rx.is_empty());
+}
+
 fn relay_config() -> RelayConfig {
     RelayConfig {
         retry_timeout: Duration::from_secs(10),

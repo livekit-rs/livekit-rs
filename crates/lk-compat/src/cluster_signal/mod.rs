@@ -323,6 +323,14 @@ impl Drop for RemoteSession {
     }
 }
 
+/// Go's signalMessageSink takes a queue snapshot under its lock. Each
+/// receive here frees a channel slot immediately, so stop at the original
+/// tail even if another task keeps filling those slots.
+fn queued_signals(input: &mut mpsc::Receiver<Vec<u8>>) -> impl Iterator<Item = Vec<u8>> + '_ {
+    let count = input.len();
+    std::iter::from_fn(|| input.try_recv().ok()).take(count)
+}
+
 async fn write_batches<S: Message + Default + prost::Name>(
     sender: StreamSender<S>,
     mut input: mpsc::Receiver<Vec<u8>>,
@@ -338,9 +346,7 @@ async fn write_batches<S: Message + Default + prost::Name>(
         let first =
             tokio::select! {biased;_=stop.cancelled()=>return Ok(()),first=input.recv()=>first};
         let mut batch = first.into_iter().collect::<Vec<_>>();
-        while let Ok(raw) = input.try_recv() {
-            batch.push(raw);
-        }
+        batch.extend(queued_signals(&mut input));
         let encode = if response {
             codec::response_batch
         } else {
@@ -372,10 +378,11 @@ async fn write_batches<S: Message + Default + prost::Name>(
                             return Err(RpcError::new("unknown", "signal write failed"));
                         }
                         seq = seq.saturating_add(batch.len() as u64);
-                        while input.try_recv().is_ok() {
-                            seq = seq.saturating_add(1);
-                        }
-                        if input.is_closed() {
+                        let dropped = queued_signals(&mut input).count();
+                        seq = seq.saturating_add(dropped as u64);
+                        // A final message can arrive during that drain. It
+                        // still belongs to the next send, including its close bit.
+                        if input.is_closed() && input.is_empty() {
                             return Ok(());
                         }
                         tracing::warn!(error=%error,"could not send signal message");
@@ -392,9 +399,7 @@ async fn write_batches<S: Message + Default + prost::Name>(
                     // peer that already saw it can skip it and still receive
                     // newly queued signals (especially Leave) and the close bit.
                     let previous_len = batch.len();
-                    while let Ok(message) = input.try_recv() {
-                        batch.push(message);
-                    }
+                    batch.extend(queued_signals(&mut input));
                     let draining = input.is_closed() && input.is_empty();
                     if batch.len() != previous_len || draining != closing {
                         closing = draining;
@@ -798,17 +803,24 @@ async fn owner_session(
     ));
     let mut refresh = crate::signal::session::PeriodicRefresh::default();
     let mut writer_joined = false;
+    let mut sent_output = false;
     let mut result:Result<(),RpcError> = async { 'reactor: loop {
+        // Keep shutdown and writer failures first. After an owner event,
+        // poll admission, token refresh and queued client requests once
+        // before more output, even when the room continually emits updates.
+        let control_turn = std::mem::take(&mut sent_output);
         tokio::select! {biased;_=stop.cancelled()=>break Ok(()),result=&mut writer,if !writer_joined=>{
             writer_joined=true;
             let result = result.map_err(failure).and_then(|r|r);
             if !relay_closed.is_cancelled() || requests.is_empty() { break result; }
-        },_=relay_closed.cancelled(),if pending_initial_join.is_some() && requests.is_empty()=>break Ok(()),output=handle.output.recv(),if pending_initial_join.is_none() && !writer_joined=>{
+        },_=relay_closed.cancelled(),if pending_initial_join.is_some() && requests.is_empty()=>break Ok(()),
+        output = handle.output.recv(), if !control_turn && pending_initial_join.is_none() && !writer_joined => {
             match output{Some(SessionOutput::Signal(event))=>{
                 if !input_admitted && matches!(&event, SignalEvent::Join(_)) {
                     pending_initial_join = Some(event);
                     continue;
                 }
+                sent_output = true;
                 refresh.observe(&event);
                 if let Some(raw)=context.compose_wire(event,&sid){tokio::select!{biased;_=stop.cancelled()=>break Ok(()),result=responses.send(raw)=>if result.is_err(){break Ok(())}}}
             },Some(SessionOutput::Close)|None=>break Ok(())}
@@ -835,7 +847,9 @@ async fn owner_session(
                     result=responses.send(response.encode_to_vec())=>if result.is_err(){break Ok(())}
                 }
             }
-        },value=requests.recv(),if input_admitted=>{
+        },
+        // On EOF, drain already queued owner responses before closing.
+        value = requests.recv(), if input_admitted && (!control_turn || !requests.is_empty()) => {
             let Some(raw)=value else{break Ok(())};
                 let request:pb::SignalRequest=lk_protocol::wire::decode(&raw).map_err(failure)?;
                 let inbound=if matches!(&request.message,Some(pb::signal_request::Message::StoreDataBlobRequest(_)|pb::signal_request::Message::GetDataBlobRequest(_))){crate::signal::blob::decode_request(&raw).map_err(failure)?}else{match request.message.as_ref(){
@@ -851,7 +865,9 @@ async fn owner_session(
                     Inbound::Reply(response)=>{tokio::select!{biased;_=stop.cancelled()=>break 'reactor Ok(()),_=responses.send(response.encode_to_vec())=>{}}},
                     Inbound::ForwardAndReply(request,response)=>{tokio::select!{biased;_=stop.cancelled()=>break 'reactor Ok(()),_=responses.send(response.encode_to_vec())=>{}};if !tokio::select!{biased;_=stop.cancelled()=>false,result=handle.send(*request)=>result}{break 'reactor Ok(());}},Inbound::Ignore=>{}
                 }
-        }}
+        },
+        _ = std::future::ready(()), if control_turn => continue,
+        }
     }}.await;
     drop(handle);
     drop(responses);
