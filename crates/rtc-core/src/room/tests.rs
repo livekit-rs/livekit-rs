@@ -4371,6 +4371,56 @@ fn data_track_and_media_share_subscription_budget_and_release_missing_entries() 
 }
 
 #[test]
+fn data_track_batch_announces_each_new_handle() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("publisher", 17, true), now).unwrap();
+    let mut sp = params("recorder", 17, true);
+    sp.grants.video.recorder = true;
+    sp.auto_subscribe_data_track = false;
+    let sub = room.join(sp, now).unwrap();
+    activate_data_participant(&mut room, &sub.sid, now);
+    for (handle, name) in [(3, "first"), (4, "second")] {
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::PublishDataTrack(data_publish(handle, name)),
+            now,
+        );
+    }
+    let updates: Vec<_> = room.participants[&publisher.sid]
+        .info
+        .data_tracks
+        .iter()
+        .map(|track| DataTrackSubscriptionUpdate {
+            track_sid: track.sid.clone(),
+            subscribe: true,
+            target_fps: None,
+        })
+        .collect();
+    room.take_effects();
+    for expected in [vec![1, 2], vec![]] {
+        room.handle_request(
+            &sub.sid,
+            sub.generation,
+            SessionRequest::DataSubscription(updates.clone()),
+            now,
+        );
+        let sizes: Vec<_> = room
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Signal {
+                    to,
+                    event: SignalEvent::DataTrackSubscriberHandles(handles),
+                } if to == sub.sid => Some(handles.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, expected);
+    }
+}
+
+#[test]
 fn data_track_handle_exhaustion_preserves_existing_routes_and_never_wraps() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();

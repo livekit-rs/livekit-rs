@@ -317,7 +317,7 @@ impl Room {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let mut changed = Vec::new();
+        let mut removed = Vec::new();
         for (subscriber, track) in candidates {
             // Resolve the track before considering the recorder exemption. A
             // pending subscription has no downtrack and must not consume a handle.
@@ -362,7 +362,7 @@ impl Room {
             let first_to_publisher = publisher
                 .as_ref()
                 .is_some_and(|publisher| !self.subscribes_to_participant(&subscriber, publisher));
-            let mut probe = None;
+            let mut attached = false;
             if let Some(p) = self.participants.get_mut(&subscriber) {
                 let bound = p
                     .data_subscriptions
@@ -379,29 +379,28 @@ impl Room {
                     if let Some(s) = p.data_subscriptions.get_mut(&track) {
                         s.handle = Some(handle);
                     }
-                    if first_to_publisher {
-                        probe = publisher;
-                    }
-                    changed.push(subscriber.clone());
+                    attached = true;
                 } else if !allowed && bound {
                     if let Some(s) = p.data_subscriptions.get_mut(&track) {
                         s.handle = None;
                     }
-                    changed.push(subscriber.clone());
+                    removed.push(subscriber.clone());
                 }
             }
-            if let Some(publisher) = probe {
-                self.subscribe_probe(&subscriber, &publisher);
+            if attached && let Some(publisher) = publisher {
+                // Go signals demand in AddSubscriber and sends the current
+                // handle map after each successful subscribe, even in a batch.
+                self.update_data_demand(&publisher, &track, now);
+                if first_to_publisher {
+                    self.subscribe_probe(&subscriber, &publisher);
+                }
+                self.send_data_handles(&subscriber);
             }
         }
-        changed.sort();
-        changed.dedup();
-        // Go reports demand from inside `AddSubscriber`/`RemoveSubscriber`
-        // (`subscriptionmanager.go:1259`, `:1278`, `:1284`, `:1304`), which run before the subscriber's
-        // handle frame goes out (`notifyDataTrackSubscriberHandles`, `:176`) -- measured on the
-        // reference as the demand frame leading the handle frame by a fraction of a millisecond.
+        removed.sort();
+        removed.dedup();
         self.refresh_data_demand(now);
-        for subscriber in changed {
+        for subscriber in removed {
             self.send_data_handles(&subscriber);
         }
     }
