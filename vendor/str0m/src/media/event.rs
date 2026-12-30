@@ -293,6 +293,18 @@ pub struct Vp9FrameDependencies(pub [Option<bool>; 3]);
 #[derive(Clone, Copy, Debug)]
 pub struct Vp9CaptureTimes(pub [Option<crate::rtp_::AbsCaptureTime>; 3]);
 
+/// Original VP9 payload boundaries, in source sequence order before layer selection.
+#[derive(Clone, Debug)]
+pub struct Vp9Fragments(pub(crate) std::sync::Arc<[Vp9Fragment]>);
+
+#[derive(Clone, Debug)]
+pub(crate) struct Vp9Fragment {
+    pub spatial: u8,
+    pub len: usize,
+    pub received: Instant,
+    pub capture: Option<crate::rtp_::AbsCaptureTime>,
+}
+
 // Local-only metadata lives behind the existing type map. It has no wire
 // serializer and does not enlarge Event/RtpPacket/RtpMeta inline layout.
 #[derive(Clone, Debug)]

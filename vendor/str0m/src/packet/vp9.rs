@@ -234,12 +234,39 @@ impl Packetizer for Vp9Packetizer {
 }
 
 impl Vp9Packetizer {
+    #[cfg(test)]
     pub(crate) fn packetize_forwarding(
         &mut self,
         mtu: usize,
         payload: &[u8],
         hint: crate::media::Vp9Forwarding,
     ) -> Result<Vec<Vec<u8>>, PacketError> {
+        self.packetize_fragments(mtu, payload, hint, None, &mut Vec::new())
+    }
+
+    pub(crate) fn packetize_fragments(
+        &mut self,
+        mtu: usize,
+        payload: &[u8],
+        hint: crate::media::Vp9Forwarding,
+        fragments: Option<&crate::media::Vp9Fragments>,
+        sources: &mut Vec<(std::time::Instant, usize)>,
+    ) -> Result<Vec<Vec<u8>>, PacketError> {
+        // A transformed payload may no longer match its original boundaries.
+        // Validate only retained layers, without renumbering source positions.
+        let layout = fragments.filter(|layout| {
+            let mut end = 0;
+            for (sid, expected) in hint.ends.into_iter().enumerate() {
+                if let Some(expected) = expected {
+                    end += layout.0.iter().filter(|p| usize::from(p.spatial) == sid)
+                        .map(|p| p.len).sum::<usize>();
+                    if end != expected {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
         if !self.initialized {
             #[cfg(test)]
             {
@@ -271,11 +298,30 @@ impl Vp9Packetizer {
             let Some(capacity) = mtu.checked_sub(headroom).filter(|n| *n > 0) else {
                 return Ok(Vec::new());
             };
-            let parts = body.chunks(capacity);
-            let count = parts.len();
-            for (index, part) in parts.enumerate() {
-                let first = index == 0;
-                let last = index + 1 == count;
+            let mut input = layout.into_iter().flat_map(|layout| {
+                layout.0.iter().rev().enumerate().rev()
+                    .filter(|(_, p)| usize::from(p.spatial) == spatial)
+            });
+            let mut offset = 0;
+            let mut boundary = 0;
+            let mut source = None;
+            while offset < body.len() {
+                if offset == boundary {
+                    if let Some((distance, fragment)) = input.next() {
+                        boundary += fragment.len;
+                        source = Some((fragment.received, distance));
+                    } else {
+                        boundary = body.len();
+                    }
+                }
+                if let Some(source) = source {
+                    sources.push(source);
+                }
+                let first = offset == 0;
+                let stop = boundary.min(offset.saturating_add(capacity));
+                let part = &body[offset..stop];
+                offset = stop;
+                let last = offset == body.len();
                 let flexible = hint.picture_bits > 0 && hint.flexible[spatial];
                 let predicted = if hint.picture_bits > 0 {
                     hint.predicted[spatial]
@@ -1269,6 +1315,23 @@ mod test {
             } else {
                 let mut payload = Vec::new();
                 let mut extra = CodecExtra::None;
+                // LiveKit rejects descriptors without media. Still check the
+                // parsed fields for these vectors with a payload byte added.
+                if expected.is_empty() {
+                    assert_eq!(
+                        p.depacketize(b, &mut payload, &mut extra),
+                        Err(PacketError::ErrShortPacket),
+                        "{name}"
+                    );
+                    assert!(payload.is_empty());
+                    let mut with_media = b.to_vec();
+                    with_media.push(0xaa);
+                    p = Vp9Depacketizer::default();
+                    p.depacketize(&with_media, &mut payload, &mut extra)?;
+                    assert_eq!(pkt, p, "{name}");
+                    assert_eq!(payload, [0xaa], "{name}");
+                    continue;
+                }
                 p.depacketize(b, &mut payload, &mut extra)?;
                 assert_eq!(pkt, p, "{name}: expected {pkt:?}, but got {p:?}");
                 assert_eq!(payload, expected);
@@ -1874,6 +1937,32 @@ mod original_reference_translation_tests {
             keyframe,
         }
     }
+    #[test]
+    fn filtered_vp9_keeps_original_packet_positions_even_when_split() {
+        use crate::media::{Vp9Fragment, Vp9Fragments};
+        let now = std::time::Instant::now();
+        let later = now + std::time::Duration::from_millis(1);
+        let fragment = |spatial, len, received| Vp9Fragment {
+            spatial,
+            len,
+            received,
+            capture: None,
+        };
+        let layout = Vp9Fragments(vec![
+            fragment(0, 1, now),
+            fragment(0, 4, later),
+            fragment(1, 2, later),
+        ].into());
+        let mut frame = hint(1, true, [0; 3]);
+        frame.ends = [Some(5), None, None];
+        let mut sources = Vec::new();
+        let packets = Vp9Packetizer::default()
+            .packetize_fragments(10, &[1, 2, 3, 4, 5], frame, Some(&layout), &mut sources)
+            .unwrap();
+        assert_eq!(sources, [(now, 2), (later, 1), (later, 1)]);
+        assert_eq!(packets.iter().map(|p| p[0] & 12).collect::<Vec<_>>(), [8, 0, 4]);
+    }
+
     #[test]
     fn original_flexible_references_translate_across_compacted_temporal_pictures() {
         let mut p = Vp9Packetizer::default();

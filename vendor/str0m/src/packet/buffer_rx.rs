@@ -730,7 +730,10 @@ impl DepacketizingBuffer {
         let mut vp8_head: Option<crate::media::Vp8Forwarding> = None;
         let mut fragments = (start != stop && matches!(self.depack, CodecDepacketizer::Vp8(_)))
             .then(|| Vec::with_capacity(stop - start + 1));
+        let mut vp9_parts = (start != stop && matches!(self.depack, CodecDepacketizer::Vp9(_)))
+            .then(|| Vec::with_capacity(stop - start + 1));
         for entry in self.queue.range_mut(start..=stop) {
+            let offset = data.len();
             self.depack
                 .depacketize(entry.remaining(), &mut data, &mut codec_extra)?;
             logical_rtp_bytes = logical_rtp_bytes.saturating_add(entry.logical_rtp_bytes);
@@ -784,6 +787,14 @@ impl DepacketizingBuffer {
             }
             if let CodecDepacketizer::Vp9(vp9) = &self.depack {
                 if vp9.l {
+                    if let Some(parts) = &mut vp9_parts {
+                        parts.push(crate::media::Vp9Fragment {
+                            spatial: vp9.sid,
+                            len: data.len() - offset,
+                            received: entry.meta.received,
+                            capture: entry.meta.header.ext_vals.abs_capture_time,
+                        });
+                    }
                     packet_meta.vp9_dependency = Some((vp9.sid, vp9.d));
                     packet_meta
                         .header
@@ -827,6 +838,11 @@ impl DepacketizingBuffer {
                 }
             }
             meta.push(packet_meta);
+        }
+        if let Some(parts) = vp9_parts.filter(|p| p.len() == meta.len())
+            && let Some(last) = meta.last_mut()
+        {
+            last.header.ext_vals.user_values.set(crate::media::Vp9Fragments(parts.into()));
         }
         if let (Some(head), Some(first)) = (vp8_head, meta.first_mut()) {
             first.header.ext_vals.user_values.set(head);

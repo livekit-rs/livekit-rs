@@ -87,7 +87,11 @@ impl Payloader {
             ext_vals.user_values.get::<crate::media::Vp9Forwarding>(),
         ) {
             forwarding_vp9 = true;
-            packetizer.packetize_forwarding(mtu, data.as_ref(), *hint)?
+            packetizer.packetize_fragments(
+                mtu, data.as_ref(), *hint,
+                ext_vals.user_values.get::<crate::media::Vp9Fragments>(),
+                &mut sources,
+            )?
         } else if let (crate::packet::CodecPacketizer::Vp8(packetizer), Some(hint)) = (
             &mut self.pack,
             ext_vals.user_values.get::<crate::media::Vp8Forwarding>(),
@@ -125,9 +129,14 @@ impl Payloader {
                 // A frame's merged capture time can belong to its last packet.
                 // Preserve each source extension on its first outgoing piece only.
                 if first || sources[idx - 1].1 != distance {
-                    pkt_ext_vals.abs_capture_time = fragments
-                        .and_then(|layout| layout.0.iter().rev().nth(distance))
-                        .and_then(|part| part.capture);
+                    pkt_ext_vals.abs_capture_time = if forwarding_vp9 {
+                        ext_vals.user_values.get::<crate::media::Vp9Fragments>()
+                            .and_then(|layout| layout.0.iter().rev().nth(distance))
+                            .and_then(|part| part.capture)
+                    } else {
+                        fragments.and_then(|layout| layout.0.iter().rev().nth(distance))
+                            .and_then(|part| part.capture)
+                    };
                 }
                 source_at = received;
                 pkt_ext_vals.user_values.remove::<crate::media::Vp8Fragments>();
@@ -143,14 +152,17 @@ impl Payloader {
                 pkt_ext_vals.rtx_source_spatial = (data[3] >> 1) & 7;
                 // B marks the first fragment of this spatial component.
                 // A selected subset may omit the publisher's first component.
-                if let Some(captures) = ext_vals.user_values.get::<crate::media::Vp9CaptureTimes>() {
+                pkt_ext_vals.user_values.remove::<crate::media::Vp9Fragments>();
+                if sources.is_empty()
+                    && let Some(captures) = ext_vals.user_values.get::<crate::media::Vp9CaptureTimes>()
+                {
                     pkt_ext_vals.abs_capture_time = if data[0] & 0x08 != 0 {
                         captures.0[usize::from(pkt_ext_vals.rtx_source_spatial)]
                     } else {
                         None
                     };
-                    pkt_ext_vals.user_values.remove::<crate::media::Vp9CaptureTimes>();
                 }
+                pkt_ext_vals.user_values.remove::<crate::media::Vp9CaptureTimes>();
                 if pkt_ext_vals.rtx_base_only && pkt_ext_vals.rtx_source_spatial != 0 {
                     nackable = false;
                 }
