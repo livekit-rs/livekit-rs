@@ -145,6 +145,26 @@ pub enum HttpsError {
     Transport(String),
 }
 
+/// Derive the previous hop for same-origin webhook redirects. Never forward
+/// the receiver's query parameters or an explicit referrer across origins.
+fn redirect_referer(
+    previous: &url::Url,
+    next: &url::Url,
+    explicit: Option<&header::HeaderValue>,
+) -> Option<header::HeaderValue> {
+    if previous.origin() != next.origin() {
+        return None;
+    }
+    if let Some(value) = explicit.filter(|value| !value.is_empty()) {
+        return Some(value.clone());
+    }
+    let mut source = previous.clone();
+    source.set_password(None).ok()?;
+    source.set_username("").ok()?;
+    source.set_fragment(None);
+    source.as_str().parse().ok()
+}
+
 /// Go net/url treats the redirect path as bytes. Escape undecodable
 /// octets individually so distinct resource names never collapse to U+FFFD.
 fn redirect_location(raw: &[u8]) -> Cow<'_, str> {
@@ -611,6 +631,7 @@ impl HttpsClient {
             let mut method = Method::POST;
             let mut body = body;
             let mut headers = headers;
+            let mut explicit_referer = headers.get(header::REFERER).cloned();
             for hop in 0..10 {
                 self.check_literal(&url)?;
                 let mut request = Request::builder()
@@ -667,7 +688,12 @@ impl HttpsClient {
                         "redirect must use http or https".into(),
                     ));
                 }
+                headers.remove(header::REFERER);
+                if let Some(value) = redirect_referer(&url, &next, explicit_referer.as_ref()) {
+                    headers.insert(header::REFERER, value);
+                }
                 if url.origin() != next.origin() {
+                    explicit_referer = None;
                     headers.remove(header::AUTHORIZATION);
                     headers.remove(header::COOKIE);
                     headers.remove(header::PROXY_AUTHORIZATION);
@@ -876,12 +902,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn webhook_redirect_referer_omits_credentials_and_stays_on_origin() {
+        let source = url::Url::parse("https://user:pass@example.org/hook?x=1#local").unwrap();
+        let target = source.join("/next").unwrap();
+        let explicit = header::HeaderValue::from_static("https://example.org/custom");
+        assert_eq!(
+            redirect_referer(&source, &target, None).unwrap(),
+            "https://example.org/hook?x=1"
+        );
+        assert_eq!(redirect_referer(&source, &target, Some(&explicit)), Some(explicit.clone()));
+        for url in ["http://example.org/", "https://other.example.org/", "https://example.org:9443/"] {
+            let target = url::Url::parse(url).unwrap();
+            assert!(redirect_referer(&source, &target, None).is_none());
+            assert!(redirect_referer(&source, &target, Some(&explicit)).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn webhook_redirect_retains_body_headers_only_while_replaying_post() {
         let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
+            let mut previous = None;
+            let host = listener.local_addr().unwrap();
             for (method, path, status) in [
                 ("POST", "/", 307),
                 ("POST", "/%e5%bd%95%e5%88%b6", 307),
@@ -895,6 +940,9 @@ mod tests {
                 }
                 let head = String::from_utf8(buf).unwrap().to_ascii_lowercase();
                 assert!(head.starts_with(&format!("{} {path} ", method.to_ascii_lowercase())));
+                let referer = head.lines().find_map(|line| line.strip_prefix("referer: "));
+                assert_eq!(referer, previous.as_deref());
+                previous = Some(format!("http://{host}{path}"));
                 for field in [
                     "content-type",
                     "content-language",
