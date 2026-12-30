@@ -650,10 +650,10 @@ impl MediaEngine {
                     d.av1_packet_sequences
                         .reset(*packet.seq_no, *stream.next_source_seq_no(*packet.seq_no));
                 }
-                if selected && !was_active && !up.one_dd_incomplete_sr() {
+                if selected && !was_active {
                     d.resume_packet_clock(
                         packet.time,
-                        Some(packet.header.timestamp),
+                        (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
                         packet.timestamp,
                     );
                 }

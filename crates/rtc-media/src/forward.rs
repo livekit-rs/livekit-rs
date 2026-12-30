@@ -1557,12 +1557,10 @@ impl MediaEngine {
                 });
                 // Same-layer and multi-spatial single-stream video already
                 // use the reference RTP clock (Go getRefLayerRTPTimestamp).
-                if resumed && is_video && (data.rid.is_none() || up.svc)
-                    && !up.one_dd_incomplete_sr()
-                {
+                if resumed && is_video && (data.rid.is_none() || up.svc) {
                     d.resume_packet_clock(
                         data.time,
-                        Some(data.time.numer() as u32),
+                        (!up.one_dd_incomplete_sr()).then_some(data.time.numer() as u32),
                         data.network_time,
                     );
                 }

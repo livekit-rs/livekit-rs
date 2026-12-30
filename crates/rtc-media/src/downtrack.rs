@@ -857,8 +857,7 @@ impl DownTrack {
     ) {
         let offset = self
             .last_out
-            .zip(mapped)
-            .and_then(|(last, ts)| self.resume_offset(input, ts, last, arrival));
+            .and_then(|last| self.resume_offset(input, mapped, last, arrival));
         if let Some(offset) = offset {
             self.commit_switch_clock(offset);
         } else {
@@ -913,7 +912,7 @@ impl DownTrack {
             ))
         };
         if self.current < 0 {
-            return Ok(mapped.and_then(|ts| self.resume_offset(input, ts, last, arrival)));
+            return Ok(self.resume_offset(input, mapped, last, arrival));
         }
         self.switch_offset(input, mapped, last).map(Some).ok_or(())
     }
@@ -921,7 +920,7 @@ impl DownTrack {
     fn resume_offset(
         &self,
         input: MediaTime,
-        mapped: u32,
+        mapped: Option<u32>,
         last: OutClock,
         arrival: Instant,
     ) -> Option<i64> {
@@ -931,7 +930,11 @@ impl DownTrack {
         }
         let rate = i64::from(last.freq.get());
         let expected = self.expected_timestamp(last, arrival) as i64 - last.numer as i64;
-        let delta = mapped.wrapping_add(offset).wrapping_sub(last.numer as u32) as i32;
+        // With incomplete SRs Go uses the last outgoing timestamp itself
+        // as the reference. It already includes the startup offset.
+        let delta = mapped.map_or(0, |ts| {
+            ts.wrapping_add(offset).wrapping_sub(last.numer as u32) as i32
+        });
         // Go processSourceSwitch allows 200 ms after publisher mute, otherwise 2 s.
         let tolerance = if self.resume_after_pub_mute {
             rate / 5
@@ -3555,6 +3558,32 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_sr_resume_uses_last_output_until_lag_exceeds_threshold() {
+        let t = Instant::now();
+        let time = |v| MediaTime::new(v, Frequency::NINETY_KHZ);
+        for (muted, pause_ms, expected) in [
+            (false, 2000, 90_001),
+            (false, 2001, 270_090),
+            (true, 200, 90_001),
+            (true, 201, 108_090),
+        ] {
+            let mut d = video(t);
+            d.commit_switch_clock(-10_000);
+            d.out_time(time(100_000), t);
+            d.media_started();
+            let now = t + Duration::from_millis(pause_ms);
+            if muted {
+                d.set_pub_muted(true, t);
+                d.set_pub_muted(false, now);
+            } else {
+                d.stop_forwarding();
+            }
+            d.resume_packet_clock(time(500), None, now);
+            assert_eq!(d.out_time(time(500), now).numer(), expected);
+        }
+    }
+
+    #[test]
     fn simulcast_resume_preserves_paced_reference_until_mute_threshold() {
         let t = Instant::now();
         let mut d = video(t);
@@ -3563,7 +3592,7 @@ mod tests {
         d.media_started();
         let last = d.last_out.unwrap();
         let arrival = t + Duration::from_secs(3);
-        let offset = |d: &DownTrack, ts| d.resume_offset(time(10_000), ts, last, arrival);
+        let offset = |d: &DownTrack, ts| d.resume_offset(time(10_000), Some(ts), last, arrival);
         assert_eq!(offset(&d, 180_000), Some(170_000));
         assert_eq!(offset(&d, 179_999), None);
         d.set_pub_muted(true, t);

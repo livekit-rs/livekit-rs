@@ -396,10 +396,10 @@ impl MediaEngine {
                     d.av1_packet_sequences
                         .reset(*packet.seq_no, *stream.next_source_seq_no(*packet.seq_no));
                 }
-                if resuming && !up.one_dd_incomplete_sr() {
+                if resuming {
                     d.resume_packet_clock(
                         packet.time,
-                        Some(packet.header.timestamp),
+                        (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
                         packet.timestamp,
                     );
                 }
