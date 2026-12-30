@@ -333,6 +333,16 @@ impl Bridge {
                     }
                 }
             }
+            AgentWorkEvent::EvictFinishedDispatch {
+                room_sid,
+                dispatch_id,
+            } => {
+                // Room eviction requires all launches to have settled. A newer
+                // job can already own the old identity, so never send TerminateJob.
+                self.owned.retain(|_, owned| {
+                    owned.room_sid != room_sid || owned.dispatch != dispatch_id
+                });
+            }
             AgentWorkEvent::DeleteDispatch {
                 room_sid,
                 dispatch_id,

@@ -134,6 +134,11 @@ pub struct AgentLaunch {
 #[derive(Clone, Debug)]
 pub enum AgentWorkEvent {
     Launch(Box<AgentLaunch>),
+    /// Capacity eviction forgets finished jobs without terminating workers.
+    EvictFinishedDispatch {
+        room_sid: RoomSid,
+        dispatch_id: String,
+    },
     DeleteDispatch {
         key: RoomKey,
         room_sid: RoomSid,

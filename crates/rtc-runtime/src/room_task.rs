@@ -1260,8 +1260,7 @@ impl RoomTask {
         let evicted = self.dispatch_eviction(&dispatch.id)?;
         if let Some(id) = &evicted {
             self.agent_dispatches.remove(id);
-            self.emit_agent_work(crate::api::AgentWorkEvent::DeleteDispatch {
-                key: self.room.key().clone(),
+            self.emit_agent_work(crate::api::AgentWorkEvent::EvictFinishedDispatch {
                 room_sid: self.room.info().sid,
                 dispatch_id: id.clone(),
             });
@@ -1320,7 +1319,7 @@ impl RoomTask {
     }
 
     /// Append a committed job to its dispatch, whether the dispatch is still live or
-    /// parked in the drain after a delete-with-in-flight-launch. Returns `false` only
+    /// parked in the drain after a delete-with-in-flight-launch. Returns `None` only
     /// when no such dispatch exists (the caller maps that to `NotFound`).
     fn record_committed_job(&mut self, job: AgentJobRecord) -> Option<usize> {
         let dispatch = self
@@ -2964,6 +2963,11 @@ mod tests {
                 .is_ok(),
             "a settled in-flight launch frees the dispatch for eviction"
         );
+        assert!(matches!(
+            receiver.recv().await,
+            Some(crate::api::AgentWorkEvent::EvictFinishedDispatch { room_sid, dispatch_id })
+                if room_sid == room.sid && dispatch_id == default_id
+        ));
         manager.close_all().await;
         net.shutdown();
     }

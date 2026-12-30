@@ -412,6 +412,22 @@ async fn participant_left_only_terminates_the_selected_job_even_during_commit() 
         assert!(agent_left);
     }
     assert!(bridge.cleanup_queue.is_empty());
+
+    // A later assignment takes over the identity without a leave. The room
+    // can now evict the finished dispatch even if its worker still reports running.
+    bridge.committed(assigned("AJ_superseded"), Some(2));
+    let mut current = assigned("AJ_current");
+    current.job.dispatch_id = "AD_current".into();
+    bridge.committed(current, Some(0));
+    drop(context);
+    bridge.runtime_event(AgentWorkEvent::EvictFinishedDispatch {
+        room_sid: room.sid.clone(),
+        dispatch_id: "AD_live".into(),
+    });
+    bridge.release_completed_dispatches();
+    assert!(!bridge.owned.contains_key("AJ_superseded"));
+    assert!(bridge.owned.contains_key("AJ_current"));
+    assert!(bridge.cleanup_queue.is_empty());
     state.agents.shutdown().await;
     state.manager.close_all().await;
     net.shutdown();
