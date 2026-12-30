@@ -1706,7 +1706,16 @@ impl Rtc {
     /// block of a report is offered, in arrival order, like the loop in
     /// `pkg/sfu/downtrack.go:2193-2205`.
     pub fn take_receiver_report_counters(&mut self) -> Vec<ReceiverReportCounters> {
-        self.session.receiver_report_counters.drain(..).collect()
+        // A replacement subscription can reuse both MID and SSRC. Keep the
+        // same track's history across an encoder pause, but never seed its
+        // replacement with a loss window queued for the previous DownTrack.
+        let streams = &mut self.session.streams;
+        self.session.receiver_report_counters.drain(..)
+            .filter_map(|(source, report)| {
+                let sender = streams.stream_tx(&report.ssrc)?;
+                (sender.receiver_report_source_id() == source).then_some(report)
+            })
+            .collect()
     }
 
     /// Widen enabled video packet events beyond AV1 and VP9 to all video

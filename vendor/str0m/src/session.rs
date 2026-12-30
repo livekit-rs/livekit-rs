@@ -141,7 +141,7 @@ pub(crate) struct Session {
     pub(crate) receiver_report_rtt: VecDeque<crate::ReceiverReportRtt>,
     /// Reception report counters of senders the engine declared a repair flow for, collected
     /// independently of the RTT telemetry gates because adaptive protection reads them.
-    pub(crate) receiver_report_counters: VecDeque<crate::ReceiverReportCounters>,
+    pub(crate) receiver_report_counters: VecDeque<(u64, crate::ReceiverReportCounters)>,
     pub(crate) rtp_stream_restart_detection: bool,
     pub(crate) forwarding_timing_enabled: bool,
     /// Declared LiveKit upstream FlexFEC-03 flows and the authenticated packets that feed them.
@@ -2143,14 +2143,16 @@ impl Session {
                         if self.receiver_report_counters.len() >= MAX_RECEIVER_REPORT_COUNTERS {
                             self.receiver_report_counters.pop_front();
                         }
-                        self.receiver_report_counters.push_back(crate::ReceiverReportCounters {
+                        let counters = crate::ReceiverReportCounters {
                             mid: stream.mid(),
                             ssrc: report.ssrc,
                             extended_highest: report.max_seq,
                             cumulative_lost: report.packets_lost,
                             rtt_ms: stream.receiver_report_rtt_ms(),
                             received_at: now,
-                        });
+                        };
+                        self.receiver_report_counters
+                            .push_back((stream.receiver_report_source_id(), counters));
                     }
                     if !self.receiver_report_rtt_enabled {
                         continue;
@@ -3179,7 +3181,7 @@ impl Session {
     fn retire_fec_sender(&mut self, ssrc: Ssrc) {
         self.fec_egress.clear(ssrc);
         self.fec_egress.watch_reports(ssrc, false);
-        self.receiver_report_counters.retain(|report| report.ssrc != ssrc);
+        self.receiver_report_counters.retain(|(_, report)| report.ssrc != ssrc);
     }
 
     pub(crate) fn remove_stream_tx(&mut self, ssrc: Ssrc) -> bool {
@@ -6640,6 +6642,46 @@ mod tests {
             deliver(&mut session, 101, [101, 101], true),
             [("a".into(), KeyframeRequestKind::Pli)]
         );
+    }
+
+    #[test]
+    fn fec_reports_follow_subscription_across_pause_and_ssrc_reuse() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x41; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut rtc = crate::Rtc::new(now);
+        rtc.session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        for (ssrc, mid) in [(101u32, "a"), (102, "b")] {
+            rtc.session.streams.declare_stream_tx(ssrc.into(), None, MidRid(mid.into(), None));
+            rtc.watch_fec_reports(ssrc.into(), true);
+        }
+        let mut report = |rtc: &mut crate::Rtc, target: u8, seq: u8, loss: u8| {
+            let bytes = [
+                0x81, 201, 0, 7, 0, 0, 0, 9,
+                0, 0, 0, target, 0, 0, 0, loss, 0, 0, 0, seq,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            rtc.session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes));
+        };
+        report(&mut rtc, 101, 50, 0);
+        report(&mut rtc, 102, 60, 3);
+        report(&mut rtc, 101, 100, 25);
+        for ssrc in [101u32, 102] {
+            rtc.watch_fec_reports(ssrc.into(), false);
+            rtc.watch_fec_reports(ssrc.into(), true);
+        }
+        // Only the first sender changed subscriptions. The second paused FEC.
+        rtc.session.streams.stream_tx(&101.into()).unwrap().reset_receiver_report_source();
+        report(&mut rtc, 101, 150, 25);
+        report(&mut rtc, 102, 110, 5);
+        let counters = rtc.take_receiver_report_counters();
+        let windows: Vec<_> = counters.iter()
+            .map(|r| (*r.ssrc, r.extended_highest, r.cumulative_lost))
+            .collect();
+        assert_eq!(windows, [(102, 60, 3), (101, 150, 25), (102, 110, 5)]);
     }
 
     #[test]
