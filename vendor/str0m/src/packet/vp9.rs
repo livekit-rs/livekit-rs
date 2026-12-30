@@ -762,12 +762,12 @@ impl Vp9Depacketizer {
         }
 
         vp9_extra.pid = self.picture_id;
-        vp9_extra
-            .layers_widths
-            .copy_from_slice(&self.width[..MAX_SPATIAL_LAYERS]);
-        vp9_extra
-            .layers_heights
-            .copy_from_slice(&self.height[..MAX_SPATIAL_LAYERS]);
+        // Keep dimensions from the first fragment in this picture only.
+        // A reused depacketizer must not advertise a previous picture's layers.
+        if self.v {
+            vp9_extra.layers_widths = self.width;
+            vp9_extra.layers_heights = self.height;
+        }
         vp9_extra.is_keyframe |= !self.p && (self.sid == 0 || !self.l) && self.b;
 
         *extra = CodecExtra::Vp9(vp9_extra);
@@ -939,7 +939,13 @@ impl Vp9Depacketizer {
 
         self.ns = b >> 5;
         self.y = b & 0x10 != 0;
-        self.g = (b >> 1) & 0x7 != 0;
+        // Only G introduces a picture group. Ignore all three reserved bits.
+        self.g = b & 0x08 != 0;
+        self.width.fill(None);
+        self.height.fill(None);
+        self.pgtid.clear();
+        self.pgu.clear();
+        self.pgpdiff.clear();
 
         let ns = (self.ns + 1) as usize;
         self.ng = 0;
@@ -949,7 +955,7 @@ impl Vp9Depacketizer {
         }
 
         if self.y {
-            if reader.remaining_bits() < 4 * ns {
+            if reader.remaining_bytes() < 4 * ns {
                 return Err(PacketError::ErrShortPacket);
             }
 
@@ -980,7 +986,7 @@ impl Vp9Depacketizer {
             self.pgu.push(b & 0x10 != 0);
 
             let r = ((b >> 2) & 0x3) as usize;
-            if reader.remaining_bits() < r {
+            if reader.remaining_bytes() < r {
                 return Err(PacketError::ErrShortPacket);
             }
 
@@ -1000,6 +1006,43 @@ impl Vp9Depacketizer {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn vp9_scalability_structure_replaces_previous_group_and_layers() {
+        let mut parser = Vp9Depacketizer::default();
+        for (packet, reference) in [
+            (&[10, 56, 0, 1, 0, 2, 0, 3, 0, 4, 1, 4, 1, 170][..], 1),
+            (&[10, 24, 0, 5, 0, 6, 1, 4, 2, 170][..], 2),
+        ] {
+            let mut payload = Vec::new();
+            let mut extra = CodecExtra::None;
+            parser.depacketize(packet, &mut payload, &mut extra).unwrap();
+            assert_eq!(payload, [170]);
+            assert_eq!(parser.pgpdiff, [vec![reference]]);
+            assert_eq!(parser.pgtid, [0]);
+            assert_eq!(parser.pgu, [false]);
+            parser.depacketize(&[4, 171], &mut payload, &mut extra).unwrap();
+            let CodecExtra::Vp9(info) = extra else {
+                panic!("missing VP9 metadata")
+            };
+            assert_eq!(info.layers_widths, parser.width);
+            assert_eq!(info.layers_heights, parser.height);
+        }
+        assert_eq!(parser.width, [Some(5), None, None]);
+        assert_eq!(parser.height, [Some(6), None, None]);
+
+        // Reserved SS bits must not consume the first media byte as N_G.
+        let mut payload = Vec::new();
+        let mut extra = CodecExtra::None;
+        parser.depacketize(&[14, 6, 170], &mut payload, &mut extra).unwrap();
+        assert_eq!(payload, [170]);
+        let CodecExtra::Vp9(info) = extra else {
+            panic!("missing VP9 metadata")
+        };
+        assert_eq!(info.layers_widths, [None; 3]);
+        assert!(!parser.g);
+        assert!(parser.pgpdiff.is_empty());
+    }
 
     #[test]
     #[allow(clippy::erasing_op, clippy::identity_op)]
