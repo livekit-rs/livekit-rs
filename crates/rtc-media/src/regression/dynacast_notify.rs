@@ -2060,3 +2060,42 @@ fn measured_fps_refreshes_pending_settings_on_other_codecs() {
     assert_eq!(down.subscriber_temporal_limit, 1);
     assert!(down.settings_deadline().is_none());
 }
+
+#[test]
+fn published_average_bitrate_combines_codec_receivers_and_retires_reused_mids() {
+    let now = Instant::now();
+    let (mut engine, tracks) = fixture(2, Duration::ZERO, now);
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    let sid = TrackSid::from(SID);
+    for (i, (ui, _)) in tracks.into_iter().enumerate() {
+        let up = engine.ups.get_mut(ui).unwrap();
+        up.transport = tid;
+        engine.up_by_mid.insert((tid, up.mid), ui);
+        let metrics = &mut engine.transports.get_mut(&tid).unwrap().ingress_metrics;
+        let ssrc = i as u32 + 1;
+        let mut wire = [0u8; 128];
+        wire[0] = 0x80;
+        wire[1] = 96;
+        wire[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        metrics.wire(&wire, now + Duration::from_secs(i as u64));
+        metrics.received(crate::ingress_metrics::AuthenticatedRtp {
+            mid: up.mid.to_string(),
+            outer_ssrc: ssrc,
+            outer_seq: 0,
+            main_ssrc: ssrc,
+            sequence: 0,
+            header_len: 12,
+            payload_len: 100,
+            auth_tag_len: 16,
+            repair: false,
+        });
+    }
+    let end = now + Duration::from_secs(2);
+    // Both 112-byte packets share the earliest start, not independent durations.
+    assert_eq!(engine.published_average_bitrate(&sid, end), 896);
+    engine.unpublish(&sid, end);
+    let metrics = &engine.transports.get(&tid).unwrap().ingress_metrics;
+    for mid in ["0", "1"] {
+        assert_eq!(metrics.bitrate(mid, end), 0);
+    }
+}

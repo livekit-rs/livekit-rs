@@ -136,26 +136,30 @@ impl IngressMetrics {
             stream.bytes = stream.bytes.wrapping_add(bytes as u64);
         }
     }
+    pub fn retire_mid(&mut self, mid: &str) {
+        self.streams.retain(|(m, _), _| m != mid);
+    }
+
+    pub fn samples(&self, mid: String) -> impl Iterator<Item = (Instant, u64)> + '_ {
+        self.streams.iter().filter_map(move |((m, _), stream)| {
+            (m == &mid).then_some((stream.first, stream.bytes))
+        })
+    }
+
+    #[cfg(test)]
     pub fn bitrate(&self, mid: &str, now: Instant) -> u32 {
-        let Some(start) = self
-            .streams
-            .iter()
-            .filter(|((m, _), _)| m == mid)
-            .map(|(_, s)| s.first)
-            .min()
-        else {
-            return 0;
-        };
-        let elapsed = now.saturating_duration_since(start).as_secs_f64();
+        Self::aggregate_bitrate(self.samples(mid.to_owned()), now)
+    }
+
+    // Go trackAverageBitrate aggregates all receivers before dividing once.
+    pub fn aggregate_bitrate(samples: impl Iterator<Item = (Instant, u64)>, now: Instant) -> u32 {
+        let (start, bytes) = samples.fold((now, 0u64), |(start, bytes), (first, size)| {
+            (start.min(first), bytes.wrapping_add(size))
+        });
+        let elapsed = now.duration_since(start).as_secs_f64();
         if elapsed == 0.0 {
             return 0;
         }
-        let bytes = self
-            .streams
-            .iter()
-            .filter(|((m, _), _)| m == mid)
-            .map(|(_, s)| s)
-            .fold(0u64, |sum, s| sum.wrapping_add(s.bytes));
         let value = bytes as f64 * 8.0 / elapsed;
         (value as u64) as u32
     }

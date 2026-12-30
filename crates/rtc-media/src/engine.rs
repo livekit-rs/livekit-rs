@@ -814,6 +814,7 @@ impl MediaEngine {
                         {
                             t.remote_mids.remove(mid);
                             t.publication_rtp.remove(mid);
+                            t.ingress_metrics.retire_mid(&mid.to_string());
                             return false;
                         }
                         true
@@ -2260,12 +2261,14 @@ impl MediaEngine {
             });
     }
     pub fn published_average_bitrate(&mut self, track: &TrackSid, now: Instant) -> u32 {
-        let Some(up) = self.up_by_sid.get(track).and_then(|ui| self.ups.get(*ui)) else {
-            return 0;
-        };
-        self.transports
-            .get(&up.transport)
-            .map_or(0, |t| t.ingress_metrics.bitrate(&up.mid.to_string(), now))
+        let samples = self.ups.iter().filter_map(|(_, up)| {
+            if &up.sid != track {
+                return None;
+            }
+            let transport = self.transports.get(&up.transport)?;
+            Some(transport.ingress_metrics.samples(up.mid.to_string()))
+        });
+        crate::ingress_metrics::IngressMetrics::aggregate_bitrate(samples.flatten(), now)
     }
 }
 

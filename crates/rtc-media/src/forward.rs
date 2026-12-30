@@ -469,6 +469,7 @@ impl MediaEngine {
                     transport.remote_mids.remove(&up.mid);
                     transport.remote_info.remove(&up.mid);
                     transport.publication_rtp.remove(&up.mid);
+                    transport.ingress_metrics.retire_mid(&up.mid.to_string());
                 }
             }
         }
