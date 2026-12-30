@@ -5471,6 +5471,69 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_negotiated_primaries_keep_independent_repair_bindings() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        let params = session.codec_config.params().iter()
+            .find(|p| p.spec().codec == crate::format::Codec::Vp8 && p.resend().is_some())
+            .copied().unwrap();
+        let mid = Mid::from("v");
+        add_twcc_video(&mut session, params.pt(), ExtensionMap::empty());
+        session.medias[0].set_depayload_sources(&[101, 102]);
+        let id = MidRid(mid, None);
+        session.streams.expect_stream_rx(101.into(), Some(201.into()), id, false);
+        let mut primary = RtpHeader {
+            payload_type: params.pt(), ssrc: 102.into(), ..Default::default()
+        };
+        primary.ext_vals.mid = Some(mid);
+        assert_eq!(session.mid_and_ssrc_for_header(now, &primary), Some((mid, 102.into())));
+        let streams = &mut session.streams;
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 101.into()), Some((mid, 101.into())));
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 201.into()), Some((mid, 101.into())));
+        assert_eq!(streams.stream_rx(&102.into()).unwrap().rtx(), None);
+    }
+
+    #[test]
+    fn dynamic_rtx_cannot_choose_between_declared_sources_before_both_arrive() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        let params = session.codec_config.params().iter()
+            .find(|p| p.spec().codec == crate::format::Codec::Vp8 && p.resend().is_some())
+            .copied().unwrap();
+        let mid = Mid::from("v");
+        add_twcc_video(&mut session, params.pt(), ExtensionMap::empty());
+        session.medias[0].set_depayload_sources(&[101, 102]);
+        session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+        let mut repair = RtpHeader {
+            payload_type: params.resend().unwrap(), ssrc: 202.into(), ..Default::default()
+        };
+        repair.ext_vals.mid = Some(mid);
+        assert_eq!(session.mid_and_ssrc_for_header(now, &repair), None);
+        session.streams.expect_stream_rx(102.into(), Some(202.into()), MidRid(mid, None), false);
+        assert_eq!(session.mid_and_ssrc_for_header(now, &repair), Some((mid, 102.into())));
+    }
+
+    #[test]
+    fn repair_ssrc_promoted_to_primary_releases_the_old_route() {
+        let now = Instant::now();
+        for cached in [true, false] {
+            let mut session = Session::new(&RtcConfig::default());
+            let streams = &mut session.streams;
+            let mid = Mid::from("v");
+            let id = MidRid(mid, None);
+            streams.expect_stream_rx(101.into(), Some(201.into()), id, false);
+            if cached {
+                assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 201.into()), Some((mid, 101.into())));
+            }
+            streams.expect_stream_rx(201.into(), Some(301.into()), id, false);
+            assert!(!streams.stream_rx(&101.into()).unwrap().owns_rtx(201.into()));
+            for ssrc in [201u32, 301] {
+                assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, ssrc.into()), Some((mid, 201.into())));
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_rtx_waits_for_the_negotiated_primary_on_a_reused_mid() {
         let now = Instant::now();
         let mut session = Session::new(&RtcConfig::default());

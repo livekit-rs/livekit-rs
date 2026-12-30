@@ -286,9 +286,11 @@ impl Streams {
         // A retained stream on the same MID may belong to an earlier SDP.
         // Select a negotiated primary once, for both lookup and replacement.
         let mut candidates = self.streams_rx.values().filter(|s| {
-            // A MID-only lookup is a wildcard for callers querying streams.
-            // A new primary without a RID may replace only another unnamed
-            // primary. RTX still needs the ambiguity check below.
+            // An explicitly declared primary coexists with the other SSRCs
+            // on its MID. Only discovery can replace a stream by MID/RID.
+            if is_main && !media.depayload_sources().is_empty() && s.ssrc() != ssrc {
+                return false;
+            }
             s.is_midrid(midrid)
                 && (!is_main || s.rid() == midrid.rid())
                 && media.accepts_receive_source(*s.ssrc(), s.rid())
@@ -304,7 +306,10 @@ impl Streams {
                 return None;
             };
             // Without an explicit FID pair, never guess between primaries.
-            if candidates.next().is_some() {
+            // A sibling may be negotiated but not yet have sent RTP.
+            if candidates.next().is_some()
+                || media.depayload_sources().iter().any(|id| *id != *stream.ssrc())
+            {
                 return None;
             }
             (stream.ssrc(), Some(ssrc))
@@ -355,16 +360,22 @@ impl Streams {
         // New stream might have enabled nacks.
         self.any_nack_active = None;
 
-        // SDP can transfer a repair SSRC to a new primary while the old
-        // StreamRx is retained. Remove both the cached and fallback routes.
-        if let Some(repair) = rtx {
-            if self.rx_lookup.get(&repair).is_some_and(|route| route.main != ssrc) {
-                self.rx_lookup.remove(&repair);
+        // An SDP update can promote a former RTX SSRC to primary or
+        // transfer it to a different primary. Retire both lookup paths.
+        for source in std::iter::once(ssrc).chain(rtx) {
+            if self.rx_lookup.get(&source).is_some_and(|route| route.main != ssrc) {
+                self.rx_lookup.remove(&source);
             }
-            for old in self.streams_rx.values_mut() {
-                if old.ssrc() != ssrc && old.owns_rtx(repair) {
-                    old.release_rtx(repair);
-                }
+        }
+        for old in self.streams_rx.values_mut() {
+            if old.ssrc() == ssrc {
+                continue;
+            }
+            if old.owns_rtx(ssrc) {
+                old.release_rtx(ssrc);
+            }
+            if let Some(repair) = rtx.filter(|id| old.owns_rtx(*id)) {
+                old.release_rtx(repair);
             }
         }
 
