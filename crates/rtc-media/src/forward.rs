@@ -3099,13 +3099,18 @@ impl MediaEngine {
         // the track it measured, so the slot order is published alongside it (same index, `tracks`
         // order) rather than left to be inferred from a max.
         let mut slot_dbg: Vec<(String, String)> = Vec::new();
-        let hold = t.has_bwe
+        let warning = t.has_bwe
             && t.remote_feedback.is_none()
-            && !t.allocator_deficient
             && t.bw_override_bps == 0
             && t.send_side.as_ref().is_some_and(|bwe| {
                 bwe.congestion_state() == crate::send_side_bwe::CongestionState::EarlyWarning
             });
+        let hold = warning && !t.allocator_deficient;
+        // Go passes the early-warning flag to AllocateOptimal even for
+        // unmanaged shares on an otherwise deficient connection.
+        let optimal_change = |di: usize| matches!(pass, AllocationPass::Cooperative(changes, _)
+            if matches!(changes.get(&di), Some(LayerChange::Optimal)));
+        let hold_track = |di| hold || (warning && optimal_change(di));
         let congested = t.estimator_congested();
         let constrained = t.bw_override_bps > 0 || t.allocator_deficient || congested;
         let await_sample = |di: usize| matches!(pass, AllocationPass::Cooperative(changes, _)
@@ -3138,19 +3143,12 @@ impl MediaEngine {
                 } else {
                     temporal_cap
                 };
+                let hold = hold_track(di);
                 let fixed_grant = if use_current || hold {
                     // Go allocateTrack commits the down move before boosting peers.
                     // A lower layer can cost more after a rate change, so price
                     // the resulting grants before calculating spare capacity.
-                    let grant = if let AllocationPass::Cooperative(changes, _) = pass {
-                        match changes.get(&di) {
-                            Some(LayerChange::Optimal) => allocator::LayerGrant::PAUSED,
-                            Some(LayerChange::Lower(layer)) => *layer,
-                            _ => d.last_grant,
-                        }
-                    } else if use_current || untouched(di) {
-                        d.last_grant
-                    } else {
+                    let grant = if hold && (!use_current || optimal_change(di)) && !untouched(di) {
                         allocator::warning_hold(
                             allocator::LayerGrant {
                                 spatial: max_spatial,
@@ -3162,6 +3160,14 @@ impl MediaEngine {
                             u.max_seen_temporal,
                             !u.svc,
                         )
+                    } else if let AllocationPass::Cooperative(changes, _) = pass {
+                        match changes.get(&di) {
+                            Some(LayerChange::Optimal) => allocator::LayerGrant::PAUSED,
+                            Some(LayerChange::Lower(layer)) => *layer,
+                            _ => d.last_grant,
+                        }
+                    } else {
+                        d.last_grant
                     };
                     // An unmeasured encoding has one whole-layer charge.
                     // Keep it on the granted cell while holding at T0.
@@ -3256,16 +3262,14 @@ impl MediaEngine {
                 } else if await_sample(di) {
                     track.bitrates = [[0; 4]; 3];
                 }
-                if matches!(pass, AllocationPass::Cooperative(changes, _)
-                    if matches!(changes.get(&di), Some(LayerChange::Optimal)))
-                {
+                if optimal_change(di) && !hold {
                     track.price_allocation(None);
                     // Go allocateTrack uses AllocateOptimal for unmanaged shares
                     // even while managed tracks are bandwidth constrained.
                     fixed_grants.push(track.optimal_grant(d.current));
                 } else {
                     fixed_grants.extend(fixed_grant);
-                    let retained = use_current || untouched(di);
+                    let retained = (use_current && !optimal_change(di)) || untouched(di);
                     track.price_allocation(retained.then_some((d.last_grant, d.last_requested_bps)));
                     // AllocateOptimal(hold=true) prices the best measured
                     // layer at or below the locked target, even if the
@@ -3351,7 +3355,7 @@ impl MediaEngine {
         let committed_deficit = |index: usize, grant| {
             // AllocateOptimal never declares a bandwidth deficit just
             // because an enhancement layer has stopped sending.
-            if optimal_pass {
+            if optimal_pass || optimal_change(*video.get(index)?) {
                 return Some(false);
             }
             let down = downs.get(*video.get(index)?)?;
@@ -3552,6 +3556,7 @@ impl MediaEngine {
                 if untouched(di) {
                     continue;
                 }
+                let hold = hold_track(di);
                 let dry_fallback = !use_current && !hold && capacity.is_some()
                     && ups.get(d.up).is_some_and(|up| {
                         plan.commit_dry_target(k, &tracks[k], d.current_layer(up))

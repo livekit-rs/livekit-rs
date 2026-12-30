@@ -4265,6 +4265,27 @@ fn early_warning_prices_a_locked_target_from_the_remaining_live_layer() {
 }
 
 #[test]
+fn early_warning_holds_new_unmanaged_share_while_camera_is_deficient() {
+    let start = Instant::now();
+    let (mut engine, tid, camera, mut peer, _) = peer_stats_connected_fixture(start);
+    let share = add_managed_track_with_source(
+        &mut engine, &mut peer, tid, start, "TR_share".into(), 300_000,
+        |up| up.spec.source = rtc_core::model::TrackSource::ScreenShare,
+    );
+    let at = drive_esmj30x_group(&mut engine, tid, start, 0);
+    let d = engine.downs.get_mut(camera).unwrap();
+    d.allocation_deficient = true;
+    d.last_grant = crate::allocator::LayerGrant::PAUSED;
+    d.last_requested_bps = 0;
+    engine.transports.get_mut(&tid).unwrap().allocator_deficient = true;
+    engine.allocate_changed_tracks(tid, &[share], at, false);
+    let d = engine.downs.get(share).unwrap();
+    assert!(!d.bw_paused);
+    assert_eq!(d.alloc_temporal_cap, 0);
+    assert!(engine.downs.get(camera).unwrap().allocation_deficient);
+}
+
+#[test]
 fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
     let start = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);
