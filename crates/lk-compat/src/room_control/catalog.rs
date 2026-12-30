@@ -986,7 +986,7 @@ impl RoomAllocator {
         &self,
         request: pb::CreateRoomRequest,
         node: &str,
-        raw: Option<&[u8]>,
+        extensions: Option<&crate::sip::wire::PreservedMessage>,
     ) -> Result<(SharedRoom, pb::CreateRoomRequest, bool), crate::service_bus::rpc::RpcError> {
         use crate::service_bus::rpc::RpcError;
         let lock = self
@@ -1010,7 +1010,7 @@ impl RoomAllocator {
                     .map_err(|e| RpcError::new("unknown", e.to_string()))?,
                 Err(e) => return Err(RpcError::new("unknown", e.to_string())),
             }
-            self.create_locked(request, raw).await.map_err(RpcError::from)
+            self.create_locked(request, extensions).await.map_err(RpcError::from)
         }
         .await;
         if lock.release().await.is_err() {
@@ -1032,7 +1032,7 @@ impl RoomAllocator {
     async fn create_locked(
         &self,
         mut req: pb::CreateRoomRequest,
-        raw: Option<&[u8]>,
+        extensions: Option<&crate::sip::wire::PreservedMessage>,
     ) -> Result<(SharedRoom, pb::CreateRoomRequest, bool), CatalogError> {
         let (mut shared, created) = match self.catalog.load(&req.name).await {
             Ok(v) => (v, false),
@@ -1115,7 +1115,7 @@ impl RoomAllocator {
             WireValue::from_message(filled)
         });
         if let Some(egress) = &req.egress {
-            replace_recording_legs(internal, egress, raw);
+            replace_recording_legs(internal, egress, extensions);
         }
         if replace_agents {
             internal.message.agent_dispatches = req.agents.clone();
@@ -1197,18 +1197,15 @@ impl RoomAllocator {
 fn replace_recording_legs(
     internal: &mut WireValue<pb::RoomInternal>,
     egress: &pb::RoomEgress,
-    raw: Option<&[u8]>,
+    extensions: Option<&crate::sip::wire::PreservedMessage>,
 ) {
     if egress.participant.is_none() && egress.participant_egress.is_none()
         && egress.tracks.is_none() && egress.track_egress.is_none()
     {
         return;
     }
-    let source = raw
-        .and_then(|bytes| WireValue::<pb::CreateRoomRequest>::decode(bytes).ok())
-        .and_then(|request| request.wire.nested("egress"));
     let mut replace = |field: &str, target: &str, sibling: &str| {
-        let child = source.as_ref().and_then(|config| config.nested(field));
+        let child = extensions.and_then(|config| config.nested(field));
         internal.wire.replace_nested(target, child.as_ref());
         internal.wire.replace_nested(sibling, None);
     };
@@ -1253,7 +1250,10 @@ fn auto_egress_replacement_drops_old_extensions_only_on_the_replaced_leg() {
     config.wire.replace_nested("tracks", Some(&next.wire));
     let mut request = WireValue::from_message(pb::CreateRoomRequest::default());
     request.wire.replace_nested("egress", Some(&config.wire));
-    replace_recording_legs(&mut stored, &config.message, Some(&request.wire.encode_to_vec()));
+    let extensions = crate::workers::auto_egress_policy::create_egress_extensions(
+        &request.wire.encode_to_vec(),
+    );
+    replace_recording_legs(&mut stored, &config.message, extensions.as_ref());
     let fields = |value: &WireValue<pb::RoomInternal>, name| {
         WireValue::<pb::RoomInternal>::decode(&value.encode()).unwrap()
             .wire.nested(name).unwrap().encode_to_vec()

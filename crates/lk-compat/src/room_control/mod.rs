@@ -745,8 +745,16 @@ impl RoomControl {
             self.ensure_generation(&name, &lease.snapshot().sid).await?;
             return Ok(convert::room_info_to_proto(&lease.current_snapshot().await));
         }
-        let (shared, effective, catalog_created) =
-            self.allocator.create_for_owner_wire(request, &node_id, raw.as_deref()).await?;
+        let extensions = request
+            .egress
+            .as_ref()
+            .and(raw.as_deref())
+            .and_then(crate::workers::auto_egress_policy::create_egress_extensions);
+        drop(raw);
+        let (shared, effective, catalog_created) = self
+            .allocator
+            .create_for_owner_wire(request, &node_id, extensions.as_ref())
+            .await?;
         let mut policy = catalog::runtime_config(&shared);
         policy.tags = effective
             .tags
@@ -793,7 +801,7 @@ impl RoomControl {
                     leg,
                     &shared.room.message.name,
                     rtc_core::ids::new_sid("EG_"),
-                    raw.as_deref(),
+                    extensions.as_ref(),
                 )
             })
         } else {

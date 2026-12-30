@@ -433,12 +433,12 @@ async fn create_local_owner(
     // RoomManager validates the resolved recording policy after checking
     // for a live generation and resolving its preset, as Go's allocator does.
     let mut config = room_config_from_request(&req);
-    if let Some(policy) = config.automatic_recording.as_mut()
-        && let Some(bytes) = raw.as_deref()
-        && let Ok(create) = crate::workers::preserved::WireValue::<pb::CreateRoomRequest>::decode(bytes)
-        && let Some(egress) = create.wire.nested("egress")
-    {
-        crate::workers::auto_egress_policy::retain_launch_options(policy, &egress, false);
+    let extensions = raw
+        .as_deref()
+        .and_then(crate::workers::auto_egress_policy::create_egress_extensions);
+    drop(raw);
+    if let (Some(policy), Some(egress)) = (config.automatic_recording.as_mut(), &extensions) {
+        crate::workers::auto_egress_policy::retain_launch_options(policy, egress, false);
     }
     let lease = manager
         .create_room_lease_with_preset(key, CreateRoomOptions { config }, &req.room_preset)
@@ -453,7 +453,7 @@ async fn create_local_owner(
                 leg,
                 &req.name,
                 rtc_core::ids::new_sid("EG_"),
-                raw.as_deref(),
+                extensions.as_ref(),
             )
         })
     } else {

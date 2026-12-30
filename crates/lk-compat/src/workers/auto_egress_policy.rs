@@ -849,6 +849,16 @@ pub fn auto_room_request_v2(
     req
 }
 
+/// Decode provenance once, before catalog locking. The typed request already
+/// owns all known options, so retain only configs with worker extensions.
+pub(crate) fn create_egress_extensions(raw: &[u8]) -> Option<crate::sip::wire::PreservedMessage> {
+    use prost::Name;
+    crate::sip::wire::PreservedMessage::decode(&pb::CreateRoomRequest::full_name(), raw)
+        .ok()?
+        .nested("egress")
+        .filter(|config| config.has_unknown())
+}
+
 /// Go clones the explicit room request, including fields only the worker
 /// understands. Keep those extensions on the selected arm only. WireValue
 /// overlays the resolved policy and allocated room name when sending.
@@ -856,19 +866,14 @@ pub(crate) fn room_start_from_create(
     leg: &core::RoomRecordingLeg,
     room_name: &str,
     id: String,
-    raw: Option<&[u8]>,
+    extensions: Option<&crate::sip::wire::PreservedMessage>,
 ) -> Option<crate::workers::preserved::WireValue<lk_protocol::rpc::StartEgressRequest>> {
-    use crate::workers::preserved::WireValue;
     let mut start = room_start_wire(leg, room_name, id)?;
     let (source, destination) = match leg {
         core::RoomRecordingLeg::Composite(_) => ("room", "room_composite"),
         core::RoomRecordingLeg::StartEgress(_) => ("room_egress", "egress"),
     };
-    if let Some(original) = raw
-        .and_then(|bytes| WireValue::<pb::CreateRoomRequest>::decode(bytes).ok())
-        .and_then(|create| create.wire.nested("egress"))
-        .and_then(|config| config.nested(source))
-    {
+    if let Some(original) = extensions.and_then(|config| config.nested(source)) {
         start.wire.replace_nested(destination, Some(&original));
     }
     Some(start)
@@ -1725,6 +1730,14 @@ mod tests {
             room_name: "template".into(),
             ..Default::default()
         }.encode_to_vec();
+        let known = pb::CreateRoomRequest {
+            egress: Some(pb::RoomEgress {
+                room_egress: Some(pb::StartEgressRequest::decode(leg.as_slice()).unwrap()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(create_egress_extensions(&known.encode_to_vec()).is_none());
         // Unknown field 500, varint 7, from a newer client.
         leg.extend_from_slice(&[0xa0, 0x1f, 7]);
         let wire = WireValue::<pb::StartEgressRequest>::decode(&leg).unwrap();
@@ -1737,7 +1750,7 @@ mod tests {
             &core::RoomRecordingLeg::StartEgress(wire.message.encode_to_vec()),
             "actual",
             "EG_1".into(),
-            Some(&raw),
+            create_egress_extensions(&raw).as_ref(),
         ).unwrap();
         let sent = WireValue::<lk_protocol::rpc::StartEgressRequest>::decode(&start.encode()).unwrap();
         let child = sent.wire.nested("egress").unwrap();
