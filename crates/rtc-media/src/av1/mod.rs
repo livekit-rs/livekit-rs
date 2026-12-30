@@ -132,10 +132,8 @@ impl Admission {
             let previous = self.last_mask.replace((extended, active));
             if !supported {
                 self.pending_mask = Some((extended, active));
-                if previous.map_or(0, |(_, mask)| mask) != active
-                    && let Some(structure) = self.structure.as_ref()
-                {
-                    merge_rate_limit(&mut self.pending_maximum, structure, active);
+                if previous.map_or(0, |(_, mask)| mask) != active {
+                    merge_rate_limit(&mut self.pending_maximum, self.structure.as_ref(), active);
                 }
             }
         }
@@ -162,7 +160,9 @@ impl str0m::rtp::VideoAdmission for Admission {
                     return false;
                 };
                 if std::mem::take(&mut self.rate_restart) {
-                    header.ext_vals.user_values.set(RateRestart);
+                    header.ext_vals.user_values.set(RateRestart {
+                        delta: self.structure.is_none(),
+                    });
                 }
                 if let Some(snapshot) = self.pending_clock.take() {
                     header.ext_vals.user_values.set(snapshot);
@@ -1442,7 +1442,9 @@ mod tests {
 // The admission clock observes silence even when the first resumed packet
 // is filtered. Keep the FPS parser in the same generation as the receiver.
 #[derive(Clone, Copy, Debug)]
-struct RateRestart;
+struct RateRestart {
+    delta: bool,
+}
 
 /// Actual original DD packet metadata for the fixed source rate calculator.
 #[derive(Default)]
@@ -1464,8 +1466,14 @@ impl RateParser {
     // rejected packet itself as a frame-rate sample.
     pub(crate) fn parse(&mut self, values: &ExtensionValues, sequence: u64) -> Option<RatePacket> {
         let raw = values.user_values.get::<RawDescriptor>()?;
-        if values.user_values.get::<RateRestart>().is_some() {
-            *self = Self::default();
+        let restart = values.user_values.get::<RateRestart>();
+        let restart_delta = restart.is_some_and(|r| r.delta);
+        if restart.is_some() {
+            self.active = None;
+            self.maximum = None;
+            if !restart_delta {
+                self.structure = None;
+            }
         }
         if let Some(previous) = values.user_values.get::<PendingStructure>() {
             self.structure = Some(descriptor::parse(&previous.raw.0, None)?.attached?);
@@ -1478,14 +1486,19 @@ impl RateParser {
                 self.maximum = mask.maximum;
             }
         }
-        let descriptor = descriptor::parse(&raw.0, self.structure.as_ref())?;
+        // Go decodes the first delta before resetting the parser. Its layer
+        // is still a sample, but its mask applies to the now empty target set.
+        let descriptor = descriptor::parse(&raw.0, self.structure.as_ref());
+        if restart_delta {
+            self.structure = None;
+        }
+        let descriptor = descriptor?;
         if let Some(structure) = descriptor.attached {
             if !descriptor.first {
                 return None;
             }
             self.structure = Some(structure);
         }
-        self.structure.as_ref()?;
         if let Some(mask) = descriptor.active {
             self.update_mask(sequence, mask);
         }
@@ -1507,16 +1520,18 @@ impl RateParser {
         if previous.map_or(0, |(_, old)| old) == mask {
             return;
         }
-        let Some(structure) = self.structure.as_ref() else {
-            return;
-        };
-        merge_rate_limit(&mut self.maximum, structure, mask);
+        merge_rate_limit(&mut self.maximum, self.structure.as_ref(), mask);
     }
 }
 
 // Go SetMaxLayer validates each axis independently. Fold all transitions
 // before the next admitted sample, even if the mask returns to its old value.
-fn merge_rate_limit(pending: &mut Option<(usize, usize)>, structure: &Structure, mask: u32) {
+fn merge_rate_limit(pending: &mut Option<(usize, usize)>, structure: Option<&Structure>, mask: u32) {
+    let Some(structure) = structure else {
+        // A restart delta updates the mask after the target list is cleared.
+        *pending = Some((0, 0));
+        return;
+    };
     let mut maximum = (0, 0);
     for template in &structure.templates {
         if template.indications.iter().enumerate().any(|(target, dti)| {
@@ -1840,4 +1855,35 @@ fn dd_rate_orders_filtered_masks_across_more_than_half_a_sequence_cycle() {
     assert_eq!(receive(40000, &[0xc3, 0, 4, 68]), Some((0, 0)));
     assert_eq!(receive(40001, &[0xc3, 0, 5]), None);
     assert_eq!(rates.active, Some((40000, 1)));
+}
+
+#[test]
+fn dd_rate_restart_delta_uses_old_template_once_and_resets_target_limits() {
+    use std::time::{Duration, Instant};
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for id in [0xc3, 0xc4] {
+        let start = Instant::now();
+        let mut admission = Admission::default();
+        let mut rates = RateParser::default();
+        let mut receive = |sequence: u16, seconds, bytes: &[u8]| {
+            let mut header = str0m::rtp::RtpHeader {
+                sequence_number: sequence,
+                ..Default::default()
+            };
+            header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+            let now = start + Duration::from_secs(seconds);
+            if !admission.admit(Codec::Av1, &mut header, &[1], Some(now)) {
+                return None;
+            }
+            let sample = rates.parse(&header.ext_vals, sequence.into())?;
+            assert_eq!(sample.temporal, 3);
+            Some((sample.maximum, rates.structure.is_some()))
+        };
+        let template = [0xc3, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0];
+        assert_eq!(receive(1, 0, &template), Some((Some((0, 4)), true)));
+        let delta = receive(2, 31, &[id, 0, 2, 68]);
+        assert_eq!(delta, (id == 0xc3).then_some((Some((0, 0)), false)));
+        let next = [0xc3, 0, 3, 0x80, 0, 0x55, 0xff, 0xf0, 0];
+        assert_eq!(receive(3, 32, &next), Some(((id == 0xc4).then_some((0, 0)), true)));
+    }
 }
