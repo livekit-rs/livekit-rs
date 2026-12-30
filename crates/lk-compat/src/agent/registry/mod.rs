@@ -175,10 +175,18 @@ struct Worker {
     pending: HashMap<String, Pending>,
     jobs: HashMap<String, pb::Job>,
     job_generations: HashMap<String, u64>,
-    ready_jobs: HashSet<String>,
 }
+#[derive(PartialEq)]
+pub(super) enum AssignmentSource {
+    Local,
+    JobRequest,
+}
+
 #[derive(Default)]
 struct State {
+    // Go AgentHandler.jobToWorker only tracks successful JobRequest RPCs.
+    // Simulations remain in Worker.jobs for status updates and token requests.
+    termination_routes: HashMap<String, String>,
     workers: HashMap<String, Worker>,
     registration_order: Vec<String>,
     next_pending: u64,
@@ -228,7 +236,6 @@ impl Drop for RunningGuard {
         {
             w.jobs.remove(&self.job);
             w.job_generations.remove(&self.job);
-            w.ready_jobs.remove(&self.job);
         }
     }
 }
@@ -269,28 +276,22 @@ impl Registry {
             .into_iter()
             .collect()
     }
-    pub(super) fn running_jobs(&self) -> Vec<String> {
+    pub(super) fn termination_jobs(&self) -> Vec<String> {
         self.inner
             .lock()
             .unwrap()
-            .workers
-            .values()
-            .flat_map(|w| {
-                w.jobs
-                    .keys()
-                    .filter(|id| w.ready_jobs.contains(*id))
-                    .cloned()
-            })
+            .termination_routes
+            .keys()
+            .cloned()
             .collect()
     }
     pub(super) fn worker_for_job(&self, id: &str) -> Option<String> {
         self.inner
             .lock()
             .unwrap()
-            .workers
-            .iter()
-            .find(|(_, w)| w.jobs.contains_key(id))
-            .map(|(id, _)| id.clone())
+            .termination_routes
+            .get(id)
+            .cloned()
     }
     pub(super) fn affinity(&self, key: &WorkerKey, target_load: f32) -> f32 {
         self.inner
@@ -353,7 +354,6 @@ impl Registry {
                 pending: HashMap::new(),
                 jobs: HashMap::new(),
                 job_generations: HashMap::new(),
-                ready_jobs: HashSet::new(),
             },
         );
         self.changed();
@@ -365,6 +365,7 @@ impl Registry {
         self.endpoints.disconnect(id);
         let mut state = self.inner.lock().unwrap();
         state.registration_order.retain(|entry| entry != id);
+        state.termination_routes.retain(|_, owner| owner != id);
         let jobs = state
             .workers
             .remove(id)
@@ -439,6 +440,7 @@ impl Registry {
         let mut state = self.inner.lock().unwrap();
         state.registration_order.clear();
         state.workers.clear();
+        state.termination_routes.clear();
         self.changed();
     }
     #[cfg(test)]
@@ -573,15 +575,37 @@ impl Registry {
         if matches!(update.status, 2 | 3) {
             w.jobs.remove(&update.job_id);
             w.job_generations.remove(&update.job_id);
-            w.ready_jobs.remove(&update.job_id);
+            if state
+                .termination_routes
+                .get(&update.job_id)
+                .is_some_and(|owner| owner == id)
+            {
+                state.termination_routes.remove(&update.job_id);
+            }
         }
         self.changed();
         Ok(result)
     }
-    // Called only after an actual dispatch/room generation is selected. The token
-    // factory must mint the official room-join agent token; no placeholder token.
     pub async fn assign<F>(
         &self,
+        id: &str,
+        job: pb::Job,
+        now_ns: i64,
+        token: F,
+    ) -> Result<pb::JobState, WorkerError>
+    where
+        F: FnOnce(
+            &Registration,
+            &pb::Job,
+            &pb::AvailabilityResponse,
+        ) -> Result<String, WorkerError>,
+    {
+        self.assign_from(AssignmentSource::Local, id, job, now_ns, token)
+            .await
+    }
+    pub(super) async fn assign_from<F>(
+        &self,
+        source: AssignmentSource,
         id: &str,
         mut job: pb::Job,
         now_ns: i64,
@@ -677,6 +701,13 @@ impl Registry {
             let w = state.workers.get_mut(id).ok_or(WorkerError::Closed)?;
             w.jobs.insert(job.id.clone(), job.clone());
             w.job_generations.insert(job.id.clone(), generation);
+            if state
+                .termination_routes
+                .get(&job.id)
+                .is_some_and(|owner| owner == id)
+            {
+                state.termination_routes.remove(&job.id);
+            }
         }
         let job_id = job.id.clone();
         let mut running_guard = RunningGuard {
@@ -702,10 +733,16 @@ impl Registry {
             return Err(WorkerError::Closed);
         }
         running_guard.committed = true;
-        if let Some(worker) = self.inner.lock().unwrap().workers.get_mut(id)
-            && worker.job_generations.get(&job_id) == Some(&generation)
-        {
-            worker.ready_jobs.insert(job_id);
+        if source == AssignmentSource::JobRequest {
+            let mut state = self.inner.lock().unwrap();
+            if state
+                .workers
+                .get(id)
+                .and_then(|w| w.job_generations.get(&job_id))
+                == Some(&generation)
+            {
+                state.termination_routes.insert(job_id, id.to_owned());
+            }
         }
         self.changed();
         Ok(result)

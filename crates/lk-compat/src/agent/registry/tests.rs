@@ -142,9 +142,13 @@ async fn availability_accept_then_assignment_registers_running_before_worker_upd
     r.register(registration(), tx).unwrap();
     let copy = r.clone();
     let task = tokio::spawn(async move {
-        copy.assign("AW_test", job(), 100, |_, _, _| {
-            Ok("unit-test-token-factory".into())
-        })
+        copy.assign_from(
+            AssignmentSource::JobRequest,
+            "AW_test",
+            job(),
+            100,
+            |_, _, _| Ok("unit-test-token-factory".into()),
+        )
         .await
     });
     let offer = rx.recv().await.unwrap();
@@ -172,10 +176,13 @@ async fn availability_accept_then_assignment_registers_running_before_worker_upd
         assignment.message.message,
         Some(pb::server_message::Message::Assignment(_))
     ));
+    assert!(r.job_state("AW_test", "AJ_test").is_ok());
+    assert_eq!(r.worker_for_job("AJ_test"), None);
     let _ = assignment.written.send(Ok(()));
     let state = task.await.unwrap().unwrap();
     assert_eq!(state.status, 1);
     assert_eq!(state.participant_identity, "agent");
+    assert_eq!(r.worker_for_job("AJ_test").as_deref(), Some("AW_test"));
     assert_eq!(r.job_state("AW_test", "AJ_test").unwrap().status, 1);
     let end = r
         .update_job(
@@ -190,6 +197,7 @@ async fn availability_accept_then_assignment_registers_running_before_worker_upd
         )
         .unwrap();
     assert_eq!(end.ended_at, 500);
+    assert_eq!(r.worker_for_job("AJ_test"), None);
     assert_eq!(
         r.job_state("AW_test", "AJ_test").unwrap_err(),
         WorkerError::JobNotFound

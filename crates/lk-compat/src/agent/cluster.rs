@@ -1,7 +1,7 @@
 //! Fixed AgentInternal server/client and production group/owner lifecycle.
 //! Topics and payloads are the public pinned rpc/agent.proto contract.
 use super::{
-    registry::{Registry, WorkerError, WorkerKey},
+    registry::{AssignmentSource, Registry, WorkerError, WorkerKey},
     token,
 };
 use crate::{
@@ -316,7 +316,7 @@ impl Cluster {
                     ));
                 }
             }
-            let jobs = self.registry.running_jobs();
+            let jobs = self.registry.termination_jobs();
             let mut servers = self.servers.lock().await;
             let removed: Vec<_> = servers
                 .keys()
@@ -418,16 +418,22 @@ impl Cluster {
             attempted.insert(id.clone());
             match self
                 .registry
-                .assign(&id, job.clone(), now_ns(), |registration, job, response| {
-                    token::mint_assignment(
-                        &self.tokens,
-                        &registration.api_key,
-                        registration,
-                        job,
-                        response,
-                        rtc_core::util::unix_ms() / 1000,
-                    )
-                })
+                .assign_from(
+                    AssignmentSource::JobRequest,
+                    &id,
+                    job.clone(),
+                    now_ns(),
+                    |registration, job, response| {
+                        token::mint_assignment(
+                            &self.tokens,
+                            &registration.api_key,
+                            registration,
+                            job,
+                            response,
+                            rtc_core::util::unix_ms() / 1000,
+                        )
+                    },
+                )
                 .await
             {
                 Ok(state) => return Ok(state),

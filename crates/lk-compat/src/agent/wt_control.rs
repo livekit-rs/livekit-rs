@@ -628,6 +628,9 @@ mod tests {
             "the job is running on this worker"
         );
 
+        assert_eq!(registry.worker_for_job(&job_id), None);
+        assert!(!registry.termination_jobs().contains(&job_id));
+
         send_worker(
             &mut peer,
             pb::WorkerMessage {
