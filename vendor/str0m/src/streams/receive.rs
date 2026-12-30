@@ -1325,7 +1325,27 @@ impl StreamRx {
         if self.publisher_nack.is_some() { self.ssrc } else { local }
     }
 
-    pub(crate) fn maybe_create_keyframe_request(
+    pub(crate) fn flush_receiver_requests(
+        &mut self,
+        sender_ssrc: Ssrc,
+        feedback: &mut VecDeque<Rtcp>,
+        medias: &[crate::media::Media],
+    ) {
+        if self.pending_request_keyframe.is_none() && self.pending_request_remb.is_none() {
+            return;
+        }
+        // The negotiated source can change between the request and this tick.
+        // Discard both requests so reusing the SSRC cannot resurrect them.
+        if !super::Streams::reportable_rx(self, medias) {
+            self.pending_request_keyframe = None;
+            self.pending_request_remb = None;
+            return;
+        }
+        self.maybe_create_keyframe_request(sender_ssrc, feedback);
+        self.maybe_create_remb_request(sender_ssrc, feedback);
+    }
+
+    fn maybe_create_keyframe_request(
         &mut self,
         sender_ssrc: Ssrc,
         feedback: &mut VecDeque<Rtcp>,
@@ -1359,7 +1379,7 @@ impl StreamRx {
         }
     }
 
-    pub(crate) fn maybe_create_remb_request(
+    fn maybe_create_remb_request(
         &mut self,
         sender_ssrc: Ssrc,
         feedback: &mut VecDeque<Rtcp>,

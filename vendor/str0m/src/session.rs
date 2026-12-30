@@ -2230,17 +2230,26 @@ impl Session {
 
         // This must be before pending_packet.take() since we need to emit the unpaused event
         // before the first packet causing the unpause.
-        if let Some(paused) = self.streams.poll_stream_paused() {
+        if let Some(paused) = self.streams.poll_stream_paused(&self.medias) {
             return Some(Event::StreamPaused(paused));
         }
 
-        if let Some(packet) = self.pending_media_packets.pop_front() {
-            return Some(Event::MediaPacket(packet));
-        }
-        if self.rtp_mode {
-            if let Some(packet) = self.pending_packet.take() {
-                return Some(Event::RtpPacket(packet));
+        // A queued packet can outlive its negotiated layer. Check the
+        // receive lifetime too for media events carrying a source ID.
+        while let Some(packet) = self.pending_media_packets.pop_front() {
+            if let Some(stream) = self.streams.stream_rx(&packet.packet.header.ssrc)
+                && stream.receive_source_id() == packet.source_id
+                && Streams::reportable_rx(stream, &self.medias)
+            {
+                return Some(Event::MediaPacket(packet));
             }
+        }
+        if self.rtp_mode
+            && let Some(packet) = self.pending_packet.take()
+            && let Some(stream) = self.streams.stream_rx(&packet.header.ssrc)
+            && Streams::reportable_rx(stream, &self.medias)
+        {
+            return Some(Event::RtpPacket(packet));
         }
 
         if let Some(req) = self.streams.poll_keyframe_request() {
@@ -4372,6 +4381,7 @@ mod tests {
         session.video_packet_events = true;
         session.all_video_packet_events = true;
         session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.srtp_tx = Some(SrtpContext::new(crypto, profile, &key, false));
         let pt = session.codec_config.params().iter()
             .find(|p| p.spec().codec == crate::format::Codec::Vp8).unwrap().pt();
         let mid = Mid::from("v");
@@ -4386,16 +4396,34 @@ mod tests {
         for (ssrc, rid) in [(101, low), (102, high)] {
             session.streams.expect_stream_rx(ssrc.into(), None, MidRid(mid, Some(rid)), false);
         }
-        for (sn, ssrc, expected) in [(1u8, 101, 1), (2, 101, 0), (3, 102, 1)] {
+        for (sn, ssrc, expected) in [(1u8, 101, 1), (2, 101, 0), (3, 102, 1), (4, 102, 1)] {
             if sn == 2 {
                 session.media_by_mid_mut(mid).unwrap().set_rid_rx(Rids::Specific(vec![high]));
+                // The first packet was accepted before renegotiation, but
+                // neither its resume nor either packet event may escape now.
+                while let Some(event) = session.poll_event() {
+                    assert!(!matches!(event,
+                        Event::StreamPaused(_) | Event::MediaPacket(_) | Event::RtpPacket(_)
+                    ));
+                }
             }
             let bytes = [0x80, *pt | 0x80, 0, sn, 0, 0, 0, sn, 0, 0, 0, ssrc, 0x10, 1, 0, 0];
             let header = RtpHeader::parse(&bytes, &ExtensionMap::empty()).unwrap();
             let encrypted = tx.protect_rtp(&bytes, &header, u64::from(sn));
             session.handle_rtp_receive(now, &encrypted);
             assert_eq!(session.pending_media_packets.len(), expected, "packet {sn}");
-            session.pending_media_packets.clear();
+            if sn == 3 {
+                let mut events = Vec::new();
+                while let Some(event) = session.poll_event() {
+                    match event {
+                        Event::StreamPaused(p) if !p.paused => events.push(("resume", *p.ssrc)),
+                        Event::MediaPacket(p) => events.push(("media", *p.packet.header.ssrc)),
+                        Event::RtpPacket(p) => events.push(("rtp", *p.header.ssrc)),
+                        _ => {}
+                    }
+                }
+                assert_eq!(events, [("resume", 102), ("media", 102), ("rtp", 102)]);
+            }
         }
         assert_eq!(*session.pending_packet.as_ref().unwrap().header.ssrc, 102);
         assert!(session.remove_stream_rx(101.into()));
@@ -4630,9 +4658,9 @@ mod tests {
         feed(&mut session, params.resend(), 14, 408, &[0, 103]);
         assert_eq!(session.twcc_rx_register.max_seq().map(|s| *s), Some(408));
         assert!(session.pending_packet.is_none());
-        assert!(session.streams.poll_stream_paused().is_none());
+        assert!(session.streams.poll_stream_paused(&session.medias).is_none());
         feed(&mut session, None, 104, 409, &[0x10, 0, 1]);
-        assert!(!session.streams.poll_stream_paused().unwrap().paused);
+        assert!(!session.streams.poll_stream_paused(&session.medias).unwrap().paused);
     }
 
     #[test]
@@ -5448,6 +5476,40 @@ mod tests {
             assert_eq!(resolve(&mut session, &repair), None);
             new_repair.ext_vals = Default::default();
             assert_eq!(resolve(&mut session, &new_repair), Some((mid, 102.into())));
+        }
+    }
+
+    #[test]
+    fn keyframe_and_remb_requests_expire_when_their_source_is_replaced() {
+        use crate::media::KeyframeRequestKind;
+
+        for kind in [KeyframeRequestKind::Pli, KeyframeRequestKind::Fir] {
+            let mut session = Session::new(&RtcConfig::default());
+            let mid = Mid::from("v");
+            let mut media = Media::from_direct_api(
+                mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+            );
+            media.set_depayload_sources(&[101]);
+            session.add_media(media);
+            for ssrc in [101u32, 102] {
+                session.media_by_mid_mut(mid).unwrap().set_depayload_sources(&[ssrc]);
+                let stream = session.streams.expect_stream_rx(
+                    ssrc.into(), None, MidRid(mid, None), false,
+                );
+                stream.request_keyframe(kind);
+                stream.request_remb(Bitrate::bps(100_000));
+            }
+            for (source, expected) in [(102, vec![102, 102]), (101, vec![])] {
+                session.media_by_mid_mut(mid).unwrap().set_depayload_sources(&[source]);
+                session.handle_timeout(Instant::now()).unwrap();
+                let targets: Vec<_> = session.feedback_tx.drain(..).filter_map(|fb| match fb {
+                    Rtcp::Pli(pli) => Some(*pli.ssrc),
+                    Rtcp::Fir(fir) => Some(*fir.media_ssrc),
+                    Rtcp::Remb(remb) => Some(remb.ssrcs[0]),
+                    _ => None,
+                }).collect();
+                assert_eq!(targets, expected);
+            }
         }
     }
 

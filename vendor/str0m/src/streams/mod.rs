@@ -549,8 +549,7 @@ impl Streams {
         }
 
         for stream in self.streams_rx.values_mut() {
-            stream.maybe_create_keyframe_request(sender_ssrc, feedback);
-            stream.maybe_create_remb_request(sender_ssrc, feedback);
+            stream.flush_receiver_requests(sender_ssrc, feedback, medias);
 
             // Publisher buffers report independently, including simulcast
             // siblings on the same MID. Ordinary peers retain grouped RRs.
@@ -640,8 +639,11 @@ impl Streams {
             .find_map(|s| s.poll_remb_request().map(|b| (s.mid(), b)))
     }
 
-    pub(crate) fn poll_stream_paused(&mut self) -> Option<StreamPaused> {
-        self.streams_rx.values_mut().find_map(|s| s.poll_paused())
+    pub(crate) fn poll_stream_paused(&mut self, medias: &[Media]) -> Option<StreamPaused> {
+        self.streams_rx.values_mut().find_map(|stream| {
+            let event = stream.poll_paused()?;
+            Self::reportable_rx(stream, medias).then_some(event)
+        })
     }
 
     pub(crate) fn has_stream_rx(&self, ssrc: Ssrc) -> bool {
