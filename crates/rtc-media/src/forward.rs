@@ -2411,6 +2411,16 @@ impl MediaEngine {
                 list.insert(di, LayerChange::Optimal);
                 continue;
             }
+            // Go handles mute before looking for a measured layer. A
+            // publisher mute can reset the tracker, but still only releases
+            // this grant and lets peers use any remaining headroom.
+            if d.is_video() && (d.sub_muted || d.pub_muted) {
+                let Some(list) = &mut changes else { break };
+                if grant.valid() {
+                    list.insert(di, LayerChange::Lower(allocator::LayerGrant::PAUSED));
+                }
+                continue;
+            }
             // With no measured layer and no existing target, Go's
             // cooperative transition stays invalid. A declared rate alone
             // must not redistribute the grants of already streaming peers.
@@ -2430,12 +2440,6 @@ impl MediaEngine {
                 break;
             }
             let Some(list) = &mut changes else { break };
-            if d.sub_muted || d.pub_muted {
-                if grant.valid() {
-                    list.insert(di, LayerChange::Lower(allocator::LayerGrant::PAUSED));
-                }
-                continue;
-            }
             if needed > 0 && !grant.valid() {
                 if list.insert(di, LayerChange::Resume).is_none() {
                     requests.push(di);

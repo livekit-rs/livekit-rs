@@ -5205,6 +5205,46 @@ fn cooperative_unmute_does_not_displace_an_active_subscription() {
 }
 
 #[test]
+fn cooperative_mute_before_first_sample_does_not_rebuild_a_busy_peer() {
+    for publisher in [false, true] {
+        let now = Instant::now();
+        let (mut e, tid, cold, mut peer, _) = peer_stats_connected_fixture(now);
+        let active = add_managed_track(&mut e, &mut peer, tid, now, "TR_active".into(), 800_000);
+        let d = e.downs.get_mut(active).unwrap();
+        d.last_grant = crate::allocator::LayerGrant { spatial: 0, temporal: 2 };
+        d.last_requested_bps = 600_000;
+        d.allocation_deficient = true;
+        // The live price has risen since the last allocation. A mute on a
+        // different track may boost this one, but cannot force a downshift.
+        let up = e.ups.get_mut(d.up).unwrap();
+        up.configure_bitrate_reports(Default::default());
+        for temporal in 0..4 {
+            up.record_bitrate_bytes(0, temporal, 37_500, now);
+        }
+        let at = now + Duration::from_secs(1);
+        up.advance_bitrate_reports(at);
+        let t = e.transports.get_mut(&tid).unwrap();
+        t.spec.allow_pause = true;
+        t.allocator_deficient = true;
+        t.committed_channel_capacity_bps = 600_000;
+        let d = e.downs.get_mut(cold).unwrap();
+        assert!(d.last_grant.valid());
+        let sid = d.spec.track_sid.clone();
+        if publisher {
+            e.set_publisher_muted(&sid, true, at);
+        } else {
+            d.settings.disabled = true;
+            e.on_settings_applied(cold, at);
+        }
+        assert!(!e.downs.get(cold).unwrap().last_grant.valid());
+        let active = e.downs.get(active).unwrap();
+        assert_eq!(active.last_grant.temporal, 2, "publisher={publisher}");
+        assert_eq!(active.last_requested_bps, 600_000);
+        assert_eq!(e.transports[&tid].allocated_bps, 900_000);
+    }
+}
+
+#[test]
 fn cooperative_unmute_before_the_first_sample_preserves_peer_grants() {
     check_cooperative_unmute(false);
 }
