@@ -113,6 +113,13 @@ impl FecEgress {
         if self.pair_for(pair.media).is_some_and(|old| *old != pair) {
             self.clear(pair.media);
         }
+        // A repair SSRC has a single pacer route. Retire the previous
+        // owner before installing a new one, preserving the rollover index.
+        if let Some(previous) = self.pair_by_repair(pair.repair)
+            && previous.media != pair.media
+        {
+            self.clear(previous.media);
+        }
         self.pairs.insert(pair.media, pair);
     }
 
@@ -168,8 +175,19 @@ impl FecEgress {
     pub fn push_repairs(&mut self, repairs: Vec<Vec<u8>>) {
         // An encoder can return its batch after the binding changed.
         for wire in repairs {
-            let Some(ssrc) = wire_ssrc(&wire) else { continue };
-            if self.pair_by_repair(ssrc).is_some_and(|pair| *pair.payload_type == (wire[1] & 0x7f)) {
+            let Some(offset) = header_len(&wire) else { continue };
+            let payload = &wire[offset..];
+            // FlexFEC-03 stores the protected SSRC after the recovery
+            // fields and SSRC count. An old encoder can share both PT
+            // and repair SSRC with the new binding.
+            if payload.len() < 20 || payload[8] != 1 {
+                continue;
+            }
+            let media = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
+            if let Some(pair) = self.pair_for(media.into())
+                && wire[8..12] == pair.repair.to_be_bytes()
+                && *pair.payload_type == (wire[1] & 0x7f)
+            {
                 self.repairs.push_back(wire);
             }
         }
@@ -372,7 +390,7 @@ mod tests {
 
     /// A repair-shaped wire packet: an extension block carrying the reserved id 3 with a two-byte
     /// zero value, so the sender has somewhere to stamp the transport-wide sequence number.
-    fn repair_on(ssrc: u32, seq: u16) -> Vec<u8> {
+    fn repair_on(media: u32, ssrc: u32, seq: u16) -> Vec<u8> {
         let mut w = vec![
             0b1001_0000,
             119,
@@ -395,6 +413,10 @@ mod tests {
             0,
             0,
         ];
+        // FlexFEC-03, one protected SSRC and a short mask covering two packets.
+        w.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        w.extend_from_slice(&media.to_be_bytes());
+        w.extend_from_slice(&[0, 0, 0xe0, 0]);
         w.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
         w
     }
@@ -442,7 +464,7 @@ mod tests {
         assert_eq!(e.ext_seq_for(repair, 0), 65_536);
         e.declare(pair(100, 200, 53));
         assert_eq!(e.ext_seq_for(repair, 1), 65_537);
-        let mut queued = repair_on(200, 2);
+        let mut queued = repair_on(100, 200, 2);
         queued[1] = 53;
         e.push_repairs(vec![queued]);
         assert!(e.has_repair());
@@ -463,7 +485,7 @@ mod tests {
             let mut e = FecEgress::default();
             e.declare(original);
             e.push_media(sample(100, 7), route("v"));
-            e.push_repairs(vec![repair_on(200, 3)]);
+            e.push_repairs(vec![repair_on(100, 200, 3)]);
             e.declare(original);
             assert!(e.has_repair());
             e.declare(changed);
@@ -475,12 +497,29 @@ mod tests {
     }
 
     #[test]
+    fn repair_handoff_keeps_only_the_current_protected_source() {
+        let mut e = FecEgress::default();
+        e.declare(pair(100, 200, 119));
+        e.push_media(sample(100, 7), route("old"));
+        e.push_repairs(vec![repair_on(100, 200, 1)]);
+        e.declare(pair(101, 200, 119));
+        assert!(!e.protects(100u32.into()));
+        assert!(e.take().is_empty());
+        assert!(e.route_for(100u32.into()).is_none());
+        assert!(!e.has_repair());
+        let live = repair_on(101, 200, 3);
+        e.push_repairs(vec![repair_on(100, 200, 2), live.clone()]);
+        assert_eq!(e.pop_repair(), Some(live));
+        assert!(!e.has_repair());
+    }
+
+    #[test]
     fn delayed_repair_must_match_the_live_payload_type() {
         let mut e = FecEgress::default();
         e.declare(pair(100, 200, 53));
-        let mut live = repair_on(200, 4);
+        let mut live = repair_on(100, 200, 4);
         live[1] = 0x80 | 53;
-        e.push_repairs(vec![repair_on(200, 3), repair_on(201, 3), live.clone()]);
+        e.push_repairs(vec![repair_on(100, 200, 3), repair_on(101, 201, 3), live.clone()]);
         assert_eq!(e.pop_repair(), Some(live));
         assert!(!e.has_repair());
     }
@@ -496,10 +535,10 @@ mod tests {
         assert_eq!(taken[0].seq, 7);
         assert_eq!(taken[0].payload(), &[0xaa]);
         assert!(e.take().is_empty(), "a sample was handed out twice");
-        e.push_repairs(vec![repair_on(200, 1), repair_on(200, 2)]);
+        e.push_repairs(vec![repair_on(100, 200, 1), repair_on(100, 200, 2)]);
         assert!(e.has_repair());
-        assert_eq!(e.pop_repair(), Some(repair_on(200, 1)));
-        assert_eq!(e.pop_repair(), Some(repair_on(200, 2)));
+        assert_eq!(e.pop_repair(), Some(repair_on(100, 200, 1)));
+        assert_eq!(e.pop_repair(), Some(repair_on(100, 200, 2)));
         assert!(!e.has_repair());
     }
 
@@ -513,7 +552,7 @@ mod tests {
         e.declare(pair(101, 201, 119));
         e.push_media(sample(100, 7), route("v0"));
         e.push_media(sample(101, 9), route("v1"));
-        e.push_repairs(vec![repair_on(200, 3), repair_on(201, 4)]);
+        e.push_repairs(vec![repair_on(100, 200, 3), repair_on(101, 201, 4)]);
         e.clear(Ssrc::from(100u32));
         assert!(!e.protects(Ssrc::from(100u32)));
         assert!(
