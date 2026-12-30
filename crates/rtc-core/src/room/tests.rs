@@ -3785,7 +3785,7 @@ fn subscription_limit_timeout_recovers_as_one_new_attempt() {
 
 #[test]
 fn pending_unsubscribe_delays_new_subscriptions_for_at_most_one_second() {
-    for release in [true, false] {
+    for (release, cancel) in [(true, false), (false, false), (true, true)] {
         let (mut room, now) = room();
         let mut publish = |name: &str| {
             let owner = room.join(params(name, 17, true), now).unwrap();
@@ -3802,11 +3802,28 @@ fn pending_unsubscribe_delays_new_subscriptions_for_at_most_one_second() {
         room.unsubscribe(&sid, &first, now);
         room.subscribe(&sid, &second, now);
         assert!(!room.participants[&sid].subscriptions[&second].requested);
+        let due = now + Duration::from_millis(200);
+        assert_eq!(room.subscription_retry_deadline(), Some(due));
+        assert_eq!(room.tick(now), due);
+        if cancel {
+            room.unsubscribe(&sid, &second, now + Duration::from_millis(10));
+            room.subscription_removed(&sid, &first, now + Duration::from_millis(50));
+            room.take_effects();
+            assert!(room.tick(due) > due);
+            assert_eq!(room.subscription_retry_deadline(), None);
+            assert!(!room.take_effects().iter().any(|effect| matches!(
+                effect, Effect::Media(MediaCommand::Subscribe(spec)) if spec.subscriber == sid
+            )));
+            continue;
+        }
         if release {
             room.subscription_removed(&sid, &first, now + Duration::from_millis(50));
         }
         for ms in [199, 200, 400, 600, 800, 1000] {
-            room.reconcile_missing_subscriptions(now + Duration::from_millis(ms));
+            let next = room.tick(now + Duration::from_millis(ms));
+            if !release && (200..1000).contains(&ms) {
+                assert_eq!(next, now + Duration::from_millis(ms + 200));
+            }
             assert_eq!(
                 room.participants[&sid].subscriptions[&second].requested,
                 ms >= if release { 200 } else { 1000 }

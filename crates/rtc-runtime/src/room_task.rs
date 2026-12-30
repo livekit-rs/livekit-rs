@@ -637,6 +637,9 @@ impl RoomTask {
                 break;
             }
             let now = tokio::time::Instant::now().into_std();
+            if let Some(due) = self.room.subscription_retry_deadline() {
+                self.room_deadline = self.room_deadline.min(due);
+            }
             let mut deadline = self
                 .room_deadline
                 .min(self.next_idle_check)

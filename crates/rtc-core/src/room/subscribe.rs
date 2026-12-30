@@ -184,6 +184,8 @@ impl Room {
             {
                 let retry = (now + Duration::from_millis(200)).min(start + Duration::from_secs(1));
                 p.deferred_subscriptions.insert(track_sid.clone(), retry);
+                self.next_subscription_retry =
+                    Some(self.next_subscription_retry.map_or(retry, |at| at.min(retry)));
                 return;
             }
         }
@@ -339,17 +341,27 @@ impl Room {
         self.media(MediaCommand::Subscribe(spec));
     }
 
+    /// A subscribe request can schedule a retry between room ticks.
+    pub fn subscription_retry_deadline(&self) -> Option<Instant> {
+        self.next_subscription_retry
+    }
+
     /// Fixed subscriptionmanager.reconcileWorker: retry the current resolver cause,
     /// and only abandon missing tracks after strictly more than one minute.
     pub(super) fn reconcile_missing_subscriptions(&mut self, now: Instant) {
         let mut retry = Vec::new();
         let mut expired_data = Vec::new();
+        // Rebuild the minimum from outstanding and newly rescheduled requests.
+        self.next_subscription_retry = None;
         for (sid, participant) in &mut self.participants {
             if now < participant.next_subscription_reconcile {
                 if !participant.is_disconnected() && !participant.deferred_subscriptions.is_empty() {
                     for (track, due) in &participant.deferred_subscriptions {
                         if now >= *due {
                             retry.push((sid.clone(), track.clone()));
+                        } else {
+                            self.next_subscription_retry =
+                                Some(self.next_subscription_retry.map_or(*due, |at| at.min(*due)));
                         }
                     }
                 }

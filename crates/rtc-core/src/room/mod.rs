@@ -217,6 +217,7 @@ pub struct Room {
     publisher_pending: BTreeMap<Identity, BatchedUpdate>,
     /// Go `publisherUpdatesFlushQueued` plus the single `AfterFunc` deadline it guards (`:1645-1647`).
     next_publisher_flush: Option<Instant>,
+    next_subscription_retry: Option<Instant>,
     /// Go `protoProxy.dirty` (`protoproxy.go:37`): a change is waiting for the window to run out.
     room_update_dirty: bool,
     /// Go `protoProxy.refreshedAt` (`:38`): when the room object last changed under a push.
@@ -374,6 +375,7 @@ impl Room {
             batch_pending: Vec::new(),
             publisher_updates_sent_at: HashMap::new(),
             publisher_pending: BTreeMap::new(),
+            next_subscription_retry: None,
             next_publisher_flush: None,
             data_bytes_in: 0,
             data_packets_in: 0,
@@ -629,6 +631,9 @@ impl Room {
         }
 
         let mut next = self.next_batch_flush.min(self.reliable_cache.prune(now));
+        if let Some(due) = self.next_subscription_retry {
+            next = next.min(due);
+        }
         if let Some(due) = self.next_publisher_flush {
             next = next.min(due);
         }
