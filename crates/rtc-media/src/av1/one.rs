@@ -117,13 +117,16 @@ impl OneSelector {
                         .is_some_and(|frame| self.references.decision(frame) == Some(true))
             })
         {
-            for (target, maximum) in target_temporals(packet) {
-                if maximum > current
-                    && maximum <= cap
-                    && packet.descriptor.dependency.indications.get(target) == Some(&2)
-                {
-                    current = maximum;
-                }
+            // ProcessFrameDependencyStructure orders decode targets by
+            // spatial layer first. Pick the first eligible switch in that
+            // order without sorting or allocating on the packet path.
+            if let Some((_, temporal)) = (0..packet.structure.targets)
+                .filter(|&target| packet.descriptor.dependency.indications.get(target) == Some(&2))
+                .map(|target| packet.target_max_layer(target))
+                .filter(|&(_, tid)| tid > usize::from(current) && tid <= usize::from(cap))
+                .max()
+            {
+                current = temporal as u8;
             }
         }
         self.temporal = if current > cap && marker {
@@ -193,31 +196,13 @@ impl OneSelector {
         }
         let frame = packet.frame.wrapping_add(self.frame_offset);
         self.last_frame = Some(self.last_frame.map_or(frame, |last| last.max(frame)));
-        let mask = target_temporals(packet)
-            .filter(|(_, maximum)| *maximum <= temporal)
-            .fold(0, |mask, (target, _)| mask | (1 << target))
-            & packet.active;
+        let mask = (0..packet.structure.targets)
+            .filter(|&target| packet.active & (1 << target) != 0)
+            .filter(|&target| packet.target_max_layer(target).1 <= usize::from(temporal))
+            .fold(0, |mask, target| mask | (1 << target));
         let raw = packet_descriptor::encode(&packet.descriptor, structure, frame as u16, mask)?;
         Some(OutPacketDescriptor(raw.into()))
     }
-}
-
-fn target_temporals(packet: &PacketParsed) -> impl Iterator<Item = (usize, u8)> + '_ {
-    (0..packet.structure.targets).filter_map(|target| {
-        packet
-            .structure
-            .templates
-            .iter()
-            .filter(|template| {
-                template
-                    .indications
-                    .get(target)
-                    .is_some_and(|dti| *dti != 0)
-            })
-            .map(|template| template.temporal)
-            .max()
-            .map(|maximum| (target, maximum))
-    })
 }
 
 #[cfg(test)]
@@ -246,6 +231,49 @@ mod tests {
 
     fn number(out: Option<OutPacketDescriptor>) -> Option<u16> {
         out.map(|dd| u16::from_be_bytes([dd.0[1], dd.0[2]]))
+    }
+
+    #[test]
+    fn dd_switch_prefers_higher_spatial_target_before_temporal_rate() {
+        use crate::av1::descriptor::Template;
+        let mut selector = OneSelector::default();
+        let mut key = packet(1, 1, 1);
+        key.structure.targets = 3;
+        key.structure.templates = [
+            (0, 0, [2, 2, 2]),
+            (0, 1, [0, 2, 0]),
+            (0, 2, [0, 2, 0]),
+            (1, 0, [0, 0, 2]),
+            (1, 1, [0, 0, 2]),
+        ]
+        .into_iter()
+        .map(|(spatial, temporal, indications)| Template {
+            spatial,
+            temporal,
+            indications: indications.into(),
+            ..Default::default()
+        })
+        .collect();
+        key.descriptor.attached = Some(key.structure.clone());
+        key.descriptor.dependency = key.structure.templates[0].clone();
+        key.active = 7;
+        selector.select_temporal(&key, 0, true, false, true);
+        let header = selector.descriptor(1, &key, 0).unwrap();
+        let structure = crate::av1::descriptor::parse(&header.0, None).unwrap().attached.unwrap();
+        let mut delta = packet(2, 1, 1);
+        delta.structure = structure;
+        delta.active = 7;
+        delta.descriptor.dependency.diffs = vec![1];
+        delta.descriptor.dependency.indications = vec![2, 2, 2];
+        // Both S0T2 and S1T1 are switch points. Go tries S1T1 first.
+        assert_eq!(selector.select_temporal(&delta, 2, false, false, true), 1);
+        assert_eq!(selector.temporal, 1);
+        let out = selector.descriptor(1, &delta, 1).unwrap();
+        let decoded = crate::av1::descriptor::parse(&out.0, Some(&delta.structure)).unwrap();
+        assert_eq!(decoded.active, Some(0b101));
+        delta.frame = 3;
+        delta.descriptor.dependency.indications[2] = 3;
+        assert_eq!(selector.select_temporal(&delta, 2, false, false, true), 2);
     }
 
     #[test]
