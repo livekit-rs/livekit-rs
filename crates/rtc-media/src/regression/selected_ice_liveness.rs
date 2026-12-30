@@ -944,3 +944,53 @@ fn subscriber_only_resume_leaves_unused_publisher_idle_beyond_fifteen_seconds() 
     }
     assert!(engine.transports.is_empty());
 }
+
+#[test]
+fn established_subscriber_restarts_without_waiting_for_lost_answer() {
+    let (mut engine, mut peer, tid, _queue, _, _, now) =
+        connect_selected_subscriber(Instant::now());
+    let publisher = transport(&mut engine, PcRole::Publisher, now);
+    let mut source = client(now);
+    let mid = published_mid(&offer(&mut engine, &mut source, publisher, now, |api| {
+        api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    }));
+    let track = TrackSid::from("TR_pending");
+    engine.bind_track(publisher, &mid.to_string(), track.clone(), now);
+    engine.subscribe(
+        rtc_core::media_api::DownTrackSpec {
+            strip_packet_trailer: false,
+            subscriber: engine.transports[&tid].spec.participant.clone(),
+            publisher: ParticipantSid::from("PA_test"),
+            track_sid: track,
+            stream_id: "PA_test|TR_pending".into(),
+            settings: Default::default(),
+            adaptive_stream: false,
+        },
+        now,
+    );
+    let (old_id, _) = begin_pending_restart(&mut engine, tid, now);
+    let offered_mid = engine.transports[&tid].offered[0];
+    let old = engine.transports[&tid].pending_restart_ufrag.clone().unwrap();
+    let participant = engine.transports[&tid].spec.participant.clone();
+    engine.handle_command(
+        rtc_core::media_api::MediaCommand::ArmShortConnectionReset { participant },
+        now,
+    );
+    let at = now + Duration::from_secs(1);
+    let (id, sdp) = begin_pending_restart(&mut engine, tid, at);
+    assert_ne!(old_id, id);
+    let t = &engine.transports[&tid];
+    assert_ne!(t.pending_restart_ufrag.as_ref(), Some(&old));
+    assert_eq!(t.last_ice_path, Some((IceConnection::Unknown, None)));
+    let answer = peer
+        .sdp_api()
+        .accept_offer(str0m::change::SdpOffer::from_sdp_string(&sdp).unwrap())
+        .unwrap();
+    engine.on_remote_description(tid, SdpType::Answer, answer.to_sdp_string(), id, at);
+    let t = &engine.transports[&tid];
+    assert!(t.rtc.media(offered_mid).is_some());
+    let down = engine.down_by_mid[&(tid, offered_mid)];
+    assert!(engine.downs.get(down).unwrap().negotiated);
+    assert!(!t.negotiation_failed);
+    assert!(t.pending_restart_ufrag.is_none());
+}

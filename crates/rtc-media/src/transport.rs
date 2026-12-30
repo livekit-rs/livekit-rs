@@ -1325,7 +1325,13 @@ impl Transport {
         // time of this Rtc's last own input; fixed Go stamps abs-send-time at the
         // actual write (pacer pass-through), and Chrome's delay-based estimate
         // reads the stale spread as overuse.
-        if now > self.rtc_clock && self.rtc.is_alive() {
+        // The first remote SDP may arrive in the same turn as creation.
+        // Pion starts ICE on admission. Give str0m its first tick here so
+        // Checking and the TCP fallback deadline do not wait for later I/O.
+        let start_ice = self.pc_start_pending
+            && now == self.rtc_clock
+            && self.rtc.ice_connection_state() == str0m::IceConnectionState::New;
+        if (now > self.rtc_clock || start_ice) && self.rtc.is_alive() {
             self.rtc_clock = now;
             if let Err(e) = self.rtc.handle_input(Input::Timeout(now)) {
                 if recoverable(&e) {

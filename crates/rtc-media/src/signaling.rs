@@ -674,7 +674,7 @@ impl MediaEngine {
                 if !t.spec.one_shot {
                     t.trickled_candidates = 0;
                 }
-                t.consume_short_connection_reset();
+                t.reset_ice_history_if_armed(&mut self.events);
             }
             let ufrags = offer.trickle_ufrags();
             match t.rtc.sdp_api().accept_offer(offer) {
@@ -1854,9 +1854,10 @@ impl MediaEngine {
         // Go doICERestart consumes reset after gathering, before inspecting
         // negotiation/remote-description state. Native local candidates are a
         // completed input to create_transport, not an asynchronous gather task.
+        let mut interrupted_offer = None;
         if t.ice_restart_requested && t.local_host_gathering_complete {
             t.ice_restart_requested = false;
-            t.consume_short_connection_reset();
+            t.reset_ice_history_if_armed(events);
             if !t.remote_description_applied
                 && t.neg != NegState::Idle
                 && let Some(sdp) = t.last_local_offer_sdp.clone()
@@ -1877,6 +1878,13 @@ impl MediaEngine {
                 // requested credential restart occurs after its real answer.
                 return;
             }
+            // Go doICERestart re-applies the last answer when a later
+            // negotiation stalls. str0m still holds the committed session,
+            // so carry its outstanding changes into a fresh restart offer.
+            if t.remote_description_applied && t.neg != NegState::Idle {
+                interrupted_offer = t.pending_offer.take();
+                t.neg = NegState::Idle;
+            }
         }
         match t.neg {
             NegState::Remote => {
@@ -1896,6 +1904,11 @@ impl MediaEngine {
         let adds: Vec<usize> = std::mem::take(&mut t.pending_adds);
 
         let mut api = t.rtc.sdp_api();
+        let mut offered = Vec::new();
+        if let Some(pending) = interrupted_offer {
+            api.merge(pending);
+            offered = std::mem::take(&mut t.offered);
+        }
         if t.spec.server_data_channels && !t.channels_created {
             let id = api.add_channel_with_config(ChannelConfig {
                 label: LABEL_RELIABLE.to_string(),
@@ -1922,7 +1935,6 @@ impl MediaEngine {
             }
             t.channels_created = true;
         }
-        let mut offered = Vec::new();
         for di in adds {
             let Some(d) = downs.get_mut(di) else { continue };
             if d.mid.is_some() || d.transport != Some(tid) {

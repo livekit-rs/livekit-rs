@@ -32,6 +32,16 @@ pub(crate) fn filter_sdp_candidates(sdp: &str, preference: IcePreference) -> Str
         .collect()
 }
 impl crate::transport::Transport {
+    /// The reset precedes SDP processing. Even if negotiation defers or
+    /// fails, the room must no longer count the previous ICE connection.
+    pub(crate) fn reset_ice_history_if_armed(&mut self, events: &mut Vec<MediaEvent>) {
+        if self.consume_short_connection_reset()
+            && let Some((connection, Some(_))) = self.last_ice_path
+        {
+            self.report_ice_path(connection, events);
+        }
+    }
+
     pub(crate) fn report_ice_path(&mut self, connection: IceConnection, events: &mut Vec<MediaEvent>) {
         let path = (connection, self.ice_first_connected_at);
         if self.last_ice_path == Some(path) {
