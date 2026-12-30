@@ -733,6 +733,34 @@ fn late_rtx_fills_the_publisher_hole_once_after_the_nack_window() {
 }
 
 #[test]
+fn fec_padding_only_skips_twcc_and_decoder_but_advances_srtp_sequence() {
+    let mut leg = RepairLeg::with_publisher(true, true);
+    leg.session.enable_twcc_feedback = true;
+    leg.session.enable_livekit_publisher_twcc();
+    leg.media(100);
+    leg.session.fec.take();
+    let last = leg.session.twcc_rx_register.max_seq();
+    let deadline = leg.session.regular_feedback_at();
+    leg.now += Duration::from_secs(1);
+    for seq in 1u16..=42 {
+        let payload: &[u8] = if seq <= 21 { &[0, 0, 0, 4] } else { &[1, 0, 0, 0, 4] };
+        let mut bytes = leg.bytes_for(901, 119, seq, payload);
+        bytes[0] |= 0x20;
+        let header = RtpHeader::parse(&bytes, &leg.exts).unwrap();
+        let wire = leg.tx.protect_rtp(&bytes, &header, u64::from(seq));
+        leg.session.handle_rtp_receive(leg.now, &wire);
+        if seq == 21 {
+            assert_eq!(*leg.session.max_rx_seq_lookup[&901.into()], 21);
+            assert_eq!(leg.session.twcc_rx_register.max_seq(), last);
+            assert_eq!(leg.session.regular_feedback_at(), deadline);
+            assert!(leg.session.fec.take().is_empty());
+        }
+    }
+    assert_ne!(leg.session.twcc_rx_register.max_seq(), last);
+    assert_eq!(leg.session.fec.take().len(), 21);
+}
+
+#[test]
 fn fec_pair_does_not_borrow_another_video_sections_codec() {
     for (mid, enabled) in [("other", false), ("v", true)] {
         let mut leg = RepairLeg::with_publisher(true, true);

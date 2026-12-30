@@ -1069,6 +1069,14 @@ impl Session {
             return;
         };
 
+        update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
+        // Buffer.Write skips padding-only repairs before writeFEC, which
+        // owns TWCC for this unbound SSRC. Preserve the authenticated bytes
+        // for padded repairs that do carry a FlexFEC payload.
+        if header.has_padding && RtpHeader::unpad_payload(data).is_none_or(|body| body.is_empty()) {
+            return;
+        }
+
         // Go writeFEC accounts for authenticated transport arrivals before
         // HandleFECPacketLocked checks the payload type. Only a matching
         // repair can trigger a media report or enter the decoder.
@@ -1078,7 +1086,6 @@ impl Session {
                 self.fec.accepts_mid(mid)
             })
             .map(|_| [&buf[..header.header_len], data].concat());
-        update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
 
         // The pair is only declared for a video m-line, so the repair stream is video by
         // construction; Go's gate is the media buffer having a TWCC extension
