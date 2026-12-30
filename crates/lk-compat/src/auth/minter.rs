@@ -29,6 +29,8 @@ pub enum MintError {
     NoKeys,
     #[error("no singing key or secret was provided")]
     UnknownKey,
+    #[error("missing API key or secret key")]
+    MissingSigningKey,
     #[error("could not sign token: {0}")]
     Sign(#[from] jsonwebtoken::errors::Error),
     #[error("room configuration should not contain sensitive credentials")]
@@ -126,6 +128,13 @@ pub fn claims_json(
     now_s: i64,
     valid_for: Duration,
 ) -> Result<Value, MintError> {
+    // protocol/auth.AccessToken.ToJWT uses defaultValidDuration when
+    // SetValidFor has not supplied a positive lifetime.
+    let valid_for = if valid_for.is_zero() {
+        Duration::from_secs(6 * 3600)
+    } else {
+        valid_for
+    };
     let mut m = Map::new();
     m.insert("iss".into(), json!(api_key));
     put_str(&mut m, "sub", &c.identity);
@@ -276,6 +285,13 @@ impl TokenMinter {
         Self { keys }
     }
 
+    fn signing_secret(&self, api_key: &str) -> Result<&str, MintError> {
+        self.keys
+            .secret(api_key)
+            .filter(|_| !api_key.is_empty())
+            .ok_or(MintError::MissingSigningKey)
+    }
+
     /// `auth.AccessToken.ToJWT` for a payload the caller already assembled
     /// (`agent.BuildJobToken`): the keystore secret for `api_key`, the same
     /// sensitive-credential check as every other mint, then HS256. Key lookup runs
@@ -286,7 +302,7 @@ impl TokenMinter {
         room_config: Option<&lk_protocol::livekit::RoomConfiguration>,
         payload: &Value,
     ) -> Result<String, MintError> {
-        let secret = self.keys.secret(api_key).ok_or(MintError::UnknownKey)?;
+        let secret = self.signing_secret(api_key)?;
         if room_config.is_some_and(room_config_has_sensitive_credentials) {
             return Err(MintError::SensitiveCredentials);
         }
@@ -314,7 +330,7 @@ impl TokenMinter {
         now_s: i64,
         allow_sensitive: bool,
     ) -> Result<String, MintError> {
-        let secret = self.keys.secret(api_key).ok_or(MintError::UnknownKey)?;
+        let secret = self.signing_secret(api_key)?;
         check_room_config_credentials(claims.room_config.as_ref(), allow_sensitive)?;
         sign(secret, &claims_json(api_key, claims, now_s, valid_for)?)
     }
@@ -366,9 +382,14 @@ impl TokenMinter {
             .map(|secret| (grants.api_key.as_str(), secret))
             .or_else(|| self.keys.first())
             .ok_or(MintError::NoKeys)?;
+        if api_key.is_empty() {
+            return Err(MintError::MissingSigningKey);
+        }
+        // RoomManager.refreshToken uses time.Until, which saturates at
+        // the maximum signed nanosecond duration before JWT truncation.
         let remaining = grants.expires_at.saturating_sub(now_s);
         let valid_for = if remaining > REFRESH_MIN_TTL.as_secs() as i64 {
-            Duration::from_secs(remaining as u64)
+            Duration::from_secs(remaining as u64).min(Duration::from_nanos(i64::MAX as u64))
         } else {
             REFRESH_MIN_TTL
         };
@@ -435,6 +456,23 @@ mod tests {
     }
 
     #[test]
+    fn zero_duration_uses_protocol_default() {
+        let m = minter();
+        let token = m.mint("k1", &TokenClaims::default(), Duration::ZERO, 1000).unwrap();
+        let verified = verify_token(&m.keys, &token, 1000.0).unwrap();
+        assert_eq!(verified.grants.expires_at, 1000 + 6 * 3600);
+    }
+
+    #[test]
+    fn configured_secret_cannot_sign_with_an_empty_issuer() {
+        let m = TokenMinter::new(Arc::new(KeyStore::new(vec![("".into(), "secret".into())])));
+        let claims = TokenClaims::default();
+        assert!(matches!(m.mint("", &claims, Duration::ZERO, 1000), Err(MintError::MissingSigningKey)));
+        assert!(matches!(m.mint_payload("", None, &json!({})), Err(MintError::MissingSigningKey)));
+        assert!(matches!(m.refresh_token_at(&Grants::default(), None, 1000), Err(MintError::MissingSigningKey)));
+    }
+
+    #[test]
     fn webhook_token_claims() {
         let m = minter();
         let body = br#"{"event":"room_started"}"#;
@@ -478,6 +516,12 @@ mod tests {
         let jwt = m.refresh_token_with_permission(&g, &perm, 1_000).unwrap();
         let t = verify_token(&keys, &jwt, 1_000.0).unwrap();
         assert_eq!(t.grants.expires_at, 1_000 + 7_200);
+
+        // Year 9999 saturates time.Until at Go's maximum signed duration.
+        g.expires_at = 253_402_300_799;
+        let jwt = m.refresh_token_at(&g, None, 1_000).unwrap();
+        let t = verify_token(&keys, &jwt, 1_000.0).unwrap();
+        assert_eq!(t.grants.expires_at, 9_223_373_036);
     }
 
     /// `getSigningKeyPair` (roommanager.go:1273-1278): the key that signed the join token signs the
