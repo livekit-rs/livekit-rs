@@ -527,7 +527,27 @@ fn controlled_consumer_with_extensions(mode: FeedbackMode, probe: bool, offer_as
             assert!(charged > 0, "no native bucket emitted: {stats:?}");
             assert_eq!(charged, replay + padding, "replay={replay}, padding={padding}, before={before:?}, after={stats:?}");
             assert_eq!(replay == 0, empty_history);
-            assert!(!packets.0.lock().unwrap().is_empty());
+            // Both cached replay and blank RTX padding use the downtrack's
+            // own sequence counter. SRTP leaves SSRC and sequence visible.
+            let wire = packets.0.lock().unwrap();
+            let mut saw_rtx = false;
+            for mid in [share_mid, camera_mid] {
+                let mut api = t.rtc.direct_api();
+                let Some(ssrc) = api.stream_tx_by_mid(mid, None).unwrap().rtx() else {
+                    continue;
+                };
+                let mut seqs = wire.iter()
+                    .filter(|p| p.get(8..12) == Some(ssrc.to_be_bytes().as_slice()))
+                    .map(|p| u16::from_be_bytes([p[2], p[3]]));
+                if let Some(first) = seqs.next() {
+                    saw_rtx = true;
+                    assert!((0x8001..=0xc000).contains(&first), "initial RTX sequence {first}");
+                    for (offset, seq) in seqs.enumerate() {
+                        assert_eq!(seq, first.wrapping_add(offset as u16 + 1));
+                    }
+                }
+            }
+            assert!(saw_rtx);
             continue;
         }
         if probe {

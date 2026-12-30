@@ -478,7 +478,7 @@ impl StreamTx {
             cname: None,
             clock_rate: None,
             seq_no: SeqNo::default(),
-            seq_no_rtx: SeqNo::default(),
+            seq_no_rtx: Self::initial_downtrack_sequence(),
             last_sent_seq_no: 0.into(),
             primary_offset: 0,
             primary_boundary: None,
@@ -2173,12 +2173,18 @@ impl StreamTx {
         self.seq_no = (*self.seq_no).wrapping_add(count).into();
     }
 
-    /// Go Forwarder.maybeStart seeds the third quartile and emits seed + 1.
+    // Go DownTrack and Forwarder.maybeStart increment a third-quartile
+    // seed before sending. SeqNo::inc returns the value before incrementing.
+    fn initial_downtrack_sequence() -> SeqNo {
+        let seed = 0x8000 | (str0m_proto::NonCryptographicRng::u16() & 0x3fff);
+        (u64::from(seed) + 1).into()
+    }
+
+    /// Reserve the first primary sequence for startup media.
     /// Never reseed after the first primary write, including on a rebind.
     pub fn next_startup_seq_no(&mut self) -> SeqNo {
         if self.last_rtp_write_seq.is_none() && self.rtp_and_wallclock.is_none() {
-            let seed = 0x8000 | (str0m_proto::NonCryptographicRng::u16() & 0x3fff);
-            self.seq_no = (u64::from(seed) + 1).into();
+            self.seq_no = Self::initial_downtrack_sequence();
         }
         self.next_seq_no()
     }
@@ -2441,7 +2447,7 @@ impl StreamTx {
         self.reset_remote_feedback_meter();
         // Reset sequence numbers
         self.seq_no = SeqNo::default();
-        self.seq_no_rtx = SeqNo::default();
+        self.seq_no_rtx = Self::initial_downtrack_sequence();
         self.primary_padding_muted = false;
         self.primary_offset = 0;
         self.primary_padding_paused = false;

@@ -13135,7 +13135,7 @@ fn open_quality_settings_reach_three_layer_srtp_forwarding_and_keyframe_resume()
 }
 
 #[test]
-fn node_padding_telemetry_matches_real_remote_feedback_rtx_srtp_output() {
+fn subscriber_interceptor_twcc_alone_rejects_rtx_padding_after_receiver_report() {
     three_layer_srtp_quality_and_padding(str0m::format::Codec::Vp8, true, false, false, false);
 }
 
@@ -13239,7 +13239,7 @@ fn three_layer_srtp_quality_and_padding(
 }
 
 #[test]
-fn receiver_estimate_padding_uses_compact_send_time_with_dd_negotiated() {
+fn node_padding_telemetry_matches_real_remote_feedback_rtx_srtp_output() {
     run_quality_and_padding(str0m::format::Codec::Vp8, true, false, false, false, false);
 }
 
@@ -13489,6 +13489,9 @@ fn run_quality_and_padding(
     let mut counts = [0usize; 4];
     let mut hevc_received = Vec::new();
     let mut received_before_high_keyframe = 0usize;
+    // A subscriber-only interceptor PC negotiates TWCC without AST.
+    // Only primary padding can bypass the RTX pacer timestamp requirement.
+    let can_probe = independent_padding && (!interceptor || primary_padding);
     let mut wire_padding = (0u64, 0u64);
     let mut last_primary = None;
     let mut media_after_padding = false;
@@ -13592,9 +13595,13 @@ fn run_quality_and_padding(
                     .stream_tx_by_mid(mid, None)
                     .unwrap()
                     .set_bwe_participating(true);
-                rtc.direct_api()
-                    .request_padding_burst(2048, Duration::from_millis(100), now, None)
-                    .expect("actual negotiated RTX padding source");
+                let burst = rtc.direct_api()
+                    .request_padding_burst(2048, Duration::from_millis(100), now, None);
+                if interceptor {
+                    assert_eq!(burst, Err(str0m::PaddingRequestError::NoSource));
+                } else {
+                    burst.expect("actual negotiated RTX padding source");
+                }
             }
         }
         if primary_padding && tick == 1709 {
@@ -13656,7 +13663,7 @@ fn run_quality_and_padding(
             engine.downs.get_mut(di).unwrap().pub_muted = false;
             engine.allocate_transport(sub_tid, now);
         }
-        if independent_padding && tick == 1720 {
+        if can_probe && tick == 1720 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             // One byte above three estimated 275-byte padding packets.
             let bytes = if primary_padding { 826 } else { 1100 };
@@ -13664,19 +13671,19 @@ fn run_quality_and_padding(
                 .request_receiver_probe(bytes, Duration::from_millis(100), now, None)
                 .expect("recent media probe");
         }
-        if independent_padding && !primary_padding && tick == 1710 {
+        if can_probe && !primary_padding && tick == 1710 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             rtc.direct_api()
                 .request_receiver_probe(1, Duration::from_millis(100), now, None)
                 .unwrap();
         }
-        if independent_padding && !primary_padding && tick == 1719 {
+        if can_probe && !primary_padding && tick == 1719 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             let burst = rtc.direct_api().padding_status().unwrap();
             assert_eq!(burst.status, str0m::PaddingStatus::Completed);
             assert_eq!(burst.sent_packets, 1);
         }
-        if independent_padding && tick == 1749 {
+        if can_probe && tick == 1749 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             let burst = rtc.direct_api().padding_status().unwrap();
             assert_eq!(burst.status, str0m::PaddingStatus::Completed);
@@ -13691,7 +13698,7 @@ fn run_quality_and_padding(
                 assert!(stats.iter().all(|s| s.bytes_probe_rtx <= s.bytes_rtx));
             }
         }
-        if independent_padding && tick == 1750 {
+        if can_probe && tick == 1750 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             rtc.direct_api()
                 .request_probe_packets(
@@ -13702,7 +13709,7 @@ fn run_quality_and_padding(
                 )
                 .expect("packet-counted probe after byte-limited burst");
         }
-        if independent_padding && !primary_padding && tick == 1770 {
+        if can_probe && !primary_padding && tick == 1770 {
             let mid = engine.downs.get(di).unwrap().mid.unwrap();
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             let previous = rtc.direct_api().padding_status().unwrap();
@@ -13719,12 +13726,12 @@ fn run_quality_and_padding(
         }
         // Direct requests bypass the allocator, which normally wakes the
         // transport. Do not depend on an unrelated feedback timer to send.
-        if independent_padding && matches!(tick, 1700 | 1710 | 1721 | 1750 | 1770)
+        if can_probe && matches!(tick, 1700 | 1710 | 1721 | 1750 | 1770)
             && !engine.dirty.contains(&sub_tid)
         {
             engine.dirty.push(sub_tid);
         }
-        if independent_padding && !primary_padding && tick == 1799 {
+        if can_probe && !primary_padding && tick == 1799 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             let burst = rtc.direct_api().padding_status().unwrap();
             assert_eq!(burst.status, str0m::PaddingStatus::Completed);
@@ -14357,7 +14364,9 @@ fn run_quality_and_padding(
         assert!(media_after_padding, "primary video must resume after padding");
     }
     let actual_padding = engine.transports[&sub_tid].rtc.media_traffic_stats();
-    if independent_padding {
+    if independent_padding && !can_probe {
+        assert_eq!(actual_padding.padding_packets_out, 0);
+    } else if can_probe {
         assert!(
             actual_padding.padding_packets_out > 4 && actual_padding.padding_bytes_out > 0,
             "bounded real SRTP padding must enter its own media accounting subset"
