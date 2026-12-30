@@ -425,10 +425,16 @@ impl RecordingLifecycle {
         let Some(p) = self.publishers.get_mut(identity).filter(|p| &p.sid == sid) else {
             return Vec::new();
         };
-        let mut actions = Vec::with_capacity(2);
-        if !self.participant_launched.contains(identity) {
-            // Upstream claims the identity memo on every publish, whether or not the room has a
-            // participant config, so a later leave is what releases it (`room.go:1169-1170`).
+        // Recording policy is fixed for this room generation. Only retain an
+        // identity across session replacement if a participant job can exist.
+        let participant = (self.policy.participant_config.is_some() || self.policy.participant.is_some())
+            && !self.participant_launched.contains(identity);
+        // EGRESS publishers are excluded only from track recording.
+        let track = kind != ParticipantKind::Egress
+            && (self.policy.track_config.is_some() || self.policy.tracks.is_some())
+            && !p.tracks.contains(&track_sid);
+        let mut actions = Vec::with_capacity(usize::from(participant) + usize::from(track));
+        if participant {
             self.participant_launched.insert(identity.clone());
             if let Some(policy) = &self.policy.participant_config {
                 actions.push(RecordingLaunch::ParticipantConfig {
@@ -446,12 +452,8 @@ impl RecordingLifecycle {
                 });
             }
         }
-        // Upstream excludes EGRESS only for auto-track. Do not accidentally
-        // apply that predicate to the independent auto-participant branch.
-        if kind != ParticipantKind::Egress
-            && (self.policy.track_config.is_some() || self.policy.tracks.is_some())
-            && p.tracks.insert(track_sid.clone())
-        {
+        if track {
+            p.tracks.insert(track_sid.clone());
             if let Some(policy) = &self.policy.track_config {
                 actions.push(RecordingLaunch::TrackConfig {
                     room_sid: self.room_sid.clone(),
@@ -540,6 +542,27 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn track_only_replacement_keeps_no_participant_job_or_duplicate_action_buffer() {
+        let (room, id, old) = ids();
+        let mut life = RecordingLifecycle::new(room.clone(), AutomaticRecording {
+            tracks: Some(Default::default()),
+            ..Default::default()
+        });
+        for sid in [old, "PA_new".into()] {
+            life.registered(&room, id.clone(), sid.clone());
+            let mut publish = || {
+                life.published(&room, &id, &sid, ParticipantKind::Standard, "TR_a".into(), true)
+            };
+            assert!(matches!(publish().as_slice(), [RecordingLaunch::Track { .. }]));
+            let duplicate = publish();
+            assert!(duplicate.is_empty());
+            assert_eq!(duplicate.capacity(), 0);
+            life.left(&room, &id, &sid, true);
+            assert!(life.participant_launched.is_empty());
+        }
+    }
+
     #[test]
     fn attempts_only_after_registered_actual_publication_and_deduped_even_after_failure() {
         let (room, id, sid) = ids();
