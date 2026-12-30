@@ -670,12 +670,11 @@ impl MediaEngine {
             // WHIP PATCH resets the trickle budget after SetRemoteDescription,
             // even for unchanged credentials. Preparing and finalizing the
             // initial one-shot offer are both part of the same exchange.
-            let whip_patch = t.spec.one_shot
-                && t.remote_description_applied
-                && t.one_shot_offer.is_none();
+            let whip_patch =
+                t.spec.one_shot && t.remote_description_applied && t.one_shot_offer.is_none();
             if actual_restart {
                 if !t.spec.one_shot {
-                    t.trickled_candidates = 0;
+                    t.reset_candidate_budget();
                 }
                 t.reset_ice_history_if_armed(&mut self.events);
             }
@@ -683,7 +682,7 @@ impl MediaEngine {
             match t.rtc.sdp_api().accept_offer(offer) {
                 Ok(a) => {
                     if whip_patch || (t.spec.one_shot && actual_restart) {
-                        t.trickled_candidates = 0;
+                        t.reset_candidate_budget();
                     }
                     t.remote_trickle_ufrags = ufrags;
                     t.record_connection_start();
@@ -1904,6 +1903,9 @@ impl MediaEngine {
             .collect();
         let adds: Vec<usize> = std::mem::take(&mut t.pending_adds);
 
+        if t.ice_restart_pending {
+            t.reset_candidate_budget();
+        }
         let mut api = t.rtc.sdp_api();
         let mut offered = Vec::new();
         if let Some(pending) = interrupted_offer {
@@ -1959,7 +1961,6 @@ impl MediaEngine {
         let mut restart_ufrag = None;
         if t.ice_restart_pending {
             t.ice_restart_pending = false;
-            t.trickled_candidates = 0;
             restart_ufrag = Some(api.ice_restart(true).ufrag);
             t.selected_ice_last_receive = None;
             t.disconnected_since = None;
@@ -2060,15 +2061,52 @@ impl MediaEngine {
     // ------------------------------------------------------------------
 
     pub(crate) fn on_remote_candidate(&mut self, tid: TransportId, init: CandidateInit) {
-        let Some(t) = self.transports.get_mut(&tid) else {
-            return;
-        };
-        // PCTransport.AddICECandidate charges before parsing or TCP filtering.
+        if let Some(epoch) = self.admit_trickle(tid, &init.candidate) {
+            self.insert_candidate(tid, init, Some((tid, epoch)));
+        }
+    }
+
+    /// Charge before filtering or starting asynchronous name resolution.
+    pub fn admit_trickle(&mut self, tid: TransportId, line: &str) -> Option<u64> {
+        let t = self.transports.get_mut(&tid)?;
         if t.negotiation_failed || t.trickled_candidates >= MAX_ICE_CANDIDATES {
-            return;
+            return None;
         }
         t.trickled_candidates += 1;
         if crate::ice_fallback::prefer_tcp(t.spec.ice_preference)
+            && !line.to_lowercase().contains("tcp")
+        {
+            return None;
+        }
+        Some(t.trickle_epoch)
+    }
+
+    /// SDP candidates already counted against the description have no trickle ticket.
+    pub fn apply_resolved_candidate(
+        &mut self,
+        tid: TransportId,
+        init: CandidateInit,
+        ticket: Option<(TransportId, u64)>,
+        now: Instant,
+    ) {
+        self.insert_candidate(tid, init, ticket);
+        self.run(now);
+    }
+
+    fn insert_candidate(
+        &mut self,
+        tid: TransportId,
+        init: CandidateInit,
+        ticket: Option<(TransportId, u64)>,
+    ) {
+        let Some(t) = self.transports.get_mut(&tid) else {
+            return;
+        };
+        if t.negotiation_failed || ticket.is_some_and(|key| key != (tid, t.trickle_epoch)) {
+            return;
+        }
+        if ticket.is_none()
+            && crate::ice_fallback::prefer_tcp(t.spec.ice_preference)
             && !init.candidate.to_lowercase().contains("tcp")
         {
             return;

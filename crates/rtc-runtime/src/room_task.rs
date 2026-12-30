@@ -134,6 +134,13 @@ pub(crate) enum ApiCall {
 }
 
 pub(crate) enum RoomInput {
+    ResolvedMdns {
+        sid: ParticipantSid,
+        generation: SessionGeneration,
+        candidate: CandidateInit,
+        target: SignalTarget,
+        ticket: Option<(TransportId, u64)>,
+    },
     NamedSubscriptionsPrepared {
         sid: ParticipantSid,
         generation: SessionGeneration,
@@ -481,7 +488,7 @@ impl RoomTask {
     }
 
     fn mdns_filter(
-        &self,
+        &mut self,
         sid: &ParticipantSid,
         generation: SessionGeneration,
         request: SessionRequest,
@@ -495,7 +502,7 @@ impl RoomTask {
                 return sdp;
             }
             let (kept, extracted) = mdns::split_sdp_mdns_candidates(&sdp);
-            self.forward_mdns_candidates(sid, generation, extracted, target);
+            self.forward_mdns_candidates(sid, generation, extracted, target, None);
             kept
         };
         match request {
@@ -521,13 +528,27 @@ impl RoomTask {
                 if mdns::candidate_address(&candidate.candidate)
                     .is_some_and(|a| mdns::classify(a).is_some())
                 {
-                    let extracted = mdns::ExtractedCandidate {
-                        line: candidate.candidate,
-                        mid: candidate.sdp_mid,
-                        mline: candidate.sdp_mline_index,
-                    };
-                    self.forward_mdns_candidates(sid, generation, vec![extracted], target);
-                    None
+                    if self.room.participant_generation(sid) != Some(generation) {
+                        return None;
+                    }
+                    if let Some(tid) = self.room.candidate_transport(sid, target)
+                        && let Some(epoch) = self.engine.admit_trickle(tid, &candidate.candidate)
+                    {
+                        let extracted = mdns::ExtractedCandidate {
+                            line: candidate.candidate,
+                            mid: candidate.sdp_mid,
+                            mline: candidate.sdp_mline_index,
+                        };
+                        self.forward_mdns_candidates(
+                            sid,
+                            generation,
+                            vec![extracted],
+                            target,
+                            Some((tid, epoch)),
+                        );
+                    }
+                    // Only the original client message refreshes signal activity.
+                    Some(SessionRequest::SignalActivity)
                 } else {
                     Some(SessionRequest::Trickle {
                         candidate,
@@ -548,6 +569,7 @@ impl RoomTask {
         generation: SessionGeneration,
         extracted: Vec<mdns::ExtractedCandidate>,
         target: SignalTarget,
+        ticket: Option<(TransportId, u64)>,
     ) {
         // Room::handle_request rejects stale sessions, but DNS work starts
         // before that check. Only the current signal source may trigger it.
@@ -560,7 +582,7 @@ impl RoomTask {
             };
             match mdns::classify(address) {
                 Some(mdns::MdnsKind::Local) if self.mdns == MdnsPolicy::Accept => {
-                    self.spawn_mdns_resolution(sid.clone(), generation, candidate, target);
+                    self.spawn_mdns_resolution(sid.clone(), generation, candidate, target, ticket);
                 }
                 Some(kind) => {
                     // Go `Debugw("ignoring mDNS candidate", ...)`; `.invalid`
@@ -582,6 +604,7 @@ impl RoomTask {
         generation: SessionGeneration,
         candidate: mdns::ExtractedCandidate,
         target: SignalTarget,
+        ticket: Option<(TransportId, u64)>,
     ) {
         let Some(name) = mdns::candidate_address(&candidate.line) else {
             return;
@@ -598,21 +621,19 @@ impl RoomTask {
             else {
                 return;
             };
-            let request = SessionRequest::Trickle {
-                candidate: CandidateInit {
-                    candidate: rewritten,
-                    sdp_mid: candidate.mid,
-                    sdp_mline_index: candidate.mline,
-                    username_fragment: None,
-                },
-                target,
-                last: false,
+            let candidate = CandidateInit {
+                candidate: rewritten,
+                sdp_mid: candidate.mid,
+                sdp_mline_index: candidate.mline,
+                username_fragment: None,
             };
             let _ = tx
-                .send(RoomInput::Request {
+                .send(RoomInput::ResolvedMdns {
                     sid,
                     generation,
-                    request,
+                    candidate,
+                    target,
+                    ticket,
                 })
                 .await;
         });
@@ -894,6 +915,20 @@ impl RoomTask {
                         self.settle(now);
                         let _ = reply.send(Err(e));
                     }
+                }
+            }
+            RoomInput::ResolvedMdns {
+                sid,
+                generation,
+                candidate,
+                target,
+                ticket,
+            } => {
+                if self.room.participant_generation(&sid) == Some(generation)
+                    && let Some(tid) = self.room.candidate_transport(&sid, target)
+                {
+                    self.engine
+                        .apply_resolved_candidate(tid, candidate, ticket, now);
                 }
             }
             RoomInput::Request {

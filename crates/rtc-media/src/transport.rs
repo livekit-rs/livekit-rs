@@ -245,6 +245,7 @@ pub(crate) struct Transport {
     pub queued_candidate_error: bool,
     pub remote_trickle_ufrags: Vec<String>,
     pub trickled_candidates: usize,
+    pub trickle_epoch: u64,
 
     // ---- connection ----
     pub connected: bool,
@@ -440,6 +441,11 @@ pub(crate) struct NativeProbeCounters {
 }
 
 impl Transport {
+    pub(crate) fn reset_candidate_budget(&mut self) {
+        self.trickled_candidates = 0;
+        self.trickle_epoch = self.trickle_epoch.wrapping_add(1);
+    }
+
     pub(crate) fn estimator_congested(&self) -> bool {
         match &self.remote_feedback {
             Some(remote) => remote.is_congested(),
@@ -545,6 +551,7 @@ impl Transport {
             queued_candidate_error: false,
             remote_trickle_ufrags: Vec::new(),
             trickled_candidates: 0,
+            trickle_epoch: 0,
             connected: false,
             established_reported: false,
             peer_connections: None,

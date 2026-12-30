@@ -28,6 +28,18 @@ pub(super) struct IdentityPatch<'a> {
 }
 
 impl Room {
+    /// Route both immediate and asynchronously resolved ICE candidates.
+    pub fn candidate_transport(
+        &self,
+        sid: &ParticipantSid,
+        target: SignalTarget,
+    ) -> Option<crate::ids::TransportId> {
+        self.participants.get(sid).and_then(|p| match target {
+            SignalTarget::Publisher => Some(p.publish_transport()),
+            SignalTarget::Subscriber => p.transport(PcRole::Subscriber),
+        })
+    }
+
     /// Check the resulting attributes as in Go mergedAttributes, without cloning
     /// the map. A missing patch leaves unrelated metadata updates unaffected.
     pub(super) fn patched_attribute_sizes(
@@ -132,10 +144,7 @@ impl Room {
                 target,
                 last: _,
             } => {
-                let transport = self.participants.get(sid).and_then(|p| match target {
-                    SignalTarget::Publisher => Some(p.publish_transport()),
-                    SignalTarget::Subscriber => p.transport(PcRole::Subscriber),
-                });
+                let transport = self.candidate_transport(sid, target);
                 if let Some(transport) = transport {
                     self.media(MediaCommand::RemoteCandidate {
                         transport,

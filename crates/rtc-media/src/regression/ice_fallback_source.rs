@@ -547,3 +547,37 @@ fn actual_remote_sdp_starts_one_shot_tcp_checking_timer_and_close_releases_it() 
         assert!(engine.transports.is_empty());
     }
 }
+
+#[test]
+fn resolved_trickle_is_charged_once_and_expires_on_ice_restart() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    let resolved = || CandidateInit {
+        candidate: "candidate:1 1 udp 1 192.0.2.1 10000 typ host".into(),
+        sdp_mid: None,
+        sdp_mline_index: None,
+        username_fragment: None,
+    };
+    let admit = |engine: &mut MediaEngine| {
+        Some((
+            tid,
+            engine
+                .admit_trickle(tid, "candidate:1 1 udp 1 browser.local 10000 typ host")
+                .unwrap(),
+        ))
+    };
+    let first = admit(&mut engine);
+    engine.apply_resolved_candidate(tid, resolved(), first, now);
+    assert_eq!(engine.transports[&tid].trickled_candidates, 1);
+    assert_eq!(engine.transports[&tid].queued_remote_candidates.len(), 1);
+    let late = admit(&mut engine);
+    engine
+        .transports
+        .get_mut(&tid)
+        .unwrap()
+        .reset_candidate_budget();
+    engine.apply_resolved_candidate(tid, resolved(), late, now);
+    assert_eq!(engine.transports[&tid].trickled_candidates, 0);
+    assert_eq!(engine.transports[&tid].queued_remote_candidates.len(), 1);
+}

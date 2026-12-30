@@ -220,25 +220,18 @@ async fn accept_policy_resolves_and_reinjects_trickled_mdns_candidate() {
             last: false,
         },
     });
-    let RoomInput::Request {
+    let RoomInput::ResolvedMdns {
         sid,
         generation,
-        request,
+        candidate,
+        target,
+        ticket: Some(_),
     } = injected(&mut task).await
     else {
-        panic!("resolved candidate must come back as a room request")
+        panic!("expected an admitted trickle result")
     };
     assert_eq!(sid, handle.participant_sid);
     assert_eq!(generation, handle.generation);
-    let SessionRequest::Trickle {
-        candidate,
-        target,
-        last,
-        ..
-    } = request
-    else {
-        panic!("resolved candidate must be trickled like pion does")
-    };
     assert_eq!(
         candidate.candidate,
         "candidate:2 1 udp 2130706431 192.0.2.42 5001 typ host"
@@ -246,7 +239,6 @@ async fn accept_policy_resolves_and_reinjects_trickled_mdns_candidate() {
     assert_eq!(candidate.sdp_mid.as_deref(), Some("0"));
     assert_eq!(candidate.sdp_mline_index, Some(0));
     assert_eq!(target, SignalTarget::Publisher);
-    assert!(!last);
     net.shutdown();
 }
 
@@ -306,10 +298,10 @@ async fn sdp_mdns_candidates_are_stripped_and_resolved_per_media_section() {
     assert!(kept.contains("a=mid:0") && kept.contains("a=mid:1"));
     let mut resolved = Vec::new();
     for _ in 0..2 {
-        let RoomInput::Request {
-            request: SessionRequest::Trickle {
-                candidate, target, ..
-            },
+        let RoomInput::ResolvedMdns {
+            candidate,
+            target,
+            ticket: None,
             ..
         } = injected(&mut task).await
         else {
@@ -354,10 +346,10 @@ async fn answer_mdns_candidates_belong_to_the_subscriber_transport() {
     };
     assert_eq!(id, 2);
     assert!(!kept.contains(".local"));
-    let RoomInput::Request {
-        request: SessionRequest::Trickle {
-            candidate, target, ..
-        },
+    let RoomInput::ResolvedMdns {
+        candidate,
+        target,
+        ticket: None,
         ..
     } = injected(&mut task).await
     else {
@@ -467,6 +459,37 @@ async fn original_sdp_limits_precede_mdns_filtering_and_lookup() {
     let stale = offer("a=candidate:2 1 udp 2130706431 browser.local 5001 typ host\r\n");
     task.mdns_filter(&handle.participant_sid, handle.generation.bump(), stale);
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(queries.load(Ordering::SeqCst), 0);
+    net.shutdown();
+}
+
+#[tokio::test]
+async fn filtered_trickle_consumes_budget_before_any_lookup() {
+    let (mut task, net) = task(true).await;
+    let (spy, queries) = mdns::test_support::silent_spy().await;
+    task.mdns_targets = vec![spy];
+    let handle = join(&mut task, "mdns-budget").await;
+    for index in 0..=256 {
+        let name = if index == 256 {
+            "late.local"
+        } else {
+            "ignored.invalid"
+        };
+        task.on_input(RoomInput::Request {
+            sid: handle.participant_sid.clone(),
+            generation: handle.generation,
+            request: SessionRequest::Trickle {
+                candidate: candidate(
+                    &format!("candidate:1 1 udp 2130706431 {name} 5001 typ host"),
+                    Some("0"),
+                    Some(0),
+                ),
+                target: SignalTarget::Publisher,
+                last: false,
+            },
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(queries.load(Ordering::SeqCst), 0);
     net.shutdown();
 }
