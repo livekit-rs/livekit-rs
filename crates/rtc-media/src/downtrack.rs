@@ -1120,17 +1120,30 @@ impl DownTrack {
     /// VP8 Select operates at packet boundaries in Go. Here the depacketizer
     /// delivers one complete frame, so a downgrade applies after this frame.
     fn select_vp8_temporal(&mut self, tid: u8, sync: bool, keyframe: bool, target: u8) -> bool {
+        tid <= self.select_vp8_packet(tid, sync, keyframe, target, true)
+    }
+
+    pub(crate) fn select_vp8_packet(
+        &mut self,
+        tid: u8,
+        sync: bool,
+        keyframe: bool,
+        target: u8,
+        marker: bool,
+    ) -> u8 {
         let current = self.one_dd.temporal;
         if current > target {
-            self.one_dd.temporal = target;
-            return tid <= current;
+            if marker {
+                self.one_dd.temporal = target;
+            }
+            return current;
         }
         if keyframe && tid <= target {
             self.one_dd.temporal = target;
         } else if current < target && sync && tid == current + 1 {
             self.one_dd.temporal = tid;
         }
-        tid <= self.one_dd.temporal
+        self.one_dd.temporal
     }
 
     pub(crate) fn on_vp8_frame(
@@ -1142,6 +1155,9 @@ impl DownTrack {
         target: u8,
         now: Instant,
     ) -> Forward {
+        // Ordinary VP8 has no DD. Go retires DD before spatial filtering,
+        // including when this frame belongs to a different RID.
+        self.one_dd.disabled = true;
         let before = self.current;
         let verdict = self.on_frame(spatial, frame.is_keyframe, now);
         if verdict == Forward::Drop {
@@ -2076,6 +2092,36 @@ mod tests {
         down.reset_vp8_dd();
         let switched = send(&mut down, 4, 8, 9, true, false, false).unwrap();
         assert_eq!(&*switched, &[0x90, 0xf0, 0x80, 129, 1, 0xa1, 0x55]);
+    }
+
+    #[test]
+    fn vp8_dd_fallback_survives_a_simulcast_switch() {
+        let now = Instant::now();
+        let mut down = video(now);
+        down.current = 0;
+        down.target = 0;
+        down.one_dd.start_source(10, 0);
+        down.one_dd.observe_payload(true, false);
+        assert!(!down.one_dd.disabled);
+        let frame = str0m::format::Vp8CodecExtra {
+            picture_id: Some(7),
+            tl0_picture_id: None,
+            layer_index: 0,
+            sync: false,
+            discardable: false,
+            is_keyframe: false,
+        };
+        // Even a non-selected RID retires the subscriber's DD selector.
+        assert_eq!(down.on_vp8_frame(1, frame, Some(11), false, 2, now), Forward::Drop);
+        down.one_dd.start_source(12, 2);
+        down.one_dd.observe_payload(false, true);
+        assert!(down.one_dd.disabled);
+        down.one_dd.temporal = 0;
+        assert_eq!(down.select_vp8_packet(2, true, false, 2, true), 0);
+        assert_eq!(down.select_vp8_packet(1, true, false, 2, true), 1);
+        assert_eq!(down.select_vp8_packet(1, false, false, 0, false), 1);
+        assert_eq!(down.select_vp8_packet(1, false, false, 0, true), 1);
+        assert_eq!(down.one_dd.temporal, 0);
     }
 
     #[test]

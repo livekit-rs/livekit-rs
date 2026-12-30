@@ -17,9 +17,13 @@ fn vp8_header(payload: &[u8]) -> Option<(u16, usize)> {
 
 // Bitrate tracking also accepts encodings without a PictureID.
 pub(crate) fn vp8_packet_layer(payload: &[u8]) -> Option<(Option<u16>, usize)> {
+    vp8_packet_fields(payload).map(|(picture, tid, _)| (picture, usize::from(tid)))
+}
+
+pub(crate) fn vp8_packet_fields(payload: &[u8]) -> Option<(Option<u16>, u8, bool)> {
     let (&first, rest) = payload.split_first()?;
     if first & 0x80 == 0 {
-        return (!rest.is_empty()).then_some((None, 0));
+        return (!rest.is_empty()).then_some((None, 0, false));
     }
     let (&flags, mut rest) = rest.split_first()?;
     if flags & 0x60 == 0x40 {
@@ -41,14 +45,16 @@ pub(crate) fn vp8_packet_layer(payload: &[u8]) -> Option<(Option<u16>, usize)> {
         rest = rest.get(1..)?;
     }
     let mut temporal = 0;
+    let mut sync = false;
     if flags & 0x30 != 0 {
         let (&tk, tail) = rest.split_first()?;
         rest = tail;
         if flags & 0x20 != 0 {
-            temporal = usize::from(tk >> 6);
+            temporal = tk >> 6;
+            sync = first & 0x10 != 0 && tk & 0x20 != 0;
         }
     }
-    (!rest.is_empty()).then_some((picture, temporal))
+    (!rest.is_empty()).then_some((picture, temporal, sync))
 }
 
 fn vp9_header(payload: &[u8]) -> Option<(u16, usize, usize)> {

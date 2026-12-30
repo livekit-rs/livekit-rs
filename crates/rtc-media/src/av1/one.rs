@@ -58,6 +58,13 @@ pub(crate) struct OneSelector {
 }
 
 impl OneSelector {
+    pub fn observe_payload(&mut self, padding: bool, has_descriptor: bool) {
+        if !padding && !has_descriptor {
+            self.disabled = true;
+        }
+    }
+
+
     // Go switches DDTemporal to the VP8 munger on the first PictureID.
     // That choice survives RID changes and individual packets omitting I.
     pub fn use_vp8_munger(&mut self, header: &str0m::rtp::Vp8Descriptor) -> bool {

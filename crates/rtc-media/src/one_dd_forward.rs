@@ -213,6 +213,17 @@ impl MediaEngine {
                 if available
                     && let Some((_, temporal)) = crate::temporal_packet::vp8_packet_layer(payload)
                 {
+                    // A valid fragment is sufficient even if loss prevents
+                    // reassembly. Padding never reaches this branch.
+                    if !up.muted && (negotiated || up.one_dd.engaged(layer)) {
+                        for &di in &up.subscribers {
+                            if let Some(down) = self.downs.get_mut(di)
+                                && crate::forward::downtrack_writable(down, &self.transports)
+                            {
+                                down.one_dd.disabled = true;
+                            }
+                        }
+                    }
                     up.record_bitrate_bytes(
                         layer as i32,
                         temporal,
@@ -328,6 +339,9 @@ impl MediaEngine {
         } else {
             None
         };
+        // Parse the payload at most once across all subscribers, and only
+        // if one of them has already fallen back from DD on another RID.
+        let vp8_fields = std::cell::OnceCell::new();
         let mut limits = crate::forward::LayerChanges::default();
         let mut changed = false;
         if !blank {
@@ -400,9 +414,7 @@ impl MediaEngine {
             }
             // A ONE/RID selector retires DD on the current nonempty missing
             // packet and still evaluates that packet using outer Simulcast.
-            if !configured || (!blank && parsed.is_none()) {
-                down.one_dd.disabled = true;
-            }
+            down.one_dd.observe_payload(blank, configured && parsed.is_some());
             // The forwarder chooses the payload munger before spatial filtering.
             let vp8_header = vp8.as_ref().filter(|header| {
                 !down.one_dd.disabled && parsed.is_some() && down.one_dd.use_vp8_munger(header)
@@ -480,7 +492,7 @@ impl MediaEngine {
                 }
             }
             let cap = down.forwarded_temporal_limit(up);
-            let previous_temporal = down.one_dd.current_temporal();
+            let previous_temporal = down.one_dd.temporal;
             let late = down.av1_packet_sequences.is_late(sequence);
             let mut rewritten = None;
             let selected = if let (Some(header), Some(parsed)) = (vp8_header, &parsed)
@@ -496,6 +508,24 @@ impl MediaEngine {
                     &packet.payload,
                     header,
                     temporal <= layer,
+                    down.av1_packet_sequences.has_gap(sequence),
+                    late,
+                );
+                rewritten.as_ref().map(|_| layer)
+            } else if down.one_dd.disabled && let Some(header) = vp8.as_ref() {
+                // Another RID retired DD for this subscriber. This receiver
+                // still delivers original packets, so use their VP8 S/Y bits
+                // and keep rewriting identifiers across filtered pictures.
+                let Some((_, tid, sync)) = *vp8_fields.get_or_init(|| {
+                    crate::temporal_packet::vp8_packet_fields(&packet.payload)
+                }) else {
+                    continue;
+                };
+                let layer = down.select_vp8_packet(tid, sync, key, cap, packet.header.marker);
+                rewritten = down.vp8_dd_payload(
+                    &packet.payload,
+                    header,
+                    tid <= layer,
                     down.av1_packet_sequences.has_gap(sequence),
                     late,
                 );
@@ -518,7 +548,7 @@ impl MediaEngine {
             // not advance the switch clock, but a gap still needs padding.
             let selected = selected.filter(|_| !down.hold_for_downgrade(spatial));
             // A filtered marker can still finish a temporal downgrade.
-            changed |= previous_temporal != down.one_dd.current_temporal();
+            changed |= previous_temporal != down.one_dd.temporal;
             let Some(slot) = down
                 .av1_packet_sequences
                 .translate(sequence, selected.is_some())
