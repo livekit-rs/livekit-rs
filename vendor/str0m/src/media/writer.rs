@@ -26,12 +26,19 @@ pub struct Writer<'a> {
     rid: Option<Rid>,
     start_of_talkspurt: Option<bool>,
     tele_event: Option<TelephoneEvent>,
+    source_sequence: Option<u16>,
     sequence_gap: u64,
     dropped_slot: bool,
     ext_vals: ExtensionValues,
 }
 
 impl<'a> Writer<'a> {
+    /// Carry the first input packet number until the frame reaches the sender.
+    pub fn source_sequence(mut self, sequence: u16) -> Self {
+        self.source_sequence = Some(sequence);
+        self
+    }
+
     /// Reserve missing input packets immediately before this frame is packetized.
     pub fn sequence_gap(mut self, count: u64) -> Self {
         self.sequence_gap = count;
@@ -71,6 +78,7 @@ impl<'a> Writer<'a> {
             rid: None,
             start_of_talkspurt: None,
             tele_event: None,
+            source_sequence: None,
             sequence_gap: 0,
             dropped_slot: false,
             ext_vals: ExtensionValues::default(),
@@ -255,6 +263,7 @@ impl<'a> Writer<'a> {
                     rtp_time
                 },
                 not_before: None,
+                source_sequence: self.source_sequence,
                 sequence_gap: self.sequence_gap,
                 dropped_slot: self.dropped_slot,
                 data,

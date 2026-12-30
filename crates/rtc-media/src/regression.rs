@@ -11370,6 +11370,8 @@ fn source_red_wire(
     let mut delivered = vec![];
     let mut marker: u8 = 0;
     let burst_loss = oldest_offset.is_some();
+    // Drop packets 4 and 5 across the sequence rollover in burst cases.
+    let first_seq: u16 = if burst_loss { 65_531 } else { 1000 };
     // The generic peer waits up to 15 packets for reordering after loss.
     // Check steady-state decoding after that window and inspect the gap on wire.
     let mut before_gap: Option<u16> = None;
@@ -11400,7 +11402,7 @@ fn source_red_wire(
             let stream = direct
                 .stream_tx_by_mid(tx_mid, None)
                 .expect("the published audio m-line has a sender stream");
-            let seq_no = stream.next_seq_no();
+            let seq_no = (u64::from(first_seq) + u64::from(marker)).into();
             let payload = if let Some(offset) = oldest_offset.filter(|_| marker == 6) {
                 str0m::rtp::RedEncoder::encode(
                     111,
@@ -11465,6 +11467,13 @@ fn source_red_wire(
                             } else {
                                 opus_frame_marker(payload)
                             };
+                            if frames.is_empty() {
+                                assert_eq!(
+                                    header.sequence_number,
+                                    first_seq.wrapping_add(u16::from(marker)),
+                                    "first forwarded audio sequence at PT {pt}"
+                                );
+                            }
                             if burst_loss && peer_advertises_chain {
                                 match marker {
                                     3 => before_gap = Some(header.sequence_number),

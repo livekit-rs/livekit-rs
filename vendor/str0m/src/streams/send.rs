@@ -2185,10 +2185,21 @@ impl StreamTx {
     /// sender, whose rollover counter is independent of the publisher's.
     /// Startup padding or prior media already established the outgoing space.
     pub fn next_source_seq_no(&mut self, source: u64) -> SeqNo {
-        if self.last_rtp_write_seq.is_none() && self.rtp_and_wallclock.is_none() {
-            self.seq_no = u64::from(source as u16).into();
-        }
+        self.prepare_source_sequence(Some(source as u16), 0);
         self.next_seq_no()
+    }
+
+    /// A gap only advances an existing downstream timeline. The first
+    /// source number already includes any loss before forwarding started.
+    pub fn prepare_source_sequence(&mut self, source: Option<u16>, gap: u64) {
+        if let Some(sequence) = source
+            && self.last_rtp_write_seq.is_none()
+            && self.rtp_and_wallclock.is_none()
+        {
+            self.seq_no = u64::from(sequence).into();
+        } else {
+            self.skip_sequence_numbers(gap);
+        }
     }
 
     /// Reserve the first primary sequence for startup media.

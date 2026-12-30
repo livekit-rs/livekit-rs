@@ -1529,7 +1529,7 @@ impl MediaEngine {
                 });
                 let gap = std::mem::take(&mut d.pending_seq_gap);
                 let writer = if red_wire.is_none() {
-                    writer.sequence_gap(gap)
+                    writer.source_sequence(seq.0 as u16).sequence_gap(gap)
                 } else {
                     writer
                 };
@@ -1635,9 +1635,7 @@ impl MediaEngine {
                         let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
                             continue;
                         };
-                        for _ in 0..gap {
-                            stream.next_seq_no();
-                        }
+                        stream.prepare_source_sequence(Some(seq.0 as u16), gap);
                         let seq_no = stream.next_seq_no();
                         let mut ext_vals = str0m::rtp::ExtensionValues::default();
                         ext_vals.abs_capture_time = data.ext_vals.abs_capture_time;
