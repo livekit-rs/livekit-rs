@@ -234,6 +234,11 @@ pub struct ForwardingPacket {
     pub buffered: bool,
 }
 
+/// Original VP8 PictureID and M bit when they cannot be inferred from
+/// the receiver's extended picture number. Local to frame forwarding.
+#[derive(Clone, Copy, Debug)]
+pub struct Vp8WirePicture(pub u16, pub bool);
+
 /// Original VP8 fragment end offsets and descriptor bytes shared by subscribers.
 #[derive(Clone, Debug)]
 pub struct Vp8Fragments(pub(crate) std::sync::Arc<[Vp8Fragment]>, pub(crate) [u64; 2]);

@@ -727,6 +727,7 @@ impl DepacketizingBuffer {
         let mut logical_rtp_bytes = 0usize;
 
         let mut picture_bounds = [0; 2];
+        let mut wire_picture = None;
         let mut vp8_head: Option<crate::media::Vp8Forwarding> = None;
         let mut fragments = (start != stop && matches!(self.depack, CodecDepacketizer::Vp8(_)))
             .then(|| Vec::with_capacity(stop - start + 1));
@@ -749,6 +750,12 @@ impl DepacketizingBuffer {
                     temporal: (vp8.t != 0).then_some((vp8.tid, vp8.y != 0)),
                     key_index: (vp8.k != 0).then_some(vp8.key_idx),
                 };
+                if vp8.i != 0 && vp8_head.is_none_or(|head| head.picture_id.is_none()) {
+                    let wide = entry.remaining()[2] & 0x80 != 0;
+                    if hint.picture_id != Some(vp8.picture_id) || wide != (vp8.picture_id > 127) {
+                        wire_picture = Some(crate::media::Vp8WirePicture(vp8.picture_id, wide));
+                    }
+                }
                 // Translate each counter once per picture, even if its first
                 // occurrence is on a later packet. Presence stays per packet.
                 if let Some(head) = &mut vp8_head {
@@ -846,6 +853,9 @@ impl DepacketizingBuffer {
         }
         if let (Some(head), Some(first)) = (vp8_head, meta.first_mut()) {
             first.header.ext_vals.user_values.set(head);
+        }
+        if let (Some(wire), Some(last)) = (wire_picture, meta.last_mut()) {
+            last.header.ext_vals.user_values.set(wire);
         }
         if let (Some(parts), Some(last)) = (fragments, meta.last_mut()) {
             last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into(), picture_bounds));

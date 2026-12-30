@@ -152,15 +152,20 @@ fn vp8_gap_exempt(history: &mut std::collections::VecDeque<u64>, id: u64, gap: b
 #[derive(Default)]
 struct Vp8DdHistory {
     source_pending: bool,
-    last: Option<u64>,
-    wide: bool,
-    total_wrap: u64,
-    last_wrap: u64,
+    pictures: Vp8PictureHistory,
     missing: std::collections::VecDeque<(u64, u16)>,
     dropped: std::collections::VecDeque<u64>,
 }
 
-impl Vp8DdHistory {
+#[derive(Default)]
+struct Vp8PictureHistory {
+    last: Option<u64>,
+    wide: bool,
+    total_wrap: u64,
+    last_wrap: u64,
+}
+
+impl Vp8PictureHistory {
     // The previous picture's M bit sets the wrap width. A late packet
     // from before that wrap must look up the previous extended ID.
     fn extend(&mut self, raw: u64) -> u64 {
@@ -248,6 +253,7 @@ pub(crate) struct DownTrack {
     vp8_source_ssrc: Option<u32>,
     vp8_restart_pending: bool,
     vp8_dd: Vp8DdHistory,
+    vp8_frame_wrap: Vp8PictureHistory,
     vp8_previous_picture: Option<u64>,
     vp8_exempt: std::collections::VecDeque<u64>,
     svc_temporal: u8,
@@ -371,6 +377,7 @@ impl DownTrack {
             vp8_source_ssrc: None,
             vp8_restart_pending: false,
             vp8_dd: Default::default(),
+            vp8_frame_wrap: Default::default(),
             vp8_previous_picture: None,
             vp8_exempt: Default::default(),
             svc_temporal: 3,
@@ -1246,10 +1253,11 @@ impl DownTrack {
                 .is_some_and(|old| old != id),
             None => false,
         };
-        if self.vp8_dd.last.is_some() {
+        if self.vp8_dd.pictures.last.is_some() {
             // Go replaces the DD munger with NewVP8FromOther + SetLast.
             // On the same source its previous filtering offsets are gone.
             // A simultaneous RID or SSRC switch still needs UpdateOffsets.
+            self.vp8_frame_wrap = Default::default();
             self.reset_vp8_dd();
             self.vp8_previous_picture = None;
             if !switched && before == self.current {
@@ -1325,10 +1333,10 @@ impl DownTrack {
         let raw = u64::from(header.picture_id().unwrap_or_default());
         let history = &mut self.vp8_dd;
         let wide = has_picture && payload[2] & 0x80 != 0;
-        let restart = history.source_pending || history.last.is_none();
-        let last = history.last.unwrap_or(raw);
-        let id = history.extend(raw);
-        let picture_changed = history.last != Some(id);
+        let restart = history.source_pending || history.pictures.last.is_none();
+        let last = history.pictures.last.unwrap_or(raw);
+        let id = history.pictures.extend(raw);
+        let picture_changed = history.pictures.last != Some(id);
         let ids = &mut self.vp8_ids;
         let temporal = payload[0] & 0x80 != 0 && payload[1] & 0x20 != 0;
         // Go SetLast fixes the blank-frame descriptor on the first source.
@@ -1348,8 +1356,8 @@ impl DownTrack {
                 ids.key.start_source(header.key_idx().map(u16::from));
             }
             history.source_pending = false;
-            history.last = Some(id);
-            history.wide = wide;
+            history.pictures.last = Some(id);
+            history.pictures.wide = wide;
             if gap && !restart {
                 for n in last.max(id.saturating_sub(49))..=id {
                     if history.dropped.contains(&n) {
@@ -1444,16 +1452,50 @@ impl DownTrack {
         self.vp8_frame_forwarding(hint, None)
     }
 
-    pub(crate) fn vp8_frame_forwarding(
+    #[cfg(test)]
+    fn vp8_frame_forwarding(
+        &mut self,
+        hint: str0m::media::Vp8Forwarding,
+        bounds: Option<(u8, u8, u16)>,
+    ) -> str0m::media::Vp8Forwarding {
+        self.vp8_frame_forwarding_wire(hint, bounds, None)
+    }
+
+    pub(crate) fn vp8_frame_forwarding_wire(
         &mut self,
         mut hint: str0m::media::Vp8Forwarding,
         bounds: Option<(u8, u8, u16)>,
+        wire: Option<str0m::media::Vp8WirePicture>,
     ) -> str0m::media::Vp8Forwarding {
         let restart = std::mem::take(&mut self.vp8_restart_pending) || self.resync;
         let ids = &mut self.vp8_ids;
         let (first, last, implicit) = bounds.unwrap_or((0xf0, 0xf0, 0));
         if ids.picture.last.is_none() {
             ids.temporal = hint.temporal.is_some() && first & 0x20 != 0;
+        }
+        // Without an initial I bit, Go keeps one subscriber unwrap history
+        // across SSRC switches. Each receiver has its own unrelated epoch.
+        if !ids.picture.used
+            && (ids.picture.last.is_some() || first & 0x80 == 0 || hint.picture_id.is_none())
+        {
+            let history = &mut self.vp8_frame_wrap;
+            let mut observe = |raw: u16, wide| {
+                let extended = history.extend(u64::from(raw));
+                history.last = Some(extended);
+                history.wide = wide;
+                extended as u16 & 0x7fff
+            };
+            if first & 0x80 == 0 && hint.picture_id.is_some() {
+                observe(0, false);
+            }
+            if let Some(id) = hint.picture_id {
+                let str0m::media::Vp8WirePicture(raw, wide) =
+                    wire.unwrap_or(str0m::media::Vp8WirePicture(id, id > 127));
+                hint.picture_id = Some(observe(raw, wide));
+            }
+            if last & 0x80 == 0 || hint.picture_id.is_none() {
+                observe(0, false);
+            }
         }
         // The merged hint includes counters supplied only by continuations.
         // SetLast/UpdateOffsets see the first packet, while the next source
@@ -2099,7 +2141,7 @@ mod tests {
 
     #[test]
     fn vp8_dd_mixed_width_reordering_uses_the_previous_wrap_size() {
-        let mut history = Vp8DdHistory {
+        let mut history = Vp8PictureHistory {
             last: Some(32766),
             wide: true,
             ..Default::default()
@@ -2272,6 +2314,30 @@ mod tests {
                     Some(wire(expected))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn vp8_frame_switch_uses_subscriber_epoch_when_first_id_was_absent() {
+        use str0m::media::{Vp8Forwarding, Vp8WirePicture};
+        let numbered = |id| Vp8Forwarding {
+            picture_id: Some(id),
+            ..Default::default()
+        };
+        for (last, wide, expected) in [(63, false, 9), (127, false, 137), (127, true, 9)] {
+            let mut down = video(Instant::now());
+            down.vp8_forwarding(Vp8Forwarding::default());
+            down.resync = false;
+            down.vp8_frame_forwarding_wire(numbered(last), None, Some(Vp8WirePicture(last, wide)));
+            down.vp8_restart_pending = true;
+            // The replacement receiver has already wrapped twice on its own.
+            let out = down.vp8_frame_forwarding_wire(
+                numbered(265),
+                None,
+                Some(Vp8WirePicture(9, false)),
+            );
+            assert_eq!(out.picture_id, Some(expected));
+            assert_eq!(down.vp8_forwarding(numbered(10)).picture_id, Some(expected + 1));
         }
     }
 

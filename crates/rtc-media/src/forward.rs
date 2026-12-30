@@ -1533,7 +1533,9 @@ impl MediaEngine {
                         let bounds = data.ext_vals.user_values
                             .get::<str0m::media::Vp8Fragments>()
                             .and_then(str0m::media::Vp8Fragments::forwarding_bounds);
-                        d.vp8_frame_forwarding(*hint, bounds)
+                        let wire = data.ext_vals.user_values
+                            .get::<str0m::media::Vp8WirePicture>().copied();
+                        d.vp8_frame_forwarding_wire(*hint, bounds, wire)
                     });
                 // Same-layer and multi-spatial single-stream video already
                 // use the reference RTP clock (Go getRefLayerRTPTimestamp).
