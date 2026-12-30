@@ -23,12 +23,11 @@ pub(crate) struct Parsed {
 pub(crate) struct Receiver {
     observed: bool,
     structure: Option<Structure>,
-    highest: Option<u64>,
+    frames: FrameClock,
     structure_frame: u64,
     changed_at: u64,
     active: u32,
     active_sequence: Option<u64>,
-    last_at: Option<Instant>,
     generation: u64,
     integrity: Integrity,
 }
@@ -44,6 +43,29 @@ pub(super) fn extend(raw: u16, highest: Option<u64>) -> u64 {
     }
     frame
 }
+#[derive(Debug, Default)]
+pub(super) struct FrameClock {
+    highest: Option<u64>,
+    last_at: Option<Instant>,
+}
+
+impl FrameClock {
+    // Descriptor arrival drives the restart clock, even when its video layer
+    // cannot be forwarded. Keep frame numbers monotonic across a restart.
+    pub(super) fn advance(&mut self, number: u16, clock: Option<Instant>) -> (u64, bool) {
+        let restarted = clock.zip(self.last_at).is_some_and(|(now, last)| {
+            now.saturating_duration_since(last) > Duration::from_secs(30)
+        });
+        self.last_at = clock;
+        let mut frame = extend(number, self.highest);
+        if restarted && self.highest.is_some_and(|old| frame < old) {
+            frame = frame.saturating_add(65536);
+        }
+        self.highest = Some(self.highest.map_or(frame, |last| last.max(frame)));
+        (frame, restarted)
+    }
+}
+
 impl Receiver {
     pub fn is_active(&self) -> bool {
         self.observed
@@ -68,21 +90,11 @@ impl Receiver {
         self.parse_with_recovery(values, sequence, now, restart_enabled, &mut false)
     }
 
-    // Descriptor arrival drives the restart clock, even when its video layer
-    // cannot be forwarded. Keep frame numbers monotonic across a restart.
     fn advance_frame(&mut self, number: u16, clock: Option<Instant>) -> (u64, bool) {
-        let restarted = clock.zip(self.last_at).is_some_and(|(now, last)| {
-            now.saturating_duration_since(last) > Duration::from_secs(30)
-        });
+        let (frame, restarted) = self.frames.advance(number, clock);
         if restarted {
             self.restart();
         }
-        self.last_at = clock;
-        let mut frame = extend(number, self.highest);
-        if restarted && self.highest.is_some_and(|old| frame < old) {
-            frame = frame.saturating_add(65536);
-        }
-        self.highest = Some(self.highest.map_or(frame, |last| last.max(frame)));
         (frame, restarted)
     }
 

@@ -26,10 +26,9 @@ pub(crate) struct Admission {
     disabled: bool,
     pending: Option<PendingStructure>,
     structure: Option<Structure>,
-    highest: Option<u64>,
+    frames: packet_receiver::FrameClock,
     changed_at: u64,
     attached_at: u64,
-    last_at: Option<std::time::Instant>,
 }
 
 // Go installs a new structure before checking the selected layer. Carry that
@@ -64,19 +63,14 @@ impl Admission {
             }
             (dd.frame, dd.attached, dd.dependency.spatial, dd.dependency.temporal)
         };
-        if let (Some(now), Some(last)) = (clock, self.last_at)
-            && now.saturating_duration_since(last) > std::time::Duration::from_secs(30)
-        {
-            // A resuming delta still needs the prior template to parse before
-            // the receiver can restart and request a fresh keyframe.
-            *self = Self {
-                pending: self.pending.take(),
-                ..Self::default()
-            };
+        let (frame, restarted) = self.frames.advance(number, clock);
+        if restarted {
+            // Reset templates but keep the extended frame cycle so a delayed
+            // pre-restart structure cannot replace the new keyframe's template.
+            self.structure = None;
+            self.changed_at = 0;
+            self.attached_at = 0;
         }
-        self.last_at = clock;
-        let frame = packet_receiver::extend(number, self.highest);
-        self.highest = Some(self.highest.map_or(frame, |old| old.max(frame)));
         if frame < self.changed_at {
             return false;
         }
@@ -1410,6 +1404,30 @@ impl RateParser {
             diffs: descriptor.dependency.diffs,
             maximum,
         })
+    }
+}
+
+#[test]
+fn resumed_dd_structure_rejects_late_previous_cycle() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        let mut state = Admission::default();
+        let start = std::time::Instant::now();
+        let resumed = start + std::time::Duration::from_secs(31);
+        let mut check = |bytes: &[u8], at, expected| {
+            let mut header = str0m::rtp::RtpHeader::default();
+            header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+            assert_eq!(
+                state.admit(codec, &mut header, &[0x10, 1, 0, 1], Some(at)),
+                expected,
+                "{codec:?} {bytes:x?}",
+            );
+        };
+        check(&[192, 0, 50, 128, 1, 186, 32], start, true);
+        check(&[192, 0, 1, 128, 1, 186, 32], resumed, true);
+        // The delayed structure covers templates 63 and 0, excluding template 1.
+        check(&[255, 255, 255, 135, 225, 186, 32], resumed, false);
+        check(&[193, 0, 2], resumed, true);
     }
 }
 
