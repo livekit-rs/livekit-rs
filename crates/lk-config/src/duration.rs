@@ -169,7 +169,9 @@ pub fn parse_go_duration(orig: &str) -> Result<GoDuration, String> {
                 return Err(invalid());
             }
         }
-        d += v;
+        // Go sums uint64 components before testing the signed magnitude limit.
+        // Two components of exactly 2^63 ns wrap to zero.
+        d = d.wrapping_add(v);
         if d > LIMIT {
             return Err(invalid());
         }
@@ -318,6 +320,18 @@ mod tests {
             GoDuration(-5_400 * SEC as i64)
         );
         assert_eq!(parse_go_duration("1\u{00b5}s").unwrap(), GoDuration(1000));
+    }
+
+    #[test]
+    fn composite_duration_uint64_boundary() {
+        let half = "9223372036854775808ns";
+        let full = format!("{half}{half}");
+        assert_eq!(parse_go_duration(&full), Ok(GoDuration::ZERO));
+        assert_eq!(
+            parse_go_duration(&format!("{full}1s")),
+            Ok(GoDuration::from_secs(1))
+        );
+        assert!(parse_go_duration(&format!("{half}1ns")).is_err());
     }
 
     #[test]
