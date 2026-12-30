@@ -3333,12 +3333,13 @@ impl MediaEngine {
         let mut plan = if use_current || hold || optimal_pass {
             allocator::plan_for_grants(capacity, &tracks, audio_count, &fixed_grants)
         } else {
-            allocator::plan_with_unmanaged_policy(
+            allocator::plan_with_current_layers(
                 capacity,
-                &tracks,
+                &mut tracks,
                 audio_count,
                 t.spec.allow_pause,
                 disable_unmanaged_estimation,
+                |index| downs.get(video[index]).map_or(INVALID_SPATIAL, |d| d.current),
             )
         };
         if !retain_grants

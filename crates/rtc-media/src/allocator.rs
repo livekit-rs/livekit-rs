@@ -450,14 +450,29 @@ pub(crate) fn plan(
     plan_with_unmanaged_policy(capacity, tracks, audio_count, allow_pause, false)
 }
 
-/// Original DisableEstimationUnmanagedTracks changes capacity accounting only:
-/// exempt tracks still receive their optimal layer and total output is counted.
-pub(crate) fn plan_with_unmanaged_policy(
+#[cfg(test)]
+fn plan_with_unmanaged_policy(
     capacity: Option<u64>,
     tracks: &[AllocTrack],
     audio_count: u64,
     allow_pause: bool,
     disable_estimation_unmanaged_tracks: bool,
+) -> AllocationPlan {
+    plan_with_current_layers(
+        capacity, &mut tracks.to_vec(), audio_count, allow_pause,
+        disable_estimation_unmanaged_tracks, |_| INVALID_SPATIAL,
+    )
+}
+
+/// Original DisableEstimationUnmanagedTracks changes capacity accounting only:
+/// exempt tracks still receive their optimal layer and total output is counted.
+pub(crate) fn plan_with_current_layers(
+    capacity: Option<u64>,
+    tracks: &mut [AllocTrack],
+    audio_count: u64,
+    allow_pause: bool,
+    disable_estimation_unmanaged_tracks: bool,
+    current: impl Fn(usize) -> i32,
 ) -> AllocationPlan {
     // `getAvailableChannelCapacity` (streamallocator.go:1257-1277) hands the
     // allocator the committed capacity itself, and `getExpectedBandwidthUsage`
@@ -472,6 +487,7 @@ pub(crate) fn plan_with_unmanaged_policy(
         tracks,
         allow_pause,
         disable_estimation_unmanaged_tracks,
+        current,
     );
     plan_for_grants(video_budget, tracks, audio_count, &grants)
 }
@@ -956,25 +972,32 @@ pub(crate) fn allocate(
     tracks: &[AllocTrack],
     allow_pause: bool,
 ) -> Vec<LayerGrant> {
-    allocate_with_unmanaged_policy(capacity, tracks, allow_pause, false)
+    allocate_with_unmanaged_policy(capacity, &mut tracks.to_vec(), allow_pause, false, |_| INVALID_SPATIAL)
 }
 
 /// `StreamAllocator.allocateAllTracks` (streamallocator.go:1204-1226): the
 /// provisional pass walks the whole `(spatial, temporal)` ladder lowest-cost
 /// first, offering every managed track each cell before moving up, so a track
 /// takes the cheapest sub-step it can afford rather than the only whole layer.
-pub(crate) fn allocate_with_unmanaged_policy(
+fn allocate_with_unmanaged_policy(
     capacity: Option<u64>,
-    tracks: &[AllocTrack],
+    tracks: &mut [AllocTrack],
     allow_pause: bool,
     disable_estimation_unmanaged_tracks: bool,
+    current: impl Fn(usize) -> i32,
 ) -> Vec<LayerGrant> {
     // The desired layer charges what Go charges for it: `getOptimalBandwidthNeeded`
     // (forwarder.go:2524-2545) walks the ladder down from the subscribed layer, so a
     // source with fewer temporal layers than the subscriber allows is still priced.
     let mut grants: Vec<LayerGrant> = tracks
-        .iter()
-        .map(|t| {
+        .iter_mut()
+        .enumerate()
+        .map(|(index, t)| {
+            // allocateAllTracks commits AllocateOptimal for unmanaged shares
+            // before spending the remaining bandwidth on managed streams.
+            if t.exempt {
+                return t.optimal_grant(current(index));
+            }
             if t.max_spatial < 0 {
                 return LayerGrant {
                     spatial: INVALID_SPATIAL,
@@ -990,8 +1013,10 @@ pub(crate) fn allocate_with_unmanaged_policy(
 
     let mut remaining = capacity;
     if !disable_estimation_unmanaged_tracks {
-        for t in tracks.iter().filter(|t| t.exempt && t.max_spatial >= 0) {
-            remaining = remaining.saturating_sub(optimal(t).1);
+        for (track, &grant) in tracks.iter().zip(&grants) {
+            if track.exempt {
+                remaining = remaining.saturating_sub(track.cost(grant));
+            }
         }
     }
 
@@ -1169,6 +1194,25 @@ mod tests {
         assert_eq!(spatial(&grants), [0, 2]);
         catch_up(&tracks, &mut grants, 1200);
         assert_eq!(spatial(&grants), [1, 2]);
+    }
+
+    #[test]
+    fn unmanaged_dry_share_keeps_its_locked_layer_during_channel_reallocation() {
+        let mut share = ladder(PRIORITY_SCREENSHARE, 2, [[0; 4]; 3]);
+        share.exempt = true;
+        share.recovery = recovery_target(share.cap(), Some(1), &share.bitrates, [false; 3]);
+        share.price_allocation(None);
+        let camera = track(PRIORITY_DEFAULT, 0, [200_000, 0, 0]);
+        let mut tracks = [share, camera];
+        let plan = plan_with_current_layers(
+            Some(200_000), &mut tracks, 0, true, false, |index| {
+                assert_eq!(index, 0);
+                0
+            },
+        );
+        assert_eq!(plan.grant(0), LayerGrant { spatial: 0, temporal: 1 });
+        assert_eq!(plan.caps[1], 0);
+        assert_eq!(plan.video_bps, 200_000);
     }
 
     #[test]
