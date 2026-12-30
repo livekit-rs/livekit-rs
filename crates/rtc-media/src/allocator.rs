@@ -666,6 +666,22 @@ pub(crate) fn recovery_distance(track: &AllocTrack, grant: LayerGrant) -> f64 {
     f64::from(distance) / f64::from(width)
 }
 
+/// StreamAllocator.maybeProbeWithPadding uses signed int64 arithmetic
+/// before applying the floor. Prober.AddCluster rejects nonpositive goals.
+pub(crate) fn padding_probe_goal(
+    expected: i64,
+    delta: i64,
+    overage_pct: i64,
+    minimum: i64,
+) -> Option<i64> {
+    if delta < 0 {
+        return None;
+    }
+    let overage = delta.wrapping_mul(overage_pct) / 100;
+    let desired = expected.wrapping_add(overage.max(minimum));
+    (desired > 0).then_some(desired)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ProbeCandidate {
     priority: u8,
@@ -2264,6 +2280,17 @@ mod tests {
         assert_eq!(recovery_distance(&camera, LayerGrant::PAUSED), 10.0 / 3.0);
         camera.recovery = recovery_target(camera.cap(), Some(2), &[[0; 4]; 3], [false; 3]);
         assert_eq!(recovery_distance(&camera, LayerGrant::PAUSED), 1.0);
+    }
+
+    #[test]
+    fn padding_probe_goal_applies_the_floor_after_signed_multiplication() {
+        let goal = |delta, pct| padding_probe_goal(300_000, delta, pct, 200_000);
+        assert_eq!(goal(700_000, 120), Some(1_140_000));
+        assert_eq!(goal(2, i64::MAX), Some(500_000));
+        assert_eq!(goal(i64::MAX, 120), Some(500_000));
+        assert_eq!(goal(0, 120), Some(500_000));
+        assert_eq!(goal(-1, 120), None);
+        assert_eq!(padding_probe_goal(i64::MAX, 0, 120, 200_000), None);
     }
 
     #[test]

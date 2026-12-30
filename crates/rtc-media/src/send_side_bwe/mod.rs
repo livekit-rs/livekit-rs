@@ -1009,18 +1009,20 @@ impl SendSideBwe {
         if !self.allocator.probe_with_padding {
             return;
         }
-        let delta = self.next_higher_delta_bps;
-        if delta < 0 {
+        let Some(desired_bps) = crate::allocator::padding_probe_goal(
+            self.expected_usage_bps,
+            self.next_higher_delta_bps,
+            self.allocator.probe_overage_pct,
+            self.allocator.probe_min_bps,
+        ) else {
             return;
-        }
-        let desired_increase_bps =
-            ((delta * self.allocator.probe_overage_pct) / 100).max(self.allocator.probe_min_bps);
+        };
         self.prober.add_cluster(
             ProbeClusterMode::Uniform,
             ProbeClusterGoal {
                 available_bandwidth_bps: committed_bps,
                 expected_usage_bps: self.expected_usage_bps,
-                desired_bps: self.expected_usage_bps + desired_increase_bps,
+                desired_bps,
                 duration: self.probe_duration(),
                 desired_bytes: 0,
             },

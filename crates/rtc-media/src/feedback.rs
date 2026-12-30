@@ -704,23 +704,19 @@ impl Feedback {
             return false;
         };
         let delta = (total.min(i64::MAX as u64) as i64 - self.expected).max(0);
-        let Some(overage) = delta
-            .checked_mul(self.allocator.probe_overage_pct)
-            .map(|v| v / 100)
-        else {
-            return false;
-        };
-        let Some(desired) = self
-            .expected
-            .checked_add(overage.max(self.allocator.probe_min_bps))
-        else {
+        let Some(desired) = crate::allocator::padding_probe_goal(
+            self.expected,
+            delta,
+            self.allocator.probe_overage_pct,
+            self.allocator.probe_min_bps,
+        ) else {
             return false;
         };
         let duration = self.policy.probe_duration();
         let Some(wall) = duration.nonnegative_to_std().filter(|d| !d.is_zero()) else {
             return false;
         };
-        if desired <= 0 || self.next_id == u32::MAX {
+        if self.next_id == u32::MAX {
             return false;
         }
         self.next_id += 1;
