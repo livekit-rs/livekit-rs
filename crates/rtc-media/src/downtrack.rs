@@ -917,6 +917,25 @@ impl DownTrack {
         self.switch_offset(input, mapped, last).map(Some).ok_or(())
     }
 
+    // Go processSourceSwitch applies the startup offset before restoring
+    // timestamp cycles. Never borrow a cycle before the first wrap, and
+    // keep an exact half-cycle tie in the current cycle.
+    fn reference_delta(last: u64, mapped: Option<u32>, offset: u32) -> i64 {
+        let Some(ts) = mapped else {
+            // With incomplete sender reports the reference is the last output.
+            return 0;
+        };
+        const CYCLE: i64 = 1 << 32;
+        let delta = i64::from(ts.wrapping_add(offset)) - i64::from(last as u32);
+        if delta < -CYCLE / 2 {
+            delta + CYCLE
+        } else if delta > CYCLE / 2 && last >= CYCLE as u64 {
+            delta - CYCLE
+        } else {
+            delta
+        }
+    }
+
     fn resume_offset(
         &self,
         input: MediaTime,
@@ -929,37 +948,28 @@ impl DownTrack {
             return None;
         }
         let rate = i64::from(last.freq.get());
-        let expected = self.expected_timestamp(last, arrival) as i64 - last.numer as i64;
-        // With incomplete SRs Go uses the last outgoing timestamp itself
-        // as the reference. It already includes the startup offset.
-        let delta = mapped.map_or(0, |ts| {
-            ts.wrapping_add(offset).wrapping_sub(last.numer as u32) as i32
-        });
+        let expected = self.expected_timestamp(last, arrival).wrapping_sub(last.numer) as i64;
+        let delta = Self::reference_delta(last.numer, mapped, offset);
         // Go processSourceSwitch allows 200 ms after publisher mute, otherwise 2 s.
         let tolerance = if self.resume_after_pub_mute {
             rate / 5
         } else {
             rate * 2
         };
-        if expected - i64::from(delta) > tolerance {
+        if expected.wrapping_sub(delta) > tolerance {
             return None;
         }
-        Some(last.numer as i64 + i64::from(delta.max(1)) - input.numer() as i64)
+        let next = last.numer.wrapping_add_signed(delta.max(1));
+        Some(next.wrapping_sub(input.numer()) as i64)
     }
 
     fn switch_offset(&self, input: MediaTime, mapped: Option<u32>, last: OutClock) -> Option<i64> {
-        // Apply the offset modulo 2^32 before recovering the signed distance
-        // from the last output (Go processSourceSwitch). With incomplete SRs
-        // the fallback timestamp is already on the outgoing clock.
-        let delta = mapped.map_or(0, |mapped| {
-            mapped
-                .wrapping_add(self.reference_offset.unwrap_or(0))
-                .wrapping_sub(last.numer as u32) as i32
-        });
-        if i64::from(delta) < -(i64::from(last.freq.get()) / 20) {
+        let delta = Self::reference_delta(last.numer, mapped, self.reference_offset.unwrap_or(0));
+        if delta < -(i64::from(last.freq.get()) / 20) {
             return None;
         }
-        Some(last.numer as i64 + i64::from(delta.max(1)) - input.numer() as i64)
+        let next = last.numer.wrapping_add_signed(delta.max(1));
+        Some(next.wrapping_sub(input.numer()) as i64)
     }
 
     /// Commit only after a real original AV1 packet entered the native sender.
@@ -4196,6 +4206,32 @@ mod tests {
         d.media_started();
         let next = d.out_time(MediaTime::new(15345, f), start + Duration::from_millis(240));
         assert_eq!(next.numer(), first.numer() + 3000);
+    }
+
+    #[test]
+    fn switch_and_resume_only_borrow_an_existing_timestamp_cycle() {
+        let now = Instant::now();
+        let time = |ticks| MediaTime::new(ticks, Frequency::NINETY_KHZ);
+        let cycle = 1u64 << 32;
+        for (last, mapped, next) in [
+            (10_000, 0xffff_ffff, cycle - 1),
+            (10_000, 0x8000_2710, 10_000 + cycle / 2),
+            (cycle - 1, 10_000, cycle + 10_000),
+        ] {
+            let mut d = video(now);
+            d.out_time(time(last), now);
+            d.media_started();
+            let clock = d.last_out.unwrap();
+            let input = time(100);
+            let offset = Some(next as i64 - 100);
+            assert_eq!(d.switch_offset(input, Some(mapped), clock), offset);
+            assert_eq!(d.resume_offset(input, Some(mapped), clock, now), offset);
+        }
+
+        let mut d = video(now);
+        d.out_time(time(cycle + 10_000), now);
+        d.media_started();
+        assert!(!d.rebase_one_dd_clock(time(100), Some(u32::MAX)));
     }
 
     #[test]
