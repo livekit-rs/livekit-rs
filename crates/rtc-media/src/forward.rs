@@ -110,7 +110,7 @@ enum LayerChange {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AllocationPass<'a> {
     StableTracks(&'a [usize]),
-    Cooperative(&'a HashMap<usize, LayerChange>),
+    Cooperative(&'a HashMap<usize, LayerChange>, &'a [usize]),
     Rebuild,
     Retain,
     CatchUp,
@@ -2381,6 +2381,10 @@ impl MediaEngine {
         binding: bool,
     ) {
         let mut changes = Some(HashMap::new());
+        // Go SetDirty coalesces duplicate notifications without moving
+        // their place in the allocator queue. Only requests compete for
+        // headroom after the fixed grants have been priced.
+        let mut requests = Vec::new();
         for &di in tracks {
             let Some(d) = self.downs.get(di) else { continue };
             let Some(up) = self.ups.get(d.up) else { continue };
@@ -2433,7 +2437,9 @@ impl MediaEngine {
                 continue;
             }
             if needed > 0 && !grant.valid() {
-                list.insert(di, LayerChange::Resume);
+                if list.insert(di, LayerChange::Resume).is_none() {
+                    requests.push(di);
+                }
             } else if needed > 0 && grant.above(highest) {
                 list.insert(di, LayerChange::Lower(highest));
             } else if needed == 0 || rates[grant.spatial as usize][grant.temporal as usize] == 0 {
@@ -2442,8 +2448,10 @@ impl MediaEngine {
                 let current = d.current_layer(up);
                 if grant.above(current) {
                     list.insert(di, LayerChange::Lower(current));
-                } else if current.above(grant) {
-                    list.insert(di, LayerChange::Upgrade(current));
+                } else if current.above(grant)
+                    && list.insert(di, LayerChange::Upgrade(current)).is_none()
+                {
+                    requests.push(di);
                 }
             }
         }
@@ -2469,7 +2477,7 @@ impl MediaEngine {
                 if list.is_empty() {
                     AllocationPass::Retain
                 } else {
-                    AllocationPass::Cooperative(list)
+                    AllocationPass::Cooperative(list, &requests)
                 }
             }
             // Go handleSignalAllocateTrack runs AllocateOptimal only on
@@ -3002,7 +3010,7 @@ impl MediaEngine {
     ) {
         let retain_grants = matches!(pass, AllocationPass::Retain | AllocationPass::PaddingProbe);
         let catch_up = pass == AllocationPass::CatchUp
-            || matches!(pass, AllocationPass::Cooperative(changes) if changes.values().any(|g| matches!(g, LayerChange::Lower(_))));
+            || matches!(pass, AllocationPass::Cooperative(changes, _) if changes.values().any(|g| matches!(g, LayerChange::Lower(_))));
         let media_probe = pass == AllocationPass::MediaProbe;
         let use_current = !matches!(pass, AllocationPass::Rebuild | AllocationPass::StableTracks(_));
         let untouched = |di: usize| matches!(pass, AllocationPass::StableTracks(changed) if !changed.contains(&di));
@@ -3078,7 +3086,7 @@ impl MediaEngine {
             });
         let congested = t.estimator_congested();
         let constrained = t.bw_override_bps > 0 || t.allocator_deficient || congested;
-        let await_sample = |di: usize| matches!(pass, AllocationPass::Cooperative(changes)
+        let await_sample = |di: usize| matches!(pass, AllocationPass::Cooperative(changes, _)
             if matches!(changes.get(&di), Some(LayerChange::AwaitSample)));
         let mut fixed_grants = Vec::new();
         let mut tracks: Vec<AllocTrack> = video
@@ -3112,7 +3120,7 @@ impl MediaEngine {
                     // Go allocateTrack commits the down move before boosting peers.
                     // A lower layer can cost more after a rate change, so price
                     // the resulting grants before calculating spare capacity.
-                    let grant = if let AllocationPass::Cooperative(changes) = pass {
+                    let grant = if let AllocationPass::Cooperative(changes, _) = pass {
                         match changes.get(&di) {
                             Some(LayerChange::Optimal) => allocator::LayerGrant::PAUSED,
                             Some(LayerChange::Lower(layer)) => *layer,
@@ -3226,7 +3234,7 @@ impl MediaEngine {
                 } else if await_sample(di) {
                     track.bitrates = [[0; 4]; 3];
                 }
-                if matches!(pass, AllocationPass::Cooperative(changes)
+                if matches!(pass, AllocationPass::Cooperative(changes, _)
                     if matches!(changes.get(&di), Some(LayerChange::Optimal)))
                 {
                     track.price_allocation(None);
@@ -3315,7 +3323,7 @@ impl MediaEngine {
         // Unmuting can leave the same invalid grant but change its reason
         // from muted to bandwidth-paused. AllocateOptimal also commits a new
         // bandwidth request even when the share stays on the same layer.
-        let recommit = |di: usize| matches!(pass, AllocationPass::Cooperative(changes)
+        let recommit = |di: usize| matches!(pass, AllocationPass::Cooperative(changes, _)
             if matches!(changes.get(&di), Some(LayerChange::AwaitSample | LayerChange::Resume | LayerChange::Optimal)));
         let mut released = Vec::new();
         let committed_deficit = |index: usize, grant| {
@@ -3330,10 +3338,13 @@ impl MediaEngine {
         if catch_up && let Some(budget) = t.recovery_capacity() {
             allocator::catch_up_with_state(&tracks, &mut fixed_grants, budget, committed_deficit);
         }
-        if let AllocationPass::Cooperative(changes) = pass
+        if let AllocationPass::Cooperative(changes, requests) = pass
             && let Some(budget) = t.recovery_capacity()
         {
-            for (index, di) in video.iter().enumerate() {
+            // Slab iteration keeps video sorted by index, but slot order
+            // is unrelated to the order of subscription and layer events.
+            for di in requests {
+                let Ok(index) = video.binary_search(di) else { continue };
                 let donors = match changes.get(di) {
                     Some(&LayerChange::Upgrade(target)) => allocator::cooperative_upgrade(
                         &tracks, &mut fixed_grants, index, budget, t.spec.allow_pause, target,

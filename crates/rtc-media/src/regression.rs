@@ -5239,6 +5239,39 @@ fn flush_after_unpublish_does_not_block_a_surviving_video_grant() {
 }
 
 #[test]
+fn cooperative_resume_respects_notification_order_across_slab_slots() {
+    for batch in [false, true] {
+        let now = Instant::now();
+        let (mut e, tid, older, mut peer, _) = peer_stats_connected_fixture(now);
+        let newer = add_managed_track(&mut e, &mut peer, tid, now, "TR_newer".into(), 400_000);
+        let at = now + Duration::from_secs(1);
+        for di in [older, newer] {
+            let d = e.downs.get_mut(di).unwrap();
+            d.last_grant = crate::allocator::LayerGrant::PAUSED;
+            d.last_requested_bps = 0;
+            d.allocation_deficient = true;
+            let up = e.ups.get_mut(d.up).unwrap();
+            up.configure_bitrate_reports(Default::default());
+            up.record_bitrate_bytes(0, 0, 50_000, now);
+            up.advance_bitrate_reports(at);
+        }
+        let t = e.transports.get_mut(&tid).unwrap();
+        t.spec.allow_pause = true;
+        t.allocator_deficient = true;
+        t.committed_channel_capacity_bps = 600_000;
+        // Only one base layer fits. The later subscription signaled first.
+        if batch {
+            e.allocate_changed_tracks(tid, &[newer, older], at, false);
+        } else {
+            e.allocate_changed_tracks(tid, &[newer], at, false);
+            e.allocate_changed_tracks(tid, &[older], at, false);
+        }
+        assert_eq!(e.downs.get(newer).unwrap().last_requested_bps, 400_000, "batch={batch}");
+        assert!(!e.downs.get(older).unwrap().last_grant.valid());
+    }
+}
+
+#[test]
 fn cooperative_donor_keeps_locked_rid_while_subscribed_layers_are_dry() {
     check_dry_donor(false, false);
 }
