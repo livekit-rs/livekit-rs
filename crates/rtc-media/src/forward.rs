@@ -2372,7 +2372,7 @@ impl MediaEngine {
     }
 
     // Go posts the same allocateTrack event for subscription, mute, and
-    // source layer changes. Apply a batch once per subscriber transport.
+    // source layer changes. Batch compatible changes per transport.
     pub(crate) fn allocate_changed_tracks(
         &mut self,
         tid: TransportId,
@@ -2457,6 +2457,22 @@ impl MediaEngine {
         }
         let Some(t) = self.transports.get_mut(&tid) else { return };
         if !t.sends_media() || !t.usable() {
+            return;
+        }
+        // Go commits each downgrade and runs maybeBoostDeficientTracks
+        // at that point in the event queue. A preceding resume can already
+        // have taken a donor offer, making the downgrade a no-op. Recompute
+        // mixed transitions in order instead of releasing all capacity first.
+        // Single-track calls cannot enter this branch.
+        if !requests.is_empty() && t.needs_cooperative_allocation()
+            && let Some(list) = &mut changes
+            && list.values().any(|change| matches!(change, LayerChange::Lower(_)))
+        {
+            for &di in tracks {
+                if list.remove(&di).is_some() {
+                    self.allocate_changed_tracks(tid, &[di], now, binding);
+                }
+            }
             return;
         }
         // allocateTrack stops the current probe even for a no-op transition.

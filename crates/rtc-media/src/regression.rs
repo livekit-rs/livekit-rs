@@ -5239,6 +5239,51 @@ fn flush_after_unpublish_does_not_block_a_surviving_video_grant() {
 }
 
 #[test]
+fn cooperative_resume_and_downgrade_follow_the_same_order_as_separate_events() {
+    for lower_first in [false, true] {
+        for batch in [false, true] {
+            let now = Instant::now();
+            let (mut e, tid, waiting, mut peer, _) = peer_stats_connected_fixture(now);
+            let donor = add_managed_track(&mut e, &mut peer, tid, now, "TR_lower".into(), 600_000);
+            let at = now + Duration::from_secs(1);
+            for (di, base, enhancement) in [(waiting, 300_000, 400_000), (donor, 100_000, 500_000)] {
+                let d = e.downs.get_mut(di).unwrap();
+                let up = e.ups.get_mut(d.up).unwrap();
+                up.configure_bitrate_reports(Default::default());
+                up.record_bitrate_bytes(0, 0, base / 8, now);
+                up.record_bitrate_bytes(0, 1, enhancement / 8, now);
+                up.advance_bitrate_reports(at);
+                if di == donor {
+                    d.last_grant = crate::allocator::LayerGrant { spatial: 0, temporal: 1 };
+                    d.last_requested_bps = 600_000;
+                    d.subscriber_temporal_limit = 0;
+                } else {
+                    d.last_grant = crate::allocator::LayerGrant::PAUSED;
+                    d.last_requested_bps = 0;
+                    d.allocation_deficient = true;
+                }
+            }
+            let t = e.transports.get_mut(&tid).unwrap();
+            t.spec.allow_pause = true;
+            t.allocator_deficient = true;
+            t.committed_channel_capacity_bps = 800_000;
+            let order = if lower_first { [donor, waiting] } else { [waiting, donor] };
+            for group in order.chunks(if batch { 2 } else { 1 }) {
+                e.allocate_changed_tracks(tid, group, at, false);
+            }
+            // A resume with only 200 kbps spare borrows for the base layer.
+            // Lowering first instead opens 700 kbps for a catch-up.
+            assert_eq!(e.downs.get(donor).unwrap().last_requested_bps, 100_000);
+            assert_eq!(
+                e.downs.get(waiting).unwrap().last_requested_bps,
+                if lower_first { 700_000 } else { 300_000 },
+                "lower_first={lower_first}, batch={batch}"
+            );
+        }
+    }
+}
+
+#[test]
 fn cooperative_resume_respects_notification_order_across_slab_slots() {
     for batch in [false, true] {
         let now = Instant::now();
