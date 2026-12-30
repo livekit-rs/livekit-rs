@@ -126,32 +126,38 @@ pub(crate) struct RemoteFeedbackMeter {
     pub(crate) epoch: Option<Instant>,
     sent: EvictingBuffer<Entry>,
 }
+impl RemoteFeedbackStats {
+    pub(crate) fn empty(mid: Mid) -> Self {
+        Self {
+            mid,
+            is_audio: false,
+            ssrc: 0,
+            rtx_ssrc: None,
+            generation: 0,
+            packets_primary: 0,
+            packets_seen: PrimaryWindow::default().seen_minus_padding(),
+            packet_nacks: 0,
+            throttled_nacks: 0,
+            repeated_nacks: 0,
+            bytes_primary: 0,
+            packets_fec: 0,
+            bytes_fec: 0,
+            bytes_rtx: 0,
+            packets_rtx: 0,
+            packets_probe_rtx: 0,
+            bytes_probe_rtx: 0,
+            bytes_padding: 0,
+            packets_padding: 0,
+            last_output_at: None,
+            last_padding_at: None,
+        }
+    }
+}
+
 impl RemoteFeedbackMeter {
     pub fn new(mid: Mid, capacity: usize) -> Self {
         Self {
-            stats: RemoteFeedbackStats {
-                mid,
-                is_audio: false,
-                ssrc: 0,
-                rtx_ssrc: None,
-                generation: 0,
-                packets_primary: 0,
-                packets_seen: PrimaryWindow::default().seen_minus_padding(),
-                packet_nacks: 0,
-                throttled_nacks: 0,
-                repeated_nacks: 0,
-                bytes_primary: 0,
-                packets_fec: 0,
-                bytes_fec: 0,
-                bytes_rtx: 0,
-                packets_rtx: 0,
-                packets_probe_rtx: 0,
-                bytes_probe_rtx: 0,
-                bytes_padding: 0,
-                packets_padding: 0,
-                last_output_at: None,
-                last_padding_at: None,
-            },
+            stats: RemoteFeedbackStats::empty(mid),
             primary: PrimaryWindow::default(),
             epoch: None,
             sent: EvictingBuffer::new(10, Duration::MAX, capacity.max(1)),

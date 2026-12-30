@@ -622,7 +622,21 @@ impl StreamTx {
     }
 
     pub(crate) fn remote_feedback_stats(&self) -> Option<crate::RemoteFeedbackStats> {
-        let mut stats = self.remote_feedback.as_ref()?.stats;
+        let mut stats = if let Some(meter) = &self.remote_feedback {
+            meter.stats
+        } else {
+            // Go OnREMB matches bound primary and RTX SSRCs even before media
+            // flows. Keep the history lazy and leave all output clocks unset.
+            self.nack_epoch?;
+            if self.is_audio() {
+                return None;
+            }
+            let mut bound = crate::RemoteFeedbackStats::empty(self.midrid.mid());
+            bound.ssrc = *self.ssrc;
+            bound.rtx_ssrc = self.rtx.map(|ssrc| *ssrc);
+            bound.generation = self.remote_feedback_generation;
+            bound
+        };
         stats.is_audio = self.is_audio();
         Some(stats)
     }
@@ -2813,6 +2827,32 @@ mod test {
         let repairs: Vec<_> = stream.resends.iter().map(|r| *r.seq_no).collect();
         assert_eq!(repairs, [65535, 65536]);
         assert_eq!(*stream.rtx_cache.last_cached_seq_no().unwrap(), 65536);
+    }
+
+    #[test]
+    fn remb_identifies_a_bound_video_sender_before_its_first_packet() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("vid"), None),
+            false,
+            1200,
+        );
+        assert!(stream.remote_feedback_stats().is_none());
+        stream.bind_nack_clock(now);
+        let bound = stream.remote_feedback_stats().unwrap();
+        assert_eq!((bound.ssrc, bound.rtx_ssrc), (42, Some(44)));
+        assert_eq!(bound.packets_seen, 1);
+        assert_eq!((bound.packets_primary, bound.bytes_primary), (0, 0));
+        assert!(bound.last_output_at.is_none());
+        assert!(stream.remote_feedback.is_none());
+        stream.observe_remote_output(5, 120, true, false, now);
+        let first = stream.remote_feedback_stats().unwrap();
+        assert_eq!(first.packets_seen, bound.packets_seen);
+        assert_eq!((first.packets_primary, first.bytes_primary), (1, 120));
+        stream.retire_subscription();
+        assert!(stream.remote_feedback_stats().is_none());
     }
 
     #[test]

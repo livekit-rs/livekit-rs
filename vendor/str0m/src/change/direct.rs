@@ -119,7 +119,8 @@ impl<'a> DirectApi<'a> {
         self.rtc.session.last_bwe_output
     }
 
-    /// Return per-stream actual emitted RTP observations, never capacity proof.
+    /// Return RTP observations including bound video streams awaiting first output.
+    /// Check last_output_at for evidence that a stream has sent packets.
     pub fn remote_feedback_stats(&self) -> Vec<crate::RemoteFeedbackStats> {
         self.rtc.session.remote_feedback_stats()
     }
