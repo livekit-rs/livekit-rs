@@ -952,7 +952,6 @@ impl Transport {
         if samples.is_empty() {
             return false;
         }
-        let now = rtc_core::util::unix_ns();
         let mut repairs = Vec::new();
         // Match the pacer's per-packet RecordSent boundary and keep repairs in
         // media order even when samples from multiple senders are interleaved.
@@ -960,7 +959,7 @@ impl Transport {
             let Some(flow) = self.fec_send.get_mut(&sample.ssrc) else {
                 continue;
             };
-            repairs.extend(flow.encode(std::slice::from_ref(sample), now));
+            repairs.extend(flow.encode(std::slice::from_ref(sample), crate::flexfec_tx::now_ns()));
         }
         if repairs.is_empty() {
             return false;
@@ -1093,7 +1092,7 @@ impl Transport {
             loss,
             protection,
             measurement_layer,
-            rtc_core::util::unix_ns(),
+            crate::flexfec_tx::now_ns(),
         );
         // Go feeds the aggregator from every reception report of the media SSRC whether or not
         // protection is currently on (`pkg/sfu/downtrack.go:2203`, `flexfec/encoder.go:78-81`), so
@@ -1255,7 +1254,6 @@ impl Transport {
         reports: &[str0m::ReceiverReportCounters],
         mut dims: impl FnMut(Mid) -> (u32, u32),
     ) {
-        let now = rtc_core::util::unix_ns();
         for report in reports {
             let media = report.ssrc;
             if let Some(saved) = self.fec_send_states.get_mut(&report.mid) {
@@ -1282,7 +1280,7 @@ impl Transport {
                 i64::from(report.rtt_ms) * 1_000_000,
                 width,
                 height,
-                now,
+                crate::flexfec_tx::now_ns(),
             );
             if flow.take_alloc_due() {
                 self.fec_alloc_due.insert(*media);
@@ -1360,7 +1358,7 @@ impl Transport {
                 for batch in self.rtc.take_sent_fec_repairs(accepted) {
                     if let Some(flow) = self.fec_send.get_mut(&batch.media) {
                         flow.record_sent(
-                            rtc_core::util::unix_ns(),
+                            crate::flexfec_tx::now_ns(),
                             batch.packets,
                             batch.payload_bytes,
                             batch.rtp_bytes,

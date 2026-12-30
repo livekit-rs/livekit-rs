@@ -46,6 +46,18 @@
 
 use crate::flexfec_rate_table::{FEC_RATE_TABLE, FEC_RATE_TABLE_SIZE, fec_rate_at};
 
+/// Match protocol/utils/mono.UnixNano. Anchor once so clock corrections
+/// cannot age a repair group or stretch the loss and overhead windows.
+pub(crate) fn now_ns() -> i64 {
+    use std::sync::LazyLock;
+    use std::time::Instant;
+
+    static EPOCH: LazyLock<(Instant, i64)> =
+        LazyLock::new(|| (Instant::now(), rtc_core::util::unix_ns()));
+    let (origin, unix_ns) = *EPOCH;
+    unix_ns.saturating_add(origin.elapsed().as_nanos() as i64)
+}
+
 // ------------------------------------------------------------------ constants
 
 /// Go: `MaxProtectionPercent` (encoder.go:31).
@@ -1617,7 +1629,7 @@ impl FecEncoder {
 
     /// Go: `(*Encoder).Encode` (encoder.go:140-142) — the clock-reading wrapper.
     pub(crate) fn encode(&mut self, wire: &[u8], key_frame: bool) -> Vec<RepairPacket> {
-        self.encode_at(rtc_core::util::unix_ns(), wire, key_frame)
+        self.encode_at(now_ns(), wire, key_frame)
     }
 
     /// Go: `(*Encoder).encode` (encoder.go:144-225).
@@ -1826,7 +1838,7 @@ impl FecEncoder {
 
     /// Go: `(*Encoder).OnReceiverReport` (encoder.go:305-307).
     pub(crate) fn on_receiver_report(&mut self, stats: &NetworkStats) {
-        self.on_receiver_report_at(rtc_core::util::unix_ns(), stats);
+        self.on_receiver_report_at(now_ns(), stats);
     }
 
     /// Go: `(*Encoder).onReceiverReport` (encoder.go:309-317).
@@ -1896,7 +1908,7 @@ impl FecEncoder {
         payload_bytes: usize,
         rtp_bytes: usize,
     ) -> Option<(usize, usize)> {
-        self.record_sent_at(rtc_core::util::unix_ns(), packets, payload_bytes, rtp_bytes)
+        self.record_sent_at(now_ns(), packets, payload_bytes, rtp_bytes)
     }
 
     /// [`FecEncoder::record_sent`] with the clock supplied, for the graded replay.
