@@ -1172,10 +1172,25 @@ impl DownTrack {
         self.one_dd.temporal
     }
 
+    #[cfg(test)]
     pub(crate) fn on_vp8_frame(
         &mut self,
         spatial: i32,
         frame: str0m::format::Vp8CodecExtra,
+        ssrc: Option<u32>,
+        source_gap: bool,
+        target: u8,
+        now: Instant,
+    ) -> Forward {
+        self.on_vp8_frame_with_bounds(spatial, frame, None, ssrc, source_gap, target, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_vp8_frame_with_bounds(
+        &mut self,
+        spatial: i32,
+        frame: str0m::format::Vp8CodecExtra,
+        bounds: Option<[u64; 2]>,
         ssrc: Option<u32>,
         source_gap: bool,
         target: u8,
@@ -1227,10 +1242,11 @@ impl DownTrack {
         }
         let selected =
             self.select_vp8_temporal(frame.layer_index, frame.sync, frame.is_keyframe, target);
-        // Go keys gap exemptions by zero when the VP8 I bit is absent.
-        // The missing ID must not consume a subscriber picture number.
-        let id = frame.picture_id.unwrap_or_default();
-        let previous = self.vp8_previous_picture.replace(id);
+        // Go unwraps even an implicit zero before checking gap exemptions.
+        // The next frame compares against the tail, not the first fragment.
+        // Only an explicit ID can consume a filtered picture number.
+        let [id, tail] = bounds.unwrap_or([frame.picture_id.unwrap_or_default(); 2]);
+        let previous = self.vp8_previous_picture.replace(tail);
         if selected || vp8_gap_exempt(&mut self.vp8_exempt, id, source_gap) {
             return verdict;
         }
@@ -2352,6 +2368,33 @@ mod tests {
             );
         }
         assert_eq!(down.vp8_ids.picture.offset, 0);
+    }
+
+    #[test]
+    fn vp8_gap_exemption_follows_implicit_zero_across_wrap() {
+        let now = Instant::now();
+        let mut down = video(now);
+        down.current = 0;
+        down.target = 0;
+        down.resync = false;
+        let mut frame = str0m::format::Vp8CodecExtra {
+            picture_id: None,
+            tl0_picture_id: None,
+            layer_index: 1,
+            sync: false,
+            discardable: false,
+            is_keyframe: false,
+        };
+        let sent = Forward::Send { resumed: false };
+        assert_eq!(
+            down.on_vp8_frame_with_bounds(0, frame, Some([128; 2]), Some(10), true, 0, now),
+            sent
+        );
+        frame.picture_id = Some(128);
+        assert_eq!(down.on_vp8_frame(0, frame, Some(10), false, 0, now), sent);
+        frame.picture_id = Some(129);
+        assert_eq!(down.on_vp8_frame(0, frame, Some(10), false, 0, now), Forward::Drop);
+        assert_eq!(down.vp8_ids.picture.offset, 1);
     }
 
     #[test]

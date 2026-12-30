@@ -719,10 +719,10 @@ impl Vp8Depacketizer {
     // to recognize late packets from the preceding cycle.
     // Preview Go's implicit zero without inventing an ID on the wire or
     // advancing the receiver's anchor for subsequent explicit IDs.
-    pub(crate) fn implicit_picture_id(&self) -> u16 {
+    pub(crate) fn implicit_picture_id(&self) -> u64 {
         let mut preview = self.clone();
         preview.picture_id = 0;
-        preview.extend_picture(false) as u16 & 0x7fff
+        preview.extend_picture(false)
     }
 
     fn extend_picture(&mut self, wide: bool) -> u64 {

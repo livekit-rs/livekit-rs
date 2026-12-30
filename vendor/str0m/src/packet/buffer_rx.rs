@@ -726,7 +726,7 @@ impl DepacketizingBuffer {
         let mut meta = Vec::with_capacity(stop - start + 1);
         let mut logical_rtp_bytes = 0usize;
 
-        let mut implicit = 0;
+        let mut picture_bounds = [0; 2];
         let mut vp8_head: Option<crate::media::Vp8Forwarding> = None;
         let mut fragments = (start != stop && matches!(self.depack, CodecDepacketizer::Vp8(_)))
             .then(|| Vec::with_capacity(stop - start + 1));
@@ -757,9 +757,17 @@ impl DepacketizingBuffer {
                 }
                 // A single packet normally needs no fragment layout. Keep one
                 // when a missing PictureID still carries a nonzero wrap epoch.
-                if meta.len() == stop - start && vp8.i == 0 {
-                    implicit = vp8.implicit_picture_id();
-                    if implicit != 0 && fragments.is_none() {
+                if meta.is_empty() || meta.len() == stop - start {
+                    let id = if vp8.i == 0 {
+                        vp8.implicit_picture_id()
+                    } else {
+                        vp8.extended_pid.unwrap_or_default()
+                    };
+                    if meta.is_empty() {
+                        picture_bounds[0] = id;
+                    }
+                    picture_bounds[1] = id;
+                    if vp8.i == 0 && id != 0 && fragments.is_none() {
                         fragments = Some(Vec::with_capacity(1));
                     }
                 }
@@ -824,7 +832,7 @@ impl DepacketizingBuffer {
             first.header.ext_vals.user_values.set(head);
         }
         if let (Some(parts), Some(last)) = (fragments, meta.last_mut()) {
-            last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into(), implicit));
+            last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into(), picture_bounds));
         }
 
         Ok(Depacketized {
