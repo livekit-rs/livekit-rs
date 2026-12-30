@@ -678,7 +678,13 @@ impl Room {
                 first.sdp_cid = media.msid_track_id.clone();
             }
         }
-        apply_sdp_rids(&mut info.layers, &media.rids);
+        // Go seeds pending video with Q/H/F and only the primary section
+        // replaces that mapping. A backup may publish before the primary.
+        if codec_index != 0 && info.kind == TrackKind::Video {
+            apply_rid_space(&mut info.layers, crate::model::RIDS_QHF);
+        } else {
+            apply_sdp_rids(&mut info.layers, &media.rids);
+        }
         if let Some(first) = info.codecs.get_mut(codec_index) {
             apply_sdp_rids(&mut first.layers, &media.rids);
         }
@@ -1818,6 +1824,10 @@ pub(super) fn apply_sdp_rids(layers: &mut [VideoLayer], rids: &[String]) {
         return;
     }
     let space = crate::model::rid_space_from_sdp(rids);
+    apply_rid_space(layers, space.each_ref().map(String::as_str));
+}
+
+fn apply_rid_space(layers: &mut [VideoLayer], space: [&str; 3]) {
     let mut present = [false; 3];
     for layer in layers.iter() {
         if let Some(index) = layer.quality.spatial_index() {
@@ -1834,6 +1844,6 @@ pub(super) fn apply_sdp_rids(layers: &mut [VideoLayer], rids: &[String]) {
         };
         let spatial = present[..index].iter().filter(|value| **value).count();
         layer.spatial_layer = spatial as i32;
-        layer.rid.clone_from(&space[spatial]);
+        space[spatial].clone_into(&mut layer.rid);
     }
 }

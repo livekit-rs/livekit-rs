@@ -8773,6 +8773,12 @@ fn check_codec_binding(
             media.registration = crate::media_api::PublicationRegistration::Pending;
             media.receiver_ssrc = None;
             room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+            if reverse && mid == "1" {
+                let track = &room.participants[&owner.sid].deferred_publications[0].info;
+                assert!(track.mid.is_empty());
+                assert_eq!(track.codecs[1].layers[0].rid, "alt");
+                assert_eq!(track.layers[0].rid, "q");
+            }
         }
         if !reverse && backup_id != "backup-cid" {
             assert_eq!(room.participants[&owner.sid].parked_media.len(), 1);

@@ -454,7 +454,7 @@ impl VideoLayerMode {
     }
 }
 
-const RIDS_QHF: [&str; 3] = ["q", "h", "f"];
+pub(crate) const RIDS_QHF: [&str; 3] = ["q", "h", "f"];
 const RIDS_210: [&str; 3] = ["2", "1", "0"];
 
 /// Rids from `a=simulcast` (in offer order, `~` already stripped) into the fixed
