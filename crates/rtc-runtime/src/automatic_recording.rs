@@ -92,33 +92,49 @@ impl RecordingExecutor {
         *slot = Some(launcher);
         Ok(())
     }
-    pub(crate) fn submit(&self, room: RoomInfo, action: RecordingLaunch) {
+    pub(crate) fn submit_publication(
+        &self,
+        room: &RoomInfo,
+        actions: impl ExactSizeIterator<Item = RecordingLaunch>,
+    ) {
+        let count = actions.len() as u64;
+        if count == 0 {
+            return;
+        }
         let slot = self.launcher.lock().unwrap_or_else(|p| p.into_inner());
         if self.tasks.is_closed() {
-            self.stats.lock().unwrap_or_else(|p| p.into_inner()).failed += 1;
+            self.stats.lock().unwrap_or_else(|p| p.into_inner()).failed += count;
             tracing::warn!("automatic recording rejected during server shutdown");
             return;
         }
         let Some(launcher) = slot.clone() else {
-            self.stats.lock().unwrap_or_else(|p| p.into_inner()).failed += 1;
+            self.stats.lock().unwrap_or_else(|p| p.into_inner()).failed += count;
             tracing::error!("automatic recording launcher unavailable");
             return;
         };
-        let completion = LaunchCompletion {
-            stats: self.stats.clone(),
-            settled: false,
-            room_sid: room.sid.clone(),
-            kind: match &action {
-                RecordingLaunch::Participant { .. } | RecordingLaunch::ParticipantConfig { .. } => {
-                    "participant"
-                }
-                RecordingLaunch::Track { .. } | RecordingLaunch::TrackConfig { .. } => "track",
-            },
-        };
-        self.tasks.spawn(async move {
-            let result = launcher.launch(room, action).await;
-            completion.finish(result);
-        });
+        // One publication can authorize both participant and track recording.
+        // Reserve both before close_admission can run. The token keeps drain
+        // waiting while we spawn independent tasks outside the registry lock.
+        let _admission = self.tasks.token();
+        drop(slot);
+        for action in actions {
+            let launcher = launcher.clone();
+            let room = room.clone();
+            let completion = LaunchCompletion {
+                stats: self.stats.clone(),
+                settled: false,
+                room_sid: room.sid.clone(),
+                kind: match &action {
+                    RecordingLaunch::Participant { .. }
+                    | RecordingLaunch::ParticipantConfig { .. } => "participant",
+                    RecordingLaunch::Track { .. } | RecordingLaunch::TrackConfig { .. } => "track",
+                },
+            };
+            self.tasks.spawn(async move {
+                let result = launcher.launch(room, action).await;
+                completion.finish(result);
+            });
+        }
     }
     pub(crate) async fn launch_room(
         &self,
@@ -214,6 +230,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_between_launches_does_not_split_a_publication() {
+        struct Success;
+        impl RecordingLauncher for Success {
+            fn launch(
+                &self,
+                _: RoomInfo,
+                _: RecordingLaunch,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn launch_room(
+                &self,
+                _: RoomInfo,
+                _: rtc_core::auto_egress::RoomRecordingLeg,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>> {
+                unreachable!()
+            }
+        }
+        let executor = RecordingExecutor::default();
+        executor.install(Arc::new(Success)).unwrap();
+        let room = test_room();
+        let actions = [
+            RecordingLaunch::Participant {
+                room_sid: room.sid.clone(),
+                participant_sid: "PA_owned".into(),
+                identity: "human".into(),
+                policy: Default::default(),
+            },
+            RecordingLaunch::Track {
+                room_sid: room.sid.clone(),
+                participant_sid: "PA_owned".into(),
+                identity: "human".into(),
+                track_sid: "TR_owned".into(),
+                policy: Default::default(),
+            },
+        ];
+        let batch = actions.clone().into_iter().inspect(|action| {
+            if matches!(action, RecordingLaunch::Track { .. }) {
+                executor.close_admission();
+            }
+        });
+        executor.submit_publication(&room, batch);
+        executor.drain().await;
+        assert_eq!(executor.stats().completed, 2);
+        assert_eq!(executor.stats().failed, 0);
+        executor.submit_publication(&room, actions.into_iter());
+        assert_eq!(executor.stats().failed, 2);
+    }
+
+    #[tokio::test]
     async fn shutdown_waits_for_admitted_room_launch_and_rejects_new_work() {
         use rtc_core::auto_egress::RoomRecordingLeg;
         let executor = Arc::new(RecordingExecutor::default());
@@ -263,14 +330,14 @@ mod tests {
             }))
             .unwrap();
         let room = test_room();
-        executor.submit(
-            room.clone(),
-            RecordingLaunch::Participant {
-                room_sid: room.sid,
+        executor.submit_publication(
+            &room,
+            std::iter::once(RecordingLaunch::Participant {
+                room_sid: room.sid.clone(),
                 participant_sid: "PA_owned".into(),
                 identity: "human".into(),
                 policy: ParticipantRecordingPolicy::default(),
-            },
+            }),
         );
         entered.notified().await;
         tx.send(()).unwrap();
@@ -303,14 +370,14 @@ mod tests {
             }))
             .unwrap();
         let room = test_room();
-        executor.submit(
-            room.clone(),
-            RecordingLaunch::Participant {
-                room_sid: room.sid,
+        executor.submit_publication(
+            &room,
+            std::iter::once(RecordingLaunch::Participant {
+                room_sid: room.sid.clone(),
                 participant_sid: "PA_owned".into(),
                 identity: "human".into(),
                 policy: ParticipantRecordingPolicy::default(),
-            },
+            }),
         );
         entered.notified().await;
         // A caller timing out while draining must not abort the worker RPC.

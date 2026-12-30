@@ -1512,16 +1512,15 @@ impl RoomTask {
                         if let (Some(recording), Some(executor)) =
                             (self.recording.as_mut(), self.recording_executor.as_ref())
                         {
-                            for action in recording.published(
+                            let actions = recording.published(
                                 &room.sid,
                                 &participant.identity,
                                 &participant.sid,
                                 participant.kind,
                                 track.sid.clone(),
                                 matches!(track.kind, rtc_core::model::TrackKind::Audio),
-                            ) {
-                                executor.submit(room.clone(), action);
-                            }
+                            );
+                            executor.submit_publication(room, actions.into_iter());
                         }
                         // TrackPublished carries a minimal webhook participant. Go
                         // launchTargetAgents sends the full publisher snapshot.
