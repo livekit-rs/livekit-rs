@@ -87,9 +87,8 @@ pub(crate) enum ExtensionsForm {
 }
 
 pub const MAX_ID_ONE_BYTE_FORM: u8 = 14;
-// With the two byte form, it could be 255, but supporting larger values makes the ExtensionMap larger.
-// So we support only up to this ID for now.
-pub const MAX_ID: u8 = 16;
+// RFC 8285 two-byte IDs occupy the full nonzero octet range.
+pub const MAX_ID: u8 = u8::MAX;
 
 impl ExtensionsForm {
     pub(crate) fn as_u16(self) -> u16 {
@@ -350,7 +349,7 @@ impl Extension {
 
 /// Mapping between RTP extension id to what extension that is.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ExtensionMap([Option<MapEntry>; MAX_ID as usize]); // index 0 is extmap:1.
+pub struct ExtensionMap(Vec<Option<MapEntry>>); // index 0 is extmap:1.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MapEntry {
@@ -364,7 +363,7 @@ struct MapEntry {
 impl ExtensionMap {
     /// Create an empty map.
     pub fn empty() -> Self {
-        ExtensionMap(std::array::from_fn(|_| None))
+        ExtensionMap(Vec::new())
     }
 
     /// Creates a map with the "standard" mappings.
@@ -386,8 +385,13 @@ impl ExtensionMap {
     }
 
     pub(crate) fn clear(&mut self) {
-        for i in &mut self.0 {
-            *i = None;
+        self.0.clear();
+    }
+
+    // Keep direct packet lookups without reserving 255 entries for every MID.
+    fn ensure_slot(&mut self, index: usize) {
+        if index >= self.0.len() {
+            self.0.resize_with(index + 1, || None);
         }
     }
 
@@ -395,7 +399,7 @@ impl ExtensionMap {
     ///
     /// The id must be in 1..=MAX_ID (1-indexed).
     pub fn set(&mut self, id: u8, ext: Extension) {
-        if id < 1 || id > MAX_ID {
+        if id == 0 {
             debug!("Set RTP extension out of range 1-{}: {}", MAX_ID, id);
             return;
         }
@@ -409,6 +413,7 @@ impl ExtensionMap {
             custom_applicability: false,
         };
 
+        self.ensure_slot(idx);
         self.0[idx] = Some(m);
     }
 
@@ -432,12 +437,7 @@ impl ExtensionMap {
     ///
     /// The id must be in 1..=MAX_ID (1-indexed).
     pub fn lookup(&self, id: u8) -> Option<&Extension> {
-        if id >= 1 && id <= MAX_ID {
-            self.0[id as usize - 1].as_ref().map(|m| &m.ext)
-        } else {
-            debug!("Lookup RTP extension out of range 1-{}: {}", MAX_ID, id);
-            None
-        }
+        self.0.get(usize::from(id.checked_sub(1)?))?.as_ref().map(|m| &m.ext)
     }
 
     /// Finds the id for an extension (if mapped).
@@ -677,11 +677,10 @@ impl ExtensionMap {
     }
 
     fn swap(&mut self, id: u8, ext: &Extension) {
-        if id < 1 || id > MAX_ID {
+        if id == 0 {
             return;
         }
 
-        // Mapping goes from 0 to 13.
         let new_index = id as usize - 1;
 
         let Some(old_index) = self
@@ -715,7 +714,12 @@ impl ExtensionMap {
             return;
         }
 
+        self.ensure_slot(new_index);
         self.0.swap(old_index, new_index);
+        // Preserve canonical map equality after moving the highest ID down.
+        while self.0.last().is_some_and(Option::is_none) {
+            self.0.pop();
+        }
     }
 }
 

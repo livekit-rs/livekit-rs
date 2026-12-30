@@ -46,6 +46,15 @@ impl Sdp {
     }
 
     pub(crate) fn assert_consistency(&self) -> Result<(), SdpError> {
+        // Pion SDP ExtMap.Unmarshal bounds negotiated IDs more tightly than
+        // the two-byte RTP wire format. Check every MID before applying changes.
+        for attr in self.media_lines.iter().flat_map(|media| &media.attrs) {
+            if let MediaAttribute::ExtMap { id, .. } = attr {
+                if !(1..=246).contains(id) {
+                    return Err(SdpError::Inconsistent(format!("invalid extmap ID {id}")));
+                }
+            }
+        }
         match self.do_assert_consistency() {
             None => Ok(()),
             Some(error) => Err(SdpError::Inconsistent(error)),

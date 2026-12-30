@@ -2004,7 +2004,7 @@ mod test {
     #[test]
     fn playout_negotiation_matches_pion_video_sender_parameters() {
         crate::init_crypto_default();
-        for count in 0..=2 {
+        for (count, id) in [(0, 6), (1, 6), (2, 6), (1, 42), (2, 246), (1, 247), (1, 0)] {
             let now = Instant::now();
             let peer = || {
                 Rtc::builder()
@@ -2031,8 +2031,15 @@ mod test {
                 })
                 .collect();
             assert_eq!(seen, 2);
+            let text = text.replace("a=extmap:6 ", &format!("a=extmap:{id} "));
             let offer = SdpOffer::from_sdp_string(&text).unwrap();
-            server.sdp_api().accept_offer(offer).unwrap();
+            let result = server.sdp_api().accept_offer(offer);
+            if id == 0 || id == 247 {
+                assert!(result.is_err());
+                continue;
+            }
+            let answer = result.unwrap().to_sdp_string();
+            assert_eq!(answer.matches(&format!("a=extmap:{id} ")).count(), count);
             let streams = server.session.streams.streams_tx();
             let enabled: Vec<_> = streams.map(|s| s.playout_negotiated).collect();
             assert_eq!(enabled, vec![count > 0; 2]);
@@ -2043,10 +2050,19 @@ mod test {
                 let mut wire = [0; 128];
                 let len = header.write_to(&mut wire, media.send_extmap());
                 assert_eq!(
-                    wire[..len].windows(4).any(|w| w == [0x62, 0, 48, 9]),
+                    if id == 6 {
+                        wire[..len].windows(4).any(|w| w == [0x62, 0, 48, 9])
+                    } else {
+                        wire[..len].windows(5).any(|w| w == [id, 3, 0, 48, 9])
+                    },
                     count > 0,
                     "offered={count} index={index} wire={:x?}", &wire[..len]
                 );
+                if index < count {
+                    let parsed = crate::rtp_::RtpHeader::parse(&wire[..len], media.remote_extmap()).unwrap();
+                    assert_eq!(parsed.ext_vals.play_delay_min, header.ext_vals.play_delay_min);
+                    assert_eq!(parsed.ext_vals.play_delay_max, header.ext_vals.play_delay_max);
+                }
                 assert_eq!(
                     media.remote_extmap().id_of(Extension::PlayoutDelay).is_some(),
                     index < count
