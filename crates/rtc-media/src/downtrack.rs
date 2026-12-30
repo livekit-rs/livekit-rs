@@ -1826,10 +1826,10 @@ impl DownTrack {
         if !late || self.resync {
             return self.out_time(input, wallclock);
         }
-        MediaTime::new(
-            (input.numer() as i64 + self.ts_offset).max(0) as u64,
-            input.frequency(),
-        )
+        // A late packet can precede timestamp zero after a source switch.
+        // Go subtracts the offset modulo 2^64 and writes the low 32 bits.
+        let shifted = input.numer().wrapping_add_signed(self.ts_offset);
+        MediaTime::new(shifted, input.frequency())
     }
 
     // Go RTPStatsSender.GetExpectedRTPTimestamp uses the first sent packet.
@@ -3563,6 +3563,24 @@ mod tests {
         assert_eq!(offset(&d, 370_000), Some(360_000));
         d.media_started();
         assert_eq!(offset(&d, 180_000), Some(170_000));
+    }
+
+    #[test]
+    fn late_original_packet_wraps_before_subscriber_timestamp_zero() {
+        let t = Instant::now();
+        let mut d = video(t);
+        let time = |v| MediaTime::new(v, Frequency::NINETY_KHZ);
+        d.commit_switch_clock(-1_000_000);
+        assert_eq!(
+            d.out_original_packet_time(time(1_000_500), t, false)
+                .numer(),
+            500
+        );
+        for ts in [999_999, 990_000] {
+            let late = d.out_original_packet_time(time(ts), t, true);
+            assert_eq!(late.numer() as u32, (ts as u32).wrapping_sub(1_000_000));
+        }
+        assert_eq!(d.last_out.unwrap().numer, 500);
     }
 
     #[test]
