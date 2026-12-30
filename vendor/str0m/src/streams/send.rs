@@ -184,7 +184,8 @@ pub struct StreamTx {
     // Go RTPStatsSender keeps separate counters for each SSRC.
     publisher_clock_required: bool,
     publisher_paused: bool,
-    publisher_clock: Option<(u32, u32, Frequency, u32)>,
+    // SSRC, wire offset, rate and extended input timestamp at the switch.
+    publisher_clock: Option<(u32, u32, Frequency, u64)>,
     publisher_report: Option<(SenderInfo, Instant, u32)>,
     // Only simulcast switches allocate storage for the other two layers.
     inactive_reports: Vec<(SenderInfo, Instant, u32)>,
@@ -1833,7 +1834,7 @@ impl StreamTx {
             }
         }
         self.publisher_clock_required = true;
-        self.publisher_clock = Some((ssrc, offset, output.frequency(), input.numer() as u32));
+        self.publisher_clock = Some((ssrc, offset, output.frequency(), input.numer()));
     }
 
     /// Refresh the clock during a gap in media without switching simulcast layers.
@@ -1847,13 +1848,12 @@ impl StreamTx {
             && *sr.ssrc == *ssrc
             && self.publisher_report.is_none_or(|(old, _, _)| !sr.is_older_than(&old))
         {
-            if self.publisher_paused
-                || ((sr.rtp_time.numer() as u32).wrapping_sub(*start) as i32) < 0
-            {
+            // Go compares RtpTimestampExt against lastSwitchExtIncomingTS.
+            // Signed wire deltas cannot distinguish reports across long gaps.
+            if self.publisher_paused || sr.rtp_time.numer() < *start {
                 self.publisher_report = None;
                 return;
             }
-            *start = sr.rtp_time.numer() as u32;
             self.publisher_report = Some((sr, at, *offset));
         }
     }
@@ -3816,6 +3816,34 @@ mod test {
         assert!(!stream.reportable(true));
         stream.update_publisher_report(newer, at);
         assert_eq!(stream.sender_info(at).rtp_time, ts(640));
+    }
+
+    #[test]
+    fn publisher_report_checks_the_extended_switch_timestamp() {
+        let at = Instant::now();
+        let ts = MediaTime::from_90khz;
+        let cycle = 1_u64 << 32;
+        for (start, ticks, valid) in [
+            (100, 2_592_000_100, true), // eight hours at 90 kHz
+            (cycle + 100, 150, false),  // same low bits, previous cycle
+            (cycle + 100, cycle + 150, true),
+        ] {
+            let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+            stream.rr_rtt.primary(1);
+            stream.set_publisher_clock(7, ts(start), ts(start + 10), None);
+            let report = SenderInfo {
+                ssrc: 7.into(),
+                ntp_time: std::time::UNIX_EPOCH,
+                rtp_time: ts(ticks),
+                sender_packet_count: 1,
+                sender_octet_count: 100,
+            };
+            stream.update_publisher_report(report, at);
+            assert_eq!(stream.reportable(true), valid, "{start} -> {ticks}");
+            if valid {
+                assert_eq!(stream.sender_info(at).rtp_time.numer(), (ticks + 10) % cycle);
+            }
+        }
     }
 
     #[test]
