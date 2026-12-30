@@ -1863,6 +1863,12 @@ impl StreamTx {
     }
 
     pub(super) fn reportable(&self, require_primary: bool) -> bool {
+        // LiveKit GetRtcpSenderReport requires a publisher reference even
+        // before the first SSRC mapping. A primary packet alone cannot
+        // authorize the generic local-clock fallback for a bound downtrack.
+        if self.subscription_sdes && self.publisher_report.is_none() {
+            return false;
+        }
         !require_primary || (!self.publisher_paused && self.rr_rtt.has_primary()
             && (!self.publisher_clock_required || self.publisher_report.is_some()))
     }
@@ -4109,21 +4115,48 @@ mod test {
             let stream = streams.declare_stream_tx(id.into(), None, MidRid(mid, None));
             stream.kind = Some(kind);
             stream.bind_subscription_sdes("PA_test");
-            stream.rr_rtt.primary(1);
+        };
+        let reference = |stream: &mut StreamTx, rate| {
+            let ts = MediaTime::new(1000, rate);
+            stream.set_publisher_clock(7, ts, ts, None);
+            stream.update_publisher_report(SenderInfo {
+                ssrc: 7.into(),
+                ntp_time: std::time::SystemTime::now(),
+                rtp_time: ts,
+                sender_packet_count: 1,
+                sender_octet_count: 3,
+            }, start);
         };
         assert_eq!(tick(&mut streams, 0), 0);
         add(&mut streams, 42, MediaKind::Audio);
-        assert_eq!(tick(&mut streams, 1), 0);
-        assert_eq!(streams.regular_feedback_at(intervals, &[]), Some(start + period));
-        assert_eq!(tick(&mut streams, 3), 2);
+        let mut opus = CodecConfig::empty();
+        opus.enable_opus(true, false);
+        for seq in 1..=2u64 {
+            let stream = streams.stream_tx(&42.into()).unwrap();
+            let write = RtpWrite::new(111.into(), seq.into(), 1000, start, vec![0xf8, 0xff, 0xfe]);
+            stream.write_rtp(if seq == 1 { write.startup_silence() } else { write });
+            stream.send_queue.handle_timeout(start);
+            stream.poll_packet(start, &ExtensionMap::standard(), None, opus.params(), &mut vec![]).unwrap();
+            assert_eq!(stream.rr_rtt.has_primary(), seq == 2);
+            // Neither startup padding nor primary media without a reference
+            // may cause a local-clock SR to escape on the subscriber tick.
+            assert_eq!(tick(&mut streams, seq * 3), 0);
+        }
+        reference(streams.stream_tx(&42.into()).unwrap(), Frequency::FORTY_EIGHT_KHZ);
+        assert_eq!(tick(&mut streams, 7), 0);
+        assert_eq!(streams.regular_feedback_at(intervals, &[]), Some(start + period * 3));
+        assert_eq!(tick(&mut streams, 9), 2);
         add(&mut streams, 43, MediaKind::Video);
-        streams.start_subscriber_reports(start + Duration::from_secs(4));
-        assert_eq!(tick(&mut streams, 4), 0);
-        assert_eq!(tick(&mut streams, 6), 4);
+        let video = streams.stream_tx(&43.into()).unwrap();
+        video.rr_rtt.primary(1);
+        reference(video, Frequency::NINETY_KHZ);
+        streams.start_subscriber_reports(start + Duration::from_secs(10));
+        assert_eq!(tick(&mut streams, 10), 0);
+        assert_eq!(tick(&mut streams, 12), 4);
         streams.stream_tx(&42.into()).unwrap().retire_subscription();
-        assert_eq!(tick(&mut streams, 14), 2);
-        assert_eq!(tick(&mut streams, 15), 0);
-        assert_eq!(tick(&mut streams, 17), 2);
+        assert_eq!(tick(&mut streams, 20), 2);
+        assert_eq!(tick(&mut streams, 21), 0);
+        assert_eq!(tick(&mut streams, 23), 2);
     }
 
     #[test]
