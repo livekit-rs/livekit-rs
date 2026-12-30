@@ -364,9 +364,9 @@ fn spatial_case(
                             )
                             .ext_vals(str0m::rtp::ExtensionValues {
                                 // Different low bits that round to the same SystemTime.
-                                abs_capture_ntp: Some((3_908_988_800u64 << 32) + 1 + spatial as u64),
+                                abs_capture_ntp: Some((3_908_988_800u64 << 32) + 3 + spatial as u64),
                                 abs_capture_time: Some(str0m::rtp::AbsCaptureTime {
-                                    capture_time: std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                                    capture_time: std::time::UNIX_EPOCH + Duration::new(1_700_000_000, 1),
                                     clock_offset: Some(i64::from(spatial)),
                                 }),
                                 ..Default::default()
@@ -494,7 +494,7 @@ fn spatial_case(
         if let [.., layer @ 0x80..=0x82, 0..=2] = body.as_slice() {
             assert_eq!(
                 header.ext_vals.abs_capture_ntp,
-                Some((3_908_988_800u64 << 32) + 1 + u64::from(*layer - 0x80)),
+                Some((3_908_988_800u64 << 32) + 3 + u64::from(*layer - 0x80)),
             );
             assert_eq!(
                 header.ext_vals.abs_capture_time.and_then(|act| act.clock_offset),

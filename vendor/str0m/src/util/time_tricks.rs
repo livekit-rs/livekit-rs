@@ -85,9 +85,6 @@ pub trait SystemTimeExt {
 const SECS_1900: u64 = 2_208_988_800;
 const MICROS_1900: u64 = SECS_1900 * 1_000_000;
 
-/// 2^32 as float.
-const F32: f64 = 4_294_967_296.0;
-
 impl InstantExt for Instant {
     fn to_unix_duration(&self) -> Duration {
         // This is a bit fishy. We "freeze" a moment in time for Instant and SystemTime,
@@ -133,37 +130,19 @@ impl SystemTimeExt for SystemTime {
         // resolution NTP timestamp is a 64-bit unsigned fixed-point number with
         // the integer part in the first 32 bits and the fractional part in the
         // last 32 bits.
-        // RFC 3550 also permits a relative clock. Preserve times before
-        // 1970 instead of collapsing them onto the Unix epoch. Round up to
-        // the next nanosecond so only a wire value of zero means no clock.
-        if v >> 32 < SECS_1900 {
-            let epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(SECS_1900);
-            let nanos = (u64::from(v as u32) * 1_000_000_000).div_ceil(1u64 << 32);
-            return epoch + Duration::from_secs(v >> 32) + Duration::from_nanos(nanos);
-        }
-        let secs_ntp = (v as f64) / F32;
-
-        // Shift to UNIX EPOCH
-        let secs_epoch = secs_ntp - SECS_1900 as f64;
-
-        // Duration not allowed to be negative
-        let secs_dur = Duration::try_from_secs_f64(secs_epoch).unwrap_or(Duration::ZERO);
-
-        // Time in SystemTime
-        SystemTime::UNIX_EPOCH + secs_dur
+        // Round the fraction independently like LiveKit mediatransportutil.
+        // Preserve nonzero relative clocks even below one nanosecond.
+        let epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(SECS_1900);
+        let nanos = (u64::from(v as u32) * 1_000_000_000 + (1 << 31)) >> 32;
+        let elapsed = Duration::from_secs(v >> 32) + Duration::from_nanos(nanos);
+        epoch + elapsed.max(Duration::from_nanos(u64::from(v != 0)))
     }
 
     fn as_ntp_64(&self) -> u64 {
-        let secs_epoch = if let Ok(value) = self.duration_since(SystemTime::UNIX_EPOCH) {
-            value.as_secs_f64() + SECS_1900 as f64
-        } else {
-            let epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(SECS_1900);
-            let elapsed = self.duration_since(epoch).unwrap_or_default();
-            return (elapsed.as_secs() << 32)
-                | ((u64::from(elapsed.subsec_nanos()) << 32) / 1_000_000_000);
-        };
-
-        (secs_epoch * F32) as u64
+        let epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(SECS_1900);
+        let elapsed = self.duration_since(epoch).unwrap_or_default();
+        let fraction = ((u64::from(elapsed.subsec_nanos()) << 32) + 500_000_000) / 1_000_000_000;
+        (elapsed.as_secs() << 32) | fraction
     }
 }
 
@@ -186,6 +165,21 @@ mod test {
     #[test]
     fn already_happened_ne() {
         assert_ne!(not_happening(), already_happened())
+    }
+
+    #[test]
+    fn sender_report_ntp_matches_livekit_mediatransportutil() {
+        let base = 3_908_988_800u64 << 32;
+        for (ns, fraction) in [
+            (1, 4),
+            (123, 528),
+            (123_456_789, 530_242_871),
+            (999_999_999, 4_294_967_292),
+        ] {
+            let t = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, ns);
+            assert_eq!(t.as_ntp_64(), base | fraction);
+            assert_eq!(SystemTime::from_ntp_64(base | fraction), t);
+        }
     }
 
     #[test]
@@ -218,7 +212,7 @@ mod test {
     fn from_ntp_64_val1() {
         let s = SystemTime::from_ntp_64((3971792775u64 << 32) | 4184015405u64);
         match s.duration_since(SystemTime::UNIX_EPOCH) {
-            Ok(n) => assert_eq!(n.as_micros(), 1762803975974166),
+            Ok(n) => assert_eq!(n.as_nanos(), 1_762_803_975_974_167_000),
             Err(_) => panic!("Cannot calculate unix epoch"),
         }
     }
