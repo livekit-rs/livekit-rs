@@ -184,14 +184,14 @@ pub struct StreamTx {
     // Go RTPStatsSender keeps separate counters for each SSRC.
     publisher_clock_required: bool,
     publisher_paused: bool,
-    // SSRC, wire offset, rate and extended input timestamp at the switch.
-    publisher_clock: Option<(u32, u32, Frequency, u64)>,
-    publisher_report: Option<(SenderInfo, Instant, u32)>,
+    // SSRC, extended offset, rate and extended input timestamp at the switch.
+    publisher_clock: Option<(u32, u64, Frequency, u64)>,
+    publisher_report: Option<(SenderInfo, Instant, u64)>,
     // Only simulcast switches allocate storage for the other two layers.
-    inactive_reports: Vec<(SenderInfo, Instant, u32)>,
-    publisher_sample: Option<(std::time::SystemTime, u32, Frequency)>,
+    inactive_reports: Vec<(SenderInfo, Instant, u64)>,
+    publisher_sample: Option<(std::time::SystemTime, u64, Frequency)>,
     publisher_slow: bool,
-    last_forwarded_sr_rtp: Option<(u32, std::time::SystemTime)>,
+    last_forwarded_sr_rtp: Option<u64>,
     sr_packets: u32,
     sr_octets: u32,
 
@@ -1806,7 +1806,7 @@ impl StreamTx {
         report: Option<(SenderInfo, Instant)>,
     ) {
         let resumed = std::mem::take(&mut self.publisher_paused);
-        let offset = (output.numer() as u32).wrapping_sub(input.numer() as u32);
+        let offset = output.numer().wrapping_sub(input.numer());
         if let Some((old, previous, rate, _)) = self.publisher_clock {
             if old == ssrc && rate == output.frequency() {
                 if previous == offset && !resumed {
@@ -2029,21 +2029,6 @@ impl StreamTx {
         now >= self.sender_report_at(intervals)
     }
 
-    // As on the receive side, disambiguate long gaps with NTP only
-    // when the RTP clock agrees with the projection to within a minute.
-    fn report_delta(ticks: u32, previous: u32, elapsed: Duration, rate: Frequency) -> i64 {
-        let delta = ticks.wrapping_sub(previous);
-        let rate = i128::from(rate.get());
-        let expected = elapsed.as_nanos() as i128 * rate / 1_000_000_000;
-        if expected >= 1 << 31 {
-            let error = delta.wrapping_sub(expected as u32) as i32;
-            if i128::from(error).abs() <= 60 * rate {
-                return (expected + i128::from(error)).min(i128::from(i64::MAX)) as i64;
-            }
-        }
-        i64::from(delta as i32)
-    }
-
     // Sample at downtrack report time, using the translated timestamp so
     // simulcast sources with different RTP origins share one timeline.
     fn slow_publisher_clock(&mut self) -> bool {
@@ -2052,7 +2037,7 @@ impl StreamTx {
         else {
             return false;
         };
-        let ticks = (sr.rtp_time.numer() as u32).wrapping_add(offset);
+        let ticks = sr.rtp_time.numer().wrapping_add(offset);
         let sample = (sr.ntp_time, ticks, rate);
         if let Some((ntp, previous, frequency)) = self.publisher_sample
             && frequency == rate
@@ -2063,7 +2048,7 @@ impl StreamTx {
             }
             // Muted RED can advance at 8 kHz instead of 48 kHz. A fast
             // clock across unmute is valid and should restore reports.
-            let delta = Self::report_delta(ticks, previous, elapsed, rate);
+            let delta = ticks.wrapping_sub(previous) as i64;
             self.publisher_slow = delta as f64 / elapsed.as_secs_f64()
                 < f64::from(rate.get()) / 2.0;
         } else {
@@ -2089,17 +2074,16 @@ impl StreamTx {
             // A delayed publisher SR can advance its own clock while lagging
             // behind our last extrapolation. Keep the subscriber timeline
             // across layer switches and receiver restarts, including RTP wrap.
-            let ticks = sr.sender_info.rtp_time.numer() as u32;
-            let ntp = sr.sender_info.ntp_time;
-            if let Some((previous, sent)) = self.last_forwarded_sr_rtp
-                && Self::report_delta(
-                    ticks, previous, ntp.duration_since(sent).unwrap_or_default(),
-                    sr.sender_info.rtp_time.frequency(),
-                ) < 0
-            {
+            let ticks = sr.sender_info.rtp_time.numer();
+            if self.last_forwarded_sr_rtp.is_some_and(|previous| ticks < previous) {
                 return;
             }
-            self.last_forwarded_sr_rtp = Some((ticks, ntp));
+            self.last_forwarded_sr_rtp = Some(ticks);
+            // Only the RTCP wire format truncates the translated clock.
+            sr.sender_info.rtp_time = MediaTime::new(
+                u64::from(ticks as u32),
+                sr.sender_info.rtp_time.frequency(),
+            );
         }
         if downtrack_counts {
             sr.sender_info.sender_packet_count = self.sr_packets;
@@ -2150,8 +2134,8 @@ impl StreamTx {
                 let elapsed = now.checked_duration_since(at)?;
                 let ntp = sr.ntp_time.checked_add(elapsed)?;
                 let ticks = elapsed.as_nanos() * u128::from(rate.get()) / 1_000_000_000;
-                let rtp = (sr.rtp_time.numer() as u32).wrapping_add(offset).wrapping_add(ticks as u32);
-                Some((ntp, MediaTime::new(u64::from(rtp), rate)))
+                let rtp = sr.rtp_time.numer().wrapping_add(offset).wrapping_add(ticks as u64);
+                Some((ntp, MediaTime::new(rtp, rate)))
             },
         );
         let (ntp_time, rtp_time) = translated.unwrap_or_else(|| {
@@ -3841,7 +3825,7 @@ mod test {
             stream.update_publisher_report(report, at);
             assert_eq!(stream.reportable(true), valid, "{start} -> {ticks}");
             if valid {
-                assert_eq!(stream.sender_info(at).rtp_time.numer(), (ticks + 10) % cycle);
+                assert_eq!(stream.sender_info(at).rtp_time.numer(), ticks + 10);
             }
         }
     }
@@ -3890,6 +3874,41 @@ mod test {
         stream.set_publisher_clock(7, sr.rtp_time, sr.rtp_time, None);
         stream.update_publisher_report(sr, at + Duration::from_millis(600) + gap);
         check(&mut stream, 28_801_000, Some(2_592_046_000));
+    }
+
+    #[test]
+    fn publisher_clock_keeps_extended_ticks_across_long_unmute() {
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+        let at = Instant::now();
+        let ts = MediaTime::from_90khz;
+        stream.set_publisher_clock(7, ts(0), ts(50), None);
+        // An unmute can run faster than nominal. A subsequent muted clock
+        // can advance by a whole cycle plus a small wire delta.
+        for (seconds, ticks, send) in [
+            (0, 0, true),
+            (28_800, 3_000_000_000, true),
+            (128_800, 3_000_100_000 + (1_u64 << 32), false),
+            (128_801, 3_000_190_000 + (1_u64 << 32), true),
+        ] {
+            let elapsed = Duration::from_secs(seconds);
+            let sr = SenderInfo {
+                ssrc: 7.into(),
+                ntp_time: std::time::UNIX_EPOCH + elapsed,
+                rtp_time: ts(ticks),
+                sender_packet_count: 12,
+                sender_octet_count: 900,
+            };
+            stream.update_publisher_report(sr, at + elapsed);
+            let mut feedback = VecDeque::new();
+            stream.create_sr_and_update(at + elapsed, &mut feedback, true);
+            assert_eq!(feedback.len(), usize::from(send), "{seconds}");
+            if send {
+                let Some(Rtcp::SenderReport(report)) = feedback.front() else {
+                    panic!("missing sender report");
+                };
+                assert_eq!(report.sender_info.rtp_time.numer(), u64::from((ticks + 50) as u32));
+            }
+        }
     }
 
     #[test]
@@ -3948,7 +3967,7 @@ mod test {
         let info = stream.sender_info(at + Duration::from_millis(500));
         assert_eq!(info.ssrc, 42.into());
         assert_eq!(info.ntp_time, ntp + Duration::from_millis(500));
-        assert_eq!(info.rtp_time, MediaTime::from_90khz(44_950));
+        assert_eq!(info.rtp_time, MediaTime::from_90khz((1_u64 << 32) + 44_950));
         stream.set_publisher_clock(7, MediaTime::from_90khz(100), MediaTime::from_90khz(900), Some((sr, at)));
         assert_eq!(stream.sender_info(at + Duration::from_millis(500)), info);
         stream.set_publisher_clock(9, MediaTime::from_90khz(1200), MediaTime::from_90khz(100), Some((sr, at)));
