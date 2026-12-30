@@ -1092,13 +1092,19 @@ fn ensure_stream_tx(session: &mut Session) {
     }
     // Pion RTPSender.GetParameters shares video extension negotiation
     // across senders. Do not start waiting for playout ACKs with no ID.
-    let playout = session.medias.iter().any(|m| {
-        m.kind().is_video()
-            && !m.disabled()
-            && m.remote_extmap().id_of(Extension::PlayoutDelay).is_some()
-    });
+    let mut ids = session.medias.iter()
+        .filter(|m| m.kind().is_video() && !m.disabled())
+        .filter_map(|m| m.remote_extmap().id_of(Extension::PlayoutDelay));
+    let shared = ids.next().filter(|id| ids.all(|other| other == *id));
+    let mut enabled = std::collections::HashSet::new();
+    for media in &mut session.medias {
+        media.share_playout_id(shared);
+        if media.send_extmap().id_of(Extension::PlayoutDelay).is_some() {
+            enabled.insert(media.mid());
+        }
+    }
     for stream in session.streams.streams_tx() {
-        stream.playout_negotiated = playout;
+        stream.playout_negotiated = enabled.contains(&stream.mid());
     }
 }
 
@@ -2030,6 +2036,33 @@ mod test {
             let streams = server.session.streams.streams_tx();
             let enabled: Vec<_> = streams.map(|s| s.playout_negotiated).collect();
             assert_eq!(enabled, vec![count > 0; 2]);
+            let mut header = crate::rtp_::RtpHeader::default();
+            header.ext_vals.play_delay_min = Some(crate::rtp_::MediaTime::from_millis(30));
+            header.ext_vals.play_delay_max = Some(crate::rtp_::MediaTime::from_millis(90));
+            for (index, media) in server.session.medias.iter().enumerate() {
+                let mut wire = [0; 128];
+                let len = header.write_to(&mut wire, media.send_extmap());
+                assert_eq!(
+                    wire[..len].windows(4).any(|w| w == [0x62, 0, 48, 9]),
+                    count > 0,
+                    "offered={count} index={index} wire={:x?}", &wire[..len]
+                );
+                assert_eq!(
+                    media.remote_extmap().id_of(Extension::PlayoutDelay).is_some(),
+                    index < count
+                );
+            }
+            if count == 1 {
+                let media = &mut server.session.medias[1];
+                media.share_playout_id(None);
+                assert!(media.send_extmap().id_of(Extension::PlayoutDelay).is_none());
+                let mut exts = crate::rtp_::ExtensionMap::empty();
+                exts.set(6, Extension::AbsoluteSendTime);
+                media.set_remote_extmap(exts);
+                media.share_playout_id(Some(6));
+                assert_eq!(media.send_extmap().lookup(6), Some(&Extension::AbsoluteSendTime));
+                assert!(media.send_extmap().id_of(Extension::PlayoutDelay).is_none());
+            }
         }
     }
 

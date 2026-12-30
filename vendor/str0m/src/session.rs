@@ -2478,7 +2478,7 @@ impl Session {
         let twcc_seq = self.twcc;
 
         let params = &self.codec_config;
-        let exts = media.remote_extmap();
+        let exts = media.send_extmap();
         stream.retained_opus_nack = media.retained_opus_nack;
         stream.send_abs_time = self.send_abs_time;
         stream.interceptor_twcc = self.interceptor_twcc;

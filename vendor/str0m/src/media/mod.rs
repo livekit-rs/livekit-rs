@@ -124,6 +124,7 @@ pub struct Media {
     ///
     /// These are 1-indexed to be exactly like in the SDP.
     remote_exts: ExtensionMap,
+    send_exts: Option<Box<ExtensionMap>>,
 
     /// [`true`] if this media was created by the remote peer, [`false`] if it was created by us.
     remote_created: bool,
@@ -782,6 +783,29 @@ impl Media {
 
     pub(crate) fn set_remote_extmap(&mut self, exts: ExtensionMap) {
         self.remote_exts = exts;
+        self.send_exts = None;
+    }
+
+    pub(crate) fn send_extmap(&self) -> &ExtensionMap {
+        self.send_exts.as_deref().unwrap_or(&self.remote_exts)
+    }
+
+    // Keep the SDP answer and incoming RTP interpretation specific to this MID.
+    pub(crate) fn share_playout_id(&mut self, id: Option<u8>) {
+        use crate::rtp_::Extension;
+        self.send_exts = None;
+        let Some(id) = id else { return };
+        if !self.kind().is_video()
+            || self.disabled()
+            || !self.direction().is_sending()
+            || self.remote_exts.id_of(Extension::PlayoutDelay).is_some()
+            || self.remote_exts.lookup(id).is_some()
+        {
+            return;
+        }
+        let mut exts = self.remote_exts.clone();
+        exts.set(id, Extension::PlayoutDelay);
+        self.send_exts = Some(Box::new(exts));
     }
 
     /// The remote PT (payload types) configured for this Media.
@@ -865,6 +889,7 @@ impl Default for Media {
             video_feedback: vec![],
             stopped: false,
             remote_exts: ExtensionMap::empty(),
+            send_exts: None,
             remote_created: false,
             dir: Direction::SendRecv,
             simulcast: None,
