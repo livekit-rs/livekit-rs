@@ -52,6 +52,7 @@ struct Assigned {
 }
 #[derive(Clone)]
 struct Owned {
+    position: usize,
     key: RoomKey,
     room_sid: RoomSid,
     dispatch: String,
@@ -86,9 +87,9 @@ pub(super) struct Bridge {
     discoveries: JoinSet<()>,
     discovered_tx: mpsc::Sender<Launch>,
     discovered: mpsc::Receiver<Launch>,
-    commits: JoinSet<(String, Assigned, bool)>,
+    commits: JoinSet<(String, Assigned, Option<usize>)>,
     cleanup: JoinSet<()>,
-    cleanup_queue: VecDeque<(String, Owned, bool)>,
+    cleanup_queue: VecDeque<(Vec<(String, Owned)>, bool)>,
     owned: HashMap<String, Owned>,
     deleted: HashSet<(RoomSid, String)>,
     closed: HashSet<RoomSid>,
@@ -167,13 +168,16 @@ impl Bridge {
             }
             self.release_completed_dispatches();
             while self.cleanup.len() < 50 {
-                let Some((id, owned, agent_left)) = self.cleanup_queue.pop_front() else {
+                let Some((jobs, agent_left)) = self.cleanup_queue.pop_front() else {
                     break;
                 };
                 let manager = self.manager.clone();
                 let registry = self.registry.clone();
-                self.cleanup
-                    .spawn(cleanup_job(manager, registry, id, owned, agent_left));
+                self.cleanup.spawn(async move {
+                    for (id, owned) in jobs {
+                        cleanup_job(manager.clone(), registry.clone(), id, owned, agent_left).await;
+                    }
+                });
             }
             tokio::select! {
              _=self.shutdown.changed()=>{break;},
@@ -191,7 +195,7 @@ impl Bridge {
              }},
              done=self.commits.join_next_with_id(),if !self.commits.is_empty()=>{match done {
                 Some(Ok((task,(id,assigned,stored))))=>{self.commit_jobs.remove(&task);self.committing.remove(&id);self.pending.remove(&id);self.committed(assigned,stored);self.ended_before_assignment.remove(&id);},
-                Some(Err(error))=>{if let Some(id)=self.commit_jobs.remove(&error.id()){self.pending.remove(&id);if let Some(assigned)=self.committing.remove(&id){self.committed(assigned,false);}self.ended_before_assignment.remove(&id);}tracing::error!(%error,"agent job state commit task failed");},
+                Some(Err(error))=>{if let Some(id)=self.commit_jobs.remove(&error.id()){self.pending.remove(&id);if let Some(assigned)=self.committing.remove(&id){self.committed(assigned,None);}self.ended_before_assignment.remove(&id);}tracing::error!(%error,"agent job state commit task failed");},
                 None=>{},
              }},
              _=self.cleanup.join_next(),if !self.cleanup.is_empty()=>{},
@@ -422,24 +426,24 @@ impl Bridge {
             // Accepted launches still belong to a draining dispatch. The room
             // rejects stale generations and keeps draining jobs out of listings.
             let stored = match manager
-                .commit_agent_job(
+                .commit_agent_job_position(
                     &assigned.context.key,
                     assigned.context.room_sid.clone(),
                     to_record(&assigned.job),
                 )
                 .await
             {
-                Ok(()) => true,
+                Ok(position) => Some(position),
                 Err(error) => {
                     tracing::warn!(job_id=%assigned.job.id,%error,"agent job running state commit failed");
-                    false
+                    None
                 }
             };
             (assigned.job.id.clone(), assigned, stored)
         });
         self.commit_jobs.insert(task.id(), id);
     }
-    fn committed(&mut self, assigned: Assigned, stored: bool) {
+    fn committed(&mut self, assigned: Assigned, stored: Option<usize>) {
         let left = self.left_during_commit.remove(&assigned.job.id);
         let state = assigned.job.state.as_ref().expect("genuine assign state");
         let running = state.status == 1
@@ -453,6 +457,7 @@ impl Bridge {
             return;
         }
         let owned = Owned {
+            position: stored.unwrap_or(usize::MAX),
             key: assigned.context.key.clone(),
             room_sid: assigned.context.room_sid.clone(),
             dispatch: assigned.job.dispatch_id.clone(),
@@ -461,10 +466,11 @@ impl Bridge {
             identity: state.participant_identity.clone(),
         };
         if left {
-            self.cleanup_queue.push_back((assigned.job.id, owned, true));
+            self.cleanup_queue
+                .push_back((vec![(assigned.job.id, owned)], true));
             return;
         }
-        if !stored || self.cancelled(&assigned.context) {
+        if stored.is_none() || self.cancelled(&assigned.context) {
             // Go DeleteAgentDispatch waits the accepted LaunchJob, including
             // namespace discovery, before terminating its genuine late jobs.
             self.terminate_after_launch.insert(assigned.job.id.clone());
@@ -475,7 +481,7 @@ impl Bridge {
         self.terminate_after_launch.remove(id);
         if let Some(owned) = self.owned.remove(id) {
             self.cleanup_queue
-                .push_back((id.to_owned(), owned, agent_left));
+                .push_back((vec![(id.to_owned(), owned)], agent_left));
         }
     }
     fn dispatch_launch_pending(&self, sid: &RoomSid, dispatch: &str) -> bool {
@@ -511,8 +517,21 @@ impl Bridge {
             })
             .cloned()
             .collect::<Vec<_>>();
+        // Go DeleteAgentDispatch runs one loop per dispatch. A slow worker
+        // holds up later jobs in that dispatch only, including the leave grace.
+        let mut batches = HashMap::<_, Vec<_>>::new();
         for id in ready {
-            self.terminate_owned(&id, false);
+            self.terminate_after_launch.remove(&id);
+            if let Some(owned) = self.owned.remove(&id) {
+                batches
+                    .entry((owned.room_sid.clone(), owned.dispatch.clone()))
+                    .or_default()
+                    .push((id, owned));
+            }
+        }
+        for mut jobs in batches.into_values() {
+            jobs.sort_by_key(|(_, owned)| owned.position);
+            self.cleanup_queue.push_back((jobs, false));
         }
     }
     fn reap_tombstones(&mut self) {

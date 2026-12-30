@@ -555,6 +555,18 @@ impl RoomManager {
         room_sid: RoomSid,
         job: crate::api::AgentJobRecord,
     ) -> Result<(), ApiError> {
+        self.commit_agent_job_position(key, room_sid, job)
+            .await
+            .map(|_| ())
+    }
+
+    /// Return the room's append order, independent of commit task wakeup order.
+    pub async fn commit_agent_job_position(
+        &self,
+        key: &RoomKey,
+        room_sid: RoomSid,
+        job: crate::api::AgentJobRecord,
+    ) -> Result<usize, ApiError> {
         let inbox = self
             .inbox(key)
             .ok_or_else(|| ApiError::NotFound(ROOM_NOT_FOUND.into()))?;

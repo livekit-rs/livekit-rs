@@ -115,7 +115,7 @@ pub(crate) enum ApiCall {
     CommitAgentJob {
         room_sid: RoomSid,
         job: Box<crate::api::AgentJobRecord>,
-        reply: oneshot::Sender<Result<(), ApiError>>,
+        reply: oneshot::Sender<Result<usize, ApiError>>,
     },
     DeleteAgentDispatch(
         String,
@@ -1163,8 +1163,8 @@ impl RoomTask {
             } => {
                 let result = if self.room.is_closed() || self.room.info().sid != room_sid {
                     Err(ApiError::NotFound("room generation changed".into()))
-                } else if self.record_committed_job(*job) {
-                    Ok(())
+                } else if let Some(position) = self.record_committed_job(*job) {
+                    Ok(position)
                 } else {
                     Err(ApiError::NotFound("dispatch ID not found".into()))
                 };
@@ -1322,22 +1322,21 @@ impl RoomTask {
     /// Append a committed job to its dispatch, whether the dispatch is still live or
     /// parked in the drain after a delete-with-in-flight-launch. Returns `false` only
     /// when no such dispatch exists (the caller maps that to `NotFound`).
-    fn record_committed_job(&mut self, job: AgentJobRecord) -> bool {
-        let Some(dispatch) = self
+    fn record_committed_job(&mut self, job: AgentJobRecord) -> Option<usize> {
+        let dispatch = self
             .agent_dispatches
             .get_mut(&job.dispatch_id)
-            .or_else(|| self.agent_draining.get_mut(&job.dispatch_id))
-        else {
-            return false;
-        };
-        if !dispatch.jobs.iter().any(|old| old.id == job.id) {
-            if !job.state.participant_identity.is_empty() {
-                self.agent_jobs_by_identity
-                    .insert(job.state.participant_identity.clone(), job.id.clone());
-            }
-            dispatch.jobs.push(job);
+            .or_else(|| self.agent_draining.get_mut(&job.dispatch_id))?;
+        if let Some(position) = dispatch.jobs.iter().position(|old| old.id == job.id) {
+            return Some(position);
         }
-        true
+        if !job.state.participant_identity.is_empty() {
+            self.agent_jobs_by_identity
+                .insert(job.state.participant_identity.clone(), job.id.clone());
+        }
+        let position = dispatch.jobs.len();
+        dispatch.jobs.push(job);
+        Some(position)
     }
 
     fn new_dispatch_record(&self, options: AgentDispatchOptions) -> AgentDispatchRecord {

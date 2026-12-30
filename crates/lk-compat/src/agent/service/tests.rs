@@ -1209,3 +1209,95 @@ async fn delete_during_in_flight_launch_terminates_late_job_and_drains() {
     manager.close_all().await;
     net.shutdown();
 }
+
+#[tokio::test]
+async fn delete_dispatch_waits_for_each_namespace_in_room_commit_order() {
+    let (manager, net, service, mut first) = fixture().await;
+    let mut registration = Registration::from_request(
+        "AW_second".into(),
+        1,
+        &pb::RegisterWorkerRequest {
+            agent_name: "fixture-agent".into(),
+            namespace: Some("second".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    registration.api_key = "worker-unit-key".into();
+    let (tx, mut second) = mpsc::channel(2);
+    service.registry.register(registration, tx).unwrap();
+    let key = RoomKey::new(ProjectId::local(), "agent-order");
+    manager
+        .create_room(key.clone(), Default::default())
+        .await
+        .unwrap();
+    manager
+        .create_agent_dispatch(
+            &key,
+            AgentDispatchOptions {
+                id: "AD_order".into(),
+                agent_name: "fixture-agent".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for (worker, rx, count) in [("AW_fixture", &mut first, 1), ("AW_second", &mut second, 2)] {
+        let offer = receive(rx).await;
+        let Some(pb::server_message::Message::Availability(a)) = offer.message.message else {
+            panic!("expected offer")
+        };
+        offer.written.send(Ok(())).unwrap();
+        service
+            .registry
+            .availability(
+                worker,
+                pb::AvailabilityResponse {
+                    job_id: a.job.unwrap().id,
+                    available: true,
+                    participant_identity: worker.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        receive(rx).await.written.send(Ok(())).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager
+                .list_agent_dispatches(&key, Some("AD_order"))
+                .await
+                .unwrap()[0]
+                .jobs
+                .len()
+                != count
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    manager
+        .delete_agent_dispatch(&key, "AD_order")
+        .await
+        .unwrap();
+    let termination = receive(&mut first).await;
+    assert!(matches!(
+        termination.message.message,
+        Some(pb::server_message::Message::Termination(_))
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), second.recv())
+            .await
+            .is_err()
+    );
+    termination.written.send(Ok(())).unwrap();
+    let next = receive(&mut second).await;
+    assert!(matches!(
+        next.message.message,
+        Some(pb::server_message::Message::Termination(_))
+    ));
+    next.written.send(Ok(())).unwrap();
+    service.shutdown().await;
+    manager.close_all().await;
+    net.shutdown();
+}
