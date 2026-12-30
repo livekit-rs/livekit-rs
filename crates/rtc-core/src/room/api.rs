@@ -485,10 +485,7 @@ impl Room {
             } else if kind != DataKind::Reliable {
                 p.is_active()
             } else if !p.can_write_reliable && !p.joining_replay_in_progress {
-                if payload.len() <= 100_000_usize.saturating_sub(p.joining_reliable_bytes) {
-                    p.joining_reliable_bytes += payload.len();
-                    p.joining_reliable.push_back(payload);
-                }
+                p.hold_server_message(payload.into());
                 false
             } else {
                 p.is_active()

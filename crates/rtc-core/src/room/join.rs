@@ -189,6 +189,8 @@ impl Room {
             joining_reliable: VecDeque::new(),
             joining_first_sequences: HashMap::new(),
             joining_reliable_bytes: 0,
+            joining_reliable_dropped: 0,
+            joining_unsequenced_replay_count: 0,
             can_write_reliable: false,
             joining_replay_in_progress: false,
             ever_active: false,

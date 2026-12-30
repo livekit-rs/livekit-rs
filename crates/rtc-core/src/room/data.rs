@@ -61,6 +61,19 @@ impl ReliableCache {
     }
 }
 
+impl Participant {
+    pub(super) fn hold_server_message(&mut self, payload: std::borrow::Cow<'_, [u8]>) {
+        // Count encoded bytes, including the envelope. Reject the whole
+        // message on overflow and report drops once the replay finishes.
+        if payload.len() > 100_000_usize.saturating_sub(self.joining_reliable_bytes) {
+            self.joining_reliable_dropped = self.joining_reliable_dropped.saturating_add(1);
+            return;
+        }
+        self.joining_reliable_bytes += payload.len();
+        self.joining_reliable.push_back(payload.into_owned());
+    }
+}
+
 impl Room {
     #[cfg(test)]
     pub(super) fn data_received(
@@ -238,13 +251,8 @@ impl Room {
                     if sender.is_some() {
                         continue;
                     }
-                    // Source counts the original encoded message bytes, including
-                    // its protobuf envelope. Reaching the inclusive limit is legal.
                     let data = payload.as_ref().expect("remaining owned payload");
-                    if data.len() <= 100_000_usize.saturating_sub(p.joining_reliable_bytes) {
-                        p.joining_reliable_bytes += data.len();
-                        p.joining_reliable.push_back(data.clone());
-                    }
+                    p.hold_server_message(data.as_slice().into());
                     continue;
                 }
                 if !p.is_active() {
@@ -314,6 +322,7 @@ impl Room {
                     }
                 }
             }
+            p.joining_unsequenced_replay_count = p.joining_reliable.len();
             replay.append(&mut p.joining_reliable);
             replay
         };
@@ -343,6 +352,16 @@ impl Room {
         };
         if p.primary != transport || p.is_disconnected() || !p.joining_replay_in_progress {
             return;
+        }
+        let dropped = std::mem::take(&mut p.joining_reliable_dropped);
+        let replayed = std::mem::take(&mut p.joining_unsequenced_replay_count);
+        if dropped != 0 {
+            tracing::warn!(
+                participant = %sid.0,
+                numDropped = dropped,
+                numReplayed = replayed,
+                "dropped unsequenced reliable data messages while joining"
+            );
         }
         p.joining_replay_in_progress = false;
         p.can_write_reliable = true;

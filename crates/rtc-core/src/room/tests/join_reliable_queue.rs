@@ -467,6 +467,8 @@ fn the_server_hold_respects_the_inclusive_byte_cap() {
         "reaching the inclusive limit is legal on both pins"
     );
     room.api_send_data(DataKind::Reliable, vec![b'b'], &[], &[]);
+    room.admit_api_data_write(1, sub.clone(), DataKind::Reliable, vec![1], Some(primary));
+    assert_eq!(room.participants[&sub].joining_reliable_dropped, 2);
     assert_eq!(
         queue_state(&room, &sub),
         (1, 100_000),
@@ -485,6 +487,8 @@ fn the_server_hold_respects_the_inclusive_byte_cap() {
         vec![vec![b'a'; 100_000]],
         "and only the admitted hold is owed at the fence"
     );
+    assert_eq!(room.participants[&sub].joining_reliable_dropped, 0);
+    assert_eq!(room.participants[&sub].joining_unsequenced_replay_count, 0);
 }
 
 /// Inverting the clause is not the same as deleting the unsequenced arm, and only the absence of a
