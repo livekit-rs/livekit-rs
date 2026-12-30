@@ -547,6 +547,40 @@ impl ExtensionMap {
         }
     }
 
+    /// Size of a locally serialized extension block before BUNDLE binding.
+    /// Walk the contiguous entries from write_packet, without running custom
+    /// serializers twice. A high binding ID alone may force two-byte headers.
+    pub(crate) fn unbound_block_len(&self, block: &[u8], ev: &ExtensionValues) -> usize {
+        if block.is_empty() {
+            return 0;
+        }
+        let wide = ExtensionsForm::parse([block[0], block[1]]) == Some(ExtensionsForm::TwoByte);
+        let mut entries = &block[4..];
+        let (mut size, mut count, mut needs_wide) = (0usize, 0, false);
+        while let Some(&tag) = entries.first() {
+            if tag == 0 {
+                break; // trailing word alignment
+            }
+            let (id, len) = if wide {
+                (tag, entries[1] as usize)
+            } else {
+                (tag >> 4, usize::from(tag & 15) + 1)
+            };
+            entries = &entries[1 + usize::from(wide) + len..];
+            let Some(ext) = self.lookup(id) else { continue };
+            if matches!(ext, Extension::RtpMid | Extension::RtpStreamId | Extension::RepairedRtpStreamId) {
+                continue;
+            }
+            count += 1;
+            size += len;
+            needs_wide |= wide && (id > MAX_ID_ONE_BYTE_FORM || len > 16 || ext.requires_two_byte_form(ev));
+        }
+        if count == 0 {
+            return 0;
+        }
+        4 + (size + count * (1 + usize::from(needs_wide))).next_multiple_of(4)
+    }
+
     /// Serialize each extension once. If only the negotiated ID range
     /// required two-byte headers, compact packets that omitted those IDs.
     pub(crate) fn write_packet(&self, buf: &mut [u8], ev: &ExtensionValues) -> (ExtensionsForm, usize) {

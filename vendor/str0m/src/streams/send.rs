@@ -1460,8 +1460,17 @@ impl StreamTx {
         // a media packet, and header plus payload including the RTX sequence prefix for the retransmission that
         // was written. Padding and probe packets never touch it.
         if !retired && !is_padding && !is_probe && probe_original.is_none() {
-            let sent = header_len + body_len;
             if let Some(budget) = &mut self.rtx_budget {
+                // DownTrack charges MarshalSize before the transport adds
+                // BUNDLE identifiers. Keep wire receipts and SR octets intact.
+                let ev = &header.ext_vals;
+                let charged = if ev.mid.is_some() || ev.rid.is_some() || ev.rid_repair.is_some() {
+                    let base = 12 + 4 * header.csrc_count;
+                    base + exts.unbound_block_len(&buf[base..header_len], ev)
+                } else {
+                    header_len
+                };
+                let sent = charged + body_len;
                 match kind {
                     // Go writeBlankFrameRTP updates RTP statistics but bypasses
                     // the media credit in DownTrack.WriteRTP.
@@ -3965,6 +3974,36 @@ mod test {
         let head = receipt.header.header_len;
         assert!(buf.len() > head + 2, "an RTX packet is a header plus the OSN");
         Some(u16::from_be_bytes([buf[head], buf[head + 1]]))
+    }
+
+    #[test]
+    fn rtx_budget_excludes_bundle_binding_but_charges_timing_and_osn() {
+        let now = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        for (mid_id, timing) in [(4, false), (4, true), (16, true)] {
+            let mut exts = ExtensionMap::empty();
+            exts.set(mid_id, Extension::RtpMid);
+            if timing {
+                exts.set(3, Extension::TransportSequenceNumber);
+            }
+            let mut stream = nacked_stream(now, None);
+            // 12 RTP + 8 padded TWCC block + 2 OSN + 1000 payload.
+            // One remaining byte permits the final packet of the batch.
+            let cost = if timing { 1022 } else { 1014 };
+            stream.set_rtx_budget(0.5, 2 * cost + 1);
+            let mut buf = vec![];
+            let mut twcc = 0;
+            for seq in [9, 8, 7] {
+                assert_eq!(
+                    next_repair(&mut stream, now, &exts, codecs.params(), &mut twcc, &mut buf),
+                    Some(seq)
+                );
+                let header = RtpHeader::parse(&buf, &exts).unwrap();
+                assert_eq!(header.ext_vals.mid, Some(Mid::from("vid")));
+                assert_eq!(header.ext_vals.transport_cc.is_some(), timing);
+            }
+            assert_eq!(stream.rtx_budget.unwrap().tokens, 1.0 - cost as f64);
+        }
     }
 
     /// Go serves a budgeted batch newest first and stops at the packet the bucket cannot pay
