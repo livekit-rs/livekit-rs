@@ -17,9 +17,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, RawQuery, State};
+use axum::extract::{ConnectInfo, FromRequestParts, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -46,26 +45,20 @@ pub fn routes(state: AppState) -> Router {
         .with_state(state)
 }
 
-type Ws = Result<WebSocketUpgrade, WebSocketUpgradeRejection>;
-
 async fn rtc_v0(
     State(state): State<AppState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-    ws: Ws,
+    request: axum::extract::Request,
 ) -> Response {
-    connect(state, remote, headers, query, ws, false).await
+    connect(state, remote, request.into_parts().0, false).await
 }
 
 async fn rtc_v1(
     State(state): State<AppState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-    ws: Ws,
+    request: axum::extract::Request,
 ) -> Response {
-    connect(state, remote, headers, query, ws, true).await
+    connect(state, remote, request.into_parts().0, true).await
 }
 
 async fn validate_v0(
@@ -86,50 +79,87 @@ async fn validate_v1(
     with_cors(validate(state, remote, headers, query, true).await)
 }
 
-/// gorilla/websocket `IsWebSocketUpgrade`: both header token lists contain
-/// the value (comma separated, trimmed, ASCII case-insensitive).
-fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
-    let contains = |name: header::HeaderName, value: &str| {
-        headers.get_all(name).iter().any(|v| {
-            v.to_str().is_ok_and(|v| {
-                v.split(',')
-                    .any(|t| t.trim_matches([' ', '\t']).eq_ignore_ascii_case(value))
-            })
-        })
-    };
-    contains(header::CONNECTION, "upgrade") && contains(header::UPGRADE, "websocket")
+// Gorilla's tokenListContainsValue stops on a malformed token in one header
+// line, but still examines later lines with the same name.
+fn has_token(headers: &HeaderMap, name: header::HeaderName, expected: &[u8]) -> bool {
+    headers.get_all(name).iter().any(|line| {
+        for token in line.as_bytes().split(|&b| b == b',') {
+            let token = token.trim_ascii();
+            if token.eq_ignore_ascii_case(expected) {
+                return true;
+            }
+            if token.is_empty()
+                || !token
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+            {
+                break;
+            }
+        }
+        false
+    })
 }
 
-fn validate_upgrade(headers: &HeaderMap, ws: Ws) -> Result<WebSocketUpgrade, Response> {
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    has_token(headers, header::CONNECTION, b"upgrade")
+        && has_token(headers, header::UPGRADE, b"websocket")
+}
+
+async fn validate_upgrade(
+    mut parts: axum::http::request::Parts,
+) -> Result<WebSocketUpgrade, Response> {
     use base64::{Engine as _, engine::general_purpose as b64};
     const KEY: b64::GeneralPurpose = b64::GeneralPurpose::new(
         &base64::alphabet::STANDARD,
         b64::PAD.with_decode_allow_trailing_bits(true),
     );
-    let bad_handshake = |reason: &str| {
+    let reject = |status: StatusCode, reason: &str| {
         (
-            StatusCode::BAD_REQUEST,
+            status,
             [
                 (header::SEC_WEBSOCKET_VERSION, "13"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
-            format!("Bad Request\nwebsocket: {reason}"),
+            format!(
+                "{}\nwebsocket: {reason}",
+                status.canonical_reason().unwrap()
+            ),
         )
             .into_response()
     };
-    if !headers.get(header::SEC_WEBSOCKET_VERSION).is_some_and(|v| v == "13") {
-        return Err(bad_handshake(
+    if parts.method != axum::http::Method::GET {
+        return Err(reject(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "the client is not using the websocket protocol: request method is not GET",
+        ));
+    }
+    let headers = &mut parts.headers;
+    if !has_token(headers, header::SEC_WEBSOCKET_VERSION, b"13") {
+        return Err(reject(
+            StatusCode::BAD_REQUEST,
             "unsupported version: 13 not found in 'Sec-Websocket-Version' header",
         ));
     }
-    if !headers.get(header::SEC_WEBSOCKET_KEY).is_some_and(|v| {
-        v.len() == 24 && KEY.decode_slice(v.as_bytes(), &mut [0; 16]) == Ok(16)
-    }) {
-        return Err(bad_handshake(
+    if !headers
+        .get(header::SEC_WEBSOCKET_KEY)
+        .is_some_and(|v| v.len() == 24 && KEY.decode_slice(v.as_bytes(), &mut [0; 16]) == Ok(16))
+    {
+        return Err(reject(
+            StatusCode::BAD_REQUEST,
             "not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 encoded value of 16-byte in length",
         ));
     }
-    ws.map_err(|_| StatusCode::NOT_FOUND.into_response())
+    // Axum reads only the first value and requires an exact Upgrade and
+    // version. Pass it the selected tokens only after checking the originals.
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(
+        header::SEC_WEBSOCKET_VERSION,
+        HeaderValue::from_static("13"),
+    );
+    WebSocketUpgrade::from_request_parts(&mut parts, &())
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND.into_response())
 }
 
 fn with_cors(mut resp: Response) -> Response {
@@ -343,20 +373,18 @@ fn join_latency_bounds_client_protocol_labels() {
 async fn connect(
     state: AppState,
     remote: SocketAddr,
-    headers: HeaderMap,
-    query: Option<String>,
-    ws: Ws,
+    parts: axum::http::request::Parts,
     v1: bool,
 ) -> Response {
     let started_at = std::time::Instant::now();
     let received_ms = rtc_core::util::unix_ms();
     // rtcservice.go serve: non-WebSocket requests get a bare 404 before any
     // token or join parameter is inspected.
-    if !is_websocket_upgrade(&headers) {
+    if !is_websocket_upgrade(&parts.headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let query = crate::auth::first_query_values(query.as_deref().unwrap_or_default());
-    let (mut params, wire) = match prepare(&state, remote, &headers, &query, v1, false).await {
+    let query = crate::auth::first_query_values(parts.uri.query().unwrap_or_default());
+    let (mut params, wire) = match prepare(&state, remote, &parts.headers, &query, v1, false).await {
         Ok(p) => p,
         Err(r) => {
             state
@@ -410,7 +438,7 @@ async fn connect(
 
     // Gorilla performs its handshake only after the owner returns a response.
     // Axum checks for a key header but does not validate the decoded nonce.
-    let ws = match validate_upgrade(&headers, ws) {
+    let ws = match validate_upgrade(parts).await {
         Ok(ws) => ws,
         Err(response) => {
             state.manager.record_signal_upgrade_failed();
@@ -608,7 +636,11 @@ mod signal_http_integration_tests {
         for (version, key, reason) in [
             ("12", "dGhlIHNhbXBsZSBub25jZQ==", "unsupported version"),
             ("13", "YWJj", "not a websocket handshake"),
-            ("13", "AAAAAAAAAAAAAAAAAAAAAAAA", "not a websocket handshake"),
+            (
+                "13",
+                "AAAAAAAAAAAAAAAAAAAAAAAA",
+                "not a websocket handshake",
+            ),
         ] {
             let request = Request::get("/rtc")
                 .extension(remote_addr())
@@ -619,14 +651,34 @@ mod signal_http_integration_tests {
                 .header("sec-websocket-key", key)
                 .body(Body::empty())
                 .unwrap();
-            let response = crate::http::router(state.clone()).oneshot(request).await.unwrap();
+            let response = crate::http::router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(response.headers()["sec-websocket-version"], "13");
             let body = to_bytes(response.into_body(), 512).await.unwrap();
             assert!(body.starts_with(format!("Bad Request\nwebsocket: {reason}").as_bytes()));
         }
+        for (connection, expected) in [
+            (", Upgrade", StatusCode::NOT_FOUND),
+            ("Upgrade", StatusCode::METHOD_NOT_ALLOWED),
+        ] {
+            let request = Request::post("/rtc")
+                .extension(remote_addr())
+                .header("authorization", format!("Bearer {token}"))
+                .header("connection", connection)
+                .header("upgrade", "websocket")
+                .body(Body::empty())
+                .unwrap();
+            let response = crate::http::router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
         let stats = state.manager.node_stats();
-        assert_eq!(stats.participant_signal_upgrade_failed, 3);
+        assert_eq!(stats.participant_signal_upgrade_failed, 4);
         assert_eq!(stats.participant_signal_write_initial_response_failed, 0);
         assert_eq!(stats.participant_signal_failed, 0);
         assert_eq!(stats.lifecycle.participant_signal_connected, 0);

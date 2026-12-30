@@ -3,9 +3,9 @@ use super::*;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn upgrade(address: SocketAddr, token: &str) -> tokio::net::TcpStream {
+async fn upgrade(address: SocketAddr, token: &str, headers: &str) -> tokio::net::TcpStream {
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    stream.write_all(format!("GET /rtc?protocol=17&access_token={token} HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).await.unwrap();
+    stream.write_all(format!("GET /rtc?protocol=17&access_token={token} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes()).await.unwrap();
     let mut header = Vec::new();
     while !header.ends_with(b"\r\n\r\n") {
         assert!(header.len() < 16384);
@@ -90,8 +90,12 @@ async fn actual_zero_attempt_public_ws_is_binary_empty_then_normal_close_without
     let token=crate::auth::jwt::tests::make_token(r#"{"alg":"HS256"}"#,&serde_json::json!({"iss":"devkey","sub":"zero-attempt","exp":99999999999_u64,"video":{"roomJoin":true,"room":"zero-attempt"}}).to_string(),"secret");
     // Repeat the entire public request: a previous empty-start path cannot
     // panic the HTTP service or retain a session/owner between connections.
-    for _ in 0..2 {
-        let mut stream = tokio::time::timeout(Duration::from_secs(3), upgrade(address, &token))
+    for headers in [
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13",
+        "Connection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: other, WebSocket\r\nSec-WebSocket-Version: 12, 13",
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Version: 13",
+    ] {
+        let mut stream = tokio::time::timeout(Duration::from_secs(3), upgrade(address, &token, headers))
             .await
             .unwrap();
         assert_eq!(
