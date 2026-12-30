@@ -41,18 +41,28 @@ impl Playout {
         }
     }
 
-    pub(crate) fn extension(&mut self, seq: u16, now: Instant) -> Option<(u32, u32)> {
-        let delay = self.pending_delay()?;
-        if self.first_seq.is_none() {
-            self.first_seq = Some(seq);
-            self.sent_at = Some(now);
-        }
-        Some(delay)
+    #[cfg(test)]
+    fn extension(&mut self, seq: u16, now: Instant) -> Option<(u32, u32)> {
+        let delay = self.queue_extension(seq);
+        self.timestamp_queue(now);
+        delay
     }
 
-    pub(crate) fn pending_delay(&self) -> Option<(u32, u32)> {
+    // write_rtp has a media clock, not the pacer's monotonic clock. Use
+    // the same first timeout that timestamps the newly queued packets.
+    pub(crate) fn timestamp_queue(&mut self, now: Instant) {
+        if self.first_seq.is_some() && self.sent_at.is_none() {
+            self.sent_at = Some(now);
+        }
+    }
+
+    pub(crate) fn queue_extension(&mut self, seq: u16) -> Option<(u32, u32)> {
         if self.acked {
             return None;
+        }
+        if self.first_seq.is_none() {
+            self.first_seq = Some(seq);
+            self.sent_at = None;
         }
         // Go narrows currentDelay in createExtDataLocked before the RTP
         // extension clamps it. Keep the full value for subsequent jitter updates.
@@ -108,6 +118,8 @@ impl Playout {
     }
 
     pub(crate) fn report(&mut self, seq: u16, jitter: u32, now: Instant) {
+        // Feedback may arrive before the first timeout after a write.
+        self.timestamp_queue(now);
         if self
             .first_seq
             .is_some_and(|first| seq.wrapping_sub(first) < 0x8000)

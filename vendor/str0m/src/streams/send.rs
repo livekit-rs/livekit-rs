@@ -897,6 +897,15 @@ impl StreamTx {
             }
         }
         let seq_no = wire_seq;
+        // DownTrack.GetDelayExtension runs before pacer.Enqueue. A later
+        // report or subscription change cannot rewrite queued extensions.
+        if ext_vals.play_delay_min.is_some()
+            && let Some(playout) = &mut self.playout
+        {
+            let delay = playout.queue_extension(*seq_no as u16);
+            ext_vals.play_delay_min = delay.map(|(min, _)| MediaTime::from_millis(u64::from(min)));
+            ext_vals.play_delay_max = delay.map(|(_, max)| MediaTime::from_millis(u64::from(max)));
+        }
         let header = RtpHeader {
             csrc_count,
             has_padding: padding_only,
@@ -1137,7 +1146,7 @@ impl StreamTx {
         } else if let Some((next, repeated)) = self.poll_packet_resend(now, remote_rtx) {
             first_repair = !repeated;
             (next, false)
-        } else if let Some(next) = self.poll_packet_regular(now) {
+        } else if let Some(next) = self.poll_packet_regular() {
             // Dropped-slot padding uses the regular send queue for ordering.
             let padding = next.pkt.header.has_padding
                 || next
@@ -1679,25 +1688,11 @@ impl StreamTx {
         Some((next, repeated))
     }
 
-    fn stamp_playout(ext: &mut ExtensionValues, delay: Option<(u32, u32)>) {
-        ext.play_delay_min = delay.map(|(min, _)| MediaTime::from_millis(u64::from(min)));
-        ext.play_delay_max = delay.map(|(_, max)| MediaTime::from_millis(u64::from(max)));
-    }
-
-    fn poll_packet_regular(&mut self, now: Instant) -> Option<NextPacket<'_>> {
+    fn poll_packet_regular(&mut self) -> Option<NextPacket<'_>> {
         // exit via ? here is ok since that means there is nothing to send.
         // The packet remains in the head of the send queue until we
         // finish poll_packet, at which point we move it to the cache.
-        let retired = self.send_queue.front_is_retired();
         let pkt = self.send_queue.peek()?;
-
-        if !retired && pkt.header.ext_vals.play_delay_min.is_some()
-            && let Some(p) = &mut self.playout
-        {
-            let delay = p.extension(pkt.header.sequence_number, now);
-            Self::stamp_playout(&mut pkt.header.ext_vals, delay);
-        }
-
         let seq_no = pkt.seq_no;
 
         Some(NextPacket {
@@ -2369,6 +2364,9 @@ impl StreamTx {
             self.on_first_timeout(media, config);
         }
 
+        if let Some(playout) = &mut self.playout {
+            playout.timestamp_queue(now);
+        }
         self.send_queue.handle_timeout(now);
     }
 
@@ -2446,16 +2444,7 @@ impl StreamTx {
 
     /// Release the previous downtrack while preserving RTP sequence and SRTP state.
     pub fn retire_subscription(&mut self) {
-        // Go hands the pacer a header owned by the original DownTrack.
-        // Freeze its pending delay before replacing the logical sender.
-        let pending = self.playout.as_ref().map(|p| p.pending_delay());
-        for pkt in self.send_queue.retire_subscription() {
-            if let Some(delay) = pending
-                && pkt.header.ext_vals.play_delay_min.is_some()
-            {
-                Self::stamp_playout(&mut pkt.header.ext_vals, delay);
-            }
-        }
+        self.send_queue.retire_subscription();
         self.reset_receiver_report_source();
         self.flush_receiver_restart_history();
         self.clear_pending_padding();
@@ -4431,7 +4420,7 @@ mod test {
     }
 
     #[test]
-    fn retired_video_cannot_acknowledge_a_replacement_playout_delay() {
+    fn queued_video_keeps_playout_delay_across_feedback_and_subscription_reuse() {
         let now = Instant::now();
         let mut exts = ExtensionMap::empty();
         exts.set(2, Extension::PlayoutDelay);
@@ -4455,6 +4444,26 @@ mod test {
             stream.poll_packet(now, &exts, None, codecs.params(), &mut buf).unwrap();
             RtpHeader::parse(&buf, &exts).unwrap().ext_vals.play_delay_min
         };
+        stream.set_adaptive_playout((100, 500), false);
+        queue(&mut stream, 1, 100);
+        stream.playout.as_mut().unwrap().timestamp_queue(now);
+        assert_eq!(send(&mut stream), Some(MediaTime::from_millis(100)));
+        queue(&mut stream, 2, 100);
+        stream.playout.as_mut().unwrap().report(1, 1800, now + Duration::from_secs(1));
+        assert_eq!(send(&mut stream), Some(MediaTime::from_millis(100)));
+        queue(&mut stream, 3, 100);
+        assert_eq!(send(&mut stream), Some(MediaTime::from_millis(180)));
+
+        stream.set_adaptive_playout((100, 500), false);
+        queue(&mut stream, 4, 100);
+        assert_eq!(send(&mut stream), Some(MediaTime::from_millis(100)));
+        queue(&mut stream, 5, 100);
+        stream.playout.as_mut().unwrap().report(4, 900, now);
+        // Acknowledging packet 4 stops future writes, not the queued packet 5.
+        assert_eq!(send(&mut stream), Some(MediaTime::from_millis(100)));
+        queue(&mut stream, 6, 100);
+        assert_eq!(send(&mut stream), None);
+
         stream.set_adaptive_playout((100, 500), false);
         // An early jitter sample raised the old minimum before enqueue.
         stream.playout.as_mut().unwrap().report(6, 1800, now);

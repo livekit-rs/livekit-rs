@@ -42,11 +42,8 @@ impl SendQueue {
         self.before_fec != 0
     }
 
-    // Only the active suffix belongs to the departing subscription.
-    pub fn retire_subscription(&mut self) -> impl Iterator<Item = &mut RtpPacket> {
-        let first = self.retired;
+    pub fn retire_subscription(&mut self) {
         self.retired = self.queue.len();
-        self.queue.iter_mut().skip(first)
     }
 
     pub fn front_is_retired(&self) -> bool {
