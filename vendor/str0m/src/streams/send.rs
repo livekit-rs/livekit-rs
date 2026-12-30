@@ -1398,8 +1398,18 @@ impl StreamTx {
         }
         if kind == NextPacketKind::Regular {
             if seq_no >= self.last_sent_seq_no {
-                self.primary_boundary = (!retired && !is_padding)
-                    .then_some((header.payload_type, header.timestamp, header.marker));
+                // Go keeps the translated timestamp when a gap is filled
+                // with one byte of padding. It cannot start a stream or
+                // finish a frame, but a paused target can force the boundary.
+                self.primary_boundary = if retired {
+                    None
+                } else if !is_padding {
+                    Some((header.payload_type, header.timestamp, header.marker))
+                } else if header.has_padding && body_len == 1 {
+                    self.primary_boundary.map(|_| (header.payload_type, header.timestamp, false))
+                } else {
+                    None
+                };
                 self.last_sent_seq_no = seq_no;
             }
             // Wire sequence advances across reuse, but a late acknowledgement

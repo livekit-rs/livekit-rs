@@ -12775,6 +12775,7 @@ fn three_layer_srtp_quality_and_padding(
     let mut wire_padding = (0u64, 0u64);
     let mut last_primary = None;
     let mut media_after_padding = false;
+    let mut paused_probe_packets = 0;
     let mut lost_up_ssrc = None;
     let mut lost_down_ssrc = None;
     let mut lost_up = 0;
@@ -12878,6 +12879,12 @@ fn three_layer_srtp_quality_and_padding(
                 str0m::rtp::RtpWrite::new(96.into(), seq, 123_456, now, vec![0x10, 1, 0, 0])
                     .marker(false),
             );
+            // A dropped slot advances the RTP clock without ending the frame.
+            // Only a paused track can continue probing from this timestamp.
+            let dropped = stream.next_seq_no();
+            stream.write_rtp(str0m::rtp::RtpWrite::padding_only(
+                96.into(), dropped, 126_456, now,
+            ));
             engine.dirty.push(sub_tid);
         }
         if primary_padding && tick == 1720 {
@@ -13165,6 +13172,10 @@ fn three_layer_srtp_quality_and_padding(
                 let padding = bytes[0] & 0x20 != 0;
                 let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
                 let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                if padding && (1720..1750).contains(&tick) {
+                    paused_probe_packets += 1;
+                    assert_eq!(timestamp, 126_456);
+                }
                 if !padding && missing_primary.remove(&(ssrc, seq, timestamp, bytes.len())) {
                     recovered_primary += 1;
                 }
@@ -13588,6 +13599,7 @@ fn three_layer_srtp_quality_and_padding(
             recovered_primary, lost_down,
             "all dropped packets must return on the original primary stream"
         );
+        assert_eq!(paused_probe_packets, 4);
         assert!(media_after_padding, "primary video must resume after padding");
     }
     let actual_padding = engine.transports[&sub_tid].rtc.media_traffic_stats();
