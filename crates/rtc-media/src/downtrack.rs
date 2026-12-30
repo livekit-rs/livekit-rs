@@ -1841,30 +1841,40 @@ impl DownTrack {
             .filter(|origin| origin.freq == last.freq)
             .unwrap_or(last);
         let gap = at.saturating_duration_since(base.wallclock);
-        base.numer + (gap.as_nanos() * u128::from(base.freq.get()) / 1_000_000_000) as u64
+        let ticks = gap.as_nanos() * u128::from(base.freq.get()) / 1_000_000_000;
+        base.numer.wrapping_add(ticks as u64)
+    }
+
+    // An in-order packet can carry an earlier presentation timestamp. Compare
+    // relative to the last packet so a clock just below zero can cross it.
+    fn next_timestamp(&self, last: OutClock, at: Instant) -> u64 {
+        let expected = self.expected_timestamp(last, at);
+        if (expected.wrapping_sub(last.numer) as i64) > 0 {
+            expected
+        } else {
+            last.numer.wrapping_add(1)
+        }
     }
 
     /// Keep resync ahead of the last outgoing packet, including startup padding.
     pub(crate) fn out_time(&mut self, input: MediaTime, wallclock: Instant) -> MediaTime {
         let freq = input.frequency();
-        let in_numer = input.numer() as i64;
         // Audio shares Go's source-switch clock, but has no spatial selector
         // and does not emit a video StreamState resume notification.
         if self.resync && !self.is_video() {
-            self.resume_packet_clock(input, Some(in_numer as u32), wallclock);
+            self.resume_packet_clock(input, Some(input.numer() as u32), wallclock);
         }
         if self.resync {
             self.resync = false;
             self.ts_offset = match self.last_out {
                 Some(last) if last.freq == freq => {
-                    let expected = self.expected_timestamp(last, wallclock);
-                    expected.max(last.numer + 1) as i64 - in_numer
+                    self.next_timestamp(last, wallclock)
+                        .wrapping_sub(input.numer()) as i64
                 }
                 _ => self.ts_offset,
             };
         }
-        let out = (in_numer + self.ts_offset).max(0) as u64;
-        // Never go backwards (reordered frames keep their relative position).
+        let out = input.numer().wrapping_add_signed(self.ts_offset);
         self.last_out = Some(OutClock {
             numer: out,
             freq,
@@ -1937,11 +1947,11 @@ impl DownTrack {
         let base = if startup && self.is_video() {
             last.numer
         } else if startup {
-            last.numer + 1
+            last.numer.wrapping_add(1)
         } else {
-            self.expected_timestamp(last, wallclock).max(last.numer + 1)
+            self.next_timestamp(last, wallclock)
         };
-        let numer = base + ticks.max(1);
+        let numer = base.wrapping_add(ticks.max(1));
         self.last_out = Some(OutClock {
             numer,
             freq: last.freq,
@@ -3563,6 +3573,21 @@ mod tests {
         assert_eq!(offset(&d, 370_000), Some(360_000));
         d.media_started();
         assert_eq!(offset(&d, 180_000), Some(170_000));
+    }
+
+    #[test]
+    fn ordered_packets_with_reordered_frames_cross_zero_and_resume() {
+        let t = Instant::now();
+        let mut d = video(t);
+        let time = |v| MediaTime::new(v, Frequency::NINETY_KHZ);
+        d.commit_switch_clock(-1_000_000);
+        assert_eq!(d.out_time(time(1_000_500), t).numer(), 500);
+        d.media_started();
+        let reordered = d.out_original_packet_time(time(999_999), t, false);
+        assert_eq!(reordered.numer() as u32, u32::MAX);
+        let blank = d.synth_time(Duration::ZERO, t, false).unwrap();
+        assert_eq!(blank.numer(), 3500);
+        assert_eq!(d.out_time(time(2_000_000), t).numer(), 3501);
     }
 
     #[test]
