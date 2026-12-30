@@ -269,7 +269,7 @@ impl UpTrack {
         let reference = self.reference_report_layer(rid).clamp(0, 2) as usize;
         self.publisher_reports[reference] = None;
         self.one_dd.clear_layer_reports(layer);
-        self.stats[layer].clear_last_pli();
+        self.stats[layer].last_pli = None;
         self.seeders[layer] = KeyframeSeeder::default();
         self.observe_seed_frame(rid, false, now);
     }
