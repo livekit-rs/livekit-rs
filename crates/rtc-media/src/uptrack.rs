@@ -179,7 +179,6 @@ pub(crate) struct UpTrack {
     /// Down track slab indices subscribed to this track.
     pub subscribers: Vec<usize>,
     pub audio_level: Option<AudioLevel>,
-    last_audio_time: Option<MediaTime>,
     pub dynacast: Option<Dynacast>,
     pub scorer: Scorer,
     /// Ingress sequence and reception counters per RID.
@@ -323,7 +322,6 @@ impl UpTrack {
             svc_published: None,
             subscribers: Vec::new(),
             audio_level: None,
-            last_audio_time: None,
             dynacast: None,
             scorer: Scorer::started(&mime, now),
             ingress_packets: Vec::new(),
@@ -544,7 +542,6 @@ impl UpTrack {
         self.av1_packet_t0_time = None;
         // The authenticated native source identity resets only its own encoding
         // lazily; a restart on RID q must not discard h/f measured rates.
-        self.last_audio_time = None;
         if self.audio_level.is_some() {
             self.audio_level = Some(AudioLevel::new(audio));
         }
@@ -604,7 +601,6 @@ impl UpTrack {
             // The ingress counters and DD structures belong to the old RTP
             // receiver even when the publication SID and codec are unchanged.
             self.ingress_packets.clear();
-            self.last_audio_time = None;
             if let Some(level) = &mut self.audio_level {
                 level.reset_source();
             }
@@ -1177,21 +1173,12 @@ impl UpTrack {
         // RFC6464 extension was present and parsed. Missing extensions must not
         // establish or advance its RTP timestamp baseline.
         let Some(level) = audio_level else { return };
-        let duration_us = match self.last_audio_time {
-            Some(prev) if time.frequency() == prev.frequency() && time.numer() > prev.numer() => {
-                let ticks = time.numer() - prev.numer();
-                (ticks.saturating_mul(1_000_000) / time.denom().max(1) as u64).min(1_000_000)
-            }
-            // Reordered/duplicate: ignore (audiolevel.go).
-            Some(_) => return,
-            // Fixed ObserveWithRTPTimestamp initializes its highest timestamp
-            // to this first sample, so the first observed duration is zero.
-            // Do not invent a 20ms packet before any RTP delta was received.
-            None => 0,
-        };
-        self.last_audio_time = Some(time);
-        let level = level.unsigned_abs().min(127);
-        al.observe(level, duration_us, now);
+        al.observe_rtp(
+            level.unsigned_abs().min(127),
+            time.numer() as u32,
+            time.denom(),
+            now,
+        );
     }
 
     /// A temporarily stopped layer can still be acquired. A layer the Go
