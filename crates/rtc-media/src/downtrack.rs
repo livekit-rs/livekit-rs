@@ -1396,6 +1396,14 @@ impl DownTrack {
             if first & last & field != 0 {
                 return counter.translate(value, mask, restart);
             }
+            // A completely unnumbered frame advances the munger with
+            // extended zero. Keep the I bit absent in the outgoing hint.
+            if field == 0x80 && value.is_none() {
+                if restart || counter.last.is_none() {
+                    counter.start_source(counter.used.then_some(implicit));
+                }
+                return counter.translate(Some(implicit), mask, false);
+            }
             if restart || counter.last.is_none() {
                 counter.start_source(value.filter(|_| first & field != 0));
             }
@@ -2176,6 +2184,24 @@ mod tests {
                     Some(wire(expected))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn vp8_unnumbered_frame_preserves_wrap_before_switch() {
+        use str0m::media::Vp8Forwarding;
+        let numbered = |id| Vp8Forwarding {
+            picture_id: Some(id),
+            ..Default::default()
+        };
+        for (implicit, expected) in [(128, 129), (0, 1)] {
+            let mut down = video(Instant::now());
+            down.vp8_forwarding(numbered(127));
+            down.resync = false;
+            let missing = Vp8Forwarding::default();
+            assert_eq!(down.vp8_frame_forwarding(missing, Some((0, 0, implicit))), missing);
+            down.vp8_restart_pending = true;
+            assert_eq!(down.vp8_forwarding(numbered(70)), numbered(expected));
         }
     }
 
