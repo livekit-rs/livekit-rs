@@ -2702,22 +2702,25 @@ impl Session {
         Some(protected.into())
     }
 
-    pub(crate) fn finish_media_write(&mut self, accepted: bool) {
+    pub(crate) fn finish_media_write(&mut self, accepted: bool, wire_bytes: Option<usize>) {
         if let Some((at, bytes, route)) = self.pending_media_write.take()
             && accepted
         {
-            self.pacer.register_send(at, bytes.into(), route);
+            // Pion returns the SRTP write length to the Go leaky bucket.
+            // Keep payload pacing for standalone poll_output callers.
+            let charged = wire_bytes.unwrap_or(bytes);
+            self.pacer.register_send(at, charged.into(), route);
         }
     }
 
     // Go's leaky bucket charges the byte count returned by SendPacket.
     // Failed repair writes return zero, even though TWCC was already stamped.
     pub(crate) fn finish_fec_write(&mut self, accepted: bool) -> Option<crate::FecRepairSent> {
-        let (at, route, receipt) = self.fec_egress.pending_write.take()?;
+        let (at, route, wire_bytes, receipt) = self.fec_egress.pending_write.take()?;
         if !accepted {
             return None;
         }
-        self.pacer.register_send(at, receipt.rtp_bytes.into(), route);
+        self.pacer.register_send(at, wire_bytes.into(), route);
         Some(receipt)
     }
 
@@ -2855,7 +2858,7 @@ impl Session {
                 payload_bytes: payload_size,
                 rtp_bytes: wire.len(),
             };
-            self.fec_egress.pending_write = Some((now, route, receipt));
+            self.fec_egress.pending_write = Some((now, route, protected.len(), receipt));
 
             return Some(protected.into());
         }

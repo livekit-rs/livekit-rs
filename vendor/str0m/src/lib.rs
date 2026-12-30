@@ -1910,16 +1910,26 @@ impl Rtc {
     ///
     /// See [`Rtc`] instance documentation for how this is expected to be used in a loop.
     pub fn poll_output(&mut self) -> Result<Output, RtcError> {
-        self.poll_output_with_writer(|_| true)
+        let output = self.poll_output_inner()?;
+        self.session.finish_media_write(true, None);
+        Ok(output)
     }
 
     /// Like [`Rtc::poll_output`], but dispatch each transmit to the writer
-    /// before charging ordinary media and RTX to the pacer. Return false
+    /// before charging the full protected datagram for ordinary media and RTX. Return false
     /// from the writer on rejection. The returned transmit is already handled.
     pub fn poll_output_with_writer(
         &mut self,
         write: impl FnOnce(&net::Transmit) -> bool,
     ) -> Result<Output, RtcError> {
+        let output = self.poll_output_inner()?;
+        if let Output::Transmit(t) = &output {
+            self.session.finish_media_write(write(t), Some(t.contents.len()));
+        }
+        Ok(output)
+    }
+
+    fn poll_output_inner(&mut self) -> Result<Output, RtcError> {
         // SCTP packets fed into DTLS require another pass. Loop here so a large
         // batch does not grow the stack with one recursive call per packet.
         let o = loop {
@@ -1947,7 +1957,6 @@ impl Rtc {
                 _ => debug!("{:?}", e),
             },
             Output::Transmit(t) => {
-                self.session.finish_media_write(write(t));
                 self.peer_bytes_tx += t.contents.len() as u64;
                 trace!("OUT {:?}", t)
             }
