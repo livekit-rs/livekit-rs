@@ -637,6 +637,38 @@ impl DownTrack {
         self.refresh_source_target(available, configured, false)
     }
 
+    pub(crate) fn refresh_up_target(
+        &mut self,
+        available: [bool; 3],
+        configured: [bool; 3],
+        up: &UpTrack,
+    ) -> bool {
+        if self.current < 0 && self.allow_opportunistic_start && !self.allocation_deficient
+            && up.is_simulcast()
+            && let Some(seen) = up.highest_published_rid()
+        {
+            return self.acquire_simulcast(available, configured, seen);
+        }
+        self.refresh_source_target(available, configured, up.svc)
+    }
+
+    // AllocateOptimal can latch onto any published layer on initial lock.
+    // CheckSync still requests an active RID, or the highest seen within
+    // the preference when the feed is dry.
+    fn acquire_simulcast(
+        &mut self,
+        available: [bool; 3],
+        configured: [bool; 3],
+        seen: usize,
+    ) -> bool {
+        let highest = available.iter().rposition(|&active| active).unwrap_or(0).max(seen);
+        let published = std::array::from_fn(|i| configured[i] && i <= highest);
+        let changed = self.refresh_source_target(available, published, false);
+        let ceiling = self.spatial_ceiling();
+        self.start_layers = std::array::from_fn(|i| published[i] && i as i32 <= ceiling);
+        changed
+    }
+
     /// SVC selectors cannot overshoot. Once locked, treat a missing
     /// in-range layer as a dry feed even if a higher layer is active.
     pub(crate) fn refresh_source_target(
@@ -3247,6 +3279,26 @@ mod tests {
             66000,
             "resume anchors to latest forward output, not the late repair"
         );
+    }
+
+    #[test]
+    fn simulcast_resume_uses_published_ceiling_before_tracker_reactivation() {
+        let now = Instant::now();
+        for (seen, max, active, request) in [
+            (1, 2, [false; 3], 1),
+            (2, 0, [true, false, false], 0),
+            (2, 1, [false; 3], 1),
+        ] {
+            let mut d = video(now);
+            d.max_spatial = max;
+            d.acquire_simulcast(active, [true; 3], seen);
+            assert_eq!(d.target, request);
+            if seen < 2 {
+                assert_eq!(d.on_frame(2, true, now), Forward::Drop);
+            }
+            assert_eq!(d.on_frame(seen as i32, true, now), Forward::Send { resumed: true });
+            assert_eq!(d.target, request);
+        }
     }
 
     #[test]

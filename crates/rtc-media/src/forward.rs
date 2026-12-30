@@ -616,7 +616,7 @@ impl MediaEngine {
         let mut want_pli = [false; 3];
         for &di in &up.subscribers {
             let Some(d) = downs.get_mut(di) else { continue };
-            d.refresh_source_target(available, configured_layers, up.svc);
+            d.refresh_up_target(available, configured_layers, up);
             if d.wants_keyframe() && downtrack_writable(d, transports) {
                 d.arm_layer_lock(now);
                 want_pli[d.target.clamp(0, MAX_SPATIAL) as usize] = true;
@@ -816,7 +816,7 @@ impl MediaEngine {
         } = self;
         let Some(d) = downs.get_mut(di) else { return };
         let Some(up) = ups.get_mut(d.up) else { return };
-        let changed = d.refresh_source_target(up.available(now), up.configured_layers(), up.svc);
+        let changed = d.refresh_up_target(up.available(now), up.configured_layers(), up);
         if changed && d.target < 0 {
             d.pause_reports(transports);
         }
@@ -1257,7 +1257,7 @@ impl MediaEngine {
                 let (Some(out_tid), Some(mid)) = (d.transport, d.mid) else {
                     continue;
                 };
-                let target_changed = d.refresh_source_target(available, configured_layers, up.svc);
+                let target_changed = d.refresh_up_target(available, configured_layers, up);
                 let before = d.current;
                 let previous_temporal = d.forwarded_temporal_cap();
                 let mut vp9_output = None;
@@ -3158,11 +3158,7 @@ impl MediaEngine {
                     ).filter(|_| obs.has_report_at(now)).map(|mut target| {
                         target.simulcast = u.is_simulcast();
                         if target.simulcast {
-                            // A paused RID remains published until receiver replacement.
-                            let seen = u.stats.iter().enumerate().rposition(|(i, stat)| {
-                                stat.rid.is_some() && u.layer_tracker_configured(i)
-                            });
-                            target.highest_published = target.highest_published.max(seen);
+                            target.highest_published = target.highest_published.max(u.highest_published_rid());
                         } else if u.svc {
                             target.highest_published = target.highest_published.max(u.svc_published);
                         }

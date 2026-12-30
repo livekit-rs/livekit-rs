@@ -1971,6 +1971,13 @@ impl UpTrack {
             <= 1
     }
 
+    /// A paused RID remains published until the receiver is replaced.
+    pub(crate) fn highest_published_rid(&self) -> Option<usize> {
+        self.stats.iter().enumerate().rposition(|(i, stat)| {
+            stat.rid.is_some() && self.layer_tracker_configured(i)
+        })
+    }
+
     pub(crate) fn is_simulcast(&self) -> bool {
         !self.svc && self.layers.len() > 1
     }

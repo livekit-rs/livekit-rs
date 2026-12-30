@@ -321,7 +321,7 @@ impl MediaEngine {
                 let selection_availability = before_packet
                     .filter(|previous| d.current >= 0 && previous[d.current as usize])
                     .unwrap_or(available);
-                if d.refresh_source_target(selection_availability, configured_layers, up.svc)
+                if d.refresh_up_target(selection_availability, configured_layers, up)
                     && d.allocation_deficient
                     && let Some(t) = transports.get_mut(&target)
                 {
@@ -374,7 +374,7 @@ impl MediaEngine {
                     !up.svc || !d.hold_for_downgrade(i32::from(s.spatial))
                 });
                 if selection_availability != available
-                    && d.refresh_source_target(available, configured_layers, up.svc)
+                    && d.refresh_up_target(available, configured_layers, up)
                 {
                     d.sync_deficient_rtx(t, mid);
                 }

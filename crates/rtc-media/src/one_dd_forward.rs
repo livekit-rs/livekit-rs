@@ -422,7 +422,7 @@ impl MediaEngine {
             if !transport.usable() || !transport.can_send(mid) {
                 continue;
             }
-            if down.refresh_source_target(available, configured_layers, up.svc) {
+            if down.refresh_up_target(available, configured_layers, up) {
                 down.sync_deficient_rtx(transport, mid);
             }
             // A ONE/RID selector retires DD on the current nonempty missing
