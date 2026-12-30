@@ -355,12 +355,23 @@ impl Room {
                 }
             }
             MediaEvent::RemoteMediaAdded(media) => self.remote_media_added(media, now),
-            MediaEvent::LayerRepairBound { track_sid, primary, repair, rid } => {
+            MediaEvent::LayerRepairBound {
+                participant,
+                transport,
+                track_sid,
+                primary,
+                repair,
+                rid,
+            } => {
                 // MediaTrackReceiver.setLayerRtxInfo updates both views internally.
                 // Do not bump the participant version or signal a new publication.
-                if let Some(track) = self.track_owner.get(&track_sid)
-                    .and_then(|owner| self.participants.get_mut(owner))
-                    .and_then(|p| p.published_mut(&track_sid))
+                // RTX can arrive while the SDP receiver is still waiting for DTLS.
+                if let Some(p) = self.participants.get_mut(&participant)
+                    && !p.is_disconnected()
+                    && p.publish_transport() == transport
+                    && let Some(track) = p.info.tracks.iter_mut()
+                        .chain(p.deferred_publications.iter_mut().map(|d| &mut d.info))
+                        .find(|t| t.sid == track_sid && t.kind == TrackKind::Video)
                 {
                     if let Some(layer) = track.codecs.iter_mut()
                         .flat_map(|codec| &mut codec.layers)

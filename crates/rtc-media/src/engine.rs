@@ -1999,6 +1999,8 @@ impl MediaEngine {
                 && up.observe_repair(primary, repair, &rid)
             {
                 self.events.push(MediaEvent::LayerRepairBound {
+                    participant: t.spec.participant.clone(),
+                    transport: tid,
                     track_sid: up.sid.clone(),
                     primary,
                     repair,

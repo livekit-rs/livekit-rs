@@ -467,8 +467,10 @@ pub enum MediaEvent {
         mime_type: String,
         layers: Vec<VideoLayer>,
     },
-    /// A receiver learned its repair stream after publication.
+    /// A receiver learned its repair stream after binding the primary SSRC.
     LayerRepairBound {
+        participant: ParticipantSid,
+        transport: TransportId,
         track_sid: TrackSid,
         primary: u32,
         repair: u32,

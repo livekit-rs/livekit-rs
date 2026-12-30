@@ -1932,3 +1932,46 @@ fn early_video_packet_and_frame_preserve_sdp_join_order() {
     assert_eq!(join_payload(&effects).unwrap()[0].sid, ack.sid);
     assert_eq!(join_notice_order(&effects), ["joined", "published"]);
 }
+
+#[test]
+fn repair_before_join_reaches_both_track_views_without_republishing() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+
+    let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+    let mut media = video_media(&alice, transport, SdpReceiver);
+    media.receiver_ssrc = Some(42);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    room.handle_media_event(
+        MediaEvent::PublisherRidsChanged {
+            participant: alice.sid.clone(),
+            transport,
+            track_sid: ack.sid.clone(),
+            mid: "0".into(),
+            rids: vec!["f".into()],
+        },
+        now,
+    );
+    let mapping = |transport, repair| MediaEvent::LayerRepairBound {
+        participant: alice.sid.clone(),
+        transport,
+        track_sid: ack.sid.clone(),
+        primary: 42,
+        repair,
+        rid: "f".into(),
+    };
+    room.handle_media_event(mapping(TransportId::next(), 99), now);
+    room.handle_media_event(mapping(transport, 43), now);
+    assert!(publication_tracks(&room.take_effects()).is_empty());
+    connected(&mut room, &alice.sid, transport, now);
+    let effects = room.take_effects();
+    for tracks in [join_payload(&effects).unwrap(), publication_tracks(&effects)] {
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].layers[0].repair_ssrc, 43);
+        assert_eq!(tracks[0].codecs[0].layers[0].repair_ssrc, 43);
+    }
+    room.handle_media_event(mapping(transport, 44), now);
+    let track = &room.participants[&alice.sid].info.tracks[0];
+    assert_eq!(track.layers[0].repair_ssrc, 43);
+    assert_eq!(track.codecs[0].layers[0].repair_ssrc, 43);
+    assert!(room.take_effects().is_empty());
+}
