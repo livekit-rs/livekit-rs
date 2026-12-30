@@ -5239,6 +5239,66 @@ fn flush_after_unpublish_does_not_block_a_surviving_video_grant() {
 }
 
 #[test]
+fn cooperative_donor_keeps_locked_rid_while_subscribed_layers_are_dry() {
+    let now = Instant::now();
+    let (mut e, tid, waiting, mut peer, _) = peer_stats_connected_fixture(now);
+    let donor = add_managed_track(&mut e, &mut peer, tid, now, "TR_switching".into(), 600_000);
+    let at = now + Duration::from_secs(1);
+    for di in [waiting, donor] {
+        let d = e.downs.get_mut(di).unwrap();
+        let up = e.ups.get_mut(d.up).unwrap();
+        up.configure_bitrate_reports(Default::default());
+        up.max_seen_temporal = Some(0);
+        if di == donor {
+            let mut high = up.layers[0].clone();
+            high.spatial_layer = 1;
+            high.ssrc = 2;
+            up.layers[0].quality = rtc_core::model::VideoQuality::Low;
+            up.layers.push(high);
+            // A downgrade to S0 is pending. Only S1 is still sending.
+            d.max_spatial = 0;
+            d.current = 1;
+            d.target = 0;
+            d.last_grant = crate::allocator::LayerGrant { spatial: 0, temporal: 0 };
+            d.last_requested_bps = 600_000;
+            up.stats[1].last_seen = Some(at);
+            up.record_bitrate_bytes(1, 0, 50_000, now);
+        } else {
+            d.last_grant = crate::allocator::LayerGrant::PAUSED;
+            d.last_requested_bps = 0;
+            d.allocation_deficient = true;
+            up.record_bitrate_bytes(0, 0, 37_500, now);
+        }
+        up.advance_bitrate_reports(at);
+    }
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 600_000;
+    e.allocate_changed_tracks(tid, &[waiting], at, false);
+    assert_eq!(e.downs.get(waiting).unwrap().last_requested_bps, 300_000);
+    let d = e.downs.get(donor).unwrap();
+    assert_eq!(d.last_grant.spatial, 1);
+    assert_eq!(d.target, 1);
+    assert_eq!(d.last_requested_bps, 400_000);
+    assert!(!d.bw_paused);
+
+    // The first measured S0 can now replace the temporary S1 grant.
+    let up = e.ups.get_mut(d.up).unwrap();
+    up.record_bitrate_bytes(0, 0, 25_000, at);
+    up.record_bitrate_bytes(1, 0, 50_000, at);
+    let next = at + Duration::from_secs(1);
+    up.stats[0].last_seen = Some(next);
+    up.stats[1].last_seen = Some(next);
+    up.advance_bitrate_reports(next);
+    e.allocate_changed_tracks(tid, &[donor], next, false);
+    let d = e.downs.get(donor).unwrap();
+    assert_eq!(d.last_grant.spatial, 0);
+    assert_eq!(d.last_requested_bps, 200_000);
+    assert!(!d.bw_paused);
+}
+
+#[test]
 fn cooperative_resume_commits_peer_offers_only_when_sufficient() {
     for (requested, expected) in [(500_000, (-1, 2)), (300_000, (0, 0))] {
         let now = Instant::now();

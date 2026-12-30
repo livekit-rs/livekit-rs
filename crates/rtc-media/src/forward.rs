@@ -3345,8 +3345,10 @@ impl MediaEngine {
                 }
             }
         }
-        // A dry donor returns its reservation but keeps the locked layer
-        // for opportunistic forwarding when the source starts sending again.
+        // Go ProvisionalAllocateGetBestWeightedTransition releases the old
+        // reservation when all subscribed layers are dry. It explicitly
+        // selects the locked layer, even during a pending downgrade. Commit
+        // that layer at its live price, without carrying the old fallback.
         if let AllocationPass::Cooperative(changes) = pass {
             for (index, (&di, grant)) in video.iter().zip(&mut fixed_grants).enumerate() {
                 // An unaffordable upgrade is a bandwidth pause, not a dry donor.
@@ -3361,7 +3363,7 @@ impl MediaEngine {
                 released.push(index);
                 if let Some(up) = ups.get(d.up) {
                     let current = d.current_layer(up);
-                    if current.valid() && current.spatial <= tracks[index].max_spatial {
+                    if current.valid() && tracks[index].cap().valid() {
                         *grant = current;
                     }
                 }
@@ -3522,10 +3524,11 @@ impl MediaEngine {
                 if untouched(di) {
                     continue;
                 }
-                let dry = released.contains(&k) || !use_current && !hold && capacity.is_some()
+                let dry_fallback = !use_current && !hold && capacity.is_some()
                     && ups.get(d.up).is_some_and(|up| {
                         plan.commit_dry_target(k, &tracks[k], d.current_layer(up))
                     });
+                let dry = released.contains(&k) || dry_fallback;
                 let grant = plan.grant(k);
                 let old_ceiling = d.spatial_ceiling();
                 // Hold and budgeted grants must not start on an unpriced RID.
@@ -3554,7 +3557,7 @@ impl MediaEngine {
                 d.last_grant = grant;
                 let deficient = !optimal_pass && allocator::is_deficient(&tracks[k], d.last_grant);
                 d.allocation_deficient = !hold && deficient;
-                d.last_requested_bps = if dry { 0 } else { tracks[k].cost(d.last_grant) };
+                d.last_requested_bps = if dry_fallback { 0 } else { tracks[k].cost(d.last_grant) };
                 if tracks[k].max_spatial < 0 {
                     continue;
                 }
