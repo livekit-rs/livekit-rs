@@ -667,7 +667,11 @@ impl UpTrack {
 
     pub(crate) fn observe_repair(&mut self, primary: u32, repair: u32, rid: &str) -> bool {
         let Some(layer) = self.layers.iter_mut().find(|l| l.ssrc == primary) else {
-            return false;
+            // A receiver can register before its first complete frame selects
+            // the codec. Keep RTX metadata with that receiver until selection.
+            return self.receiver_layers.values_mut().flatten()
+                .find(|l| l.ssrc == primary)
+                .is_some_and(|l| l.bind_repair(primary, repair, rid));
         };
         if !layer.bind_repair(primary, repair, rid) {
             return false;
@@ -2115,6 +2119,25 @@ mod svc_tests {
                 assert_eq!(up.layers, snapshot);
             }
         }
+    }
+
+    #[test]
+    fn cached_repair_before_codec_selection_survives_first_frame() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.sdp_rids = vec!["q".into(), "f".into()];
+        let initial = up.layers.clone();
+        let layers = up
+            .publication_receiver_layers("video/VP8", Some((Rid::from("q"), 42, 0)), 42)
+            .unwrap();
+        assert!(layers.iter().any(|l| l.ssrc == 42 && l.repair_ssrc == 0));
+        assert!(!up.observe_repair(42, 43, "f"));
+        assert!(up.observe_repair(42, 43, "q"));
+        assert!(!up.observe_repair(42, 44, "q"));
+        assert_eq!(up.layers, initial);
+        assert!(!up.started);
+        up.set_mime("video/VP8", now);
+        assert!(up.layers.iter().any(|l| l.ssrc == 42 && l.repair_ssrc == 43));
     }
 
     #[test]

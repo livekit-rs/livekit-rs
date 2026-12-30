@@ -117,6 +117,20 @@ pub(crate) fn removes_rid(old: &[String], new: &[String]) -> bool {
 }
 
 impl PublicationRtp {
+    /// RTX may be discovered after the primary packet but before BindTrack.
+    pub(crate) fn remember_repair(&mut self, rid: str0m::media::Rid, primary: u32, repair: u32) {
+        if primary == 0 || repair == 0 || rid.is_empty() {
+            return;
+        }
+        for layer in self.receiver.iter_mut().chain(&mut self.siblings) {
+            if layer.0 == rid && layer.1 == primary && layer.2 == 0 {
+                layer.2 = repair;
+                break;
+            }
+        }
+    }
+
+
     pub(crate) fn matches_receiver(&self, info: &RemoteInfo) -> bool {
         self.cid == info.msid_track_id
             && info.accepts_source(self.ssrc, self.receiver.map(|r| r.0))
@@ -1323,4 +1337,26 @@ impl Transport {
         // Still due: the runtime will call handle_timeout right away.
         self.next_timeout = now;
     }
+}
+
+#[test]
+fn cached_repair_only_fills_matching_primary_and_sibling_once() {
+    use str0m::media::Rid;
+    let q = Rid::from("q");
+    let f = Rid::from("f");
+    let mut proof = PublicationRtp {
+        cid: "cam".into(),
+        ssrc: 7,
+        mime: "video/VP8".into(),
+        payload_type: 96,
+        receiver: Some((q, 7, 0)),
+        siblings: vec![(f, 9, 0)],
+    };
+    proof.remember_repair(f, 7, 99);
+    proof.remember_repair(q, 9, 99);
+    proof.remember_repair(q, 7, 8);
+    proof.remember_repair(f, 9, 10);
+    proof.remember_repair(f, 9, 11);
+    assert_eq!(proof.receiver, Some((q, 7, 8)));
+    assert_eq!(proof.siblings, [(f, 9, 10)]);
 }

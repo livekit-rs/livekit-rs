@@ -1988,6 +1988,11 @@ impl MediaEngine {
                 return;
             }
             let repair = *header.ssrc;
+            if let Some(proof) = t.publication_rtp.get_mut(&mid)
+                && t.remote_info.get(&mid).is_some_and(|info| proof.matches_receiver(info))
+            {
+                proof.remember_repair(rid, primary, repair);
+            }
             if let Some(up) = self.up_by_mid.get(&(tid, mid))
                 .and_then(|ui| self.ups.get_mut(*ui))
                 .filter(|up| !up.stopped_reported)
