@@ -1156,6 +1156,17 @@ impl DownTrack {
                 .is_some_and(|old| old != id),
             None => false,
         };
+        if self.vp8_dd.last.is_some() {
+            // Go replaces the DD munger with NewVP8FromOther + SetLast.
+            // On the same source its previous filtering offsets are gone.
+            // A simultaneous RID or SSRC switch still needs UpdateOffsets.
+            self.reset_vp8_dd();
+            self.vp8_previous_picture = None;
+            if !switched && before == self.current {
+                self.vp8_ids = Vp8Counters::default();
+                self.vp8_restart_pending = false;
+            }
+        }
         if switched {
             self.resync = true;
             self.seq_source = None;
@@ -1187,7 +1198,12 @@ impl DownTrack {
         Forward::Drop
     }
 
-    pub(crate) fn reset_vp8_dd(&mut self) {
+    pub(crate) fn start_vp8_dd(&mut self, ssrc: u32) {
+        self.vp8_source_ssrc = Some(ssrc);
+        self.reset_vp8_dd();
+    }
+
+    fn reset_vp8_dd(&mut self) {
         self.vp8_dd = Default::default();
         self.vp8_exempt.clear();
     }
@@ -1860,6 +1876,46 @@ mod tests {
         );
         assert!(down.select_vp8_temporal(2, false, false, 0));
         assert!(!down.select_vp8_temporal(2, false, false, 2));
+    }
+
+    #[test]
+    fn vp8_payload_fallback_reseeds_after_descriptor_filtering() {
+        let now = Instant::now();
+        let mut down = video(now);
+        down.current = 0;
+        down.target = 0;
+        down.resync = false;
+        down.start_vp8_dd(42);
+        for (id, base, tid, expected) in [(10, 4, 0, Some(10)), (11, 5, 1, None), (12, 6, 0, Some(11))] {
+            let payload = std::sync::Arc::<[u8]>::from([0x90, 0xf0, id, base, tid << 6 | 3, 0x55]);
+            let header = str0m::rtp::Vp8Descriptor::parse(&payload).unwrap();
+            let out = down.vp8_dd_payload(&payload, &header, tid == 0, false, false);
+            assert_eq!(out.map(|bytes| bytes[2]), expected);
+        }
+        // NewVP8FromOther + SetLast starts a fresh translation on ID 13.
+        // Only the subsequent payload-only drop should affect the next ID.
+        for (id, tid, expected) in [(13, 0, Some(13)), (14, 0, Some(14)), (15, 1, None), (16, 0, Some(15))] {
+            let frame = str0m::format::Vp8CodecExtra {
+                picture_id: Some(id),
+                tl0_picture_id: Some(id - 6),
+                layer_index: tid,
+                sync: false,
+                discardable: false,
+                is_keyframe: false,
+            };
+            let verdict = down.on_vp8_frame(0, frame, Some(42), false, 0, now);
+            assert_eq!(verdict == Forward::Drop, expected.is_none());
+            if let Some(picture) = expected {
+                let out = down.vp8_forwarding(str0m::media::Vp8Forwarding {
+                    picture_id: Some(id as u16),
+                    tl0: Some((id - 6) as u8),
+                    key_index: Some(3),
+                    ..Default::default()
+                });
+                assert_eq!(out.picture_id, Some(picture));
+                assert_eq!((out.tl0, out.key_index), (Some((id - 6) as u8), Some(3)));
+            }
+        }
     }
 
     #[test]

@@ -475,7 +475,9 @@ impl MediaEngine {
                 down.av1_packet_sequences
                     .reset(sequence, *stream.next_seq_no());
                 down.one_dd.start_source(data.source_id, spatial);
-                down.reset_vp8_dd();
+                if codec == Codec::Vp8 {
+                    down.start_vp8_dd(*packet.header.ssrc);
+                }
             }
             let cap = down.forwarded_temporal_limit(up);
             let previous_temporal = down.one_dd.current_temporal();
