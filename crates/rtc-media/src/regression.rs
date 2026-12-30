@@ -1378,14 +1378,19 @@ fn single_pc_g711_recovers_dropped_srtp_on_primary_ssrc() {
 }
 
 fn single_pc_audio_and_data(data_track: bool, nack_loss: bool, audio_pt: u8) {
-    single_pc_channel_mode(data_track, nack_loss, audio_pt, None);
+    single_pc_channel_mode(data_track, nack_loss, audio_pt, None, false);
 }
 
 #[test]
 fn single_pc_negotiated_channels_exchange_encrypted_data_without_dcep() {
     for id in [100, 101, 102] {
-        single_pc_channel_mode(id == 102, false, 111, Some(id));
+        single_pc_channel_mode(id == 102, false, 111, Some(id), false);
     }
+}
+
+#[test]
+fn single_pc_wildcard_audio_nack_recovers_encrypted_loss() {
+    single_pc_channel_mode(false, true, 109, None, true);
 }
 
 fn single_pc_channel_mode(
@@ -1393,6 +1398,7 @@ fn single_pc_channel_mode(
     nack_loss: bool,
     audio_pt: u8,
     negotiated: Option<u16>,
+    wildcard_nack: bool,
 ) {
     use crate::net::Datagram;
     use rtc_core::media_api::DownTrackSpec;
@@ -1491,7 +1497,7 @@ fn single_pc_channel_mode(
     };
     client.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
     let mut channel_id = None;
-    let tx_mid = published_mid(&offer(&mut engine, &mut client, tid, start, |change| {
+    let tx_mid = published_mid(&offer_with_sdp(&mut engine, &mut client, tid, start, |change| {
         change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
         channel_id = Some(
             change.add_channel_with_config(str0m::channel::ChannelConfig {
@@ -1506,6 +1512,14 @@ fn single_pc_channel_mode(
                 ..Default::default()
             }),
         );
+    }, |sdp| {
+        if wildcard_nack {
+            let line = format!("a=rtcp-fb:{audio_pt} nack\r\n");
+            assert!(sdp.contains(&line));
+            sdp.replace(&line, "a=rtcp-fb:* nack\r\n")
+        } else {
+            sdp
+        }
     }));
     let track = TrackSid::from("TR_loopback");
     engine.bind_track(tid, &tx_mid.to_string(), track.clone(), start);

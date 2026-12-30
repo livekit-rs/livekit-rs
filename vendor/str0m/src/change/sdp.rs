@@ -1399,20 +1399,11 @@ fn update_media(
         .collect();
     // Generic NACK and RTX are independent. A PLI-only feedback line
     // must not add generic NACK to the answer.
-    // The SDP parser retains non-numeric feedback targets as raw attributes.
-    // A wildcard applies only to the payload types on this media section.
     media.video_feedback = pts
         .iter()
         .filter_map(|&pt| {
             let p = config.params().iter().find(|p| p.pt() == pt && p.spec().codec.is_video())?;
-            let offered = |name: &str| m.attrs.iter().any(|a| match a {
-                MediaAttribute::RtcpFb { pt: target, value } => {
-                    *target == pt && value.trim_end() == name
-                }
-                MediaAttribute::Unused(line) => line.strip_prefix("rtcp-fb:* ")
-                    .is_some_and(|v| v.trim_end() == name),
-                _ => false,
-            });
+            let offered = |name: &str| m.rtcp_feedback_for(pt).any(|value| value == name);
             Some(crate::media::VideoFeedback {
                 pt,
                 nack: p.fb_nack() && offered("nack"),

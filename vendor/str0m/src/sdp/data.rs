@@ -389,6 +389,18 @@ impl MediaLine {
         self.attrs[idx] = dir.into();
     }
 
+    // Non-numeric targets survive parsing as raw media attributes.
+    // Pion applies '*' to every payload in this media section only.
+    pub(crate) fn rtcp_feedback_for(&self, pt: Pt) -> impl Iterator<Item = &str> {
+        self.attrs.iter().filter_map(move |attr| match attr {
+            MediaAttribute::RtcpFb { pt: target, value } if *target == pt => {
+                Some(value.trim_end())
+            }
+            MediaAttribute::Unused(line) => line.strip_prefix("rtcp-fb:* ").map(str::trim_end),
+            _ => None,
+        })
+    }
+
     pub fn rtp_params(&self) -> Vec<PayloadParams> {
         let mut rtp_maps: Vec<_> = self
             .attrs
@@ -422,23 +434,6 @@ impl MediaLine {
             })
             .collect();
 
-        // Pion applies wildcard feedback to every payload in this section.
-        // Non-numeric targets survive parsing as raw media attributes.
-        let wildcard_twcc = self.attrs.iter().any(|a| {
-            matches!(a, MediaAttribute::Unused(line) if line.trim_end() == "rtcp-fb:* transport-cc")
-        });
-        let fbs: Vec<_> = self
-            .attrs
-            .iter()
-            .filter_map(|a| {
-                if let MediaAttribute::RtcpFb { pt, value } = a {
-                    Some((pt, value))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
         let mut params: Vec<_> = rtp_maps
             .iter()
             .filter(|(pt, c)| {
@@ -456,7 +451,7 @@ impl MediaLine {
                         .map(|(_, values)| values.as_slice()),
                 )?;
                 // Remote TWCC feedback is supported only when explicitly advertised.
-                p.set_fb_transport_cc(wildcard_twcc);
+                p.set_fb_transport_cc(false);
                 Some(p)
             })
             .collect();
@@ -496,29 +491,14 @@ impl MediaLine {
                 }
             }
 
-            // rtcp feedback mechanisms
-            for (pt, value) in fbs.iter() {
-                if **pt == p.pt {
-                    match &value[..] {
-                        "goog-remb" => {
-                            p.fb_remb = true;
-                        }
-                        "transport-cc" => {
-                            p.fb_transport_cc = true;
-                        }
-                        "ccm fir" => {
-                            p.fb_fir = true;
-                        }
-                        "nack" => {
-                            p.fb_nack = true;
-                        }
-                        "nack pli" => {
-                            p.fb_pli = true;
-                        }
-                        _ => {
-                            //
-                        }
-                    }
+            for value in self.rtcp_feedback_for(p.pt) {
+                match value {
+                    "goog-remb" => p.fb_remb = true,
+                    "transport-cc" => p.fb_transport_cc = true,
+                    "ccm fir" => p.fb_fir = true,
+                    "nack" => p.fb_nack = true,
+                    "nack pli" => p.fb_pli = true,
+                    _ => {}
                 }
             }
         }
