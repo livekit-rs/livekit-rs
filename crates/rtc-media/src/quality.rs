@@ -174,13 +174,13 @@ impl Scorer {
             self.last_packet_at = Some(now);
         }
         if let Some(l) = loss {
-            self.last_rtcp_at = Some(now);
+            // Local reception loss can persist across polls without a new sender report.
             self.lost += l.clamp(0.0, 1.0) as f64 * packets as f64;
         }
     }
 
     pub(crate) fn mark_rtcp(&mut self, now: Instant) {
-        self.last_rtcp_at = Some(now);
+        self.last_rtcp_at = Some(self.last_rtcp_at.map_or(now, |last| last.max(now)));
     }
 
     // Like Go TimedAggregator, charge the previous grant until the transition.
@@ -597,5 +597,21 @@ mod tests {
         assert!((v - (0.8 * 65.0 + 0.2 * 100.0)).abs() < 1e-6, "{v}");
         s.add_sample(500, Some(0.0), t0 + QUALITY_WINDOW);
         assert!((s.update(t0 + QUALITY_WINDOW) - 66.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ingress_quality_local_loss_does_not_refresh_sender_reports() {
+        let start = Instant::now();
+        let end = start + QUALITY_WINDOW;
+        for (reported, expected) in [(false, POOR_SCORE), (true, LOST_SCORE)] {
+            let mut s = Scorer::started("video/VP8", start);
+            if reported {
+                s.mark_rtcp(start);
+            }
+            s.add_sample(100, Some(0.0), start);
+            s.update(end);
+            s.add_sample(0, Some(0.0), end + QUALITY_WINDOW);
+            assert_eq!(s.update(end + QUALITY_WINDOW), expected);
+        }
     }
 }

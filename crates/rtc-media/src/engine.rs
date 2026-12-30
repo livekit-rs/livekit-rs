@@ -1684,7 +1684,6 @@ impl MediaEngine {
                 if let Some(&ui) = self.up_by_mid.get(&(tid, f.mid))
                     && let Some(u) = self.ups.get_mut(ui)
                 {
-                    u.scorer.mark_rtcp(now);
                     let layer = u.reference_report_layer(f.rid);
                     let Some(slot) = u.publisher_reports.get_mut(layer as usize) else {
                         return;
@@ -1697,6 +1696,7 @@ impl MediaEngine {
                         return;
                     }
                     *slot = Some((f.sender_info, f.received_at));
+                    u.scorer.mark_rtcp(f.received_at);
                     if let Some(layer) = u.one_dd_layer(&u.mime, f.rid) {
                         u.one_dd.report(layer, f.sender_info);
                     }
