@@ -597,19 +597,22 @@ impl MediaEngine {
     }
 
     fn handle_offer(&mut self, tid: TransportId, sdp: &str, id: u32, now: Instant) {
-        if self
-            .transports
-            .get(&tid)
-            .is_some_and(|t| t.negotiation_failed && !t.spec.one_shot)
-        {
+        let Some(t) = self.transports.get(&tid) else {
+            return;
+        };
+        if t.negotiation_failed && !t.spec.one_shot {
             return;
         }
+        // HandleRemoteDescription rejects limits before queuing negotiation.
+        // Only one-shot signalling returns the rejection to the HTTP caller.
         if !remote_sdp_within_limits(sdp) {
-            self.reject_remote_offer(
-                tid,
-                id,
-                "remote description exceeds transport limits".into(),
-            );
+            if t.spec.one_shot {
+                self.reject_remote_offer(
+                    tid,
+                    id,
+                    "remote description exceeds transport limits".into(),
+                );
+            }
             return;
         }
         let filtered = self
@@ -1286,20 +1289,19 @@ impl MediaEngine {
     }
 
     fn handle_answer(&mut self, tid: TransportId, sdp: &str, id: u32, now: Instant) {
-        if !self.transports.get(&tid).is_some_and(|t| {
-            t.pending_offer.is_some() && !t.negotiation_failed
-        }) {
+        let Some(t) = self.transports.get(&tid) else {
+            return;
+        };
+        if t.negotiation_failed || !remote_sdp_within_limits(sdp) {
             return;
         }
-        if !remote_sdp_within_limits(sdp) {
+        // Pion rejects SetRemoteDescription(answer) in Stable. A mismatched
+        // ID alone is only diagnostic while a local offer is outstanding.
+        if t.pending_offer.is_none() {
             self.fail_sdp_negotiation(tid);
             return;
         }
-        let filtered = self
-            .transports
-            .get(&tid)
-            .map(|t| crate::ice_fallback::filter_sdp_candidates(sdp, t.spec.ice_preference))
-            .unwrap_or_else(|| sdp.to_owned());
+        let filtered = crate::ice_fallback::filter_sdp_candidates(sdp, t.spec.ice_preference);
         let sdp = filtered.as_str();
         let answer = match SdpAnswer::from_sdp_string(sdp) {
             Ok(a) => a,
@@ -1319,7 +1321,6 @@ impl MediaEngine {
                 return;
             };
             let Some(pending) = t.pending_offer.take() else {
-                tracing::debug!(transport = %tid, "answer without outstanding offer ignored");
                 return;
             };
             if id != 0 && id != t.offer_seq {

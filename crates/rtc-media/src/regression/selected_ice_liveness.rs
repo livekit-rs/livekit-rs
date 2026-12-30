@@ -195,6 +195,9 @@ fn rejected_publisher_restart_requests_full_reconnect_and_stops_old_negotiation(
     api.ice_restart(true);
     let (offer, _pending) = api.apply().unwrap();
     let valid = offer.to_sdp_string();
+    // A synchronous size rejection must leave the live PC usable.
+    engine.on_remote_description(tid, SdpType::Offer, "x".repeat(2 * 1024 * 1024 + 1), 76, now);
+    assert!(!engine.transports[&tid].negotiation_failed);
     let invalid = valid
         .split_inclusive('\n')
         .filter(|line| !line.starts_with("a=ice-pwd:"))
@@ -993,4 +996,35 @@ fn established_subscriber_restarts_without_waiting_for_lost_answer() {
     assert!(engine.downs.get(down).unwrap().negotiated);
     assert!(!t.negotiation_failed);
     assert!(t.pending_restart_ufrag.is_none());
+}
+
+#[test]
+fn rejected_answer_limit_preserves_pending_restart_but_duplicate_answer_fails() {
+    let (mut engine, mut peer, tid, _queue, _, _, now) =
+        connect_selected_subscriber(Instant::now());
+    let (id, sdp) = begin_pending_restart(&mut engine, tid, now);
+    let deadline = engine.transports[&tid].answer_deadline;
+    let answer = peer
+        .sdp_api()
+        .accept_offer(str0m::change::SdpOffer::from_sdp_string(&sdp).unwrap())
+        .unwrap()
+        .to_sdp_string();
+    engine.on_remote_description(tid, SdpType::Answer, "x".repeat(2 * 1024 * 1024 + 1), id, now);
+    let t = &engine.transports[&tid];
+    assert!(t.pending_offer.is_some());
+    assert_eq!(t.answer_deadline, deadline);
+    engine.on_remote_description(tid, SdpType::Answer, answer.clone(), id, now);
+    assert!(engine.transports[&tid].pending_restart_ufrag.is_none());
+    assert!(!engine.transports[&tid].negotiation_failed);
+    for _ in 0..2 {
+        engine.on_remote_description(tid, SdpType::Answer, answer.clone(), id, now);
+    }
+    assert_eq!(
+        engine
+            .events
+            .iter()
+            .filter(|e| matches!(e, MediaEvent::NegotiationFailed { .. }))
+            .count(),
+        1
+    );
 }
