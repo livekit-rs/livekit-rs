@@ -186,7 +186,7 @@ pub(super) enum AssignmentSource {
 struct State {
     // Different name/namespace/deployment tuples can encode the same RPC topic.
     // Claim it before exposing the group to CheckEnabled or worker selection.
-    topics: HashMap<Vec<String>, (WorkerKey, usize)>,
+    topics: HashMap<Vec<String>, (Arc<WorkerKey>, usize)>,
     // Go AgentHandler.jobToWorker only tracks successful JobRequest RPCs.
     // Simulations remain in Worker.jobs for status updates and token requests.
     termination_routes: HashMap<String, String>,
@@ -268,7 +268,7 @@ impl Registry {
     pub(super) fn set_cluster(&self, cluster: &Arc<super::cluster::Cluster>) {
         *self.cluster.lock().unwrap() = Some(Arc::downgrade(cluster));
     }
-    pub(super) fn all_groups(&self) -> Vec<WorkerKey> {
+    pub(super) fn all_groups(&self) -> Vec<Arc<WorkerKey>> {
         self.inner
             .lock()
             .unwrap()
@@ -344,8 +344,8 @@ impl Registry {
         let (owner, count) = state
             .topics
             .entry(topic)
-            .or_insert_with(|| (registration.key.clone(), 0));
-        if owner != &registration.key {
+            .or_insert_with(|| (Arc::new(registration.key.clone()), 0));
+        if owner.as_ref() != &registration.key {
             return Err(WorkerError::Cluster("handler already exists".into()));
         }
         *count += 1;

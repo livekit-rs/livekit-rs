@@ -18,7 +18,7 @@ use crate::{
 };
 use lk_protocol::{livekit as pb, rpc};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -126,13 +126,20 @@ impl Drop for Discovery {
     }
 }
 
+struct RegisteredServer {
+    server: RpcServer,
+    // Only JobRequest routes announce worker groups. The Arc identifies one
+    // continuous registration, until the last worker in that group leaves.
+    announced: Option<Arc<WorkerKey>>,
+}
+
 pub(crate) struct Cluster {
     registry: Registry,
     tokens: Arc<TokenMinter>,
     target_load: f32,
     bus: RpcBus,
     client: Arc<RpcClient>,
-    servers: AsyncMutex<HashMap<Key, RpcServer>>,
+    servers: AsyncMutex<HashMap<Key, RegisteredServer>>,
     stop: Cancellation,
     cache: Mutex<Option<Cache>>,
     cache_epoch: AtomicU64,
@@ -203,7 +210,10 @@ impl Cluster {
                 method: "CheckEnabled",
                 topics: vec![],
             },
-            check,
+            RegisteredServer {
+                server: check,
+                announced: None,
+            },
         );
         if let Err(error) = cluster.reconcile().await {
             cluster.shutdown().await;
@@ -304,50 +314,83 @@ impl Cluster {
             if self.stop.is_cancelled() {
                 return Err(RpcError::new("unavailable", "agent RPC service is closing"));
             }
-            let wanted: HashSet<_> = self
+            let wanted: HashMap<_, _> = self
                 .registry
                 .all_groups()
                 .into_iter()
-                .map(|key| Key {
-                    method: "JobRequest",
-                    topics: job_topics(&key),
+                .map(|key| {
+                    (
+                        Key {
+                            method: "JobRequest",
+                            topics: job_topics(&key),
+                        },
+                        key,
+                    )
                 })
                 .collect();
             let jobs = self.registry.termination_jobs();
             let removed: Vec<_> = servers
                 .keys()
                 .filter(|k| {
-                    k.method == "JobRequest" && !wanted.contains(*k)
+                    k.method == "JobRequest" && !wanted.contains_key(*k)
                         || k.method == "JobTerminate"
                             && !matches!(k.topics.as_slice(), [id] if jobs.contains(id))
                 })
                 .cloned()
                 .collect();
             for key in removed {
-                if let Some(server) = servers.remove(&key) {
-                    let retirement = server.retire().await?;
+                if let Some(route) = servers.remove(&key) {
+                    let retirement = route.server.retire().await?;
                     self.retiring.lock().unwrap().spawn(async move {
                         retirement.finish().await;
                     });
                 }
             }
-            for key in &wanted {
-                if servers.contains_key(key) {
+            for (key, group) in wanted {
+                // Disconnect and re-registration can coalesce into one watch
+                // update. Reuse the RPC handler but invalidate peer caches.
+                let route = match servers.entry(key.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let weak = Arc::downgrade(self);
+                        let registry = self.registry.clone();
+                        let target = self.target_load;
+                        let affinity: RequestAffinity<pb::Job> =
+                            Arc::new(move |job| registry.affinity(&job_key(job), target));
+                        let server = RpcServer::register::<pb::Job, rpc::JobRequestResponse, _, _>(
+                            self.bus.clone(),
+                            spec(key.method, key.topics.clone()),
+                            limits(),
+                            move |_, job| {
+                                let weak = weak.clone();
+                                async move {
+                                    let cluster = weak.upgrade().ok_or_else(|| {
+                                        RpcError::new("unavailable", "agent service closed")
+                                    })?;
+                                    let state = cluster.assign_local(job).await?;
+                                    // Keep an accepted job even if registering its
+                                    // termination handler fails.
+                                    if let Err(error) = cluster.reconcile().await {
+                                        tracing::error!(%error, "failed to register agent job terminate handler");
+                                    }
+                                    Ok(rpc::JobRequestResponse { state: Some(state) })
+                                }
+                            },
+                            Some(affinity),
+                        ).await?;
+                        entry.insert(RegisteredServer {
+                            server,
+                            announced: None,
+                        })
+                    }
+                };
+                if route
+                    .announced
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, &group))
+                {
                     continue;
                 }
-                let weak = Arc::downgrade(self);
-                let registry = self.registry.clone();
-                let target = self.target_load;
-                let affinity: RequestAffinity<pb::Job> =
-                    Arc::new(move |job| registry.affinity(&job_key(job), target));
-                let server=RpcServer::register::<pb::Job,rpc::JobRequestResponse,_,_>(self.bus.clone(),spec(key.method,key.topics.clone()),limits(),move |_,job|{
-                let weak=weak.clone();async move {let c=weak.upgrade().ok_or_else(||RpcError::new("unavailable","agent service closed"))?;let state=c.assign_local(job).await?;
-                    // Go keeps a genuinely running job even if registering its
-                    // terminate topic fails; do not replace its positive state.
-                    if let Err(error)=c.reconcile().await {tracing::error!(%error,"failed to register agent job terminate handler");}
-                    Ok(rpc::JobRequestResponse{state:Some(state)})}
-            },Some(affinity)).await?;
-                servers.insert(key.clone(), server);
                 if let Err(error) = self
                     .bus
                     .publish(
@@ -357,6 +400,8 @@ impl Cluster {
                     .await
                 {
                     tracing::error!(%error,"failed to publish agent WorkerRegistered");
+                } else {
+                    route.announced = Some(group);
                 }
             }
             for id in jobs {
@@ -393,7 +438,13 @@ impl Cluster {
                     None,
                 )
                 .await?;
-                servers.insert(key, server);
+                servers.insert(
+                    key,
+                    RegisteredServer {
+                        server,
+                        announced: None,
+                    },
+                );
             }
             Ok(())
         })
@@ -609,8 +660,8 @@ impl Cluster {
             let _ = task.await;
         }
         let servers = std::mem::take(&mut *self.servers.lock().await);
-        for (_, server) in servers {
-            server.close().await;
+        for (_, route) in servers {
+            route.server.close().await;
         }
         let mut jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
         while jobs.join_next().await.is_some() {}

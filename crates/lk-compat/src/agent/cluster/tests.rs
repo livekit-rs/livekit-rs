@@ -967,3 +967,51 @@ fn colliding_topic_never_exposes_a_second_group_or_evicts_its_owner() {
     registry.close_all();
     assert!(registry.all_groups().is_empty());
 }
+
+#[tokio::test]
+async fn replacement_on_retained_topic_invalidates_remote_discovery() {
+    let bus = bus();
+    let caller = node(bus.clone()).await;
+    let owner = node(bus).await;
+    let register = |id: &str, name: &str, ns: &str| {
+        let reg = Registration::from_request(id.into(), 1, &request(name, ns, "")).unwrap();
+        owner.registry.register(reg, mpsc::channel(1).0).unwrap();
+    };
+    let wait_for_notice = async |epoch: u64| {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while caller.cache_epoch.load(Ordering::Acquire) == epoch {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let epoch = caller.cache_epoch.load(Ordering::Acquire);
+    register("first", "help", "desk");
+    owner.reconcile().await.unwrap();
+    wait_for_notice(epoch).await;
+    let mut old = caller.discover("help".into(), 0, String::new());
+    assert_eq!(old.recv().await.unwrap().namespace, "desk");
+    let epoch = caller.cache_epoch.load(Ordering::Acquire);
+    // Force both changes into the same reconciliation, retaining help_desk.
+    let lock = owner.servers.lock().await;
+    owner.registry.disconnect("first");
+    register("next", "help_desk", "");
+    drop(lock);
+    owner.reconcile().await.unwrap();
+    wait_for_notice(epoch).await;
+    let mut new = caller.discover("help_desk".into(), 0, String::new());
+    assert_eq!(new.recv().await.unwrap().namespace, "");
+    // Even an identical key starts a new group after the last disconnect.
+    let epoch = caller.cache_epoch.load(Ordering::Acquire);
+    let lock = owner.servers.lock().await;
+    owner.registry.disconnect("next");
+    register("rejoined", "help_desk", "");
+    drop(lock);
+    owner.reconcile().await.unwrap();
+    wait_for_notice(epoch).await;
+    drop((old, new));
+    caller.shutdown().await;
+    owner.registry.close_all();
+    owner.shutdown().await;
+}
