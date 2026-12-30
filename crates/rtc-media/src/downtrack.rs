@@ -234,7 +234,6 @@ pub(crate) struct DownTrack {
     pub current: i32,
     reference_spatial: Option<usize>,
     reference_reports: [bool; 3],
-    vp8_temporal: u8,
     vp8_ids: Vp8Counters,
     // Input picture IDs are extended by the depacketizer and scoped to one source.
     vp8_source_ssrc: Option<u32>,
@@ -358,7 +357,6 @@ impl DownTrack {
             current: INVALID_SPATIAL,
             reference_spatial: None,
             reference_reports: [false; 3],
-            vp8_temporal: 0,
             vp8_ids: Vp8Counters::default(),
             vp8_source_ssrc: None,
             vp8_restart_pending: false,
@@ -984,7 +982,7 @@ impl DownTrack {
             return Some(temporal);
         }
         if up.mime.eq_ignore_ascii_case("video/vp8") {
-            Some(self.vp8_temporal)
+            Some(self.one_dd.temporal)
         } else if up.svc
             || up.mime.eq_ignore_ascii_case("video/av1")
             || up.mime.eq_ignore_ascii_case("video/vp9")
@@ -1122,17 +1120,17 @@ impl DownTrack {
     /// VP8 Select operates at packet boundaries in Go. Here the depacketizer
     /// delivers one complete frame, so a downgrade applies after this frame.
     fn select_vp8_temporal(&mut self, tid: u8, sync: bool, keyframe: bool, target: u8) -> bool {
-        let current = self.vp8_temporal;
+        let current = self.one_dd.temporal;
         if current > target {
-            self.vp8_temporal = target;
+            self.one_dd.temporal = target;
             return tid <= current;
         }
         if keyframe && tid <= target {
-            self.vp8_temporal = target;
+            self.one_dd.temporal = target;
         } else if current < target && sync && tid == current + 1 {
-            self.vp8_temporal = tid;
+            self.one_dd.temporal = tid;
         }
-        tid <= self.vp8_temporal
+        tid <= self.one_dd.temporal
     }
 
     pub(crate) fn on_vp8_frame(
@@ -1165,7 +1163,7 @@ impl DownTrack {
         }
         let source_gap = source_gap && !self.resync;
         if self.current != before {
-            self.vp8_temporal = frame.layer_index;
+            self.one_dd.temporal = frame.layer_index;
         }
         if self.current != before || self.resync {
             // A mapped RTP clock can commit before the descriptor is rewritten.
@@ -1831,6 +1829,37 @@ mod tests {
         assert!(!down.select_vp8_temporal(1, true, false, 0));
         assert!(down.select_vp8_temporal(0, false, true, 2));
         assert!(down.select_vp8_temporal(2, false, false, 2));
+    }
+
+    #[test]
+    fn vp8_payload_fallback_keeps_the_last_descriptor_layer() {
+        let now = Instant::now();
+        let mut down = video(now);
+        down.target = 0;
+        down.one_dd.start_source(1, 0);
+        let mut rx = crate::av1::PacketReceiver::default();
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        ext.user_values.set(crate::av1::RawDescriptor(std::sync::Arc::from(
+            [0xc0, 0, 1, 0x80, 0x01, 0xba, 0x20],
+        )));
+        let packet = rx.parse(&ext, 1, now, false).unwrap();
+        assert_eq!(down.one_dd.select(&packet, 2, true, false, true), Some(2));
+        down.commit_one_dd_selection(0, 2, now);
+        let frame = str0m::format::Vp8CodecExtra {
+            picture_id: Some(2),
+            tl0_picture_id: Some(1),
+            layer_index: 2,
+            sync: false,
+            discardable: false,
+            is_keyframe: false,
+        };
+        // The first payload-only delta is already on the locked layer.
+        assert_eq!(
+            down.on_vp8_frame(0, frame, Some(42), false, 2, now),
+            Forward::Send { resumed: false },
+        );
+        assert!(down.select_vp8_temporal(2, false, false, 0));
+        assert!(!down.select_vp8_temporal(2, false, false, 2));
     }
 
     #[test]

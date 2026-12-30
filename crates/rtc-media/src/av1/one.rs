@@ -46,7 +46,9 @@ pub(crate) struct OneSelector {
     pub reference: Option<i32>,
     pub disabled: bool,
     vp8_picture_ids: bool,
-    temporal: u8,
+    // Go keeps Base.currentLayer when switching from DD to VP8 payload
+    // selection. A filtered marker may already have lowered this layer.
+    pub(crate) temporal: u8,
     references: FrameHistory,
     decisions: FrameHistory,
     descriptor_source: Option<(u64, u64)>,
