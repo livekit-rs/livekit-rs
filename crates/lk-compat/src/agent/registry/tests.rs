@@ -121,6 +121,20 @@ fn stale_worker_status_does_not_regress_load_or_draining_but_zero_seq_applies() 
     assert!(!w.draining);
 }
 #[tokio::test]
+async fn missing_room_is_rejected_before_worker_signalling() {
+    let registry = Registry::new(Limits::default());
+    let (tx, mut rx) = mpsc::channel(1);
+    registry.register(registration(), tx).unwrap();
+    let mut invalid = job();
+    invalid.room = None;
+    let result = registry
+        .assign("AW_test", invalid, 100, |_, _, _| unreachable!())
+        .await;
+    assert!(matches!(result, Err(WorkerError::InvalidJob)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+}
+
+#[tokio::test]
 async fn availability_accept_then_assignment_registers_running_before_worker_updates_and_ends_only_on_real_update()
  {
     let r = Registry::new(Limits::default());

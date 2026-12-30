@@ -214,6 +214,47 @@ async fn upgrade(
     }
     ws.on_upgrade(move |socket| session(state, socket, protocol, grants.api_key))
 }
+impl WorkerHttpState {
+    pub(super) fn simulate_job(
+        registry: &Registry,
+        tokens: &Arc<TokenMinter>,
+        id: &str,
+        request: pb::SimulateJobRequest,
+        simulated: &mut JoinSet<()>,
+    ) -> Result<(), WorkerError> {
+        if request.room.is_none() {
+            return Err(WorkerError::InvalidJob);
+        }
+        // Go HandleSimulateJob drops overlapping requests without closing
+        // the connection. The slot lasts until assignment returns.
+        while simulated.try_join_next().is_some() {}
+        if !simulated.is_empty() {
+            return Ok(());
+        }
+        let registry = registry.clone();
+        let tokens = tokens.clone();
+        let worker = id.to_owned();
+        let registration = registry.registration(id).ok_or(WorkerError::Closed)?;
+        let job = pb::Job {
+            id: rtc_core::ids::new_sid("AJ_"),
+            r#type: if request.participant.is_some() { 1 } else { 0 },
+            room: request.room,
+            participant: request.participant,
+            namespace: registration.key.namespace,
+            agent_name: registration.key.agent_name,
+            ..Default::default()
+        };
+        simulated.spawn(async move {
+            let _ = registry
+                .assign(&worker, job, now_ns(), |r, j, a| {
+                    super::token::mint_assignment(&tokens, &r.api_key, r, j, a, now_ms() / 1000)
+                })
+                .await;
+        });
+        Ok(())
+    }
+}
+
 fn now_ms() -> i64 {
     rtc_core::util::unix_ms()
 }
@@ -480,37 +521,13 @@ async fn session(mut state: WorkerHttpState, socket: WebSocket, protocol: i64, a
                     .await?
                 }
                 Some(pb::worker_message::Message::SimulateJob(request)) => {
-                    while simulated.try_join_next().is_some() {}
-                    if simulated.len() >= 256 {
-                        return Err(WorkerError::Capacity);
-                    }
-                    let registry = state.registry.clone();
-                    let tokens = state.tokens.clone();
-                    let worker = id.clone();
-                    let registration = registry.registration(&id).ok_or(WorkerError::Closed)?;
-                    let job = pb::Job {
-                        id: rtc_core::ids::new_sid("AJ_"),
-                        r#type: if request.participant.is_some() { 1 } else { 0 },
-                        room: request.room,
-                        participant: request.participant,
-                        namespace: registration.key.namespace,
-                        agent_name: registration.key.agent_name,
-                        ..Default::default()
-                    };
-                    simulated.spawn(async move {
-                        let _ = registry
-                            .assign(&worker, job, now_ns(), |r, j, a| {
-                                super::token::mint_assignment(
-                                    &tokens,
-                                    &r.api_key,
-                                    r,
-                                    j,
-                                    a,
-                                    now_ms() / 1000,
-                                )
-                            })
-                            .await;
-                    });
+                    WorkerHttpState::simulate_job(
+                        &state.registry,
+                        &state.tokens,
+                        &id,
+                        request,
+                        &mut simulated,
+                    )?;
                 }
                 _ => {
                     return Err::<(), WorkerError>(WorkerError::InvalidRegistration(

@@ -53,6 +53,8 @@ pub enum WorkerError {
     NoCapacity,
     #[error("agent worker availability timeout")]
     AvailabilityTimeout,
+    #[error("job must include a room")]
+    InvalidJob,
     #[error("duplicate job assignment")]
     DuplicateJob,
     #[error("no running job for given jobID")]
@@ -592,6 +594,9 @@ impl Registry {
             &pb::AvailabilityResponse,
         ) -> Result<String, WorkerError>,
     {
+        if job.room.is_none() {
+            return Err(WorkerError::InvalidJob);
+        }
         let (outbound, registration, receiver, generation) = {
             let mut state = self.inner.lock().unwrap();
             state.next_pending = state.next_pending.wrapping_add(1);

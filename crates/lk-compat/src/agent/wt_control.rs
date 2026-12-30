@@ -334,37 +334,13 @@ pub async fn session_with_endpoints<R, W>(
                     .await?
                 }
                 Some(pb::worker_message::Message::SimulateJob(request)) => {
-                    while simulated.try_join_next().is_some() {}
-                    if simulated.len() >= 256 {
-                        return Err(WorkerError::Capacity);
-                    }
-                    let registry = state.registry.clone();
-                    let tokens = state.tokens.clone();
-                    let worker = id.clone();
-                    let registration = registry.registration(&id).ok_or(WorkerError::Closed)?;
-                    let job = pb::Job {
-                        id: rtc_core::ids::new_sid("AJ_"),
-                        r#type: if request.participant.is_some() { 1 } else { 0 },
-                        room: request.room,
-                        participant: request.participant,
-                        namespace: registration.key.namespace,
-                        agent_name: registration.key.agent_name,
-                        ..Default::default()
-                    };
-                    simulated.spawn(async move {
-                        let _ = registry
-                            .assign(&worker, job, now_ns(), |r, j, a| {
-                                super::token::mint_assignment(
-                                    &tokens,
-                                    &r.api_key,
-                                    r,
-                                    j,
-                                    a,
-                                    now_ms() / 1000,
-                                )
-                            })
-                            .await;
-                    });
+                    WorkerHttpState::simulate_job(
+                        &state.registry,
+                        &state.tokens,
+                        &id,
+                        request,
+                        &mut simulated,
+                    )?;
                 }
                 _ => {
                     return Err::<(), WorkerError>(WorkerError::InvalidRegistration(
@@ -761,6 +737,40 @@ mod tests {
             Some(pb::server_message::Message::Pong(p)) => assert_eq!(p.last_timestamp, 5555),
             other => panic!("expected pong, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn simulation_drops_overlap_but_rejects_missing_room_even_when_busy() {
+        let mut peer = spawn_session(fixture());
+        send_worker(&mut peer, register_request("sim")).await;
+        recv_server(&mut peer).await.unwrap();
+        let simulate = |room| pb::WorkerMessage {
+            message: Some(pb::worker_message::Message::SimulateJob(
+                pb::SimulateJobRequest {
+                    room,
+                    ..Default::default()
+                },
+            )),
+        };
+        send_worker(&mut peer, simulate(Some(pb::Room::default()))).await;
+        assert!(matches!(
+            recv_server(&mut peer).await.unwrap().message,
+            Some(pb::server_message::Message::Availability(_))
+        ));
+        // Hold the first offer open. A second offer or a disconnect is a failure.
+        send_worker(&mut peer, simulate(Some(pb::Room::default()))).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), recv_server(&mut peer))
+                .await
+                .is_err()
+        );
+        send_worker(&mut peer, simulate(None)).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), recv_server(&mut peer))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

@@ -863,6 +863,7 @@ async fn availability_timeout_is_ten_seconds() {
                 "AW_to",
                 pb::Job {
                     id: "AJ_to".into(),
+                    room: Some(pb::Room::default()),
                     ..Default::default()
                 },
                 1,
@@ -982,6 +983,7 @@ async fn update_job_state_machine_and_termination_pairing() {
                 "AW_uj",
                 pb::Job {
                     id: "AJ_uj".into(),
+                    room: Some(pb::Room::default()),
                     ..Default::default()
                 },
                 100,
@@ -1067,6 +1069,7 @@ async fn update_job_state_machine_and_termination_pairing() {
                 "AW_uj",
                 pb::Job {
                     id: "AJ_again".into(),
+                    room: Some(pb::Room::default()),
                     ..Default::default()
                 },
                 500,
@@ -1134,6 +1137,7 @@ async fn failed_termination_never_reports_a_succeeded_job() {
                 "AW_ft",
                 pb::Job {
                     id: "AJ_ft".into(),
+                    room: Some(pb::Room::default()),
                     ..Default::default()
                 },
                 1,
@@ -1189,6 +1193,7 @@ async fn failed_termination_never_reports_a_succeeded_job() {
             "AW_d",
             pb::Job {
                 id: "AJ_d".into(),
+                room: Some(pb::Room::default()),
                 ..Default::default()
             },
             1,
