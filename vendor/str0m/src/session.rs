@@ -887,17 +887,19 @@ impl Session {
     // Go binds TWCC per receiver. FlexFEC uses the primary buffer, while
     // RTX has its own binding independent of primary codec feedback.
     fn publisher_transport_sequence(
-        media: Option<&Media>,
+        medias: &[Media],
+        mid: Mid,
         active_pt: Option<Pt>,
         rtx: bool,
         session_exts: &ExtensionMap,
         header: &RtpHeader,
         buf: &[u8],
     ) -> Option<u16> {
-        let Some(media) = media.filter(|m| !m.video_feedback.is_empty()) else {
+        let media = medias.iter().find(|m| m.mid() == mid)?;
+        if media.video_feedback.is_empty() {
             // Direct API streams do not have an SDP feedback table.
             return header.ext_vals.transport_cc;
-        };
+        }
         if !rtx
             && !media.video_feedback.iter().any(|f| {
                 f.transport_cc && active_pt.is_none_or(|pt| pt == f.pt)
@@ -906,7 +908,21 @@ impl Session {
             return None;
         }
         let map = media.remote_extmap();
-        let id = map.id_of(Extension::TransportSequenceNumber)?;
+        let Some(id) = map.id_of(Extension::TransportSequenceNumber) else {
+            // Pion passes global video receiver parameters to each stream,
+            // even when only one m-line advertised this extension. Do not
+            // advertise it back on other m-lines or reinterpret another ID.
+            let sequence = header.ext_vals.transport_cc?;
+            let shared = session_exts.id_of(Extension::TransportSequenceNumber)?;
+            if map.lookup(shared).is_some() {
+                return None;
+            }
+            return medias.iter().any(|m| {
+                m.kind().is_video()
+                    && !m.disabled()
+                    && m.remote_extmap().lookup(shared) == Some(&Extension::TransportSequenceNumber)
+            }).then_some(sequence);
+        };
         if session_exts.id_of(Extension::TransportSequenceNumber) == Some(id) {
             return header.ext_vals.transport_cc;
         }
@@ -1121,7 +1137,8 @@ impl Session {
         if self.enable_twcc_feedback
             && let Some(profile) = &mut self.livekit_publisher_twcc
             && let Some(transport_cc) = Self::publisher_transport_sequence(
-                self.medias.iter().find(|m| m.mid() == primary.mid()),
+                &self.medias,
+                primary.mid(),
                 primary.receive_traffic.active_payload_type(),
                 false,
                 &self.exts,
@@ -1617,16 +1634,9 @@ impl Session {
         let transport_cc = if ssrc.is_probe() {
             header.ext_vals.transport_cc
         } else if self.livekit_publisher_twcc.is_some() && packet_params.spec().codec.is_video() {
-            self.medias.iter().find(|m| m.mid() == mid).and_then(|media| {
-                Self::publisher_transport_sequence(
-                    Some(media),
-                    Some(pt),
-                    is_repair,
-                    &self.exts,
-                    &header,
-                    buf,
-                )
-            })
+            Self::publisher_transport_sequence(
+                &self.medias, mid, Some(pt), is_repair, &self.exts, &header, buf,
+            )
         } else {
             header.ext_vals.transport_cc.filter(|_| {
                 self.medias.iter().find(|m| m.mid() == mid)
@@ -3591,6 +3601,43 @@ mod tests {
     use crate::RtcConfig;
     use crate::io::DATAGRAM_MTU_TARGET;
     use crate::packet::RedEncoder;
+
+    #[test]
+    fn publisher_twcc_shares_video_receiver_id_without_changing_the_answer() {
+        use crate::{Rtc, change::SdpOffer, media::MediaKind};
+        crate::init_crypto_default();
+        for keep in 0..=2 {
+            let now = Instant::now();
+            let mut client = Rtc::builder().build(now);
+            let mut server = Rtc::builder().build(now);
+            server.direct_api().enable_livekit_publisher_twcc();
+            let mut change = client.sdp_api();
+            for _ in 0..2 {
+                change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+            }
+            let (offer, _) = change.apply().unwrap();
+            let mut section = 0;
+            let text: String = offer.to_sdp_string().split_inclusive('\n').filter(|line| {
+                if line.starts_with("m=") {
+                    section += 1;
+                }
+                !line.contains("transport-wide") || section == keep
+            }).collect();
+            let offer = SdpOffer::from_sdp_string(&text).unwrap();
+            let answer = server.sdp_api().accept_offer(offer).unwrap();
+            assert_eq!(answer.to_sdp_string().matches("transport-wide").count(), usize::from(keep != 0));
+            let session = &server.session;
+            let mut header = RtpHeader::default();
+            header.ext_vals.transport_cc = Some(471);
+            for media in &session.medias {
+                let pt = media.video_feedback.iter().find(|f| f.transport_cc).unwrap().pt;
+                let seq = Session::publisher_transport_sequence(
+                    &session.medias, media.mid(), Some(pt), false, &session.exts, &header, &[],
+                );
+                assert_eq!(seq, (keep != 0).then_some(471), "keep={keep} mid={:?}", media.mid());
+            }
+        }
+    }
 
     #[test]
     fn livekit_publisher_twcc_matches_packet_trigger_thresholds() {
