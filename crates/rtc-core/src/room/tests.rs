@@ -4157,6 +4157,47 @@ fn data_track_first_publish_announces_active_publisher_immediately() {
 }
 
 #[test]
+fn data_track_retry_window_starts_at_route_loss_and_expires_on_regrant() {
+    for delay in [3, 63] {
+        let (mut room, now) = room();
+        let publisher = room.join(params("pub", 17, true), now).unwrap();
+        let mut options = params("sub", 17, true);
+        options.auto_subscribe_data_track = true;
+        let sub = room.join(options, now).unwrap();
+        activate_data_participant(&mut room, &sub.sid, now);
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::PublishDataTrack(data_publish(3, "position")),
+            now,
+        );
+        let track = room.participants[&publisher.sid].info.data_tracks[0].sid.clone();
+        let subscriber = &room.participants[&sub.sid];
+        assert!(subscriber.data_subscriptions[&track].handle.is_some());
+        let identity = subscriber.info.identity.clone();
+        let mut permission = subscriber.info.permission.clone();
+        let mut grant = |room: &mut Room, enabled, at| {
+            permission.can_subscribe = enabled;
+            room.api_update_participant(
+                &identity, "", "", &Default::default(), Some(permission.clone()), at,
+            )
+            .unwrap();
+        };
+        let lost = now + Duration::from_secs(120);
+        grant(&mut room, false, lost);
+        room.remove_participant(&publisher.sid, DisconnectReason::ClientInitiated, true, lost);
+        let restored = lost + Duration::from_secs(delay);
+        grant(&mut room, true, restored);
+        if delay == 3 {
+            room.reconcile_missing_subscriptions(restored);
+            assert!(room.participants[&sub.sid].data_subscriptions.contains_key(&track));
+            room.reconcile_missing_subscriptions(lost + Duration::from_secs(63));
+        }
+        assert!(!room.participants[&sub.sid].data_subscriptions.contains_key(&track));
+    }
+}
+
+#[test]
 fn data_track_unpublish_only_retires_observed_routes() {
     for enabled in [true, false] {
         let (mut room, now) = room();

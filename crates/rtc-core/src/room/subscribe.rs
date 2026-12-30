@@ -341,9 +341,7 @@ impl Room {
                 if let Some(until) = sub.keep_until {
                     return now < until;
                 }
-                !can_subscribe
-                    || sub.observing_source
-                    || now.saturating_duration_since(sub.desired_since) <= Duration::from_secs(60)
+                !sub.missing_expired(can_subscribe, now)
             });
             if participant.data_subscriptions.len() != before {
                 expired_data.push(sid.clone());

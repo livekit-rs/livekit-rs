@@ -145,6 +145,14 @@ pub(crate) struct DataSubscription {
     pub target_fps: Option<u32>,
 }
 
+impl DataSubscription {
+    pub(super) fn missing_expired(&self, can_subscribe: bool, now: Instant) -> bool {
+        can_subscribe
+            && !self.observing_source
+            && now.saturating_duration_since(self.desired_since) > Duration::from_secs(60)
+    }
+}
+
 /// Publisher-side demand state for one published data track, the Rust shape of the three
 /// `DataTrack` fields behind `datatrack.go:239-265`.
 #[derive(Debug, Clone, Copy)]

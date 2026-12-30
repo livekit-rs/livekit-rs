@@ -344,6 +344,18 @@ impl Room {
             // Resolve the track before considering the recorder exemption. A
             // pending subscription has no downtrack and must not consume a handle.
             let publisher = self.data_publisher(&track);
+            // A grant change triggers a lookup before the next periodic pass.
+            // Only a missing source can expire a desired subscription.
+            if publisher.is_none()
+                && let Some(p) = self.participants.get_mut(&subscriber)
+                && p.data_subscriptions.get(&track).is_some_and(|sub| {
+                    sub.missing_expired(p.info.permission.can_subscribe, now)
+                })
+            {
+                p.data_subscriptions.remove(&track);
+                self.send_data_handles(&subscriber);
+                continue;
+            }
             // Go reports the first resolved permission (including an initial denial)
             // and changes only. A missing track or a disabled subscriber has no result.
             let permission = publisher.as_ref().and_then(|sid| {
@@ -406,6 +418,9 @@ impl Room {
                 p.next_data_handle = handle;
                 sub.handle = Some(handle);
             } else {
+                // Go recordAttempt(true) clears the failure count. The first
+                // failed retry after close starts a fresh lookup window.
+                sub.desired_since = now;
                 sub.handle = None;
                 sub.observing_source = permission.is_some();
             }
