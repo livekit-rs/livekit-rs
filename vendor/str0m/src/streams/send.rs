@@ -989,7 +989,12 @@ impl StreamTx {
     /// positions. Skip holes, stale payload types and primary padding.
     pub(crate) fn recent_probe_sequences(&mut self) -> std::collections::VecDeque<u64> {
         let end = *self.last_sent_seq_no;
-        (end.saturating_sub(5)..=end)
+        // Go's unsigned end - 5 starts above end for low initial sequence
+        // numbers. An empty replay list selects RTX padding in that case.
+        let Some(start) = end.checked_sub(5) else {
+            return Default::default();
+        };
+        (start..=end)
             .filter(|&seq| self.can_replay_probe(seq))
             .collect()
     }
@@ -4099,6 +4104,33 @@ mod test {
         assert!(stream.remote_acked_ssrc);
         stream.reset_ssrc(52.into(), Some(54.into()));
         assert!(!stream.remote_acked_ssrc && !stream.remote_acked_rtx_ssrc);
+    }
+
+    #[test]
+    fn probe_replay_requires_a_representable_six_position_window() {
+        let now = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut stream = StreamTx::new(
+            42.into(), Some(44.into()), MidRid(Mid::from("vid"), None), false, 1200,
+        );
+        for seq in [4u64, 5, 10, 65535, 65537] {
+            stream.write_rtp(
+                RtpWrite::new(96.into(), seq.into(), 90000, now, vec![0x10; 100])
+                    .nackable(true),
+            );
+            stream.send_queue.handle_timeout(now);
+            stream.poll_packet(now, &ExtensionMap::empty(), None, codecs.params(), &mut vec![])
+                .unwrap();
+            assert!(stream.can_replay_probe(seq));
+            let selected = stream.recent_probe_sequences();
+            match seq {
+                4 => assert!(selected.is_empty()),
+                5 => assert_eq!(selected, [4, 5]),
+                10 => assert_eq!(selected, [5, 10]),
+                65535 => assert_eq!(selected, [65535]),
+                _ => assert_eq!(selected, [65535, 65537]),
+            }
+        }
     }
 
     #[test]
