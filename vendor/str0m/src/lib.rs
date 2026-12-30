@@ -779,6 +779,22 @@ use rtp_::{Bitrate, DataSize, Ssrc};
 
 /// Low level RTP access.
 pub mod rtp {
+    /// Per-source dependency descriptor state for video admission.
+    #[derive(Debug, Default)]
+    pub enum DescriptorState {
+        /// No structure received yet.
+        #[default]
+        Waiting,
+        /// A valid structure has arrived.
+        Ready,
+        /// The stream has fallen back to payload layer information.
+        Disabled,
+    }
+
+    /// Validate non-padding video packets, including packets recovered by FEC.
+    pub type VideoAdmission =
+        fn(crate::format::Codec, &RtpHeader, &[u8], &mut DescriptorState) -> bool;
+
     /// Feedback for RTP.
     pub mod rtcp {
         pub use crate::rtp_::AppSpecificFeedback;
@@ -1544,14 +1560,9 @@ impl Rtc {
         self.session.video_packet_events = enabled;
     }
 
-    /// Check non-padding VP9 packets before SFU activity tracking, including FEC repairs.
-    /// With no callback all VP9 packets are admitted.
-    /// The last argument tracks DD fallback for this source and resets with its traffic tracker.
-    pub fn set_vp9_admission(
-        &mut self,
-        admit: Option<fn(&crate::rtp::RtpHeader, &[u8], &mut bool) -> bool>,
-    ) {
-        self.session.vp9_admission = admit;
+    /// Check VP8, VP9 and AV1 packets before SFU activity tracking.
+    pub fn set_video_admission(&mut self, admit: Option<crate::rtp::VideoAdmission>) {
+        self.session.video_admission = admit;
     }
 
     /// Declare a LiveKit upstream FlexFEC-03 repair flow: the repair SSRC, the media SSRC it

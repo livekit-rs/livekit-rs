@@ -24,7 +24,7 @@ enum ReportProfile {
     InvalidHevc,
     InvalidVp8,
     InvalidVp9(u8),
-    TruncatedVp9Dd,
+    InvalidDd(Codec, &'static [u8]),
     H26x { codec: Codec, complete: bool },
     MissingDd,
     MissingAv1Dd,
@@ -44,7 +44,7 @@ fn report_after(
     let layered = profile == ReportProfile::LayeredVp9;
     let invalid_hevc = profile == ReportProfile::InvalidHevc;
     let invalid_vp8 = profile == ReportProfile::InvalidVp8;
-    let short_dd = profile == ReportProfile::TruncatedVp9Dd;
+    let short_dd = matches!(profile, ReportProfile::InvalidDd(..));
     let invalid = short_dd || invalid_hevc || invalid_vp8 || matches!(profile, ReportProfile::InvalidVp9(_));
     let h26x = invalid_hevc || matches!(profile, ReportProfile::H26x { .. });
     let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::PartialVp9Key | ReportProfile::UnassembledVp8);
@@ -53,11 +53,11 @@ fn report_after(
     let missing_av1 = late_av1 || profile == ReportProfile::MissingAv1Dd;
     let missing_dd = missing_av1 || profile == ReportProfile::MissingDd;
     let two_fragments = assembled || missing_dd;
-    let vp8 = invalid_vp8 || matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd
+    let vp8 = invalid_vp8 || matches!(profile, ReportProfile::InvalidDd(Codec::Vp8, _) | ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd
         | ReportProfile::UnassembledVp8 | ReportProfile::AssembledVp8);
     let selected = match profile {
         ReportProfile::InvalidHevc => Codec::H265,
-        ReportProfile::H26x { codec, .. } => codec,
+        ReportProfile::H26x { codec, .. } | ReportProfile::InvalidDd(codec, _) => codec,
         ReportProfile::SparseAv1 => Codec::Av1,
         _ if missing_av1 => Codec::Av1,
         _ if vp8 => Codec::Vp8,
@@ -397,11 +397,11 @@ fn report_after(
                     start_payload[1] = 5;
                     end_payload[1] = 5;
                 }
-                if short_dd {
-                    for (id, flag) in [(1u64, 0x28), (2, 0x24)] {
+                if let ReportProfile::InvalidDd(_, raw) = profile {
+                    for id in 1..=2u64 {
                         let mut values = str0m::rtp::ExtensionValues::default();
-                        values.user_values.set(crate::av1::RawDescriptor(vec![0xc0, 0].into()));
-                        let mut payload = vec![flag, 0, 0, 1];
+                        values.user_values.set(crate::av1::RawDescriptor(raw.into()));
+                        let mut payload = vec![0x10, 1, 0, 1];
                         payload.resize(90, 0);
                         writer.write_rtp(
                             RtpWrite::new(pt, id.into(), 3000, now, payload)
@@ -511,7 +511,7 @@ fn report_after(
             drop(deliver);
             assert_eq!(wire_packets.len(), 2);
             assert!(up.packet_tracking_eligible());
-            assert!(!up.layer_available(0, now));
+            assert!(!up.layer_available(0, now), "{profile:?}");
             assert_eq!(up.next_bitrate_report(), None);
             return first_bitrate;
         }
@@ -1071,12 +1071,16 @@ fn out_of_range_vp9_layers_cannot_activate_a_polled_tracker() {
 }
 
 #[test]
-fn truncated_vp9_dd_cannot_activate_a_polled_tracker() {
-    let now = Instant::now();
-    let mut engine = engine(now);
-    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)); 3];
-    assert_eq!(
-        report_after(engine, TrackSource::Camera, now, ReportProfile::TruncatedVp9Dd),
-        [None; 3],
-    );
+fn invalid_dd_cannot_activate_a_polled_tracker() {
+    for codec in [Codec::Av1, Codec::Vp8, Codec::Vp9] {
+        for raw in [&[0xc0, 0][..], &[0xc0, 0, 1], &[0xc0, 0, 1, 0x80]] {
+            let now = Instant::now();
+            let mut engine = engine(now);
+            engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)); 3];
+            assert_eq!(
+                report_after(engine, TrackSource::Camera, now, ReportProfile::InvalidDd(codec, raw)),
+                [None; 3],
+            );
+        }
+    }
 }

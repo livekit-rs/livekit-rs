@@ -118,7 +118,7 @@ pub(crate) struct Tracker {
     // Unlike the first payload type in the traffic snapshot, this follows
     // in-order codec switches for the current RTX association.
     active_pt: Option<Pt>,
-    pub(crate) vp9_dd_disabled: bool,
+    pub(crate) descriptor_state: crate::rtp::DescriptorState,
     highest_primary: Option<u64>,
     start_sequence: Option<u64>,
     seen: BTreeSet<u64>,
@@ -147,7 +147,7 @@ impl Tracker {
                 restarted_from: None,
             },
             active_pt: None,
-            vp9_dd_disabled: false,
+            descriptor_state: Default::default(),
             highest_primary: None,
             start_sequence: None,
             seen: BTreeSet::new(),
@@ -207,7 +207,7 @@ impl Tracker {
                 self.value.retired = false;
                 self.value.discarded_on_restart = false;
                 self.value.restarted_from = Some(old);
-                self.vp9_dd_disabled = false;
+                self.descriptor_state = Default::default();
                 self.policy = Default::default();
                 self.seen.clear();
                 self.highest_primary = None;

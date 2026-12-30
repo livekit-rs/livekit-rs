@@ -648,17 +648,7 @@ impl MediaEngine {
         }
         rtc.set_ice_selected_receive_timeout(Some(Duration::from_secs(15)));
         rtc.set_video_packet_events(true);
-        rtc.set_vp9_admission(Some(|header, payload, dd_disabled| {
-            // A present DD needs its mandatory three bytes even on encrypted media.
-            // Once a packet lacks DD, Go ignores later extensions for this source.
-            if !*dd_disabled {
-                if let Some(dd) = header.ext_vals.user_values.get::<crate::av1::RawDescriptor>() {
-                    return dd.0.len() >= 3;
-                }
-                *dd_disabled = true;
-            }
-            crate::dd_fallback::vp9(payload).is_some()
-        }));
+        rtc.set_video_admission(Some(crate::av1::admit_video_packet));
         rtc.set_livekit_red_recovery(true);
         // VP8 and H.26x need original packet sizes even for incomplete frames.
         rtc.set_all_video_packet_events(

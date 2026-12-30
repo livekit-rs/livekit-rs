@@ -19,6 +19,40 @@ use std::ops::Range;
 use std::sync::Arc;
 use str0m::rtp::{ExtensionSerializer, ExtensionValues, FramePacketization, FrameUserExtensions};
 
+// Reject invalid DD startup packets before the transport counts them as activity.
+// Leave delta parsing and frame ordering to the receiver once it has a structure.
+pub(crate) fn admit_video_packet(
+    codec: str0m::format::Codec,
+    header: &str0m::rtp::RtpHeader,
+    payload: &[u8],
+    state: &mut str0m::rtp::DescriptorState,
+) -> bool {
+    use str0m::format::Codec;
+    use str0m::rtp::DescriptorState;
+    if !matches!(state, DescriptorState::Disabled) {
+        if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
+            if raw.0.len() < 3 {
+                return false;
+            }
+            if raw.0.get(3).is_some_and(|flags| flags & 0x80 != 0) {
+                let Some(dd) = descriptor::parse(&raw.0, None) else {
+                    return false;
+                };
+                if !dd.first {
+                    return false;
+                }
+                *state = DescriptorState::Ready;
+            }
+            return matches!(state, DescriptorState::Ready);
+        }
+        // Go disables DD after a missing extension only for VP8 and VP9.
+        if codec != Codec::Av1 {
+            *state = DescriptorState::Disabled;
+        }
+    }
+    codec != Codec::Vp9 || crate::dd_fallback::vp9(payload).is_some()
+}
+
 pub(crate) const URI: &str =
     "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension";
 #[derive(Clone, Debug)]
