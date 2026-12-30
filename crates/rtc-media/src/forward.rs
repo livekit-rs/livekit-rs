@@ -1527,7 +1527,12 @@ impl MediaEngine {
                     .ext_vals
                     .user_values
                     .get::<str0m::media::Vp8Forwarding>()
-                    .map(|hint| d.vp8_forwarding(*hint));
+                    .map(|hint| {
+                        let bounds = data.ext_vals.user_values
+                            .get::<str0m::media::Vp8Fragments>()
+                            .and_then(str0m::media::Vp8Fragments::boundary_fields);
+                        d.vp8_frame_forwarding(*hint, bounds)
+                    });
                 // Same-layer and multi-spatial single-stream video already
                 // use the reference RTP clock (Go getRefLayerRTPTimestamp).
                 if resumed && is_video && (data.rid.is_none() || up.svc)

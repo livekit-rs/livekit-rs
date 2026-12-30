@@ -1370,20 +1370,44 @@ impl DownTrack {
         Some(output.into())
     }
 
-    pub(crate) fn vp8_forwarding(
+    #[cfg(test)]
+    fn vp8_forwarding(
+        &mut self,
+        hint: str0m::media::Vp8Forwarding,
+    ) -> str0m::media::Vp8Forwarding {
+        self.vp8_frame_forwarding(hint, None)
+    }
+
+    pub(crate) fn vp8_frame_forwarding(
         &mut self,
         mut hint: str0m::media::Vp8Forwarding,
+        bounds: Option<(u8, u8)>,
     ) -> str0m::media::Vp8Forwarding {
         let restart = std::mem::take(&mut self.vp8_restart_pending) || self.resync;
         let ids = &mut self.vp8_ids;
+        let (first, last) = bounds.unwrap_or((0xf0, 0xf0));
         if ids.picture.last.is_none() {
-            ids.temporal = hint.temporal.is_some();
+            ids.temporal = hint.temporal.is_some() && first & 0x20 != 0;
         }
-        let picture = ids.picture.translate(hint.picture_id, 0x7fff, restart);
-        let base = ids.base.translate(hint.tl0.map(u16::from), 0xff, restart);
-        let key = ids
-            .key
-            .translate(hint.key_index.map(u16::from), 0x1f, restart);
+        // The merged hint includes counters supplied only by continuations.
+        // SetLast/UpdateOffsets see the first packet, while the next source
+        // switch uses the translated values of the final packet.
+        let translate = |counter: &mut Vp8Counter, value: Option<u16>, mask, field: u8| {
+            if first & last & field != 0 {
+                return counter.translate(value, mask, restart);
+            }
+            if restart || counter.last.is_none() {
+                counter.start_source(value.filter(|_| first & field != 0));
+            }
+            let output = counter.translate(value, mask, false);
+            if last & field == 0 && value.is_some() {
+                counter.translate(None, mask, false);
+            }
+            output
+        };
+        let picture = translate(&mut ids.picture, hint.picture_id, 0x7fff, 0x80);
+        let base = translate(&mut ids.base, hint.tl0.map(u16::from), 0xff, 0x40);
+        let key = translate(&mut ids.key, hint.key_index.map(u16::from), 0x1f, 0x10);
         hint.picture_id = hint.picture_id.map(|_| picture);
         hint.tl0 = hint.tl0.map(|_| base as u8);
         hint.key_index = hint.key_index.map(|_| key as u8);
@@ -2152,6 +2176,29 @@ mod tests {
                     Some(wire(expected))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn vp8_fragment_boundaries_determine_source_switch_counters() {
+        use str0m::media::Vp8Forwarding;
+        let hint = |picture, base, key| Vp8Forwarding {
+            picture_id: Some(picture),
+            tl0: Some(base),
+            key_index: Some(key),
+            ..Default::default()
+        };
+        for (bounds, expected) in [
+            ((0xf0, 0), hint(1, 1, 1)),
+            ((0, 0xf0), hint(70, 8, 5)),
+            ((0xf0, 0x80), hint(11, 1, 1)),
+            ((0xf0, 0xf0), hint(11, 8, 4)),
+        ] {
+            let mut down = video(Instant::now());
+            let first = hint(10, 7, 3);
+            assert_eq!(down.vp8_frame_forwarding(first, Some(bounds)), first);
+            down.vp8_restart_pending = true;
+            assert_eq!(down.vp8_forwarding(hint(70, 8, 5)), expected);
         }
     }
 

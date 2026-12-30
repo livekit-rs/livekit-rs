@@ -238,6 +238,13 @@ pub struct ForwardingPacket {
 #[derive(Clone, Debug)]
 pub struct Vp8Fragments(pub(crate) std::sync::Arc<[Vp8Fragment]>);
 
+impl Vp8Fragments {
+    /// VP8 I/L/T/K presence bits on the first and last source packets.
+    pub fn boundary_fields(&self) -> Option<(u8, u8)> {
+        Some((self.0.first()?.fields, self.0.last()?.fields))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Vp8Fragment {
     pub capture: Option<crate::rtp_::AbsCaptureTime>,
