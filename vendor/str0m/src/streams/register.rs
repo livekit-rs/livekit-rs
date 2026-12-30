@@ -4,9 +4,14 @@ use crate::rtp_::{Nack, ReceptionReport, SeqNo};
 
 use super::register_nack::NackRegister;
 
+// RTPStatsReceiver.cHistorySize. This tracks outstanding media holes only.
+// The NACK queue and the repair transport keep their shorter windows.
+const HISTORY: u64 = 8192;
+
 #[derive(Debug)]
 pub struct ReceiverRegister {
     nack: NackRegister,
+    publisher_holes: Option<Box<[u64; (HISTORY / 64) as usize]>>,
 
     /// First sequence number received
     first: Option<SeqNo>,
@@ -81,6 +86,7 @@ impl ReceiverRegister {
     pub fn new(max_seq_no: Option<SeqNo>) -> Self {
         ReceiverRegister {
             nack: NackRegister::new(max_seq_no),
+            publisher_holes: None,
             first: None,
             count: 0,
             time_point_prior: None,
@@ -94,15 +100,61 @@ impl ReceiverRegister {
         }
     }
 
+    pub fn enable_publisher_history(&mut self) {
+        self.publisher_holes.get_or_insert_with(|| Box::new([0; (HISTORY / 64) as usize]));
+    }
+
+    pub fn forget_publisher_history(&mut self) {
+        self.publisher_holes = None;
+    }
+
+    fn publisher_hole(&self, seq: SeqNo) -> bool {
+        let (Some(bits), Some(high)) = (&self.publisher_holes, self.max_seq()) else {
+            return false;
+        };
+        let slot = *seq % HISTORY;
+        seq < high && *high - *seq < HISTORY
+            && bits[(slot / 64) as usize] & (1 << (slot % 64)) != 0
+    }
+
     pub fn accepts(&self, seq: SeqNo) -> bool {
-        self.nack.accepts(seq)
+        self.nack.accepts(seq) || self.publisher_hole(seq)
+    }
+
+    fn record_sequence(&mut self, seq: SeqNo) -> bool {
+        let high = self.max_seq();
+        let filled = self.publisher_hole(seq);
+        let fresh = self.nack.update(seq);
+        if let (Some(bits), Some(high)) = (&mut self.publisher_holes, high) {
+            if seq > high {
+                // Clear stale generations by overwriting each newly covered
+                // slot. Bound work even for a large sequence discontinuity.
+                if *seq - *high >= HISTORY {
+                    bits.fill(u64::MAX);
+                } else {
+                    let mut missing = *high + 1;
+                    while missing < *seq {
+                        let bit = missing % 64;
+                        let width = (64 - bit).min(*seq - missing);
+                        let mask = u64::MAX >> (64 - width);
+                        bits[((missing % HISTORY) / 64) as usize] |= mask << bit;
+                        missing += width;
+                    }
+                }
+            }
+            if seq >= high || filled {
+                let slot = *seq % HISTORY;
+                bits[(slot / 64) as usize] &= !(1 << (slot % 64));
+            }
+        }
+        fresh || filled
     }
 
     /// Mark `seq` as present without counting it as received: it was rebuilt from redundancy
     /// (RFC 2198 RED) rather than arriving on the wire. It will no longer be NACKed or accepted
     /// as new, while `count` (and thus the reception report loss) still reflects wire loss.
     pub fn mark_recovered(&mut self, seq: SeqNo) {
-        self.nack.update(seq);
+        self.record_sequence(seq);
     }
 
     pub fn update(&mut self, seq: SeqNo, arrival: Instant, rtp_time: u32, clock_rate: u32) -> bool {
@@ -110,7 +162,7 @@ impl ReceiverRegister {
             self.first = Some(seq);
         }
 
-        let new = self.nack.update(seq);
+        let new = self.record_sequence(seq);
 
         // Only a sequence number below the highest one was ever reported lost. A packet that
         // extends the top fills nothing, however late it was asked for.
@@ -206,6 +258,7 @@ impl ReceiverRegister {
 
     pub fn clear(&mut self, max_seq_no: Option<SeqNo>) {
         self.nack = NackRegister::new(max_seq_no);
+        self.forget_publisher_history();
         self.count = 0;
         self.first = None;
         self.time_point_prior = None;
@@ -412,6 +465,30 @@ mod test {
         assert_eq!(packets_lost(expected, 4), 0);
         // one of 4 was lost:329
         assert_eq!(packets_lost(expected, 3), 1);
+    }
+
+    #[test]
+    fn late_rtx_history_wraps_without_reopening_stale_holes() {
+        let now = Instant::now();
+        let mut r = ReceiverRegister::new(None);
+        r.enable_publisher_history();
+        for seq in [65_534u64, 65_536, 65_535 + 8191] {
+            assert!(r.update(seq.into(), now, 0, 90_000));
+        }
+        assert!(r.accepts(65_535.into()));
+        assert!(r.update(65_535.into(), now, 0, 90_000));
+        assert!(!r.accepts(65_535.into()));
+        assert!(!r.update(65_535.into(), now, 0, 90_000));
+        assert!(r.update(90_000.into(), now, 0, 90_000));
+        assert!(!r.accepts(81_808.into()));
+        assert!(!r.update(81_808.into(), now, 0, 90_000));
+        assert!(r.accepts(81_809.into()));
+        r.mark_recovered(81_809.into());
+        assert!(!r.accepts(81_809.into()));
+        assert!(!r.accepts(90_000.into()));
+        assert!(r.accepts(85_000.into()));
+        r.forget_publisher_history();
+        assert!(!r.accepts(85_000.into()));
     }
 
     #[test]
@@ -748,10 +825,7 @@ mod test {
     /// exactly where `session.rs` charges it, and the report is taken after every arrival (plus the
     /// closing sample) so the interval ladder advances on the same cadence the reference resets its
     /// snapshot. Check both suppressed intervals and the next sequence on
-    /// emitted reports. Jitter uses a separate estimator. `rtx-very-late`
-    /// is skipped by name because str0m's
-    /// `MAX_MISORDER = 100` refuses that repair outright, which is a buffer window difference this
-    /// patch does not claim to close.
+    /// emitted reports. Jitter uses a separate estimator.
     #[test]
     fn the_sealed_go_reception_report_corpus_replays_on_the_wire_ladder() {
         let path = concat!(
@@ -764,14 +838,9 @@ mod test {
         let mut graded = 0usize;
         let mut suppressed = 0usize;
         let mut lines = 0usize;
-        let mut window_skipped = 0usize;
 
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let scenario = json_string(line, "scenario").expect("scenario");
-            if scenario == "rtx-very-late" {
-                window_skipped += 1;
-                continue;
-            }
             let fec = json_bool(line, "flexfec_negotiated").expect("flexfec_negotiated");
             let plan = json_string(line, "plan").expect("plan");
             let head = line
@@ -787,6 +856,7 @@ mod test {
             );
 
             let mut r = ReceiverRegister::new(None);
+            r.enable_publisher_history();
             let mut arrivals = 0u64;
             for (i, row) in rows.iter().enumerate() {
                 let label = json_string(row, "label").expect("label");
@@ -838,19 +908,15 @@ mod test {
         }
 
         assert_eq!(
-            lines, 20,
-            "two negotiation states over ten replayable plans"
+            lines, 22,
+            "two negotiation states over all eleven plans"
         );
         assert_eq!(
-            window_skipped, 2,
-            "rtx-very-late is excluded in both negotiation states, nothing else"
-        );
-        assert_eq!(
-            graded, 252,
+            graded, 580,
             "every row the reference put on the wire is graded against the ladder"
         );
         assert_eq!(
-            suppressed, 40,
+            suppressed, 44,
             "all empty intervals suppress their reports"
         );
     }

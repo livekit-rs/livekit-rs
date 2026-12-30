@@ -557,6 +557,9 @@ impl StreamRx {
         // Drop the old floor so cached subscriber packets lose their weak
         // source windows, even if the new sequence space starts lower.
         self.history = SourceHistory::default();
+        if let Some(register) = &mut self.register {
+            register.forget_publisher_history();
+        }
         if let Some(queue) = &mut self.publisher_nack {
             queue.restart_source();
         }
@@ -1119,6 +1122,9 @@ impl StreamRx {
             self.register.as_mut().unwrap()
         };
 
+        if !is_repair && self.publisher_nack.is_some() {
+            register.enable_publisher_history();
+        }
         let is_new_packet = register.update(seq_no, now, header.timestamp, clock_rate.get());
         let hole_fill = register.filled_hole();
         if !is_repair && let Some(queue) = &mut self.publisher_nack {

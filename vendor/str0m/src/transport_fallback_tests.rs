@@ -485,6 +485,10 @@ struct RepairLeg {
 
 impl RepairLeg {
     fn new(protected: bool) -> Self {
+        Self::with_publisher(protected, false)
+    }
+
+    fn with_publisher(protected: bool, publisher: bool) -> Self {
         let crypto = crate::crypto::test_default_provider();
         let profile = SrtpProfile::AES128_CM_SHA1_80;
         let material = vec![0x5a; profile.keying_material_len()];
@@ -492,6 +496,7 @@ impl RepairLeg {
         let mut exts = ExtensionMap::empty();
         exts.set(3, Extension::TransportSequenceNumber);
         let mut session = Session::new(&RtcConfig::default().set_rtp_mode(true));
+        session.streams.publisher_nack = publisher;
         session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
         let params = session
             .codec_config
@@ -613,6 +618,32 @@ impl RepairLeg {
             .next()
             .expect("ingress stats for the declared media stream")
             .loss
+    }
+}
+
+#[test]
+fn late_rtx_fills_the_publisher_hole_once_after_the_nack_window() {
+    for protected in [false, true] {
+        let mut leg = RepairLeg::with_publisher(protected, true);
+        leg.media(100);
+        for seq in 102..=260 {
+            leg.media(seq);
+        }
+        assert_eq!(leg.reception_report().packets_lost, 1);
+        let before = leg.received();
+        leg.session.pending_packet.take();
+        leg.repair(101);
+        assert_eq!(
+            *leg.session.pending_packet.take().expect("late RTX must reach RTP output").seq_no,
+            101
+        );
+        leg.repair(101);
+        assert!(leg.session.pending_packet.is_none());
+        assert_eq!(leg.received(), before + 1);
+        leg.media(261);
+        let rr = leg.reception_report();
+        assert_eq!(rr.packets_lost, u32::from(protected));
+        assert_eq!(rr.fraction_lost, 0);
     }
 }
 
