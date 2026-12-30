@@ -913,15 +913,8 @@ impl Session {
             // even when only one m-line advertised this extension. Do not
             // advertise it back on other m-lines or reinterpret another ID.
             let sequence = header.ext_vals.transport_cc?;
-            let shared = session_exts.id_of(Extension::TransportSequenceNumber)?;
-            if map.lookup(shared).is_some() {
-                return None;
-            }
-            return medias.iter().any(|m| {
-                m.kind().is_video()
-                    && !m.disabled()
-                    && m.remote_extmap().lookup(shared) == Some(&Extension::TransportSequenceNumber)
-            }).then_some(sequence);
+            let shared = session_exts.negotiated_video_id(Extension::TransportSequenceNumber)?;
+            return map.lookup(shared).is_none().then_some(sequence);
         };
         if session_exts.id_of(Extension::TransportSequenceNumber) == Some(id) {
             return header.ext_vals.transport_cc;
@@ -3601,6 +3594,37 @@ mod tests {
     use crate::RtcConfig;
     use crate::io::DATAGRAM_MTU_TARGET;
     use crate::packet::RedEncoder;
+
+    #[test]
+    fn publisher_twcc_reoffer_learns_and_retains_receiver_id() {
+        use crate::{Rtc, change::SdpOffer, media::MediaKind};
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let mut client = Rtc::builder().build(now);
+        let mut server = Rtc::builder().build(now);
+        server.direct_api().enable_livekit_publisher_twcc();
+        let mut change = client.sdp_api();
+        change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, _) = change.apply().unwrap();
+        let raw = offer.to_sdp_string().replace("a=extmap:3 ", "a=extmap:13 ");
+        for (advertised, bound) in [(false, false), (true, true), (false, true), (true, true)] {
+            let text: String = raw.split_inclusive('\n').filter(|line| {
+                !line.contains("video-orientation") && (advertised || !line.contains("transport-wide"))
+            }).collect();
+            let offer = SdpOffer::from_sdp_string(&text).unwrap();
+            let answer = server.sdp_api().accept_offer(offer).unwrap();
+            assert_eq!(answer.to_sdp_string().contains("a=extmap:13 "), advertised);
+            let session = &server.session;
+            let media = &session.medias[0];
+            let pt = media.video_feedback.iter().find(|f| f.transport_cc).unwrap().pt;
+            let mut header = RtpHeader::default();
+            header.ext_vals.transport_cc = Some(471);
+            let seq = Session::publisher_transport_sequence(
+                &session.medias, media.mid(), Some(pt), false, &session.exts, &header, &[],
+            );
+            assert_eq!(seq, bound.then_some(471));
+        }
+    }
 
     #[test]
     fn publisher_twcc_shares_video_receiver_id_without_changing_the_answer() {

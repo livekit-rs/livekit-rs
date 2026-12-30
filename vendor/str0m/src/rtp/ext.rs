@@ -355,6 +355,7 @@ pub struct ExtensionMap(Vec<Option<MapEntry>>); // index 0 is extmap:1.
 struct MapEntry {
     ext: Extension,
     locked: bool,
+    negotiated_video: bool,
     audio: bool,
     video: bool,
     custom_applicability: bool,
@@ -410,6 +411,7 @@ impl ExtensionMap {
             video: ext.is_video(),
             ext,
             locked: false,
+            negotiated_video: false,
             custom_applicability: false,
         };
 
@@ -667,6 +669,22 @@ impl ExtensionMap {
             })
             .collect();
         self.remap(&allowed);
+        if !audio {
+            for (id, ext) in allowed {
+                if id != 0
+                    && let Some(Some(entry)) = self.0.get_mut(usize::from(id) - 1)
+                    && entry.ext == *ext
+                {
+                    entry.negotiated_video = true;
+                }
+            }
+        }
+    }
+
+    // Pion retains negotiated receiver parameters across subsequent offers.
+    pub(crate) fn negotiated_video_id(&self, ext: Extension) -> Option<u8> {
+        let id = self.id_of(ext)?;
+        self.0[usize::from(id) - 1].as_ref()?.negotiated_video.then_some(id)
     }
 
     pub(crate) fn remap(&mut self, remote_exts: &[(u8, &Extension)]) {
@@ -692,6 +710,13 @@ impl ExtensionMap {
         else {
             return;
         };
+
+        // A newly offered extension cannot displace a locked BUNDLE mapping.
+        if new_index != old_index
+            && self.0.get(new_index).and_then(Option::as_ref).is_some_and(|e| e.locked)
+        {
+            return;
+        }
 
         // Unwrap OK because index is checking just above.
         let old = self.0[old_index].as_mut().unwrap();
@@ -1705,6 +1730,19 @@ mod test {
             e1.iter_video().collect::<Vec<_>>(),
             vec![(12, &VideoOrientation), (14, &TransportSequenceNumber)]
         );
+    }
+
+    #[test]
+    fn remap_preserves_locked_target_and_distinguishes_audio_from_video() {
+        use Extension::*;
+        let mut map = ExtensionMap::standard();
+        map.remap_with_type(&[(3, &TransportSequenceNumber)], true);
+        assert_eq!(map.negotiated_video_id(TransportSequenceNumber), None);
+        map.remap_with_type(&[(3, &VideoOrientation)], false);
+        assert_eq!(map.lookup(3), Some(&TransportSequenceNumber));
+        assert_eq!(map.negotiated_video_id(VideoOrientation), None);
+        map.remap_with_type(&[(3, &TransportSequenceNumber)], false);
+        assert_eq!(map.negotiated_video_id(TransportSequenceNumber), Some(3));
     }
 
     #[test]

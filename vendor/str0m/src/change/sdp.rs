@@ -1191,6 +1191,12 @@ fn sync_medias<'a>(
                         return index_err(m.mid());
                     }
 
+                    // A re-offer can introduce extensions on an existing MID.
+                    // Keep locked BUNDLE IDs, and learn newly offered ones.
+                    if is_offer && !media.disabled() {
+                        session.exts.remap_with_type(&m.extmaps(), media.kind().is_audio());
+                    }
+
                     // A publisher can change or withdraw its RID list without
                     // replacing the MID. Rebuild the answer from this offer,
                     // preserving locally configured senders on remote answers.
