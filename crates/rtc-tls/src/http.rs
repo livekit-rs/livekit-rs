@@ -145,6 +145,27 @@ pub enum HttpsError {
     Transport(String),
 }
 
+/// Go sends an already escaped initial request target verbatim, including
+/// dot segments. Reuse it only when the parsed authority is identical,
+/// without userinfo. Leave redirects and paths needing escaping to Url.
+fn initial_target<'a>(raw: &'a str, parsed: &url::Url) -> Option<&'a str> {
+    let raw = raw.split('#').next()?;
+    let authority = &parsed[..url::Position::BeforePath];
+    let target = raw.strip_prefix(authority)?;
+    let path = target.split('?').next()?;
+    if !raw.is_ascii()
+        || authority.contains('@')
+        || !path.starts_with('/')
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@%[]".contains(&b))
+        || raw.parse::<Uri>().is_err()
+    {
+        return None;
+    }
+    Some(raw)
+}
+
 /// Derive the previous hop for same-origin webhook redirects. Never forward
 /// the receiver's query parameters or an explicit referrer across origins.
 fn redirect_referer(
@@ -619,12 +640,14 @@ impl HttpsClient {
         headers: HeaderMap,
         body: Bytes,
     ) -> Result<(u16, HeaderMap), HttpsError> {
+        let raw = url;
         let mut url = url::Url::parse(url).map_err(|e| HttpsError::Request(e.to_string()))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(HttpsError::Request(
                 "initial endpoint must use http or https".into(),
             ));
         }
+        let mut initial = initial_target(raw, &url);
         // Boxed so the two arms below await the same future: with no total there is no timer to
         // wrap it in, and `async` blocks cannot be named at this position.
         let exchange = Box::pin(async {
@@ -634,9 +657,10 @@ impl HttpsClient {
             let mut explicit_referer = headers.get(header::REFERER).cloned();
             for hop in 0..10 {
                 self.check_literal(&url)?;
+                let original = initial.take();
                 let mut request = Request::builder()
                     .method(method.clone())
-                    .uri(url.as_str())
+                    .uri(original.unwrap_or(url.as_str()))
                     .body(Full::new(body.clone()))
                     .map_err(|e| HttpsError::Request(e.to_string()))?;
                 *request.headers_mut() = headers.clone();
@@ -689,7 +713,12 @@ impl HttpsClient {
                     ));
                 }
                 headers.remove(header::REFERER);
-                if let Some(value) = redirect_referer(&url, &next, explicit_referer.as_ref()) {
+                let original = original.and_then(|s| s.parse().ok());
+                let referer = explicit_referer
+                    .as_ref()
+                    .filter(|v| !v.is_empty())
+                    .or(original.as_ref());
+                if let Some(value) = redirect_referer(&url, &next, referer) {
                     headers.insert(header::REFERER, value);
                 }
                 if url.origin() != next.origin() {
@@ -923,12 +952,15 @@ mod tests {
     async fn webhook_redirect_retains_body_headers_only_while_replaying_post() {
         let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let url = format!(
+            "http://{}/bucket/%2e%2e/events?sig=a%2fb#local",
+            listener.local_addr().unwrap()
+        );
         let server = tokio::spawn(async move {
             let mut previous = None;
             let host = listener.local_addr().unwrap();
             for (method, path, status) in [
-                ("POST", "/", 307),
+                ("POST", "/bucket/%2e%2e/events?sig=a%2fb", 307),
                 ("POST", "/%e5%bd%95%e5%88%b6", 307),
                 ("POST", "/record/%ff.mp4?x=1", 303),
                 ("GET", "/%e5%bd%95%e5%88%b6", 200),
