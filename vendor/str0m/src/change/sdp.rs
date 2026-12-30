@@ -1491,6 +1491,14 @@ fn sync_receive_sources(session: &mut Session, m: &MediaLine) {
         session.streams.release_rtx_source(repair);
     }
 
+    let mut infos = m.ssrc_info();
+    infos.retain(|info| !fec_repairs.contains(&info.ssrc));
+    // Explicit primary and FID declarations can reclaim a former
+    // FlexFEC SSRC, including on a dynamically routed simulcast MID.
+    for info in &infos {
+        session.fec.remove(info.ssrc);
+    }
+
     // Only use pre-communicated SSRC if we are running without simulcast.
     // We found a bug in FF where the order of the simulcast lines does not
     // correspond to the order of the simulcast declarations. In this case
@@ -1499,8 +1507,6 @@ fn sync_receive_sources(session: &mut Session, m: &MediaLine) {
         return;
     }
 
-    let mut infos = m.ssrc_info();
-    infos.retain(|info| !fec_repairs.contains(&info.ssrc));
     let main = infos.iter().filter(|i| i.repairs.is_none());
 
     for i in main {
@@ -2358,6 +2364,14 @@ mod test {
         }
         assert!(streams.has_stream_rx(103.into()));
         assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 202.into()), Some((mid, 102.into())));
+
+        remote.set_fec_pair(101.into(), 102.into(), 119.into());
+        remote.set_fec_pair(201.into(), 103.into(), 119.into());
+        remote.sdp_api().accept_offer(offer(101, 201)).unwrap();
+        assert_eq!(remote.session.fec.media_of(101.into()), None);
+        assert_eq!(remote.session.fec.media_of(201.into()), None);
+        let streams = &mut remote.session.streams;
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 201.into()), Some((mid, 101.into())));
     }
 
     #[test]

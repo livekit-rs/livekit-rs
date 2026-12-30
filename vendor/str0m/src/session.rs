@@ -953,12 +953,12 @@ impl Session {
             return;
         };
 
-        if self
-            .fec
-            .repair_pair(header.ssrc, header.payload_type)
-            .is_some()
-        {
-            self.handle_fec_repair_rtp(now, header, message);
+        // A paired repair SSRC is reserved even when the PT is wrong.
+        // Falling through would let MID-based routing create a media source.
+        if let Some(media) = self.fec.media_of(header.ssrc) {
+            if self.fec.repair_pair(header.ssrc, header.payload_type).is_some() {
+                self.handle_fec_repair_rtp(now, header, message, media);
+            }
             return;
         }
 
@@ -1050,10 +1050,9 @@ impl Session {
     /// repairs acknowledged, and a hand-off of the plaintext bytes to the decoder the media
     /// engine runs. No media stream, no NACK register, no node ingress accounting — Go counts
     /// repair bytes only in the FEC counters (`prometheus/packets.go:274-290`).
-    fn handle_fec_repair_rtp(&mut self, now: Instant, header: RtpHeader, buf: &[u8]) {
-        let Some(media_ssrc) = self.fec.media_of(header.ssrc) else {
-            return;
-        };
+    fn handle_fec_repair_rtp(
+        &mut self, now: Instant, header: RtpHeader, buf: &[u8], media_ssrc: Ssrc,
+    ) {
         let Some(srtp) = self.srtp_rx.as_mut() else {
             trace!("Rejecting SRTP while missing SrtpContext");
             return;
@@ -3900,6 +3899,54 @@ mod tests {
         let wire = session.poll_feedback(now).unwrap();
         assert_eq!(wire[0] & 0x1f, 15);
         assert_eq!(wire[1], 205);
+    }
+
+    #[test]
+    fn fec_repair_with_media_pt_cannot_claim_dynamic_mid() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x61; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut tx = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default().enable_vp9(true));
+        session.video_packet_events = true;
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        let params = session
+            .codec_config
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == crate::format::Codec::Vp9)
+            .copied()
+            .unwrap();
+        let mid = Mid::from("v");
+        let mut media = Media::from_direct_api(
+            mid,
+            0,
+            crate::media::MediaKind::Video,
+            ExtensionMap::empty(),
+        );
+        media.set_remote_pts(vec![params.pt()]);
+        session.add_media(media);
+        session.exts.set(1, crate::rtp_::Extension::RtpMid);
+        session.fec.declare(crate::FecPair {
+            media: 101.into(),
+            repair: 201.into(),
+            payload_type: 119.into(),
+        });
+        let wire = [
+            0x90, *params.pt(), 0, 1, 0, 0, 0, 1, 0, 0, 0, 201,
+            0xbe, 0xde, 0, 1, 0x10, b'v', 0, 0, 0xa8, 0x81, 0x23, 0x60, 0x82, 1,
+        ];
+        let header = RtpHeader::parse(&wire, &session.exts).unwrap();
+        let packet = tx.protect_rtp(&wire, &header, 1);
+        session.handle_rtp_receive(now, &packet);
+        assert!(!session.streams.has_stream_rx(201.into()));
+        assert!(session.fec.take().is_empty());
+
+        session.fec.remove(201.into());
+        session.handle_rtp_receive(now, &packet);
+        assert!(session.streams.has_stream_rx(201.into()));
     }
 
     #[test]
