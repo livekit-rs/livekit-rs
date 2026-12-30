@@ -1016,6 +1016,36 @@ fn an_unprotected_subscriber_gets_media_and_no_repair_packets() {
 /// this is the number every repair datagram of the leg has to carry.
 const CLIENT_FEC_PT: u8 = 53;
 
+#[test]
+fn fec_loss_before_first_repair_offer_seeds_the_first_encoder() {
+    let now = Instant::now();
+    let mut e = engine(now);
+    e.cfg.rtc.flexfec.downstream_enabled = true;
+    let (mut e, tid, active, mut peer, _) =
+        video_bind_with_engine(e, now, false, |_, _| {}, |_, _| {});
+    let mid = e.downs.get(active).unwrap().mid.unwrap();
+    let t = e.transports.get_mut(&tid).unwrap();
+    let ssrc = t.rtc.direct_api().stream_tx_by_mid(mid, None).unwrap().ssrc();
+    let media = *ssrc;
+    let report = |extended_highest, cumulative_lost| str0m::ReceiverReportCounters {
+        mid, ssrc, extended_highest, cumulative_lost, rtt_ms: 40, received_at: now,
+    };
+    assert!(!t.fec_send_offers.contains_key(&mid));
+    t.apply_fec_reports(&[report(100, 0), report(110, 2)], |_| unreachable!());
+    assert!(t.fec_send.is_empty());
+    assert!(t.rtc.fec_send_pair(ssrc).is_none());
+    let mut change = peer.sdp_api();
+    change.ice_restart(true);
+    let (offer, _) = change.apply().unwrap();
+    let offered = map_sections(&offer.to_sdp_string(), |id, section| {
+        (id == Some(mid.to_string().as_str())).then(|| offer_names_flexfec(section, CLIENT_FEC_PT))
+    });
+    e.on_remote_description(tid, SdpType::Offer, offered, 2, now + Duration::from_secs(1));
+    let t = &e.transports[&tid];
+    assert_eq!(t.fec_send_offers[&mid].media, media);
+    assert_eq!(t.fec_send[&media].loss().update(120, 3), Some(38));
+}
+
 /// Rewrite a receiving video section of a client offer so it names flexfec-03, which is what a browser
 /// does and what str0m cannot do for itself (it has no slot for the codec). Any line already on that
 /// payload type goes first, so the section states the type once.

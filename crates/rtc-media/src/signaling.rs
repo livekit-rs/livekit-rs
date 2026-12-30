@@ -1161,14 +1161,14 @@ impl MediaEngine {
 
         // A previously bound down track does not emit another Bound event when
         // the peer adds FlexFEC or changes its payload type on a later offer.
-        if role == PcRole::Single {
+        if role == PcRole::Single && flexfec_negotiate {
             let t = &self.transports[&tid];
             let rebind: Vec<_> = t
                 .assigned
                 .iter()
-                .filter_map(|&(mid, di)| {
-                    t.fec_send_offers.get(&mid)?;
-                    self.downs.get(di)?.bound_emitted.then_some(di)
+                .filter_map(|&(_, di)| {
+                    let down = self.downs.get(di)?;
+                    (down.bound_emitted && down.is_video()).then_some(di)
                 })
                 .collect();
             for di in rebind {
@@ -1505,6 +1505,10 @@ impl MediaEngine {
         let (Some(tid), Some(mid)) = (d.transport, d.mid) else {
             return;
         };
+        // Skip report tracking on transports that cannot negotiate repairs.
+        if !self.transports.get(&tid).is_some_and(|t| self.flexfec_gate(&t.spec)) {
+            return;
+        }
         let (protection, layer) = (d.fec_protection, d.current);
         let mode = self.cfg.rtc.congestion_control.effective_feedback_mode();
         if let Some(t) = self.transports.get_mut(&tid) {

@@ -1011,7 +1011,13 @@ impl Transport {
         protection: crate::flexfec_tx::Protection,
         measurement_layer: i32,
     ) -> Option<u32> {
-        let decl = *self.fec_send_offers.get(&mid)?;
+        let Some(&decl) = self.fec_send_offers.get(&mid) else {
+            // Go updates DownTrack.fecLoss on the primary SSRC even before
+            // a later offer first negotiates a repair codec.
+            let saved = self.take_paused_fec(mid);
+            self.watch_unprotected_video(mid, saved);
+            return None;
+        };
         // A failed rebind must retire the old encoder and its queued samples.
         // Keep the sequence state in case the same repair SSRC returns.
         if self.fec_send_answered.get(&mid) != Some(&decl.pt) {
@@ -1161,10 +1167,19 @@ impl Transport {
             saved.loss = flow.loss();
             self.rtc.clear_fec_send_pair(media.into());
         }
-        let live = self.rtc.direct_api().stream_tx_by_mid(mid, None)
-            .is_some_and(|stream| *stream.ssrc() == media);
-        saved.watched_media = live.then_some(media);
-        self.rtc.watch_fec_reports(media.into(), live);
+        self.rtc.watch_fec_reports(media.into(), false);
+        self.watch_unprotected_video(mid, saved);
+    }
+
+    fn watch_unprotected_video(&mut self, mid: Mid, mut saved: PausedFecSend) {
+        let declared = self.fec_send_offers.get(&mid).map(|decl| decl.media);
+        // Do not adopt a replacement SSRC under an obsolete declaration.
+        saved.watched_media = self.rtc.direct_api().stream_tx_by_mid(mid, None)
+            .map(|stream| *stream.ssrc())
+            .filter(|media| declared.is_none_or(|expected| expected == *media));
+        if let Some(media) = saved.watched_media {
+            self.rtc.watch_fec_reports(media.into(), true);
+        }
         self.fec_send_states.insert(mid, saved);
     }
 
