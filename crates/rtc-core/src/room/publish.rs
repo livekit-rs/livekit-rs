@@ -1331,6 +1331,19 @@ impl Room {
             self.unmark_route(&subscriber, track_sid);
             self.retry_capacity_waiters(&subscriber, track.kind, now);
         }
+        // The media timer stops when the last microphone disappears, so
+        // there may be no subsequent level snapshot to clear the speaker.
+        if route == TrackClose::Announce
+            && track.source == TrackSource::Microphone
+            && !self.has_microphone(sid)
+            && self.speakers.remove(sid).is_some()
+        {
+            self.send_speaker_changes(vec![SpeakerInfo {
+                sid: sid.clone(),
+                level: 0.0,
+                active: false,
+            }]);
+        }
         if server_initiated {
             if supports_unpublish {
                 self.signal(

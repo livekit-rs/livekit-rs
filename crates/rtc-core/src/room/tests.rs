@@ -2311,7 +2311,7 @@ fn idle_room_closes_after_empty_timeout_rules() {
 #[test]
 fn speakers_send_only_changes() {
     let (mut room, now) = room();
-    let alice = room.join(params("alice", 16, true), now).unwrap();
+    let (alice, _) = quality_ticks::microphone_publisher(&mut room, now, "alice", 1, true);
     room.take_effects();
     let level = |l: f32, active: bool| {
         MediaEvent::AudioLevels(vec![crate::media_api::AudioLevel {

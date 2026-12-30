@@ -181,7 +181,17 @@ fn publisher_with_tracks(
     n: usize,
     lost_ok: bool,
 ) -> (Joined, Vec<TrackSid>) {
-    let mut publisher = params("publisher", 17, true);
+    microphone_publisher(room, now, "publisher", n, lost_ok)
+}
+
+pub(super) fn microphone_publisher(
+    room: &mut Room,
+    now: Instant,
+    identity: &str,
+    n: usize,
+    lost_ok: bool,
+) -> (Joined, Vec<TrackSid>) {
+    let mut publisher = params(identity, 17, true);
     publisher.auto_subscribe = false;
     publisher.capabilities.connection_quality_lost = lost_ok;
     let publisher = room.join(publisher, now).unwrap();
@@ -680,7 +690,7 @@ fn one_shot_binding_does_not_join_publisher_notifications() {
 fn fanout_order_uses_raw_audio_levels_and_puts_own_quality_first() {
     let (mut room, now) = room();
     let (publisher, tracks) = publisher_with_tracks(&mut room, now, 2, true);
-    let viewer = activate(&mut room, viewer("listener"), now);
+    let (viewer, _) = microphone_publisher(&mut room, now, "listener", 1, true);
     for track in &tracks {
         bind(&mut room, &viewer, track, now);
     }
@@ -711,4 +721,28 @@ fn fanout_order_uses_raw_audio_levels_and_puts_own_quality_first() {
     assert_eq!(speakers[0].sid, viewer.sid);
     assert_eq!(speakers[1].sid, publisher.sid);
     assert!(speakers.iter().all(|s| s.level == 0.375));
+}
+
+#[test]
+fn last_microphone_removal_clears_speech_even_without_another_audio_tick() {
+    let (mut room, now) = room();
+    let (publisher, tracks) = publisher_with_tracks(&mut room, now, 2, true);
+    let sample = || crate::media_api::AudioLevel {
+        participant: publisher.sid.clone(),
+        level: 0.5,
+        active: true,
+    };
+    room.handle_audio_levels(vec![sample()]);
+    room.take_effects();
+    room.unpublish_track(&publisher.sid, &tracks[0], false, TrackClose::Announce, now);
+    assert!(room.speakers.contains_key(&publisher.sid));
+    room.take_effects();
+    room.unpublish_track(&publisher.sid, &tracks[1], false, TrackClose::Announce, now);
+    assert!(!room.speakers.contains_key(&publisher.sid));
+    assert!(signals_to(&room.take_effects(), &publisher.sid).iter().any(|event|
+        matches!(event, SignalEvent::SpeakersChanged(v)
+            if v.len() == 1 && v[0].sid == publisher.sid && !v[0].active && v[0].level == 0.0)
+    ));
+    room.handle_audio_levels(vec![sample()]);
+    assert!(!room.speakers.contains_key(&publisher.sid));
 }

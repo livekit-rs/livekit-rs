@@ -361,6 +361,12 @@ impl Room {
         }
     }
 
+    pub(super) fn has_microphone(&self, sid: &ParticipantSid) -> bool {
+        self.participants.get(sid).is_some_and(|p| {
+            p.info.tracks.iter().any(|t| t.source == TrackSource::Microphone)
+        })
+    }
+
     /// Active speaker deltas every `audio.update_interval`.
     pub(super) fn handle_audio_levels(&mut self, levels: Vec<AudioLevel>) {
         // Keep the raw sample for a new subscriber even when the periodic
@@ -368,7 +374,7 @@ impl Room {
         let quantize = |level: f32| (level * LEVEL_QUANTIZATION).ceil() / LEVEL_QUANTIZATION;
         let mut active: Vec<_> = levels
             .into_iter()
-            .filter(|l| l.active && self.participants.contains_key(&l.participant))
+            .filter(|l| l.active && self.has_microphone(&l.participant))
             .map(|l| (l.participant, l.level))
             .collect();
 
