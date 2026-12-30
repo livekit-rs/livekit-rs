@@ -199,8 +199,9 @@ struct SourceHistory {
     // (first padding SN, last padding SN, cumulative excluded packets).
     padding: VecDeque<(u64, u64, u64)>,
     prior_padding: u64,
+    retired_through: Option<u64>,
     received: u64,
-    pending_media_head: u64,
+    bucket_head: u64,
     slots: u64,
     audio: bool,
     limit: u64,
@@ -234,45 +235,46 @@ impl SourceHistory {
         if advances {
             self.head = Some(sn);
         }
-        if blank {
-            if advances {
-                let skipped = self.padding.back().map_or(0, |run| run.2);
-                if let Some(run) = self.padding.back_mut()
-                    && run.1.checked_add(1) == Some(sn)
-                {
-                    run.1 = sn;
-                    run.2 += 1;
-                } else {
-                    // Match the bounded Go SN range map even before the
-                    // first subscriber requests a history window.
-                    if self.padding.len() == 100 {
-                        let (_, end, count) = self.padding.pop_front().unwrap();
-                        self.prior_padding = count;
-                        let oldest = end.saturating_sub(count).saturating_add(1);
-                        self.floor.fetch_max(oldest, Ordering::Relaxed);
-                    }
-                    self.padding.push_back((sn, sn, skipped + 1));
+        if blank && advances {
+            let skipped = self.padding.back().map_or(0, |run| run.2);
+            if let Some(run) = self.padding.back_mut()
+                && run.1.checked_add(1) == Some(sn)
+            {
+                run.1 = sn;
+                run.2 += 1;
+            } else {
+                // Match the bounded Go SN range map even before the
+                // first subscriber requests a history window.
+                if self.padding.len() == 100 {
+                    let (_, end, count) = self.padding.pop_front().unwrap();
+                    self.prior_padding = count;
+                    // The map only translates new lookups. Previously
+                    // forwarded packets already have a bucket sequence.
+                    self.retired_through = Some(end);
                 }
+                self.padding.push_back((sn, sn, skipped + 1));
             }
             return;
         }
-        // Gaps consume ring slots. Late repairs reuse those slots, but still
-        // contribute to the measured arrival rate.
-        self.received += 1;
+        if self.retired_through.is_some_and(|end| sn <= end) {
+            return;
+        }
+        // BufferBase inserts late packets (including late padding) into
+        // the bucket. They may advance its head past the last media packet
+        // even though an excluded padding packet is newer on the wire.
         let ordinal = self.ordinal(sn);
-        if self.slots == 0 {
-            // The first forwarded frame can span more than one buffer.
-            // Remember the newest media position, excluding padding.
-            self.pending_media_head = self.pending_media_head.max(ordinal);
-        } else {
-            // Growing the ring cannot bring overwritten packets back.
-            if advances {
-                let floor = ordinal.saturating_sub(self.slots - 1);
-                self.floor.fetch_max(floor, Ordering::Relaxed);
+        if ordinal > self.bucket_head {
+            self.bucket_head = ordinal;
+            if self.slots > 0 {
+                self.floor.fetch_max(ordinal.saturating_sub(self.slots - 1), Ordering::Relaxed);
             }
-            if self.slots >= self.limit {
-                return;
-            }
+        }
+        if blank {
+            return;
+        }
+        self.received += 1;
+        if self.slots > 0 && self.slots >= self.limit {
+            return;
         }
         let (at, count) = *self.sample.get_or_insert((now, self.received));
         let elapsed = now.saturating_duration_since(at);
@@ -294,11 +296,15 @@ impl SourceHistory {
         if self.slots == 0 {
             self.limit = max_packets as u64;
             self.grow(u64::from(bitrate) / 8 / 1200);
-            let floor = self.pending_media_head.saturating_sub(self.slots - 1);
+            let floor = self.bucket_head.saturating_sub(self.slots - 1);
             self.floor.fetch_max(floor, Ordering::Relaxed);
         }
         SourceWindow {
-            floor: Arc::downgrade(&self.floor),
+            floor: if self.retired_through.is_some_and(|end| sn <= end) {
+                std::sync::Weak::new()
+            } else {
+                Arc::downgrade(&self.floor)
+            },
             ordinal: self.ordinal(sn),
         }
     }
@@ -374,6 +380,38 @@ mod source_history_tests {
         assert!(tail.readable());
         history.observe(now, 65836, false);
         assert!(!tail.readable());
+    }
+
+    #[test]
+    fn late_media_before_padding_advances_the_publisher_ring() {
+        let now = Instant::now();
+        for (base, late_padding) in [(65535, false), (200, true)] {
+            let mut history = SourceHistory::default();
+            history.observe(now, base, false);
+            let first = history.window(500, 0, base);
+            history.observe(now, base + 299, false);
+            history.observe(now, base + 301, true);
+            assert!(first.readable());
+            history.observe(now, base + 300, late_padding);
+            assert!(!first.readable());
+            if !late_padding {
+                assert!(history.window(500, 0, base + 300).readable());
+            }
+        }
+    }
+
+    #[test]
+    fn retiring_padding_offsets_does_not_evict_cached_media() {
+        let now = Instant::now();
+        let mut history = SourceHistory::default();
+        history.observe(now, 100, false);
+        let first = history.window(500, 0, 100);
+        for sn in 101..=302 {
+            history.observe(now, sn, sn % 2 == 1);
+        }
+        assert!(first.readable());
+        history.observe(now, 501, false);
+        assert!(!first.readable());
     }
 
     #[test]
