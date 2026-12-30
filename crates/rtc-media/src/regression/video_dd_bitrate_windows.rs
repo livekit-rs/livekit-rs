@@ -472,7 +472,7 @@ fn report_after(
     if unassembled {
         let up = engine.ups.get(ui).unwrap();
         assert!(peer.is_connected() && !up.started);
-        if profile == ReportProfile::PartialVp9Key {
+        if matches!(profile, ReportProfile::PartialVp9Key | ReportProfile::UnassembledVp8) {
             assert_eq!(up.media_sizes.available(), &[(640, 360)]);
             assert!(up.seed_deadline().is_none());
         }

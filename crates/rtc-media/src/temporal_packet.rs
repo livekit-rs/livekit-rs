@@ -11,19 +11,32 @@ use str0m::{format::Codec, media::MediaPacket};
 /// FrameRateCalculatorVP8 consumes the wire PictureID, including on continuation
 /// packets. Reject a truncated descriptor or missing media byte like codec.VP8.
 fn vp8_header(payload: &[u8]) -> Option<(u16, usize)> {
-    let (picture, temporal) = vp8_packet_layer(payload)?;
-    Some((picture?, temporal))
+    let fields = vp8_packet_fields(payload)?;
+    Some((fields.picture?, usize::from(fields.temporal)))
 }
 
-// Bitrate tracking also accepts encodings without a PictureID.
-pub(crate) fn vp8_packet_layer(payload: &[u8]) -> Option<(Option<u16>, usize)> {
-    vp8_packet_fields(payload).map(|(picture, tid, _)| (picture, usize::from(tid)))
+#[derive(Clone, Copy)]
+pub(crate) struct Vp8Fields<'a> {
+    picture: Option<u16>,
+    pub temporal: u8,
+    pub sync: bool,
+    body: &'a [u8],
+    start: bool,
 }
 
-pub(crate) fn vp8_packet_fields(payload: &[u8]) -> Option<(Option<u16>, u8, bool)> {
+impl Vp8Fields<'_> {
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        crate::video_dimensions::vp8(self.start && self.body[0] & 1 == 0, self.body)
+    }
+}
+
+pub(crate) fn vp8_packet_fields(payload: &[u8]) -> Option<Vp8Fields<'_>> {
     let (&first, rest) = payload.split_first()?;
+    let start = first & 0x10 != 0;
     if first & 0x80 == 0 {
-        return (!rest.is_empty()).then_some((None, 0, false));
+        return (!rest.is_empty()).then_some(Vp8Fields {
+            picture: None, temporal: 0, sync: false, body: rest, start,
+        });
     }
     let (&flags, mut rest) = rest.split_first()?;
     if flags & 0x60 == 0x40 {
@@ -51,10 +64,10 @@ pub(crate) fn vp8_packet_fields(payload: &[u8]) -> Option<(Option<u16>, u8, bool
         rest = tail;
         if flags & 0x20 != 0 {
             temporal = tk >> 6;
-            sync = first & 0x10 != 0 && tk & 0x20 != 0;
+            sync = start && tk & 0x20 != 0;
         }
     }
-    (!rest.is_empty()).then_some((picture, temporal, sync))
+    (!rest.is_empty()).then_some(Vp8Fields { picture, temporal, sync, body: rest, start })
 }
 
 fn vp9_header(payload: &[u8]) -> Option<(u16, usize, usize)> {
@@ -316,6 +329,19 @@ impl MediaEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vp8_dimensions_require_a_keyframe_start_after_the_extended_header() {
+        let mut wire = [0x90, 0xf0, 0x81, 2, 9, 0x20, 0, 0, 0, 0x9d, 1, 0x2a, 128, 2, 104, 1];
+        let size = |packet: &[u8]| vp8_packet_fields(packet)?.dimensions();
+        assert_eq!(size(&wire), Some((640, 360)));
+        assert_eq!(size(&wire[..15]), None);
+        wire[6] = 1;
+        assert_eq!(size(&wire), None);
+        wire[6] = 0;
+        wire[0] = 0x80;
+        assert_eq!(size(&wire), None);
+    }
+
     #[test]
     fn vp8_rate_requires_a_picture_id_and_a_complete_descriptor() {
         assert_eq!(vp8_header(&[0x80, 0x80, 7, 1]), Some((7, 0)));

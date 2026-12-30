@@ -209,9 +209,10 @@ impl MediaEngine {
                     .is_none()
                 || up.one_dd.frame_source_id[layer] == Some(data.source_id)
             {
+                let mut limits = None;
                 // Count received fragments even when reassembly never completes.
                 if available
-                    && let Some((_, temporal)) = crate::temporal_packet::vp8_packet_layer(payload)
+                    && let Some(fields) = crate::temporal_packet::vp8_packet_fields(payload)
                 {
                     // A valid fragment is sufficient even if loss prevents
                     // reassembly. Padding never reaches this branch.
@@ -226,14 +227,24 @@ impl MediaEngine {
                     }
                     up.record_bitrate_bytes(
                         layer as i32,
-                        temporal,
+                        usize::from(fields.temporal),
                         data.logical_rtp_bytes,
                         data.packet.timestamp,
                     );
+                    // The keyframe header is complete before its final fragment.
+                    if let Some(size) = fields.dimensions() {
+                        limits = Some(Self::observe_video_sizes(
+                            up, &mut self.downs, &mut self.events, layer as i32, false, &[size],
+                            self.transports.get(&tid).is_some_and(|t| t.spec.one_shot), now,
+                        ));
+                    }
                 }
                 // Ordinary VP8 frames still require per-RID sender clocks.
                 up.one_dd.encodings[layer] = None;
                 up.one_dd.bind_frame_source(layer, data);
+                if let Some(limits) = limits {
+                    limits.apply(self, ui, now, false);
+                }
                 return;
             }
             if !self.codec_receiver_started(ui, "video/VP8", now)
@@ -519,7 +530,7 @@ impl MediaEngine {
                 // Another RID retired DD for this subscriber. This receiver
                 // still delivers original packets, so use their VP8 S/Y bits
                 // and keep rewriting identifiers across filtered pictures.
-                let Some((_, wire_tid, sync)) = *vp8_fields.get_or_init(|| {
+                let Some(fields) = *vp8_fields.get_or_init(|| {
                     crate::temporal_packet::vp8_packet_fields(&packet.payload)
                 }) else {
                     continue;
@@ -527,8 +538,8 @@ impl MediaEngine {
                 // The subscriber may have stopped forwarding DD while this
                 // upstream encoding still provides the authoritative TID.
                 let descriptor_tid = parsed.as_ref().map(PacketParsed::temporal);
-                let tid = descriptor_tid.unwrap_or(wire_tid);
-                let layer = down.select_vp8_packet(tid, sync, key, cap, packet.header.marker);
+                let tid = descriptor_tid.unwrap_or(fields.temporal);
+                let layer = down.select_vp8_packet(tid, fields.sync, key, cap, packet.header.marker);
                 rewritten = down.vp8_dd_payload(
                     &packet.payload,
                     header,
