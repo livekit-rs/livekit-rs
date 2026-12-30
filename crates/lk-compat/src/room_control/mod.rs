@@ -745,15 +745,19 @@ impl RoomControl {
             self.ensure_generation(&name, &lease.snapshot().sid).await?;
             return Ok(convert::room_info_to_proto(&lease.current_snapshot().await));
         }
-        let extensions = request
-            .egress
-            .as_ref()
-            .and(raw.as_deref())
-            .and_then(crate::workers::auto_egress_policy::create_egress_extensions);
+        let create_wire = raw
+            .as_deref()
+            .filter(|_| request.egress.is_some() || !request.agents.is_empty())
+            .and_then(|bytes| {
+                use prost::Name;
+                crate::sip::wire::PreservedMessage::decode(&pb::CreateRoomRequest::full_name(), bytes)
+                    .ok()
+            })
+            .filter(|wire| wire.has_unknown());
         drop(raw);
         let (shared, effective, catalog_created) = self
             .allocator
-            .create_for_owner_wire(request, &node_id, extensions.as_ref())
+            .create_for_owner_wire(request, &node_id, create_wire.as_ref())
             .await?;
         let mut policy = catalog::runtime_config(&shared);
         policy.tags = effective
@@ -761,18 +765,26 @@ impl RoomControl {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        // RoomComposite is create-request-only. Retain stored participant/track
-        // policy; do not invent a RoomInternal composite field or lose presence.
-        if let Some(egress) = effective.egress.as_ref() {
-            let resolved = crate::workers::auto_egress_policy::room_egress_in(egress);
-            if let Some(current) = policy.automatic_recording.as_mut() {
-                current.room = resolved.room;
-                // `RoomEgress.room_egress` has no RoomInternal field either, yet its presence is
-                // what decides the arm (`egress/auto.go:29-40`), so it travels with the composite.
-                current.room_egress_wire = resolved.room_egress_wire;
-            } else {
-                policy.automatic_recording = Some(resolved);
-            }
+        // Only the catalog creator can launch room recording. On handoff
+        // the stored publication policies remain authoritative.
+        let room_extensions = if catalog_created {
+            create_wire.as_ref().and_then(|wire| wire.nested("egress"))
+        } else {
+            None
+        };
+        drop(create_wire);
+        if catalog_created
+            && let Some(egress) = effective.egress
+            && (egress.room.is_some() || egress.room_egress.is_some())
+        {
+            let resolved = crate::workers::auto_egress_policy::room_egress_in(&pb::RoomEgress {
+                room: egress.room,
+                room_egress: egress.room_egress,
+                ..Default::default()
+            });
+            let current = policy.automatic_recording.get_or_insert_with(Default::default);
+            current.room = resolved.room;
+            current.room_egress_wire = resolved.room_egress_wire;
         }
         let mut adopted = convert::room_info_from_proto(&shared.room.message);
         // A rehydrated owner continues from the fence the record actually holds, which
@@ -801,7 +813,7 @@ impl RoomControl {
                     leg,
                     &shared.room.message.name,
                     rtc_core::ids::new_sid("EG_"),
-                    extensions.as_ref(),
+                    room_extensions.as_ref(),
                 )
             })
         } else {

@@ -986,7 +986,7 @@ impl RoomAllocator {
         &self,
         request: pb::CreateRoomRequest,
         node: &str,
-        extensions: Option<&crate::sip::wire::PreservedMessage>,
+        create_wire: Option<&crate::sip::wire::PreservedMessage>,
     ) -> Result<(SharedRoom, pb::CreateRoomRequest, bool), crate::service_bus::rpc::RpcError> {
         use crate::service_bus::rpc::RpcError;
         let lock = self
@@ -1010,7 +1010,7 @@ impl RoomAllocator {
                     .map_err(|e| RpcError::new("unknown", e.to_string()))?,
                 Err(e) => return Err(RpcError::new("unknown", e.to_string())),
             }
-            self.create_locked(request, extensions).await.map_err(RpcError::from)
+            self.create_locked(request, create_wire).await.map_err(RpcError::from)
         }
         .await;
         if lock.release().await.is_err() {
@@ -1032,7 +1032,7 @@ impl RoomAllocator {
     async fn create_locked(
         &self,
         mut req: pb::CreateRoomRequest,
-        extensions: Option<&crate::sip::wire::PreservedMessage>,
+        create_wire: Option<&crate::sip::wire::PreservedMessage>,
     ) -> Result<(SharedRoom, pb::CreateRoomRequest, bool), CatalogError> {
         let (mut shared, created) = match self.catalog.load(&req.name).await {
             Ok(v) => (v, false),
@@ -1114,22 +1114,7 @@ impl RoomAllocator {
             apply_default_room_internal_config(&mut filled, &self.config.room);
             WireValue::from_message(filled)
         });
-        if let Some(egress) = &req.egress {
-            replace_recording_legs(internal, egress, extensions);
-        }
-        if replace_agents {
-            internal.message.agent_dispatches = req.agents.clone();
-        }
-        if req.min_playout_delay > 0 || req.max_playout_delay > 0 {
-            internal.message.playout_delay = Some(pb::PlayoutDelay {
-                enabled: true,
-                min: req.min_playout_delay,
-                max: req.max_playout_delay,
-            });
-        }
-        if req.sync_streams {
-            internal.message.sync_streams = true;
-        }
+        apply_internal_options(internal, &req, replace_agents, create_wire);
         if shared.room.message.creation_time == 0 {
             let now = rtc_core::util::unix_ms();
             shared.room.message.creation_time = now / 1000;
@@ -1192,6 +1177,37 @@ impl RoomAllocator {
         Ok(id)
     }
 }
+fn apply_internal_options(
+    internal: &mut WireValue<pb::RoomInternal>,
+    req: &pb::CreateRoomRequest,
+    replace_agents: bool,
+    create_wire: Option<&crate::sip::wire::PreservedMessage>,
+) {
+    if let Some(egress) = &req.egress {
+        let extensions = create_wire.and_then(|wire| wire.nested("egress"));
+        replace_recording_legs(internal, egress, extensions.as_ref());
+    }
+    if replace_agents {
+        // Go assigns the whole list. Unknown fields follow the incoming
+        // dispatch, never the prior occupant of the same list index.
+        let agents = create_wire.map(|wire| wire.repeated("agents")).unwrap_or_default();
+        internal.wire.replace_repeated("agent_dispatches", agents);
+        internal.message.agent_dispatches = req.agents.clone();
+    }
+    if req.min_playout_delay > 0 || req.max_playout_delay > 0 {
+        // The allocator builds a fresh message from the two scalar limits.
+        internal.wire.replace_nested("playout_delay", None);
+        internal.message.playout_delay = Some(pb::PlayoutDelay {
+            enabled: true,
+            min: req.min_playout_delay,
+            max: req.max_playout_delay,
+        });
+    }
+    if req.sync_streams {
+        internal.message.sync_streams = true;
+    }
+}
+
 /// Go replaces each supplied recording config wholesale. Overlaying only
 /// its known fields would inherit unknown options from the previous job.
 fn replace_recording_legs(
@@ -1227,6 +1243,29 @@ fn replace_recording_legs(
         internal.message.track_egress = egress.tracks.clone();
         internal.message.track_egress_config = egress.track_egress.clone();
     }
+}
+
+#[test]
+fn owner_replaces_dispatch_and_delay_extensions_without_changing_recording() {
+    // Field 500 was set on the old track, playout delay and first agent.
+    let mut stored = WireValue::<pb::RoomInternal>::decode(&[
+        0x0a, 3, 0xa0, 0x1f, 1,
+        0x1a, 3, 0xa0, 0x1f, 1,
+        0x2a, 3, 0xa0, 0x1f, 1,
+    ]).unwrap();
+    // CreateRoomRequest.agents (14) has an extension on the second entry only.
+    let request = WireValue::<pb::CreateRoomRequest>::decode(&[
+        0x38, 30, 0x72, 0, 0x72, 3, 0xa0, 0x1f, 2,
+    ]).unwrap();
+    apply_internal_options(&mut stored, &request.message, true, Some(&request.wire));
+    let saved = WireValue::<pb::RoomInternal>::decode(&stored.encode()).unwrap();
+    let agents = saved.wire.repeated("agent_dispatches");
+    assert_eq!(agents.len(), 2);
+    assert!(agents[0].unknown_wire().is_empty());
+    assert_eq!(agents[1].unknown_wire(), &[0xa0, 0x1f, 2]);
+    assert_eq!(saved.message.playout_delay.unwrap().min, 30);
+    assert!(!saved.wire.nested("playout_delay").unwrap().has_unknown());
+    assert_eq!(saved.wire.nested("track_egress").unwrap().unknown_wire(), &[0xa0, 0x1f, 1]);
 }
 
 #[test]
