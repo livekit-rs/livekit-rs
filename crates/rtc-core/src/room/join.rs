@@ -174,6 +174,7 @@ impl Room {
             parked_media: Vec::new(),
             deferred_publications: Vec::new(),
             subscription_permission: None,
+            subscribed_routes: HashMap::new(),
             subscriptions: BTreeMap::new(),
             pending_unsubscribes: HashSet::new(),
             deferred_subscriptions: BTreeMap::new(),

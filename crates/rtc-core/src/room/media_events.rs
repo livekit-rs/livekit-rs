@@ -118,9 +118,6 @@ impl Room {
                 subscriber,
                 track_sid,
             } => {
-                let first_publisher = self.track_owner.get(&track_sid).filter(|publisher| {
-                    !self.subscribes_to_participant(&subscriber, publisher)
-                }).cloned();
                 if let Some(sub) = self
                     .participants
                     .get_mut(&subscriber)
@@ -136,8 +133,10 @@ impl Room {
                     {
                         pacer.record(delays);
                     }
-                    if !sub.synchronous_setup && let Some(publisher) = first_publisher {
-                        self.subscribe_probe(&subscriber, &publisher);
+                    if !sub.synchronous_setup
+                        && let Some(publisher) = self.track_owner.get(&track_sid).cloned()
+                    {
+                        self.mark_route(&subscriber, &publisher, &track_sid);
                     }
                 }
             }

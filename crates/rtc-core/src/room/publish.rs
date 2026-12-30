@@ -1328,6 +1328,7 @@ impl Room {
             track_sid: track_sid.clone(),
         });
         for subscriber in released {
+            self.unmark_route(&subscriber, track_sid);
             self.retry_capacity_waiters(&subscriber, track.kind, now);
         }
         if server_initiated {

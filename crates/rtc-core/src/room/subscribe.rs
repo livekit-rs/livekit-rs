@@ -472,6 +472,7 @@ impl Room {
         }
         // Fixed unsubscribeSynchronous removes the whole entry immediately.
         if one_shot {
+            self.unmark_route(sid, track_sid);
             if let Some(p) = self.participants.get_mut(sid) {
                 p.subscriptions.remove(track_sid);
                 p.track_settings.remove(track_sid);
@@ -514,6 +515,7 @@ impl Room {
             }
             _ => return,
         };
+        self.unmark_route(sid, track_sid);
         if desired {
             self.resolve_subscription(sid, track_sid, now);
         } else {
@@ -787,12 +789,6 @@ impl Room {
     /// Media bound the down track: TrackSubscribed to the publisher once.
     pub(super) fn subscription_bound(&mut self, subscriber: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
         let publisher = self.track_owner.get(track_sid).cloned();
-        // Read before this subscription is marked bound: Go's `markSubscribedTo` fires the room hook
-        // only when the publisher's entry in `subscribedTo` is created, i.e. for the subscriber's
-        // first bound track of that publisher (`subscriptionmanager.go:1361-1377`).
-        let first_to_publisher = publisher
-            .as_ref()
-            .is_some_and(|publisher| !self.subscribes_to_participant(subscriber, publisher));
         let hidden = match self.participants.get_mut(subscriber) {
             Some(p) => {
                 let Some(s) = p.subscriptions.get_mut(track_sid) else {
@@ -827,9 +823,7 @@ impl Room {
         let Some(publisher) = publisher else {
             return;
         };
-        if first_to_publisher {
-            self.subscribe_probe(subscriber, &publisher);
-        }
+        self.mark_route(subscriber, &publisher, track_sid);
         if hidden {
             return;
         }
@@ -961,6 +955,7 @@ impl Room {
             s.prepared = false;
             s.pace_delays = None;
         }
+        self.unmark_route(subscriber, track_sid);
         self.signal(
             subscriber,
             SignalEvent::SubscriptionResponse {

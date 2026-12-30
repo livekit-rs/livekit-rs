@@ -545,15 +545,38 @@ impl Room {
         let Some(s) = self.participants.get(subscriber) else {
             return false;
         };
-        s.subscriptions
-            .iter()
-            .any(|(track, sub)| {
-                (sub.bound || (sub.prepared && !sub.synchronous_setup))
-                    && self.track_owner.get(track) == Some(publisher)
-            })
-            || s.data_subscriptions.iter().any(|(track, sub)| {
-                sub.handle.is_some() && self.data_publisher(track).as_ref() == Some(publisher)
-            })
+        s.subscribed_routes.values().any(|id| id == publisher)
+    }
+
+    pub(super) fn mark_route(
+        &mut self,
+        subscriber: &ParticipantSid,
+        publisher: &ParticipantSid,
+        track: &TrackSid,
+    ) {
+        let Some(p) = self.participants.get_mut(subscriber) else { return };
+        let first = !p.subscribed_routes.values().any(|id| id == publisher);
+        p.subscribed_routes.insert(track.clone(), publisher.clone());
+        if first {
+            self.subscribe_probe(subscriber, publisher);
+        }
+    }
+
+    pub(super) fn unmark_route(&mut self, subscriber: &ParticipantSid, track: &TrackSid) {
+        let Some(p) = self.participants.get_mut(subscriber) else { return };
+        let Some(publisher) = p.subscribed_routes.remove(track) else { return };
+        if p.ready && !p.subscribed_routes.values().any(|id| id == &publisher) {
+            // Go forces the final clear through even though normal speaker
+            // fan-out no longer includes this publisher for this subscriber.
+            self.signal(
+                subscriber,
+                SignalEvent::SpeakersChanged(vec![SpeakerInfo {
+                    sid: publisher,
+                    level: 0.0,
+                    active: false,
+                }]),
+            );
+        }
     }
 
     /// Publisher that announced a data track.

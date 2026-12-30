@@ -218,6 +218,7 @@ impl Room {
             // handleDataDownTrackClose and subscription cleanup each publish
             // the remaining map. A denied subscription has no close callback.
             if bound {
+                self.unmark_route(&subscriber, &info.sid);
                 self.send_data_handles(&subscriber);
             }
             self.send_data_handles(&subscriber);
@@ -336,6 +337,7 @@ impl Room {
         }
         if !closed.is_empty() {
             for track in &closed {
+                self.unmark_route(sid, track);
                 if let Some(publisher) = self.data_publisher(track) {
                     self.update_data_demand(&publisher, track, now);
                 }
@@ -447,11 +449,6 @@ impl Room {
             if bound == allowed {
                 continue;
             }
-            // Sample publisher membership before adding the first handle.
-            let first_to_publisher = allowed
-                && publisher
-                    .as_ref()
-                    .is_some_and(|id| !self.subscribes_to_participant(&subscriber, id));
             let Some(p) = self.participants.get_mut(&subscriber) else {
                 continue;
             };
@@ -471,12 +468,13 @@ impl Room {
                 sub.desired_since = now;
                 sub.handle = None;
                 sub.observing_source = permission.is_some();
+                self.unmark_route(&subscriber, &track);
             }
 
             if let Some(publisher) = publisher {
                 self.update_data_demand(&publisher, &track, now);
-                if first_to_publisher {
-                    self.subscribe_probe(&subscriber, &publisher);
+                if allowed {
+                    self.mark_route(&subscriber, &publisher, &track);
                 }
             }
             // Go reports the current map after each successful subscribe and

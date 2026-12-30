@@ -553,7 +553,7 @@ fn a_data_handle_is_a_first_subscription_to_its_publisher() {
         &watcher.sid,
         watcher.generation,
         SessionRequest::DataSubscription(vec![DataTrackSubscriptionUpdate {
-            track_sid: data_track,
+            track_sid: data_track.clone(),
             subscribe: true,
             target_fps: None,
         }]),
@@ -575,6 +575,29 @@ fn a_data_handle_is_a_first_subscription_to_its_publisher() {
     let effects = room.take_effects();
     assert_eq!(room.lifecycle_counters().quality.rating_count, base + 1);
     assert!(quality_frames(&effects, &watcher.sid).is_empty());
+
+    // Both routes share one speaker state. The media route remains live until
+    // its removal acknowledgement, even after the data handle is released.
+    room.unsubscribe(&watcher.sid, &tracks[0], now);
+    room.handle_request(
+        &watcher.sid,
+        watcher.generation,
+        SessionRequest::DataSubscription(vec![DataTrackSubscriptionUpdate {
+            track_sid: data_track,
+            subscribe: false,
+            target_fps: None,
+        }]),
+        now,
+    );
+    assert!(!signals_to(&room.take_effects(), &watcher.sid)
+        .iter()
+        .any(|e| matches!(e, SignalEvent::SpeakersChanged(_))));
+    room.subscription_removed(&watcher.sid, &tracks[0], now);
+    room.subscription_removed(&watcher.sid, &tracks[0], now);
+    let events = signals_to(&room.take_effects(), &watcher.sid);
+    assert_eq!(events.iter().filter(|e| matches!(e, SignalEvent::SpeakersChanged(v)
+        if v.len() == 1 && v[0].sid == publisher.sid && !v[0].active && v[0].level == 0.0))
+        .count(), 1);
 }
 
 #[test]

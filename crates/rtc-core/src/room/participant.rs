@@ -224,6 +224,8 @@ pub(crate) struct Participant {
     pub deferred_publications: Vec<DeferredPublication>,
 
     pub subscription_permission: Option<SubscriptionPermission>,
+    /// Media and data routes remain members until their downtrack closes.
+    pub subscribed_routes: HashMap<TrackSid, ParticipantSid>,
     /// Subscriptions this participant wants (track → state).
     pub subscriptions: BTreeMap<TrackSid, Subscription>,
     /// Explicit asynchronous removals, excluding publisher permission revocations.
