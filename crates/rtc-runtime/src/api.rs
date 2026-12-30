@@ -228,6 +228,8 @@ pub struct NodeStats {
     pub participant_signal_validation_failed: u64,
     pub participant_signal_validation_server_failed: u64,
     pub participant_signal_failed: u64,
+    pub participant_signal_write_initial_response_failed: u64,
+    pub participant_signal_upgrade_failed: u64,
     pub rooms: u32,
     /// Active rooms on this node whose name does NOT match `prometheus.room_exclude_regex`.
     /// `None` when the option is unset — the metric must not be exported then.

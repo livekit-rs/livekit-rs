@@ -413,7 +413,7 @@ pub(super) async fn run(
         SessionOutput::Signal(ev) => {
             refresh.observe(&ev);
             if let Some(frame) = ctx.compose_frame(ev, &sid, mode) {
-                if send(&manager, &mut tx, frame).await.is_err() {
+                if send_initial(&manager, &mut tx, frame).await.is_err() {
                     return;
                 }
                 timer.finish(&manager);
@@ -674,6 +674,20 @@ where
         Ok(Err(error)) if ping && timed_out(&error) => Ok(()),
         _ => Err(()),
     }
+}
+
+pub(super) async fn send_initial<S>(
+    manager: &rtc_runtime::RoomManager,
+    tx: &mut S,
+    frame: Message,
+) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + 'static,
+{
+    send(manager, tx, frame)
+        .await
+        .inspect_err(|_| manager.record_signal_write_initial_response_failed())
 }
 
 pub(super) async fn send<S>(
@@ -990,6 +1004,7 @@ mod socket_deadlines {
                 std::future::pending::<Result<(), std::io::Error>>()
             }))
         };
+        let (state, net) = crate::test_support::state().await;
         let mut tx = stalled();
         let started = Instant::now();
         assert!(
@@ -1000,11 +1015,16 @@ mod socket_deadlines {
         assert_eq!(started.elapsed(), Duration::from_secs(2));
         let started = Instant::now();
         assert!(
-            write_frame(&mut tx, Message::Binary(Default::default()))
+            send_initial(&state.manager, &mut tx, Message::Binary(Default::default()))
                 .await
                 .is_err()
         );
         assert_eq!(started.elapsed(), Duration::from_secs(10));
+        let stats = state.manager.node_stats();
+        assert_eq!(stats.participant_signal_write_initial_response_failed, 1);
+        assert_eq!(stats.participant_signal_failed, 0);
+        assert_eq!(stats.lifecycle.participant_signal_connected, 0);
+        net.shutdown();
         let started = Instant::now();
         finish_socket(&mut tx, None).await;
         assert_eq!(started.elapsed(), Duration::from_secs(5));

@@ -100,6 +100,38 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     contains(header::CONNECTION, "upgrade") && contains(header::UPGRADE, "websocket")
 }
 
+fn validate_upgrade(headers: &HeaderMap, ws: Ws) -> Result<WebSocketUpgrade, Response> {
+    use base64::{Engine as _, engine::general_purpose as b64};
+    const KEY: b64::GeneralPurpose = b64::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        b64::PAD.with_decode_allow_trailing_bits(true),
+    );
+    let bad_handshake = |reason: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            [
+                (header::SEC_WEBSOCKET_VERSION, "13"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            format!("Bad Request\nwebsocket: {reason}"),
+        )
+            .into_response()
+    };
+    if !headers.get(header::SEC_WEBSOCKET_VERSION).is_some_and(|v| v == "13") {
+        return Err(bad_handshake(
+            "unsupported version: 13 not found in 'Sec-Websocket-Version' header",
+        ));
+    }
+    if !headers.get(header::SEC_WEBSOCKET_KEY).is_some_and(|v| {
+        v.len() == 24 && KEY.decode_slice(v.as_bytes(), &mut [0; 16]) == Ok(16)
+    }) {
+        return Err(bad_handshake(
+            "not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 encoded value of 16-byte in length",
+        ));
+    }
+    ws.map_err(|_| StatusCode::NOT_FOUND.into_response())
+}
+
 fn with_cors(mut resp: Response) -> Response {
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -336,28 +368,6 @@ async fn connect(
     // rtcservice.go:412-413 stamps before node selection and the connect attempts, so the owner that
     // finally creates the participant records the receiving node's request time rather than its own.
     stamp_join_request_time(&mut params, received_ms);
-    // Validation passed; a plain HTTP request is answered with an empty 404.
-    let ws = match ws {
-        Ok(ws) => ws,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    // Fixed rtcservice.go installs a transport read cap only when positive.
-    // Override Axum's hidden 64MiB message / 16MiB frame defaults explicitly.
-    // usize::MAX is checked lazily; this does not reserve that allocation.
-    let limit = state
-        .config
-        .limits
-        .signal_message_size_limit
-        .unwrap_or(usize::MAX);
-    // RFC6455 control frames retain their independent legal 125-byte bound,
-    // even when a configured data-message limit is smaller than that.
-    let ws = ws.max_message_size(limit).max_frame_size(limit.max(125));
-    // rtcservice.go enables Gorilla no-context-takeover compression after auth.
-    let ws = ws
-        .permessage_deflate(true)
-        .max_decompressed_message_size(state.config.limits.signal_message_size_limit)
-        .livekit_rtc_reserved_bits();
-
     let client = params.client.clone();
     let timer = JoinTimer::new(started_at, client.protocol);
     let grants = params.grants.clone();
@@ -368,23 +378,8 @@ async fn connect(
     if started.is_err() {
         state.manager.record_signal_failed();
     }
-    let (handle, first) = match started {
-        Ok(None) => {
-            return ws.on_upgrade(move |socket| send_empty_initial(socket, state.manager.clone(), timer));
-        }
-        Ok(Some(start::Started::Remote(remote, first))) => {
-            return ws.on_upgrade(move |socket| {
-                remote::run(
-                    socket, remote, first, client, state.manager.clone(),
-                    state.config.limits.signal_message_size_limit, timer,
-                )
-            });
-        }
-        Ok(Some(start::Started::Local(handle, first))) => (handle, *first),
-        Ok(Some(start::Started::StateMismatch)) => {
-            return ws
-                .on_upgrade(move |socket| send_only_leave(socket, client, state.manager.clone(), timer));
-        }
+    let started = match started {
+        Ok(started) => started,
         // Upstream never sees the media node's cap verdict as an error: the signal
         // client returns a nil error whatever the node decides
         // (routing/signal.go:154), so a full room reaches this layer as a closed
@@ -413,6 +408,55 @@ async fn connect(
         }
     };
 
+    // Gorilla performs its handshake only after the owner returns a response.
+    // Axum checks for a key header but does not validate the decoded nonce.
+    let ws = match validate_upgrade(&headers, ws) {
+        Ok(ws) => ws,
+        Err(response) => {
+            state.manager.record_signal_upgrade_failed();
+            return response;
+        }
+    };
+    // Fixed rtcservice.go installs a transport read cap only when positive.
+    // Override Axum's hidden 64MiB message / 16MiB frame defaults explicitly.
+    // usize::MAX is checked lazily; this does not reserve that allocation.
+    let limit = state
+        .config
+        .limits
+        .signal_message_size_limit
+        .unwrap_or(usize::MAX);
+    // RFC6455 control frames retain their independent legal 125-byte bound,
+    // even when a configured data-message limit is smaller than that.
+    let upgrade_manager = state.manager.clone();
+    let ws = ws
+        .max_message_size(limit)
+        .max_frame_size(limit.max(125))
+        .on_failed_upgrade(move |_| upgrade_manager.record_signal_upgrade_failed());
+    // rtcservice.go enables Gorilla no-context-takeover compression after auth.
+    let ws = ws
+        .permessage_deflate(true)
+        .max_decompressed_message_size(state.config.limits.signal_message_size_limit)
+        .livekit_rtc_reserved_bits();
+
+    let (handle, first) = match started {
+        None => {
+            return ws.on_upgrade(move |socket| send_empty_initial(socket, state.manager.clone(), timer));
+        }
+        Some(start::Started::Remote(remote, first)) => {
+            return ws.on_upgrade(move |socket| {
+                remote::run(
+                    socket, remote, first, client, state.manager.clone(),
+                    state.config.limits.signal_message_size_limit, timer,
+                )
+            });
+        }
+        Some(start::Started::Local(handle, first)) => (handle, *first),
+        Some(start::Started::StateMismatch) => {
+            return ws
+                .on_upgrade(move |socket| send_only_leave(socket, client, state.manager.clone(), timer));
+        }
+    };
+
     let mut cache = RequestCache::default();
     // Match the one-based tokens assigned by parse_join.
     for (index, req) in wire.tracks.into_iter().enumerate() {
@@ -436,7 +480,7 @@ async fn send_empty_initial(
     manager: rtc_runtime::RoomManager,
     timer: JoinTimer,
 ) {
-    if session::send(&manager, &mut socket, Message::Binary(Vec::new().into()))
+    if session::send_initial(&manager, &mut socket, Message::Binary(Vec::new().into()))
         .await
         .is_ok()
     {
@@ -479,7 +523,7 @@ async fn send_only_leave(
         action: LeaveAction::Reconnect,
     };
     if let Some(resp) = encode_signal(ev, &EncodeCtx { client: &client }, &mut cache)
-        && session::send(
+        && session::send_initial(
             &manager,
             &mut socket,
             Message::Binary(resp.encode_to_vec().into()),
@@ -554,6 +598,39 @@ mod signal_http_integration_tests {
         let cors = resp.headers().get("access-control-allow-origin").is_some();
         let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned(), cors)
+    }
+
+    #[tokio::test]
+    async fn invalid_handshake_counts_only_upgrade_failure_after_start() {
+        let (mut state, net) = crate::test_support::state().await;
+        state.signal_connect_attempts = 0;
+        let token = make_join_jwt("handshake", "alice");
+        for (version, key, reason) in [
+            ("12", "dGhlIHNhbXBsZSBub25jZQ==", "unsupported version"),
+            ("13", "YWJj", "not a websocket handshake"),
+            ("13", "AAAAAAAAAAAAAAAAAAAAAAAA", "not a websocket handshake"),
+        ] {
+            let request = Request::get("/rtc")
+                .extension(remote_addr())
+                .header("authorization", format!("Bearer {token}"))
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", version)
+                .header("sec-websocket-key", key)
+                .body(Body::empty())
+                .unwrap();
+            let response = crate::http::router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()["sec-websocket-version"], "13");
+            let body = to_bytes(response.into_body(), 512).await.unwrap();
+            assert!(body.starts_with(format!("Bad Request\nwebsocket: {reason}").as_bytes()));
+        }
+        let stats = state.manager.node_stats();
+        assert_eq!(stats.participant_signal_upgrade_failed, 3);
+        assert_eq!(stats.participant_signal_write_initial_response_failed, 0);
+        assert_eq!(stats.participant_signal_failed, 0);
+        assert_eq!(stats.lifecycle.participant_signal_connected, 0);
+        net.shutdown();
     }
 
     #[tokio::test]

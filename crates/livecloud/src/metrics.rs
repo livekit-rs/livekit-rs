@@ -368,6 +368,14 @@ fn append_participant_join(out: &mut String, node_id: &str, s: &rtc_runtime::api
         ("signal_connected", s.lifecycle.participant_signal_connected),
         ("signal_failed", s.participant_signal_failed),
         (
+            "signal_write_initial_response_failed",
+            s.participant_signal_write_initial_response_failed,
+        ),
+        (
+            "signal_upgrade_failed",
+            s.participant_signal_upgrade_failed,
+        ),
+        (
             "signal_validation_failed",
             s.participant_signal_validation_failed,
         ),
@@ -1209,6 +1217,21 @@ mod participant_join_tests {
             )
         );
         assert_eq!(stats.participants, 99);
+    }
+
+    #[test]
+    fn upgrade_and_initial_write_errors_are_distinct_from_start_failures() {
+        let stats = NodeStats {
+            participant_signal_upgrade_failed: 2,
+            participant_signal_write_initial_response_failed: 3,
+            ..Default::default()
+        };
+        let mut out = String::new();
+        append_participant_join(&mut out, "ND_join", &stats);
+        assert!(out.contains(r#"sdk="",state="signal_upgrade_failed",warp=""} 2"#));
+        assert!(out.contains(r#"sdk="",state="signal_write_initial_response_failed",warp=""} 3"#));
+        assert!(!out.contains("signal_failed"));
+        assert!(!out.contains("signal_connected"));
     }
 
     #[test]

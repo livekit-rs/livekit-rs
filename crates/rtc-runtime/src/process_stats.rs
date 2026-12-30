@@ -44,6 +44,18 @@ impl ProcessStats {
             .unwrap_or_else(|p| p.into_inner())
             .participant_signal_failed += 1;
     }
+    pub(crate) fn record_signal_write_initial_response_failed(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .participant_signal_write_initial_response_failed += 1;
+    }
+    pub(crate) fn record_signal_upgrade_failed(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .participant_signal_upgrade_failed += 1;
+    }
     pub(crate) fn snapshot(&self) -> NodeStats {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }

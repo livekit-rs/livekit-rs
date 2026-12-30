@@ -34,7 +34,7 @@ pub(super) async fn run(
     let mut protocol_error_close = None;
     let mut ping = super::session::ping_timer();
     if !matches!(
-        super::session::send(&manager, &mut tx, Message::Binary(first.into())).await,
+        super::session::send_initial(&manager, &mut tx, Message::Binary(first.into())).await,
         Ok(())
     ) {
         return;

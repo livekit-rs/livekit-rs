@@ -1682,6 +1682,12 @@ impl RoomManager {
     pub fn record_signal_failed(&self) {
         self.inner.process_stats.record_signal_failed();
     }
+    pub fn record_signal_write_initial_response_failed(&self) {
+        self.inner.process_stats.record_signal_write_initial_response_failed();
+    }
+    pub fn record_signal_upgrade_failed(&self) {
+        self.inner.process_stats.record_signal_upgrade_failed();
+    }
     pub fn record_signaling(&self, bytes: usize, outgoing: bool) {
         self.inner.process_stats.record_signaling(bytes, outgoing);
     }
