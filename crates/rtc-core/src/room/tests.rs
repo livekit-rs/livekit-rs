@@ -5333,6 +5333,8 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
     room.take_effects();
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
+            participant: publisher.sid.clone(),
+            transport,
             track_sid: track.sid.clone(),
             mime_type: "video/VP8".into(),
             sizes: vec![(640, 360)],
@@ -5362,6 +5364,8 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
     );
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
+            participant: publisher.sid.clone(),
+            transport,
             track_sid: track.sid.clone(),
             mime_type: "video/VP8".into(),
             sizes: vec![(640, 360)],
@@ -5390,6 +5394,8 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
     assert!(room.take_effects().is_empty());
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
+            participant: publisher.sid.clone(),
+            transport,
             track_sid: track.sid.clone(),
             mime_type: "video/VP9".into(),
             sizes: vec![(1920, 1080)],
@@ -5405,6 +5411,8 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
         .one_shot = false;
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
+            participant: publisher.sid.clone(),
+            transport,
             track_sid: track.sid.clone(),
             mime_type: "video/VP8".into(),
             sizes: vec![(320, 180)],
@@ -5417,6 +5425,8 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
     participant.info.tracks[0].source = TrackSource::ScreenShare;
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
+            participant: publisher.sid.clone(),
+            transport,
             track_sid: track.sid.clone(),
             mime_type: "video/VP8".into(),
             sizes: vec![(1280, 720)],
@@ -5446,6 +5456,8 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
     room.take_effects();
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
+            participant: publisher.sid.clone(),
+            transport,
             track_sid: track.sid,
             mime_type: "video/VP8".into(),
             sizes: vec![(1920, 1080)],
@@ -5497,6 +5509,8 @@ fn stored_api_view_keeps_private_native_dimensions_until_real_participant_change
     room.take_effects();
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
+            participant: publisher.sid.clone(),
+            transport,
             track_sid: track.clone(),
             mime_type: "video/VP8".into(),
             sizes: vec![(640, 360)],
@@ -5546,6 +5560,8 @@ fn stored_api_view_keeps_private_native_dimensions_until_real_participant_change
     assert_eq!(refreshed.sid, stored.sid);
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
+            participant: publisher.sid.clone(),
+            transport,
             track_sid: track,
             mime_type: "video/VP8".into(),
             sizes: vec![(960, 540)],

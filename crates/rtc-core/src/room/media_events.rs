@@ -87,10 +87,12 @@ impl Room {
                 }
             }
             MediaEvent::TrackVideoSizeChanged {
+                participant,
+                transport,
                 track_sid,
                 mime_type,
                 sizes,
-            } => self.track_video_size_changed(&track_sid, &mime_type, &sizes, now),
+            } => self.track_video_size_changed(&participant, transport, &track_sid, &mime_type, &sizes),
             MediaEvent::RemoteDescriptionRejected {
                 participant,
                 id,
@@ -865,31 +867,27 @@ impl Room {
     /// update only matching codec layers and preserve unknown/zero layer entries.
     fn track_video_size_changed(
         &mut self,
+        participant: &ParticipantSid,
+        transport: TransportId,
         sid: &TrackSid,
         mime: &str,
         sizes: &[(u32, u32)],
-        _now: Instant,
     ) {
         if sizes.len() > 3 {
             return;
         }
-        // An SDP receiver may report its only size change before DTLS.
-        // Update the bound snapshot without publishing or announcing it.
-        let receiver = if let Some(owner) = self.track_owner.get(sid) {
-            self.participants.get_mut(owner).and_then(|p| {
-                let one_shot = p.capabilities.one_shot;
-                p.published_mut(sid).map(|track| (track, one_shot))
-            })
-        } else {
-            self.participants.values_mut().filter(|p| !p.is_disconnected()).find_map(|p| {
-                let one_shot = p.capabilities.one_shot;
-                p.deferred_publications.iter_mut()
-                    .find(|d| d.info.sid == *sid)
-                    .map(|d| (&mut d.info, one_shot))
-            })
+        let Some(p) = self.participants.get_mut(participant)
+            .filter(|p| !p.is_disconnected() && p.publish_transport() == transport)
+        else {
+            return;
         };
+        // A bound receiver may report its only size change before DTLS.
+        // Check the same publisher and transport for both publication states.
+        let one_shot = p.capabilities.one_shot;
         let mut spec = None;
-        if let Some((track, one_shot)) = receiver
+        if let Some(track) = p.info.tracks.iter_mut()
+            .chain(p.deferred_publications.iter_mut().map(|d| &mut d.info))
+            .find(|track| track.sid == *sid)
             && track.kind == TrackKind::Video
             && (one_shot || track.source == TrackSource::ScreenShare)
             // UpdateVideoSize requires a receiver for this exact codec.

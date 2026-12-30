@@ -400,6 +400,8 @@ pub enum MediaEvent {
     },
     /// Observed codec/DD dimensions for one-shot publications and screen shares.
     TrackVideoSizeChanged {
+        participant: ParticipantSid,
+        transport: TransportId,
         track_sid: TrackSid,
         mime_type: String,
         sizes: Vec<(u32, u32)>,

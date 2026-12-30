@@ -865,6 +865,8 @@ impl MediaEngine {
         };
         if one_shot || up.is_screenshare() {
             events.push(MediaEvent::TrackVideoSizeChanged {
+                participant: up.publisher.clone(),
+                transport: up.transport,
                 track_sid: up.sid.clone(),
                 mime_type: up.mime.clone(),
                 sizes,

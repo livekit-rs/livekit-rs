@@ -7275,7 +7275,11 @@ fn one_shot_vp8_dimensions_are_observed_from_the_actual_bound_native_media_frame
     engine.on_media_data(tid, frame(data.clone()), now);
     let mut events = Vec::new();
     engine.drain_events(&mut events);
-    assert!(events.iter().any(|e|matches!(e,MediaEvent::TrackVideoSizeChanged{track_sid,sizes,..} if track_sid==&sid&&sizes==&vec![(640,360)])));
+    assert!(events.iter().any(|e| matches!(
+        e, MediaEvent::TrackVideoSizeChanged { participant, transport, track_sid, sizes, .. }
+            if participant == &engine.transports[&tid].spec.participant
+                && *transport == tid && track_sid == &sid && sizes == &[(640, 360)]
+    )));
     data[6..8].copy_from_slice(&960u16.to_le_bytes());
     data[8..10].copy_from_slice(&540u16.to_le_bytes());
     engine.on_media_data(tid, frame(data.clone()), now);

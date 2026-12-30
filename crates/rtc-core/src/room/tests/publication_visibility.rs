@@ -2172,6 +2172,8 @@ fn early_whip_size_survives_a_queued_frame_and_reaches_join() {
     layers[0].ssrc = 42;
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: ack.sid.clone(),
             mime_type: "video/VP8".into(),
             sizes: vec![(640, 360)],
@@ -2188,6 +2190,21 @@ fn early_whip_size_survives_a_queued_frame_and_reaches_join() {
         },
         now,
     );
+    for (participant, source) in [
+        (alice.sid.clone(), TransportId::next()),
+        (ParticipantSid::from("PA_unrelated"), transport),
+    ] {
+        room.handle_media_event(
+            MediaEvent::TrackVideoSizeChanged {
+                participant,
+                transport: source,
+                track_sid: ack.sid.clone(),
+                mime_type: "video/VP8".into(),
+                sizes: vec![(1920, 1080)],
+            },
+            now,
+        );
+    }
     assert!(publication_tracks(&room.take_effects()).is_empty());
     connected(&mut room, &alice.sid, transport, now);
     let effects = room.take_effects();
