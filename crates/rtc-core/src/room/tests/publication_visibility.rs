@@ -2159,3 +2159,43 @@ fn receiver_without_mid_waits_for_resolved_section() {
     assert_eq!(p.deferred_publications.len(), 1);
     assert_eq!(p.deferred_publications[0].info.mid, mid);
 }
+
+#[test]
+fn early_whip_size_survives_a_queued_frame_and_reaches_join() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+
+    let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+    room.participants.get_mut(&alice.sid).unwrap().capabilities.one_shot = true;
+    let media = video_media(&alice, transport, SdpReceiver);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    let mut layers = room.participants[&alice.sid].deferred_publications[0].info.layers.clone();
+    layers[0].ssrc = 42;
+    room.handle_media_event(
+        MediaEvent::TrackVideoSizeChanged {
+            track_sid: ack.sid.clone(),
+            mime_type: "video/VP8".into(),
+            sizes: vec![(640, 360)],
+        },
+        now,
+    );
+    room.handle_media_event(
+        MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
+            track_sid: ack.sid.clone(),
+            mime_type: "video/VP8".into(),
+            layers,
+        },
+        now,
+    );
+    assert!(publication_tracks(&room.take_effects()).is_empty());
+    connected(&mut room, &alice.sid, transport, now);
+    let effects = room.take_effects();
+    assert_eq!(join_notice_order(&effects), ["joined", "published"]);
+    for track in [&join_payload(&effects).unwrap()[0], &publication_tracks(&effects)[0]] {
+        assert_eq!((track.width, track.height), (640, 360));
+        assert_eq!((track.layers[0].width, track.layers[0].height), (640, 360));
+        assert_eq!(track.layers[0].ssrc, 42);
+        assert_eq!(track.layers, track.codecs[0].layers);
+    }
+}

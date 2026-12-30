@@ -227,6 +227,7 @@ impl Room {
                 {
                     return;
                 }
+                let one_shot = p.capabilities.one_shot;
                 let kind = track.kind;
                 if receiver_layers
                     .as_ref()
@@ -261,7 +262,7 @@ impl Room {
                             .find(|d| d.info.sid == track_sid)
                     });
                     if let Some(deferred) = deferred {
-                        if update_receiver_metadata(&mut deferred.info, &mime_type, layers) {
+                        if update_receiver_metadata(&mut deferred.info, &mime_type, layers, one_shot) {
                             deferred.info.version.advance();
                         }
                         // An SDP receiver belongs in the join snapshot. An early packet
@@ -295,7 +296,7 @@ impl Room {
                                     .iter_mut()
                                     .find(|d| d.info.sid == track_sid)
                             })
-                            && update_receiver_metadata(&mut deferred.info, &mime_type, Vec::new())
+                            && update_receiver_metadata(&mut deferred.info, &mime_type, Vec::new(), false)
                         {
                             deferred.info.version.advance();
                         }
@@ -420,6 +421,7 @@ impl Room {
                 else {
                     return;
                 };
+                let one_shot = p.capabilities.one_shot;
                 // A depacketized Opus frame cannot rename an audio/RED receiver.
                 let frame_mime = |info: &TrackInfo, mime_type: String| {
                     if info.kind == TrackKind::Audio && !info.mime_type.is_empty()
@@ -442,7 +444,7 @@ impl Room {
                         self.release_unknown_codec(&owner, &track_sid, &mime_type, now);
                         return;
                     }
-                    if update_receiver_metadata(&mut deferred.info, &mime_type, layers) {
+                    if update_receiver_metadata(&mut deferred.info, &mime_type, layers, one_shot) {
                         deferred.info.version.advance();
                     }
                     // A complete frame may also precede the transport notification.
@@ -609,7 +611,7 @@ impl Room {
         &mut self,
         track_sid: &TrackSid,
         mime_type: String,
-        mut layers: Vec<VideoLayer>,
+        layers: Vec<VideoLayer>,
         now: Instant,
     ) {
         let Some(owner) = self.track_owner.get(track_sid).cloned() else {
@@ -626,22 +628,7 @@ impl Room {
             if undeclared_video_codec(track, &mime_type) {
                 return;
             }
-            // A queued receiver snapshot can predate a native size update.
-            // Keep dimensions owned by UpdateVideoSize for this codec only.
-            if (one_shot || track.source == TrackSource::ScreenShare)
-                && let Some(codec) = track.codecs.iter()
-                    .find(|c| c.mime_type.eq_ignore_ascii_case(&mime_type))
-            {
-                for layer in &mut layers {
-                    if let Some(old) = codec.layers.iter().find(|old| old.quality == layer.quality)
-                        && (old.width != 0 || old.height != 0)
-                    {
-                        layer.width = old.width;
-                        layer.height = old.height;
-                    }
-                }
-            }
-            let changed = update_receiver_metadata(track, &mime_type, layers);
+            let changed = update_receiver_metadata(track, &mime_type, layers, one_shot);
             if changed {
                 track.version.advance();
                 p.mark_dirty();
@@ -803,6 +790,7 @@ fn update_receiver_metadata(
     track: &mut TrackInfo,
     mime_type: &str,
     mut layers: Vec<VideoLayer>,
+    one_shot: bool,
 ) -> bool {
     let mut changed = false;
     let codec_index = track
@@ -815,6 +803,14 @@ fn update_receiver_metadata(
     let previous = track.codecs.get(codec_index)
         .map_or(&track.layers, |codec| &codec.layers);
     for layer in &mut layers {
+        // Frame snapshots may predate native size observations even before join.
+        if (one_shot || track.source == TrackSource::ScreenShare)
+            && let Some(old) = previous.iter().find(|old| old.quality == layer.quality)
+            && (old.width != 0 || old.height != 0)
+        {
+            layer.width = old.width;
+            layer.height = old.height;
+        }
         if layer.ssrc != 0
             && let Some(bound) = previous.iter().find(|old| {
                 old.quality == layer.quality
@@ -877,15 +873,23 @@ impl Room {
         if sizes.len() > 3 {
             return;
         }
-        let Some(owner) = self.track_owner.get(sid).cloned() else {
-            return;
+        // An SDP receiver may report its only size change before DTLS.
+        // Update the bound snapshot without publishing or announcing it.
+        let receiver = if let Some(owner) = self.track_owner.get(sid) {
+            self.participants.get_mut(owner).and_then(|p| {
+                let one_shot = p.capabilities.one_shot;
+                p.published_mut(sid).map(|track| (track, one_shot))
+            })
+        } else {
+            self.participants.values_mut().filter(|p| !p.is_disconnected()).find_map(|p| {
+                let one_shot = p.capabilities.one_shot;
+                p.deferred_publications.iter_mut()
+                    .find(|d| d.info.sid == *sid)
+                    .map(|d| (&mut d.info, one_shot))
+            })
         };
         let mut spec = None;
-        let Some(p) = self.participants.get_mut(&owner) else {
-            return;
-        };
-        let one_shot = p.capabilities.one_shot;
-        if let Some(track) = p.published_mut(sid)
+        if let Some((track, one_shot)) = receiver
             && track.kind == TrackKind::Video
             && (one_shot || track.source == TrackSource::ScreenShare)
             // UpdateVideoSize requires a receiver for this exact codec.
