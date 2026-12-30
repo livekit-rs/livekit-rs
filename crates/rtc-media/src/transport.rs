@@ -991,20 +991,21 @@ impl Transport {
         measurement_layer: i32,
     ) -> Option<u32> {
         let decl = *self.fec_send_offers.get(&mid)?;
-        let answered = *self.fec_send_answered.get(&mid)?;
-        if answered != decl.pt {
-            // The peer answered with a different type than the offer carried (a renegotiated
-            // section, or a type it invented): protecting on the offered type would send repairs a
-            // decoder keyed elsewhere cannot match.
+        // A failed rebind must retire the old encoder and its queued samples.
+        // Keep the sequence state in case the same repair SSRC returns.
+        if self.fec_send_answered.get(&mid) != Some(&decl.pt) {
+            self.close_fec_send(mid);
             return None;
         }
-        let media = self
+        let sender = self
             .rtc
             .direct_api()
             .stream_tx_by_mid(mid, None)
-            .map(|s| *s.ssrc())?;
-        if media != decl.media {
-            tracing::debug!(transport = %self.spec.id, %mid, media, offered = decl.media, "flexfec sender ssrc moved");
+            .map(|s| *s.ssrc());
+        let media = decl.media;
+        if sender != Some(media) {
+            tracing::debug!(transport = %self.spec.id, %mid, ?sender, offered = media, "flexfec sender unavailable or moved");
+            self.close_fec_send(mid);
             return None;
         }
         // Go freezes the ids off the sender's negotiated header extensions (`pkg/sfu/downtrack.go:876-930`):

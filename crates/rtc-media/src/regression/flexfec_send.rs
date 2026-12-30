@@ -684,6 +684,31 @@ fn loopback(protect: bool) -> Loopback {
             assert_eq!(t.rtc.fec_send_pair(decl.media.into()).is_some(), accept);
         }
     }
+    if out.pair_declared {
+        // A negotiated MID may outlive its sender during renegotiation.
+        let mode = engine.cfg.rtc.congestion_control.effective_feedback_mode();
+        let t = engine.transports.get_mut(&sub_tid).unwrap();
+        let protection = t.fec_send[&decl.media].protection();
+        let state = t.fec_send[&decl.media].state();
+        let moved = decl.media.wrapping_add(1);
+        for replacement in [None, Some(moved)] {
+            assert!(t.rtc.direct_api().remove_stream_tx(decl.media.into()));
+            if let Some(ssrc) = replacement {
+                t.rtc.direct_api().declare_stream_tx(ssrc.into(), None, sub_mid, None);
+            }
+            assert_eq!(t.bind_fec_send(sub_mid, mode, protection, 0), None);
+            assert!(!t.fec_send.contains_key(&decl.media));
+            assert!(t.rtc.fec_send_pair(decl.media.into()).is_none());
+            assert_eq!(t.fec_overhead_percents(sub_mid), [0; 3]);
+            if let Some(ssrc) = replacement {
+                assert!(t.rtc.direct_api().remove_stream_tx(ssrc.into()));
+            }
+            t.rtc.direct_api().declare_stream_tx(decl.media.into(), None, sub_mid, None);
+            assert_eq!(t.bind_fec_send(sub_mid, mode, protection, 0), Some(decl.media));
+            assert!(t.rtc.fec_send_pair(decl.media.into()).is_some());
+            assert_eq!(t.fec_send[&decl.media].state(), state);
+        }
+    }
     // Unlike a temporary answer downgrade, removing the downtrack ends
     // the lifetime of its loss history and negotiated repair pair.
     engine.remove_down(di, negotiated + Duration::from_secs(60));
