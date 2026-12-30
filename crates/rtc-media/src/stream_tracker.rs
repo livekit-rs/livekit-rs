@@ -86,19 +86,29 @@ impl PacketTracker {
 
     pub(crate) fn check_activity(&mut self, now: Instant) -> bool {
         let was_active = self.active;
-        self.advance(now);
+        // StreamTracker.worker receives one ticker notification after a
+        // delayed wake. Missed ticks are dropped, not empty sample windows.
+        if self.take_due_cycles(now) != 0 {
+            self.apply_checks(1);
+        }
         self.active != was_active
     }
 
-    /// Run the due checks. Only the first interval can contain packets when no
-    /// observation occurred between checks. Fold later empty intervals in one
-    /// step so a tiny configured cycle cannot stall the room after an outage.
+    // Packet observations and status projections can span a real outage
+    // without a timer callback. Account for intervening silence in O(1).
     fn advance(&mut self, now: Instant) {
+        let due = self.take_due_cycles(now);
+        if due != 0 {
+            self.apply_checks(due);
+        }
+    }
+
+    fn take_due_cycles(&mut self, now: Instant) -> u32 {
         let Some(at) = self.next_check else {
-            return;
+            return 0;
         };
         if now < at || self.config.cycle.is_zero() {
-            return;
+            return 0;
         }
         let elapsed = now.duration_since(at).as_nanos();
         let cycle = self.config.cycle.as_nanos();
@@ -110,10 +120,13 @@ impl PacketTracker {
         );
         self.next_check = now.checked_add(self.config.cycle - remainder);
 
+        u32::try_from(empty_cycles + 1).unwrap_or(u32::MAX)
+    }
+
+    fn apply_checks(&mut self, due: u32) {
         if self.config.samples == 0 {
-            let due = u32::try_from(empty_cycles + 1).unwrap_or(u32::MAX);
             self.cycle_count = self.cycle_count.saturating_add(due);
-        } else if empty_cycles > 0 || self.count_since_last < self.config.samples {
+        } else if due > 1 || self.count_since_last < self.config.samples {
             self.cycle_count = 0;
         } else {
             self.cycle_count = self.cycle_count.saturating_add(1);
@@ -258,6 +271,21 @@ mod tests {
     }
 
     #[test]
+    fn delayed_worker_consumes_one_sample_then_stops_on_the_next_silent_tick() {
+        let start = Instant::now();
+        let mut tracker = PacketTracker::new(VIDEO[2]);
+        tracker.observe(start, 5);
+        let late = start + Duration::from_millis(1100);
+        assert!(!tracker.check_activity(late));
+        assert!(tracker.is_active(late));
+        assert_eq!(tracker.cycle_count, 1);
+        let next = start + Duration::from_millis(1500);
+        assert_eq!(tracker.deadline(), Some(next));
+        assert!(tracker.check_activity(next));
+        assert!(!tracker.is_active(next));
+    }
+
+    #[test]
     fn elapsed_empty_cycles_are_bounded_and_keep_the_check_phase() {
         let t0 = Instant::now();
         let mut tracker = PacketTracker::new(PacketTrackerConfig {
@@ -359,8 +387,14 @@ impl FrameTracker {
     }
 
     pub(crate) fn check_activity(&mut self, now: Instant) -> bool {
+        let Some(due) = self.deadline().filter(|&at| at <= now) else {
+            return false;
+        };
         let was_active = self.active;
-        self.advance(now);
+        // StreamTrackerFrame.updateStatusCheckTime samples the current
+        // window once and starts the next evaluation at the actual wake.
+        self.advance(due);
+        self.last_check = Some(now);
         self.active != was_active
     }
 
@@ -432,6 +466,21 @@ mod frame_tests {
         tracker.reset();
         tracker.observe(t0 + Duration::from_secs(2), false, 0);
         assert!(tracker.is_active(t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn late_frame_check_does_not_consume_an_extra_empty_window() {
+        let start = Instant::now();
+        let mut tracker = FrameTracker::new(0.5);
+        tracker.observe(start, true, 0);
+        tracker.observe(start + Duration::from_millis(100), true, 9_000);
+        let wake = start + Duration::from_millis(4100);
+        assert!(!tracker.check_activity(wake));
+        assert!(tracker.is_active(wake));
+        let next = wake + Duration::from_secs(2);
+        assert_eq!(tracker.deadline(), Some(next));
+        assert!(tracker.check_activity(next));
+        assert_eq!(tracker.deadline(), None);
     }
 
     #[test]
