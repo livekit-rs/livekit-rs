@@ -200,6 +200,7 @@ struct SourceHistory {
     padding: VecDeque<(u64, u64, u64)>,
     prior_padding: u64,
     received: u64,
+    pending_media_head: u64,
     slots: u64,
     audio: bool,
     limit: u64,
@@ -209,8 +210,15 @@ struct SourceHistory {
 impl SourceHistory {
     fn grow(&mut self, pps: u64) {
         // Go's bucket adds an entire initial allocation even across the limit.
-        let requested = pps.min(self.limit).max(1);
         let step = if self.audio { 70 } else { 300 };
+        // BufferBase.BindLocked checks MaxVideoPkts *after* growing once.
+        // Subsequent rate samples check the limit before growing.
+        let limit = if self.slots == 0 && !self.audio {
+            self.limit.max(step * 2)
+        } else {
+            self.limit
+        };
+        let requested = pps.min(limit).max(1);
         self.slots = self.slots.max(requested.div_ceil(step).saturating_mul(step));
     }
 
@@ -252,7 +260,11 @@ impl SourceHistory {
         // contribute to the measured arrival rate.
         self.received += 1;
         let ordinal = self.ordinal(sn);
-        if self.slots > 0 {
+        if self.slots == 0 {
+            // The first forwarded frame can span more than one buffer.
+            // Remember the newest media position, excluding padding.
+            self.pending_media_head = self.pending_media_head.max(ordinal);
+        } else {
             // Growing the ring cannot bring overwritten packets back.
             if advances {
                 let floor = ordinal.saturating_sub(self.slots - 1);
@@ -282,6 +294,8 @@ impl SourceHistory {
         if self.slots == 0 {
             self.limit = max_packets as u64;
             self.grow(u64::from(bitrate) / 8 / 1200);
+            let floor = self.pending_media_head.saturating_sub(self.slots - 1);
+            self.floor.fetch_max(floor, Ordering::Relaxed);
         }
         SourceWindow {
             floor: Arc::downgrade(&self.floor),
@@ -423,6 +437,33 @@ mod source_history_tests {
         assert!(recent.readable());
         history.observe(now + Duration::from_secs(1), 221, false);
         assert!(!recent.readable());
+    }
+
+    #[test]
+    fn initial_video_growth_checks_the_limit_after_the_first_step() {
+        let now = Instant::now();
+        for limit in [100, 300, 500] {
+            let mut history = SourceHistory::default();
+            history.observe(now, 5, false);
+            let first = history.window(limit, 901 * 9600, 5);
+            history.observe(now, 604, false);
+            assert!(first.readable(), "limit {limit}");
+            history.observe(now, 605, false);
+            assert!(!first.readable());
+        }
+    }
+
+    #[test]
+    fn first_window_excludes_media_overwritten_before_frame_assembly() {
+        let now = Instant::now();
+        let mut history = SourceHistory::default();
+        for sn in 5..=606 {
+            history.observe(now, sn, sn == 7);
+        }
+        let tail = history.window(100, 301 * 9600, 606);
+        assert!(!tail.earlier(600).readable());
+        assert!(tail.earlier(599).readable());
+        assert!(tail.readable());
     }
 
     #[test]
