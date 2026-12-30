@@ -2779,6 +2779,50 @@ pub(crate) fn fec_flows(sdp: &str, consolidated: bool) -> Vec<FecFlowDecl> {
     out
 }
 
+/// Factory.SetFECPair can precede BufferBase.Bind. A later media section
+/// supplies the codec and mutable extensions even if it omits FEC-FR.
+pub(crate) fn retained_fec_flows(
+    sdp: &str,
+    consolidated: bool,
+    bindings: &std::collections::HashMap<u32, u32>,
+    pairs: &mut Vec<(u32, u32)>,
+) -> Vec<FecFlowDecl> {
+    let mut pending = std::collections::HashMap::new();
+    for (&repair, &media) in bindings {
+        // Never choose between multiple repair sources by hash iteration order.
+        pending.entry(media).and_modify(|id| *id = None).or_insert(Some(repair));
+    }
+    for &(_, media) in pairs.iter() {
+        pending.remove(&media);
+    }
+    let mut flows = Vec::new();
+    if pending.is_empty() {
+        return flows;
+    }
+    for section in split_sections(sdp).1 {
+        if section_kind(section) != Some("video")
+            || matches!(section_direction(section), Some("recvonly" | "inactive"))
+            || section.split_whitespace().nth(1) == Some("0")
+        {
+            continue;
+        }
+        for media in section_ssrcs(section) {
+            let Some(Some(repair)) = pending.remove(&media) else { continue };
+            // Include rejected codecs in the caller's normal retirement pass.
+            pairs.push((repair, media));
+            if let Some(payload_type) = section_flexfec_pt(section) {
+                flows.push(FecFlowDecl {
+                    media,
+                    repair,
+                    payload_type,
+                    mutable_ext_ids: fec_mutable_ids(section, consolidated),
+                });
+            }
+        }
+    }
+    flows
+}
+
 /// The `a=extmap:` ids of a section for the two URIs Go collects as mutable, in listing order.
 /// The URI comparison is exact because Go's `switch ext.URI` matches the pion constants verbatim,
 /// and the ids are only ever a set for the decoder (`SetMutableExtensionIDs` stores the list it

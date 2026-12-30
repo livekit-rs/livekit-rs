@@ -1712,7 +1712,7 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
         };
-        let pairs = sdp_munge::fec_fr_pairs(sdp);
+        let mut pairs = sdp_munge::fec_fr_pairs(sdp);
         // A primary or RTX source can reclaim a repair SSRC. Retire both
         // queued packets and decoder history before the old pair can return.
         // An omitted section alone does not reassign any source.
@@ -1752,7 +1752,10 @@ impl MediaEngine {
         }
         if t.role() != PcRole::Subscriber {
             let consolidated = t.role() == PcRole::Single;
-            let flows = sdp_munge::fec_flows(sdp, consolidated);
+            let mut flows = sdp_munge::fec_flows(sdp, consolidated);
+            flows.extend(sdp_munge::retained_fec_flows(
+                sdp, consolidated, &t.fec_pairs, &mut pairs,
+            ));
             let accepted: std::collections::HashSet<_> =
                 flows.iter().map(|flow| (flow.repair, flow.media)).collect();
             // An explicit pair without a usable repair codec is recorded but

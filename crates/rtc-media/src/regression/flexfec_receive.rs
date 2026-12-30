@@ -131,6 +131,7 @@ enum Fill {
     QueuedBeforeRepeat,
     QueuedBeforePtChange,
     FreshAfterReassign,
+    RetainedPair,
     RestartedMedia,
     ReplacedReceiver,
     RejectedCodec,
@@ -266,6 +267,18 @@ fn run_recovery(gate: bool, fill: Fill, request_report: bool) -> Outcome {
         reassign(&mut engine);
         engine.note_fec_pairs(tid, &text, gate);
         assert_eq!(engine.transports[&tid].fec_flows.len(), 1);
+    }
+    if fill == Fill::RetainedPair {
+        // The factory still knows the pair when the media receiver binds later.
+        let rejected = text.replace("flexfec-03/90000", "flexfec-03/45000");
+        engine.note_fec_pairs(tid, &rejected, gate);
+        assert!(engine.transports[&tid].fec_flows.is_empty());
+        let section = split_sections(&text).1.into_iter()
+            .find(|s| section_mid(s) == Some(mid_media.to_string().as_str()))
+            .unwrap()
+            .replace(&format!("a=ssrc-group:FEC-FR {media_ssrc} {repair_ssrc}\r\n"), "");
+        assert!(!section.contains("FEC-FR"));
+        engine.note_fec_pairs(tid, &format!("v=0\r\n{section}"), gate);
     }
     let flows_declared = engine.transports[&tid].fec_flows.len();
     let flow = engine.transports[&tid].fec_flows.get(&media_ssrc);
@@ -422,7 +435,7 @@ fn run_recovery(gate: bool, fill: Fill, request_report: bool) -> Outcome {
                 let rejected = text.replace("flexfec-03/90000", "flexfec-03/45000");
                 engine.note_fec_pairs(tid, &rejected, gate);
                 assert_eq!(engine.transports[&tid].fec_pairs[&repair_ssrc], media_ssrc);
-            } else {
+            } else if fill != Fill::RetainedPair {
                 engine.note_fec_pairs(tid, &text, gate);
             }
             let mut members: Vec<Vec<u8>> = media_wire
@@ -505,7 +518,7 @@ fn run_recovery(gate: bool, fill: Fill, request_report: bool) -> Outcome {
     let t = &engine.transports[&tid];
     assert!(registered, "the publication must register its RTP");
     match fill {
-        Fill::Repair | Fill::OverlappingRepairs | Fill::ReassignedRepair | Fill::RepairReusedAsRtx
+        Fill::Repair | Fill::RetainedPair | Fill::OverlappingRepairs | Fill::ReassignedRepair | Fill::RepairReusedAsRtx
         | Fill::QueuedBeforeReassign | Fill::QueuedBeforeRepeat | Fill::QueuedBeforePtChange
         | Fill::FreshAfterReassign | Fill::RestartedMedia | Fill::ReplacedReceiver | Fill::RejectedCodec => {
             assert!(repair_sent, "the publisher must have queued its repair");
@@ -541,6 +554,14 @@ fn run_recovery(gate: bool, fill: Fill, request_report: bool) -> Outcome {
         rr_seen,
         rr_final,
     }
+}
+
+#[test]
+fn retained_pair_resolves_the_codec_when_the_receiver_binds_later() {
+    let hit = recovery_case(true, Fill::RetainedPair);
+    assert_eq!(hit.flows_declared, 1);
+    assert_eq!(hit.flow_repair, Some(hit.repair_ssrc));
+    assert_eq!(hit.recovered, 1);
 }
 
 #[test]
