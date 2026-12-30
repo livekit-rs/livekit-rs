@@ -27,6 +27,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::media::Mid;
 use crate::rtp_::{Pt, Ssrc};
 
 /// A declared FlexFEC-03 repair flow: `repair ssrc -> protected media ssrc` plus the payload
@@ -97,7 +98,7 @@ impl FecInput {
 pub struct FecIngress {
     pairs: HashMap<Ssrc, FecPair>,
     protected: HashSet<Ssrc>,
-    pub(crate) negotiated_mids: Option<HashSet<crate::media::Mid>>,
+    pub(crate) negotiated_mids: Option<HashSet<Mid>>,
     inputs: VecDeque<FecInput>,
 }
 
@@ -138,13 +139,20 @@ impl FecIngress {
     pub fn repair_pair(&self, ssrc: Ssrc, payload_type: Pt) -> Option<&FecPair> {
         self.pairs
             .get(&ssrc)
-            .filter(|p| p.payload_type == payload_type && self.protects(p.media))
+            .filter(|p| p.payload_type == payload_type)
     }
 
     /// Whether `ssrc` is a media stream protected by a declared repair stream.
     pub fn protects(&self, ssrc: Ssrc) -> bool {
         self.protected.contains(&ssrc)
-            && self.negotiated_mids.as_ref().is_none_or(|mids| !mids.is_empty())
+    }
+
+    // BufferBase binds the FlexFEC codec to the primary receiver. A repair
+    // pair can survive a renegotiation that drops the codec on that MID.
+    pub(crate) fn accepts_mid(&self, mid: Option<Mid>) -> bool {
+        self.negotiated_mids.as_ref().is_none_or(|mids| {
+            mid.is_some_and(|mid| mids.contains(&mid))
+        })
     }
 
     /// The media stream a repair stream protects.

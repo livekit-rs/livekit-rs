@@ -733,6 +733,22 @@ fn late_rtx_fills_the_publisher_hole_once_after_the_nack_window() {
 }
 
 #[test]
+fn fec_pair_does_not_borrow_another_video_sections_codec() {
+    for (mid, enabled) in [("other", false), ("v", true)] {
+        let mut leg = RepairLeg::with_publisher(true, true);
+        leg.session.fec.negotiated_mids = Some([Mid::from(mid)].into_iter().collect());
+        leg.media(100);
+        leg.media(102);
+        leg.feed(901, 119, 7, &[0; 20]);
+        // Transport authentication is independent of admission to the decoder.
+        assert_eq!(*leg.session.max_rx_seq_lookup[&901.into()], 7);
+        let inputs = leg.session.fec.take();
+        assert_eq!(inputs.len(), if enabled { 3 } else { 0 }, "mid={mid}");
+        assert_eq!(leg.inject_recovered(101), enabled, "mid={mid}");
+    }
+}
+
+#[test]
 fn rtx_loss_follows_the_negotiated_video_codec_even_without_a_repair_ssrc() {
     for (paired, mid, expected) in [(false, "v", 1), (false, "other", 0), (true, "other", 0)] {
         let mut leg = RepairLeg::with_publisher(paired, true);

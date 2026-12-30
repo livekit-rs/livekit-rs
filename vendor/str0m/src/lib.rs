@@ -1580,7 +1580,15 @@ impl Rtc {
     /// A codec alone enables pre-repair RTX loss reporting. Decoding still
     /// requires a declared repair pair. Direct users may rely on pairs alone.
     pub fn set_fec_receive_mids(&mut self, mids: impl IntoIterator<Item = Mid>) {
-        self.session.fec.negotiated_mids = Some(mids.into_iter().collect());
+        let mids: std::collections::HashSet<_> = mids.into_iter().collect();
+        let fec = &mut self.session.fec;
+        for stream in self.session.streams.streams_rx() {
+            let mid = stream.mid();
+            if !mids.contains(&mid) && fec.accepts_mid(Some(mid)) {
+                fec.retire_receiver(stream.ssrc());
+            }
+        }
+        fec.negotiated_mids = Some(mids);
     }
 
     /// Declare a LiveKit upstream FlexFEC-03 repair flow: the repair SSRC, the media SSRC it

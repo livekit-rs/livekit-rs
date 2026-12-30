@@ -1073,6 +1073,10 @@ impl Session {
         // HandleFECPacketLocked checks the payload type. Only a matching
         // repair can trigger a media report or enter the decoder.
         let wire = self.fec.repair_pair(header.ssrc, header.payload_type)
+            .filter(|_| {
+                let mid = self.streams.stream_rx(&media_ssrc).map(|stream| stream.mid());
+                self.fec.accepts_mid(mid)
+            })
             .map(|_| [&buf[..header.header_len], data].concat());
         update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
 
@@ -1136,6 +1140,9 @@ impl Session {
             return false;
         };
         let mid = stream.mid();
+        if !self.fec.accepts_mid(Some(mid)) {
+            return false;
+        }
         if !self.medias.iter().any(|m| {
             m.mid() == mid && m.accepts_receive_source(*stream.ssrc(), stream.rid())
         }) {
@@ -1477,7 +1484,9 @@ impl Session {
         // FlexFEC protects the wire form of the media packet: everything from the fixed
         // 12-byte boundary, extension block included (`recoverPacket`, decoder.go:416-460).
         // Capture it before padding removal and before RED unwapping narrows `data`.
-        let fec_media = if !is_repair && self.fec.protects(header.ssrc) {
+        let fec_media = if !is_repair && self.fec.protects(header.ssrc)
+            && self.fec.accepts_mid(Some(mid))
+        {
             Some((
                 header.ssrc,
                 [
@@ -5961,6 +5970,32 @@ mod tests {
         // The late fill was consumed in the previous window. It cannot
         // offset the new hole at 103.
         assert_eq!(receive(3, 104), [(128, 1)]);
+    }
+
+    #[test]
+    fn fec_withdrawal_resets_only_the_removed_video_section() {
+        let mut rtc = crate::Rtc::new(Instant::now());
+        let a = Mid::from("a");
+        let b = Mid::from("b");
+        rtc.set_fec_receive_mids([a, b]);
+        for (mid, media, repair) in [(a, 101u32, 201u32), (b, 102, 202)] {
+            rtc.session.streams.expect_stream_rx(
+                media.into(), None, MidRid(mid, None), false,
+            );
+            rtc.set_fec_pair(repair.into(), media.into(), 119.into());
+            rtc.session.fec.push(crate::FecInput::Media {
+                ssrc: media.into(),
+                wire: vec![1],
+            });
+        }
+        rtc.set_fec_receive_mids([b]);
+        rtc.set_fec_receive_mids([b]);
+        rtc.set_fec_receive_mids([a, b]);
+        let inputs = rtc.take_fec_inputs();
+        assert!(matches!(inputs.as_slice(), [
+            crate::FecInput::Media { ssrc: kept, .. },
+            crate::FecInput::Reset { ssrc: retired },
+        ] if **kept == 102 && **retired == 101));
     }
 
     #[test]
