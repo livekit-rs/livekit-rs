@@ -514,9 +514,15 @@ fn report_after(
             let up = engine.ups.get(ui).unwrap();
             drop(deliver);
             assert_eq!(wire_packets.len(), 2);
+            let due = up.seed_deadline().expect("rejected first packets need keyframe recovery");
             assert!(up.packet_tracking_eligible());
             assert!(!up.layer_available(0, now), "{profile:?}");
             assert_eq!(up.next_bitrate_report(), None);
+            let initial = engine.io.plis;
+            engine.down_timers(due - Duration::from_millis(1));
+            assert_eq!(engine.io.plis, initial);
+            engine.down_timers(due);
+            assert_eq!(engine.io.plis, initial + 1, "{profile:?}");
             return first_bitrate;
         }
         if unassembled && up.bitrates()[0] > 0 {
