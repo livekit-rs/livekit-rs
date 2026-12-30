@@ -3096,15 +3096,21 @@ pub struct PacketReceipt {
     pub payload_size: usize,
 }
 
-// LiveKit BufferBase accepts H.265 temporal IDs 0..=3. The low three
-// bits on the wire carry temporal_id_plus1. Keep padding in the sequence
-// accounting path and reject unsupported layers only for SFU media delivery.
+// LiveKit BufferBase validates codec headers before admitting a packet
+// to layer tracking or forwarding. Keep padding in the sequence path.
 fn supported_sfu_layer(codec: crate::format::Codec, payload: &[u8]) -> bool {
-    codec != crate::format::Codec::H265
-        || payload.is_empty()
-        || payload
+    use crate::format::Codec;
+    if payload.is_empty() {
+        return true;
+    }
+    match codec {
+        Codec::Vp8 => crate::rtp::Vp8Descriptor::parse(payload).is_ok(),
+        // The low three bits carry temporal_id_plus1 for layers 0..=3.
+        Codec::H265 => payload
             .get(1)
-            .is_some_and(|byte| (1..=4).contains(&(byte & 7)))
+            .is_some_and(|byte| (1..=4).contains(&(byte & 7))),
+        _ => true,
+    }
 }
 
 fn observes_packet(enabled: bool, all_video: bool, codec: crate::format::Codec) -> bool {

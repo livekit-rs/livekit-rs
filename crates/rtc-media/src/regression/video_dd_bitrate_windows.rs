@@ -22,6 +22,7 @@ enum ReportProfile {
     UnassembledVp8,
     AssembledVp8,
     InvalidHevc,
+    InvalidVp8,
     H26x { codec: Codec, complete: bool },
     MissingDd,
     MissingAv1Dd,
@@ -40,14 +41,16 @@ fn report_after(
 ) -> [Option<Duration>; 3] {
     let layered = profile == ReportProfile::LayeredVp9;
     let invalid_hevc = profile == ReportProfile::InvalidHevc;
+    let invalid_vp8 = profile == ReportProfile::InvalidVp8;
+    let invalid = invalid_hevc || invalid_vp8;
     let h26x = invalid_hevc || matches!(profile, ReportProfile::H26x { .. });
     let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::PartialVp9Key | ReportProfile::UnassembledVp8);
-    let assembled = h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
+    let assembled = invalid_vp8 || h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
     let late_av1 = profile == ReportProfile::LateAv1Dd;
     let missing_av1 = late_av1 || profile == ReportProfile::MissingAv1Dd;
     let missing_dd = missing_av1 || profile == ReportProfile::MissingDd;
     let two_fragments = assembled || missing_dd;
-    let vp8 = matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd
+    let vp8 = invalid_vp8 || matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd
         | ReportProfile::UnassembledVp8 | ReportProfile::AssembledVp8);
     let selected = match profile {
         ReportProfile::InvalidHevc => Codec::H265,
@@ -98,7 +101,7 @@ fn report_after(
                     rtc_core::model::VideoQuality::Medium,
                 ]
                 .into_iter()
-                .take(if invalid_hevc { 1 } else { 2 })
+                .take(if invalid { 1 } else { 2 })
                 .enumerate()
                 .map(|(i, quality)| rtc_core::model::VideoLayer {
                     quality,
@@ -377,6 +380,11 @@ fn report_after(
                     _ => vec![0x04],
                 };
                 end_payload.resize(90, 0);
+                if invalid_vp8 {
+                    // TL0PICIDX without TID is rejected by codec.VP8.Unmarshal.
+                    start_payload[..3].copy_from_slice(&[0x90, 0x40, 0]);
+                    end_payload[..3].copy_from_slice(&[0x80, 0x40, 0]);
+                }
                 if invalid_hevc {
                     // TID+1 of five exceeds the four supported temporal layers.
                     start_payload[1] = 5;
@@ -476,7 +484,7 @@ fn report_after(
             }
         }
         let up = engine.ups.get(ui).unwrap();
-        if invalid_hevc && tick == 400 {
+        if invalid && tick == 400 {
             engine.poll_stream_trackers(now);
             let up = engine.ups.get(ui).unwrap();
             drop(deliver);
@@ -1013,6 +1021,17 @@ fn invalid_hevc_temporal_layer_cannot_activate_a_polled_tracker() {
     engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)); 3];
     assert_eq!(
         report_after(engine, TrackSource::Camera, now, ReportProfile::InvalidHevc),
+        [None; 3],
+    );
+}
+
+#[test]
+fn invalid_vp8_descriptor_cannot_activate_a_polled_tracker() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)); 3];
+    assert_eq!(
+        report_after(engine, TrackSource::Camera, now, ReportProfile::InvalidVp8),
         [None; 3],
     );
 }
