@@ -409,7 +409,8 @@ impl RtpWrite {
         write
     }
 
-    /// Set the RTP marker bit.
+    /// Set the RTP marker bit. For a dropped slot this records the
+    /// selector's frame boundary locally. Padding always has M=0 on wire.
     pub fn marker(mut self, marker: bool) -> Self {
         self.marker = marker;
         self
@@ -881,7 +882,7 @@ impl StreamTx {
         if self.last_rtp_write_seq.is_none_or(|last| seq_no >= last) {
             self.rtp_and_wallclock = Some((time, wallclock));
             self.last_rtp_write_seq = Some(seq_no);
-            if !padding_only && !payload.is_empty() {
+            if (!padding_only && !payload.is_empty()) || (padding_only && payload.len() == 1) {
                 self.unfinished_timestamp = (!marker).then_some(time);
             }
         }
@@ -1262,6 +1263,13 @@ impl StreamTx {
             }
         };
 
+        // RTPMunger tracks the selector marker even when DownTrack sends
+        // a one-byte padding packet instead of the filtered video payload.
+        let dropped_end = header.has_padding && header.marker;
+        if dropped_end {
+            header.marker = false;
+        }
+
         // Bind BUNDLE identifiers on the outgoing copy only. The cached primary
         // packet can be retransmitted on a separately acknowledged RTX SSRC.
         if Some(header.ssrc) != ssrc_rtx && !remote_acked_ssrc {
@@ -1426,15 +1434,13 @@ impl StreamTx {
         }
         if kind == NextPacketKind::Regular {
             if seq_no >= self.last_sent_seq_no {
-                // Go keeps the translated timestamp when a gap is filled
-                // with one byte of padding. It cannot start a stream or
-                // finish a frame, but a paused target can force the boundary.
+                // A dropped slot can finish an existing frame, never start a stream.
                 self.primary_boundary = if retired {
                     None
                 } else if !is_padding {
                     Some((header.payload_type, header.timestamp, header.marker))
                 } else if header.has_padding && body_len == 1 {
-                    self.primary_boundary.map(|_| (header.payload_type, header.timestamp, false))
+                    self.primary_boundary.map(|_| (header.payload_type, header.timestamp, dropped_end))
                 } else {
                     None
                 };

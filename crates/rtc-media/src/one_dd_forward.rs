@@ -674,7 +674,7 @@ impl MediaEngine {
                         sequence.into(),
                         time.numer() as u32,
                         packet.timestamp,
-                    ))
+                    ).marker(packet.header.marker))
                 }
             }
             if let Some(timestamp) = fec_frame {

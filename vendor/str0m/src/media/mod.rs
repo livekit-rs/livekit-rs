@@ -217,7 +217,7 @@ pub(crate) struct ToPayload {
     pub not_before: Option<Instant>,
     pub source_sequence: Option<u16>,
     pub sequence_gap: u64,
-    pub dropped_slot: bool,
+    pub dropped_slot: Option<bool>,
     pub start_of_talk_spurt: bool,
     pub data: Arc<[u8]>,
     pub ext_vals: ExtensionValues,
@@ -697,14 +697,14 @@ impl Media {
         // Earlier frames may still be queued when a gap is reported. Only
         // reserve numbers here, after those frames have been packetized.
         stream.prepare_source_sequence(to_payload.source_sequence, to_payload.sequence_gap);
-        if to_payload.dropped_slot {
+        if let Some(marker) = to_payload.dropped_slot {
             let seq = stream.next_seq_no();
             stream.write_rtp(crate::streams::RtpWrite::padding_only(
                 pt,
                 seq,
                 to_payload.rtp_time.numer() as u32,
                 to_payload.wallclock,
-            ));
+            ).marker(marker));
             return Ok(());
         }
 

@@ -738,7 +738,7 @@ impl MediaEngine {
                             sequence.into(),
                             time.numer() as u32,
                             packet.timestamp,
-                        ))
+                        ).marker(!trigger && marker))
                     }
                     _ => {}
                 }

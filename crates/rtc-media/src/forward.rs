@@ -1376,7 +1376,15 @@ impl MediaEngine {
                         let time = d.out_time(data.time, data.network_time);
                         if writer
                             .sequence_gap(d.pending_seq_gap)
-                            .write_dropped_slot(pt, data.network_time, time)
+                            .write_dropped_slot_with_marker(
+                                pt,
+                                data.network_time,
+                                time,
+                                // Only the first filtered packet occupies the
+                                // gap slot. A fragmented frame ends later.
+                                seq.0 == seq.1
+                                    && matches!(data.codec_extra, str0m::format::CodecExtra::Vp8(_)),
+                            )
                             .is_ok()
                         {
                             d.pending_seq_gap = 0;

@@ -28,7 +28,7 @@ pub struct Writer<'a> {
     tele_event: Option<TelephoneEvent>,
     source_sequence: Option<u16>,
     sequence_gap: u64,
-    dropped_slot: bool,
+    dropped_slot: Option<bool>,
     ext_vals: ExtensionValues,
 }
 
@@ -47,12 +47,23 @@ impl<'a> Writer<'a> {
 
     /// Occupy the filtered packet following a gap without sending codec payload.
     pub fn write_dropped_slot(
-        mut self,
+        self,
         pt: Pt,
         wallclock: Instant,
         rtp_time: MediaTime,
     ) -> Result<(), RtcError> {
-        self.dropped_slot = true;
+        self.write_dropped_slot_with_marker(pt, wallclock, rtp_time, false)
+    }
+
+    /// Preserve the translated frame boundary locally without marking padding.
+    pub fn write_dropped_slot_with_marker(
+        mut self,
+        pt: Pt,
+        wallclock: Instant,
+        rtp_time: MediaTime,
+        marker: bool,
+    ) -> Result<(), RtcError> {
+        self.dropped_slot = Some(marker);
         self.write(pt, wallclock, rtp_time, Vec::new())
     }
 
@@ -80,7 +91,7 @@ impl<'a> Writer<'a> {
             tele_event: None,
             source_sequence: None,
             sequence_gap: 0,
-            dropped_slot: false,
+            dropped_slot: None,
             ext_vals: ExtensionValues::default(),
         }
     }
@@ -265,7 +276,7 @@ impl<'a> Writer<'a> {
                 pt,
                 rid: self.rid,
                 wallclock,
-                rtp_time: if self.dropped_slot {
+                rtp_time: if self.dropped_slot.is_some() {
                     rtp_time.rebase(clock_rate)
                 } else {
                     rtp_time

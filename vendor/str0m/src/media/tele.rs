@@ -80,7 +80,7 @@ impl TelephonePackets {
             not_before: Some(not_before),
             source_sequence: None,
             sequence_gap: 0,
-            dropped_slot: false,
+            dropped_slot: None,
             start_of_talk_spurt: marker,
             data,
             ext_vals: self.ext_vals.clone(),

@@ -13642,6 +13642,24 @@ fn run_quality_and_padding(
                 .unwrap()
                 .set_bwe_participating(true);
         }
+        if primary_padding && tick == 1717 {
+            let mid = engine.downs.get(di).unwrap().mid.unwrap();
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            let mut api = rtc.direct_api();
+            let stream = api.stream_tx_by_mid(mid, None).unwrap();
+            let seq = stream.next_seq_no();
+            stream.write_rtp(
+                str0m::rtp::RtpWrite::padding_only(96.into(), seq, 120_456, now).marker(true),
+            );
+            engine.dirty.push(sub_tid);
+        }
+        if primary_padding && tick == 1718 {
+            let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
+            let mut api = rtc.direct_api();
+            let probe = api.request_receiver_probe(275, Duration::from_millis(100), now, None)
+                .expect("a filtered frame end permits primary probing without pause");
+            assert!(api.cancel_padding(probe));
+        }
         if primary_padding && tick == 1719 {
             let mid = engine.downs.get(di).unwrap().mid.unwrap();
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
@@ -13952,6 +13970,9 @@ fn run_quality_and_padding(
                 let padding = bytes[0] & 0x20 != 0;
                 let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
                 let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                if padding && timestamp == 120_456 {
+                    assert_eq!(bytes[1] & 0x80, 0, "gap padding has no wire marker");
+                }
                 if padding && (1720..1750).contains(&tick) {
                     paused_probe_packets += 1;
                     assert_eq!(timestamp, 126_456);
