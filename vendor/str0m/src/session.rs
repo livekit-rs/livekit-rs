@@ -5625,6 +5625,57 @@ mod tests {
     }
 
     #[test]
+    fn negotiated_primary_order_drives_registration_and_keyframe_target() {
+        let now = Instant::now();
+        let mut rtc = crate::Rtc::new(now);
+        let mid = Mid::from("v");
+        rtc.session.add_media(Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        ));
+        for id in [101u32, 102, 103] {
+            rtc.session.streams.expect_stream_rx(id.into(), None, MidRid(mid, None), false);
+        }
+        // Retained receivers share a MID. Reordering SDP must change both
+        // lookups even though the stream table has not changed.
+        for sources in [[102, 101], [101, 102], [103, 102]] {
+            rtc.direct_api().set_depayload_sources(mid, &sources);
+            let selected = *rtc.direct_api().stream_rx_by_mid(mid, None).unwrap().ssrc();
+            crate::media::Writer::new(&mut rtc.session, mid)
+                .request_keyframe(None, KeyframeRequestKind::Pli).unwrap();
+            rtc.session.handle_timeout(now).unwrap();
+            let targets: Vec<_> = rtc.session.feedback_tx.drain(..).filter_map(|fb| match fb {
+                Rtcp::Pli(pli) => Some(*pli.ssrc),
+                _ => None,
+            }).collect();
+            assert_eq!((selected, targets), (sources[0], vec![sources[0]]));
+        }
+    }
+
+    #[test]
+    fn negotiated_primary_rid_order_is_a_fallback_for_unspecified_layer_only() {
+        let mid = Mid::from("v");
+        let mut rtc = crate::Rtc::new(Instant::now());
+        let mut media = Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        );
+        let low = "q".into();
+        let high = "f".into();
+        media.set_rid_rx(crate::media::Rids::Specific(vec![low, high]));
+        rtc.session.add_media(media);
+        for (id, rid) in [(101u32, Some(high)), (102, Some(low)), (103, None)] {
+            rtc.session.streams.expect_stream_rx(id.into(), None, MidRid(mid, rid), false);
+        }
+        let lookup = |rtc: &mut crate::Rtc, rid| {
+            *rtc.direct_api().stream_rx_by_mid(mid, rid).unwrap().ssrc()
+        };
+        assert_eq!(lookup(&mut rtc, None), 102);
+        assert_eq!(lookup(&mut rtc, Some(high)), 101);
+        rtc.session.medias[0].set_rid_rx(crate::media::Rids::Any);
+        assert_eq!(lookup(&mut rtc, None), 103);
+        assert_eq!(lookup(&mut rtc, Some(low)), 102);
+    }
+
+    #[test]
     fn keyframe_request_tracks_the_negotiated_source_on_a_reused_mid() {
         let mut session = Session::new(&RtcConfig::default());
         let mid = Mid::from("v");

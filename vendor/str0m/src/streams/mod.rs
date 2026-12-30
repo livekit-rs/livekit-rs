@@ -808,11 +808,33 @@ impl Streams {
     ) -> Option<&mut StreamRx> {
         // The caller may change the returned stream's NACK setting.
         self.any_nack_active = None;
-        // Retained receivers remain addressable by SSRC for transport state,
-        // but only the current publication can serve MID-based requests.
-        self.streams_rx.values_mut().find(|s| {
-            s.is_midrid(midrid) && media.accepts_receive_source(*s.ssrc(), s.rid())
-        })
+        // SDP registration and feedback must agree on the first available
+        // primary. Hash table iteration order is unrelated to the offer.
+        if !media.depayload_sources().is_empty() {
+            if midrid.rid().is_some() || media.stopped() || !media.direction().is_receiving() {
+                return None;
+            }
+            let primary = media.depayload_sources().iter().copied().find(|id| {
+                self.streams_rx.get(&Ssrc::from(*id)).is_some_and(|stream| {
+                    stream.mid() == midrid.mid() && stream.rid().is_none()
+                })
+            })?;
+            return self.streams_rx.get_mut(&primary.into());
+        }
+
+        // With discovery enabled, prefer an unnamed stream for a MID-only
+        // request, retaining the wildcard fallback for RID-only simulcast.
+        self.streams_rx.values_mut()
+            .filter(|s| s.is_midrid(midrid) && media.accepts_receive_source(*s.ssrc(), s.rid()))
+            .min_by_key(|s| {
+                let order = match (media.rids_rx(), s.rid()) {
+                    (crate::media::Rids::Specific(rids), Some(rid)) => {
+                        rids.iter().position(|r| *r == rid).unwrap_or(usize::MAX)
+                    }
+                    _ => 0,
+                };
+                (s.rid() != midrid.rid(), order, *s.ssrc())
+            })
     }
 
     pub(crate) fn has_publisher_xr(&self, mid: Mid) -> bool {

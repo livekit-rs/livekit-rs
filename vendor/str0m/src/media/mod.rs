@@ -469,6 +469,10 @@ impl Media {
         }
     }
 
+    pub(crate) fn depayload_sources(&self) -> &[u32] {
+        &self.depayload_sources
+    }
+
     pub(crate) fn set_depayload_sources(&mut self, sources: &[u32]) {
         if self.depayload_sources != sources {
             // Sequence and fragment state belongs to the previous source.
