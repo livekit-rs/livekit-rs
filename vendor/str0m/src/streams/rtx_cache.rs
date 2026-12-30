@@ -101,7 +101,14 @@ impl RtxCache {
         };
         let quantized_size = packet.payload.len() / RTX_CACHE_SIZE_QUANTIZER;
         self.packet_by_seq_no.push(position, now, packet);
-        self.seq_no_by_quantized_size[quantized_size] = position.into();
+        // Late repairs can fill a hole or fall outside the cache window.
+        // Neither should displace a newer probe candidate of the same size.
+        if let Some(slot) = self.seq_no_by_quantized_size.get_mut(quantized_size)
+            && (slot.is_max() || position > **slot)
+            && self.packet_by_seq_no.contains(position)
+        {
+            *slot = position.into();
+        }
         self.remove_old_packets(now);
     }
 
@@ -122,7 +129,7 @@ impl RtxCache {
     }
 
     pub fn get_cached_packet_smaller_than(&mut self, max_size: usize) -> Option<&mut RtpPacket> {
-        let quantized_size = max_size / RTX_CACHE_SIZE_QUANTIZER;
+        let quantized_size = (max_size / RTX_CACHE_SIZE_QUANTIZER).min(RTX_CACHE_QUANTIZE_SLOTS);
 
         let seq_no = self.seq_no_by_quantized_size[..quantized_size]
             .iter()
@@ -195,6 +202,24 @@ mod test {
         cache.cache_sent_packet(packet(now, 1, 1), now);
         assert_eq!(cache.media_position(1), Some(1));
         assert_eq!(cache.last_cached_seq_no(), Some(1.into()));
+    }
+
+    #[test]
+    fn late_repairs_do_not_displace_newer_probe_payloads() {
+        let now = Instant::now();
+        let mut cache = RtxCache::new(3, Duration::MAX);
+        for seq in [65533, 65536, 65535, 65532] {
+            cache.cache_sent_packet(packet(now, seq, 0), now);
+        }
+        assert!(cache.get_cached_packet_by_seq_no(65535.into()).is_some());
+        assert!(cache.get_cached_packet_by_seq_no(65532.into()).is_none());
+        assert_eq!(*cache.get_cached_packet_smaller_than(1000).unwrap().seq_no, 65536);
+
+        let mut large = packet(now, 65537, 0);
+        large.payload = vec![0; DATAGRAM_MAX_PACKET_SIZE].into();
+        cache.cache_sent_packet(large, now);
+        assert!(cache.get_cached_packet_by_seq_no(65537.into()).is_some());
+        assert_eq!(*cache.get_cached_packet_smaller_than(4096).unwrap().seq_no, 65536);
     }
 
     #[test]
