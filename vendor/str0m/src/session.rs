@@ -1104,7 +1104,9 @@ impl Session {
             return false;
         };
         let mid = stream.mid();
-        if !self.medias.iter().any(|m| m.mid() == mid) {
+        if !self.medias.iter().any(|m| {
+            m.mid() == mid && m.accepts_receive_source(*stream.ssrc(), stream.rid())
+        }) {
             return false;
         }
 
@@ -1468,7 +1470,12 @@ impl Session {
             // Buffer.writeRTX checks the current codec before the OSN enters
             // media history. Keep acknowledging the outer transport packet.
             media_admission =
-                if (!is_repair && stream.retired_primary(seq_no))
+                // Cached SSRC routes outlive SDP changes. Check the primary
+                // even for RTX, before updating media history or queuing a
+                // forwarded packet. Transport feedback still runs below.
+                if self.medias.iter().find(|m| m.mid() == mid).is_some_and(|m| {
+                    !m.accepts_receive_source(*stream.ssrc(), stream.rid())
+                }) || (!is_repair && stream.retired_primary(seq_no))
                     || (is_repair
                         && (stream.retired_repair(header.ssrc)
                             || !rtx_payload
@@ -4193,6 +4200,47 @@ mod tests {
                 session.streams.stream_rx(&101.into()).is_none(),
                 "retirement releases bounded packet/metadata owners together"
             );
+        }
+    }
+
+    #[test]
+    fn late_srtp_on_removed_rid_cannot_reenter_packet_forwarding() {
+        use crate::media::Rids;
+
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x63; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut tx = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.video_packet_events = true;
+        session.all_video_packet_events = true;
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        let pt = session.codec_config.params().iter()
+            .find(|p| p.spec().codec == crate::format::Codec::Vp8).unwrap().pt();
+        let mid = Mid::from("v");
+        let mut media = Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        );
+        media.set_remote_pts(vec![pt]);
+        let low = "q".into();
+        let high = "f".into();
+        media.set_rid_rx(Rids::Specific(vec![low, high]));
+        session.add_media(media);
+        for (ssrc, rid) in [(101, low), (102, high)] {
+            session.streams.expect_stream_rx(ssrc.into(), None, MidRid(mid, Some(rid)), false);
+        }
+        for (sn, ssrc, expected) in [(1u8, 101, 1), (2, 101, 0), (3, 102, 1)] {
+            if sn == 2 {
+                session.media_by_mid_mut(mid).unwrap().set_rid_rx(Rids::Specific(vec![high]));
+            }
+            let bytes = [0x80, *pt | 0x80, 0, sn, 0, 0, 0, sn, 0, 0, 0, ssrc, 0x10, 1, 0, 0];
+            let header = RtpHeader::parse(&bytes, &ExtensionMap::empty()).unwrap();
+            let encrypted = tx.protect_rtp(&bytes, &header, u64::from(sn));
+            session.handle_rtp_receive(now, &encrypted);
+            assert_eq!(session.pending_media_packets.len(), expected, "packet {sn}");
+            session.pending_media_packets.clear();
         }
     }
 
