@@ -105,13 +105,13 @@ impl<'a> SdpApi<'a> {
 
         let remote_max_message_size = extract_max_message_size(offer.media_lines.iter());
 
-        // Extract a=sctp-init from remote offer before apply_offer consumes it.
+        // Extract a=sctp-init from remote offer before applying the offer.
         let remote_sctp_init = offer.sctp_init().map(|v| v.to_owned());
 
         let has_snap = process_remote_sctp_init(&mut self.rtc.sctp, remote_sctp_init.as_deref())?;
 
         // Modify session with offer.
-        apply_offer(&mut self.rtc.session, offer)?;
+        apply_offer(&mut self.rtc.session, &offer)?;
 
         // Handle potentially new m=application line.
         let client = self.rtc.dtls.is_active().expect("DTLS active to be set");
@@ -136,7 +136,8 @@ impl<'a> SdpApi<'a> {
         }
 
         let params = AsSdpParams::new(self.rtc, None);
-        let sdp = as_sdp(&self.rtc.session, params);
+        let offered = offer.bundle_mids().unwrap_or_default();
+        let sdp = as_sdp(&self.rtc.session, params, Some(offered));
 
         debug!("Create answer");
         Ok(sdp.into())
@@ -718,7 +719,7 @@ fn create_offer(rtc: &mut Rtc, changes: &Changes) -> SdpOffer {
     }
 
     let params = AsSdpParams::new(rtc, Some(changes));
-    let sdp = as_sdp(&rtc.session, params);
+    let sdp = as_sdp(&rtc.session, params, None);
 
     sdp.into()
 }
@@ -848,7 +849,7 @@ fn process_remote_sctp_init(
     }
 }
 
-fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
+fn as_sdp(session: &Session, params: AsSdpParams, offered_bundle: Option<&[Mid]>) -> Sdp {
     let (media_lines, mids, stream_ids) = {
         let mut v = as_media_lines(session);
 
@@ -946,9 +947,20 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
             pending.apply_to(&mut lines);
         }
 
+        // Pion populateSDP zeroes ports outside the offered group after
+        // building each section. Keep codecs and direction, and do not stop
+        // the transceiver: a later offer can include this MID again.
+        if let Some(offered) = offered_bundle {
+            for line in &mut lines {
+                if !offered.contains(&line.mid()) {
+                    line.disabled = true;
+                }
+            }
+        }
+
         // Mids go into the session part of the SDP.
         // Rejected (disabled) m-lines must not be part of the BUNDLE group.
-        let mids = lines
+        let mids: Vec<_> = lines
             .iter()
             .filter(|l| !l.disabled)
             .map(|l| l.mid())
@@ -969,17 +981,18 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
     // TODO: It would make sense to perform an actual negotiation, however
     //       just adding this line should work fine:
     // https://github.com/meetecho/janus-gateway/blob/d2e74fdf9bb8aa7a39ed68ed28394afe1e0cd22d/src/sdp.c#L1519
-    let mut attrs = vec![
-        SessionAttribute::Group {
+    let mut attrs = Vec::new();
+    if offered_bundle.is_none() || !mids.is_empty() {
+        attrs.push(SessionAttribute::Group {
             typ: "BUNDLE".into(),
             mids,
-        },
-        SessionAttribute::AllowMixedExts,
-        SessionAttribute::MsidSemantic {
-            semantic: "WMS".to_string(),
-            stream_ids,
-        },
-    ];
+        });
+    }
+    attrs.push(SessionAttribute::AllowMixedExts);
+    attrs.push(SessionAttribute::MsidSemantic {
+        semantic: "WMS".to_string(),
+        stream_ids,
+    });
 
     if session.ice_lite {
         attrs.push(SessionAttribute::IceLite);
@@ -995,11 +1008,11 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
     }
 }
 
-fn apply_offer(session: &mut Session, offer: SdpOffer) -> Result<(), RtcError> {
-    update_session(session, &offer);
+fn apply_offer(session: &mut Session, offer: &SdpOffer) -> Result<(), RtcError> {
+    update_session(session, offer);
 
     let bundle_mids = offer.bundle_mids();
-    let new_lines = sync_medias(session, &offer, true).map_err(RtcError::RemoteSdp)?;
+    let new_lines = sync_medias(session, offer, true).map_err(RtcError::RemoteSdp)?;
 
     add_new_lines(session, &new_lines, true, bundle_mids).map_err(RtcError::RemoteSdp)?;
 
@@ -1999,6 +2012,42 @@ mod test {
     use crate::sdp::RtpMap;
 
     use super::*;
+
+    #[test]
+    fn answer_tracks_offered_bundle_membership_across_renegotiation() {
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let mut client = Rtc::new(now);
+        let mut server = Rtc::new(now);
+        let mut change = client.sdp_api();
+        for _ in 0..2 {
+            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        }
+        let (offer, _) = change.apply().unwrap();
+        let text = offer.to_sdp_string();
+        let mids = offer.bundle_mids().unwrap();
+        let group = format!("a=group:BUNDLE {} {}\r\n", mids[0], mids[1]);
+        assert!(text.contains(&group));
+        for (replacement, enabled) in [
+            (format!("a=group:BUNDLE {}\r\n", mids[0]), [true, false]),
+            (String::new(), [false, false]),
+            (format!("a=group:BUNDLE {} {}\r\n", mids[1], mids[0]), [true, true]),
+        ] {
+            let remote = SdpOffer::from_sdp_string(&text.replace(&group, &replacement)).unwrap();
+            let answer = server.sdp_api().accept_offer(remote).unwrap();
+            let wire = answer.to_sdp_string();
+            let parsed = SdpAnswer::from_sdp_string(&wire).unwrap();
+            assert_eq!(parsed.media_lines.len(), 2);
+            for (i, line) in parsed.media_lines.iter().enumerate() {
+                assert_eq!(line.mid(), mids[i]);
+                assert_eq!(!line.disabled, enabled[i]);
+                assert_eq!(parsed.bundle_mids().unwrap_or_default().contains(&mids[i]), enabled[i]);
+                assert_eq!(line.direction(), Direction::SendOnly);
+                assert!(!line.pts.is_empty());
+            }
+            assert_eq!(wire.contains("a=group:BUNDLE"), enabled[0]);
+        }
+    }
 
     #[test]
     fn extmap_fields_match_pion() {

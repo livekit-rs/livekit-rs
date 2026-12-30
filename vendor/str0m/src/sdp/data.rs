@@ -59,10 +59,14 @@ impl Sdp {
                 _ => {}
             }
         }
-        match self.do_assert_consistency() {
-            None => Ok(()),
-            Some(error) => Err(SdpError::Inconsistent(error)),
+        // BUNDLE is a membership list, not a positional copy of the m-lines.
+        // A remote offer can omit it or name only a subset in any order.
+        for media in &self.media_lines {
+            if let Some(error) = media.check_consistent() {
+                return Err(SdpError::Inconsistent(error));
+            }
         }
+        Ok(())
     }
 
     pub(crate) fn fingerprint(&self) -> Option<Fingerprint> {
@@ -181,40 +185,6 @@ impl Sdp {
         self.session
             .setup()
             .or_else(|| self.media_lines.iter().find_map(|m| m.setup()))
-    }
-
-    fn do_assert_consistency(&self) -> Option<String> {
-        // TODO: SDP assertions we need to make:
-        // 1. Ensure that every m-line has the same PT configuration for a codec. I.e. if FIR is enabled
-        //    for PT 96 in one m-line it must be in all m-lines.
-        // 2. Compare with previous m-lines that remote isn't narrowing/expanding PT and/or extmaps.
-
-        let group = self
-            .session
-            .attrs
-            .iter()
-            .find(|a| matches!(a, SessionAttribute::Group { .. }));
-
-        if let Some(SessionAttribute::Group { mids, .. }) = group {
-            if !mids.len() == self.media_lines.len() {
-                return Some(format!(
-                    "a=group mid count doesn't match m-line count {} != {}",
-                    mids.len(),
-                    self.media_lines.len()
-                ));
-            }
-            for (media, mid) in self.media_lines.iter().zip(mids.iter()) {
-                media.check_consistent()?;
-                let m = media.mid();
-                if m != *mid {
-                    return Some(format!("Mid order not matching a=group {m} != {mid}"));
-                }
-            }
-        } else {
-            return Some("Session attribute a=group missing".into());
-        }
-
-        None
     }
 }
 
