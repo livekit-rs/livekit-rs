@@ -292,10 +292,6 @@ impl MediaEngine {
         let Some(up) = self.ups.get_mut(ui) else {
             return;
         };
-        let mime = crate::codecs::mime_of(data.params.spec().codec);
-        if !up.mime.eq_ignore_ascii_case(mime) {
-            up.set_mime(mime, data.packet.timestamp)
-        }
         let per_encoding = up.rate_is_per_encoding(data.rid);
         let slot = if per_encoding {
             up.spatial_for_rid(data.rid).clamp(0, 2) as usize

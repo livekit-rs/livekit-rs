@@ -17,7 +17,7 @@ enum ReportProfile {
     Vp8PictureDd,
     AssembledVp9,
     LayeredVp9,
-    UnassembledVp9,
+    UnassembledVp9 { registered: bool },
     PartialVp9Key,
     UnassembledVp8,
     AssembledVp8,
@@ -47,7 +47,7 @@ fn report_after(
     let short_dd = matches!(profile, ReportProfile::InvalidDd(..));
     let invalid = short_dd || invalid_hevc || invalid_vp8 || matches!(profile, ReportProfile::InvalidVp9(_));
     let h26x = invalid_hevc || matches!(profile, ReportProfile::H26x { .. });
-    let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::PartialVp9Key | ReportProfile::UnassembledVp8);
+    let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 { .. } | ReportProfile::PartialVp9Key | ReportProfile::UnassembledVp8);
     let assembled = invalid || h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
     let late_av1 = profile == ReportProfile::LateAv1Dd;
     let missing_av1 = late_av1 || profile == ReportProfile::MissingAv1Dd;
@@ -173,8 +173,12 @@ fn report_after(
     engine.bind_track(tid, &mid.to_string(), sid.clone(), start);
     let ui = engine.up_by_sid[&sid];
     assert_eq!(engine.ups.get(ui).unwrap().spec.source, source);
-    if profile == ReportProfile::UnassembledVp9 {
-        // The negotiated payload can differ from the initial codec hint.
+    if matches!(profile, ReportProfile::UnassembledVp9 { .. }) {
+        // A receiver already registered from traffic can still have a stale
+        // codec hint when its first incomplete VP9 packet is dispatched.
+        if matches!(profile, ReportProfile::UnassembledVp9 { registered: true }) {
+            assert!(engine.codec_receiver_started(ui, mime, start));
+        }
         engine.ups.get_mut(ui).unwrap().set_mime("video/VP8", start);
     }
     let mut first_frame = None;
@@ -365,7 +369,7 @@ fn report_after(
                 } else if vp8 {
                     vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
                 } else {
-                    if profile == ReportProfile::UnassembledVp9 {
+                    if matches!(profile, ReportProfile::UnassembledVp9 { .. }) {
                         vec![0x48, 0x86] // predicted frame start, no end packet
                     } else if missing_dd || profile == ReportProfile::PartialVp9Key {
                         // B + V, one SS resolution, 640 x 360, keyframe.
@@ -563,7 +567,7 @@ fn report_after(
             assert_eq!(up.media_sizes.available(), &[(640, 360)]);
             assert!(up.seed_deadline().is_none());
         }
-        if profile == ReportProfile::UnassembledVp9 {
+        if matches!(profile, ReportProfile::UnassembledVp9 { .. }) {
             assert!(up.mime.eq_ignore_ascii_case("video/VP9"));
             assert!(up.seed_deadline().is_some(), "partial delta needs a keyframe request");
         }
@@ -598,7 +602,7 @@ fn report_after(
             unassembled_bitrate.unwrap(),
             elapsed.as_millis()
         );
-        let release_at = if profile == ReportProfile::UnassembledVp9 {
+        let release_at = if matches!(profile, ReportProfile::UnassembledVp9 { .. }) {
             let deadline = engine.ups.get(ui).unwrap().seed_deadline().unwrap();
             let before = engine.io.plis;
             engine.down_timers(deadline);
@@ -984,18 +988,15 @@ fn actual_vp9_incomplete_keyframe_reports_scalability_dimensions() {
 
 #[test]
 fn actual_vp9_incomplete_picture_counts_at_packet_arrival() {
-    let now = Instant::now();
-    let mut engine = engine(now);
-    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)), None, None];
-    assert_eq!(
-        report_after(
-            engine,
-            TrackSource::Camera,
-            now,
-            ReportProfile::UnassembledVp9
-        ),
-        [None; 3],
-    );
+    for registered in [false, true] {
+        let now = Instant::now();
+        let mut engine = engine(now);
+        engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)), None, None];
+        assert_eq!(
+            report_after(engine, TrackSource::Camera, now, ReportProfile::UnassembledVp9 { registered }),
+            [None; 3],
+        );
+    }
 }
 
 #[test]

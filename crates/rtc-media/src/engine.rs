@@ -1508,13 +1508,16 @@ impl MediaEngine {
                     && let Some(up) = self.ups.get_mut(ui)
                     && up.kind == rtc_core::model::TrackKind::Video
                 {
-                    if !up.accepts_initial_codec(crate::codecs::mime_of(data.params.spec().codec)) {
+                    let codec = data.params.spec().codec;
+                    let mime = crate::codecs::mime_of(codec);
+                    if !up.accepts_initial_codec(mime) {
                         return;
                     }
-                    let codec = data.params.spec().codec;
-                    if matches!(codec, str0m::format::Codec::H264 | str0m::format::Codec::H265) {
-                        // Bind before seeding: a codec change resets the seed window.
-                        up.set_mime(crate::codecs::mime_of(codec), data.packet.timestamp);
+                    // Binding a new codec clears the previous keyframe seeder.
+                    // Do this before the first fragment arms the new one, even
+                    // if the picture never reaches frame assembly.
+                    if codec.is_video() && !up.mime.eq_ignore_ascii_case(mime) {
+                        up.set_mime(mime, data.packet.timestamp);
                     }
                     keyframe_packet = match codec {
                         str0m::format::Codec::H264 => crate::dd_fallback::h264_seed(&data.packet.payload),
