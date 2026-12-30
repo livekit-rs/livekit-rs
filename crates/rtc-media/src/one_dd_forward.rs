@@ -443,8 +443,8 @@ impl MediaEngine {
             }
             let source_changed = down.one_dd.source != Some(data.source_id);
             let resumed = down.current < 0;
-            if source_changed
-                && (data.received_out_of_order || (down.one_dd.source.is_some() && !key))
+            if !down.accepts_packet_order(data.received_out_of_order)
+                || (source_changed && down.one_dd.source.is_some() && !key)
             {
                 continue;
             }

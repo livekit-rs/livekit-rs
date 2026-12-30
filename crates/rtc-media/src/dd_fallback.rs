@@ -605,6 +605,9 @@ impl MediaEngine {
                 if trigger {
                     d.dd_fallback.disabled = true;
                 }
+                if !d.accepts_packet_order(data.received_out_of_order) {
+                    continue;
+                }
                 let before = (d.current, d.forwarded_temporal_cap());
                 let was_active = d.current >= 0;
                 let max_temporal = d.forwarded_temporal_limit(up);

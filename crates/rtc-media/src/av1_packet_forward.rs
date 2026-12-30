@@ -362,6 +362,9 @@ impl MediaEngine {
                 let Some(out_pt) = out_pt else {
                     continue;
                 };
+                if !d.accepts_packet_order(data.received_out_of_order) {
+                    continue;
+                }
                 let selection = d.av1_packet_selector.select(
                     &parsed,
                     target_spatial,

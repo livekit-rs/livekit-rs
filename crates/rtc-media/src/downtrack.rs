@@ -847,6 +847,13 @@ impl DownTrack {
         (layer == current).then_some(layer)
     }
 
+    // Go processSourceSwitch rejects out-of-order starts, including after
+    // receiver restart. Startup padding has a clock but no media reference.
+    // A pause retains that reference so late repairs remain eligible.
+    pub(crate) fn accepts_packet_order(&self, out_of_order: bool) -> bool {
+        !out_of_order || self.reference_offset.is_some()
+    }
+
     /// A paused receiver can return on the same SSRC or a different RID.
     /// A stale reference must fall back to elapsed time, never reject the resume.
     pub(crate) fn resume_packet_clock(
@@ -3538,6 +3545,24 @@ mod tests {
             d.wants_keyframe(),
             "actual spatial mismatch still requests synchronization"
         );
+    }
+
+    #[test]
+    fn late_packets_need_a_media_reference_for_each_receiver() {
+        let now = Instant::now();
+        let mut d = video(now);
+        assert!(d.accepts_packet_order(false));
+        assert!(!d.accepts_packet_order(true));
+        d.startup_time(Frequency::NINETY_KHZ, now);
+        assert!(!d.accepts_packet_order(true));
+        d.out_time(MediaTime::new(1000, Frequency::NINETY_KHZ), now);
+        d.media_started();
+        assert!(d.accepts_packet_order(true));
+        d.stop_forwarding();
+        assert!(d.accepts_packet_order(true));
+        d.restart_receiver();
+        assert!(!d.accepts_packet_order(true));
+        assert!(d.accepts_packet_order(false));
     }
 
     #[test]
