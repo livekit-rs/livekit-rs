@@ -313,6 +313,9 @@ impl Room {
                     && !p.is_released_cid(&sdp_cid)
                     && let Some(track) = p.info.tracks.iter_mut()
                         .chain(p.pending.iter_mut().map(|pending| &mut pending.info))
+                        // A backup may already be bound when a later offer
+                        // supplies the primary alias, before DTLS or first RTP.
+                        .chain(p.deferred_publications.iter_mut().map(|d| &mut d.info))
                         .find(|track| track.sid == track_sid)
                     && let Some(codec) = track.codecs.iter_mut().find(|c| c.cid == cid)
                     && codec.sdp_cid.is_empty()

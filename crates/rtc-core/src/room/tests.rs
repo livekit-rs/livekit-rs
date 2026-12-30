@@ -8614,6 +8614,7 @@ fn backup_codec_in_initial_offer_binds_before_primary_rtp() {
 #[test]
 fn backup_codec_first_preserves_primary_mid_and_rids_on_backup_rtp() {
     check_backup_codec_announcement("video/VP8", Some(true), false);
+    check_backup_codec_announcement("video/VP8", Some(true), true);
 }
 
 #[test]
@@ -8692,19 +8693,23 @@ fn check_backup_codec_announcement(
         ];
         if reverse {
             sections.reverse();
-            let track_sid = room.participants[&owner.sid].pending[0].info.sid.clone();
-            room.handle_media_event(
-                MediaEvent::PublisherCodecAlias {
-                    participant: owner.sid.clone(),
-                    transport,
-                    track_sid,
-                    cid: "primary-cid".into(),
-                    sdp_cid: "browser-primary".into(),
-                },
-                now,
-            );
         }
+        let track_sid = room.participants[&owner.sid].pending[0].info.sid.clone();
         for (mid, cid, mime) in sections {
+            // A later offer can name the primary after the backup section
+            // has bound but before the first RTP packet publishes the track.
+            if reverse && mid == (if media_before_update { "0" } else { "1" }) {
+                room.handle_media_event(
+                    MediaEvent::PublisherCodecAlias {
+                        participant: owner.sid.clone(),
+                        transport,
+                        track_sid: track_sid.clone(),
+                        cid: "primary-cid".into(),
+                        sdp_cid: "browser-primary".into(),
+                    },
+                    now,
+                );
+            }
             let mut media = event(mid, cid, mime, transport);
             media.rids = vec![if mid == "0" { "main" } else { "alt" }.into()];
             media.registration = crate::media_api::PublicationRegistration::Pending;
