@@ -1350,19 +1350,23 @@ impl DownTrack {
                     {
                         *offset = ids.picture.offset;
                     } else {
-                        if history.missing.len() == 50 {
-                            history.missing.pop_front();
-                        }
                         history.missing.push_back((n, ids.picture.offset));
                     }
+                }
+                // Trim after the whole gap. An overlapping ID near the front
+                // must keep its insertion order even if a new ID precedes it.
+                while history.missing.len() > 50 {
+                    history.missing.pop_front();
                 }
             }
             if !admitted && !vp8_gap_exempt(&mut self.vp8_exempt, id, gap && !restart) {
                 if has_picture && (restart || id != last) {
-                    if history.dropped.len() == 20 {
-                        history.dropped.pop_front();
+                    if !history.dropped.contains(&id) {
+                        if history.dropped.len() == 20 {
+                            history.dropped.pop_front();
+                        }
+                        history.dropped.push_back(id);
                     }
-                    history.dropped.push_back(id);
                     ids.picture.offset = ids.picture.offset.wrapping_add(1);
                 }
                 return None;
@@ -2110,6 +2114,28 @@ mod tests {
         let plain = send(&[0x80, 0x20, 0x80, 0x55], 1);
         assert_eq!(&*plain, &[0x80, 0x20, 0x40, 0x55]);
         assert_eq!(&*send(&[0x10, 0x55], 2), &[0x10, 0x55]);
+    }
+
+    #[test]
+    fn vp8_dd_full_gap_history_keeps_existing_order_across_an_implicit_id() {
+        let mut down = video(Instant::now());
+        let mut send = |id: u8, gap, late| {
+            let bytes: std::sync::Arc<[u8]> = if id == 0 {
+                [0x10, 1].into()
+            } else {
+                [0x90, 0x80, id, 1].into()
+            };
+            let header = str0m::rtp::Vp8Descriptor::parse(&bytes).unwrap();
+            down.vp8_dd_payload(&bytes, &header, None, true, gap, late).is_some()
+        };
+        assert!(send(1, false, false));
+        assert!(send(50, true, false));
+        assert!(send(0, false, false));
+        assert!(send(1, true, false));
+        // The second gap adds zero and refreshes one without moving it.
+        assert!(!send(1, false, true));
+        assert!(send(2, false, true));
+        assert!(send(0, false, true));
     }
 
     #[test]
