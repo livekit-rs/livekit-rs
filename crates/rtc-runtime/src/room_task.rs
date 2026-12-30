@@ -1514,8 +1514,15 @@ impl RoomTask {
                                 executor.submit(room.clone(), action);
                             }
                         }
-                        if self.agent_publishers.insert(participant.sid.clone()) {
-                            self.launch_agent_targets(None, Some(participant.clone()), 1);
+                        // TrackPublished carries a minimal webhook participant. Go
+                        // launchTargetAgents sends the full publisher snapshot.
+                        // Never attach a replacement session to an old event.
+                        if !self.agent_publishers.contains(&participant.sid)
+                            && let Ok(publisher) = self.room.get_participant(&participant.identity)
+                            && publisher.sid == participant.sid
+                        {
+                            self.agent_publishers.insert(publisher.sid.clone());
+                            self.launch_agent_targets(None, Some(publisher), 1);
                         }
                     }
                     EngineEvent::ParticipantLeft {
@@ -4194,9 +4201,19 @@ mod automatic_recording_owner_tests {
             }),
             executor.clone(),
         );
+        let (agent_tx, _agent_rx) = mpsc::channel(8);
+        *task.agent_events.lock().unwrap() = Some(agent_tx);
+        let dispatch = task.new_dispatch_record(AgentDispatchOptions {
+            id: "AD_publisher".into(),
+            ..Default::default()
+        });
+        task.publish_dispatch(&dispatch);
+        let mut publisher = params("human", 17, false);
+        publisher.name = "Presenter".into();
+        publisher.metadata = "stage".into();
         let (reply, joined) = oneshot::channel();
         task.on_input(RoomInput::Join {
-            params: Box::new(params("human", 17, false)),
+            params: Box::new(publisher),
             session_started_at: tokio::time::Instant::now().into_std(),
             reply,
         });
@@ -4317,6 +4334,17 @@ mod automatic_recording_owner_tests {
             received.try_recv().is_err(),
             "duplicate actual owner publication cannot issue another worker attempt"
         );
+        let jobs = task.agent_outbox.borrow();
+        let mut publishers = jobs.iter().filter_map(|event| match event {
+            crate::api::AgentWorkEvent::Launch(job) if job.job_type == 1 => job.participant.as_ref(),
+            _ => None,
+        });
+        let publisher = publishers.next().expect("first publication launches a publisher job");
+        assert_eq!(publisher.sid, joined.participant_sid);
+        assert_eq!(publisher.name, "Presenter");
+        assert_eq!(publisher.metadata, "stage");
+        assert!(publisher.tracks.iter().any(|t| t.sid == track_sid));
+        assert!(publishers.next().is_none());
         net.shutdown();
     } // This recorder captures authorized work only. It returns an error so no
     // test can mistake an observed launch intention for successful worker IO.
