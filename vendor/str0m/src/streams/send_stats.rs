@@ -8,6 +8,12 @@ use crate::util::{InstantExt, calculate_rtt};
 
 use super::MidRid;
 
+// RTPStatsSender floors negative cumulative loss from duplicate arrivals.
+// Keep the wire field intact for consumers that calculate signed deltas.
+fn cumulative_loss(report: &ReceptionReport) -> u32 {
+    ((report.packets_lost << 8) as i32 >> 8).max(0) as u32
+}
+
 /// Holder of stats.
 #[derive(Debug)]
 pub(crate) struct StreamTxStats {
@@ -173,7 +179,7 @@ impl StreamTxStats {
                     .map(|(seq_no, rr)| RemoteIngressStats {
                         jitter: rr.jitter,
                         maximum_sequence_number: *seq_no,
-                        packets_lost: rr.packets_lost as u64,
+                        packets_lost: u64::from(cumulative_loss(rr)),
                     }),
             },
         );
@@ -273,8 +279,7 @@ impl RepairWindow {
         } else {
             r.max_seq
         };
-        // Go sign-extends the 24-bit field and floors each counter at zero.
-        let total = ((r.packets_lost << 8) as i32 >> 8).max(0) as u32;
+        let total = cumulative_loss(&r);
         let cursor = if repair { &mut self.rtx } else { &mut self.primary };
         let Some((seq, lost)) = *cursor else {
             *cursor = Some((reported, total));
@@ -340,6 +345,27 @@ mod tests {
             jitter: 0,
             last_sr_time: 0,
             last_sr_delay: 0,
+        }
+    }
+
+    #[test]
+    fn remote_ingress_loss_floors_negative_signed_24_bit_reports() {
+        let now = Instant::now();
+        let mid = MidRid("video".into(), None);
+        let mut stats = StreamTxStats::new(true);
+        stats.bytes = 100;
+        for (wire, expected) in [
+            (0xff_ffff, 0),
+            (0x80_0000, 0),
+            (0, 0),
+            (7, 7),
+            (0x7f_ffff, 0x7f_ffff),
+        ] {
+            stats.update_with_rr(now, 65537.into(), rr(65537, wire));
+            let mut snapshot = StatsSnapshot::new(now);
+            stats.fill(&mut snapshot, mid, now, 1);
+            let remote = snapshot.egress[&mid].remote.as_ref().unwrap();
+            assert_eq!(remote.packets_lost, expected, "wire={wire:#x}");
         }
     }
 
