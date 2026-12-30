@@ -383,7 +383,7 @@ fn agent_join_params(key: &RoomKey, identity: &str) -> rtc_core::session::JoinPa
 }
 
 #[tokio::test]
-async fn deletion_waits_for_cold_agent_to_enter_before_terminating_its_job() {
+async fn deletion_terminates_a_cold_job_without_waiting_for_rtc_admission() {
     let (manager, net, service, mut outgoing) = fixture().await;
     let key = RoomKey::new(ProjectId::local(), "cold-agent");
     manager
@@ -436,13 +436,6 @@ async fn deletion_waits_for_cold_agent_to_enter_before_terminating_its_job() {
             .unwrap()
             .is_empty()
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), outgoing.recv())
-            .await
-            .is_err(),
-        "a cold worker can discard termination before its job process enters"
-    );
-    let _session = join_agent(&manager, &key, "cold-agent").await;
     let termination = receive(&mut outgoing).await;
     assert!(matches!(
         termination.message.message,
@@ -455,7 +448,7 @@ async fn deletion_waits_for_cold_agent_to_enter_before_terminating_its_job() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn unreachable_worker_termination_error_still_retires_the_agent_participant() {
+async fn failed_dispatch_termination_ends_the_registry_job_but_keeps_the_participant() {
     use crate::agent::registry::WorkerError;
     use rtc_core::ids::Identity;
     let (manager, net, service, mut outgoing) = fixture().await;
@@ -495,28 +488,33 @@ async fn unreachable_worker_termination_error_still_retires_the_agent_participan
         .unwrap();
     let assignment = receive(&mut outgoing).await;
     assignment.written.send(Ok(())).unwrap();
-    let _session = join_agent(&manager, &key, "gone-agent").await;
-    // Closing the only reader makes the termination write fail, which is the
-    // state a worker whose process died between assignment and teardown leaves.
-    drop(outgoing);
+    let session = join_agent(&manager, &key, "gone-agent").await;
     manager
         .delete_agent_dispatch(&key, &dispatch.id)
         .await
         .unwrap();
-    let mut retired = None;
-    for _ in 0..40 {
-        retired = manager
+    let termination = receive(&mut outgoing).await;
+    assert!(matches!(
+        termination.message.message,
+        Some(pb::server_message::Message::Termination(value)) if value.job_id == job_id
+    ));
+    termination.written.send(Err(WorkerError::Closed)).unwrap();
+    // Observe the failed write before advancing beyond the removal grace.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service.registry.job_state("AW_fixture", &job_id).is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        manager
             .get_participant(&key, &Identity("gone-agent".into()))
             .await
-            .err();
-        if retired.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        retired.is_some(),
-        "a termination the worker never received still has to retire its agent participant"
+            .unwrap()
+            .sid,
+        session.participant_sid
     );
     let state = service
         .registry

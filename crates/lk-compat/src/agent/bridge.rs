@@ -546,23 +546,7 @@ async fn cleanup_job(
     owned: Owned,
     agent_left: bool,
 ) {
-    let identity = Identity(owned.identity);
-    // A worker can acknowledge assignment before its cold process can receive
-    // termination. Wait for RTC admission in the original room, bounded by
-    // the pinned SDK's default process initialization timeout. A vanished room
-    // releases the wait, and a job without an RTC participant still receives
-    // its exact JobID termination at the deadline.
-    let participant = if !agent_left && !identity.0.is_empty() {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            manager.wait_for_agent_participant(&owned.key, owned.room_sid.clone(), &identity),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-    } else {
-        None
-    };
+    // DeleteAgentDispatch waits for pending launches, not RTC admission.
     let terminated = if owned.via_rpc {
         match registry.cluster() {
             Some(cluster) => cluster.terminate(&id, agent_left).await,
@@ -573,17 +557,23 @@ async fn cleanup_job(
             .terminate(&owned.worker, &id, agent_left, now_ns())
             .await
     };
-    if let Err(error) = terminated {
-        // Go never lets the termination RPC decide whether the agent participant
-        // leaves: `RemoveParticipant` runs TerminateJob in a goroutine and only
-        // logs the error (pkg/rtc/room.go:1481-1487), and `Worker.TerminateJob`
-        // applies the job status before combining the write failure
-        // (pkg/agent/worker.go:495-520). `Registry::terminate` already mirrors
-        // that ordering, so an unreachable worker is recorded and the retirement
-        // below still runs.
-        tracing::warn!(job_id=%id,%error,"agent job termination failed");
+    let state = match terminated {
+        Ok(state) => state,
+        Err(error) => {
+            // A failed write may still end the registry job. It does not
+            // authorize removal of a participant from the room.
+            tracing::warn!(job_id=%id,%error,"agent job termination failed");
+            return;
+        }
+    };
+    if agent_left || state.participant_identity.is_empty() {
+        return;
     }
-    if let Some(mut participant) = participant {
+    let identity = Identity(state.participant_identity);
+    if let Ok(Some(mut participant)) = manager
+        .agent_participant_scope(&owned.key, owned.room_sid.clone(), &identity)
+        .await
+    {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         let retired = participant.signal_retired
             || if let Some(signal) = participant.session_retirement.as_mut() {
