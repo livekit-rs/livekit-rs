@@ -2696,6 +2696,17 @@ impl Session {
         Some(protected.into())
     }
 
+    // Go's leaky bucket charges the byte count returned by SendPacket.
+    // Failed repair writes return zero, even though TWCC was already stamped.
+    pub(crate) fn finish_fec_write(&mut self, accepted: bool) -> Option<crate::FecRepairSent> {
+        let (at, route, receipt) = self.fec_egress.pending_write.take()?;
+        if !accepted {
+            return None;
+        }
+        self.pacer.register_send(at, receipt.rtp_bytes.into(), route);
+        Some(receipt)
+    }
+
     /// Write one downstream FlexFEC repair packet that the engine queued. Go hands the encoder
     /// output to the *same* writer as the media it protects, re-adding the sender-owned extension
     /// entries to each repair so the header lengths of a block agree
@@ -2824,13 +2835,13 @@ impl Session {
             if bwe_participating && let Some(bwe) = self.bwe.as_mut() {
                 bwe.on_media_sent(payload_size.into(), false, now);
             }
-            self.pacer.register_send(now, wire.len().into(), route);
-            self.fec_egress.pending_write = Some(crate::FecRepairSent {
+            let receipt = crate::FecRepairSent {
                 media: pair.media,
                 packets: 1,
                 payload_bytes: payload_size,
                 rtp_bytes: wire.len(),
-            });
+            };
+            self.fec_egress.pending_write = Some((now, route, receipt));
 
             return Some(protected.into());
         }

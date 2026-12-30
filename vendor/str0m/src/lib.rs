@@ -1662,8 +1662,9 @@ impl Rtc {
         &mut self,
         accepted: bool,
     ) -> impl Iterator<Item = FecRepairSent> + '_ {
+        let sent = self.session.finish_fec_write(accepted);
         let egress = &mut self.session.fec_egress;
-        if let Some(packet) = egress.pending_write.take().filter(|_| accepted) {
+        if let Some(packet) = sent {
             if let Some(batch) = egress.sent.iter_mut().find(|b| b.media == packet.media) {
                 batch.packets += 1;
                 batch.payload_bytes += packet.payload_bytes;
