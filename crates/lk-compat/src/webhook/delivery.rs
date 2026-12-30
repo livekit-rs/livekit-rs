@@ -64,38 +64,48 @@ pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// text carries the masked URL because `redactedErrorHandler` wraps a `redactURLError` of the
 /// transport's `*url.Error` (`webhook/resource_url_notifier.go:191-202`).
 pub(crate) fn redact_url(raw: &str) -> String {
-    let masked = match raw.split_once("://") {
-        // `strings.Cut` splits on the first separator, and the authority is what precedes the
-        // first `/`, `?` or `#` after it; the last `@` inside that span starts the credentials.
-        Some((scheme, rest)) => {
-            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            match rest[..authority_end].rfind('@') {
-                Some(at) => format!("{scheme}://{{...}}{}", &rest[at..]),
-                None => raw.to_owned(),
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if let Some(at) = rest[..authority_end].rfind('@') {
+            // A malformed URL can have its first '?' before '://'. Go still
+            // masks userinfo first, then processes the entire resulting query.
+            if scheme.contains('?') {
+                return redact_query_values(&format!("{scheme}://{{...}}{}", &rest[at..]));
             }
+            let mut out = String::with_capacity(raw.len());
+            out.push_str(scheme);
+            out.push_str("://{...}");
+            append_masked_query(&mut out, &rest[at..]);
+            return out;
         }
-        None => raw.to_owned(),
-    };
-    redact_query_values(&masked)
+    }
+    redact_query_values(raw)
 }
 
-/// `utils.RedactUrlQueryValues` (`utils/redact.go:47-60`): each `key=value` with a non-empty value
-/// becomes `key={...}`. A parameter with no `=`, or an empty query, is left as it was written.
 pub(crate) fn redact_query_values(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    append_masked_query(&mut out, raw);
+    out
+}
+
+// Match utils.RedactUrlQueryValues without collecting a String per field.
+// Preserve raw separators, bare keys, empty values and duplicate names.
+fn append_masked_query(out: &mut String, raw: &str) {
     let Some((base, query)) = raw.split_once('?') else {
-        return raw.to_owned();
+        out.push_str(raw);
+        return;
     };
-    if query.is_empty() {
-        return raw.to_owned();
+    out.push_str(base);
+    for (index, param) in query.split('&').enumerate() {
+        out.push(if index == 0 { '?' } else { '&' });
+        match param.split_once('=') {
+            Some((key, value)) if !value.is_empty() => {
+                out.push_str(key);
+                out.push_str("={...}");
+            }
+            _ => out.push_str(param),
+        }
     }
-    let masked: Vec<String> = query
-        .split('&')
-        .map(|param| match param.split_once('=') {
-            Some((key, value)) if !value.is_empty() => format!("{key}={{...}}"),
-            _ => param.to_owned(),
-        })
-        .collect();
-    format!("{base}?{}", masked.join("&"))
 }
 
 /// POST `body` to `url` with the webhook headers, retrying per policy.
@@ -218,10 +228,9 @@ async fn deliver_impl(
                 // the response body is dropped unread
             }
             Err((error, terminal)) => {
-                if terminal {
-                    return DeliveryOutcome::Failed(error);
-                }
-                if attempt == RETRY_MAX {
+                // retryablehttp calls redactedErrorHandler even when the
+                // policy stops immediately (for example, an untrusted chain).
+                if terminal || attempt == RETRY_MAX {
                     return DeliveryOutcome::Failed(format!(
                         "giving up after {} attempt(s): Post \"{}\": {error}",
                         attempt + 1,
@@ -637,7 +646,7 @@ mod tests {
             deliver_with_https(
                 &plain,
                 &https,
-                &url,
+                &format!("{url}?token=private-value"),
                 "eyJhbGciOiJIUzI1NiJ9.e30.signature",
                 Bytes::from_static(br#"{"event":"room_finished"}"#),
                 DialGuard::OFF,
@@ -648,6 +657,12 @@ mod tests {
         let DeliveryOutcome::Failed(reason) = outcome else {
             panic!("an untrusted chain never delivers: {outcome:?}")
         };
+        assert!(
+            reason.starts_with("giving up after 1 attempt(s): Post "),
+            "{reason}"
+        );
+        assert!(reason.contains("token={...}"), "{reason}");
+        assert!(!reason.contains("private-value"));
         assert!(reason.contains("certificate"), "reason was {reason}");
         assert_eq!(
             connects.load(Ordering::SeqCst),
@@ -1092,6 +1107,11 @@ mod tests {
         assert_eq!(redact_url("not a url at all"), "not a url at all");
         assert_eq!(redact_url("localhost:8080/hook"), "localhost:8080/hook");
         // masking is stable, so a reason that already carries a URL cannot lose its host
+        assert_eq!(
+            redact_url("https://u:p@host/h?&x=a=b&&x=&x=1&=v&"),
+            "https://{...}@host/h?&x={...}&&x=&x={...}&={...}&"
+        );
+        assert_eq!(redact_url("bad?key=https://a:b@host"), "bad?key={...}");
         let once = redact_url("https://u:p@host/h?a=b");
         assert_eq!(redact_url(&once), once);
     }
