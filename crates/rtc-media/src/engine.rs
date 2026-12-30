@@ -969,9 +969,7 @@ impl MediaEngine {
         let Some(t) = transports.get_mut(&tid) else {
             return;
         };
-        if t.fec_send.is_empty() {
-            return;
-        }
+        // Declined repair codecs can still have pending video loss samples.
         // str0m resolves each media SSRC to its sender MID before queuing the report.
         // Look up dimensions only for a report with a matching repair flow.
         let dims = |mid| -> (u32, u32) {

@@ -155,6 +155,13 @@ pub(crate) struct RecoveryPending {
     pub sdp_applied: bool,
 }
 
+#[derive(Default)]
+struct PausedFecSend {
+    seed: Option<crate::flexfec_tx::EncoderState>,
+    loss: crate::flexfec_tx::LossAggregator,
+    watched_media: Option<u32>,
+}
+
 pub(crate) struct Transport {
     pub peer_connections: Option<std::sync::Arc<crate::PeerConnectionCounters>>,
     connection_started: bool,
@@ -230,7 +237,7 @@ pub(crate) struct Transport {
     /// (`pkg/sfu/downtrack_fec.go:71-79`). Key by sender MID across temporary SDP refusals.
     /// EncoderState checks the repair SSRC before restoring a sequence number.
     /// Move the loss window together with the encoder seed on every rebind.
-    fec_send_states: HashMap<Mid, (crate::flexfec_tx::EncoderState, crate::flexfec_tx::LossAggregator)>,
+    fec_send_states: HashMap<Mid, PausedFecSend>,
     /// A protected flow's reserved overhead moved, i.e. Go's pending `OnSubscriptionChanged`
     /// (`pkg/sfu/downtrack_fec.go:135-137`). Consumed by the drive that produced it.
     pub fec_alloc_due: HashSet<u32>,
@@ -1073,9 +1080,7 @@ impl Transport {
         self.close_fec_send(mid);
         // Go's `bindFEC` replaces the encoder but not `d.fecLoss`, so the aggregation window
         // continues where the previous binding left it (`pkg/sfu/downtrack.go:297`).
-        let (seed, loss) = self.fec_send_states.remove(&mid)
-            .map(|(state, loss)| (Some(state), loss))
-            .unwrap_or_default();
+        let PausedFecSend { seed, loss, .. } = self.take_paused_fec(mid);
         let flow = crate::fec_send_flow::FecSendFlow::new(
             cfg,
             seed,
@@ -1130,25 +1135,37 @@ impl Transport {
     /// A detached sender cannot resume, including when its last answer declined FEC.
     pub(crate) fn retire_fec_send(&mut self, mid: Mid) {
         self.close_fec_send(mid);
-        self.fec_send_states.remove(&mid);
+        self.take_paused_fec(mid);
         self.fec_send_offers.remove(&mid);
         self.fec_send_answered.remove(&mid);
     }
 
-    /// Pause a binding without losing the downtrack's repair sequence and loss window.
+    fn take_paused_fec(&mut self, mid: Mid) -> PausedFecSend {
+        let saved = self.fec_send_states.remove(&mid).unwrap_or_default();
+        if let Some(media) = saved.watched_media {
+            self.rtc.watch_fec_reports(media.into(), false);
+        }
+        saved
+    }
+
+    /// Close the encoder but keep Go's DownTrack.fecLoss on the primary sender.
+    /// A declined codec stops repairs, not reception reports for the video.
     pub(crate) fn close_fec_send(&mut self, mid: Mid) {
         let Some(media) = self.fec_send_offers.get(&mid).map(|decl| decl.media) else {
             return;
         };
-        let Some(mut flow) = self.fec_send.remove(&media) else {
-            return;
-        };
-        self.fec_alloc_due.remove(&media);
-        let state = flow.close();
-        self.fec_send_states.insert(mid, (state, flow.loss()));
-        self.rtc.clear_fec_send_pair(media.into());
-        // Nothing consumes this stream's reports any more: Go's aggregator goes with its down track.
-        self.rtc.watch_fec_reports(media.into(), false);
+        let mut saved = self.take_paused_fec(mid);
+        if let Some(mut flow) = self.fec_send.remove(&media) {
+            self.fec_alloc_due.remove(&media);
+            saved.seed = Some(flow.close());
+            saved.loss = flow.loss();
+            self.rtc.clear_fec_send_pair(media.into());
+        }
+        let live = self.rtc.direct_api().stream_tx_by_mid(mid, None)
+            .is_some_and(|stream| *stream.ssrc() == media);
+        saved.watched_media = live.then_some(media);
+        self.rtc.watch_fec_reports(media.into(), live);
+        self.fec_send_states.insert(mid, saved);
     }
 
     /// A MID can temporarily lose or replace its sender during renegotiation.
@@ -1208,14 +1225,35 @@ impl Transport {
     /// adaptive protection with the current RTT and the forwarded layer's dimensions
     /// (`pkg/sfu/downtrack.go:2192-2205`); the overhead is what triggers the allocation pass
     /// (`downtrack_fec.go:112-118`).
-    pub(crate) fn drain_fec_reports(&mut self, mut dims: impl FnMut(Mid) -> (u32, u32)) {
-        let reports = self.rtc.take_receiver_report_counters();
-        if reports.is_empty() {
+    pub(crate) fn drain_fec_reports(&mut self, dims: impl FnMut(Mid) -> (u32, u32)) {
+        if self.fec_send.is_empty() && self.fec_send_states.is_empty() {
             return;
         }
+        let reports = self.rtc.take_receiver_report_counters();
+        if !reports.is_empty() {
+            self.apply_fec_reports(&reports, dims);
+        }
+    }
+
+    pub(crate) fn apply_fec_reports(
+        &mut self,
+        reports: &[str0m::ReceiverReportCounters],
+        mut dims: impl FnMut(Mid) -> (u32, u32),
+    ) {
         let now = rtc_core::util::unix_ns();
-        for report in &reports {
+        for report in reports {
             let media = report.ssrc;
+            if let Some(saved) = self.fec_send_states.get_mut(&report.mid) {
+                if saved.watched_media == Some(*media)
+                    && self.rtc.direct_api().stream_tx_by_mid(report.mid, None)
+                        .is_some_and(|stream| stream.ssrc() == media)
+                {
+                    // Consume complete windows even without an encoder. Only
+                    // the unfinished part carries over to a later binding.
+                    saved.loss.update(report.extended_highest, report.cumulative_lost);
+                }
+                continue;
+            }
             if self.fec_media(report.mid) != Some(*media) {
                 continue;
             }

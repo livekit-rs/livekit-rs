@@ -5184,6 +5184,40 @@ fn stable_bind_preserves_other_tracks_committed_temporal_target() {
 }
 
 #[test]
+fn fec_loss_when_declined_survives_rebind_but_not_retirement() {
+    let now = Instant::now();
+    let (mut e, tid, active, _peer, _) = peer_stats_connected_fixture(now);
+    let mid = e.downs.get(active).unwrap().mid.unwrap();
+    let t = e.transports.get_mut(&tid).unwrap();
+    let ssrc = t.rtc.direct_api().stream_tx_by_mid(mid, None).unwrap().ssrc();
+    let media = *ssrc;
+    let decl = crate::sdp_munge::FecSendDecl { media, repair: media ^ 1, pt: 118 };
+    let bind = |t: &mut crate::transport::Transport| {
+        t.fec_send_offers.insert(mid, decl);
+        t.fec_send_answered.insert(mid, decl.pt);
+        assert_eq!(t.bind_fec_send(mid, Default::default(), Default::default(), 0), Some(media));
+    };
+    let report = |extended_highest, cumulative_lost| str0m::ReceiverReportCounters {
+        mid, ssrc, extended_highest, cumulative_lost, rtt_ms: 40, received_at: now,
+    };
+    bind(t);
+    t.apply_fec_reports(&[report(100, 0)], |_| (640, 360));
+    t.fec_send_answered.remove(&mid);
+    t.close_fec_send(mid);
+    // Finish one window without an encoder, then start a fresh one.
+    let mut other = report(180, 60);
+    other.ssrc = decl.repair.into();
+    t.apply_fec_reports(&[report(120, 10), report(130, 11), other], |_| unreachable!());
+    assert!(t.rtc.fec_send_pair(ssrc).is_none());
+    bind(t);
+    assert_eq!(t.fec_send[&media].loss().update(140, 12), Some(25));
+    t.close_fec_send(mid);
+    t.retire_fec_send(mid);
+    bind(t);
+    assert_eq!(t.fec_send[&media].loss().update(160, 20), None);
+}
+
+#[test]
 fn flexfec_send_overhead_only_reallocates_the_protected_track() {
     check_stable_track_update(true);
 }
