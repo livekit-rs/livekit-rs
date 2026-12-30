@@ -209,13 +209,10 @@ fn matched_rtt_ms(ntp: u64, sent_at: Instant, lsr: u32, dlsr: u32, now: Instant)
         return None;
     }
     let elapsed = now.checked_duration_since(sent_at)?;
-    // NtpTime.Time() truncates fractional nanoseconds before adding elapsed.
-    let nanos = (u128::from(ntp >> 32) * 1_000_000_000)
-        + ((u128::from(ntp as u32) * 1_000_000_000) >> 32)
-        + elapsed.as_nanos();
-    let seconds = nanos / 1_000_000_000;
-    let fraction = ((nanos % 1_000_000_000) << 32) / 1_000_000_000;
-    let current = ((seconds as u32) << 16) | ((fraction as u32) >> 16);
+    // Match mediatransportutil's rounded conversions in both directions.
+    // Dropping one compact NTP tick can move RTT below the 20 ms FEC gate.
+    let at = SystemTime::from_ntp_64(ntp).checked_add(elapsed)?;
+    let current = (at.as_ntp_64() >> 16) as u32;
     let diff = current.wrapping_sub(lsr).wrapping_sub(dlsr);
     (diff <= 1 << 31).then(|| ((u64::from(diff) * 1000).div_ceil(65536)) as u32)
 }
@@ -294,6 +291,26 @@ mod tests {
         tracker.marker = Some((2 << 32, start + std::time::Duration::from_secs(1)));
         assert_eq!(report(&mut tracker, 3102, 2 << 16, 1000), Some(0));
         assert_eq!(report(&mut tracker, 3103, 2 << 16, 1000), None);
+    }
+
+    #[test]
+    fn ntp_rounding_preserves_the_adaptive_fec_rtt_threshold() {
+        let start = Instant::now();
+        // mediatransportutil converts SR -> time.Time -> NTP before
+        // subtracting LSR and DLSR. 1245 ticks round up to 19 ms, 1246 to 20.
+        for (fraction, elapsed_ns, delay, expected) in [
+            (4, 19_531_249, 34, 20), // SR fraction rounds up to 1 ns
+            (0, 19_165_039, 10, 20), // conversion back to NTP rounds up
+            (0, 19_165_038, 10, 19),
+        ] {
+            let marker = (65535u64 << 32) | fraction;
+            let now = start + std::time::Duration::from_nanos(elapsed_ns);
+            assert_eq!(
+                matched_rtt_ms(marker, start, (marker >> 16) as u32, delay, now),
+                Some(expected),
+                "fraction={fraction}, elapsed={elapsed_ns}"
+            );
+        }
     }
 
     #[test]
