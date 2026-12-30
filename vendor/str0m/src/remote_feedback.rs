@@ -18,7 +18,7 @@ pub struct RemoteFeedbackStats {
     pub generation: u64,
     /// Cumulative primary non-padding packets (wrapping like Go uint32).
     pub packets_primary: u32,
-    /// Unique primary media packets for the receiver BWE NACK denominator.
+    /// Go RTPStatsSender packet estimate excluding padding, used only for NACK ratios.
     pub packets_seen: u32,
     /// Requested sequence numbers before duplicate, layer and RTX budget checks.
     pub packet_nacks: u32,
@@ -59,18 +59,35 @@ struct Entry {
 #[derive(Debug, Default)]
 struct PrimaryWindow {
     head: Option<u64>,
+    start: u64,
+    lost: u64,
+    padding: u64,
     bits: Option<Box<[u64; 128]>>,
 }
 
 impl PrimaryWindow {
-    fn observe(&mut self, seq: u64, padding: bool) -> bool {
+    fn observe(&mut self, seq: u64, padding: bool) {
         const SIZE: u64 = 8192;
-        if self.head.is_none() && padding {
-            return false;
+        if self.head.is_none() {
+            if padding {
+                return;
+            }
+            self.start = seq;
         }
         let head = self.head.get_or_insert(seq);
+        let in_order = seq > *head || self.bits.is_none();
+        if seq < self.start {
+            if padding {
+                return;
+            }
+            // RTPStatsSender.Update expands the start before looking up
+            // the missing slot. The loss counter is unsigned on both paths.
+            self.lost = self.lost.wrapping_add(self.start - seq - 1);
+            self.start = seq;
+        }
         let bits = self.bits.get_or_insert_with(|| Box::new([0; 128]));
         if seq > *head {
+            self.lost = self.lost.wrapping_add(seq - *head - 1);
             if seq - *head >= SIZE {
                 bits.fill(0);
             } else {
@@ -80,13 +97,25 @@ impl PrimaryWindow {
             }
             *head = seq;
         } else if *head - seq >= SIZE {
-            return false;
+            return;
         }
         let word = &mut bits[(seq % SIZE / 64) as usize];
         let mask = 1 << (seq % 64);
-        let fresh = *word & mask == 0;
+        if *word & mask != 0 {
+            return;
+        }
         *word |= mask;
-        fresh && !padding
+        if !in_order {
+            self.lost = self.lost.wrapping_sub(1);
+        }
+        self.padding += u64::from(padding);
+    }
+
+    fn seen_minus_padding(&self) -> u32 {
+        // GetPacketsSeenMinusPadding uses an inclusive range even before
+        // the first media packet. It clamps lost and padding independently.
+        let expected = (self.head.unwrap_or_default() - self.start).wrapping_add(1);
+        expected.saturating_sub(self.lost).saturating_sub(self.padding) as u32
     }
 }
 
@@ -107,7 +136,7 @@ impl RemoteFeedbackMeter {
                 rtx_ssrc: None,
                 generation: 0,
                 packets_primary: 0,
-                packets_seen: 0,
+                packets_seen: PrimaryWindow::default().seen_minus_padding(),
                 packet_nacks: 0,
                 throttled_nacks: 0,
                 repeated_nacks: 0,
@@ -151,8 +180,9 @@ impl RemoteFeedbackMeter {
         padding: bool,
         now: Instant,
     ) {
-        if primary && self.primary.observe(wire_seq, padding) {
-            self.stats.packets_seen = self.stats.packets_seen.wrapping_add(1);
+        if primary {
+            self.primary.observe(wire_seq, padding);
+            self.stats.packets_seen = self.primary.seen_minus_padding();
         }
         self.stats.last_output_at = Some(now);
         if padding {
@@ -238,6 +268,31 @@ impl RemoteFeedbackMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nack_denominator_matches_sender_start_reordering_and_padding() {
+        // Go RTPStatsSender.GetPacketsSeenMinusPadding after each Update.
+        // Negative sequence numbers denote padding-only packets.
+        let cases: &[(&[i32], &[u32])] = &[
+            (&[100, 98, 99, 101, 102], &[1, 3, 0, 0, 0]),
+            (&[100, 99, 101, 102], &[1, 0, 0, 0]),
+            (&[100, 101, -99, 99, 102], &[1, 2, 2, 0, 0]),
+            (&[-99, 100, 101, 102, 102, 104, 103], &[1, 1, 2, 3, 3, 4, 5]),
+            (&[100, 102, -101, 101, 103], &[1, 2, 2, 2, 3]),
+            (&[100, 8292, 100, 8293], &[1, 2, 2, 3]),
+        ];
+        let now = Instant::now();
+        for &(input, expected) in cases {
+            let mut meter = RemoteFeedbackMeter::new(Mid::new(), 4);
+            let mut totals = Vec::new();
+            for &seq in input {
+                meter.sent(u64::from(seq.unsigned_abs()), 100, true, seq < 0, now);
+                totals.push(meter.stats.packets_seen);
+            }
+            assert_eq!(totals, expected, "{input:?}");
+            assert_eq!(meter.stats.packets_primary as usize, input.iter().filter(|&&s| s > 0).count());
+        }
+    }
+
     #[test]
     fn nack_denominator_uses_wire_history_independent_of_repair_slots() {
         let now = Instant::now();

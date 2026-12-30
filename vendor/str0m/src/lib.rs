@@ -780,7 +780,7 @@ use rtp_::{Bitrate, DataSize, Ssrc};
 /// Low level RTP access.
 pub mod rtp {
     /// Per-source validation before SFU activity tracking.
-    pub trait VideoAdmission: std::fmt::Debug + Send + Sync {
+    pub trait VideoAdmission: std::fmt::Debug + Send + Sync + std::panic::UnwindSafe {
         /// Non-padding packets, including repairs. The clock is supplied when
         /// stream restart detection is enabled.
         fn admit(
