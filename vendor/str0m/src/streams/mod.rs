@@ -488,7 +488,7 @@ impl Streams {
         None
     }
 
-    fn reportable_rx(stream: &StreamRx, medias: &[Media]) -> bool {
+    pub(crate) fn reportable_rx(stream: &StreamRx, medias: &[Media]) -> bool {
         !stream.ssrc().is_probe()
             && (medias.is_empty() || medias.iter().find(|m| m.mid() == stream.mid()).is_some_and(|m| {
                 m.accepts_receive_source(*stream.ssrc(), stream.rid())
@@ -616,9 +616,14 @@ impl Streams {
         })
     }
 
-    pub(crate) fn poll_sender_feedback(&mut self) -> Option<SenderFeedback> {
+    pub(crate) fn poll_sender_feedback(&mut self, medias: &[Media]) -> Option<SenderFeedback> {
         self.streams_rx.values_mut().find_map(|s| {
             let (sender_info, at) = s.poll_sender_info()?;
+            // Consume queued reports from a superseded source without emitting
+            // them, even if its SSRC is negotiated again later.
+            if !Self::reportable_rx(s, medias) {
+                return None;
+            }
 
             Some(SenderFeedback {
                 mid: s.mid(),

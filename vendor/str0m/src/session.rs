@@ -1944,13 +1944,7 @@ impl Session {
                 {
                     // A retained SSRC can still authenticate after renegotiation.
                     // Its DLRR must not disable participant RTT for the live MID.
-                    // Direct RTP sessions may have no SDP media at all.
-                    if !self.medias.is_empty()
-                        && !self.medias.iter().any(|m| {
-                            m.mid() == stream.mid()
-                                && m.accepts_receive_source(*stream.ssrc(), stream.rid())
-                        })
-                    {
+                    if !Streams::reportable_rx(stream, &self.medias) {
                         continue;
                     }
                     stream.publisher_xr(now, &xr.blocks);
@@ -2059,6 +2053,13 @@ impl Session {
                 let Some(stream) = self.streams.stream_rx(&fb.ssrc()) else {
                     continue;
                 };
+                // Sender reports feed both media timestamps and LSR/DLSR.
+                // Retained transport state does not own the negotiated clock.
+                if matches!(fb, RtcpFb::SenderInfo(_))
+                    && !Streams::reportable_rx(stream, &self.medias)
+                {
+                    continue;
+                }
                 stream.handle_rtcp(now, fb);
             } else {
                 let Some(stream) = self.streams.stream_tx(&fb.ssrc()) else {
@@ -2246,7 +2247,7 @@ impl Session {
             return Some(Event::KeyframeRequest(req));
         }
 
-        if let Some(report) = self.streams.poll_sender_feedback() {
+        if let Some(report) = self.streams.poll_sender_feedback(&self.medias) {
             return Some(Event::SenderFeedback(report));
         }
 
@@ -5148,6 +5149,70 @@ mod tests {
         let started = session.streams.take_receive_traffic().pop().unwrap();
         assert!(started.first_at.is_some());
         assert_eq!(started.packets, 1);
+    }
+
+    #[test]
+    fn actual_srtcp_retired_sender_cannot_advance_clock_on_reused_mid() {
+        use crate::rtp_::Frequency;
+        use crate::util::InstantExt;
+
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.srtp_tx = Some(SrtpContext::new(crypto, profile, &key, false));
+        let mid = Mid::from("v");
+        let mut media = Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        );
+        media.set_depayload_sources(&[101]);
+        session.add_media(media);
+        for ssrc in [101u32, 102] {
+            let stream = session.streams.expect_stream_rx(
+                ssrc.into(), None, MidRid(mid, None), false,
+            );
+            let header = RtpHeader {
+                payload_type: Pt::new_with_value(96),
+                ssrc: ssrc.into(),
+                ..Default::default()
+            };
+            stream.handle_rtp(
+                now, header, (&[1u8][..]).into(), 10u64.into(),
+                MediaTime::new(10, Frequency::NINETY_KHZ), 1, true,
+            );
+        }
+        let mut report = |ssrc: u32, ticks: u32| {
+            let mut bytes = [0u8; 28];
+            bytes[..4].copy_from_slice(&[0x80, 200, 0, 6]);
+            bytes[4..8].copy_from_slice(&ssrc.to_be_bytes());
+            bytes[8..16].copy_from_slice(&now.to_system_time().as_ntp_64().to_be_bytes());
+            bytes[16..20].copy_from_slice(&ticks.to_be_bytes());
+            peer.protect_rtcp(&bytes)
+        };
+        session.handle_rtcp_receive(now, &report(101, 100));
+        session.media_by_mid_mut(mid).unwrap().set_depayload_sources(&[102]);
+        session.handle_rtcp_receive(now, &report(101, 200));
+        let old = session.streams.stream_rx(&101.into()).unwrap();
+        assert_eq!(old.poll_sender_info().unwrap().0.rtp_time.numer(), 100);
+        session.handle_rtcp_receive(now, &report(102, 300));
+        let current = session.streams.stream_rx(&102.into()).unwrap();
+        assert_eq!(current.poll_sender_info().unwrap().0.rtp_time.numer(), 300);
+
+        // A report can also become stale between arrival and event delivery.
+        session.handle_rtcp_receive(now, &report(102, 400));
+        session.media_by_mid_mut(mid).unwrap().set_depayload_sources(&[101]);
+        session.handle_rtcp_receive(now, &report(101, 500));
+        let mut delivered = Vec::new();
+        while let Some(event) = session.poll_event() {
+            if let Event::SenderFeedback(feedback) = event {
+                delivered.push(feedback.sender_info.rtp_time.numer());
+            }
+        }
+        assert_eq!(delivered, [500]);
     }
 
     #[test]
