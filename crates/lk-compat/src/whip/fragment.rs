@@ -239,16 +239,17 @@ impl Ice {
         }
     }
 }
+// Pion stores a property attribute and a colon followed by an empty
+// value with the same key and empty value.
+fn attribute(line: &str) -> Option<(&str, &str)> {
+    let field = line.strip_prefix("a=")?;
+    Some(field.split_once(':').unwrap_or((field, "")))
+}
+
 fn attr<'a>(lines: &'a [String], key: &str) -> Option<&'a str> {
-    let prefix = format!("a={key}");
     lines.iter().find_map(|line| {
-        line.strip_prefix(&prefix).and_then(|tail| {
-            if tail.is_empty() {
-                Some("")
-            } else {
-                tail.strip_prefix(':')
-            }
-        })
+        let (name, value) = attribute(line)?;
+        (name == key).then_some(value)
     })
 }
 fn check_ice(ice: &Ice, lines: &[String]) -> Result<(), Error> {
@@ -259,7 +260,7 @@ fn check_ice(ice: &Ice, lines: &[String]) -> Result<(), Error> {
         if (line == "a=ice-lite" || line.starts_with("a=ice-lite:")) && ice.lite != Some(true) {
             return Err(Error::IceLiteMismatch);
         }
-        if let Some(value) = line.strip_prefix("a=ice-options:")
+        if let Some(("ice-options", value)) = attribute(line)
             && !ice.options.is_empty()
             && ice.options != value
         {
@@ -274,20 +275,23 @@ fn is_candidate_line(line: &str) -> bool {
         || line.starts_with("a=end-of-candidates:")
 }
 
+// Size preflight and mutation must agree for every occurrence of a key.
+fn replacement<'a>(line: &str, ice: &'a Ice) -> Option<(&'static str, &'a str)> {
+    match attribute(line)?.0 {
+        "ice-ufrag" if !ice.ufrag.is_empty() => Some(("a=ice-ufrag:", &ice.ufrag)),
+        "ice-pwd" if !ice.pwd.is_empty() => Some(("a=ice-pwd:", &ice.pwd)),
+        _ => None,
+    }
+}
+
 fn section_size(lines: &[String], ice: Option<&Ice>, remove_candidates: bool) -> usize {
     lines
         .iter()
         .filter(|line| !remove_candidates || !is_candidate_line(line))
         .map(|line| {
-            let len = match ice {
-                Some(i) if line.starts_with("a=ice-ufrag:") && !i.ufrag.is_empty() => {
-                    "a=ice-ufrag:".len() + i.ufrag.len()
-                }
-                Some(i) if line.starts_with("a=ice-pwd:") && !i.pwd.is_empty() => {
-                    "a=ice-pwd:".len() + i.pwd.len()
-                }
-                _ => line.len(),
-            };
+            let len = ice
+                .and_then(|ice| replacement(line, ice))
+                .map_or(line.len(), |(prefix, value)| prefix.len() + value.len());
             len + 2
         })
         .sum()
@@ -295,10 +299,8 @@ fn section_size(lines: &[String], ice: Option<&Ice>, remove_candidates: bool) ->
 
 fn replace_existing(lines: &mut [String], ice: &Ice) {
     for line in lines {
-        if line.starts_with("a=ice-ufrag:") && !ice.ufrag.is_empty() {
-            *line = format!("a=ice-ufrag:{}", ice.ufrag);
-        } else if line.starts_with("a=ice-pwd:") && !ice.pwd.is_empty() {
-            *line = format!("a=ice-pwd:{}", ice.pwd);
+        if let Some((prefix, value)) = replacement(line, ice) {
+            *line = format!("{prefix}{value}");
         }
     }
 }
@@ -413,6 +415,38 @@ impl Document {
 #[cfg(test)]
 mod restart_limits {
     use super::*;
+
+    #[test]
+    fn restart_patches_valueless_credentials_and_checks_empty_options() {
+        let full = concat!(
+            "v=0\r\no=- 123 123 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+            "a=group:BUNDLE 0\r\na=ice-ufrag:s\r\na=ice-pwd:p\r\n",
+            "m=audio 9 RTP/AVP 0\r\na=mid:0\r\na=ice-ufrag\r\na=ice-pwd\r\n",
+        );
+        let patch = Fragment::parse(concat!(
+            "m=audio 9 RTP/AVP 0\r\na=mid:0\r\na=ice-options:trickle\r\n",
+            "a=ice-ufrag:new\r\na=ice-pwd:secret\r\n",
+        ))
+        .unwrap();
+        let mut doc = Document::from_validated(full);
+        patch.patch(&mut doc).unwrap();
+        assert_eq!(doc.wire_size(), 158);
+        assert_eq!(doc.media[0][2..], ["a=ice-ufrag:new", "a=ice-pwd:secret"]);
+
+        let mut conflict = Document::from_validated(&format!("{full}a=ice-options\r\n"));
+        let before = conflict.clone();
+        assert_eq!(patch.patch(&mut conflict), Err(Error::IceOptionsMismatch));
+        assert_eq!(conflict, before);
+
+        let mut large = Document::from_validated(full);
+        large.media[0].push("a=ice-pwd".into());
+        large.media[0].push("a=ice-pwd".into());
+        large.media[0].push("a=ice-pwd".into());
+        let mut expanded = patch;
+        expanded.media.ice.pwd = "x".repeat(MAX_SDP_BYTES / 4);
+        assert_eq!(expanded.patch(&mut large), Err(Error::DescriptionLimit));
+        assert_eq!(large.media[0][2], "a=ice-ufrag");
+    }
 
     #[test]
     fn full_sdp_uses_one_credential_pair_while_fragments_reject_conflicts() {
